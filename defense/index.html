@@ -33,7 +33,7 @@ window.MununuEs = {
   "s4.lead": "Los resultados de abajo son sobre RTL de raíz de confianza de producción: OpenTitan y Caliptra.",
   "s5.lead": "Mununu habla el mismo vocabulario de debilidades de hardware que tu equipo de aseguramiento ya usa — y entrega ejemplos trabajados de error-y-corrección para las clases que importan.",
   "s6.lead": "Hecho para el enclave: abierto, autoalojado y auditable hasta el byte — sin servidores de licencias, sin llamadas a casa.",
-  "s7.lead": "Más allá de comprobar el trabajo de alguien, Mununu puede construir la propia lógica de control de seguridad — de modo que sea correcta por construcción — y devuelve evidencia legible por máquina cuando algo falla.",
+  "s7.lead": "El trabajo principal de Mununu es comprobar tu diseño. Como capacidad secundaria puede sintetizar un controlador correcto por construcción, y devuelve evidencia legible por máquina cuando una propiedad falla.",
   "hero.h1": "Verificamos las propiedades de seguridad que las aserciones no pueden expresar.",
   "hero.sub": "Los programas de microelectrónica confiable giran en torno a una sola pregunta: una vez que una FSM de seguridad ha escalado, ¿puede revertirse? Es una pregunta de tiempo ramificado, y Mununu la responde de forma sólida, en tus propias instalaciones, sobre RTL real de raíz de confianza. Cuando no puede decidir, devuelve ⊥ y nunca «seguro».",
   "hero.cta1": "Agendar una llamada sobre tu FSM de seguridad",
@@ -78,7 +78,7 @@ window.MununuEs = {
   "s6.l3": "<strong>Autoalojable, lista para air-gap.</strong> Se ejecuta por completo en local como CLI o como API HTTP servida dentro de tu enclave. Sin bloqueo por puesto, sin llamadas a casa.",
   "s6.l4": "<strong>Reproducible.</strong> Transcripciones deterministas byte a byte y códigos de salida de CI: la misma entrada produce la misma evidencia, byte a byte.",
 
-  "s7.h": "Y sintetiza el núcleo de control",
+  "s7.h": "Capacidad secundaria: síntesis de controladores",
   "s7.p1": "Para la secuenciación crítica para la seguridad — pasos en lockstep, fases de manejo de claves, escaleras de escalamiento — Mununu puede sintetizar el controlador correcto por construcción en lugar de calificar uno escrito a mano después del hecho. Lo que vuelve es un núcleo de control que satisface su especificación por construcción.",
   "s7.p2": "Y cuando una propiedad falla, Mununu devuelve contraejemplos JSON estructurados: trazas legibles por máquina para herramientas de triaje.",
 
@@ -300,8 +300,8 @@ window.MununuEs = {
   <!-- 7 · Synthesis -->
   <section>
     <div class="wrap">
-      <h2 data-i18n="s7.h">And synthesize the control kernel</h2>
-      <p class="lead" data-i18n="s7.lead">Beyond checking someone’s work, Mununu can build the security control logic itself — so it’s correct by construction — and hands back machine-readable evidence when something fails.</p>
+      <h2 data-i18n="s7.h">Secondary capability: controller synthesis</h2>
+      <p class="lead" data-i18n="s7.lead">Mununu’s main job is checking your design. As a secondary capability it can synthesize a controller that is correct by construction, and it hands back machine-readable evidence when a property fails.</p>
           <p data-i18n="s7.p1">For security-critical sequencing — lockstep steps, key-handling phases, escalation ladders — Mununu can synthesize the controller correct-by-construction instead of grading a hand-written one after the fact. What comes back is a control kernel that satisfies its specification by construction.</p>
           <p data-i18n="s7.p2">And when a property does fail, Mununu hands back structured JSON counterexamples: machine-readable traces for triage tooling.</p>
     </div>

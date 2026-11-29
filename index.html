@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mununu — Formal Verification &amp; Controller Synthesis</title>
-<meta name="description" content="Prove your RTL and build the controller. Sound branching-time verification + correct-by-construction synthesis for reactive systems, as an embeddable API.">
+<title>Mununu — Formal Verification for RTL</title>
+<meta name="description" content="Prove your RTL and keep it. Sound branching-time verification for reactive systems, as an embeddable API that can run entirely on your own machines.">
 <link rel="canonical" href="https://mununu.dev/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Mununu">
-<meta property="og:title" content="Mununu — Formal Verification &amp; Controller Synthesis">
-<meta property="og:description" content="Prove your RTL and build the controller. Sound branching-time verification + correct-by-construction synthesis for reactive systems, as an embeddable API.">
+<meta property="og:title" content="Mununu — Formal Verification for RTL">
+<meta property="og:description" content="Prove your RTL and keep it. Sound branching-time verification for reactive systems, as an embeddable API that can run entirely on your own machines.">
 <meta property="og:url" content="https://mununu.dev/">
 <meta name="twitter:card" content="summary">
-<meta name="twitter:title" content="Mununu — Formal Verification &amp; Controller Synthesis">
-<meta name="twitter:description" content="Prove your RTL and build the controller. Sound branching-time verification + correct-by-construction synthesis, as an embeddable API.">
+<meta name="twitter:title" content="Mununu — Formal Verification for RTL">
+<meta name="twitter:description" content="Prove your RTL and keep it. Sound branching-time verification, as an embeddable API that can run on your own machines.">
 <meta property="og:image" content="https://mununu.dev/assets/og-image.png">
 <meta name="twitter:image" content="https://mununu.dev/assets/og-image.png">
 <meta name="theme-color" content="#F7F6F2" media="(prefers-color-scheme: light)">
@@ -26,10 +26,10 @@
 <script>
 /* Spanish page dictionary (chrome strings live in site.js SHARED_ES). */
 window.MununuEs = {
-  "hero.eyebrow": "Verificación formal y síntesis de controladores · Rust · CLI, API HTTP, interfaz web",
-  "hero.h1": "Demostramos tu RTL. Construimos su controlador.",
-  "hero.lead": "Una sola herramienta que <strong>demuestra</strong> que un diseño de chip es correcto y <strong>construye</strong> la lógica de control que le falta — entregada como una API que puedes integrar en un producto o en un bucle de programación con IA.",
-  "hero.sub": "Mununu es un motor en Rust para sistemas reactivos: RTL de hardware, protocolos, flujos de trabajo de IA agéntica. Comprueba propiedades temporales escritas en μ-cálculo y LTL sobre Sistemas de Transición Etiquetados Composicionales, y sintetiza controladores correctos por construcción. Se entrega como CLI, API HTTP e interfaz web.",
+  "hero.eyebrow": "Verificación formal · Rust · CLI, API HTTP, interfaz web",
+  "hero.h1": "Demostramos tu RTL. Sigue siendo tuyo.",
+  "hero.lead": "Una sola herramienta que <strong>demuestra</strong> que un diseño de chip es correcto, entregada como una API que puedes integrar en un producto o en un bucle de programación con IA. Puede ejecutarse por completo en tus propias máquinas, así que tu RTL se queda contigo. Verificamos diseños; no los escribimos.",
+  "hero.sub": "Mununu es un motor en Rust para sistemas reactivos: RTL de hardware, protocolos, flujos de trabajo de IA agéntica. Comprueba propiedades temporales escritas en μ-cálculo y LTL sobre Sistemas de Transición Etiquetados Composicionales. La síntesis de controladores está disponible como capacidad secundaria. Se entrega como CLI, API HTTP e interfaz web.",
   "hero.cta1": "Agendar una llamada",
   "hero.cta2": "Verlo sobre RTL real",
   "hero.cap": "OpenTitan · csrng_main_sm · RTL fijado a un commit",
@@ -47,12 +47,12 @@ window.MununuEs = {
   "s3.p1": "Esta es una propiedad del espacio de estados, no de una sola ejecución. Una aserción basada en trazas observa un camino a la vez; «la recuperación sigue siendo posible desde cualquier parte» cuantifica sobre los futuros ramificados de cada estado alcanzable. Eso la hace una propiedad de tiempo ramificado, que las aserciones de SystemVerilog y los verificadores acotados de modelos LTL no pueden expresar, por mucho que se ejecuten.",
   "s3.p2": "Mununu la decide de forma sólida, y lo ha mostrado sobre RTL real de OpenTitan — la misma pregunta de recuperabilidad respondida, de manera definitiva, en ambos sentidos sobre una máquina de estados de seguridad de producción.",
 
-  "s4.h": "Verificación y síntesis tras una sola API",
+  "s4.h": "Verificación primero, tras una sola API",
   "s4.p": "Las herramientas de verificación solo comprueban; las de síntesis solo construyen. Mununu sostiene las tres a la vez — verificación de modelos en μ-cálculo, síntesis reactiva de controladores y abstracción sólida trivaluada (KMTS) — tras una única API servida y embebible.",
   "s4.c1h": "Demostramos tu diseño",
   "s4.c1p": "Seguridad, recuperabilidad (<code>AG EF good</code>), vivacidad y respuesta, especificaciones GR(1). Cada respuesta es definitiva o explícitamente indecidida.",
-  "s4.c2h": "Construimos el controlador",
-  "s4.c2p": "Síntesis correcta por construcción — control supervisorio de Ramadge–Wonham y GR(1) — con exportación a SystemVerilog y XState. El controlador satisface su especificación por construcción.",
+  "s4.c2h": "También disponible: síntesis de controladores",
+  "s4.c2p": "Una capacidad secundaria. Síntesis correcta por construcción — control supervisorio de Ramadge–Wonham y GR(1) — con exportación a SystemVerilog y XState. El controlador satisface su especificación por construcción.",
   "s4.surf": "<strong>Superficies:</strong> <code>CLI</code> · <code>API HTTP</code> · <code>interfaz web</code>. Los mismos motores y veredictos en las tres.",
 
   "s5.h": "Tres veredictos: verdadero, falso, indecidido",
@@ -87,7 +87,7 @@ window.MununuEs = {
   "s8.c2h": "Aeroespacial y crítico para la seguridad",
   "s8.c2p": "Prueba exhaustiva y sólida verificada por máquina de que un diseño nunca puede atascarse — la clase de evidencia que un proceso DO-254 está hecho para recompensar.",
   "s8.c3h": "RTL generado por IA",
-  "s8.c3p": "El oráculo embebible de verificar-y-construir para el bucle generar-verificar-corregir. Atrapa los errores de control que los LLM despachan.",
+  "s8.c3p": "El oráculo de verificación embebible para el bucle generar-verificar-corregir. Atrapa los errores de control que los LLM despachan.",
 
   "cta.h": "Pruébalo con una de tus propiedades",
   "cta.p": 'Cuéntanos qué estás verificando — un bloque, una FSM, un protocolo, un bucle de agente — y lo ejecutamos contigo, codo a codo. <span class="badge-alpha">ALPHA</span>',
@@ -104,7 +104,7 @@ window.MununuEs = {
       "@id": "https://mununu.dev/#org",
       "name": "Mununu",
       "url": "https://mununu.dev/",
-      "description": "Formal verification and controller synthesis for reactive systems."
+      "description": "Formal verification for reactive systems."
     },
     {
       "@type": "SoftwareApplication",
@@ -113,7 +113,7 @@ window.MununuEs = {
       "operatingSystem": "Linux, macOS",
       "url": "https://mununu.dev/",
       "softwareVersion": "Alpha",
-      "description": "A Rust formal-verification tool that verifies temporal properties of reactive systems and synthesizes correct-by-construction controllers, using mu-calculus and LTL over Compositional Labeled Transition Systems — delivered as a CLI, an HTTP API, and a web UI.",
+      "description": "A Rust formal-verification tool that verifies temporal properties of reactive systems, with controller synthesis as a secondary capability, using mu-calculus and LTL over Compositional Labeled Transition Systems — delivered as a CLI, an HTTP API, and a web UI.",
       "publisher": { "@id": "https://mununu.dev/#org" }
     }
   ]
@@ -152,10 +152,10 @@ window.MununuEs = {
   <section class="hero">
     <div class="wrap hero-grid">
       <div class="hero-lede">
-        <p class="eyebrow" data-i18n="hero.eyebrow">Formal verification and controller synthesis · Rust · CLI, HTTP API, web UI</p>
-        <h1 data-i18n="hero.h1">We prove your RTL. We build its controller.</h1>
-        <p class="sub" data-i18n="hero.lead">One tool that both <strong>proves</strong> a chip design is correct and <strong>builds</strong> the control logic it’s missing — delivered as an API you can drop into a product or an AI coding loop.</p>
-            <p data-i18n="hero.sub">Mununu is a Rust engine for reactive systems: hardware RTL, protocols, agentic-AI workflows. It checks temporal properties written in μ-calculus and LTL over Compositional Labeled Transition Systems, and synthesizes correct-by-construction controllers. It ships as a CLI, an HTTP API and a web UI.</p>
+        <p class="eyebrow" data-i18n="hero.eyebrow">Formal verification · Rust · CLI, HTTP API, web UI</p>
+        <h1 data-i18n="hero.h1">We prove your RTL. You keep it.</h1>
+        <p class="sub" data-i18n="hero.lead">One tool that <strong>proves</strong> a chip design is correct, delivered as an API you can drop into a product or an AI coding loop. It can run entirely on your own machines, so your RTL stays with you. We verify designs; we do not write them.</p>
+            <p data-i18n="hero.sub">Mununu is a Rust engine for reactive systems: hardware RTL, protocols, agentic-AI workflows. It checks temporal properties written in μ-calculus and LTL over Compositional Labeled Transition Systems. Controller synthesis is available as a secondary capability. It ships as a CLI, an HTTP API and a web UI.</p>
         <div class="cta-row">
           <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta1">Book a call</a>
           <a class="btn btn-secondary" href="#real-silicon" data-i18n="hero.cta2">See it on real RTL</a>
@@ -217,7 +217,7 @@ window.MununuEs = {
   <!-- 4 · Verify and synthesize -->
   <section>
     <div class="wrap">
-      <h2 data-i18n="s4.h">Verification and synthesis behind one API</h2>
+      <h2 data-i18n="s4.h">Verification first, behind one API</h2>
           <p data-i18n="s4.p">Verification tools only check; synthesis tools only build. Mununu holds all three together — μ-calculus model checking, reactive controller synthesis, and sound 3-valued (KMTS) abstraction — behind a single served, embeddable API.</p>
       <div class="split" style="margin-top:1.4rem;">
         <div class="card">
@@ -225,8 +225,8 @@ window.MununuEs = {
           <p data-i18n="s4.c1p">Safety, recoverability (<code>AG EF good</code>), liveness and response, GR(1) specifications. Every answer is definite or explicitly undecided.</p>
         </div>
         <div class="card">
-          <h3 data-i18n="s4.c2h">We build the controller</h3>
-          <p data-i18n="s4.c2p">Correct-by-construction synthesis — Ramadge–Wonham supervisory control and GR(1) — with export to SystemVerilog and XState. The controller satisfies its specification by construction.</p>
+          <h3 data-i18n="s4.c2h">Also available: controller synthesis</h3>
+          <p data-i18n="s4.c2p">A secondary capability. Correct-by-construction synthesis — Ramadge–Wonham supervisory control and GR(1) — with export to SystemVerilog and XState. The controller satisfies its specification by construction.</p>
         </div>
       </div>
       <p style="margin-top:1.4rem;" data-i18n="s4.surf"><strong>Surfaces:</strong> <code>CLI</code> · <code>HTTP API</code> · <code>web UI</code>. The same engines and verdicts on all three.</p>
@@ -327,7 +327,7 @@ window.MununuEs = {
       <div class="domain-grid">
         <a class="card card--featured" href="ai-generated-rtl/">
           <h3 data-i18n="s8.c3h">AI-generated RTL</h3>
-          <p data-i18n="s8.c3p">The embeddable verify-and-build oracle for the generate-verify-fix loop. It catches the control bugs LLMs ship.</p>
+          <p data-i18n="s8.c3p">The embeddable verification oracle for the generate-verify-fix loop. It catches the control bugs LLMs ship.</p>
         </a>
         <a class="card" href="defense/">
           <h3 data-i18n="s8.c1h">Defense &amp; security</h3>

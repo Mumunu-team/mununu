@@ -4,16 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Verify AI-Generated RTL — the Embeddable Oracle | Mununu</title>
-<meta name="description" content="AI writes the RTL; Mununu synthesizes the control kernel correct-by-construction and verifies the whole system — catching the deadlocks and races LLMs ship. Per-run API, embeddable.">
+<meta name="description" content="AI writes the RTL; Mununu verifies the whole system, catching the deadlocks and races LLMs ship. Per-run API, embeddable.">
 <link rel="canonical" href="https://mununu.dev/ai-generated-rtl/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Mununu">
 <meta property="og:title" content="Verify AI-Generated RTL — the Embeddable Oracle | Mununu">
-<meta property="og:description" content="AI writes the RTL; Mununu synthesizes the control kernel correct-by-construction and verifies the whole system. Per-run API, embeddable.">
+<meta property="og:description" content="AI writes the RTL; Mununu verifies the whole system. Per-run API, embeddable.">
 <meta property="og:url" content="https://mununu.dev/ai-generated-rtl/">
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="Verify AI-Generated RTL — the Embeddable Oracle | Mununu">
-<meta name="twitter:description" content="AI writes the RTL; Mununu synthesizes the control kernel and verifies the whole system. Per-run, embeddable.">
+<meta name="twitter:description" content="AI writes the RTL; Mununu verifies the whole system. Per-run, embeddable.">
 <meta property="og:image" content="https://mununu.dev/assets/og-image.png">
 <meta name="twitter:image" content="https://mununu.dev/assets/og-image.png">
 <meta name="theme-color" content="#F7F6F2" media="(prefers-color-scheme: light)">
@@ -27,13 +27,13 @@
 /* Spanish page dictionary (chrome strings live in site.js SHARED_ES). */
 window.MununuEs = {
   "hero.eyebrow": "Verifica RTL generado por IA. Verificación de Verilog de LLM.",
-  "hero.lead": "La IA ya puede escribir Verilog, pero se equivoca en la lógica de control difícil: los bloqueos y las carreras que pasan todas las pruebas y luego cuelgan el chip. Mununu es el verificador al que llama tu bucle de IA para atraparlos, y puede construir esa lógica de control correctamente desde el principio.",
+  "hero.lead": "La IA ya puede escribir Verilog, pero se equivoca en la lógica de control difícil: los bloqueos y las carreras que pasan todas las pruebas y luego cuelgan el chip. Mununu es el verificador al que llama tu bucle de IA para atraparlos.",
   "s2.lead": "Los LLM manejan bien las partes fáciles y repetitivas de un chip. Donde fallan es en la lógica de coordinación — y esos errores son justo del tipo que ninguna cantidad de pruebas puede descartar.",
-  "s3.lead": "Deja que la IA haga lo que se le da bien, y que Mununu se encargue de lo que no: la IA escribe el grueso del diseño, Mununu construye el núcleo de control y verifica el conjunto.",
-  "s4.lead": "Se integra en un bucle automatizado: la IA propone un diseño, Mununu sintetiza el núcleo de control y verifica el resultado, y ante un fallo devuelve una corrección legible por máquina sobre la que el modelo puede actuar.",
+  "s3.lead": "Deja que la IA haga lo que hace bien, y que Mununu compruebe el resultado: la IA escribe el diseño, Mununu verifica el conjunto. Donde el núcleo de control es el punto débil, Mununu también puede sintetizarlo.",
+  "s4.lead": "Se integra en un bucle automatizado: la IA propone un diseño, Mununu verifica el resultado y, si falla, devuelve una corrección legible por máquina sobre la que el modelo puede actuar. Opcionalmente, Mununu sintetiza el núcleo de control.",
   "s6.lead": "También lo ejecutamos contra un benchmark público de aserciones escritas por LLM sobre RTL real.",
-  "hero.h1": "Verifica RTL generado por IA y sintetiza la lógica de control que la IA hace mal",
-  "hero.sub": "No puedes muestrear tu camino hasta la exclusión mutua, y no puedes hacer pruebas unitarias de una propiedad de vivacidad. Mununu es el oráculo embebible para el bucle generar-verificar-corregir: sintetiza el núcleo de control correcto por construcción, y verifica el sistema completo que tu modelo ensambló — de extremo a extremo.",
+  "hero.h1": "Verifica el RTL generado por IA antes de despacharlo",
+  "hero.sub": "No puedes muestrear tu camino hasta la exclusión mutua, y no puedes hacer pruebas unitarias de una propiedad de vivacidad. Mununu es el oráculo embebible para el bucle generar-verificar-corregir: verifica el sistema completo que ensambló tu modelo, de extremo a extremo. Como capacidad secundaria también puede sintetizar un núcleo de control correcto por construcción.",
   "hero.cta1": "Agendar una llamada de integración",
   "hero.cta2": "Ver el bucle",
   "hero.cap": "agentic_rtl_loop · síntesis GR(1) + verificación del sistema completo",
@@ -48,8 +48,8 @@ window.MununuEs = {
   "s3.t1": "el LLM",
   "s3.c1h": "Escribe la ruta de datos",
   "s3.c1p": "En lo que es bueno: estructura, aritmética, fontanería, el grueso del RTL — y la especificación que pretende cumplir.",
-  "s3.t2": "mununu · sintetizar",
-  "s3.c2h": "Construye el núcleo de control",
+  "s3.t2": "mununu · sintetizar (opcional)",
+  "s3.c2h": "Puede sintetizar el núcleo de control",
   "s3.c2p": "Correcto por construcción: una estrategia ganadora que <em>estructuralmente no puede</em> violar la exclusión mutua ni la equidad. Sintetizada — no generada y luego comprobada.",
   "s3.t3": "mununu · verificar",
   "s3.c3h": "Verifica el sistema completo",
@@ -103,7 +103,7 @@ window.MununuEs = {
       "operatingSystem": "Linux, macOS",
       "url": "https://mununu.dev/ai-generated-rtl/",
       "softwareVersion": "Alpha",
-      "description": "An embeddable verification-and-synthesis oracle for AI-generated RTL: synthesizes correct-by-construction control kernels and verifies whole systems, returning structured JSON counterexamples for LLM fix loops."
+      "description": "An embeddable verification oracle for AI-generated RTL: verifies whole systems, with control-kernel synthesis as a secondary capability, returning structured JSON counterexamples for LLM fix loops."
     },
     {
       "@type": "Service",
@@ -179,9 +179,9 @@ window.MununuEs = {
     <div class="wrap hero-grid">
       <div class="hero-lede">
         <p class="eyebrow" data-i18n="hero.eyebrow">Verify AI-generated RTL · LLM Verilog verification</p>
-        <h1 data-i18n="hero.h1">Verify AI-generated RTL, and synthesize the control logic it gets wrong</h1>
-        <p class="sub" data-i18n="hero.lead">AI can now write Verilog, but it gets the tricky control logic wrong: the deadlocks and races that pass every test and then hang the chip. Mununu is the checker your AI loop calls to catch them, and it can build that control logic correctly in the first place.</p>
-            <p data-i18n="hero.sub">You can’t sample your way to mutual exclusion, and you can’t unit-test a liveness property. Mununu is the embeddable oracle for the generate-verify-fix loop: it synthesizes the control kernel correct-by-construction, and verifies the whole system your model assembled — end to end.</p>
+        <h1 data-i18n="hero.h1">Verify AI-generated RTL before it ships</h1>
+        <p class="sub" data-i18n="hero.lead">AI can now write Verilog, but it gets the tricky control logic wrong: the deadlocks and races that pass every test and then hang the chip. Mununu is the checker your AI loop calls to catch them.</p>
+            <p data-i18n="hero.sub">You can’t sample your way to mutual exclusion, and you can’t unit-test a liveness property. Mununu is the embeddable oracle for the generate-verify-fix loop: it verifies the whole system your model assembled, end to end. As a secondary capability it can also synthesize a control kernel that is correct by construction.</p>
         <div class="cta-row">
           <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta1">Book an integration call</a>
           <a class="btn btn-secondary" href="#loop" data-i18n="hero.cta2">See the loop</a>
@@ -227,7 +227,7 @@ window.MununuEs = {
   <section>
     <div class="wrap">
       <h2 data-i18n="s3.h">The division of labor</h2>
-      <p class="lead" data-i18n="s3.lead">Let the AI do what it’s good at, and let Mununu own the part it isn’t: the AI writes the bulk of the design, Mununu builds the control core and checks the whole thing.</p>
+      <p class="lead" data-i18n="s3.lead">Let the AI do what it’s good at, and let Mununu check the result: the AI writes the design, Mununu verifies the whole thing. Where the control core is the weak point, Mununu can also synthesize it.</p>
       <div class="card-grid">
         <div class="card">
           <span class="mono-tag" data-i18n="s3.t1">the LLM</span>
@@ -235,8 +235,8 @@ window.MununuEs = {
           <p data-i18n="s3.c1p">What it’s good at: structure, arithmetic, plumbing, the bulk of the RTL — and the spec it means to meet.</p>
         </div>
         <div class="card">
-          <span class="mono-tag" data-i18n="s3.t2">mununu · synthesize</span>
-          <h3 data-i18n="s3.c2h">Builds the control kernel</h3>
+          <span class="mono-tag" data-i18n="s3.t2">mununu · synthesize (optional)</span>
+          <h3 data-i18n="s3.c2h">Can synthesize the control kernel</h3>
           <p data-i18n="s3.c2p">Correct-by-construction: a winning strategy that <em>structurally cannot</em> violate mutex or fairness. Synthesized — not generated, then checked.</p>
         </div>
         <div class="card">
@@ -254,7 +254,7 @@ window.MununuEs = {
     <div class="wrap">
       <p class="eyebrow" data-i18n="s4.eye">The workflow</p>
       <h2 data-i18n="s4.h">The generate-verify-fix loop</h2>
-      <p class="lead" data-i18n="s4.lead">It slots into an automated loop: the AI proposes a design, Mununu synthesizes the control core and verifies the result, and on failure it hands back a machine-readable fix the model can act on.</p>
+      <p class="lead" data-i18n="s4.lead">It slots into an automated loop: the AI proposes a design, Mununu verifies the result, and on failure it hands back a machine-readable fix the model can act on. Optionally, Mununu synthesizes the control core.</p>
       <div class="loop-diagram" role="img" aria-label="Diagram of the generate-verify-fix loop: an English requirement goes to the LLM, which produces the datapath and a spec; Mununu synthesizes the control kernel; the parts are assembled; Mununu verifies the whole system; on failure a structured JSON counterexample and lasso trace feed back into the LLM's fix loop.">
         <svg viewBox="0 0 940 300" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
           <style>
