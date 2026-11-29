@@ -14,6 +14,13 @@
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="Verify AI-Generated RTL — the Embeddable Oracle | Mununu">
 <meta name="twitter:description" content="AI writes the RTL; Mununu synthesizes the control kernel and verifies the whole system. Per-run, embeddable.">
+<meta property="og:image" content="https://mununu.dev/assets/og-image.png">
+<meta name="twitter:image" content="https://mununu.dev/assets/og-image.png">
+<meta name="theme-color" content="#F7F6F2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0E1116" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" type="image/png" sizes="192x192" href="../assets/favicon-192.png">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
 <link rel="stylesheet" href="../assets/site.css">
 <script src="../assets/site.js" defer></script>
 <script>
@@ -28,7 +35,7 @@ window.MununuEs = {
   "s6.lead": "No solo lo probamos con nuestros propios ejemplos — lo ejecutamos contra un benchmark público de aserciones reales escritas por LLM sobre chips reales.",
   "hero.h1": "La IA escribe el RTL. Nosotros lo verificamos — y sintetizamos lo que hace mal.",
   "hero.sub": "No puedes muestrear tu camino hasta la exclusión mutua, y no puedes hacer pruebas unitarias de una propiedad de vivacidad. Mununu es el oráculo embebible para el bucle generar-verificar-corregir: sintetiza el núcleo de control correcto por construcción, y verifica el sistema completo que tu modelo ensambló — de extremo a extremo.",
-  "hero.cta1": "Embebe el oráculo — reserva una llamada de integración",
+  "hero.cta1": "Agendar una llamada de integración",
   "hero.cta2": "Ver el bucle",
   "hero.cap": "agentic_rtl_loop · síntesis GR(1) + verificación del sistema completo",
   "hero.note": "Demostrado por el oráculo, con un control negativo que lo mantiene honesto: la variante deliberadamente rota se detecta — así que cuando dice HOLDS, eso significa algo.",
@@ -85,7 +92,8 @@ window.MununuEs = {
 
   "cta.h": "Pon el oráculo dentro de tu bucle.",
   "cta.p": 'Una llamada de integración: cableamos la API en tu pipeline de generar-verificar-corregir, contra tus propios diseños. <span class="badge-alpha">ALPHA</span>',
-  "cta.eval": "Embebe el oráculo — reserva una llamada de integración"
+  "cta.eval": "Escríbenos para integrar el oráculo",
+  "cta.book": "Agendar una llamada de integración con el fundador"
 };
 </script>
 <script type="application/ld+json">
@@ -147,18 +155,19 @@ window.MununuEs = {
 
 <header class="site-header">
   <div class="wrap">
-    <a class="wordmark" href="../">mununu<span class="tld">.</span></a>
+    <a class="wordmark" href="../"><img class="logo-mark" src="../assets/logo.png" alt="" width="36" height="36"><span>mununu</span></a>
     <nav class="site-nav" aria-label="Primary">
       <ul>
         <li><a href="../ai-generated-rtl/" aria-current="page" data-i18n="nav.airtl">AI-Generated RTL</a></li>
         <li><a href="../defense/" data-i18n="nav.defense">Defense</a></li>
         <li><a href="../aerospace/" data-i18n="nav.aerospace">Aerospace</a></li>
-        <li><a href="https://github.com/Mumunu-team/mununu" data-i18n="nav.docs">Docs</a></li>
-        <li><a href="https://marianocerrutti.substack.com/" data-i18n="nav.blog">Blog</a></li>
-        <li><a href="https://www.youtube.com/watch?v=GMREqm-CXHw&amp;list=PL8lIyan4cdjWOUZy32IKu4Yc3Ivi1_YLZ" rel="noopener" data-i18n="nav.videos">Videos</a></li>
-        <li><a href="mailto:mariano@mununu.dev?subject=Integration%20call" data-i18n="nav.contact">Contact</a></li>
+        <li class="nav-minor"><a href="https://github.com/Mumunu-team/mununu" data-i18n="nav.docs">Docs</a></li>
+        <li class="nav-minor"><a href="https://marianocerrutti.substack.com/" data-i18n="nav.blog">Blog</a></li>
+        <li class="nav-minor"><a href="https://www.youtube.com/watch?v=GMREqm-CXHw&amp;list=PL8lIyan4cdjWOUZy32IKu4Yc3Ivi1_YLZ" rel="noopener" data-i18n="nav.videos">Videos</a></li>
+        <li class="nav-minor"><a href="#contact" data-i18n="nav.contact">Contact</a></li>
       </ul>
     </nav>
+    <a class="nav-book" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="nav.book">Book a call</a>
     <div class="lang-toggle" role="group" aria-label="Language / Idioma">
       <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
       <button type="button" class="lang-btn" data-lang="es" aria-pressed="false">ES</button>
@@ -183,9 +192,10 @@ window.MununuEs = {
           </div>
         </details>
         <div class="cta-row">
-          <a class="btn btn-primary" href="mailto:mariano@mununu.dev?subject=Integration%20call%20—%20embed%20the%20oracle" data-i18n="hero.cta1">Embed the oracle — book an integration call</a>
+          <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta1">Book an integration call</a>
           <a class="btn btn-secondary" href="#loop" data-i18n="hero.cta2">See the loop</a>
         </div>
+        <p class="cta-note"><span data-i18n="cta.or">Or write to</span> <a href="mailto:mariano@mununu.dev" class="email">mariano@mununu.dev</a></p>
       </div>
       <figure class="verdict" aria-label="Verdicts from the agentic RTL loop demonstration">
         <figcaption data-i18n="hero.cap">agentic_rtl_loop · GR(1) synthesis + whole-system verify</figcaption>
@@ -234,17 +244,17 @@ window.MununuEs = {
       <h2 data-i18n="s3.h">The division of labor</h2>
       <p class="lead" data-i18n="s3.lead">Let the AI do what it’s good at, and let Mununu own the part it isn’t: the AI writes the bulk of the design, Mununu builds the control core and checks the whole thing.</p>
       <div class="card-grid">
-        <div class="card reveal">
+        <div class="card">
           <span class="mono-tag" data-i18n="s3.t1">the LLM</span>
           <h3 data-i18n="s3.c1h">Writes the datapath</h3>
           <p data-i18n="s3.c1p">What it’s good at: structure, arithmetic, plumbing, the bulk of the RTL — and the spec it means to meet.</p>
         </div>
-        <div class="card reveal">
+        <div class="card">
           <span class="mono-tag" data-i18n="s3.t2">mununu · synthesize</span>
           <h3 data-i18n="s3.c2h">Builds the control kernel</h3>
           <p data-i18n="s3.c2p">Correct-by-construction: a winning strategy that <em>structurally cannot</em> violate mutex or fairness. Synthesized — not generated, then checked.</p>
         </div>
-        <div class="card reveal">
+        <div class="card">
           <span class="mono-tag" data-i18n="s3.t3">mununu · verify</span>
           <h3 data-i18n="s3.c3h">Verifies the whole system</h3>
           <p data-i18n="s3.c3p">The integrated design — datapath plus kernel — is verified end to end, discharging the very assumptions the kernel was synthesized under.</p>
@@ -335,6 +345,7 @@ window.MununuEs = {
           <p data-i18n="s5.p2">Mununu is priced per run and made to embed: a Rust binary, a CLI, and a served HTTP API you call as one step in your loop, self-hosted or hosted. It takes the slot the incumbents structurally can’t — a complement to them, not a replacement. Industrial engines own scale; Mununu owns the branching-time, synthesis, and embeddable region of the map.</p>
         </div>
       </details>
+      <p class="next-step"><a href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="inline.book.airtl">Want this inside your pipeline? Book an integration call</a></p>
     </div>
   </section>
 
@@ -399,15 +410,15 @@ window.MununuEs = {
   </section>
 
   <!-- 8 · CTA band -->
-  <section class="cta-band">
+  <section class="cta-band" id="contact">
     <div class="wrap">
       <h2 data-i18n="cta.h">Put the oracle inside your loop.</h2>
       <p data-i18n="cta.p">One integration call: we’ll wire the API into your generate-verify-fix pipeline, against your own designs. <span class="badge-alpha">ALPHA</span></p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="mailto:mariano@mununu.dev?subject=Integration%20call%20—%20embed%20the%20oracle&body=Name%3A%0AOrg%3A%0AWhat%20are%20you%20verifying%3F%20" data-i18n="cta.eval">Embed the oracle — book an integration call</a>
-        <a class="btn btn-secondary" href="https://github.com/Mumunu-team/mununu" data-i18n="cta.readdocs">Read the docs</a>
-        <a class="btn btn-secondary" href="https://github.com/Mumunu-team/mununu">GitHub</a>
+        <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="cta.book">Book an integration call with the founder</a>
+        <a class="btn btn-secondary" href="mailto:mariano@mununu.dev?subject=Integration%20call%20%E2%80%94%20embed%20the%20oracle&amp;body=Name%3A%0AOrg%3A%0AWhat%20are%20you%20verifying%3F%20" data-i18n="cta.eval">Email us about embedding the oracle</a>
       </div>
+      <p class="cta-note"><span data-i18n="cta.blocked">Calendar blocked on your network? Write to</span> <span class="email">mariano@mununu.dev</span> <button type="button" class="copy-email" data-email="mariano@mununu.dev" data-i18n="cta.copy">Copy</button></p>
     </div>
   </section>
 
@@ -415,7 +426,7 @@ window.MununuEs = {
 
 <footer class="site-footer">
   <div class="wrap">
-    <p><a class="wordmark" href="../">mununu<span class="tld">.</span></a> <span class="badge-alpha">ALPHA</span> <span data-i18n="footer.honest">— early software, honest verdicts.</span></p>
+    <p><a class="wordmark" href="../"><img class="logo-mark" src="../assets/logo.png" alt="" width="36" height="36"><span>mununu</span></a> <span class="badge-alpha">ALPHA</span> <span data-i18n="footer.honest">— early software, honest verdicts.</span></p>
     <p data-i18n="footer.soundness">Core soundness machine-checked in Lean 4 and Isabelle/HOL.</p>
     <p class="footer-inception">
       <a href="https://www.nvidia.com/en-us/startups/" rel="noopener"><img src="../assets/nvidia-inception-program-badge.svg" alt="NVIDIA Inception Program member badge" width="500" height="216" loading="lazy"></a>
@@ -429,7 +440,8 @@ window.MununuEs = {
       <li><a href="../ai-generated-rtl/" data-i18n="nav.airtl">AI-Generated RTL</a></li>
       <li><a href="../defense/" data-i18n="nav.defense">Defense</a></li>
       <li><a href="../aerospace/" data-i18n="nav.aerospace">Aerospace</a></li>
-      <li><a href="mailto:mariano@mununu.dev" data-i18n="nav.contact">Contact</a></li>
+      <li><a href="#contact" data-i18n="nav.contact">Contact</a></li>
+      <li><a href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="nav.book">Book a call</a></li>
     </ul>
     <p data-i18n="footer.copyright">© 2026 Mununu. All rights reserved.</p>
   </div>

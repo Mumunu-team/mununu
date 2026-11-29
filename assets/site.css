@@ -1,13 +1,14 @@
 /* ==========================================================================
    Mununu — "Formal Instrument Panel" design system
-   Light + dark, WCAG-AA. Verdict colors carry semantics; one restrained accent.
+   Light + dark, WCAG-AA. Verdict colors carry semantics.
+   Brand red (the logo) is a fill, never text. Red text is a verdict.
    ========================================================================== */
 
 :root {
-  /* Verdict semantics (fixed across themes) */
+  /* Verdict semantics (the dark theme lifts them for contrast) */
   --proved:  #0E7C66;   /* teal-green  — sound, unbounded   */
-  --bounded: #B7791F;   /* amber       — BMC depth-limited  */
-  --alarm:   #B4232A;   /* red         — violation / alarm  */
+  --bounded: #8A5A0B;   /* amber       — BMC depth-limited  */
+  --alarm:   #A8320F;   /* vermilion   — violation / alarm; 15 degrees off the brand hue */
   --demo-ink:#5A6472;   /* neutral     — constructed demo   */
 
   /* Light theme */
@@ -17,15 +18,19 @@
   --ink-2:     #454C56;
   --ink-3:     #5A6472;
   --line:      #D9D6CE;
-  --accent:    #2E4E68;      /* restrained slate-blue: links, primary CTA */
-  --accent-ink:#FFFFFF;
+  --brand:     #D4141C;      /* the logo red. FILL ONLY: mark, primary CTA, featured rule */
+  --brand-hover:#BD1118;
+  --brand-ink: #FFFFFF;
+  --accent:    #191C21;      /* links and outlines are ink */
+  --accent-ink:#F7F6F2;
+  --focus:     #191C21;
   --panel:     #10151C;      /* deep slate — verdict blocks, hero */
   --panel-ink: #E9ECEF;
   --panel-dim: #9AA4B0;
   --panel-line:#2A3340;
   --proved-bg: #E4F2EE;
   --bounded-bg:#F6ECDA;
-  --alarm-bg:  #F7E3E4;
+  --alarm-bg:  #FBE6DE;
   --demo-bg:   #ECEEF1;
 
   --sans: "IBM Plex Sans", "Inter", ui-sans-serif, system-ui, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -38,21 +43,26 @@
 }
 
 [data-theme="dark"] {
+  --proved:  #5BD0B4;
+  --bounded: #E4B45E;
+  --alarm:   #FF8A6B;
+  --demo-ink:#AEB8C4;
   --bg:        #0E1116;
   --bg-raise:  #151A21;
   --ink:       #E8EAED;
   --ink-2:     #B6BEC8;
   --ink-3:     #8B95A1;
   --line:      #2A313B;
-  --accent:    #8FB4D4;
+  --accent:    #E8EAED;
   --accent-ink:#0E1116;
+  --focus:     #E8EAED;
   --panel:     #0A0E13;
   --panel-ink: #E9ECEF;
   --panel-dim: #9AA4B0;
   --panel-line:#242D39;
   --proved-bg: #10352E;
   --bounded-bg:#3A2D12;
-  --alarm-bg:  #3C1518;
+  --alarm-bg:  #3D1A10;
   --demo-bg:   #232A33;
   color-scheme: dark;
 }
@@ -60,7 +70,10 @@
 [data-theme="dark"] .chip--bounded { color:#E4B45E; border-color:#77571F; }
 [data-theme="dark"] .chip--demo    { color:#AEB8C4; border-color:#4A5563; }
 [data-theme="dark"] .result.holds    { color:#5BD0B4; }
-[data-theme="dark"] .result.violated { color:#F08A90; }
+[data-theme="dark"] .result.violated,
+[data-theme="dark"] .result.sat      { color:#FF8A6B; }
+[data-theme="dark"] .cta-band { background: var(--bg-raise); }
+.hero, .cta-band, .verdict { --focus: #FFFFFF; }   /* dark surfaces in either theme */
 [data-theme="dark"] .result.bot      { color:#AEB8C4; }
 [data-theme="dark"] .badge-alpha { background:#3A2D12; color:#E4B45E; border-color:#77571F; }
 
@@ -89,18 +102,18 @@ h2 { font-size: clamp(1.35rem, 2.6vw, 1.85rem); font-weight: 640; }
 h3 { font-size: 1.12rem; font-weight: 640; }
 p, ul, ol { max-width: var(--measure); }
 p  { margin: 0 0 1em; }
-a  { color: var(--accent); text-underline-offset: 2px; }
-a:hover { text-decoration-thickness: 2px; }
+a  { color: var(--ink); text-decoration-color: var(--ink-3); text-underline-offset: 2px; }
+a:hover { text-decoration-color: var(--brand); text-decoration-thickness: 2px; }
 code, pre { font-family: var(--mono); }
 p code, li code {
   font-size: 0.92em; background: var(--demo-bg);
   padding: 0.08em 0.35em; border-radius: 4px; white-space: nowrap;
 }
-:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; border-radius: 2px; }
 
 .skip-link {
   position: absolute; left: -999px; top: 0;
-  background: var(--accent); color: var(--accent-ink);
+  background: var(--ink); color: var(--bg);
   padding: 0.6rem 1rem; z-index: 100; border-radius: 0 0 var(--radius) 0;
 }
 .skip-link:focus { left: 0; }
@@ -125,10 +138,19 @@ section + section { border-top: 1px solid var(--line); }
   min-height: 3.6rem; flex-wrap: wrap; padding-block: 0.4rem;
 }
 .wordmark {
-  font-family: var(--mono); font-weight: 700; font-size: 1.05rem;
-  letter-spacing: 0.02em; color: var(--ink); text-decoration: none;
+  display: inline-flex; align-items: center; gap: 0.55rem;
+  font-family: var(--sans); font-weight: 700; font-size: 1.15rem;
+  letter-spacing: -0.01em; color: var(--ink); text-decoration: none;
 }
-.wordmark .tld { color: var(--proved); }
+.wordmark .logo-mark { display: block; width: 2.25rem; height: 2.25rem; }
+.site-footer .wordmark { vertical-align: middle; margin-right: 0.4rem; }
+/* One red button per viewport: the header's booking link is an ink outline. */
+.nav-book {
+  color: var(--ink); background: transparent; border: 1.5px solid var(--ink);
+  font-weight: 600; font-size: 0.95rem; text-decoration: none; white-space: nowrap;
+  padding: 0.28rem 0.8rem; border-radius: var(--radius);
+}
+.nav-book:hover { background: var(--ink); color: var(--bg); }
 .site-nav { margin-left: auto; }
 .site-nav ul { display: flex; gap: 0.2rem 1.1rem; list-style: none; margin: 0; padding: 0; flex-wrap: wrap; }
 .site-nav a {
@@ -137,14 +159,14 @@ section + section { border-top: 1px solid var(--line); }
 .site-nav a:hover, .site-nav a[aria-current="page"] { color: var(--ink); text-decoration: underline; text-underline-offset: 4px; }
 .theme-toggle {
   border: 1px solid var(--line); background: var(--bg-raise); color: var(--ink-2);
-  font: inherit; font-size: 0.85rem; border-radius: 999px;
+  font: inherit; font-size: 0.85rem; border-radius: var(--radius);
   padding: 0.3rem 0.8rem; cursor: pointer;
 }
 .theme-toggle:hover { color: var(--ink); border-color: var(--ink-3); }
 /* Language toggle — a clearly visible EN | ES segmented control. */
 .lang-toggle {
   display: inline-flex; align-items: stretch;
-  border: 1px solid var(--line); border-radius: 999px;
+  border: 1px solid var(--line); border-radius: var(--radius);
   background: var(--bg-raise); overflow: hidden;
 }
 .lang-btn {
@@ -154,7 +176,7 @@ section + section { border-top: 1px solid var(--line); }
 }
 .lang-btn + .lang-btn { border-left: 1px solid var(--line); }
 .lang-btn:hover { color: var(--ink); }
-.lang-btn[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
+.lang-btn[aria-pressed="true"] { background: var(--ink); color: var(--bg); }
 
 /* ---------- Hero ---------- */
 
@@ -206,11 +228,21 @@ section + section { border-top: 1px solid var(--line); }
   display: inline-block; text-decoration: none; font-weight: 600; font-size: 1rem;
   padding: 0.68rem 1.25rem; border-radius: var(--radius); border: 1.5px solid transparent;
 }
-.btn-primary { background: var(--accent); color: var(--accent-ink); }
-.btn-primary:hover { filter: brightness(1.08); }
-.hero .btn-primary { background: #E9ECEF; color: #10151C; }
-.btn-secondary { border-color: currentColor; color: var(--accent); background: transparent; }
-.hero .btn-secondary { color: #C6CDD5; }
+.btn-primary { background: var(--brand); color: var(--brand-ink); }
+.btn-primary:hover { background: var(--brand-hover); }
+.btn-secondary { border-color: currentColor; color: var(--ink); background: transparent; }
+.hero .btn-secondary, .cta-band .btn-secondary { color: #E9ECEF; }
+/* The address as text beside every booking button: a mailto that opens nothing still leaves something to copy. */
+.cta-note { font-size: 0.9rem; margin: 0.8rem 0 0; }
+.hero .cta-note, .cta-band .cta-note { color: #C6CDD5; }
+.cta-note a { color: inherit; }
+.cta-note .email { user-select: all; }
+.copy-email {
+  font: inherit; font-size: 0.8rem; cursor: pointer; margin-left: 0.3rem;
+  color: inherit; background: transparent; border: 1px solid currentColor;
+  border-radius: 3px; padding: 0.05rem 0.45rem;
+}
+.next-step { margin: 1.4rem 0 0; font-weight: 600; }
 .btn-secondary:hover { background: rgba(127,127,127,0.12); }
 
 /* ---------- Verdict block (signature component) ---------- */
@@ -237,9 +269,9 @@ section + section { border-top: 1px solid var(--line); }
 .v-row .engine { color: var(--panel-dim); font-size: 0.76rem; margin-left: auto; }
 .result { font-weight: 700; letter-spacing: 0.03em; }
 .result.holds    { color: #3FB79B; }
-.result.violated { color: #E9737B; }
+.result.violated { color: #FF7A57; }
 .result.bot      { color: #9AA4B0; }
-.result.sat      { color: #E9737B; }
+.result.sat      { color: #FF7A57; }
 
 /* Status chips — evidence tiers */
 .chip {
@@ -278,8 +310,8 @@ section + section { border-top: 1px solid var(--line); }
 .card p:last-child { margin-bottom: 0; }
 .card .mono-tag { font-family: var(--mono); font-size: 0.78rem; color: var(--ink-3); display: block; margin-bottom: 0.5rem; }
 a.card { text-decoration: none; color: inherit; display: block; }
-a.card:hover { border-color: var(--accent); }
-a.card .card-link { color: var(--accent); font-weight: 600; }
+a.card:hover { border-color: var(--ink-3); }
+a.card .card-link { color: var(--ink); font-weight: 600; }
 
 /* ---------- Split (two-column) ---------- */
 
@@ -353,15 +385,8 @@ a.card .card-link { color: var(--accent); font-weight: 600; }
 .badge-alpha {
   display: inline-block; font-family: var(--mono); font-size: 0.72rem; font-weight: 700;
   letter-spacing: 0.09em; color: #7A5511; background: var(--bounded-bg);
-  border: 1px solid #C9A25A; border-radius: 999px; padding: 0.12rem 0.6rem;
+  border: 1px solid #C9A25A; border-radius: 3px; padding: 0.12rem 0.6rem;
   vertical-align: middle;
-}
-
-/* ---------- Subtle reveal (respects reduced motion) ---------- */
-
-@media (prefers-reduced-motion: no-preference) {
-  .reveal { opacity: 0; transform: translateY(10px); transition: opacity 0.5s ease, transform 0.5s ease; }
-  .reveal.in { opacity: 1; transform: none; }
 }
 
 /* ---------- Tables ---------- */
@@ -394,14 +419,19 @@ th { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em; color
 /* ---------- Featured domain card ---------- */
 
 .domain-grid { display: grid; gap: 1.2rem; grid-template-columns: 1fr 1fr; margin-top: 1.6rem; }
-.domain-grid .card--featured { grid-column: 1 / -1; border-color: var(--accent); border-left: 3px solid var(--accent); }
+.domain-grid .card--featured { grid-column: 1 / -1; border-color: var(--line); border-left: 3px solid var(--brand); }
 .card-badge {
   display: inline-block; font-family: var(--mono); font-size: 0.68rem; font-weight: 700;
-  letter-spacing: 0.09em; text-transform: uppercase; color: var(--accent);
-  border: 1px solid var(--accent); border-radius: 999px; padding: 0.1rem 0.55rem; margin-bottom: 0.6rem;
+  letter-spacing: 0.09em; text-transform: uppercase; color: var(--bg); background: var(--ink);
+  border: 1px solid var(--ink); border-radius: 3px; padding: 0.1rem 0.55rem; margin-bottom: 0.6rem;
 }
 
 @media (max-width: 40rem) {
+  /* Phone header in two rows: mark, booking, language; then the three domain links. The rest is in the footer. */
+  .site-header .wrap { gap: 0.3rem 0.6rem; }
+  .site-nav { order: 9; flex-basis: 100%; margin-left: 0; }
+  .site-nav .nav-minor, .theme-toggle { display: none; }
+  .lang-toggle { margin-left: auto; }
   .site-nav ul { gap: 0.1rem 0.8rem; font-size: 0.9rem; }
   .verdict { font-size: 0.78rem; }
   .domain-grid { grid-template-columns: 1fr; }

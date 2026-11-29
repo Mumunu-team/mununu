@@ -1,4 +1,4 @@
-/* Mununu — theme toggle + EN/ES language switch + subtle reveal.
+/* Mununu — theme toggle + EN/ES language switch + copy-address button.
    No tracking, no dependencies. English is the source of truth in the HTML;
    Spanish is applied from a dictionary, and switching back to English restores
    the original markup captured from the page. */
@@ -42,6 +42,13 @@
     "nav.airtl": "RTL generado por IA",
     "nav.docs": "Documentación",
     "nav.contact": "Contacto",
+    "nav.book": "Agendar llamada",
+    "cta.book": "Agendar una llamada con el fundador",
+    "cta.or": "O escribe a",
+    "cta.blocked": "¿Tu red bloquea el calendario? Escribe a",
+    "cta.copy": "Copiar",
+    "inline.book": "¿Quieres esto sobre tu propio bloque? Agenda una llamada",
+    "inline.book.airtl": "¿Lo quieres dentro de tu pipeline? Agenda una llamada de integración",
     "nav.blog": "Blog",
     "nav.videos": "Videos",
     "cta.readdocs": "Leer la documentación",
@@ -111,15 +118,13 @@
     });
   });
 
-  // Subtle scroll reveal; CSS already no-ops under prefers-reduced-motion.
-  if ("IntersectionObserver" in window) {
-    var io = new IntersectionObserver(function (entries) {
-      entries.forEach(function (en) {
-        if (en.isIntersecting) { en.target.classList.add("in"); io.unobserve(en.target); }
-      });
-    }, { rootMargin: "0px 0px -8% 0px" });
-    document.querySelectorAll(".reveal").forEach(function (el) { io.observe(el); });
-  } else {
-    document.querySelectorAll(".reveal").forEach(function (el) { el.classList.add("in"); });
-  }
+  // Copy the contact address; it is also selectable text where the clipboard is unavailable.
+  document.querySelectorAll(".copy-email").forEach(function (b) {
+    b.addEventListener("click", function () {
+      if (!navigator.clipboard) return;
+      navigator.clipboard.writeText(b.getAttribute("data-email")).then(function () {
+        b.textContent = currentLang() === "es" ? "Copiado" : "Copied";
+      }, function () {});
+    });
+  });
 })();

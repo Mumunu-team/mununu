@@ -14,6 +14,13 @@
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="Formal Verification for DO-254 Safety-Critical Hardware | Mununu">
 <meta name="twitter:description" content="Exhaustive, machine-checked-sound proof that safety-critical RTL can never wedge. DO-254-relevant evidence.">
+<meta property="og:image" content="https://mununu.dev/assets/og-image.png">
+<meta name="twitter:image" content="https://mununu.dev/assets/og-image.png">
+<meta name="theme-color" content="#F7F6F2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0E1116" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" type="image/png" sizes="192x192" href="../assets/favicon-192.png">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
 <link rel="stylesheet" href="../assets/site.css">
 <script src="../assets/site.js" defer></script>
 <script>
@@ -28,7 +35,7 @@ window.MununuEs = {
   "s6.lead": "La certificación de seguridad (DO-254) recompensa la evidencia que es exhaustiva, trazable y repetible. La prueba formal tiene justo esa forma — y Mununu es honesta sobre dónde termina su escala hoy.",
   "hero.h1": "Demuestra que nunca puede atascarse.",
   "hero.sub": "Las preguntas críticas para la seguridad que más importan son de tiempo ramificado — sin bloqueo permanente, recuperación elegante desde cualquier estado de fallo. La simulación solo las muestrea; las aserciones ni siquiera pueden formularlas. Mununu las demuestra — de forma exhaustiva, con solidez verificada por máquina — sobre RTL real.",
-  "hero.cta1": "Solicita una evaluación sobre tu FPGA/ASIC",
+  "hero.cta1": "Agendar una llamada sobre tu FPGA/ASIC",
   "hero.cta2": "Verlo sobre RTL real",
   "hero.cap": "OpenTitan · contadores / temporizadores / watchdogs · RTL real",
   "hero.eng": "48 bits · certificados de ranking",
@@ -74,7 +81,7 @@ window.MununuEs = {
 
   "cta.h": "Elige el bloque que nunca debe atascarse.",
   "cta.p": 'Envíanos la FSM o el contador en el corazón de tu caso de seguridad; formalizaremos contigo su recuperabilidad y te devolveremos evidencia reproducible. <span class="badge-alpha">ALPHA</span>',
-  "cta.eval": "Solicitar una evaluación"
+  "cta.eval": "Enviar una solicitud de evaluación por correo"
 };
 </script>
 <script type="application/ld+json">
@@ -105,18 +112,19 @@ window.MununuEs = {
 
 <header class="site-header">
   <div class="wrap">
-    <a class="wordmark" href="../">mununu<span class="tld">.</span></a>
+    <a class="wordmark" href="../"><img class="logo-mark" src="../assets/logo.png" alt="" width="36" height="36"><span>mununu</span></a>
     <nav class="site-nav" aria-label="Primary">
       <ul>
         <li><a href="../ai-generated-rtl/" data-i18n="nav.airtl">AI-Generated RTL</a></li>
         <li><a href="../defense/" data-i18n="nav.defense">Defense</a></li>
         <li><a href="../aerospace/" aria-current="page" data-i18n="nav.aerospace">Aerospace</a></li>
-        <li><a href="https://github.com/Mumunu-team/mununu" data-i18n="nav.docs">Docs</a></li>
-        <li><a href="https://marianocerrutti.substack.com/" data-i18n="nav.blog">Blog</a></li>
-        <li><a href="https://www.youtube.com/watch?v=GMREqm-CXHw&amp;list=PL8lIyan4cdjWOUZy32IKu4Yc3Ivi1_YLZ" rel="noopener" data-i18n="nav.videos">Videos</a></li>
-        <li><a href="mailto:mariano@mununu.dev?subject=Technical%20evaluation" data-i18n="nav.contact">Contact</a></li>
+        <li class="nav-minor"><a href="https://github.com/Mumunu-team/mununu" data-i18n="nav.docs">Docs</a></li>
+        <li class="nav-minor"><a href="https://marianocerrutti.substack.com/" data-i18n="nav.blog">Blog</a></li>
+        <li class="nav-minor"><a href="https://www.youtube.com/watch?v=GMREqm-CXHw&amp;list=PL8lIyan4cdjWOUZy32IKu4Yc3Ivi1_YLZ" rel="noopener" data-i18n="nav.videos">Videos</a></li>
+        <li class="nav-minor"><a href="#contact" data-i18n="nav.contact">Contact</a></li>
       </ul>
     </nav>
+    <a class="nav-book" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="nav.book">Book a call</a>
     <div class="lang-toggle" role="group" aria-label="Language / Idioma">
       <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
       <button type="button" class="lang-btn" data-lang="es" aria-pressed="false">ES</button>
@@ -141,9 +149,10 @@ window.MununuEs = {
           </div>
         </details>
         <div class="cta-row">
-          <a class="btn btn-primary" href="mailto:mariano@mununu.dev?subject=Evaluation%20request%20(FPGA%2FASIC)" data-i18n="hero.cta1">Request an evaluation on your FPGA/ASIC</a>
+          <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta1">Book a call about your FPGA/ASIC</a>
           <a class="btn btn-secondary" href="#recoverability" data-i18n="hero.cta2">See it on real RTL</a>
         </div>
+        <p class="cta-note"><span data-i18n="cta.or">Or write to</span> <a href="mailto:mariano@mununu.dev" class="email">mariano@mununu.dev</a></p>
       </div>
       <figure class="verdict" aria-label="Watchdog recoverability verdict on OpenTitan counter RTL at 48 bits">
         <figcaption data-i18n="hero.cap">OpenTitan · counters / timers / watchdogs · real RTL</figcaption>
@@ -215,6 +224,7 @@ window.MununuEs = {
           <li data-i18n="legend.demo"><span class="chip chip--demo">DEMO</span><span>Constructed example. Illustrates the capability; not a real-chip finding.</span></li>
         </ul>
       </div>
+      <p class="next-step"><a href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="inline.book">Want this run on your own block? Book a call</a></p>
     </div>
   </section>
 
@@ -250,12 +260,12 @@ window.MununuEs = {
         </div>
       </details>
       <div class="card-grid">
-        <div class="card reveal">
+        <div class="card">
           <span class="mono-tag">clock_gating <span class="chip chip--demo">DEMO</span></span>
           <h3 data-i18n="s5.c1h">“Never actuate while unsafe”</h3>
           <p data-i18n="s5.c1p">A synthesized gating controller that structurally cannot enable the clock while the unsafe condition holds — proven by k-induction, with a negative control confirming the checker catches the broken variant.</p>
         </div>
-        <div class="card reveal">
+        <div class="card">
           <span class="mono-tag">door-motor interlock <span class="chip chip--demo">DEMO</span></span>
           <h3 data-i18n="s5.c2h">Elevator door-motor interlock</h3>
           <p data-i18n="s5.c2p">A synthesized door/motor controller in which motion-while-open is unreachable by construction — the textbook interlock, delivered as a strategy rather than a hope.</p>
@@ -284,14 +294,15 @@ window.MununuEs = {
   </section>
 
   <!-- 7 · CTA band -->
-  <section class="cta-band">
+  <section class="cta-band" id="contact">
     <div class="wrap">
       <h2 data-i18n="cta.h">Pick the block that must never wedge.</h2>
       <p data-i18n="cta.p">Send us the FSM or counter at the heart of your safety case; we’ll formalize its recoverability with you and hand back reproducible evidence. <span class="badge-alpha">ALPHA</span></p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="mailto:mariano@mununu.dev?subject=Evaluation%20request%20(FPGA%2FASIC)&body=Name%3A%0AOrg%3A%0AWhat%20are%20you%20verifying%3F%20" data-i18n="cta.eval">Request an evaluation</a>
-        <a class="btn btn-secondary" href="https://github.com/Mumunu-team/mununu" data-i18n="cta.readdocs">Read the docs</a>
+        <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="cta.book">Book a call with the founder</a>
+        <a class="btn btn-secondary" href="mailto:mariano@mununu.dev?subject=Evaluation%20request%20(FPGA%2FASIC)&amp;body=Name%3A%0AOrg%3A%0AWhat%20are%20you%20verifying%3F%20" data-i18n="cta.eval">Email an evaluation request</a>
       </div>
+      <p class="cta-note"><span data-i18n="cta.blocked">Calendar blocked on your network? Write to</span> <span class="email">mariano@mununu.dev</span> <button type="button" class="copy-email" data-email="mariano@mununu.dev" data-i18n="cta.copy">Copy</button></p>
     </div>
   </section>
 
@@ -299,7 +310,7 @@ window.MununuEs = {
 
 <footer class="site-footer">
   <div class="wrap">
-    <p><a class="wordmark" href="../">mununu<span class="tld">.</span></a> <span class="badge-alpha">ALPHA</span> <span data-i18n="footer.honest">— early software, honest verdicts.</span></p>
+    <p><a class="wordmark" href="../"><img class="logo-mark" src="../assets/logo.png" alt="" width="36" height="36"><span>mununu</span></a> <span class="badge-alpha">ALPHA</span> <span data-i18n="footer.honest">— early software, honest verdicts.</span></p>
     <p data-i18n="footer.soundness">Core soundness machine-checked in Lean 4 and Isabelle/HOL.</p>
     <p class="footer-inception">
       <a href="https://www.nvidia.com/en-us/startups/" rel="noopener"><img src="../assets/nvidia-inception-program-badge.svg" alt="NVIDIA Inception Program member badge" width="500" height="216" loading="lazy"></a>
@@ -313,7 +324,8 @@ window.MununuEs = {
       <li><a href="../ai-generated-rtl/" data-i18n="nav.airtl">AI-Generated RTL</a></li>
       <li><a href="../defense/" data-i18n="nav.defense">Defense</a></li>
       <li><a href="../aerospace/" data-i18n="nav.aerospace">Aerospace</a></li>
-      <li><a href="mailto:mariano@mununu.dev" data-i18n="nav.contact">Contact</a></li>
+      <li><a href="#contact" data-i18n="nav.contact">Contact</a></li>
+      <li><a href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="nav.book">Book a call</a></li>
     </ul>
     <p data-i18n="footer.copyright">© 2026 Mununu. All rights reserved.</p>
   </div>

@@ -14,6 +14,13 @@
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="Hardware Security Verification for Root-of-Trust RTL | Mununu">
 <meta name="twitter:description" content="Sound, air-gap-deployable pre-silicon verification of the security properties SVA can't express — shown on real root-of-trust RTL.">
+<meta property="og:image" content="https://mununu.dev/assets/og-image.png">
+<meta name="twitter:image" content="https://mununu.dev/assets/og-image.png">
+<meta name="theme-color" content="#F7F6F2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0E1116" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" type="image/png" sizes="192x192" href="../assets/favicon-192.png">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
 <link rel="stylesheet" href="../assets/site.css">
 <script src="../assets/site.js" defer></script>
 <script>
@@ -29,7 +36,7 @@ window.MununuEs = {
   "s7.lead": "Más allá de comprobar el trabajo de alguien, Mununu puede construir la propia lógica de control de seguridad — de modo que sea correcta por construcción — y devuelve evidencia legible por máquina cuando algo falla.",
   "hero.h1": "Verificamos las propiedades de seguridad que las aserciones no pueden expresar.",
   "hero.sub": "Los programas de microelectrónica confiable giran en torno a una sola pregunta — una vez que una FSM de seguridad ha escalado, ¿puede revertirse alguna vez? Es una pregunta de tiempo ramificado, y Mununu la responde de forma sólida, en tus propias instalaciones, sobre RTL de raíz de confianza real. Cuando no puede saberlo, lo dice — ⊥, nunca un reconfortante y falso «seguro».",
-  "hero.cta1": "Solicitar una evaluación técnica",
+  "hero.cta1": "Agendar una llamada sobre tu FSM de seguridad",
   "hero.cta2": "Verlo sobre RTL real",
   "hero.cap": "OpenTitan · csrng_main_sm · RTL fijado a un commit",
   "hero.note": "Definitivo en ambos sentidos: libera la entrada de escalada y la máquina hace lo correcto — encierra el peligro en su trampa de error y se queda ahí. Mununu también lo demuestra.",
@@ -80,7 +87,7 @@ window.MununuEs = {
 
   "cta.h": "Tráenos una FSM de seguridad.",
   "cta.p": 'Formalizaremos contigo las propiedades de escalada y recuperación y las ejecutaremos sobre tu RTL — en tus instalaciones, si es ahí donde debe quedarse. <span class="badge-alpha">ALPHA</span>',
-  "cta.eval": "Solicitar una evaluación técnica"
+  "cta.eval": "Enviar una solicitud de evaluación por correo"
 };
 </script>
 <script type="application/ld+json">
@@ -111,18 +118,19 @@ window.MununuEs = {
 
 <header class="site-header">
   <div class="wrap">
-    <a class="wordmark" href="../">mununu<span class="tld">.</span></a>
+    <a class="wordmark" href="../"><img class="logo-mark" src="../assets/logo.png" alt="" width="36" height="36"><span>mununu</span></a>
     <nav class="site-nav" aria-label="Primary">
       <ul>
         <li><a href="../ai-generated-rtl/" data-i18n="nav.airtl">AI-Generated RTL</a></li>
         <li><a href="../defense/" aria-current="page" data-i18n="nav.defense">Defense</a></li>
         <li><a href="../aerospace/" data-i18n="nav.aerospace">Aerospace</a></li>
-        <li><a href="https://github.com/Mumunu-team/mununu" data-i18n="nav.docs">Docs</a></li>
-        <li><a href="https://marianocerrutti.substack.com/" data-i18n="nav.blog">Blog</a></li>
-        <li><a href="https://www.youtube.com/watch?v=GMREqm-CXHw&amp;list=PL8lIyan4cdjWOUZy32IKu4Yc3Ivi1_YLZ" rel="noopener" data-i18n="nav.videos">Videos</a></li>
-        <li><a href="mailto:mariano@mununu.dev?subject=Technical%20evaluation" data-i18n="nav.contact">Contact</a></li>
+        <li class="nav-minor"><a href="https://github.com/Mumunu-team/mununu" data-i18n="nav.docs">Docs</a></li>
+        <li class="nav-minor"><a href="https://marianocerrutti.substack.com/" data-i18n="nav.blog">Blog</a></li>
+        <li class="nav-minor"><a href="https://www.youtube.com/watch?v=GMREqm-CXHw&amp;list=PL8lIyan4cdjWOUZy32IKu4Yc3Ivi1_YLZ" rel="noopener" data-i18n="nav.videos">Videos</a></li>
+        <li class="nav-minor"><a href="#contact" data-i18n="nav.contact">Contact</a></li>
       </ul>
     </nav>
+    <a class="nav-book" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="nav.book">Book a call</a>
     <div class="lang-toggle" role="group" aria-label="Language / Idioma">
       <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
       <button type="button" class="lang-btn" data-lang="es" aria-pressed="false">ES</button>
@@ -147,9 +155,10 @@ window.MununuEs = {
           </div>
         </details>
         <div class="cta-row">
-          <a class="btn btn-primary" href="mailto:mariano@mununu.dev?subject=Technical%20evaluation%20request%20(defense)" data-i18n="hero.cta1">Request a technical evaluation</a>
+          <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta1">Book a call about your security FSM</a>
           <a class="btn btn-secondary" href="#rot-silicon" data-i18n="hero.cta2">See it on real RTL</a>
         </div>
+        <p class="cta-note"><span data-i18n="cta.or">Or write to</span> <a href="mailto:mariano@mununu.dev" class="email">mariano@mununu.dev</a></p>
       </div>
       <figure class="verdict" aria-label="Escalation-recoverability verdicts on OpenTitan csrng_main_sm">
         <figcaption data-i18n="hero.cap">OpenTitan · csrng_main_sm · commit-pinned RTL</figcaption>
@@ -255,6 +264,7 @@ window.MununuEs = {
           <li data-i18n="legend.demo"><span class="chip chip--demo">DEMO</span><span>Constructed example. Illustrates the capability; not a real-chip finding.</span></li>
         </ul>
       </div>
+      <p class="next-step"><a href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="inline.book">Want this run on your own block? Book a call</a></p>
     </div>
   </section>
 
@@ -266,22 +276,22 @@ window.MununuEs = {
       <p class="lead" data-i18n="s5.lead">Mununu speaks the same hardware-weakness vocabulary your assurance team already uses — and ships worked bug-and-fix examples for the classes that matter.</p>
       <p data-i18n="s5.p">Assurance programs speak MITRE’s hardware-CWE language. So does Mununu. We ship bug/fix demonstration pairs for real weakness classes — each pair a constructed design in which the weakness is planted, detected, fixed, and re-verified. Every one is tagged <span class="chip chip--demo">DEMO</span>: they demonstrate the property class, they are not findings in fielded silicon.</p>
       <div class="card-grid">
-        <div class="card reveal">
+        <div class="card">
           <span class="mono-tag">CWE-1245 <span class="chip chip--demo">DEMO</span></span>
           <h3 data-i18n="s5.c1h">Improper FSM in hardware logic</h3>
           <p data-i18n="s5.c1p">Illegal-state and dead-state weaknesses in security FSMs — the class behind real advisories such as Intel CVE-2024-21853.</p>
         </div>
-        <div class="card reveal">
+        <div class="card">
           <span class="mono-tag">CWE-1260 <span class="chip chip--demo">DEMO</span></span>
           <h3 data-i18n="s5.c2h">Overlapping protected ranges</h3>
           <p data-i18n="s5.c2p">Protected-memory-range overlap weaknesses, the class exercised in the CVA6 Hack@DAC 2019 designs.</p>
         </div>
-        <div class="card reveal">
+        <div class="card">
           <span class="mono-tag">CWE-1262 <span class="chip chip--demo">DEMO</span></span>
           <h3 data-i18n="s5.c3h">Register-interface access control</h3>
           <p data-i18n="s5.c3p">Improper access control on register interfaces — the class behind advisories such as Intel CVE-2024-24968.</p>
         </div>
-        <div class="card reveal">
+        <div class="card">
           <span class="mono-tag">CVE-2024-54085 pattern <span class="chip chip--demo">DEMO</span></span>
           <h3 data-i18n="s5.c4h">BMC authentication-bypass pattern</h3>
           <p data-i18n="s5.c4p">A hand-authored pattern after the AMI MegaRAC advisory on the CISA KEV list — written from the advisory, not extracted from the product.</p>
@@ -322,14 +332,15 @@ window.MununuEs = {
   </section>
 
   <!-- 8 · CTA band -->
-  <section class="cta-band">
+  <section class="cta-band" id="contact">
     <div class="wrap">
       <h2 data-i18n="cta.h">Bring us a security FSM.</h2>
       <p data-i18n="cta.p">We’ll formalize the escalation and recovery properties with you and run them on your RTL — on your premises, if that’s where it has to stay. <span class="badge-alpha">ALPHA</span></p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="mailto:mariano@mununu.dev?subject=Technical%20evaluation%20request%20(defense)&body=Name%3A%0AOrg%3A%0AWhat%20are%20you%20verifying%3F%20" data-i18n="cta.eval">Request a technical evaluation</a>
-        <a class="btn btn-secondary" href="https://github.com/Mumunu-team/mununu" data-i18n="cta.readdocs">Read the docs</a>
+        <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="cta.book">Book a call with the founder</a>
+        <a class="btn btn-secondary" href="mailto:mariano@mununu.dev?subject=Technical%20evaluation%20request%20(defense)&amp;body=Name%3A%0AOrg%3A%0AWhat%20are%20you%20verifying%3F%20" data-i18n="cta.eval">Email a technical evaluation request</a>
       </div>
+      <p class="cta-note"><span data-i18n="cta.blocked">Calendar blocked on your network? Write to</span> <span class="email">mariano@mununu.dev</span> <button type="button" class="copy-email" data-email="mariano@mununu.dev" data-i18n="cta.copy">Copy</button></p>
     </div>
   </section>
 
@@ -337,7 +348,7 @@ window.MununuEs = {
 
 <footer class="site-footer">
   <div class="wrap">
-    <p><a class="wordmark" href="../">mununu<span class="tld">.</span></a> <span class="badge-alpha">ALPHA</span> <span data-i18n="footer.honest">— early software, honest verdicts.</span></p>
+    <p><a class="wordmark" href="../"><img class="logo-mark" src="../assets/logo.png" alt="" width="36" height="36"><span>mununu</span></a> <span class="badge-alpha">ALPHA</span> <span data-i18n="footer.honest">— early software, honest verdicts.</span></p>
     <p data-i18n="footer.soundness">Core soundness machine-checked in Lean 4 and Isabelle/HOL.</p>
     <p class="footer-inception">
       <a href="https://www.nvidia.com/en-us/startups/" rel="noopener"><img src="../assets/nvidia-inception-program-badge.svg" alt="NVIDIA Inception Program member badge" width="500" height="216" loading="lazy"></a>
@@ -351,7 +362,8 @@ window.MununuEs = {
       <li><a href="../ai-generated-rtl/" data-i18n="nav.airtl">AI-Generated RTL</a></li>
       <li><a href="../defense/" data-i18n="nav.defense">Defense</a></li>
       <li><a href="../aerospace/" data-i18n="nav.aerospace">Aerospace</a></li>
-      <li><a href="mailto:mariano@mununu.dev" data-i18n="nav.contact">Contact</a></li>
+      <li><a href="#contact" data-i18n="nav.contact">Contact</a></li>
+      <li><a href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="nav.book">Book a call</a></li>
     </ul>
     <p data-i18n="footer.copyright">© 2026 Mununu. All rights reserved.</p>
   </div>
