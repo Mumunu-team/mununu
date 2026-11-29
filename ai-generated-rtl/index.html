@@ -27,25 +27,23 @@
 /* Spanish page dictionary (chrome strings live in site.js SHARED_ES). */
 window.MununuEs = {
   "hero.eyebrow": "Verifica RTL generado por IA. Verificación de Verilog de LLM.",
-  "hero.lead": "La IA ya puede escribir Verilog, pero se equivoca en silencio en la lógica de control más difícil — los bloqueos y las condiciones de carrera que pasan todas las pruebas y luego cuelgan el chip. Mununu es el verificador que tu bucle de IA invoca para atraparlos, y puede construir esa lógica de control correctamente desde el principio.",
+  "hero.lead": "La IA ya puede escribir Verilog, pero se equivoca en la lógica de control difícil: los bloqueos y las carreras que pasan todas las pruebas y luego cuelgan el chip. Mununu es el verificador al que llama tu bucle de IA para atraparlos, y puede construir esa lógica de control correctamente desde el principio.",
   "s2.lead": "Los LLM manejan bien las partes fáciles y repetitivas de un chip. Donde fallan es en la lógica de coordinación — y esos errores son justo del tipo que ninguna cantidad de pruebas puede descartar.",
   "s3.lead": "Deja que la IA haga lo que se le da bien, y que Mununu se encargue de lo que no: la IA escribe el grueso del diseño, Mununu construye el núcleo de control y verifica el conjunto.",
   "s4.lead": "Se integra en un bucle automatizado: la IA propone un diseño, Mununu sintetiza el núcleo de control y verifica el resultado, y ante un fallo devuelve una corrección legible por máquina sobre la que el modelo puede actuar.",
-  "s5.lead": "Aquí está la ventaja comercial: las herramientas de verificación industriales no pueden embeberse en un producto por cómo se licencian. Mununu se cobra por ejecución y está hecho para vivir dentro de tu pipeline.",
-  "s6.lead": "No solo lo probamos con nuestros propios ejemplos — lo ejecutamos contra un benchmark público de aserciones reales escritas por LLM sobre chips reales.",
-  "hero.h1": "La IA escribe el RTL. Nosotros lo verificamos — y sintetizamos lo que hace mal.",
+  "s6.lead": "También lo ejecutamos contra un benchmark público de aserciones escritas por LLM sobre RTL real.",
+  "hero.h1": "Verifica RTL generado por IA y sintetiza la lógica de control que la IA hace mal",
   "hero.sub": "No puedes muestrear tu camino hasta la exclusión mutua, y no puedes hacer pruebas unitarias de una propiedad de vivacidad. Mununu es el oráculo embebible para el bucle generar-verificar-corregir: sintetiza el núcleo de control correcto por construcción, y verifica el sistema completo que tu modelo ensambló — de extremo a extremo.",
   "hero.cta1": "Agendar una llamada de integración",
   "hero.cta2": "Ver el bucle",
   "hero.cap": "agentic_rtl_loop · síntesis GR(1) + verificación del sistema completo",
-  "hero.note": "Demostrado por el oráculo, con un control negativo que lo mantiene honesto: la variante deliberadamente rota se detecta — así que cuando dice HOLDS, eso significa algo.",
+  "hero.note": "Incluye un control negativo: la variante rota a propósito se informa como violada.",
 
   "s2.eye": "El modo de fallo",
   "s2.h": "Dónde se rompe el RTL de IA generativa: la lógica de control",
   "s2.p1": "Los LLM son decentes con las rutas de datos — pipelines, aritmética, multiplexado. Donde los diseños generados se deshacen es en el control: arbitraje, handshakes, exclusión mutua, equidad, contrapresión, interbloqueos. La lógica de control es sensible al orden y adversarial — el entorno tiene un movimiento en cada ciclo, y un rincón no cubierto es un cuelgue o una condición de carrera.",
-  "s2.p2": "Ese tipo de error pasa el lint. Pasa un puñado de pruebas dirigidas. Y luego se despacha — porque ninguna muestra finita de trazas puede atestiguar «este bloqueo es inalcanzable» o «todo solicitante acaba siendo atendido». Estudios externos sitúan alrededor del 60% de los diseños de hardware generados por LLM como portadores de debilidades del catálogo de CWE de hardware de MITRE; las clases de control son exactamente donde las comprobaciones basadas en muestreo se quedan ciegas.",
+  "s2.p2": "Ese tipo de error pasa el lint y un puñado de pruebas dirigidas, y luego se despacha, porque ninguna muestra finita de trazas puede atestiguar «este bloqueo es inalcanzable» o «todo solicitante es finalmente atendido». Estudios externos estiman que aproximadamente el 60% de los diseños de hardware generados por LLM presentan debilidades del catálogo hardware-CWE de MITRE; las clases de control son exactamente donde las comprobaciones basadas en muestreo quedan ciegas.",
 
-  "s3.eye": "El marco",
   "s3.h": "La división del trabajo",
   "s3.t1": "el LLM",
   "s3.c1h": "Escribe la ruta de datos",
@@ -56,17 +54,16 @@ window.MununuEs = {
   "s3.t3": "mununu · verificar",
   "s3.c3h": "Verifica el sistema completo",
   "s3.c3p": "El diseño integrado — ruta de datos más núcleo — se verifica de extremo a extremo, descargando las mismas suposiciones bajo las que se sintetizó el núcleo.",
-  "s3.close": "El verificador confirma; no rescata. Sintetiza el núcleo de control en lugar de alucinarlo, y toda una clase de modos de fallo de LLM nunca entra en el diseño en absoluto.",
+  "s3.close": "Si el núcleo de control se sintetiza en lugar de generarse, toda una clase de modos de fallo de los LLM nunca entra en el diseño.",
 
   "s4.eye": "El flujo de trabajo",
   "s4.h": "El bucle generar-verificar-corregir",
   "s4.p1": "Fundamentado en tres demostraciones ejecutables: <code>agentic_rtl_loop</code> (síntesis GR(1) más verificación del sistema completo, demostrada por el oráculo, con un control negativo), <code>handshake_flow</code> (contrapresión) y <code>compute_engine_faulty</code> — el cuelgue que una batería de regresión pasa y Mununu no.",
   "s4.p2": '<span class="chip chip--demo">DEMO</span>&nbsp; Estas demostraciones del bucle son ejemplos construidos: la parte del LLM está simulada — tú traes el modelo — y algunos resultados de vivacidad en el bucle son <span class="chip chip--bounded">BOUNDED</span> en lugar de pruebas no acotadas.',
 
-  "s5.eye": "El punto estructural",
   "s5.h": "Embebible — por ejecución, no por puesto",
-  "s5.p1": "Aquí está la restricción que ninguna hoja de ruta arregla: una licencia formal comercial por puesto no puede vivir dentro de tu producto SaaS o de agente. Cada cliente que tengas necesitaría traer su propia licencia antes de que tu paso de verificación pudiera siquiera ejecutarse. Es el modelo de negocio lo que lo descarta — no el motor.",
-  "s5.p2": "Mununu se cobra por ejecución y está hecho para embeberse: un binario en Rust, una CLI y una API HTTP servida que invocas como un paso de tu bucle, autoalojada o alojada. Ocupa el hueco que los actores establecidos estructuralmente no pueden — un complemento a ellos, no un reemplazo. Los motores industriales dominan la escala; Mununu domina la región del mapa de tiempo ramificado, síntesis y embebibilidad.",
+  "s5.p1": "Las licencias formales comerciales por puesto no pueden embeberse en un producto SaaS o de agentes: cada uno de tus clientes necesitaría su propia licencia antes de que tu paso de verificación pudiera ejecutarse.",
+  "s5.p2": "Mununu se cobra por ejecución y está hecho para embeberse: un binario en Rust, una CLI y una API HTTP servida que llamas como un paso de tu bucle, autoalojado o alojado. Es un complemento de las herramientas establecidas, no un reemplazo. Los motores industriales cubren la escala; Mununu cubre las propiedades de tiempo ramificado, la síntesis y la integración.",
 
   "s6.eye": "Evidencia · artefactos reales de LLM",
   "s6.h": "Probado contra aserciones reales generadas por LLM",
@@ -75,16 +72,15 @@ window.MununuEs = {
   "s6.note": "Mununu como backend abierto y sin licencia para el benchmark AssertLLM2 — salida real del modelo sobre RTL real, distinta de las demos construidas del bucle de arriba.",
   "legend.proved": '<span class="chip chip--proved">PROVED</span><span>Resultado sólido y no acotado sobre la entrada indicada. Los veredictos definitivos se transfieren al sistema real.</span>',
 
-  "s7.eye": "Respuestas directas",
   "s7.h": "Preguntas frecuentes",
   "s7.q1": "¿Puedo embeberlo en mi producto?",
   "s7.a1": "Sí. Mununu se cobra por ejecución, no por puesto, y es autoalojable: un binario en Rust con una CLI y una API HTTP servida que puedes invocar desde tu bucle de SaaS o de agente. Tus clientes no necesitan sus propias licencias para que tu paso de verificación se ejecute.",
   "s7.q2": "¿Reemplaza a JasperGold o VC Formal?",
-  "s7.a2": "No — es un complemento, y puede envolver motores de escala industrial en lugar de superarlos. Esas herramientas dominan la escala; Mununu ocupa una región distinta del mapa: propiedades de tiempo ramificado como <code>AG EF good</code>, síntesis reactiva de controladores y embebibilidad tras una API por ejecución.",
+  "s7.a2": "No. Es un complemento, y puede envolver motores de escala industrial en lugar de superarlos. Esas herramientas cubren la escala; Mununu cubre propiedades de tiempo ramificado como <code>AG EF good</code>, la síntesis reactiva de controladores y la integración tras una API por ejecución.",
   "s7.q3": "¿Cómo maneja las alucinaciones del LLM en la lógica de control?",
-  "s7.a3": "Manteniéndolas fuera de la ruta de control. Mununu sintetiza el núcleo de control correcto por construcción — una estrategia ganadora que estructuralmente no puede violar su especificación — en lugar de comprobar lógica de control alucinada a posteriori. El verificador confirma; no rescata.",
+  "s7.a3": "Manteniéndolas fuera de la ruta de control. Mununu sintetiza el núcleo de control correcto por construcción — una estrategia ganadora que estructuralmente no puede violar su especificación — en lugar de comprobar lógica de control alucinada después del hecho.",
   "s7.q4": "¿Qué no puede hacer todavía?",
-  "s7.a4": "Firma de un SoC completo. La escala honesta es a nivel de bloque y de FSM, con un cono exacto de aproximadamente 40 bits. Por encima de eso, devuelve ⊥ (indecidido) en lugar de adivinar — y es software Alpha. Preferimos abstenernos a farolear.",
+  "s7.a4": "La aprobación de un SoC completo. La escala honesta es a nivel de bloque y de FSM, con un cono exacto de aproximadamente 40 bits. Por encima de eso, devuelve ⊥ (indecidido) en lugar de adivinar — y es software Alpha.",
   "s7.q5": "¿Está incluida la parte del LLM?",
   "s7.a5": "No — tú traes el modelo. Mununu es el oráculo de síntesis y verificación que tu modelo invoca: toma RTL y una especificación, y devuelve veredictos, núcleos de control sintetizados y contraejemplos en JSON estructurado que tu modelo puede consumir.",
   "s7.q6": "¿Es rápido sintetizando?",
@@ -93,7 +89,7 @@ window.MununuEs = {
   "cta.h": "Pon el oráculo dentro de tu bucle.",
   "cta.p": 'Una llamada de integración: cableamos la API en tu pipeline de generar-verificar-corregir, contra tus propios diseños. <span class="badge-alpha">ALPHA</span>',
   "cta.eval": "Escríbenos para integrar el oráculo",
-  "cta.book": "Agendar una llamada de integración con el fundador"
+  "cta.book": "Agendar una llamada de integración de 30 min con el fundador"
 };
 </script>
 <script type="application/ld+json">
@@ -183,14 +179,9 @@ window.MununuEs = {
     <div class="wrap hero-grid">
       <div class="hero-lede">
         <p class="eyebrow" data-i18n="hero.eyebrow">Verify AI-generated RTL · LLM Verilog verification</p>
-        <h1 data-i18n="hero.h1">AI writes the RTL. We verify it — and synthesize what it gets wrong.</h1>
-        <p class="sub" data-i18n="hero.lead">AI can now write Verilog, but it quietly gets the tricky control logic wrong — the deadlocks and races that pass every test and then hang the chip. Mununu is the checker your AI loop calls to catch them, and it can build that control logic correctly in the first place.</p>
-        <details class="tech-detail">
-          <summary data-i18n="tech.more">Technical detail</summary>
-          <div>
+        <h1 data-i18n="hero.h1">Verify AI-generated RTL, and synthesize the control logic it gets wrong</h1>
+        <p class="sub" data-i18n="hero.lead">AI can now write Verilog, but it gets the tricky control logic wrong: the deadlocks and races that pass every test and then hang the chip. Mununu is the checker your AI loop calls to catch them, and it can build that control logic correctly in the first place.</p>
             <p data-i18n="hero.sub">You can’t sample your way to mutual exclusion, and you can’t unit-test a liveness property. Mununu is the embeddable oracle for the generate-verify-fix loop: it synthesizes the control kernel correct-by-construction, and verifies the whole system your model assembled — end to end.</p>
-          </div>
-        </details>
         <div class="cta-row">
           <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta1">Book an integration call</a>
           <a class="btn btn-secondary" href="#loop" data-i18n="hero.cta2">See the loop</a>
@@ -215,7 +206,7 @@ window.MununuEs = {
           <span class="chip chip--demo">DEMO</span>
         </div>
         <div class="v-row" style="border-top:1px solid var(--panel-line); margin-top:0.5rem; padding-top:0.6rem;">
-          <span style="color:var(--panel-dim); font-size:0.76rem;" data-i18n="hero.note">Oracle-proven, with a negative control kept honest: the deliberately broken variant is caught — so when it says HOLDS, that means something.</span>
+          <span style="color:var(--panel-dim); font-size:0.76rem;" data-i18n="hero.note">Includes a negative control: the deliberately broken variant is reported as violated.</span>
         </div>
       </figure>
     </div>
@@ -227,20 +218,14 @@ window.MununuEs = {
       <p class="eyebrow" data-i18n="s2.eye">The failure mode</p>
       <h2 data-i18n="s2.h">Where GenAI RTL breaks: control logic</h2>
       <p class="lead" data-i18n="s2.lead">LLMs handle the easy, repetitive parts of a chip well. Where they slip is the coordination logic — and those bugs are exactly the kind no amount of testing can rule out.</p>
-      <details class="tech-detail">
-        <summary data-i18n="tech.more">Technical detail</summary>
-        <div>
           <p data-i18n="s2.p1">LLMs are respectable at datapaths — pipelines, arithmetic, muxing. Where generated designs come apart is control: arbitration, handshakes, mutual exclusion, fairness, backpressure, interlocks. Control logic is order-sensitive and adversarial — the environment gets a move every cycle, and one missed corner is a hang or a race.</p>
-          <p data-i18n="s2.p2">That kind of bug passes lint. It passes a handful of directed tests. And then it ships — because no finite sample of traces can witness “this deadlock is unreachable” or “every requester is eventually served.” External studies put roughly 60% of LLM-generated hardware designs as carrying weaknesses in MITRE’s hardware-CWE catalog; the control classes are exactly where sampling-based checks go blind.</p>
-        </div>
-      </details>
+          <p data-i18n="s2.p2">That kind of bug passes lint and a handful of directed tests, and then ships, because no finite sample of traces can witness “this deadlock is unreachable” or “every requester is eventually served.” External studies put roughly 60% of LLM-generated hardware designs as carrying weaknesses in MITRE’s hardware-CWE catalog; the control classes are exactly where sampling-based checks go blind.</p>
     </div>
   </section>
 
   <!-- 3 · Division of labor -->
   <section>
     <div class="wrap">
-      <p class="eyebrow" data-i18n="s3.eye">The frame</p>
       <h2 data-i18n="s3.h">The division of labor</h2>
       <p class="lead" data-i18n="s3.lead">Let the AI do what it’s good at, and let Mununu own the part it isn’t: the AI writes the bulk of the design, Mununu builds the control core and checks the whole thing.</p>
       <div class="card-grid">
@@ -260,7 +245,7 @@ window.MununuEs = {
           <p data-i18n="s3.c3p">The integrated design — datapath plus kernel — is verified end to end, discharging the very assumptions the kernel was synthesized under.</p>
         </div>
       </div>
-      <p style="margin-top:1.4rem;" data-i18n="s3.close">The checker confirms; it does not rescue. Synthesize the control kernel instead of hallucinating it, and a whole class of LLM failure modes never enters the design at all.</p>
+      <p style="margin-top:1.4rem;" data-i18n="s3.close">If the control kernel is synthesized, not generated, a whole class of LLM failure modes never enters the design.</p>
     </div>
   </section>
 
@@ -335,16 +320,9 @@ window.MununuEs = {
   <!-- 5 · Embeddable, per run -->
   <section>
     <div class="wrap">
-      <p class="eyebrow" data-i18n="s5.eye">The structural point</p>
       <h2 data-i18n="s5.h">Embeddable — per run, not per seat</h2>
-      <p class="lead" data-i18n="s5.lead">Here’s the commercial edge: the industrial verification tools can’t be embedded in a product because of how they’re licensed. Mununu is priced per run and built to live inside your pipeline.</p>
-      <details class="tech-detail">
-        <summary data-i18n="tech.more">Technical detail</summary>
-        <div>
-          <p data-i18n="s5.p1">Here is the constraint no roadmap fixes: a per-seat commercial formal license cannot live inside your SaaS or agent product. Every customer you have would need to bring their own license before your verify step could even run. The business model rules it out — not the engine.</p>
-          <p data-i18n="s5.p2">Mununu is priced per run and made to embed: a Rust binary, a CLI, and a served HTTP API you call as one step in your loop, self-hosted or hosted. It takes the slot the incumbents structurally can’t — a complement to them, not a replacement. Industrial engines own scale; Mununu owns the branching-time, synthesis, and embeddable region of the map.</p>
-        </div>
-      </details>
+          <p data-i18n="s5.p1">Per-seat commercial formal licences cannot be embedded in a SaaS or agent product: each of your customers would need their own licence before your verify step could run.</p>
+          <p data-i18n="s5.p2">Mununu is priced per run and made to embed: a Rust binary, a CLI, and a served HTTP API you call as one step in your loop, self-hosted or hosted. It is a complement to the incumbents, not a replacement. Industrial engines cover scale; Mununu covers branching-time properties, synthesis and embedding.</p>
       <p class="next-step"><a href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="inline.book.airtl">Want this inside your pipeline? Book an integration call</a></p>
     </div>
   </section>
@@ -354,7 +332,7 @@ window.MununuEs = {
     <div class="wrap">
       <p class="eyebrow" data-i18n="s6.eye">Evidence · real LLM artifacts</p>
       <h2 data-i18n="s6.h">Tested against real LLM-generated assertions</h2>
-      <p class="lead" data-i18n="s6.lead">We didn’t just test this on our own examples — we ran it against a public benchmark of real LLM-written assertions on real chips.</p>
+      <p class="lead" data-i18n="s6.lead">We also ran it against a public benchmark of LLM-written assertions on real RTL.</p>
       <figure class="verdict" aria-label="AssertLLM2 benchmark result">
         <figcaption data-i18n="s6.cap">AssertLLM2 · real LLM-generated SVA on real RTL</figcaption>
         <div class="v-row">
@@ -380,7 +358,6 @@ window.MununuEs = {
   <!-- 7 · FAQ -->
   <section>
     <div class="wrap faq">
-      <p class="eyebrow" data-i18n="s7.eye">Straight answers</p>
       <h2 data-i18n="s7.h">FAQ</h2>
       <details>
         <summary data-i18n="s7.q1">Can I embed it in my product?</summary>
@@ -388,15 +365,15 @@ window.MununuEs = {
       </details>
       <details>
         <summary data-i18n="s7.q2">Does it replace JasperGold or VC Formal?</summary>
-        <div><p data-i18n="s7.a2">No — it’s a complement, and it can wrap industrial-scale engines rather than beat them. Those tools own scale; Mununu occupies a different region of the map: branching-time properties like <code>AG EF good</code>, reactive controller synthesis, and embeddability behind a per-run API.</p></div>
+        <div><p data-i18n="s7.a2">No. It is a complement, and it can wrap industrial-scale engines rather than beat them. Those tools cover scale; Mununu covers branching-time properties like <code>AG EF good</code>, reactive controller synthesis, and embedding behind a per-run API.</p></div>
       </details>
       <details>
         <summary data-i18n="s7.q3">How does it handle LLM hallucinations in the control logic?</summary>
-        <div><p data-i18n="s7.a3">By keeping them out of the control path. Mununu synthesizes the control kernel correct-by-construction — a winning strategy that structurally cannot violate its specification — rather than checking hallucinated control logic after the fact. The checker confirms; it doesn’t rescue.</p></div>
+        <div><p data-i18n="s7.a3">By keeping them out of the control path. Mununu synthesizes the control kernel correct-by-construction — a winning strategy that structurally cannot violate its specification — rather than checking hallucinated control logic after the fact.</p></div>
       </details>
       <details>
         <summary data-i18n="s7.q4">What can’t it do yet?</summary>
-        <div><p data-i18n="s7.a4">Full-SoC sign-off. Honest scale is block and FSM level, with an exact cone of roughly 40 bits. Above that, it returns ⊥ (undecided) rather than guessing — and it’s Alpha software. We’d rather abstain than bluff.</p></div>
+        <div><p data-i18n="s7.a4">Full-SoC sign-off. Honest scale is block and FSM level, with an exact cone of roughly 40 bits. Above that, it returns ⊥ (undecided) rather than guessing — and it’s Alpha software.</p></div>
       </details>
       <details>
         <summary data-i18n="s7.q5">Is the LLM part included?</summary>
@@ -414,8 +391,9 @@ window.MununuEs = {
     <div class="wrap">
       <h2 data-i18n="cta.h">Put the oracle inside your loop.</h2>
       <p data-i18n="cta.p">One integration call: we’ll wire the API into your generate-verify-fix pipeline, against your own designs. <span class="badge-alpha">ALPHA</span></p>
+      <p class="cta-who" data-i18n="cta.who">A 30-minute call with <a href="https://www.linkedin.com/in/mariano-cerrutti-533b1510" target="_blank" rel="noopener noreferrer">Mariano Cerrutti</a>, founder. Bring one block and the property you care about.</p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="cta.book">Book an integration call with the founder</a>
+        <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="cta.book">Book a 30-min integration call with the founder</a>
         <a class="btn btn-secondary" href="mailto:mariano@mununu.dev?subject=Integration%20call%20%E2%80%94%20embed%20the%20oracle&amp;body=Name%3A%0AOrg%3A%0AWhat%20are%20you%20verifying%3F%20" data-i18n="cta.eval">Email us about embedding the oracle</a>
       </div>
       <p class="cta-note"><span data-i18n="cta.blocked">Calendar blocked on your network? Write to</span> <span class="email">mariano@mununu.dev</span> <button type="button" class="copy-email" data-email="mariano@mununu.dev" data-i18n="cta.copy">Copy</button></p>
@@ -426,7 +404,8 @@ window.MununuEs = {
 
 <footer class="site-footer">
   <div class="wrap">
-    <p><a class="wordmark" href="../"><img class="logo-mark" src="../assets/logo.png" alt="" width="36" height="36"><span>mununu</span></a> <span class="badge-alpha">ALPHA</span> <span data-i18n="footer.honest">— early software, honest verdicts.</span></p>
+    <p><a class="wordmark" href="../"><img class="logo-mark" src="../assets/logo.png" alt="" width="36" height="36"><span>mununu</span></a> <span class="badge-alpha">ALPHA</span> <span data-i18n="footer.honest">Alpha software.</span></p>
+    <p data-i18n="footer.who">Founded by <a href="https://www.linkedin.com/in/mariano-cerrutti-533b1510" target="_blank" rel="noopener noreferrer">Mariano Cerrutti</a>, professor at FCEyN, University of Buenos Aires.</p>
     <p data-i18n="footer.soundness">Core soundness machine-checked in Lean 4 and Isabelle/HOL.</p>
     <p class="footer-inception">
       <a href="https://www.nvidia.com/en-us/startups/" rel="noopener"><img src="../assets/nvidia-inception-program-badge.svg" alt="NVIDIA Inception Program member badge" width="500" height="216" loading="lazy"></a>

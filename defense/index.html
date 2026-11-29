@@ -30,25 +30,23 @@ window.MununuEs = {
   "hero.lead": "Para el hardware de defensa, una pregunta lo decide todo: una vez que un chip de seguridad cae en un estado bloqueado, ¿puede un atacante hacer que salga de él? Mununu responde eso de forma sólida, por completo en tus propias máquinas — y admite cuando no puede, en lugar de un falso «seguro».",
   "s2.lead": "Las herramientas que examinan chips seguros asumen la nube y cobran por puesto — un mal encaje para el trabajo clasificado — y peor aún, pueden adivinar en silencio y aun así mostrar una marca verde. Mununu se ejecuta por completo sin conexión y nunca adivina.",
   "s3.lead": "Un chip de seguridad debe hacer dos cosas opuestas a la perfección: recuperarse siempre en uso normal, y no recuperarse nunca una vez atacado. Mununu demuestra ambas — sobre el mismo chip real.",
-  "s4.lead": "Los puntos de prueba de abajo son sobre silicio de raíz de confianza real y de producción — OpenTitan de Google y el Caliptra de la industria — no juguetes de laboratorio.",
+  "s4.lead": "Los resultados de abajo son sobre RTL de raíz de confianza de producción: OpenTitan y Caliptra.",
   "s5.lead": "Mununu habla el mismo vocabulario de debilidades de hardware que tu equipo de aseguramiento ya usa — y entrega ejemplos trabajados de error-y-corrección para las clases que importan.",
   "s6.lead": "Hecho para el enclave: abierto, autoalojado y auditable hasta el byte — sin servidores de licencias, sin llamadas a casa.",
   "s7.lead": "Más allá de comprobar el trabajo de alguien, Mununu puede construir la propia lógica de control de seguridad — de modo que sea correcta por construcción — y devuelve evidencia legible por máquina cuando algo falla.",
   "hero.h1": "Verificamos las propiedades de seguridad que las aserciones no pueden expresar.",
-  "hero.sub": "Los programas de microelectrónica confiable giran en torno a una sola pregunta — una vez que una FSM de seguridad ha escalado, ¿puede revertirse alguna vez? Es una pregunta de tiempo ramificado, y Mununu la responde de forma sólida, en tus propias instalaciones, sobre RTL de raíz de confianza real. Cuando no puede saberlo, lo dice — ⊥, nunca un reconfortante y falso «seguro».",
+  "hero.sub": "Los programas de microelectrónica confiable giran en torno a una sola pregunta: una vez que una FSM de seguridad ha escalado, ¿puede revertirse? Es una pregunta de tiempo ramificado, y Mununu la responde de forma sólida, en tus propias instalaciones, sobre RTL real de raíz de confianza. Cuando no puede decidir, devuelve ⊥ y nunca «seguro».",
   "hero.cta1": "Agendar una llamada sobre tu FSM de seguridad",
   "hero.cta2": "Verlo sobre RTL real",
   "hero.cap": "OpenTitan · csrng_main_sm · RTL fijado a un commit",
   "hero.note": "Definitivo en ambos sentidos: libera la entrada de escalada y la máquina hace lo correcto — encierra el peligro en su trampa de error y se queda ahí. Mununu también lo demuestra.",
 
-  "s2.eye": "El problema",
   "s2.h": "La brecha de aseguramiento",
-  "s2.p1": "Las herramientas formales comerciales se licencian por puesto y se apoyan, cada año más, en la nube — un huésped incómodo en programas clasificados y aislados (air-gapped), donde toda herramienta debe vivir por completo dentro del enclave y responder de sí misma hasta el último byte.",
-  "s2.p2": "Peor que el licenciamiento es la epistemología. En verificación de seguridad, la pesadilla es el falso «pasa» silencioso — una herramienta que aproxima en silencio y luego reporta «seguro» es un riesgo con una marca de verificación verde.",
-  "s2.p3": "Mununu está construida para la postura contraria: <strong>en local</strong>, escrita en Rust, sobre una cadena de herramientas de código abierto, desplegable sin red alguna. Sus veredictos son trivaluados — <strong>Verdadero</strong>, <strong>Falso</strong> o <strong>⊥ (indecidido)</strong> — y cuando la abstracción no puede sostener una respuesta definitiva, se abstiene. Nunca farolea.",
+  "s2.p1": "Las herramientas formales comerciales se licencian por puesto y dependen, cada año más, de la nube, lo que encaja mal en programas clasificados y aislados de la red, donde cada herramienta debe ejecutarse por completo dentro del enclave y ser auditable.",
+  "s2.p2": "El problema mayor es el «pasa» erróneo y silencioso: una herramienta que aproxima y luego informa «seguro» es un riesgo.",
+  "s2.p3": "Mununu está construido para la postura opuesta: <strong>on-prem</strong>, escrito en Rust, sobre una cadena de herramientas de código abierto, desplegable sin red alguna. Sus veredictos son trivaluados — <strong>Verdadero</strong>, <strong>Falso</strong> o <strong>⊥ (indecidido)</strong> — y cuando la abstracción no puede sostener una respuesta definitiva, se abstiene.",
 
-  "s3.eye": "La cuña diferenciadora",
-  "s3.h": "«¿Puede recuperarse — o se enclava en la trampa?»",
+  "s3.h": "Recuperabilidad en operación normal, retención bajo escalamiento",
   "s3.gloss": "Desde cada estado que puede alcanzar, ¿sigue habiendo un camino de vuelta a inactivo?",
   "s3.p1": "Para una máquina de estados de seguridad, la recuperabilidad corta en ambos sentidos. En operación ordinaria, con reset disponible, inactivo debe seguir al alcance — un controlador de seguridad atascado es una denegación de servicio. Pero en el instante en que se dispara la entrada de escalada, el diseño <em>no debe</em> recuperarse: enclavarse en la trampa de error es el sentido mismo de la guarda.",
   "s3.p2": "Ambos sentidos son de tiempo ramificado. Las aserciones de SystemVerilog y los verificadores acotados de modelos LTL no pueden decir «siempre existe un camino de vuelta», así que no pueden confirmar ni la recuperación ni la trampa. Mununu decidió ambos, de manera definitiva, sobre una FSM de seguridad de OpenTitan de producción — el mismo RTL real, dos entornos, dos veredictos sólidos.",
@@ -80,10 +78,9 @@ window.MununuEs = {
   "s6.l3": "<strong>Autoalojable, lista para air-gap.</strong> Se ejecuta por completo en local como CLI o como API HTTP servida dentro de tu enclave. Sin bloqueo por puesto, sin llamadas a casa.",
   "s6.l4": "<strong>Reproducible.</strong> Transcripciones deterministas byte a byte y códigos de salida de CI: la misma entrada produce la misma evidencia, byte a byte.",
 
-  "s7.eye": "Más allá de comprobar",
   "s7.h": "Y sintetiza el núcleo de control",
-  "s7.p1": "Para la secuenciación crítica en seguridad — pasos en lockstep, fases de manejo de claves, escaleras de escalada — Mununu puede sintetizar el controlador correcto por construcción en lugar de calificar uno escrito a mano a posteriori. Lo que vuelve es un núcleo de control que no puede violar su especificación, porque nunca se moldeó capaz de hacerlo.",
-  "s7.p2": "Y cuando una propiedad falla, Mununu devuelve contraejemplos en JSON estructurado — trazas legibles por máquina hechas para el utillaje de triaje, no formas de onda para que un humano las escudriñe.",
+  "s7.p1": "Para la secuenciación crítica para la seguridad — pasos en lockstep, fases de manejo de claves, escaleras de escalamiento — Mununu puede sintetizar el controlador correcto por construcción en lugar de calificar uno escrito a mano después del hecho. Lo que vuelve es un núcleo de control que satisface su especificación por construcción.",
+  "s7.p2": "Y cuando una propiedad falla, Mununu devuelve contraejemplos JSON estructurados: trazas legibles por máquina para herramientas de triaje.",
 
   "cta.h": "Tráenos una FSM de seguridad.",
   "cta.p": 'Formalizaremos contigo las propiedades de escalada y recuperación y las ejecutaremos sobre tu RTL — en tus instalaciones, si es ahí donde debe quedarse. <span class="badge-alpha">ALPHA</span>',
@@ -148,12 +145,7 @@ window.MununuEs = {
         <p class="eyebrow" data-i18n="hero.eyebrow">Hardware security verification · pre-silicon</p>
         <h1 data-i18n="hero.h1">We verify the security properties assertions cannot express.</h1>
         <p class="sub" data-i18n="hero.lead">For defense hardware, one question decides everything: once a security chip trips into a locked-down state, can an attacker ever coax it back out? Mununu answers that soundly, entirely on your own machines — and admits when it can’t, instead of a false “secure.”</p>
-        <details class="tech-detail">
-          <summary data-i18n="tech.more">Technical detail</summary>
-          <div>
-            <p data-i18n="hero.sub">Trusted-microelectronics programs turn on a single question — once a security FSM has escalated, can it ever be walked back? That is a branching-time question, and Mununu answers it soundly, on your own premises, on real root-of-trust RTL. When it cannot know, it says so — ⊥, never a comforting, false “secure.”</p>
-          </div>
-        </details>
+            <p data-i18n="hero.sub">Trusted-microelectronics programs turn on a single question: once a security FSM has escalated, can it ever be walked back? That is a branching-time question, and Mununu answers it soundly, on your own premises, on real root-of-trust RTL. When it cannot decide, it returns ⊥ and never “secure”.</p>
         <div class="cta-row">
           <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta1">Book a call about your security FSM</a>
           <a class="btn btn-secondary" href="#rot-silicon" data-i18n="hero.cta2">See it on real RTL</a>
@@ -182,41 +174,31 @@ window.MununuEs = {
   <!-- 2 · The assurance gap -->
   <section>
     <div class="wrap">
-      <p class="eyebrow" data-i18n="s2.eye">The problem</p>
       <h2 data-i18n="s2.h">The assurance gap</h2>
       <p class="lead" data-i18n="s2.lead">The tools that vet secure chips assume the cloud and charge per seat — a bad fit for classified work — and worse, they can quietly guess and still show a green checkmark. Mununu runs fully offline and never guesses.</p>
-      <details class="tech-detail">
-        <summary data-i18n="tech.more">Technical detail</summary>
         <div class="split">
         <div>
-          <p data-i18n="s2.p1">Commercial formal tools are licensed by the seat and lean, more each year, on the cloud — an awkward guest in classified and air-gapped programs, where every tool must live wholly inside the enclave and answer for itself down to the byte.</p>
-          <p data-i18n="s2.p2">Worse than the licensing is the epistemics. In security verification the nightmare is the silent wrong “pass” — a tool that quietly approximates, then reports “secure,” is a liability wearing a green checkmark.</p>
+          <p data-i18n="s2.p1">Commercial formal tools are licensed by the seat and lean, more each year, on the cloud, which fits poorly in classified and air-gapped programs, where every tool must run entirely inside the enclave and be auditable.</p>
+          <p data-i18n="s2.p2">The larger problem is the silent wrong “pass”: a tool that approximates and then reports “secure” is a liability.</p>
         </div>
         <div>
-          <p data-i18n="s2.p3">Mununu is built for the opposite stance: <strong>on-prem</strong>, written in Rust, on an open-source toolchain, deployable with no network at all. Its verdicts are three-valued — <strong>True</strong>, <strong>False</strong>, or <strong>⊥ (undecided)</strong> — and when abstraction cannot carry a definite answer, it abstains. It never bluffs.</p>
+          <p data-i18n="s2.p3">Mununu is built for the opposite stance: <strong>on-prem</strong>, written in Rust, on an open-source toolchain, deployable with no network at all. Its verdicts are three-valued — <strong>True</strong>, <strong>False</strong>, or <strong>⊥ (undecided)</strong> — and when abstraction cannot carry a definite answer, it abstains.</p>
         </div>
         </div>
-      </details>
     </div>
   </section>
 
   <!-- 3 · Recoverability as a security property -->
   <section>
     <div class="wrap">
-      <p class="eyebrow" data-i18n="s3.eye">The differentiated wedge</p>
-      <h2 data-i18n="s3.h">“Can it recover — or does it latch into the trap?”</h2>
+      <h2 data-i18n="s3.h">Recoverability in normal operation, latching under escalation</h2>
       <p class="lead" data-i18n="s3.lead">A security chip has to do two opposite things perfectly: always recover under normal use, and never recover once it’s been attacked. Mununu proves both — on the same real chip.</p>
       <div class="formula">
         AG EF idle
         <span class="gloss" data-i18n="s3.gloss">From every reachable state, does a path back to idle still exist?</span>
       </div>
-      <details class="tech-detail">
-        <summary data-i18n="tech.more">Technical detail</summary>
-        <div>
           <p data-i18n="s3.p1">For a security state machine, recoverability cuts both ways. In ordinary operation, with reset available, idle must stay within reach — a wedged security controller is a denial of service. But the instant the escalation input fires, the design <em>must not</em> recover: latching into the error trap is the whole point of the guard.</p>
           <p data-i18n="s3.p2">Both directions are branching-time. SystemVerilog Assertions and LTL bounded model checkers cannot say “a path back always exists,” so they can confirm neither the recovery nor the trap. Mununu decided both, definitively, on a production OpenTitan security FSM — the same real RTL, two environments, two sound verdicts.</p>
-        </div>
-      </details>
     </div>
   </section>
 
@@ -225,7 +207,7 @@ window.MununuEs = {
     <div class="wrap">
       <p class="eyebrow" data-i18n="s4.eye">Evidence</p>
       <h2 data-i18n="s4.h">Demonstrated on real root-of-trust silicon</h2>
-      <p class="lead" data-i18n="s4.lead">The proof points below are on real, production root-of-trust silicon — Google’s OpenTitan and the industry Caliptra — not lab toys.</p>
+      <p class="lead" data-i18n="s4.lead">The results below are on production root-of-trust RTL: OpenTitan and Caliptra.</p>
       <div class="proven-strip">
         <span class="label" data-i18n="s4.label">Property classes shown on</span>
         <span class="subject">OpenTitan</span>
@@ -318,16 +300,10 @@ window.MununuEs = {
   <!-- 7 · Synthesis -->
   <section>
     <div class="wrap">
-      <p class="eyebrow" data-i18n="s7.eye">Beyond checking</p>
       <h2 data-i18n="s7.h">And synthesize the control kernel</h2>
       <p class="lead" data-i18n="s7.lead">Beyond checking someone’s work, Mununu can build the security control logic itself — so it’s correct by construction — and hands back machine-readable evidence when something fails.</p>
-      <details class="tech-detail">
-        <summary data-i18n="tech.more">Technical detail</summary>
-        <div>
-          <p data-i18n="s7.p1">For security-critical sequencing — lockstep steps, key-handling phases, escalation ladders — Mununu can synthesize the controller correct-by-construction instead of grading a hand-written one after the fact. What comes back is a control kernel that cannot violate its specification, because it was never shaped able to.</p>
-          <p data-i18n="s7.p2">And when a property does fail, Mununu hands back structured JSON counterexamples — machine-readable traces made for triage tooling, not waveforms for a human to squint at.</p>
-        </div>
-      </details>
+          <p data-i18n="s7.p1">For security-critical sequencing — lockstep steps, key-handling phases, escalation ladders — Mununu can synthesize the controller correct-by-construction instead of grading a hand-written one after the fact. What comes back is a control kernel that satisfies its specification by construction.</p>
+          <p data-i18n="s7.p2">And when a property does fail, Mununu hands back structured JSON counterexamples: machine-readable traces for triage tooling.</p>
     </div>
   </section>
 
@@ -336,8 +312,9 @@ window.MununuEs = {
     <div class="wrap">
       <h2 data-i18n="cta.h">Bring us a security FSM.</h2>
       <p data-i18n="cta.p">We’ll formalize the escalation and recovery properties with you and run them on your RTL — on your premises, if that’s where it has to stay. <span class="badge-alpha">ALPHA</span></p>
+      <p class="cta-who" data-i18n="cta.who">A 30-minute call with <a href="https://www.linkedin.com/in/mariano-cerrutti-533b1510" target="_blank" rel="noopener noreferrer">Mariano Cerrutti</a>, founder. Bring one block and the property you care about.</p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="cta.book">Book a call with the founder</a>
+        <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="cta.book">Book a 30-min call with the founder</a>
         <a class="btn btn-secondary" href="mailto:mariano@mununu.dev?subject=Technical%20evaluation%20request%20(defense)&amp;body=Name%3A%0AOrg%3A%0AWhat%20are%20you%20verifying%3F%20" data-i18n="cta.eval">Email a technical evaluation request</a>
       </div>
       <p class="cta-note"><span data-i18n="cta.blocked">Calendar blocked on your network? Write to</span> <span class="email">mariano@mununu.dev</span> <button type="button" class="copy-email" data-email="mariano@mununu.dev" data-i18n="cta.copy">Copy</button></p>
@@ -348,7 +325,8 @@ window.MununuEs = {
 
 <footer class="site-footer">
   <div class="wrap">
-    <p><a class="wordmark" href="../"><img class="logo-mark" src="../assets/logo.png" alt="" width="36" height="36"><span>mununu</span></a> <span class="badge-alpha">ALPHA</span> <span data-i18n="footer.honest">— early software, honest verdicts.</span></p>
+    <p><a class="wordmark" href="../"><img class="logo-mark" src="../assets/logo.png" alt="" width="36" height="36"><span>mununu</span></a> <span class="badge-alpha">ALPHA</span> <span data-i18n="footer.honest">Alpha software.</span></p>
+    <p data-i18n="footer.who">Founded by <a href="https://www.linkedin.com/in/mariano-cerrutti-533b1510" target="_blank" rel="noopener noreferrer">Mariano Cerrutti</a>, professor at FCEyN, University of Buenos Aires.</p>
     <p data-i18n="footer.soundness">Core soundness machine-checked in Lean 4 and Isabelle/HOL.</p>
     <p class="footer-inception">
       <a href="https://www.nvidia.com/en-us/startups/" rel="noopener"><img src="../assets/nvidia-inception-program-badge.svg" alt="NVIDIA Inception Program member badge" width="500" height="216" loading="lazy"></a>

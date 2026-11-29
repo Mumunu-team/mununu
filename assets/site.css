@@ -24,7 +24,7 @@
   --accent:    #191C21;      /* links and outlines are ink */
   --accent-ink:#F7F6F2;
   --focus:     #191C21;
-  --panel:     #10151C;      /* deep slate — verdict blocks, hero */
+  --panel:     #10151C;      /* deep slate — verdict blocks, closing band */
   --panel-ink: #E9ECEF;
   --panel-dim: #9AA4B0;
   --panel-line:#2A3340;
@@ -73,7 +73,7 @@
 [data-theme="dark"] .result.violated,
 [data-theme="dark"] .result.sat      { color:#FF8A6B; }
 [data-theme="dark"] .cta-band { background: var(--bg-raise); }
-.hero, .cta-band, .verdict { --focus: #FFFFFF; }   /* dark surfaces in either theme */
+.cta-band, .verdict { --focus: #FFFFFF; }   /* dark surfaces in either theme */
 [data-theme="dark"] .result.bot      { color:#AEB8C4; }
 [data-theme="dark"] .badge-alpha { background:#3A2D12; color:#E4B45E; border-color:#77571F; }
 
@@ -180,38 +180,11 @@ section + section { border-top: 1px solid var(--line); }
 
 /* ---------- Hero ---------- */
 
-.hero {
-  position: relative;
-  isolation: isolate;
-  color: var(--panel-ink);
-  border-bottom: 1px solid var(--panel-line);
-  padding-block: clamp(3rem, 7vw, 5.5rem);
-}
-/* Photographic backdrop under a darkening veil sized for white-text contrast.
-   The veil is per-page: lighter photos (the white CPU, the turbine) need a
-   heavier veil than the darker ones. The panel colour is the load fallback. */
-.hero::before {
-  content: "";
-  position: absolute; inset: 0; z-index: -1;
-  background:
-    linear-gradient(180deg,
-      rgba(6,9,13, var(--ov-top, 0.80)) 0%,
-      rgba(6,9,13, var(--ov-mid, 0.70)) 48%,
-      rgba(6,9,13, var(--ov-bot, 0.88)) 100%),
-    var(--hero-img, url("hero-home.jpg")) center / cover no-repeat,
-    var(--panel);
-}
-/* Per-domain hero photo + veil tuning. */
-.hero--defense   { --hero-img: url("hero-defense.jpg");   --ov-top: 0.84; --ov-mid: 0.66; --ov-bot: 0.82; }
-.hero--aerospace { --hero-img: url("hero-aerospace.jpg"); --ov-top: 0.80; --ov-mid: 0.70; --ov-bot: 0.86; }
-.hero--airtl     { --hero-img: url("hero-airtl.jpg");     --ov-top: 0.88; --ov-mid: 0.82; --ov-bot: 0.90; }
-.hero .eyebrow { color: var(--panel-dim); }
-.hero h1 {
-  color: #FFFFFF; max-width: 20ch;
-  font-size: clamp(2.1rem, 5vw, 3.4rem);
-  text-shadow: 0 1px 26px rgba(0,0,0,0.38);
-}
-.hero .sub { color: #E2E7ED; font-size: clamp(1.12rem, 1.7vw, 1.28rem); max-width: 60ch; text-shadow: 0 1px 10px rgba(0,0,0,0.65); }
+/* The hero sits on the page ground; the verdict panel is the only dark object above the fold. */
+.hero { border-bottom: 1px solid var(--line); padding-block: clamp(3rem, 7vw, 5.5rem); }
+.hero h1 { max-width: 20ch; font-size: clamp(2.1rem, 5vw, 3.4rem); }
+.hero .sub { color: var(--ink-2); font-size: clamp(1.12rem, 1.7vw, 1.28rem); max-width: 60ch; }
+.hero .sub + p { color: var(--ink-2); max-width: 60ch; }
 /* Single column: the pitch leads and dominates; evidence figure comes after. */
 .hero-grid {
   display: grid; gap: 2.4rem;
@@ -231,10 +204,12 @@ section + section { border-top: 1px solid var(--line); }
 .btn-primary { background: var(--brand); color: var(--brand-ink); }
 .btn-primary:hover { background: var(--brand-hover); }
 .btn-secondary { border-color: currentColor; color: var(--ink); background: transparent; }
-.hero .btn-secondary, .cta-band .btn-secondary { color: #E9ECEF; }
+.cta-band .btn-secondary { color: #E9ECEF; }
 /* The address as text beside every booking button: a mailto that opens nothing still leaves something to copy. */
 .cta-note { font-size: 0.9rem; margin: 0.8rem 0 0; }
-.hero .cta-note, .cta-band .cta-note { color: #C6CDD5; }
+.cta-note { color: var(--ink-2); }
+.cta-band .cta-note, .cta-band .cta-who a { color: #C6CDD5; }
+.cta-band .cta-who { color: #E9ECEF; }
 .cta-note a { color: inherit; }
 .cta-note .email { user-select: all; }
 .copy-email {
@@ -311,7 +286,7 @@ section + section { border-top: 1px solid var(--line); }
 .card .mono-tag { font-family: var(--mono); font-size: 0.78rem; color: var(--ink-3); display: block; margin-bottom: 0.5rem; }
 a.card { text-decoration: none; color: inherit; display: block; }
 a.card:hover { border-color: var(--ink-3); }
-a.card .card-link { color: var(--ink); font-weight: 600; }
+a.card h3 { text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: 3px; }
 
 /* ---------- Split (two-column) ---------- */
 
@@ -398,23 +373,6 @@ th { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em; color
 /* ---------- Two-level reading: approachable lead + technical expander ---------- */
 
 .lead { font-size: 1.14rem; color: var(--ink); max-width: var(--measure); margin: 0 0 0.9rem; }
-.tech-detail { margin: 0 0 1.4rem; max-width: var(--measure); }
-.tech-detail > summary {
-  cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 0.45rem;
-  font-family: var(--mono); font-size: 0.72rem; font-weight: 600; letter-spacing: 0.09em;
-  text-transform: uppercase; color: var(--ink-3); padding: 0.2rem 0;
-}
-.tech-detail > summary::-webkit-details-marker { display: none; }
-.tech-detail > summary::before { content: "+"; font-weight: 700; }
-.tech-detail[open] > summary::before { content: "−"; }
-.tech-detail > summary:hover { color: var(--ink); }
-.tech-detail > div { padding-top: 0.7rem; }
-.tech-detail > div > p:last-child { margin-bottom: 0; }
-/* dark (hero) context */
-.hero .tech-detail { max-width: 46rem; }
-.hero .tech-detail > summary { color: var(--panel-dim); }
-.hero .tech-detail > summary:hover { color: #fff; }
-.hero .tech-detail > div > p { color: #C6CDD5; }
 
 /* ---------- Featured domain card ---------- */
 
