@@ -47,7 +47,7 @@ window.MununuEs = {
 
   "s3.eye": "Evidencia · recuperabilidad",
   "s3.h": "Desde cualquier estado inducido por un fallo, ¿puede recuperarse?",
-  "s3.p": "La clase de recuperabilidad se muestra sobre <strong>RTL real de contadores, temporizadores y watchdogs de OpenTitan</strong> — fuente de silicio de producción fijada a un commit, no un juguete. Los veredictos se zanjan con certificados de ranking — anidados y lexicográficos donde los temporizadores jerárquicos lo exigen — con anchura de 48 bits.",
+  "s3.p": "La clase de recuperabilidad se muestra sobre <strong>RTL real de contadores, temporizadores y watchdogs de OpenTitan</strong> — fuente de producción fijada a un commit, no un juguete. Los veredictos se zanjan con certificados de ranking — anidados y lexicográficos donde los temporizadores jerárquicos lo exigen — con anchura de 48 bits.",
   "s3.cap": "OpenTitan · familia de contador / temporizador / watchdog",
   "s3.eng1": "48 bits · ranking anidado/lexicográfico",
   "s3.eng2": "lazo de estancamiento concreto",
@@ -75,7 +75,7 @@ window.MununuEs = {
   "s6.l2": "<strong>Trazable.</strong> Cada resultado es un registro propiedad → veredicto → motor, ligado a fuente fijada.",
   "s6.l3": "<strong>Reproducible.</strong> Transcripciones deterministas byte a byte; los veredictos se asignan a códigos de salida de CI, de modo que la evidencia se regenera de forma idéntica a demanda.",
   "s6.l4": "<strong>Sólida — y la solidez en sí está verificada.</strong> Los teoremas centrales de solidez están mecanizados en Lean 4 e Isabelle/HOL.",
-  "s6.note": "<strong>Alcance, sin rodeos:</strong> Mununu produce evidencia <em>relevante</em> para DO-254; es software Alpha y no una herramienta cualificada. La escala honesta hoy es a nivel de bloque y de FSM, con un cono exacto de aproximadamente 40 bits — por encima de eso devuelve ⊥ en lugar de adivinar.",
+  "s6.note": "<strong>Alcance, sin rodeos:</strong> Mununu produce evidencia <em>relevante</em> para DO-254; es software Alpha y no una herramienta cualificada. La escala honesta hoy es a nivel de bloque y de FSM — por encima de eso devuelve ⊥ en lugar de adivinar.",
 
   "cta.h": "Elige el bloque que nunca debe atascarse.",
   "cta.p": 'Envíanos la FSM o el contador en el corazón de tu caso de seguridad; formalizaremos contigo su recuperabilidad y te devolveremos evidencia reproducible. <span class="badge-alpha">ALPHA</span>',
@@ -180,7 +180,7 @@ window.MununuEs = {
       <p class="eyebrow" data-i18n="s3.eye">Evidence · recoverability</p>
       <h2 data-i18n="s3.h">From any fault-induced state, can it recover?</h2>
       <p class="lead" data-i18n="s3.lead">We proved this on real production counter and timer logic from Google’s OpenTitan — and where a design can hang, we produce the exact failing sequence.</p>
-          <p data-i18n="s3.p">The recoverability class is shown on <strong>real OpenTitan counter, timer, and watchdog RTL</strong> — commit-pinned production silicon source, not a toy. Verdicts are settled by ranking certificates — nested and lexicographic where hierarchical timers demand it — at 48-bit width.</p>
+          <p data-i18n="s3.p">The recoverability class is shown on <strong>real OpenTitan counter, timer, and watchdog RTL</strong> — commit-pinned production source, not a toy. Verdicts are settled by ranking certificates — nested and lexicographic where hierarchical timers demand it — at 48-bit width.</p>
       <figure class="verdict" aria-label="Recoverability verdicts on OpenTitan counter and timer RTL">
         <figcaption data-i18n="s3.cap">OpenTitan · counter / timer / watchdog family</figcaption>
         <div class="v-row">
@@ -259,7 +259,7 @@ window.MununuEs = {
         <li data-i18n="s6.l4"><strong>Sound — and the soundness itself is checked.</strong> The core soundness theorems are mechanized in Lean 4 and Isabelle/HOL.</li>
       </ul>
       <div class="scope-note" data-i18n="s6.note">
-        <strong>Scope, plainly:</strong> Mununu produces DO-254-<em>relevant</em> evidence; it is Alpha software and not a qualified tool. Honest scale today is block and FSM level, with an exact cone of roughly 40 bits — above that it returns ⊥ rather than guessing.
+        <strong>Scope, plainly:</strong> Mununu produces DO-254-<em>relevant</em> evidence; it is Alpha software and not a qualified tool. Honest scale today is block and FSM level — above that it returns ⊥ rather than guessing.
       </div>
     </div>
   </section>

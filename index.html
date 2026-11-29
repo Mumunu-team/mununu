@@ -38,17 +38,17 @@ window.MununuEs = {
   "s2.h": "Dos brechas en la verificación de hardware",
   "s2.lead": "Hoy dos problemas frenan a los equipos de hardware: la herramienta que verifica chips es cara y no puede embeberse en un producto, y las preguntas de corrección más difíciles ni siquiera pueden escribirse. Mununu cierra ambas.",
   "s2.c1h": "La brecha del oráculo",
-  "s2.c1p": "El instrumento que juzga si un RTL es correcto cuesta de cien a quinientos mil dólares por puesto, cada año, y no puede embeberse en un producto ni llamarse desde el bucle de un agente.",
+  "s2.c1p": "El instrumento que juzga si un RTL es correcto se vende como licencias anuales por puesto, y no puede embeberse en un producto ni llamarse desde el bucle de un agente.",
   "s2.c2h": "La brecha de expresividad",
   "s2.c2p": "Familias enteras de propiedades (recuperabilidad, sobrevivir a un reset, ausencia de bloqueo, respuesta garantizada) no pueden expresarse en SVA ni en LTL. Y ningún proveedor comercial ni SaaS ofrece síntesis, que construye un controlador en lugar de comprobarlo.",
 
   "s3.h": "«¿Siempre puede recuperarse?»",
   "s3.gloss": "Desde todo estado alcanzable, ¿sigue siendo alcanzable algún estado bueno (seguro, en reposo)?",
   "s3.p1": "Esta es una propiedad del espacio de estados, no de una sola ejecución. Una aserción basada en trazas observa un camino a la vez; «la recuperación sigue siendo posible desde cualquier parte» cuantifica sobre los futuros ramificados de cada estado alcanzable. Eso la hace una propiedad de tiempo ramificado, que las aserciones de SystemVerilog y los verificadores acotados de modelos LTL no pueden expresar, por mucho que se ejecuten.",
-  "s3.p2": "Mununu la decide de forma sólida, y lo ha mostrado sobre RTL de silicio real de OpenTitan — la misma pregunta de recuperabilidad respondida, de manera definitiva, en ambos sentidos sobre una máquina de estados de seguridad de producción.",
+  "s3.p2": "Mununu la decide de forma sólida, y lo ha mostrado sobre RTL real de OpenTitan — la misma pregunta de recuperabilidad respondida, de manera definitiva, en ambos sentidos sobre una máquina de estados de seguridad de producción.",
 
   "s4.h": "Verificación y síntesis tras una sola API",
-  "s4.p": "Las herramientas de verificación solo comprueban; las de síntesis solo construyen. Mununu es la única herramienta mantenida que sostiene las tres a la vez — verificación de modelos en μ-cálculo, síntesis reactiva de controladores y abstracción sólida trivaluada (KMTS) — tras una única API servida y embebible.",
+  "s4.p": "Las herramientas de verificación solo comprueban; las de síntesis solo construyen. Mununu sostiene las tres a la vez — verificación de modelos en μ-cálculo, síntesis reactiva de controladores y abstracción sólida trivaluada (KMTS) — tras una única API servida y embebible.",
   "s4.c1h": "Demostramos tu diseño",
   "s4.c1p": "Seguridad, recuperabilidad (<code>AG EF good</code>), vivacidad y respuesta, especificaciones GR(1). Cada respuesta es definitiva o explícitamente indecidida.",
   "s4.c2h": "Construimos el controlador",
@@ -57,7 +57,7 @@ window.MununuEs = {
 
   "s5.h": "Tres veredictos: verdadero, falso, indecidido",
   "s5.lead": "Cada consulta devuelve verdadero, falso o indecidido. Mununu no informa «pasa» cuando no puede decidir.",
-  "s5.p1": "Cada pregunta vuelve como <strong>Verdadero</strong>, <strong>Falso</strong> o <strong>⊥ — indecidido</strong>. Cuando la abstracción no puede sostener una respuesta definitiva, Mununu devuelve ⊥. La escala honesta hoy es a nivel de bloque y de FSM, un cono exacto de aproximadamente 40 bits; más allá, ⊥ — nunca un falso «pasa».",
+  "s5.p1": "Cada pregunta vuelve como <strong>Verdadero</strong>, <strong>Falso</strong> o <strong>⊥ — indecidido</strong>. Cuando la abstracción no puede sostener una respuesta definitiva, Mununu devuelve ⊥. La escala honesta hoy es a nivel de bloque y de FSM; más allá, ⊥ — nunca un falso «pasa».",
   "s5.p2": "Debajo corre un portafolio de motores. Toma la primera respuesta definitiva e informa un error si dos motores sólidos discrepan:",
   "s5.cap": "Portafolio de motores",
   "s5.r1": "Simbólico exacto — vivacidad exacta en FSM pequeñas, en proceso",
@@ -190,7 +190,7 @@ window.MununuEs = {
         <div class="card">
           <span class="mono-tag">gap 01</span>
           <h3 data-i18n="s2.c1h">The oracle gap</h3>
-          <p data-i18n="s2.c1p">The instrument that judges whether RTL is correct costs a hundred to five hundred thousand dollars a seat, every year, and it cannot be embedded in a product or called from an agent’s loop.</p>
+          <p data-i18n="s2.c1p">The instrument that judges whether RTL is correct is sold as annual per-seat licences, and it cannot be embedded in a product or called from an agent’s loop.</p>
         </div>
         <div class="card">
           <span class="mono-tag">gap 02</span>
@@ -210,7 +210,7 @@ window.MununuEs = {
         <span class="gloss" data-i18n="s3.gloss">From every reachable state, is some good state (safe, idle) still reachable?</span>
       </div>
           <p data-i18n="s3.p1">This is a property of the state space, not of a single run. A trace-based assertion looks at one path at a time; “recovery remains possible from everywhere” quantifies over the branching futures of every reachable state. That makes it a branching-time property, which SystemVerilog Assertions and LTL bounded model checkers cannot express, however long they run.</p>
-          <p data-i18n="s3.p2">Mununu decides it soundly, and has shown it on real OpenTitan silicon RTL — the same recoverability question answered, definitively, in both directions on a production security state machine.</p>
+          <p data-i18n="s3.p2">Mununu decides it soundly, and has shown it on real OpenTitan RTL — the same recoverability question answered, definitively, in both directions on a production security state machine.</p>
     </div>
   </section>
 
@@ -218,7 +218,7 @@ window.MununuEs = {
   <section>
     <div class="wrap">
       <h2 data-i18n="s4.h">Verification and synthesis behind one API</h2>
-          <p data-i18n="s4.p">Verification tools only check; synthesis tools only build. Mununu is the only maintained tool that holds all three together — μ-calculus model checking, reactive controller synthesis, and sound 3-valued (KMTS) abstraction — behind a single served, embeddable API.</p>
+          <p data-i18n="s4.p">Verification tools only check; synthesis tools only build. Mununu holds all three together — μ-calculus model checking, reactive controller synthesis, and sound 3-valued (KMTS) abstraction — behind a single served, embeddable API.</p>
       <div class="split" style="margin-top:1.4rem;">
         <div class="card">
           <h3 data-i18n="s4.c1h">We prove your design</h3>
@@ -238,7 +238,7 @@ window.MununuEs = {
     <div class="wrap">
       <h2 data-i18n="s5.h">Three verdicts: true, false, undecided</h2>
       <p class="lead" data-i18n="s5.lead">Every query returns true, false, or undecided. Mununu does not report “pass” when it cannot decide.</p>
-          <p data-i18n="s5.p1">Every question returns <strong>True</strong>, <strong>False</strong>, or <strong>⊥ — undecided</strong>. When the abstraction cannot support a definite answer, Mununu returns ⊥. Honest scale today is block and FSM level, an exact cone of roughly 40 bits; beyond it, ⊥ — never a false “pass.”</p>
+          <p data-i18n="s5.p1">Every question returns <strong>True</strong>, <strong>False</strong>, or <strong>⊥ — undecided</strong>. When the abstraction cannot support a definite answer, Mununu returns ⊥. Honest scale today is block and FSM level; beyond it, ⊥ — never a false “pass.”</p>
       <p data-i18n="s5.p2">A portfolio of engines runs underneath. It takes the first definite answer and reports an error if two sound engines disagree:</p>
       <table>
         <caption class="eyebrow" style="text-align:left; caption-side:top;" data-i18n="s5.cap">Engine portfolio</caption>

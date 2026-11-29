@@ -42,7 +42,7 @@ window.MununuEs = {
   "s2.eye": "El modo de fallo",
   "s2.h": "Dónde se rompe el RTL de IA generativa: la lógica de control",
   "s2.p1": "Los LLM son decentes con las rutas de datos — pipelines, aritmética, multiplexado. Donde los diseños generados se deshacen es en el control: arbitraje, handshakes, exclusión mutua, equidad, contrapresión, interbloqueos. La lógica de control es sensible al orden y adversarial — el entorno tiene un movimiento en cada ciclo, y un rincón no cubierto es un cuelgue o una condición de carrera.",
-  "s2.p2": "Ese tipo de error pasa el lint y un puñado de pruebas dirigidas, y luego se despacha, porque ninguna muestra finita de trazas puede atestiguar «este bloqueo es inalcanzable» o «todo solicitante es finalmente atendido». Estudios externos estiman que aproximadamente el 60% de los diseños de hardware generados por LLM presentan debilidades del catálogo hardware-CWE de MITRE; las clases de control son exactamente donde las comprobaciones basadas en muestreo quedan ciegas.",
+  "s2.p2": "Ese tipo de error pasa el lint y un puñado de pruebas dirigidas, y luego se despacha, porque ninguna muestra finita de trazas puede atestiguar «este bloqueo es inalcanzable» o «todo solicitante es finalmente atendido». Las clases de control son exactamente donde las comprobaciones basadas en muestreo quedan ciegas.",
 
   "s3.h": "La división del trabajo",
   "s3.t1": "el LLM",
@@ -80,7 +80,7 @@ window.MununuEs = {
   "s7.q3": "¿Cómo maneja las alucinaciones del LLM en la lógica de control?",
   "s7.a3": "Manteniéndolas fuera de la ruta de control. Mununu sintetiza el núcleo de control correcto por construcción — una estrategia ganadora que estructuralmente no puede violar su especificación — en lugar de comprobar lógica de control alucinada después del hecho.",
   "s7.q4": "¿Qué no puede hacer todavía?",
-  "s7.a4": "La aprobación de un SoC completo. La escala honesta es a nivel de bloque y de FSM, con un cono exacto de aproximadamente 40 bits. Por encima de eso, devuelve ⊥ (indecidido) en lugar de adivinar — y es software Alpha.",
+  "s7.a4": "La aprobación de un SoC completo. La escala honesta es a nivel de bloque y de FSM. Por encima de eso, devuelve ⊥ (indecidido) en lugar de adivinar — y es software Alpha.",
   "s7.q5": "¿Está incluida la parte del LLM?",
   "s7.a5": "No — tú traes el modelo. Mununu es el oráculo de síntesis y verificación que tu modelo invoca: toma RTL y una especificación, y devuelve veredictos, núcleos de control sintetizados y contraejemplos en JSON estructurado que tu modelo puede consumir.",
   "s7.q6": "¿Es rápido sintetizando?",
@@ -133,7 +133,7 @@ window.MununuEs = {
         {
           "@type": "Question",
           "name": "What can't it do yet?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Full-SoC sign-off. Honest scale is block/FSM level with an exact cone of roughly 40 bits; above that Mununu returns ⊥ (undecided) rather than guessing. It is Alpha software." }
+          "acceptedAnswer": { "@type": "Answer", "text": "Full-SoC sign-off. Honest scale is block/FSM level; above that Mununu returns ⊥ (undecided) rather than guessing. It is Alpha software." }
         },
         {
           "@type": "Question",
@@ -219,7 +219,7 @@ window.MununuEs = {
       <h2 data-i18n="s2.h">Where GenAI RTL breaks: control logic</h2>
       <p class="lead" data-i18n="s2.lead">LLMs handle the easy, repetitive parts of a chip well. Where they slip is the coordination logic — and those bugs are exactly the kind no amount of testing can rule out.</p>
           <p data-i18n="s2.p1">LLMs are respectable at datapaths — pipelines, arithmetic, muxing. Where generated designs come apart is control: arbitration, handshakes, mutual exclusion, fairness, backpressure, interlocks. Control logic is order-sensitive and adversarial — the environment gets a move every cycle, and one missed corner is a hang or a race.</p>
-          <p data-i18n="s2.p2">That kind of bug passes lint and a handful of directed tests, and then ships, because no finite sample of traces can witness “this deadlock is unreachable” or “every requester is eventually served.” External studies put roughly 60% of LLM-generated hardware designs as carrying weaknesses in MITRE’s hardware-CWE catalog; the control classes are exactly where sampling-based checks go blind.</p>
+          <p data-i18n="s2.p2">That kind of bug passes lint and a handful of directed tests, and then ships, because no finite sample of traces can witness “this deadlock is unreachable” or “every requester is eventually served.” The control classes are exactly where sampling-based checks go blind.</p>
     </div>
   </section>
 
@@ -373,7 +373,7 @@ window.MununuEs = {
       </details>
       <details>
         <summary data-i18n="s7.q4">What can’t it do yet?</summary>
-        <div><p data-i18n="s7.a4">Full-SoC sign-off. Honest scale is block and FSM level, with an exact cone of roughly 40 bits. Above that, it returns ⊥ (undecided) rather than guessing — and it’s Alpha software.</p></div>
+        <div><p data-i18n="s7.a4">Full-SoC sign-off. Honest scale is block and FSM level. Above that, it returns ⊥ (undecided) rather than guessing — and it’s Alpha software.</p></div>
       </details>
       <details>
         <summary data-i18n="s7.q5">Is the LLM part included?</summary>
