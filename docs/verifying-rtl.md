@@ -2473,7 +2473,11 @@ would strengthen), `[*0…]`, unbounded antecedents (`##[m:$]` / `[*n:$]` before
 many match ends), goto `[->n]` / non-consecutive `[=n]` (a sequence automaton); a nested
 sub-sequence inside an antecedent, an antecedent past 64 alternatives, and `[*m:n]` as a consequent
 or inside a consequent chain; `s_eventually` or `##[m:$]` over a sequence; a `cover` of an
-eventuality; ranged `nexttime [k]` / `always [m:n]`; `weak()` of an unbounded sequence;
+eventuality, and a `cover` whose body joins two multi-cycle parts or negates one (a cover asks for
+one run that shows the whole body; every other multi-cycle cover is read with each step as "some
+next state", `mu X. ((a && <> b) || <> X)` for `cover property (a ##1 b)` — until mununu#1279 the
+steps were the assert's "every next state", and such a cover could read unreachable on a design that
+reaches it); ranged `nexttime [k]` / `always [m:n]`; `weak()` of an unbounded sequence;
 `throughout` over an unbounded sequence; dynamic `sig[idx]` and the content `mem[i]` of an unpacked
 array that is not a port (a memory); a named `sequence` with local variables, a recursive `property`, and
 a property local variable outside the one expanded shape (assigned twice, assigned from another local,
