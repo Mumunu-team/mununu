@@ -172,6 +172,30 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 
 **Enumerating test:** none recorded.
 
+### `post-reset-value-source`
+
+**What varies:** what the next-value of a state cell with no `init` line reads during the one reset-asserted cycle from which [`inject_reset_init`](../crates/mununu-core/src/adapter/btor2/reset_init.rs) derives the post-reset state. The pass has two readers: a simulation of that cycle (`established_by_reset` decides which cells it may write), and, when the model cannot be simulated because it reads a memory, the dead arm of the reset mux (`reset_init_from_mux_arms`). The simulation starts from zero in every state cell and every other input; that zero is a stand-in, and a value that depends on it is not a fact about the design. A cell given such a value narrows the start set, which is unsound for `holds`; a cell left free widens it, which is sound for `holds` and is why `sv verify-auto` withholds a `violated` that rests on it (`unestablished-initial-state`).
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| the reset arm is a literal (`if (!rst_ni) q <= 5;`) | `init` at the reset value, on both readers | mununu#578 |
+| the reset arm is computed from constants alone | `init` at the computed value on the simulation reader; left free on the mux-arm reader (it reads literals only) | mununu#578; mununu#1280 (pinned) |
+| the reset is read through a negated operand | `init` at the reset value | mununu#1280 (pinned) |
+| no reset reaches the cell: it holds, toggles or counts from its own value (`always_ff @(posedge clk) if (en) q <= !q;`) | left free on both readers. The simulation reader wrote the value one cycle from zero left in it (`init 0` for the toggle), and a `holds` rested on that power-up | mununu#1280 |
+| no reset reaches the cell: it loads a data input | left free (the simulation reader wrote the 0 it had put on the input) | mununu#1280 |
+| the reset arm is the cell itself (it holds through reset) | left free on both readers (the simulation reader wrote 0) | mununu#578 (mux arms); mununu#1280 (simulation) |
+| no reset reaches the cell: it copies a register that has one | left free: after one reset cycle it holds that register's power-up value, not its reset value | mununu#1280 |
+| the reset mux is chosen by a cell with no reset | left free | mununu#1280 |
+| a value fixed by the reset through an operator the rule does not read (`and(rst, q)` under `rst = 0`; an `ite` whose two arms agree) | left free: the rule reads less than the design allows, on the sound side | mununu#1280 (decided, not a fix) |
+| a cell that already carries an `init`; an array-sorted cell; a cell with no `next` (a `--cutpoint`, a black-box output) | untouched | mununu#578 |
+| a register wider than 128 bits with a reset value | open: the simulation reader writes the low 128 bits of the value (right when the upper bits reset to 0); the mux-arm reader skips a literal it cannot fit and leaves the cell free | — |
+| a design with no reset at all under `sv verify-auto` | every init-less cell starts at 0 (`inject_zero_init`, the `setundef -zero` power-up), by an earlier decision; the report does not say so: open | — |
+| the explicit lift of `btor2 verify` (`bit_blast::apply_auto_reset`) | one reset cycle from zero in every cell, the same stand-in, written into the single start state: open | — |
+
+**Callers of the pass** (each now meets a free cell where it met a made-up value): `sv verify-auto` (a `holds` is sound; a universal `violated` is withheld with `unestablished-initial-state`, which names the register); `verify-recoverability` under a pinned reset and the assumption search's operational model (`recoverability.rs`); `sv check-fsm` (`fsm_scan.rs`, whose notes already say an entry may rest on a free value); `sv cdc-lint`'s Gray-step check (`cdc_lint.rs`). What the last three report over a free start cell was not measured for this fix: open.
+
+**Enumerating test:** `every_source_of_a_post_reset_value_is_an_init_or_left_free` (`adapter/btor2/reset_init.rs`) holds the simulation reader to the first eight rows; `x1280_a_register_no_reset_reaches_is_left_free` pins the issue's lift. `a_cutpoint_state_is_left_free_because_no_reset_reaches_it` and `no_op_when_init_already_present` hold the untouched rows.
+
 ### `lift-script-path`
 
 **What varies:** the paths the lift writes into the one yosys `-p` script (and the `-l` log argument), and whether the command that reads each strips quotes (yosys's own commands do; `read_slang` takes the token verbatim, measured 2026-11-20 on mununu#1138). Since mununu#1138 yosys runs inside the staging directory, so every path the caller supplies must be absolute by the time it is written. The same question has a second reader since mununu#1176: a path that reaches a Verilator build, as the directory `make` runs in (Verilator's `verilated.mk` refuses a `$(CURDIR)` with whitespace, whatever the files are called) or as a word of the generated Makefile.
