@@ -22,6 +22,7 @@
 //! | `(a ##1 b) \|-> c`, `a[*n] \|-> c` | `(!a \|\| [](!b \|\| c))` — FIXED-delay sequence antecedents | XL.5 |
 //! | `(a ##[m:n] b) \|-> c`, `a[*m:n] \|-> c`, `a[*2] ##1 b \|-> c` | the consequent at EVERY match end, as a conjunction over the alternatives in NNF (`antecedent_implies`); ≤ 64 alternatives, ≤ 64 cycles | 2026-10-15 |
 //! | `cover property (b)` | `mu X. (b \|\| <> X)` (EF b), plus the recoverability lens `nu Y. ((mu X. …) && [] Y)` | XL.2 |
+//! | `cover property (a ##1 b)`, a cover of any bounded chain, delay range or implication | the body with every step read as `<>`, some next state: `mu X. ((a && <> b) \|\| <> X)` (`cover_body`) | mununu#1279 |
 //! | `disable iff (r) P` | gate the body `(r \|\| body)`, or drop it and record the reset when `gate_reset` | XL.1c |
 //! | `$stable(x)` / `$changed(x)` | `(x == x__past)` / `(x != x__past)` | XL.3 |
 //! | `$rose(x)` / `$fell(x)` (1-bit) | `(x && !x__past)` / `(!x && x__past)` | XL.3 |
@@ -61,6 +62,7 @@
 //! | `##[m:$]` before anything but the LAST element, `[*0:$]`, `##[m:$]` / `[*n:$]` in an antecedent | needs a sequence automaton — Tier-3b (an unbounded antecedent has unboundedly many match ends) |
 //! | `weak(…)` of an unbounded sequence | satisfied by every infinite trace — checks nothing |
 //! | `s_eventually` / `##[m:$]` over a sequence, `cover` of an eventuality | operand must be a boolean / `EF` of an `AF` is not a reachability question |
+//! | `cover` of a body that joins two multi-cycle parts, or negates one | "some run" cannot be pushed into it: a run for each part is not one run for both (mununu#1279) |
 //! | `nexttime [k]`, `always [m:n]`, `s_nexttime` with a range | ranged forms not captured |
 //! | `[->n]` goto with n ≥ 2, `[=n]` non-consecutive repetition, a bare `b[->1]` consequent (weak-vacuous without `throughout`) | needs a sequence automaton — Tier-3b |
 //! | `[*m:n]` as a consequent, repetition inside a CONSEQUENT chain element, a nested sub-sequence in an antecedent, `[*0…]`, an antecedent past 64 alternatives | length composition / the size guard |
@@ -2131,7 +2133,7 @@ fn translate_one(
     let body = property_body(spec, opts, reset_signals)?;
     let formula = match kind {
         SvaKind::Assert | SvaKind::Assume => format!("nu X. (({body}) && [] X)"),
-        SvaKind::Cover => format!("mu X. (({body}) || <> X)"),
+        SvaKind::Cover => format!("mu X. (({}) || <> X)", cover_body(&body)?),
     };
     // Safety net: only ship formulas the evaluator's parser accepts.
     crate::mu_calculus::parser::parse(&formula).map_err(|e| {
@@ -2140,6 +2142,84 @@ fn translate_one(
         ))
     })?;
     Ok(formula)
+}
+
+/// mununu#1279 — the body of a `cover`, read over SOME run.
+///
+/// [`property_body`] writes a multi-cycle body for an `assert`: every step is `[]`, "on every
+/// next state", which is what "on every run" means once the choice of run is pushed inwards. A
+/// `cover` asks for one run, so each step is `<>`. Under `mu X. (body || <> X)` the `[]` body
+/// asked that EVERY successor of a matching state continues the sequence; with an input that
+/// can stall the design that is false, and the cover was reported unreachable on a design that
+/// reaches it in two cycles.
+///
+/// SOUNDNESS: the swap is exact only where "some run" can be pushed inwards. It passes through
+/// `||`, through a step, and through `&&` when one side speaks of the current cycle only. It
+/// does not pass through `&&` of two multi-cycle parts (a run for each is not one run for both)
+/// or through a negated multi-cycle part (that is "no run", not "some run"). Those bodies are
+/// refused: the cover is skipped with the reason, never given a verdict.
+fn cover_body(body: &str) -> Result<String, String> {
+    use crate::mu_calculus::{Formula, ModalKind, Node, NodeId};
+
+    /// Does the node speak of a later cycle? `Err` names the shape the swap cannot read.
+    fn later(f: &Formula, id: NodeId) -> Result<bool, &'static str> {
+        Ok(match f.node(id) {
+            Node::True | Node::False | Node::Predicate(_) => false,
+            Node::Variable(_) => true,
+            Node::Not(inner) => {
+                if later(f, *inner)? {
+                    return Err("it negates a part that spans several cycles");
+                }
+                false
+            }
+            Node::And(a, b) => {
+                let (a, b) = (later(f, *a)?, later(f, *b)?);
+                if a && b {
+                    return Err("it joins two parts that each span several cycles");
+                }
+                a || b
+            }
+            Node::Or(a, b) => {
+                let (a, b) = (later(f, *a)?, later(f, *b)?);
+                a || b
+            }
+            Node::Modal { kind, target, .. } => {
+                if !matches!(kind, ModalKind::Box) {
+                    return Err("its translation already asks for some next state");
+                }
+                later(f, *target)?;
+                true
+            }
+            Node::Mu { body, .. } | Node::Nu { body, .. } => {
+                later(f, *body)?;
+                true
+            }
+        })
+    }
+
+    if !body.contains("[]") {
+        return Ok(body.to_string());
+    }
+    let formula = crate::mu_calculus::parser::parse(body).map_err(|e| {
+        crate::adapter::owner::mununu_defect(&format!(
+            "the translator emitted a cover body the evaluator rejects ({e}): {body}"
+        ))
+    })?;
+    // A guarded modality (`[(labels = …)]`) is not a shape this translator writes; the text swap
+    // below would not see it.
+    if body.contains("[(") || body.contains("<(") {
+        return Err(crate::adapter::owner::mununu_defect(&format!(
+            "the translator emitted a guarded modality in a cover body: {body}"
+        )));
+    }
+    later(&formula, formula.root()).map_err(|why| {
+        format!(
+            "a `cover` of this multi-cycle property is not supported: {why}, and a cover asks \
+             for one run that shows all of it (a mununu limitation). Cover each part on its own, \
+             or write the condition over one cycle with `$past`"
+        )
+    })?;
+    Ok(body.replace("[]", "<>"))
 }
 
 /// XL.2 (= Track I.3): the *recoverability companion* of a cover's `EF φ`.
@@ -4709,6 +4789,94 @@ mod tests {
             "range [1:3] under |=>: {f}"
         );
         crate::mu_calculus::parser::parse(&f).expect("parses");
+    }
+
+    /// mununu#1279 — the cover of the issue, `q_o ##1 !q_o`, asks for SOME next state.
+    ///
+    /// The body was the assert's, `q_o && [] (!(q_o))`: every successor of a `q_o` state must
+    /// drop it, which a stalled enable refutes, so the cover read unreachable on a design that
+    /// reaches it in two cycles. slang shape: elements [{q_o,0,0},{!q_o,1,1}].
+    #[test]
+    fn x1279_a_cover_of_a_sequence_steps_to_some_next_state() {
+        let q = serde_json::json!({"kind": "NamedValue", "symbol": "1 q_o", "type": "logic"});
+        let not_q = serde_json::json!({"kind": "UnaryOp", "op": "LogicalNot", "type": "logic", "operand": q.clone()});
+        let spec = serde_json::json!({"kind": "SequenceConcat", "elements": [
+            {"sequence": {"kind": "Simple", "expr": q}, "min": 0, "max": 0},
+            {"sequence": {"kind": "Simple", "expr": not_q}, "min": 1, "max": 1}
+        ]});
+        let f = translate_one(
+            &spec,
+            SvaKind::Cover,
+            &TranslateOptions::default(),
+            &mut Vec::new(),
+        )
+        .expect("translates");
+        assert!(!f.contains("[]"), "a cover has no universal step: {f}");
+        assert!(f.contains("<> (!"), "the step is to some next state: {f}");
+        // The same sequence under `assert` keeps the universal step.
+        let a = translate_one(
+            &spec,
+            SvaKind::Assert,
+            &TranslateOptions::default(),
+            &mut Vec::new(),
+        )
+        .expect("translates");
+        assert!(a.contains("[] (!"), "{a}");
+    }
+
+    /// The class of mununu#1279: the shapes a cover's body can take, and whether "some run"
+    /// can be pushed into each. One row per shape `later` (in `cover_body`) tells apart.
+    #[test]
+    fn every_cover_body_shape_is_read_over_one_run_or_refused() {
+        let reads: &[(&str, &str, &str)] = &[
+            ("one cycle", "(a && b)", "(a && b)"),
+            (
+                "a chain",
+                "(a && [] (b && [] [] c))",
+                "(a && <> (b && <> <> c))",
+            ),
+            (
+                "a delay range",
+                "[] (b || [] (b || [] b))",
+                "<> (b || <> (b || <> b))",
+            ),
+            (
+                "an implication",
+                "(!(a) || [] (!(b) || c))",
+                "(!(a) || <> (!(b) || c))",
+            ),
+            (
+                "a bounded always",
+                "(b && [] (b && [] b))",
+                "(b && <> (b && <> b))",
+            ),
+        ];
+        for (case, body, want) in reads {
+            assert_eq!(&cover_body(body).expect(case), want, "{case}");
+        }
+        let refused: &[(&str, &str, &str)] = &[
+            (
+                "two multi-cycle parts under `&&`",
+                "([] a && [] b)",
+                "joins two parts",
+            ),
+            (
+                "a step and a nested implication under `&&`",
+                "((!(a) || [] c) && [] (!(a) || c))",
+                "joins two parts",
+            ),
+            ("a negated multi-cycle part", "!(a && [] b)", "negates"),
+            (
+                "an unbounded always over a step",
+                "nu Y. ((!(a) || [] c) && [] Y)",
+                "joins two parts",
+            ),
+        ];
+        for (case, body, why) in refused {
+            let err = cover_body(body).expect_err(case);
+            assert!(err.contains(why), "{case}: {err}");
+            assert!(err.contains("mununu limitation"), "{case}: {err}");
+        }
     }
 
     #[test]

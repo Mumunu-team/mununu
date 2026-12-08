@@ -204,6 +204,24 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 
 **Enumerating test:** none in one table; `x1138_the_lift_script_names_staged_files_relative_to_the_staging_directory`, `an_include_directory_is_staged_as_a_link_the_script_names` (the relative forms included), `x1138_swapping_two_include_directories_is_another_key`, `x1138_a_relative_per_module_output_directory_is_made_absolute_for_the_script`, `a_yosys_native_path_with_a_space_is_quoted_as_one_token`, `a_relative_staging_root_is_made_absolute` and `a_relative_tool_path_with_a_separator_is_made_absolute` pin the yosys rows but the oracle's and the open one; the image's `e2e_extra_include_dirs_resolves_fragment_without_standalone_compile` under `TMPDIR="/tmp/dir with space"` is the detector for the include-directory row. The Verilator rows have a table: `policy::verilator_build_directories_1176` (`crates/mununu-core/tests/policy/`) holds every product-code `make` spawn with the directory question it asks first, and every chooser of a build directory with the checked function it takes the directory from, and fails on a new one; `x1176_a_verilator_work_directory_is_never_made_under_a_path_with_whitespace`, `x1176_the_staging_root_variable_moves_the_verilator_work_directory`, `x1176_a_build_directory_is_refused_for_whitespace_anywhere_in_its_full_path`, `x1176_a_replay_in_a_directory_with_whitespace_is_refused_before_make_starts`, `x1176_a_design_the_makefile_cannot_name_is_refused_with_its_reason` and `x1176_the_makefile_runs_the_verilator_binary_as_one_word` pin the rows one by one; the names the bench writes have their own table, `every_name_the_bench_writes_is_held_to_its_grammar` (`adapter/verilator/replay.rs`: the clock, the reset, an input port, a register and the save file, each against the same list of names outside the grammar), with `a_clock_name_that_is_not_a_port_name_yields_no_bench` as the reproducer; and the image's `e2e_compile_verilator_takes_a_source_under_a_directory_with_whitespace` is the detector for the source-path row.
 
+### `cover-body-path-quantifier`
+
+**What varies:** the shape of the body [`property_body`](../crates/mununu-core/src/adapter/slang/translate.rs) writes for a `cover`. The body is written for an `assert`, where every step is `[]` ("every next state"). A cover asks for one run, so each step must be `<>`, and the swap is exact only where "some run" can be pushed into the body (`cover_body`).
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| a body over one cycle (`cover property (a && b)`) | unchanged: `mu X. (b \|\| <> X)` | XL.2 |
+| a chain (`a ##1 b ##2 c`) | each step `<>` (was `[]`: the cover read unreachable whenever an input could stall the design between two elements) | mununu#1279 |
+| a delay range (`##[1:2] b`), a bounded repetition (`b[*3]`) | each step `<>` | mununu#1279 |
+| an implication (`a \|-> ##1 b`, a sequence antecedent) | each step `<>`; the negations are over one-cycle conditions | mununu#1279 |
+| two multi-cycle parts joined by `&&` (an `and` of sequences, an `always` over a step) | refused with the reason: a run for each part is not one run for both | mununu#1279 |
+| a negated multi-cycle part (`not (a ##1 b)`) | refused with the reason | mununu#1279 |
+| an eventuality (`s_eventually`, `##[m:$]`) | refused, as before | XL.2 |
+| a cover under applied `assume`s whose formula is not relativizable | checked without the assumptions, and the scope note says so: open (the reach may use an input the assumptions forbid) | — |
+| the "target UNREACHABLE … never reaches `<atom>`" line of an unreachable multi-cycle cover | names the first atom, not the sequence: open | — |
+
+**Enumerating test:** `every_cover_body_shape_is_read_over_one_run_or_refused` (`adapter/slang/translate.rs`); `x1279_a_cover_of_a_sequence_steps_to_some_next_state` pins the issue's cover through `translate_one`.
+
 ### `member-stop-reason`
 
 **What varies:** why a reach-portfolio member returned no verdict. Each reason must reach the report under its own name, with the member's progress.
