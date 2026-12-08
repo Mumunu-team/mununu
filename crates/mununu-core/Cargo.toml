@@ -134,7 +134,7 @@ dhat = { version = "0.3", optional = true }
 # `make ci` build stays Boolector-free. Built + tested in the `mununu-dev` image
 # with `--features boolector`.
 boolector = { version = "0.4", optional = true, features = ["vendor-lgl"] }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 base64 = "0.22"
 
 [target.'cfg(unix)'.dependencies]
