@@ -827,7 +827,7 @@ impl BottomReason {
                  so the violation is withheld rather than reported. Since mununu#578 the reset \
                  values that CAN be recovered are established automatically, so a register still \
                  free here is one with no reset value to recover — it HOLDS through reset \
-                 (`next = ite(rst, d, q)`). {} A `--cutpoint` is deliberately free and is NOT \
+                 (`next = ite(rst, d, q)`), or no reset reaches it. {} A `--cutpoint` is deliberately free and is NOT \
                  counted here.",
                 registers.len(),
                 named_registers(registers),

@@ -1827,7 +1827,10 @@ a property of the model, not of the host, and **no budget is named because raisi
 **Since [mununu#578](https://github.com/Mumunu-team/mununu/issues/578) the recoverable reset values
 are established automatically**, so this `⊥` no longer fires for the async-reset case that named it.
 A register still free here is one with **no reset value to recover**: it **holds through reset**
-(`next = ite(rst, d, q)`), so the design genuinely never resets it.
+(`next = ite(rst, d, q)`), or **no reset reaches it** (`always_ff @(posedge clk) if (en) q <= d;`),
+so the design genuinely never resets it. Until mununu#1280 a register of the second kind was given
+the value one simulated reset cycle from zero left in it — a power-up the design does not promise —
+on every design the simulation could run (one that reads no memory), and a `HOLDS` could rest on it.
 
 **A `--cutpoint` is deliberately free and is NOT counted.** A cut lifts to a state with no `next` —
 free at every cycle because you asked for it, not because a reset path was lost. Withholding a
