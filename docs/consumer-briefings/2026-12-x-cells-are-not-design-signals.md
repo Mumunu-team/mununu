@@ -8,13 +8,13 @@
 
 - **A `sec-cm` run that was refused runs again.** Since `x` constants became free cells named `mununu_x_<n>` (#1216), the security-countermeasure selection could pick one as a fault site, and the run ended with `--fault mununu_x_<n>: the register has no \`next\``. The selection now leaves free cells (a cut point, an `x` constant) out of the sites. `diagnostics.fault_model` says how many it left out and names them. No verdict of a run that did complete changes.
 - **`--fault <name>` on a free cell is still refused**, with the same message: the user asked for a register and named something else.
-- **A replay testbench does not drive `mununu_x_<n>`.** A counterexample's `inputs` can carry values for `x` cells: the values its run needs. The design has no such signal, so a testbench that drove them did not compile. `build_trace_replay_tb_cpp` skips them and lists them in a comment; `trace_replay_x_values` returns the names. A replay that disagrees with the model on a trace that assumed such values has not refuted the trace: the model's verdict is for some value of the `x`, and the simulator picks its own.
+- **A replay testbench does not drive `mununu_x_<n>`.** A counterexample's `inputs` can carry values for `x` cells: the values its run needs. The design has no such signal, so a testbench that drove them did not compile. A trace of the predicate-cube engines spells such a value `mununu_x_<n>$next`. `build_trace_replay_tb_cpp` skips both spellings and lists them in a comment; `trace_replay_x_values` returns the names. A replay that disagrees with the model on a trace that assumed such values has not refuted the trace: the model's verdict is for some value of the `x`, and the simulator picks its own.
 
 ## Per consumer
 
 | consumer | what changes for you | action |
 |---|---|---|
-| **rosf** | a `sec-cm` run on an IP with `x` constants completes; `diagnostics.fault_model` can end with "… free cell(s) in the rows' cones are not sites …" | if you build your own replay from `counterexample.inputs`, do not drive names of the form `mununu_x_<n>` |
+| **rosf** | a `sec-cm` run on an IP with `x` constants completes; `diagnostics.fault_model` can end with "… free cell(s) in the rows' cones are not sites …" | if you build your own replay from `counterexample.inputs`, do not drive names of the form `mununu_x_<n>` or `mununu_x_<n>$next` |
 | **monono** | the same | the same |
 | **mununu-ui** | none | none |
 

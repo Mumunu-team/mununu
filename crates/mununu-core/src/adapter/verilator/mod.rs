@@ -722,7 +722,8 @@ pub struct TraceReplayConfig {
 
 /// mununu#1305 — the names in a replay's inputs that are not signals of the design: the `x`
 /// constants the lift reads as free (`mununu_x_<n>`, mununu#1216), for which the model's trace
-/// carries the value its run needs. Sorted, each once. [`build_trace_replay_tb_cpp`] does not
+/// carries the value its run needs. A trace of the predicate-cube engines spells one
+/// `mununu_x_<n>$next`; both spellings are listed as the trace has them. Sorted, each once. [`build_trace_replay_tb_cpp`] does not
 /// drive them; a caller that reports the replay says how many values the trace assumed.
 ///
 /// SOUNDNESS: the model's verdict over an `x` is for SOME value of it; the simulation picks
@@ -736,7 +737,7 @@ pub fn trace_replay_x_values(config: &TraceReplayConfig) -> Vec<String> {
         .iter()
         .chain(config.trace.iter().flatten())
     {
-        if crate::adapter::lift_decisions::is_x_constant_name(name) {
+        if crate::adapter::lift_decisions::is_x_value_name(name) {
             names.insert(name);
         }
     }
@@ -787,7 +788,7 @@ pub fn build_trace_replay_tb_cpp(config: &TraceReplayConfig) -> Result<String, A
             not_driven.join(", ")
         ));
     }
-    let driven = |name: &str| !crate::adapter::lift_decisions::is_x_constant_name(name);
+    let driven = |name: &str| !crate::adapter::lift_decisions::is_x_value_name(name);
     // Held (non-cone) inputs — driven once.
     for (name, val) in config.held_inputs.iter().filter(|(n, _)| driven(n)) {
         s.push_str(&format!("    dut->{name} = {val}ull;\n"));
@@ -1021,12 +1022,14 @@ mod tests {
             trace: vec![
                 vec![("esc_i".to_string(), 1), ("mununu_x_0".to_string(), 3)],
                 vec![("mununu_x_0".to_string(), 0), ("mununu_x_1".to_string(), 1)],
+                // The spelling of the predicate-cube engines' traces.
+                vec![("mununu_x_2$next".to_string(), 1), ("esc_i".to_string(), 0)],
             ],
             observe_registers: vec!["state_q".to_string()],
         };
         assert_eq!(
             trace_replay_x_values(&cfg),
-            ["mununu_x_0", "mununu_x_1", "mununu_x_7"]
+            ["mununu_x_0", "mununu_x_1", "mununu_x_2$next", "mununu_x_7"]
         );
         let src = build_trace_replay_tb_cpp(&cfg).expect("render");
         assert!(!src.contains("dut->mununu_x_"), "{src}");
@@ -1035,11 +1038,12 @@ mod tests {
             "{src}"
         );
         assert!(
-            src.contains("// Not driven: mununu_x_0, mununu_x_1, mununu_x_7"),
+            src.contains("// Not driven: mununu_x_0, mununu_x_1, mununu_x_2$next, mununu_x_7"),
             "{src}"
         );
-        // Both cycles still tick, the second with nothing to drive.
-        assert_eq!(src.matches("    tick();\n").count(), 2, "{src}");
+        // Every cycle still ticks, the second with nothing to drive.
+        assert_eq!(src.matches("    tick();\n").count(), 3, "{src}");
+        assert!(src.contains("dut->esc_i = 0ull;"), "{src}");
         // A name that only looks like one is a signal of the design and is driven.
         let lookalike = TraceReplayConfig {
             trace: vec![vec![("mununu_x_ready".to_string(), 1)]],
