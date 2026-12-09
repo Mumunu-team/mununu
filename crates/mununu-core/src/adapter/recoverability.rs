@@ -1363,6 +1363,36 @@ pub fn verify_recoverability_refined_explained(
     (verdict, refinement, attribution)
 }
 
+/// mununu#1285 — the note a recoverability report owes its reader when some registers of the
+/// model it decided on have no start value. `model` is what [`apply_pins`] returned (the
+/// post-reset state written in, the pins tied) and `applied` its pins, of which the detected
+/// resets of `original` are the ones named as held. Empty when every register starts at a
+/// value.
+pub fn start_value_notes(
+    original: &str,
+    model: &str,
+    applied: &[String],
+) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
+    use crate::adapter::lift_decisions::{LiftReader, free_start_note};
+    let resets: Vec<String> = crate::adapter::btor2::parser::parse(original)
+        .map(|file| {
+            let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
+            crate::adapter::fsm_scan::detect_resets(&file, &symbols)
+                .into_iter()
+                .map(|(n, v)| format!("{n}={v}"))
+                .filter(|pin| applied.contains(pin))
+                .collect()
+        })
+        .unwrap_or_default();
+    free_start_note(
+        LiftReader::Recoverability,
+        &crate::adapter::btor2::reset_init::free_start_registers(model),
+        &resets,
+    )
+    .into_iter()
+    .collect()
+}
+
 /// Tie each named input to a constant (`--pin SIG=V` / API `pins`) before deciding, so `AG EF
 /// target` is asked with, typically, the reset held inactive. With the reset free every state
 /// recovers by pulsing it, and the plain verdict is a reset-escape `holds`. The tie is exact
@@ -6484,5 +6514,76 @@ mod tests {
                 assert_ne!(notes[0], notes[2], "{kind:?}: and another for an unknown");
             }
         }
+    }
+    /// A design as yosys lifts it: `c_q` (cell 9) has an asynchronous reset to 3 on `rst_ni`,
+    /// `u_q` (cell 5) toggles under `en_i` and no reset reaches it.
+    const ONE_UNRESET: &str = "\
+1 sort bitvec 1
+2 input 1 en_i
+3 input 1 rst_ni
+4 input 1 clk_i
+5 state 1 u_q
+6 output 5 u_o
+7 sort bitvec 4
+8 const 7 0011
+9 state 7
+10 ite 7 3 9 8
+11 output 10 c_o
+12 uext 7 10 0 c_q
+13 not 1 5
+14 ite 1 2 13 5
+15 next 1 5 14
+16 const 7 0001
+17 add 7 10 16
+18 const 7 1001
+19 ult 1 10 18
+20 and 1 2 19
+21 ite 7 20 17 10
+22 ite 7 3 21 8
+23 next 7 9 22
+";
+
+    /// mununu#1285 — a recoverability report names the registers its model starts at any value.
+    /// What varies is the pins: with the reset held inactive its values are written in and only
+    /// the register no reset reaches is free; with the reset left free nothing is written in,
+    /// so every register starts at any value and no reset is named as held.
+    #[test]
+    fn x1285_recoverability_names_the_registers_that_start_at_any_value() {
+        let pins = [("rst_ni".to_string(), 1u64)];
+        let (model, applied) = apply_pins(ONE_UNRESET, &pins).expect("the reset is an input");
+        let notes = start_value_notes(ONE_UNRESET, &model, &applied);
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        assert_eq!(notes[0].kind, "free-start-values");
+        assert_eq!(notes[0].items, vec!["u_q".to_string()]);
+        assert!(
+            notes[0].summary.contains("rst_ni=1"),
+            "{}",
+            notes[0].summary
+        );
+        assert!(notes[0].detail.contains("VIOLATED"), "{}", notes[0].detail);
+
+        let (model, applied) = apply_pins(ONE_UNRESET, &[]).expect("no pin");
+        let notes = start_value_notes(ONE_UNRESET, &model, &applied);
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        assert_eq!(
+            notes[0].items,
+            vec!["c_q".to_string(), "u_q".to_string()],
+            "both registers, the unnamed cell under its alias"
+        );
+        assert!(
+            notes[0].summary.contains("no reset was held inactive"),
+            "{}",
+            notes[0].summary
+        );
+
+        // A pin that is not a reset is not named as one.
+        let pins = [("en_i".to_string(), 1u64)];
+        let (model, applied) = apply_pins(ONE_UNRESET, &pins).expect("an input");
+        let notes = start_value_notes(ONE_UNRESET, &model, &applied);
+        assert!(
+            notes[0].summary.contains("no reset was held inactive"),
+            "{}",
+            notes[0].summary
+        );
     }
 }

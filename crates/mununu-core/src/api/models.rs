@@ -1453,7 +1453,8 @@ pub struct Btor2VerifyRecoverabilityResponse {
     /// `parameter-override` for the parameters set; `flop-stub` for a flop primitive the lift
     /// supplied a model for; `lift-retry` when the lift ran its script twice. Each says what it
     /// means for this result. Empty — and omitted — when the lift made none of these decisions, and
-    /// on the `btor2` routes, which lift nothing.
+    /// on the `btor2` routes, which lift nothing. One kind is not about the lift and can appear
+    /// on both: `free-start-values`, the registers the model starts at any value (mununu#1285).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_notes: Vec<VerificationNoteView>,
 }
@@ -1527,7 +1528,8 @@ pub struct Btor2CheckFsmResponse {
     /// `parameter-override` for the parameters set; `flop-stub` for a flop primitive the lift
     /// supplied a model for; `lift-retry` when the lift ran its script twice. Each says what it
     /// means for this result. Empty — and omitted — when the lift made none of these decisions, and
-    /// on the `btor2` routes, which lift nothing.
+    /// on the `btor2` routes, which lift nothing. One kind is not about the lift and can appear
+    /// on both: `free-start-values`, the registers the model starts at any value (mununu#1285).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_notes: Vec<VerificationNoteView>,
 }

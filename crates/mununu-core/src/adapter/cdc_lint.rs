@@ -244,6 +244,9 @@ pub fn cdc_lint(
         return Ok(report);
     }
     lint_crossings(&net, &mut report, btor2);
+    if let Some(line) = btor2.and_then(|btor2| gray_step_start_line(&report, btor2)) {
+        report.notes.push(line);
+    }
     collapse_bits(&mut report.crossings);
     report.crossings.sort_by(|a, b| {
         (a.kind, &a.destination, &a.source).cmp(&(b.kind, &b.destination, &b.source))
@@ -1336,6 +1339,45 @@ fn gray_step_verdict(
 
 /// The detail of a `violated` gray-step row. mununu#1175 — a two-bit step found on a path the
 /// concrete simulator did not confirm says so after the finding, member by member.
+/// mununu#1285 — the line a report with a gray-step row owes its reader when some registers of
+/// the model the query ran on have no start value: the model [`gray_step_verdict`] builds (the
+/// post-reset state written in, the resets held inactive). `None` when no row asked the query
+/// or every register starts at a value.
+fn gray_step_start_line(report: &CdcReport, btor2: &str) -> Option<String> {
+    if !report
+        .crossings
+        .iter()
+        .any(|c| matches!(c.kind, CrossingKind::MultiBitBus))
+    {
+        return None;
+    }
+    let file = parser::parse(btor2).ok()?;
+    let symbols = parser::collect_symbols(&file);
+    let resets = detect_resets(&file, &symbols);
+    let seeded = inject_reset_init(btor2, &resets).ok()?;
+    let free = crate::adapter::btor2::reset_init::free_start_registers(&seeded);
+    if free.is_empty() {
+        return None;
+    }
+    use crate::adapter::lift_decisions::FREE_START_NAMES_LISTED as LISTED;
+    let shown = free
+        .iter()
+        .take(LISTED)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let listed = match free.len().saturating_sub(LISTED) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    };
+    Some(format!(
+        "{} register(s) start at any value (the design neither initialises nor resets them): \
+         {listed}. The gray-step check of a multi-bit bus is over every such value: a `holds` \
+         is for all of them, and a `violated` may be a step taken from one of them",
+        free.len()
+    ))
+}
+
 fn gray_step_violated_detail(
     name: &str,
     outcome: &crate::adapter::reach_portfolio::ReachOutcome,
@@ -2223,5 +2265,67 @@ endmodule
             "{:#?}",
             report.notes
         );
+    }
+    /// A design as yosys lifts it: `c_q` (cell 9) has an asynchronous reset to 3 on `rst_ni`,
+    /// `u_q` (cell 5) toggles under `en_i` and no reset reaches it.
+    const ONE_UNRESET: &str = "\
+1 sort bitvec 1
+2 input 1 en_i
+3 input 1 rst_ni
+4 input 1 clk_i
+5 state 1 u_q
+6 output 5 u_o
+7 sort bitvec 4
+8 const 7 0011
+9 state 7
+10 ite 7 3 9 8
+11 output 10 c_o
+12 uext 7 10 0 c_q
+13 not 1 5
+14 ite 1 2 13 5
+15 next 1 5 14
+16 const 7 0001
+17 add 7 10 16
+18 const 7 1001
+19 ult 1 10 18
+20 and 1 2 19
+21 ite 7 20 17 10
+22 ite 7 3 21 8
+23 next 7 9 22
+";
+
+    /// mununu#1285 — a report with a gray-step row says which registers the query's model
+    /// starts at any value; a report with no such row, or a model with none, says nothing.
+    #[test]
+    fn x1285_a_gray_step_row_names_the_registers_that_start_at_any_value() {
+        let row = |kind| Crossing {
+            kind,
+            outcome: PropertyVerdict::Holds,
+            source: "g_q".into(),
+            source_clock: "clk_a".into(),
+            destination: "s_q".into(),
+            destination_clock: "clk_b".into(),
+            stages: Some(2),
+            path: Vec::new(),
+            detail: String::new(),
+        };
+        let bus = CdcReport {
+            crossings: vec![row(CrossingKind::MultiBitBus)],
+            ..Default::default()
+        };
+        let line = gray_step_start_line(&bus, ONE_UNRESET).expect("`u_q` starts free");
+        assert!(
+            line.starts_with("1 register(s) start at any value"),
+            "{line}"
+        );
+        assert!(line.contains("u_q") && !line.contains("c_q"), "{line}");
+
+        let no_bus = CdcReport {
+            crossings: vec![row(CrossingKind::Synchronized)],
+            ..Default::default()
+        };
+        assert_eq!(gray_step_start_line(&no_bus, ONE_UNRESET), None);
+        let all_set = "1 sort bitvec 1\n2 state 1 q\n3 zero 1\n4 init 1 2 3\n5 next 1 2 2\n";
+        assert_eq!(gray_step_start_line(&bus, all_set), None);
     }
 }

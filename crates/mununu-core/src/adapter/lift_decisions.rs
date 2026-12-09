@@ -49,6 +49,12 @@ pub(crate) const CLOCK_DOMAINS_MERGED: &str = "clock-domains-merged";
 pub(crate) const EVERY_RUN_AND_MORE: &str =
     "The model therefore has every run of the design and more.";
 
+/// The note kind of the registers that start at any value (mununu#1283, mununu#1285).
+pub(crate) const FREE_START_VALUES: &str = "free-start-values";
+
+/// The most register names a start-value note lists; the rest are counted.
+pub(crate) const FREE_START_NAMES_LISTED: usize = 32;
+
 /// The five kinds above, in the order a report lists them.
 #[cfg(test)]
 pub(crate) const LIFT_DECISION_KINDS: [&str; 5] = [
@@ -100,6 +106,38 @@ impl LiftReader {
         LiftReader::Mutation,
         LiftReader::Plan,
     ];
+
+    /// What this reader's result means when some registers start at any value
+    /// ([`free_start_note`]). Unlike a free net, this is the design as written, so every result
+    /// is one about the design; the sentence says how a start value can show in it. Exhaustive
+    /// over the readers: a new one is a compile error here.
+    pub(crate) fn on_a_free_start_value(self) -> &'static str {
+        match self {
+            LiftReader::ResponseLiveness | LiftReader::Cegar => {
+                "A HOLDS is for every such value. A VIOLATED may be a run that starts from one \
+                 of them."
+            }
+            LiftReader::Recoverability => {
+                "A HOLDS says the target can be reached again from every state the design \
+                 reaches from any of them. A VIOLATED may be a state reached only from one of \
+                 them, or one of them itself."
+            }
+            LiftReader::FsmEncoding => {
+                "An illegal encoding reported for one of these registers may be its own start \
+                 value: nothing in the design keeps it from powering up there."
+            }
+            LiftReader::FsmLiveness => {
+                "An illegal encoding reported for one of these registers may be its own start \
+                 value: nothing in the design keeps it from powering up there. In the liveness \
+                 inventory, an encoding is reached when some start value reaches it, and the \
+                 return to the reset value is asked from every one of them."
+            }
+            LiftReader::Lint
+            | LiftReader::MutationTargets
+            | LiftReader::Mutation
+            | LiftReader::Plan => "A result computed on the model is for every such value.",
+        }
+    }
 
     /// What this reader's result says about the DESIGN when the model has free nets the design
     /// drives (a cut module's outputs, a cut point) and the clocks of the model are the design's
@@ -265,6 +303,61 @@ impl<'a> LiftDecisions<'a> {
             stubs: &report.diagnostics.auto_provided_stubs,
         }
     }
+}
+
+/// mununu#1285 — the registers a verb's model starts at any value, for a verb other than
+/// `sv verify-auto` (which words its own, with a note per violated row).
+///
+/// `free` are the registers with no start value in the model the verb decided on, after the
+/// post-reset state was written into it: the design neither initialises them nor gives them a
+/// value under the reset(s) in `resets` (`NAME=VALUE`, the inactive level each was held at;
+/// empty when no reset was held). `None` when every register has a start value.
+///
+/// SOUNDNESS: a free start value is not an approximation. The design as written can start at
+/// any of them, so both verdicts are definite; the note says which registers a result may
+/// depend on, and what each reader's result means over them.
+pub(crate) fn free_start_note(
+    reader: LiftReader,
+    free: &[String],
+    resets: &[String],
+) -> Option<VerificationNote> {
+    if free.is_empty() {
+        return None;
+    }
+    let shown = free
+        .iter()
+        .take(FREE_START_NAMES_LISTED)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let listed = match free.len().saturating_sub(FREE_START_NAMES_LISTED) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    };
+    let reset = if resets.is_empty() {
+        "no reset was held inactive".to_string()
+    } else {
+        format!(
+            "the reset held inactive ({}) does not give them a value",
+            resets.join(", ")
+        )
+    };
+    Some(VerificationNote {
+        kind: FREE_START_VALUES.to_string(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "{} register(s) start at any value: the design does not initialise them and {reset}",
+            free.len()
+        ),
+        detail: format!(
+            "Every value of these registers is a start state of the model: {listed}. {} To fix \
+             a register's start value, reset it in the RTL or give it a declaration initializer \
+             (`logic q = 1'b0;`).",
+            reader.on_a_free_start_value()
+        ),
+        items: free.iter().take(FREE_START_NAMES_LISTED).cloned().collect(),
+        property: None,
+    })
 }
 
 /// The `lift-retry` note (Info): the lift re-ran its yosys script with `opt_clean` after the
@@ -873,5 +966,43 @@ mod tests {
             cdc_lint_lift_lines(&Fixture::all().decisions(Vec::new())).len(),
             in_the_lint_lift.count()
         );
+    }
+
+    /// mununu#1285 — every reader has a sentence for a register that starts at any value, the
+    /// note lists at most [`FREE_START_NAMES_LISTED`] names and counts the rest, and a model
+    /// with no such register has no note.
+    #[test]
+    fn x1285_every_reader_says_what_a_free_start_value_means() {
+        let many: Vec<String> = (0..FREE_START_NAMES_LISTED + 3)
+            .map(|i| format!("r{i:02}_q"))
+            .collect();
+        for reader in LiftReader::ALL {
+            assert!(free_start_note(reader, &[], &[]).is_none(), "{reader:?}");
+            let note = free_start_note(reader, &many, &["rst_ni=1".to_string()])
+                .unwrap_or_else(|| panic!("{reader:?}: free registers have a note"));
+            assert_eq!(note.kind, FREE_START_VALUES);
+            assert_eq!(note.level, NoteLevel::ScopeCaveat);
+            assert_eq!(note.items.len(), FREE_START_NAMES_LISTED, "{reader:?}");
+            assert!(
+                note.detail.contains("and 3 more"),
+                "{reader:?}: {}",
+                note.detail
+            );
+            assert!(
+                note.detail.contains(reader.on_a_free_start_value()),
+                "{reader:?}: {}",
+                note.detail
+            );
+            assert!(
+                note.detail.contains("declaration initializer") && !note.detail.contains("--"),
+                "{reader:?}: the remedy is an RTL change, no flag: {}",
+                note.detail
+            );
+            assert!(
+                note.summary.contains("rst_ni=1"),
+                "{reader:?}: {}",
+                note.summary
+            );
+        }
     }
 }

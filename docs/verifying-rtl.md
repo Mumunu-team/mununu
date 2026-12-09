@@ -1822,6 +1822,14 @@ longer produced. The reset values themselves are read by one rule, with or witho
 the model: a register gets its post-reset value when its next-value, under the asserted reset,
 is fixed by the reset and constants alone.
 
+**The other verbs** (mununu#1285). `sv` / `btor2 verify-recoverability` and `sv` / `btor2
+check-fsm` put the same `free-start-values` note in `lift_notes` (level `scope-caveat`), with a
+sentence for what that verb computes: an illegal encoding found for a free register may be its own
+start value; an `AG EF` `violated` may be a state reached only from one. Under
+`verify-recoverability` the reset values are written in only when `--pin` holds the reset
+inactive, so without that pin every register without an initializer is listed. `sv cdc-lint` says
+it in a line of `notes` when a multi-bit bus row ran the gray-step check.
+
 **A `--cutpoint` is not listed.** A cut lifts to a state with no `next`: free at every cycle
 because you asked for it. Its own caveat in the coverage summary governs a violation under a cut.
 
