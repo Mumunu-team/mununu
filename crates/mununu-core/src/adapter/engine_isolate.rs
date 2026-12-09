@@ -140,7 +140,12 @@ pub(crate) fn exact_symbolic_with_exe(
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return Isolated::Unavailable(format!("cannot create {}: {e}", dir.display()));
     }
-    let model = dir.join("model.btor2");
+    // One file per CALL (mununu#1221). The name used to be the same for every evaluation of the
+    // process, so two at once (two requests on one server) shared it: a child could read the
+    // other evaluation's model and its verdict be reported for this formula.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let model = dir.join(format!("model-{call}.btor2"));
     match std::fs::File::create(&model).and_then(|mut f| f.write_all(btor2.as_bytes())) {
         Ok(()) => {}
         Err(e) => return Isolated::Unavailable(format!("cannot write the model: {e}")),
@@ -313,6 +318,9 @@ mod tests {
         Says(&'static str),
         /// Writes one line on stderr and exits with this code.
         Exits { code: i32, stderr: &'static str },
+        /// Waits 300 ms, then reads the model file it was handed and answers `holds` when the
+        /// file contains the word, `violated` otherwise.
+        AnswersByItsModel,
     }
 
     /// The bound a test puts on a stop: far from both the 300 ms a stop takes and the 30 s the
@@ -329,6 +337,10 @@ mod tests {
             StandIn::Hangs => "exec sleep 30".to_string(),
             StandIn::Says(line) => format!("echo '{line}'"),
             StandIn::Exits { code, stderr } => format!("echo '{stderr}' >&2\nexit {code}"),
+            // `$3` is the path after `internal-engine-eval --btor2`.
+            StandIn::AnswersByItsModel => "sleep 0.3\nif grep -q holds \"$3\"; then\n  \
+                 echo 'VERDICT holds'\nelse\n  echo 'VERDICT violated'\nfi"
+                .to_string(),
         };
         let fake = dir.join("engine-child");
         std::fs::write(
@@ -349,6 +361,11 @@ mod tests {
             StandIn::Exits { code, stderr } => {
                 format!("[Console]::Error.WriteLine('{stderr}')\r\nexit {code}\r\n")
             }
+            StandIn::AnswersByItsModel => "Start-Sleep -Milliseconds 300\r\n\
+                 if (Select-String -Path $args[2] -Pattern 'holds' -Quiet) \
+                 { [Console]::Out.WriteLine('VERDICT holds') } \
+                 else { [Console]::Out.WriteLine('VERDICT violated') }\r\nexit 0\r\n"
+                .to_string(),
         };
         let ps = dir.join("engine-child.ps1");
         std::fs::write(&ps, body).expect("write the stand-in");
@@ -366,17 +383,37 @@ mod tests {
 
     const MODEL: &str = "1 sort bitvec 1\n";
 
-    /// The four tests below run one at a time. The parent hands the child its model through one
-    /// file per PROCESS (mununu#1221, open), so two of them at once write and remove the same
-    /// path — and on Windows a file whose removal is pending refuses the next write, which
-    /// would read here as "could not run the child". The guard goes with that issue's fix.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-        // A test that failed while holding the lock has said so itself; the next still runs.
-        ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// REPRODUCER (mununu#1221) — two isolated evaluations at once in one process each get the
+    /// verdict of THEIR model. The stand-in waits, then answers by the content of the file it was
+    /// handed. With one file name per process the second write replaced the first model before
+    /// the first child read it, and that child's answer was reported for the wrong evaluation.
+    #[test]
+    fn x1221_two_isolated_evaluations_at_once_each_read_their_own_model() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let child = stand_in(dir.path(), StandIn::AnswersByItsModel);
+        for round in 0..3 {
+            let (a, b) = std::thread::scope(|s| {
+                let a = s.spawn(|| {
+                    exact_symbolic_with_exe(&child, "; holds\n1 sort bitvec 1\n", "true")
+                });
+                // Inside the first child's 300 ms wait.
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let b = s.spawn(|| {
+                    exact_symbolic_with_exe(&child, "; other\n1 sort bitvec 1\n", "true")
+                });
+                (a.join().expect("first"), b.join().expect("second"))
+            });
+            assert_eq!(
+                a,
+                Isolated::Holds,
+                "round {round}: the first read its own model"
+            );
+            assert_eq!(
+                b,
+                Isolated::Violated,
+                "round {round}: the second read its own"
+            );
+        }
     }
 
     /// REPRODUCER (mununu#1196) — an isolated child that is still running when the property's
@@ -385,7 +422,6 @@ mod tests {
     /// did, 30 s later, whatever the budget.
     #[test]
     fn x1196_an_isolated_child_past_the_property_s_budget_is_ended_and_reported_as_a_stop() {
-        let _one = one_at_a_time();
         use crate::adapter::run_budget::{Budget, enter};
         let dir = tempfile::tempdir().expect("tempdir");
         let child = stand_in(dir.path(), StandIn::Hangs);
@@ -411,7 +447,6 @@ mod tests {
     /// timeout cancels its budget). The child is killed then, with no deadline involved.
     #[test]
     fn x1196_a_cancelled_run_ends_the_isolated_child() {
-        let _one = one_at_a_time();
         use crate::adapter::run_budget::{Budget, enter};
         let dir = tempfile::tempdir().expect("tempdir");
         let child = stand_in(dir.path(), StandIn::Hangs);
@@ -436,7 +471,6 @@ mod tests {
     /// handed in does not exist, and the answer is still the stop, not "could not run".
     #[test]
     fn x1196_a_spent_budget_or_a_cancelled_run_starts_no_child() {
-        let _one = one_at_a_time();
         use crate::adapter::run_budget::{Budget, enter};
         let dir = tempfile::tempdir().expect("tempdir");
         let nothing = dir.path().join("no-such-engine-child");
@@ -471,7 +505,6 @@ mod tests {
     /// the shared helper — on every OS, which the shell stubs above this block do not reach.
     #[test]
     fn x1196_a_child_that_answers_inside_its_budget_is_read_as_it_answered() {
-        let _one = one_at_a_time();
         use crate::adapter::run_budget::{Budget, enter};
         /// Whether a reply was read as the stand-in's row says.
         type Reading = fn(&Isolated) -> bool;

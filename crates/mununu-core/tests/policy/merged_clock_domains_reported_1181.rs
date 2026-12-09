@@ -421,8 +421,9 @@ const RESULT_READS: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/mununu-core/src/adapter/sv_verify.rs",
-        2,
-        "`Lifted::map` and `Lifted::try_map`, which build the new `Lifted` with the same notes",
+        3,
+        "`Lifted::map`, `Lifted::try_map` and `Lifted::try_map_noting`, which build the new \
+         `Lifted` with the same notes (the last adds the step's own after them)",
     ),
 ];
 

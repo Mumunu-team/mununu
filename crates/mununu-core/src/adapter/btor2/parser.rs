@@ -1336,6 +1336,56 @@ pub fn nextless_states_free(content: &str) -> String {
     out
 }
 
+/// Every `state` with no `next` and no `init` read as what BTOR2 says it is: a value free at
+/// every step, which is an `input`. For a reader that enumerates states and inputs apart (the
+/// explicit lift, `bit_blast::translate`): a `state` line there is a register that keeps its
+/// value when nothing drives it, so a cut point (`--cutpoint`, a black box's output) and an `x`
+/// constant of the design (`yosys::X_STATE_PREFIX`, mununu#1216) were both held at 0 for the
+/// whole run. The node keeps its id, sort and name, so every reference to it stands.
+///
+/// SOUNDNESS: exact. A state with an `init` and no `next` is left alone: its first value is
+/// fixed and the later ones free, which an input cannot say ([`nextless_states_free`] writes
+/// that shape for the engines that take it).
+pub fn nextless_states_as_inputs(mut file: Btor2File) -> Btor2File {
+    let driven: std::collections::HashSet<Nid> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::Next { state, .. } | Node::Init { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    // A memory nothing writes stays a state: the explicit lift reads arrays through their own
+    // path, and an input of array sort is no shape it takes.
+    let arrays: std::collections::HashSet<Nid> = file
+        .lines
+        .iter()
+        .filter(|l| {
+            matches!(
+                l.node,
+                Node::Sort {
+                    sort: crate::adapter::btor2::ast::Sort::Array { .. }
+                }
+            )
+        })
+        .map(|l| l.nid)
+        .collect();
+    for line in &mut file.lines {
+        if driven.contains(&line.nid) {
+            continue;
+        }
+        if let Node::State { sort, symbol } = &line.node
+            && !arrays.contains(sort)
+        {
+            line.node = Node::Input {
+                sort: *sort,
+                symbol: symbol.clone(),
+            };
+        }
+    }
+    file
+}
+
 /// Whether a condition operand is a primary input — through `uext`/`sext` by 0 and `not` — the
 /// shape of an async reset no pin has tied yet.
 fn is_primary_input(file: &Btor2File, cond: crate::adapter::btor2::ast::Operand) -> bool {
@@ -1924,6 +1974,26 @@ mod tests {
             resolve_state_alias(&parse(&active).expect("parse"), "bit_cnt_q", true),
             None
         );
+    }
+
+    /// mununu#1216 — the explicit lift's reading of a state nothing drives: an input, with the
+    /// same id and name. A state with a `next`, one with an `init`, and a memory stay states.
+    #[test]
+    fn x1216_a_state_with_no_next_and_no_init_is_an_input() {
+        let src = "1 sort bitvec 1\n2 state 1 mununu_x_0\n3 state 1 cut\n4 state 1 reg\n\
+                   5 next 1 4 2\n6 state 1 started\n7 zero 1\n8 init 1 6 7\n\
+                   9 sort array 1 1\n10 state 9 rom\n";
+        let file = nextless_states_as_inputs(parse(src).expect("parses"));
+        let kind = |nid: Nid| file.lookup(nid).map(|l| l.node.clone());
+        for (nid, name) in [(2, "mununu_x_0"), (3, "cut")] {
+            assert!(
+                matches!(kind(nid), Some(Node::Input { symbol: Some(n), .. }) if n == name),
+                "{name}"
+            );
+        }
+        for nid in [4, 6, 10] {
+            assert!(matches!(kind(nid), Some(Node::State { .. })), "node {nid}");
+        }
     }
 
     /// A state with no `next` gets one, from a fresh free input; a state with a `next`,

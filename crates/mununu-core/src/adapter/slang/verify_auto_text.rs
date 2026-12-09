@@ -163,9 +163,16 @@ pub(super) fn coverage_summary_note(report: &AutoVerifyReport) -> VerificationNo
             report.properties.len(),
             report.unsupported.len(),
         ),
-        detail: "A definite verdict transfers to the RTL (see abstraction-posture); ⊥ means the \
-                 abstraction is too coarse to decide — an honest 'don't know', not a violation."
-            .into(),
+        detail: format!(
+            "A definite verdict transfers to the RTL (see abstraction-posture); ⊥ means the \
+             abstraction is too coarse to decide — an honest 'don't know', not a violation.{}",
+            // mununu#1202 — under merged clocks the caveat beside this note says otherwise.
+            if report.diagnostics.merged_clock_domains.is_empty() {
+                ""
+            } else {
+                UNDER_MERGED_CLOCKS
+            }
+        ),
         items: Vec::new(),
         property: None,
     }
@@ -317,43 +324,134 @@ pub(crate) fn clock_root_notes(
         .collect()
 }
 
+/// mununu#1202 — what a verdict on a lockstep model is worth, by the shapes that were merged.
+///
+/// SOUNDNESS: the model ticks every clock on every step. Whether that is a run of the design
+/// depends on what was merged, and so does what a verdict says about the design. A HOLDS
+/// transfers in no case (the model lacks the runs in which the clocks do not tick together).
+/// A VIOLATED transfers only when ticking together is something the design can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergedClockShape {
+    /// Several input clocks on different nets: they can tick together, so the model's runs are
+    /// runs of the design. A VIOLATED transfers.
+    IndependentInputs,
+    /// A derived clock (gated, divided or muxed; the lift does not tell which) and nothing
+    /// worse. A gate with its enable high ticks every step, so a VIOLATED transfers for a
+    /// gate; a divided clock cannot tick every step, and then it does not.
+    Derived,
+    /// A shape under which lockstep is not a run of the design, or is not known to be one: a
+    /// clock tied to a constant, a clock with no driver in the lifted design (undriven, a
+    /// black box, a cut net, several drivers), or both edges of one net, which never tick
+    /// together. Neither verdict transfers.
+    NotARunOfTheDesign,
+}
+
+impl MergedClockShape {
+    /// The shape of a merge from its domain descriptions
+    /// ([`crate::adapter::yosys::describe_clock_domains`], one per entry: `net (edge, N
+    /// cells[, root])`). The descriptions are what a report keeps
+    /// (`diagnostics.merged_clock_domains`), so the shape is read from them; the test
+    /// `x1202_every_clock_root_has_a_merged_shape` holds this reader to every root the lift
+    /// can describe.
+    pub(crate) fn of(merged: &[String]) -> Self {
+        const NO_RUN: [&str; 6] = [
+            ", undriven",
+            ", tied to constant",
+            ", rooted at black box",
+            ", on a port of black box",
+            ", driven by more than one cell",
+            ", rooted at a cut net",
+        ];
+        let net_and_edge = |d: &str| -> Option<(String, bool)> {
+            let (net, rest) = d.split_once(" (")?;
+            Some((net.to_string(), rest.starts_with("posedge")))
+        };
+        let edges: Vec<(String, bool)> = merged.iter().filter_map(|d| net_and_edge(d)).collect();
+        let both_edges_of_one_net = edges
+            .iter()
+            .any(|(net, pos)| edges.iter().any(|(n, p)| n == net && p != pos));
+        if both_edges_of_one_net || merged.iter().any(|d| NO_RUN.iter().any(|m| d.contains(m))) {
+            MergedClockShape::NotARunOfTheDesign
+        } else if merged.iter().any(|d| d.contains(", derived")) {
+            MergedClockShape::Derived
+        } else {
+            MergedClockShape::IndependentInputs
+        }
+    }
+
+    /// What the caveat says a verdict is worth.
+    fn worth(self) -> &'static str {
+        match self {
+            MergedClockShape::IndependentInputs => {
+                "A HOLDS does not transfer to the design: a crossing defect that needs one \
+                 domain to tick while another does not (a lost pulse, an incoherent multi-bit \
+                 bus) cannot occur in this model. A VIOLATED is a run of the design in which \
+                 the domains happen to tick together."
+            }
+            MergedClockShape::Derived => {
+                "A HOLDS does not transfer to the design. A domain marked `derived` (a gated, \
+                 divided or muxed clock) ticks here on every step. For a gated clock that is \
+                 the run where the enable stays high, and a VIOLATED is then a run of the \
+                 design. A divided clock cannot tick on every step: with one among them the \
+                 model is not a run of the design and a VIOLATED does not transfer either. The \
+                 lift does not tell the two apart; read the driver named in the list."
+            }
+            MergedClockShape::NotARunOfTheDesign => {
+                "NEITHER verdict transfers to the design. The list holds a clock the design \
+                 never ticks on every step, or one whose source is not in the model: a clock \
+                 tied to a constant, a clock with no driver the model can follow (undriven, a \
+                 black box, a cut net, several drivers), or both edges of one clock, which \
+                 never tick together. The lockstep model then has runs the design does not \
+                 have, so a VIOLATED may be one of those, and it lacks runs the design has, so \
+                 a HOLDS says nothing of them."
+            }
+        }
+    }
+
+    /// The clause the caveat's summary ends with.
+    fn in_short(self) -> &'static str {
+        match self {
+            MergedClockShape::IndependentInputs => {
+                "a HOLDS does not transfer; a VIOLATED is a run where they tick together"
+            }
+            MergedClockShape::Derived => {
+                "a HOLDS does not transfer; a VIOLATED does only if every derived clock is a gate"
+            }
+            MergedClockShape::NotARunOfTheDesign => "neither verdict transfers to the design",
+        }
+    }
+}
+
 /// The `clock-domains-merged` caveat over [`merged_clock_domain_descriptions`]; `None` when
-/// nothing was merged. SOUNDNESS: the merge is an UNDER-approximation of the interleavings, so a
-/// HOLDS does not transfer — the note is a soundness caveat on every verb's report, not only on
+/// nothing was merged. SOUNDNESS: the lockstep model lacks the runs in which the clocks do not
+/// tick together, so a HOLDS never transfers; whether a VIOLATED does is
+/// [`MergedClockShape`]'s (mununu#1202). A soundness caveat on every verb's report, not only on
 /// `sv verify-auto`'s (mununu#1181).
 pub(crate) fn merged_clock_domains_note(merged: &[String]) -> Option<VerificationNote> {
     let first = merged.first()?;
+    let shape = MergedClockShape::of(merged);
+    let what = if merged.len() > 1 {
+        format!("{} clock domains merged onto one clock", merged.len())
+    } else if first.contains(", derived") {
+        // Roadmap B2 — one domain, on a derived clock.
+        "a derived clock merged onto the model's clock".to_string()
+    } else {
+        // mununu#1148 — one domain, on a clock the design holds no driver for; the
+        // `clock-rooted-at-black-box` / `clock-undriven` note beside this one names it.
+        "a clock with no driver in the lifted design merged onto the model's clock".to_string()
+    };
     Some(VerificationNote {
         kind: crate::adapter::lift_decisions::CLOCK_DOMAINS_MERGED.into(),
         level: NoteLevel::SoundnessCaveat,
-        summary: if merged.len() > 1 {
-            format!(
-                "lift: {} clock domains merged onto one clock — every verdict assumes they \
-                 tick together.",
-                merged.len()
-            )
-        } else if first.contains(", derived") {
-            // Roadmap B2 — one domain, on a derived clock.
-            "lift: a derived clock merged onto the model's clock — every verdict assumes it \
-             ticks on every step."
-                .to_string()
-        } else {
-            // mununu#1148 — one domain, on a clock the design holds no driver for; the
-            // `clock-rooted-at-black-box` / `clock-undriven` note beside this one names it.
-            "lift: a clock with no driver in the lifted design merged onto the model's \
-             clock — every verdict assumes it ticks on every step."
-                .to_string()
-        },
-        detail: "`--merge-clock-domains` lifted a multi-clock design onto the model's one \
-                 implicit clock. That is an UNDER-approximation of the real interleavings: a \
-                 crossing defect that needs one domain to tick while another does not (a \
-                 lost pulse, an incoherent multi-bit bus) cannot occur in this model, so a \
-                 HOLDS does not transfer to the design. A VIOLATED is a run of the design in \
-                 which the domains happen to tick together. A domain marked `derived` (a \
-                 gated, divided or muxed clock) ticks here on every step: for a gated clock \
-                 that is the run where the enable stays high; a divided clock cannot tick \
-                 every step, so neither verdict transfers."
-            .to_string(),
+        summary: format!(
+            "lift: {what} — the model ticks every clock on every step: {}.",
+            shape.in_short()
+        ),
+        detail: format!(
+            "`--merge-clock-domains` lifted the design onto the model's one implicit clock, \
+             so every clock in the list ticks on every step. {}",
+            shape.worth()
+        ),
         items: merged.to_vec(),
         property: None,
     })
@@ -381,6 +479,17 @@ pub(crate) const CUT_HOLDS_TRANSFERS: &str = "Because freeing a net only ADDS tr
     SAFETY / universal property a definite HOLDS transfers to the concrete RTL (safety + \
     over-approx = sound).";
 
+/// What `coverage-summary` and `abstraction-posture` add under merged clocks (mununu#1202).
+pub(super) const UNDER_MERGED_CLOCKS: &str = " With the clock domains of this lift merged, \
+     that is a statement about the lockstep model: what a verdict says of the design is in the \
+     `clock-domains-merged` caveat.";
+
+/// What `sv verify-auto` may conclude over the `x` constants of a design (the detail of its
+/// `x-read-as-free` note; the other verbs have `LiftReader::on_an_x_value`).
+const ON_AN_X_VALUE: &str = "A HOLDS of an assertion is for every value they take. A VIOLATED of \
+     one, or a cover that is reached, may need one of them at a particular value: each such row \
+     has a `verdict-over-x` note.";
+
 pub(super) fn build_notes(
     report: &AutoVerifyReport,
     must_edge_posture: &str,
@@ -403,6 +512,13 @@ pub(super) fn build_notes(
         d.lift_retry
             .as_deref()
             .map(crate::adapter::lift_decisions::lift_retry_note),
+    );
+    // The `x` constants of the design (ScopeCaveat, mununu#1216): the note every other `sv`
+    // verb puts in its `lift_notes`, with this verb's own conclusion.
+    notes.extend(
+        d.x_constants
+            .as_ref()
+            .map(|x| crate::adapter::lift_decisions::x_free_note(x, ON_AN_X_VALUE)),
     );
 
     // Config concretization (ScopeCaveat) — H.J.b; present only when the user
@@ -496,7 +612,10 @@ pub(super) fn build_notes(
         };
         notes.push(VerificationNote {
             kind: crate::adapter::lift_decisions::CONTROL_SLICE.into(),
-            level: NoteLevel::ScopeCaveat,
+            // mununu#1219 — a soundness caveat like `blackbox-cut`: both leave nets free, and
+            // a consumer that gates on the level must not read a verdict under a cut as one
+            // about the design.
+            level: NoteLevel::SoundnessCaveat,
             summary: if clocks.is_empty() {
                 format!(
                     "{} net(s) cut to free inputs (control-slice) — an over-approximation of \
@@ -650,6 +769,15 @@ pub(super) fn build_notes(
     };
     notes.extend(kept);
 
+    // mununu#1202 — `abstraction-posture` says a definite verdict transfers to the RTL
+    // (`coverage-summary` too; it adds the same sentence itself, since it is rebuilt later).
+    // Under merged clocks that is a statement about the lockstep model, and the caveat beside
+    // it says the opposite for the design: point at it.
+    if !d.merged_clock_domains.is_empty() {
+        for note in notes.iter_mut().filter(|n| n.kind == "abstraction-posture") {
+            note.detail.push_str(UNDER_MERGED_CLOCKS);
+        }
+    }
     notes
 }
 
@@ -817,23 +945,6 @@ impl BottomReason {
                  memory, a smaller cone, or a lower engine tier can. Host-dependent without a \
                  clock: RSS varies with allocator state and neighbouring processes"
                 .to_string(),
-            Self::UnestablishedInitialState {
-                registers,
-                gated_resets,
-            } => format!(
-                "the property's cone touches {} register(s) whose INITIAL VALUE is not \
-                 established ({}), with {} pinned inactive. A free cycle-0 state OVER-approximates \
-                 reachability, and that licenses a definite HOLDS but never a definite VIOLATED — \
-                 so the violation is withheld rather than reported. Since mununu#578 the reset \
-                 values that CAN be recovered are established automatically, so a register still \
-                 free here is one with no reset value to recover — it HOLDS through reset \
-                 (`next = ite(rst, d, q)`). {} A `--cutpoint` is deliberately free and is NOT \
-                 counted here.",
-                registers.len(),
-                named_registers(registers),
-                gated_resets.join(", "),
-                INIT_REMEDY
-            ),
             Self::ViolationOverFreeLeaves { leaves } => format!(
                 "the violation was found on a model FREER than the RTL: the property's cone reads \
                  {} undriven net(s) ({}) — an unconnected wire or the output of a module \

@@ -2223,21 +2223,6 @@ struct SvEmitBtor2PerModuleArgs {
     /// to the directory of the primary input.
     #[arg(long = "output-dir", value_name = "DIR")]
     output_dir: Option<PathBuf>,
-    /// Use Yosys's `setundef -anyseq` instead of the default
-    /// `setundef -zero`. Preserves CWE-1245-class semantics at the
-    /// cost of introducing `$anyseq` state cells.
-    #[arg(long = "setundef-anyseq")]
-    setundef_anyseq: bool,
-    /// R-Y1 (§Phase 8) — Use Yosys's `setundef -anyconst` instead of
-    /// the default `setundef -zero`. Adds one nondeterministic
-    /// **constant input** per undef bit (NOT per-cycle state cells).
-    /// Preserves CWE-1245-class bug-bearing semantics at zero extra
-    /// state-cell cost — the intermediate between `-zero` (masks
-    /// bugs) and `-anyseq` (state-space explosion). When both
-    /// `--setundef-anyseq` and `--setundef-anyconst` are passed,
-    /// `--setundef-anyseq` wins (strictly more permissive).
-    #[arg(long = "setundef-anyconst")]
-    setundef_anyconst: bool,
 }
 
 /// cegar-extraction Stage 2 — `mununu sv cegar`. SV-direct CEGAR in one
@@ -2249,15 +2234,6 @@ struct SvEmitBtor2PerModuleArgs {
 struct SvCegarArgs {
     #[command(flatten)]
     lift: SvLiftArgs,
-    /// Use Yosys's `setundef -anyseq` instead of the default
-    /// `setundef -zero` (per-cycle havoc on undefined nets).
-    #[arg(long = "setundef-anyseq")]
-    setundef_anyseq: bool,
-    /// Use Yosys's `setundef -anyconst` (one nondeterministic constant
-    /// input per undef bit — the Caliptra CWE-1245 power-up policy).
-    /// `--setundef-anyseq` wins when both are set.
-    #[arg(long = "setundef-anyconst")]
-    setundef_anyconst: bool,
 
     // --- CEGAR flags (identical to `btor2 cegar`) ---
     /// μ-calculus formula evaluated over the lifted KMTS.
@@ -2574,8 +2550,11 @@ struct SvLiftArgs {
     #[arg(long = "top", value_name = "NAME")]
     top: Option<String>,
     /// Lift a multi-clock design onto the model's one implicit clock instead of refusing it.
-    /// An UNDER-approximation: the domains only ever tick together, so a crossing defect cannot
-    /// occur and a HOLDS does not transfer. Every verb's report says so: the
+    /// Every clock of the model then ticks on every step, so a HOLDS does not transfer to the
+    /// design. A VIOLATED transfers only when the merged clocks can tick together: several input
+    /// clocks, or a gated clock. With a divided clock, a clock tied to a constant, a clock with
+    /// no driver in the lifted design, or both edges of one clock, neither verdict transfers.
+    /// Every verb's report says which it is: the
     /// `clock-domains-merged` soundness caveat, in `notes` on `sv verify-auto` and in
     /// `lift_notes` on the other verbs. Also lets through a design clocked only by a derived
     /// (gated, divided, muxed) clock, which then ticks on every step, and a clock with no
@@ -3785,6 +3764,11 @@ fn btor2_check_fsm(args: Btor2CheckFsmArgs) -> Result<(), String> {
             mununu_core::adapter::fsm_scan::fsm_liveness_scan(&content, args.max_width, &terminal)?;
         summary["liveness"] = liveness_json(&inv);
     }
+    // mununu#1285 — the registers the scan's model starts at any value.
+    attach_lift_notes(
+        &mut summary,
+        &mununu_core::adapter::fsm_scan::start_value_notes(&content, args.liveness),
+    )?;
     print_json_summary(&summary)?;
 
     // Exit code: the worst verdict across the checked registers.
@@ -3972,13 +3956,23 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         .map(|s| parse_extra_predicate(s))
         .collect::<Result<Vec<_>, _>>()?;
     let config_specs = parse_config_value_specs(&args.partition)?;
+    let original = content;
     let (content, applied_pins) =
-        mununu_core::adapter::recoverability::apply_pins(&content, &sorted_pins(&args.pin)?)?;
+        mununu_core::adapter::recoverability::apply_pins(&original, &sorted_pins(&args.pin)?)?;
 
     let mut summary = serde_json::json!({
         "file": args.file.display().to_string(),
         "property": recoverability_property_str(&args.target),
     });
+    // mununu#1285 — the registers the decided model starts at any value.
+    attach_lift_notes(
+        &mut summary,
+        &mununu_core::adapter::recoverability::start_value_notes(
+            &original,
+            &content,
+            &applied_pins,
+        ),
+    )?;
     if !applied_pins.is_empty() {
         summary["pins"] = serde_json::json!(applied_pins);
     }
@@ -4758,7 +4752,6 @@ fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
         ));
     }
 
-    let (setundef_anyseq, setundef_anyconst) = (args.setundef_anyseq, args.setundef_anyconst);
     let primary_source_path = args.lift.file.as_ref().map(|p| p.display().to_string());
     // SV → single flattened BTOR2 (the predicate-cube lift wants one transition system, not the
     // per-module split), through the carrier of every lifting `sv` verb: the route's own call.
@@ -4768,8 +4761,6 @@ fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
     } = read_sv_lift(&args.lift)?
         .lift_with_notes_under(LiftReader::Cegar, |yopts| {
             mununu_core::adapter::yosys::YosysOptions {
-                setundef_anyseq,
-                setundef_anyconst,
                 primary_source_path,
                 ..yopts
             }
@@ -8180,8 +8171,6 @@ fn sv_emit_btor2_per_module(args: SvEmitBtor2PerModuleArgs) -> Result<(), String
         additional_sources: additional.into_iter().collect(),
         primary_source_path: Some(args.file.display().to_string()),
         frontend: mununu_core::adapter::yosys::SvFrontend::Slang,
-        setundef_anyseq: args.setundef_anyseq,
-        setundef_anyconst: args.setundef_anyconst,
         per_module_btor: true,
         per_module_output_dir: Some(output_dir.clone()),
         ..Default::default()

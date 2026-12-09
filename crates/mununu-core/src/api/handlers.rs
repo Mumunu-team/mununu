@@ -1442,7 +1442,15 @@ fn btor2_verify_recoverability_handler_impl(
         };
 
     Ok(Json(Btor2VerifyRecoverabilityResponse {
-        lift_notes: Vec::new(),
+        // A BTOR2 request has no lift; the one note it can owe is about the model's start
+        // values (mununu#1285).
+        lift_notes: crate::api::models::lift_note_views(
+            &crate::adapter::recoverability::start_value_notes(
+                &request.content,
+                &content,
+                &applied_pins,
+            ),
+        ),
         outcome: verdict.as_str().to_string(),
         property: recoverability_property_str(&request.target),
         pins: applied_pins,
@@ -1518,7 +1526,11 @@ fn btor2_check_fsm_handler_impl(
     };
 
     Ok(Json(Btor2CheckFsmResponse {
-        lift_notes: Vec::new(),
+        // A BTOR2 request has no lift; the one note it can owe is about the model's start
+        // values (mununu#1285).
+        lift_notes: crate::api::models::lift_note_views(
+            &crate::adapter::fsm_scan::start_value_notes(&request.content, request.liveness),
+        ),
         fsm_registers_checked: findings.iter().filter(|f| f.is_checked()).count(),
         illegal_encodings_found,
         registers,
@@ -2240,11 +2252,7 @@ fn sv_cegar_handler_impl(request: SvCegarRequest) -> ApiResult<Json<Btor2CegarRe
         result: btor2,
     } = sv_lift_of(&request.lift)?
         .lift_with_notes_under(crate::adapter::sv_verify::LiftReader::Cegar, |yopts| {
-            YosysOptions {
-                setundef_anyseq: request.setundef_anyseq,
-                setundef_anyconst: request.setundef_anyconst,
-                ..yopts
-            }
+            YosysOptions { ..yopts }
         })
         .map_err(|message| ApiError::BadRequest {
             message,
@@ -5454,8 +5462,6 @@ members = ["x"]
                 source: "module m(input logic clk); endmodule\n".to_string(),
                 ..Default::default()
             },
-            setundef_anyseq: false,
-            setundef_anyconst: false,
             formula: "nu X. < true > X".to_string(),
             predicates: vec![],
             controllable: vec![],
@@ -5500,8 +5506,6 @@ endmodule
                 source: sv.to_string(),
                 ..Default::default()
             },
-            setundef_anyseq: false,
-            setundef_anyconst: false,
             formula: "nu X. < true > X".to_string(),
             predicates: vec![PredicateSpecRequest {
                 name: "burst_zero".to_string(),
@@ -7125,7 +7129,7 @@ endmodule
         });
         let want = [
             (PARAMETER_OVERRIDE, "scope-caveat", "LIMIT=2"),
-            (CONTROL_SLICE, "scope-caveat", "busy"),
+            (CONTROL_SLICE, "soundness-caveat", "busy"),
             (BLACKBOX_CUT, "soundness-caveat", "vendor_cell"),
         ];
         // The decisions a note list does not report, as `(kind, why)`.

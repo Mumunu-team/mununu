@@ -176,23 +176,6 @@ pub(crate) fn load_with_adapter_mode_extra(
                     .to_string();
                 additional.push((name, content));
             }
-            // `MUNUNU_YOSYS_SETUNDEF_ANYSEQ=1` opt-in for CWE-1245-class
-            // bug-preserving extraction. See the SOUNDNESS comment in
-            // `adapter::yosys::build_script`. CLI-level flag is
-            // deferred — env-var lets the Caliptra PoF fixture's
-            // `validate.sh` opt in without touching every adapter
-            // call-site.
-            let setundef_anyseq = std::env::var("MUNUNU_YOSYS_SETUNDEF_ANYSEQ")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-            // R-Y1 (§Phase 8) — `MUNUNU_YOSYS_SETUNDEF_ANYCONST=1`
-            // opt-in for the intermediate init policy: one nondeterministic
-            // constant input per undef bit (no per-cycle state cells).
-            // Strictly between -zero (masks bugs) and -anyseq (state
-            // explosion). Precedence: ANYSEQ wins if both are set.
-            let setundef_anyconst = std::env::var("MUNUNU_YOSYS_SETUNDEF_ANYCONST")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
             // R-Y2 (§Phase 8 §8.1) + R-S5 (§Phase 9 §9.1) — load the
             // SV sidecar if it exists, apply type-driven widening from
             // typedef enums in the SV source (R-S5), then extract
@@ -245,8 +228,6 @@ pub(crate) fn load_with_adapter_mode_extra(
             let yopts = mununu_core::adapter::yosys::YosysOptions {
                 primary_source_path: Some(path.to_string_lossy().into_owned()),
                 additional_sources: additional,
-                setundef_anyseq,
-                setundef_anyconst,
                 init_policy_overrides,
                 ..Default::default()
             };

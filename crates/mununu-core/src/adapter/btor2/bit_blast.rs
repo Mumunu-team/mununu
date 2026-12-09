@@ -223,6 +223,9 @@ pub fn simulate_one_step_observe(
 pub struct ProbedStep {
     /// The post-step state values, keyed by step name (as [`simulate_one_step`]).
     pub next_state: std::collections::HashMap<String, u128>,
+    /// The post-step value, in full, of every state cell wider than 128 bits (same keys).
+    /// `next_state` holds only the low 128 bits of such a cell (mununu#1284).
+    pub wide_next_state: std::collections::HashMap<String, num_bigint::BigUint>,
     /// The current-cycle value (low 128 bits) of every requested node the evaluator computed.
     pub probed: std::collections::HashMap<Nid, u128>,
     /// Whether every `constraint` holds under this `(state, inputs)` assignment.
@@ -442,8 +445,19 @@ impl<'a> PreparedStep<'a> {
                 )
             })
             .collect();
+        let wide_next_state = self
+            .states
+            .iter()
+            .filter(|sv| sv.width > 128)
+            .filter_map(|sv| {
+                env.values
+                    .get(&sv.nid)
+                    .map(|v| (sv.symbol.clone(), v.to_biguint()))
+            })
+            .collect();
         Ok(ProbedStep {
             next_state,
+            wide_next_state,
             probed,
             admissible,
         })
@@ -3734,21 +3748,10 @@ fn enumerate_and_blast(
     let nondet_init_nids =
         nondeterministic_init_cells(file, &state_meta, &symbols, &anyconst_symbols);
 
-    // SOUNDNESS (§Phase 8 §8.2 — Path 3 follow-up): warn when state
-    // cells silently default to zero. A cell without an `Init` line in
-    // the BTOR2 source AND without a sidecar `init_policy: anyconst`
-    // declaration is being deterministically pinned to zero by the
-    // legacy init path. This is sound iff Yosys ran with
-    // `setundef -zero` (the default) which explicitly zeroes undef
-    // bits. Under `setundef -anyseq/-anyconst` (R-Y1 global flag or
-    // R-Y2 per-signal attribute on a different cell) the cell's
-    // initial value is nondeterministic, and defaulting to zero hides
-    // a class of reset samples from the verdict.
-    //
-    // We cannot tell from BTOR2 alone which policy was used (Yosys
-    // does not annotate the `state` lines with provenance), so this
-    // warning is conservative: it fires whenever the situation
-    // exists, and the user decides whether their flow makes it safe.
+    // SOUNDNESS (mununu#1297, open): a cell with no `init` line and no sidecar
+    // `init_policy: anyconst` starts at 0 here, one start among those the design allows: an
+    // UNDER-approximation of the start states, so a HOLDS covers that start only. The warning
+    // says so and names the cells.
     let uncovered_uninit_signals: Vec<String> =
         uncovered_uninit_cells(file, &state_meta, &symbols, &anyconst_symbols);
     if !uncovered_uninit_signals.is_empty() {
@@ -3769,12 +3772,10 @@ fn enumerate_and_blast(
         warnings.push(AdapterWarning {
             kind: WarningKind::ApproximateTranslation,
             message: format!(
-                "{n} state cell(s) without explicit `Init` line default to zero: \
-                 {names}{suffix}. SOUND only if upstream Yosys ran with \
-                 `setundef -zero` (the default). Under `setundef -anyseq/-anyconst` \
-                 these cells' initial values are nondeterministic; declare them in \
-                 the sidecar with `init_policy: anyconst` so the lift enumerates their \
-                 admissible initial values.",
+                "{n} register(s) the design gives no start value start at 0 in this model: \
+                 {names}{suffix}. The design can start them at any value, so a result here \
+                 covers that one start only. To cover the others, declare each in the \
+                 sidecar with `init_policy: anyconst`.",
                 n = uncovered_uninit_signals.len(),
                 names = shown.join(", "),
                 suffix = suffix
@@ -6610,6 +6611,100 @@ fn read_operand(env: &Env, op: Operand) -> Option<Bv> {
     }
 }
 
+/// The value at cycle 0 of every node that all start states agree on.
+///
+/// The constants, then one pass in declaration order. A state cell has the value of its `init`
+/// line when that value is a constant or already known; an `ite` whose condition is known has the
+/// value of the arm it selects, when that arm is known; any other operator has a value when all
+/// its operands do. A state cell with no `init`, an input and an array are unknown, and so is
+/// everything that reads one outside a dead `ite` arm.
+///
+/// SOUNDNESS: a node is given a value only when no free cell or input can change it, so the
+/// value holds in every start state. The rule reads less than the design allows (`and(0, x)`
+/// stays unknown); a node missed that way is treated by the caller as not constant, the sound
+/// side.
+pub(crate) fn start_constants(file: &Btor2File) -> std::collections::HashMap<Nid, Bv> {
+    known_values(file, &std::collections::HashMap::new(), true)
+}
+
+/// The value of every node that no free state cell and no free input can change, in one cycle.
+///
+/// `inputs` gives the inputs that are held (a reset at its asserted level); every other input
+/// is unknown. With `honor_init` a state cell has the value of its `init` line (the start of a
+/// run); without it every state cell is unknown (any cycle, or a reset cycle entered from any
+/// power-up state).
+///
+/// The rule is the one of [`start_constants`], plus two that need one operand only: an `and`
+/// with a known all-zero operand is zero, and an `or` with a known all-ones operand is all
+/// ones.
+///
+/// SOUNDNESS: a value is given only when it holds whatever the unknowns are. The rule reads
+/// less than the design allows (`x - x` stays unknown); a node missed that way is treated by
+/// the caller as not constant, the sound side.
+pub(crate) fn known_values(
+    file: &Btor2File,
+    inputs: &std::collections::HashMap<Nid, Bv>,
+    honor_init: bool,
+) -> std::collections::HashMap<Nid, Bv> {
+    let init_of: std::collections::HashMap<Nid, Operand> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::Init { state, value, .. } => Some((*state, *value)),
+            _ => None,
+        })
+        .collect();
+    let mut env = Env::default();
+    // The constants first: an `init` line may name one declared after its state cell.
+    for line in &file.lines {
+        if let Node::Const { sort, value } = &line.node
+            && let Some(v) =
+                super::parser::bv_width(file, *sort).and_then(|w| eval_const_value(value, w).ok())
+        {
+            env.values.insert(line.nid, v);
+        }
+    }
+    for line in &file.lines {
+        let value = match &line.node {
+            Node::Const { .. } => continue,
+            Node::Input { .. } => inputs.get(&line.nid).cloned(),
+            Node::State { .. } if honor_init => init_of
+                .get(&line.nid)
+                .and_then(|op| read_operand(&env, *op)),
+            Node::Op {
+                op: Op::Ite, args, ..
+            } => match args.as_slice() {
+                [cond, then_arm, else_arm] => read_operand(&env, *cond).and_then(|c| {
+                    read_operand(&env, if c.to_bool() { *then_arm } else { *else_arm })
+                }),
+                _ => None,
+            },
+            Node::Op { sort, op, args, .. } => super::parser::bv_width(file, *sort).and_then(|w| {
+                // One operand decides: `and` with zero, `or` with all ones.
+                let absorbing = match op {
+                    Op::And => Some(Bv::zero(w)),
+                    Op::Or => Some(Bv::ones(w)),
+                    _ => None,
+                };
+                if let Some(absorbing) = absorbing
+                    && args
+                        .iter()
+                        .take(2)
+                        .any(|a| read_operand(&env, *a).as_ref() == Some(&absorbing))
+                {
+                    return Some(absorbing);
+                }
+                eval_op(*op, &line.immediates, args, w, &env).ok()
+            }),
+            _ => None,
+        };
+        if let Some(v) = value {
+            env.values.insert(line.nid, v);
+        }
+    }
+    env.values
+}
+
 /// Evaluate every node in declaration order, populating `env` with the
 /// computed value for each NID.
 ///
@@ -7038,7 +7133,9 @@ impl crate::adapter::btor2::term_backend::BvTermBackend for ConcreteBackend<'_> 
 
 /// High-level entry: parse + bit-blast + emit.
 pub fn translate(content: &str, options: &AdapterOptions) -> Result<AdapterOutput, AdapterError> {
-    let file = super::parser::parse(content)?;
+    // A state nothing drives is free at every step (a cut point, an `x` constant of the design,
+    // mununu#1216): read here as the input it is, not as a register held at one value.
+    let file = super::parser::nextless_states_as_inputs(super::parser::parse(content)?);
     let (ir, warnings, partition_summary) = to_ir(&file, options)?;
 
     let state_count = ir.automata.first().map(|a| a.states.len()).unwrap_or(0);
@@ -9816,7 +9913,7 @@ mod tests {
         let soundness_warning = out
             .warnings
             .iter()
-            .find(|w| w.message.contains("default to zero"))
+            .find(|w| w.message.contains("start at 0 in this model"))
             .expect("expected SOUNDNESS warning for uninit cell");
         assert!(
             soundness_warning.message.contains("q"),
@@ -9859,7 +9956,7 @@ mod tests {
         assert!(
             !out.warnings
                 .iter()
-                .any(|w| w.message.contains("default to zero")),
+                .any(|w| w.message.contains("start at 0 in this model")),
             "no soundness warning expected when cell is covered by anyconst sidecar"
         );
     }
@@ -9879,7 +9976,7 @@ mod tests {
         assert!(
             !out.warnings
                 .iter()
-                .any(|w| w.message.contains("default to zero")),
+                .any(|w| w.message.contains("start at 0 in this model")),
             "no soundness warning when cell has explicit init"
         );
     }

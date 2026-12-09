@@ -1363,6 +1363,36 @@ pub fn verify_recoverability_refined_explained(
     (verdict, refinement, attribution)
 }
 
+/// mununu#1285 — the note a recoverability report owes its reader when some registers of the
+/// model it decided on have no start value. `model` is what [`apply_pins`] returned (the
+/// post-reset state written in, the pins tied) and `applied` its pins, of which the detected
+/// resets of `original` are the ones named as held. Empty when every register starts at a
+/// value.
+pub fn start_value_notes(
+    original: &str,
+    model: &str,
+    applied: &[String],
+) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
+    use crate::adapter::lift_decisions::{LiftReader, free_start_note};
+    let resets: Vec<String> = crate::adapter::btor2::parser::parse(original)
+        .map(|file| {
+            let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
+            crate::adapter::fsm_scan::detect_resets(&file, &symbols)
+                .into_iter()
+                .map(|(n, v)| format!("{n}={v}"))
+                .filter(|pin| applied.contains(pin))
+                .collect()
+        })
+        .unwrap_or_default();
+    free_start_note(
+        LiftReader::Recoverability,
+        &crate::adapter::btor2::reset_init::free_start_registers(model),
+        &resets,
+    )
+    .into_iter()
+    .collect()
+}
+
 /// Tie each named input to a constant (`--pin SIG=V` / API `pins`) before deciding, so `AG EF
 /// target` is asked with, typically, the reset held inactive. With the reset free every state
 /// recovers by pulsing it, and the plain verdict is a reset-escape `holds`. The tie is exact
@@ -3247,25 +3277,53 @@ pub fn verify_recoverability_scalable_with_source(
     //   - SEL: a Select's reset truth (`mem[key] == K` at cycle 0) depends on the array's reset
     //     CONTENT, which `init_values` (BV-only) does not model. The array is FREE at reset but that
     //     over-APPROXIMATES the initial set, so only a UNANIMOUS `True` is trusted (never `Violated`).
-    let init_map: std::collections::HashMap<String, u128> =
-        init_values.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    //   - DERIVED: the predicate reads a name that is neither a state cell nor an input — a wire
+    //     or an output, a function of the cells (`c = rstn ? cell : 0`). Its start value is not
+    //     free: the cells' `init` lines constrain it, and this path does not compute how. Both
+    //     truth values OVER-approximate the start set, as for SEL (mununu#1277).
     let mut init_cube = 0usize;
     let mut free_init_bits: Vec<usize> = Vec::new();
     let mut free_select_bits: Vec<usize> = Vec::new();
+    let start_cells = start_cell_names(&file);
+    // The cells' `init` values, and the start value of a wire every start state agrees on.
+    let init_values = start_values_with_wires(
+        &file,
+        &init_values,
+        &start_cells,
+        trace
+            .final_predicates
+            .iter()
+            .flat_map(|spec| match compound_map.get(&spec.name) {
+                Some(expr) => expr.registers(),
+                None => vec![spec.register.clone()],
+            }),
+    );
+    let init_map: std::collections::HashMap<String, u128> =
+        init_values.iter().map(|(k, v)| (k.clone(), *v)).collect();
     for (i, spec) in trace.final_predicates.iter().enumerate() {
         match compound_map.get(&spec.name) {
             Some(expr) if expr.has_select() => free_select_bits.push(i),
-            Some(expr) => {
-                if !expr.registers().iter().all(|r| init_values.contains_key(r)) {
-                    free_init_bits.push(i);
-                } else if expr.eval(&init_map) {
-                    init_cube |= 1 << i;
+            Some(expr) => match start_bit(&expr.registers(), &init_values, &start_cells) {
+                StartBit::Pinned => {
+                    if expr.eval(&init_map) {
+                        init_cube |= 1 << i;
+                    }
                 }
-            }
-            None => match init_values.get(&spec.register) {
-                None => free_init_bits.push(i),
-                Some(v) if *v == spec.value as u128 => init_cube |= 1 << i,
-                Some(_) => {}
+                StartBit::Free => free_init_bits.push(i),
+                StartBit::Derived => free_select_bits.push(i),
+            },
+            None => match start_bit(
+                std::slice::from_ref(&spec.register),
+                &init_values,
+                &start_cells,
+            ) {
+                StartBit::Pinned => {
+                    if init_values.get(&spec.register) == Some(&(spec.value as u128)) {
+                        init_cube |= 1 << i;
+                    }
+                }
+                StartBit::Free => free_init_bits.push(i),
+                StartBit::Derived => free_select_bits.push(i),
             },
         }
     }
@@ -3277,11 +3335,108 @@ pub fn verify_recoverability_scalable_with_source(
     ))
 }
 
+/// What the start of a run fixes about one predicate bit of the cube, by the names it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartBit {
+    /// Every name is a state cell with an `init` line: one truth value.
+    Pinned,
+    /// Every name is a state cell or an input, and at least one has no `init` line: BTOR2 leaves
+    /// it free at cycle 0, so both truth values are real start states.
+    Free,
+    /// Some name is neither a state cell nor an input: a wire or an output, whose start value is
+    /// a function of the cells. It is not free, and this path does not compute it.
+    Derived,
+}
+
+/// The names of the model's state cells and inputs: what BTOR2 leaves free at cycle 0 when no
+/// `init` line says otherwise. A cell that has an `init` the start valuation does not carry (a
+/// value past 128 bits, a non-constant operand) is left out: it has one start value, so it is
+/// not free, and [`start_bit`] reads a predicate over it as [`StartBit::Derived`] (mununu#1292).
+fn start_cell_names(
+    file: &crate::adapter::btor2::ast::Btor2File,
+) -> std::collections::HashSet<String> {
+    use crate::adapter::btor2::ast::Node;
+    let symbols = crate::adapter::btor2::parser::collect_symbols(file);
+    let not_carried = crate::adapter::btor2::concrete_oracle::init_not_carried(file);
+    file.lines
+        .iter()
+        .filter(|l| matches!(l.node, Node::State { .. } | Node::Input { .. }))
+        .filter_map(|l| symbols.get(&l.nid).cloned())
+        .filter(|name| !not_carried.contains(name))
+        .collect()
+}
+
+/// `init_values` plus the start value of every wire or output in `names` that all start states
+/// agree on ([`crate::adapter::btor2::bit_blast::start_constants`]): `c = rstn ? cell : 0` with
+/// `rstn` starting at 0 is 0 at cycle 0 whatever `cell` holds. A wire with no such value is left
+/// out, and [`start_bit`] then reads it as [`StartBit::Derived`].
+fn start_values_with_wires(
+    file: &crate::adapter::btor2::ast::Btor2File,
+    init_values: &BTreeMap<String, u128>,
+    start_cells: &std::collections::HashSet<String>,
+    names: impl Iterator<Item = String>,
+) -> BTreeMap<String, u128> {
+    use crate::adapter::btor2::ast::Node;
+    let mut out = init_values.clone();
+    let mut constants = None;
+    for name in names {
+        if out.contains_key(&name) || start_cells.contains(&name) {
+            continue;
+        }
+        let signal = file.lines.iter().find_map(|l| match &l.node {
+            Node::Output {
+                signal,
+                symbol: Some(s),
+            } if *s == name => Some((signal.nid(), signal.is_negated())),
+            Node::Op {
+                symbol: Some(s), ..
+            } if *s == name => Some((l.nid, false)),
+            _ => None,
+        });
+        let Some((nid, negated)) = signal else {
+            continue;
+        };
+        let constants = constants
+            .get_or_insert_with(|| crate::adapter::btor2::bit_blast::start_constants(file));
+        let Some(value) = constants.get(&nid) else {
+            continue;
+        };
+        let value = if negated { value.not() } else { value.clone() };
+        if let Some(v) = value.to_u128() {
+            out.insert(name, v);
+        }
+    }
+    out
+}
+
+/// SOUNDNESS: a bit is enumerated as a real start state only over names BTOR2 leaves free. A
+/// name absent from `init_values` used to be read as free whatever it was; over a wire that
+/// made a start state the design does not have, and a `False` there shipped as `Violated`
+/// (mununu#1277). `Derived` over-approximates the start set: sound for `Holds`, and
+/// `reset_cube_verdict` reads a `False` flavour of it as `Unknown`.
+fn start_bit(
+    names: &[String],
+    init_values: &BTreeMap<String, u128>,
+    start_cells: &std::collections::HashSet<String>,
+) -> StartBit {
+    if names.iter().all(|n| init_values.contains_key(n)) {
+        StartBit::Pinned
+    } else if names
+        .iter()
+        .all(|n| init_values.contains_key(n) || start_cells.contains(n))
+    {
+        StartBit::Free
+    } else {
+        StartBit::Derived
+    }
+}
+
 /// The verdict at the design's initial cube(s), enumerating the bits whose reset truth is not pinned.
 ///
 /// `free_init_bits` are predicate bits over a register with no `init` (or an input): every flavour
 /// is a REAL initial state, so a `False` flavour is a sound `Violated` and `Holds` needs all `True`.
-/// `free_select_bits` are array-content bits: the free content OVER-approximates the initial set, so
+/// `free_select_bits` are array-content bits, and bits over a wire or an output
+/// ([`StartBit::Derived`]): the free content OVER-approximates the initial set, so
 /// across those flavours only a unanimous `True` is trusted — a `False` there may be an initial
 /// array content the design never has, and is read as `Unknown`. Bounded: more than
 /// `MAX_FREE_RESET_BITS` free bits abstain (the 2^k enumeration stays small).
@@ -3782,23 +3937,50 @@ pub fn verify_safety_cube(
     // enumerated over both truth values — every flavour is a real initial state — rather than
     // pinned to 0, which would claim `AG ¬bad` from ONE initial state (unsound `Holds`). See
     // `reset_cube_verdict`.
-    let init_map: std::collections::HashMap<String, u128> =
-        init_values.iter().map(|(k, v)| (k.clone(), *v)).collect();
     let mut init_cube = 0usize;
     let mut free_init_bits: Vec<usize> = Vec::new();
+    // A predicate over a wire or an output: both truth values over-approximate the start set,
+    // so a `False` flavour is read as `Unknown` (mununu#1277; see `StartBit`).
+    let mut derived_bits: Vec<usize> = Vec::new();
+    let start_cells = start_cell_names(&file);
+    // The cells' `init` values, and the start value of a wire every start state agrees on.
+    let init_values = start_values_with_wires(
+        &file,
+        &init_values,
+        &start_cells,
+        trace
+            .final_predicates
+            .iter()
+            .flat_map(|spec| match compound_map.get(&spec.name) {
+                Some(expr) => expr.registers(),
+                None => vec![spec.register.clone()],
+            }),
+    );
+    let init_map: std::collections::HashMap<String, u128> =
+        init_values.iter().map(|(k, v)| (k.clone(), *v)).collect();
     for (i, spec) in trace.final_predicates.iter().enumerate() {
         match compound_map.get(&spec.name) {
-            Some(expr) => {
-                if !expr.registers().iter().all(|r| init_values.contains_key(r)) {
-                    free_init_bits.push(i);
-                } else if expr.eval(&init_map) {
-                    init_cube |= 1 << i;
+            Some(expr) => match start_bit(&expr.registers(), &init_values, &start_cells) {
+                StartBit::Pinned => {
+                    if expr.eval(&init_map) {
+                        init_cube |= 1 << i;
+                    }
                 }
-            }
-            None => match init_values.get(&spec.register) {
-                None => free_init_bits.push(i),
-                Some(v) if *v == spec.value as u128 => init_cube |= 1 << i,
-                Some(_) => {}
+                StartBit::Free => free_init_bits.push(i),
+                StartBit::Derived => derived_bits.push(i),
+            },
+            None => match start_bit(
+                std::slice::from_ref(&spec.register),
+                &init_values,
+                &start_cells,
+            ) {
+                StartBit::Pinned => {
+                    if init_values.get(&spec.register) == Some(&(spec.value as u128)) {
+                        init_cube |= 1 << i;
+                    }
+                }
+                StartBit::Free => free_init_bits.push(i),
+                StartBit::Derived => derived_bits.push(i),
             },
         }
     }
@@ -3806,7 +3988,7 @@ pub fn verify_safety_cube(
         |cube| trace.final_verdict.verdict_at(cube),
         init_cube,
         &free_init_bits,
-        &[],
+        &derived_bits,
     );
     // SOUNDNESS: with `constraint` lines the cube's must-path may violate an assumption, so a
     // `Violated` is not trustworthy — downgrade to `Unknown`. `Holds` stays (over-approx is sound).
@@ -3825,6 +4007,145 @@ pub fn verify_safety_cube(
 mod tests {
     use super::*;
     use crate::adapter::btor2::symbolic_bitblast::exact_symbolic_verdict;
+
+    /// mununu#1277's design as lifted: `c` is an OUTPUT, `ite(rstn, <unnamed cell>, 0)`; the
+    /// cell has no `init`, `rstn` starts at 0 and then stays 1; the cell's next value reads a
+    /// 256x8 memory. `c` is 0 in every reachable state.
+    const X1277_MODEL: &str = r#"1 sort bitvec 1
+2 input 1 we
+3 sort bitvec 8
+4 input 3 d
+5 input 3 a
+6 input 1 clk
+7 sort bitvec 4
+8 const 7 0000
+9 state 7
+10 const 1 0
+11 state 1 rstn
+12 init 1 11 10
+13 ite 7 11 9 8
+14 output 13 c
+15 state 3 q
+16 const 1 1
+17 sort bitvec 3
+18 slice 17 13 3 1
+19 concat 7 18 16
+20 slice 1 15 0 0
+21 ite 7 20 13 19
+22 redor 1 13
+23 not 1 22
+24 ite 7 23 8 21
+25 ite 7 11 24 8
+26 next 7 9 25
+27 next 1 11 16
+28 sort array 3 3
+29 state 28 mem
+30 read 3 29 5
+31 next 3 15 30
+32 const 3 00000000
+33 const 3 11111111
+34 ite 1 2 16 10
+35 ite 3 34 33 32
+36 read 3 29 5
+37 not 3 35
+38 and 3 36 37
+39 and 3 4 35
+40 or 3 39 38
+41 write 28 29 5 40
+42 redor 1 35
+43 ite 28 42 41 29
+44 next 28 29 43 mem
+"#;
+
+    #[test]
+    fn x1277_a_target_over_a_wire_is_not_violated_from_a_start_state_the_design_lacks() {
+        let v = verify_recoverability_scalable(X1277_MODEL, "c == 0", &[])
+            .expect("the cube path runs on the issue's model");
+        assert_eq!(
+            v,
+            PropertyVerdict::Holds,
+            "`c` is 0 in every reachable state, so `AG EF (c == 0)` holds"
+        );
+    }
+
+    /// The control for mununu#1277: the same shape with the wire held at 1. `c = rstn ? cell : 1`
+    /// starts at 1 and the cell then keeps it, so `c == 0` is never reached and the start value
+    /// read off the wire is what makes the trap a definite `Violated`.
+    #[test]
+    fn x1277_a_wire_that_starts_off_target_and_stays_there_is_violated() {
+        const STUCK_AT_ONE: &str = "1 sort bitvec 1\n2 sort bitvec 4\n3 state 1 rstn\n4 zero 1\n\
+             5 init 1 3 4\n6 one 1\n7 next 1 3 6\n8 state 2\n9 constd 2 1\n10 ite 2 3 8 9\n\
+             11 output 10 c\n12 ite 2 3 10 9\n13 next 2 8 12\n";
+        let v = verify_recoverability_scalable(STUCK_AT_ONE, "c == 0", &[])
+            .expect("the cube path runs");
+        assert_eq!(v, PropertyVerdict::Violated);
+        let file = crate::adapter::btor2::parser::parse(STUCK_AT_ONE).expect("parses");
+        let constants = crate::adapter::btor2::bit_blast::start_constants(&file);
+        // rstn (3) starts at 0, the wire (10) at 1; the cell (8) has no start value.
+        assert_eq!(constants.get(&3).and_then(|v| v.to_u128()), Some(0));
+        assert_eq!(constants.get(&10).and_then(|v| v.to_u128()), Some(1));
+        assert!(!constants.contains_key(&8));
+    }
+
+    /// What varies (mununu#1277): what a name a start-cube bit reads IS in the model. Only a
+    /// state cell or an input with no `init` is free at cycle 0; a wire or an output is not.
+    #[test]
+    fn a_start_cube_bit_is_free_only_over_names_btor2_leaves_free() {
+        let file = crate::adapter::btor2::parser::parse(
+            "1 sort bitvec 1\n2 input 1 en\n3 state 1 pinned\n4 zero 1\n5 init 1 3 4\n\
+             6 state 1 loose\n7 and 1 3 6\n8 output 7 wire\n9 next 1 3 3\n10 next 1 6 6\n",
+        )
+        .expect("parses");
+        let init = crate::adapter::btor2::concrete_oracle::init_valuation(&file);
+        let cells = start_cell_names(&file);
+        let n = |names: &[&str]| -> Vec<String> { names.iter().map(|s| s.to_string()).collect() };
+        for (names, want) in [
+            (n(&["pinned"]), StartBit::Pinned),
+            (n(&["loose"]), StartBit::Free),
+            (n(&["en"]), StartBit::Free),
+            (n(&["pinned", "loose"]), StartBit::Free),
+            (n(&["wire"]), StartBit::Derived),
+            (n(&["pinned", "wire"]), StartBit::Derived),
+            (n(&["loose", "wire"]), StartBit::Derived),
+            (n(&["not_in_the_model"]), StartBit::Derived),
+        ] {
+            assert_eq!(start_bit(&names, &init, &cells), want, "{names:?}");
+        }
+        // mununu#1292 — a cell with an `init` the start valuation cannot carry is not free.
+        let wide = crate::adapter::btor2::parser::parse(&format!(
+            "1 sort bitvec 200\n2 state 1 q\n3 consth 1 8{}\n4 init 1 2 3\n5 next 1 2 2\n",
+            "0".repeat(49)
+        ))
+        .expect("parses");
+        assert_eq!(
+            start_bit(
+                &n(&["q"]),
+                &crate::adapter::btor2::concrete_oracle::init_valuation(&wide),
+                &start_cell_names(&wide)
+            ),
+            StartBit::Derived
+        );
+        // A `False` flavour of a derived bit is `Unknown`; of a free bit, `Violated`.
+        let at = |cube: usize| {
+            if cube & 1 == 1 {
+                Trit::False
+            } else {
+                Trit::True
+            }
+        };
+        assert_eq!(
+            reset_cube_verdict(at, 0, &[0], &[]),
+            PropertyVerdict::Violated
+        );
+        assert_eq!(
+            reset_cube_verdict(at, 0, &[], &[0]),
+            PropertyVerdict::Unknown
+        );
+        assert_eq!(
+            reset_cube_verdict(|_| Trit::True, 0, &[], &[0]),
+            PropertyVerdict::Holds
+        );
+    }
 
     // IC3ia I1 DE-RISK — relative-inductive (Houdini) conjunction discovery. The load-bearing question:
     // can we discover a CONJUNCTIVE invariant `P1 ∧ P2` where NEITHER `Pi` is inductive alone (so the
@@ -6193,5 +6514,76 @@ mod tests {
                 assert_ne!(notes[0], notes[2], "{kind:?}: and another for an unknown");
             }
         }
+    }
+    /// A design as yosys lifts it: `c_q` (cell 9) has an asynchronous reset to 3 on `rst_ni`,
+    /// `u_q` (cell 5) toggles under `en_i` and no reset reaches it.
+    const ONE_UNRESET: &str = "\
+1 sort bitvec 1
+2 input 1 en_i
+3 input 1 rst_ni
+4 input 1 clk_i
+5 state 1 u_q
+6 output 5 u_o
+7 sort bitvec 4
+8 const 7 0011
+9 state 7
+10 ite 7 3 9 8
+11 output 10 c_o
+12 uext 7 10 0 c_q
+13 not 1 5
+14 ite 1 2 13 5
+15 next 1 5 14
+16 const 7 0001
+17 add 7 10 16
+18 const 7 1001
+19 ult 1 10 18
+20 and 1 2 19
+21 ite 7 20 17 10
+22 ite 7 3 21 8
+23 next 7 9 22
+";
+
+    /// mununu#1285 — a recoverability report names the registers its model starts at any value.
+    /// What varies is the pins: with the reset held inactive its values are written in and only
+    /// the register no reset reaches is free; with the reset left free nothing is written in,
+    /// so every register starts at any value and no reset is named as held.
+    #[test]
+    fn x1285_recoverability_names_the_registers_that_start_at_any_value() {
+        let pins = [("rst_ni".to_string(), 1u64)];
+        let (model, applied) = apply_pins(ONE_UNRESET, &pins).expect("the reset is an input");
+        let notes = start_value_notes(ONE_UNRESET, &model, &applied);
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        assert_eq!(notes[0].kind, "free-start-values");
+        assert_eq!(notes[0].items, vec!["u_q".to_string()]);
+        assert!(
+            notes[0].summary.contains("rst_ni=1"),
+            "{}",
+            notes[0].summary
+        );
+        assert!(notes[0].detail.contains("VIOLATED"), "{}", notes[0].detail);
+
+        let (model, applied) = apply_pins(ONE_UNRESET, &[]).expect("no pin");
+        let notes = start_value_notes(ONE_UNRESET, &model, &applied);
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        assert_eq!(
+            notes[0].items,
+            vec!["c_q".to_string(), "u_q".to_string()],
+            "both registers, the unnamed cell under its alias"
+        );
+        assert!(
+            notes[0].summary.contains("no reset was held inactive"),
+            "{}",
+            notes[0].summary
+        );
+
+        // A pin that is not a reset is not named as one.
+        let pins = [("en_i".to_string(), 1u64)];
+        let (model, applied) = apply_pins(ONE_UNRESET, &pins).expect("an input");
+        let notes = start_value_notes(ONE_UNRESET, &model, &applied);
+        assert!(
+            notes[0].summary.contains("no reset was held inactive"),
+            "{}",
+            notes[0].summary
+        );
     }
 }

@@ -22,8 +22,8 @@
 //! Before mununu#579 the cube's 0 stood against the other two — opposite soundness postures on
 //! cycle 0 within one portfolio run, the cube's being unsound for `HOLDS` — and that split is the
 //! leading mechanism for mununu#577's pair of mutually-wrong verdicts. A free start set is sound
-//! for `HOLDS`; a `VIOLATED` that rests on it under a PINNED reset is withheld by
-//! `verify_auto::downgrade_violated_on_unestablished_init` (mununu#578). What this pass does is
+//! for `HOLDS`, and a `VIOLATED` from it is a run of the design as written: the registers are
+//! named by `verify_auto::note_free_start_values` (mununu#1283). What this pass does is
 //! shrink the free set: a register whose reset value is recoverable reaches every path WITH an
 //! `init`.
 //!
@@ -57,9 +57,11 @@
 //! and it produced confident violations of properties the hardware satisfies.
 
 use crate::adapter::AdapterError;
-use crate::adapter::btor2::ast::{Nid, Node, Sort};
-use crate::adapter::btor2::bit_blast::simulate_one_step;
+use crate::adapter::btor2::ast::{Btor2File, Nid, Node, Sort};
+use crate::adapter::btor2::bit_blast::known_values;
+use crate::adapter::btor2::bv::Bv;
 use crate::adapter::btor2::parser;
+use num_bigint::BigUint;
 use std::collections::HashMap;
 
 /// Inject `init` lines at the post-reset state for a reset-gated async-reset
@@ -75,12 +77,11 @@ use std::collections::HashMap;
 /// deliberate construction, and pinning cycle 0 would narrow that abstraction — which removes
 /// start states, and so would be unsound for HOLDS rather than for VIOLATED).
 ///
-/// The post-reset state is `simulate_one_step` from the all-zero power-on cube
-/// with each reset input pinned to its ASSERTED level (the complement of its
-/// inactive level). A reset-register's next-state mux then selects its
-/// `ResetValue`; a register with no reset advances one cycle from 0 (its
-/// post-reset value is whatever a held-reset cycle yields — the faithful "one
-/// reset cycle then release" state).
+/// The post-reset value of a cell is the value of its `next` in a cycle with each reset input
+/// at its ASSERTED level (the complement of its inactive level), when that value is the same
+/// from every power-up state and under every other input ([`known_values`]). A register no
+/// reset reaches (`always_ff @(posedge clk) if (en) q <= !q;`), and one whose reset value reads
+/// another register, is left without an `init`: free at cycle 0 (mununu#1280).
 pub fn inject_reset_init(content: &str, resets: &[(String, u64)]) -> Result<String, AdapterError> {
     if resets.is_empty() {
         return Ok(content.to_string());
@@ -100,9 +101,6 @@ pub fn inject_reset_init(content: &str, resets: &[(String, u64)]) -> Result<Stri
     // design that found this (mununu#577): ONE `init`, for an array, against TEN init-less
     // async-reset registers, every one of them left free at cycle 0. Those free registers then
     // produced a confident `AG(drop_q <= 1) VIOLATED` on RTL that bounds `drop_q` at 1.
-    //
-    // Per-cell is also what the sibling `inject_zero_init` below already does, and the two now
-    // agree on which cells they may touch.
     let has_init: std::collections::HashSet<Nid> = file
         .lines
         .iter()
@@ -113,7 +111,7 @@ pub fn inject_reset_init(content: &str, resets: &[(String, u64)]) -> Result<Stri
         .collect();
 
     // Array-sorted states are skipped: a `constd` init is ill-typed for one, and a memory's
-    // power-up is not a scalar reset value. (Same exclusion as `inject_zero_init`.) This is not
+    // power-up is not a scalar reset value. This is not
     // merely tidiness — it is what the coarse guard was accidentally providing, since an
     // array-bearing design never reached this loop at all.
     let bitvec_sorts: std::collections::HashSet<Nid> = file
@@ -167,57 +165,65 @@ pub fn inject_reset_init(content: &str, resets: &[(String, u64)]) -> Result<Stri
     }
 
     // Reset ASSERTED = complement of the inactive level (resets are 1-bit).
-    // Registers default 0 (setundef -zero power-on); non-reset inputs default 0.
-    let reset_inputs: HashMap<String, u128> = resets
+    let asserted: HashMap<&str, bool> = resets
         .iter()
-        .map(|(name, inactive)| {
-            let asserted: u128 = if *inactive == 0 { 1 } else { 0 };
-            (name.clone(), asserted)
+        .map(|(name, inactive)| (name.as_str(), *inactive == 0))
+        .collect();
+    let reset_inputs: HashMap<Nid, Bv> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::Input { sort, .. } => {
+                let level = *asserted.get(symbols.get(&l.nid)?.as_str())?;
+                let width = parser::bv_width(&file, *sort)?;
+                Some((l.nid, Bv::from_u128_width(u128::from(level), width)))
+            }
+            _ => None,
         })
         .collect();
-    // mununu#578 — simulation is the PREFERRED reader, not the only one.
-    //
-    // `simulate_one_step` runs the Phase-1 bit-blaster, which does not implement the array
-    // operators: a design that READS a memory fails with *"operator Read unsupported"*. That never
-    // surfaced before because the per-design guard above turned the whole pass off for any design
-    // with a memory — the guard was quietly doing a second job nobody had written down, and
-    // narrowing it to the job it documents exposed the other one.
-    //
-    // Propagating that error is not an option: it would fail the run outright for a large class of
-    // ordinary RTL. Nor is giving up, which is what left mununu#577's registers free.
-    //
-    // So when the model cannot be simulated, read each reset value directly off the **arm of the
-    // reset mux that the pin will make dead**. `async2sync` emits `next(q) = ite(rst, d, RESET)`,
-    // so the reset value is sitting there as a literal; a register whose dead arm is not a constant
-    // is skipped rather than guessed. This reads strictly less than simulation (it cannot evaluate
-    // a computed reset, and it does not advance a reset-less register by a cycle), which is why it
-    // is the fallback and not the default.
-    let appended = match simulate_one_step(&file, &HashMap::new(), &reset_inputs) {
-        Ok(post_reset) => {
-            let mut next_nid: Nid = file.lines.iter().map(|l| l.nid).max().unwrap_or(0) + 1;
-            let mut appended: Vec<String> = Vec::new();
-            for (state_nid, sort_nid, key) in &states {
-                let value = post_reset.get(key).copied().unwrap_or(0);
-                let const_nid = next_nid;
-                next_nid += 1;
-                let init_nid = next_nid;
-                next_nid += 1;
-                appended.push(format!("{const_nid} constd {sort_nid} {value}"));
-                appended.push(format!(
-                    "{init_nid} init {sort_nid} {state_nid} {const_nid}"
-                ));
-            }
-            appended
-        }
-        Err(e) => {
-            tracing::debug!(
-                error = %e.message,
-                "mununu#578: model not simulable (array ops are outside the Phase-1 bit-blaster); \
-                 reading reset values off the reset mux instead"
-            );
-            reset_init_from_mux_arms(&file, &states, resets)
-        }
-    };
+    // One reader (mununu#1283). The value of each node in a cycle with the resets asserted,
+    // where it is the same from every power-up state and under every other input: constants,
+    // the reset inputs, the arm a known `ite` condition selects, an operator over known
+    // operands. A memory is unknown like any other state, so a design that reads one is read
+    // the same way — the simulator this pass used to run could not step such a design, and the
+    // fallback read only a literal on the reset mux's dead arm, which left a register with a
+    // computed reset value free although the reset sets it.
+    let known = known_values(&file, &reset_inputs, false);
+    let next_of: HashMap<Nid, crate::adapter::btor2::ast::Operand> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::Next { state, value, .. } => Some((*state, *value)),
+            _ => None,
+        })
+        .collect();
+    let mut next_nid: Nid = file.lines.iter().map(|l| l.nid).max().unwrap_or(0) + 1;
+    let mut appended: Vec<String> = Vec::new();
+    for (state_nid, sort_nid, _) in &states {
+        // SOUNDNESS: a cell whose value after the reset cycle depends on a power-up value or
+        // on another input gets no `init` and stays free at cycle 0 — every value it can then
+        // hold is a start state. Writing one of them instead narrows the start set to a
+        // power-up the design does not promise, which is unsound for HOLDS (mununu#1280).
+        let Some(value) = next_of.get(state_nid).and_then(|next| {
+            let v = known.get(&next.nid())?;
+            Some(if next.is_negated() {
+                v.not()
+            } else {
+                v.clone()
+            })
+        }) else {
+            continue;
+        };
+        let const_nid = next_nid;
+        next_nid += 1;
+        let init_nid = next_nid;
+        next_nid += 1;
+        // In full at the cell's width (mununu#1284).
+        appended.push(const_line(const_nid, *sort_nid, &value.to_biguint()));
+        appended.push(format!(
+            "{init_nid} init {sort_nid} {state_nid} {const_nid}"
+        ));
+    }
     if appended.is_empty() {
         return Ok(content.to_string());
     }
@@ -225,196 +231,60 @@ pub fn inject_reset_init(content: &str, resets: &[(String, u64)]) -> Result<Stri
     Ok(format!("{}\n{}\n", content.trim_end(), appended.join("\n")))
 }
 
-/// Read each register's reset value off the arm of its reset mux that the reset pin will kill.
-///
-/// Used when [`simulate_one_step`] cannot run the model — in practice, whenever the design reads a
-/// memory, since the array operators are outside the Phase-1 bit-blaster. Returns the `constd` +
-/// `init` line pairs to append, which is empty when nothing is recoverable.
-///
-/// **Polarity is derived, not special-cased.** The pin ties the reset to its *inactive* level, so
-/// the arm that level does NOT select is what the design does while the reset is asserted — i.e.
-/// the reset value. An active-low `rst_n` pinned to 1 gives `ite(rst_n, d, RESET)` → the `else`
-/// arm; an active-high `rst` pinned to 0 gives `ite(rst, RESET, d)` → the `then` arm. A negated
-/// operand flips the selection.
-///
-/// A register whose dead arm is not a literal constant is **skipped**: `next = ite(rst, d, q)` is a
-/// flop that holds through reset and genuinely has no reset value, and anything computed is not a
-/// value this pass can name. Skipping leaves it free, which the mununu#577 guard then reports
-/// honestly — far better than inventing a zero.
-fn reset_init_from_mux_arms(
-    file: &crate::adapter::btor2::ast::Btor2File,
-    states: &[(Nid, Nid, String)],
-    resets: &[(String, u64)],
-) -> Vec<String> {
-    use crate::adapter::btor2::ast::{ConstValue, Op};
-
-    // Reset INPUT nids — this runs before the pin, so a reset is still a free input.
-    let symbols = parser::collect_symbols(file);
-    let want: HashMap<&str, u64> = resets.iter().map(|(n, v)| (n.as_str(), *v)).collect();
-    let reset_nids: HashMap<Nid, u64> = file
-        .lines
-        .iter()
-        .filter_map(|l| match &l.node {
-            Node::Input { .. } => {
-                let sym = symbols.get(&l.nid)?;
-                Some((l.nid, *want.get(sym.as_str())?))
-            }
-            _ => None,
-        })
-        .collect();
-    if reset_nids.is_empty() {
-        return Vec::new();
+/// The constant line of an injected `init`. A value that fits the parser's decimal literal is
+/// written as `constd`; a larger one as `consth`, which has no width limit.
+fn const_line(nid: Nid, sort: Nid, value: &BigUint) -> String {
+    if value.bits() <= 126 {
+        format!("{nid} constd {sort} {value}")
+    } else {
+        format!("{nid} consth {sort} {value:x}")
     }
-
-    let next_of: HashMap<Nid, Nid> = file
-        .lines
-        .iter()
-        .filter_map(|l| match &l.node {
-            Node::Next { state, value, .. } => Some((*state, value.nid())),
-            _ => None,
-        })
-        .collect();
-
-    let mut next_nid: Nid = file.lines.iter().map(|l| l.nid).max().unwrap_or(0) + 1;
-    let mut appended: Vec<String> = Vec::new();
-    for (state_nid, sort_nid, _) in states {
-        let Some(next_fn) = next_of.get(state_nid).and_then(|n| file.lookup(*n)) else {
-            continue;
-        };
-        let Node::Op {
-            op: Op::Ite, args, ..
-        } = &next_fn.node
-        else {
-            continue;
-        };
-        let [cond, then_arm, else_arm] = args.as_slice() else {
-            continue;
-        };
-        let Some(&inactive) = reset_nids.get(&cond.nid()) else {
-            continue;
-        };
-        let selects_then = if cond.is_negated() {
-            inactive == 0
-        } else {
-            inactive != 0
-        };
-        let dead = if selects_then { else_arm } else { then_arm };
-        // Only an UNNEGATED literal. A negated operand is a bit-inversion of the node, which is not
-        // a shape yosys emits for a reset arm; declining keeps this to the shape it was measured on.
-        if dead.is_negated() {
-            continue;
-        }
-        let Some(line) = file.lookup(dead.nid()) else {
-            continue;
-        };
-        let Node::Const { value, .. } = &line.node else {
-            continue;
-        };
-        let decimal: u128 = match value {
-            ConstValue::Zero => 0,
-            ConstValue::One => 1,
-            ConstValue::Bin(b) => match u128::from_str_radix(b, 2) {
-                Ok(v) => v,
-                Err(_) => continue,
-            },
-            ConstValue::Hex(h) => match u128::from_str_radix(h, 16) {
-                Ok(v) => v,
-                Err(_) => continue,
-            },
-            ConstValue::Dec(d) if *d >= 0 => *d as u128,
-            // `ones` needs the sort width to render as a decimal, and a negative `constd` is not a
-            // reset literal yosys emits. Skip rather than mis-render.
-            _ => continue,
-        };
-        let const_nid = next_nid;
-        next_nid += 1;
-        let init_nid = next_nid;
-        next_nid += 1;
-        appended.push(format!("{const_nid} constd {sort_nid} {decimal}"));
-        appended.push(format!(
-            "{init_nid} init {sort_nid} {state_nid} {const_nid}"
-        ));
-    }
-    appended
 }
 
-/// Complete the BTOR2 init to the `setundef -zero` power-on: append an `init … 0`
-/// line for every BITVEC state cell that carries no `init` line.
+/// The state cells of `file` that start at any value: a cell with a `next` and no `init`.
 ///
-/// **Why.** Every evaluation path leaves an init-less state cell **FREE** at cycle 0 (converged
-/// on mununu#579; see this module's header), per BTOR2's nondeterministic-init semantics. On a
-/// RESET-LESS design that is not the semantics the RTL author gets from synthesis: yosys's
-/// `setundef -zero` powers the cell up at 0, and a *partial* `initial` (a Xilinx-style wrapper:
-/// `initial state = IDLE` but an init-less status flop) would otherwise hand every engine a
-/// power-up counterexample at a value the flop never takes. Writing the 0 into the model is the
-/// established cycle-0 value, stated once in the BTOR2 rather than assumed by any engine. (Before
-/// mununu#579 this pass also papered over a real disagreement — the cube pinned 0 while the exact
-/// engine and the portfolio left the cell free, a verdict DISAGREEMENT on exactly these designs;
-/// that disagreement is gone, and the pass now only establishes a value.)
-///
-/// **Scope / soundness.** Only for the reset-gated verify-auto path (its lift is
-/// the `setundef -zero` model the cube/exact already assume); raw `btor2 verify`
-/// keeps BTOR2's free-init semantics. Existing `init` lines — authoritative
-/// `initial` values, or [`inject_reset_init`]'s post-reset state — are LEFT
-/// UNTOUCHED; only init-less cells are completed. Array-sorted states are skipped
-/// (a `constd` init is ill-typed for them).
-pub fn inject_zero_init(content: &str) -> Result<String, AdapterError> {
-    let file = parser::parse(content).map_err(|mut e| {
-        e.message = format!("adapter/btor2/reset_init(zero-init): {}", e.message);
-        e
-    })?;
-
-    // Sort nids that are bitvec — array-sorted states are skipped.
-    let bitvec_sorts: std::collections::HashSet<Nid> = file
-        .lines
-        .iter()
-        .filter_map(|l| match &l.node {
-            Node::Sort {
-                sort: Sort::BitVec { .. },
-            } => Some(l.nid),
-            _ => None,
-        })
-        .collect();
-
-    // States that already carry an `init` line stay authoritative.
-    let has_init: std::collections::HashSet<Nid> = file
-        .lines
-        .iter()
-        .filter_map(|l| match &l.node {
-            Node::Init { state, .. } => Some(*state),
-            _ => None,
-        })
-        .collect();
-
-    let initless: Vec<(Nid, Nid)> = file
-        .lines
-        .iter()
-        .filter_map(|l| match &l.node {
-            Node::State { sort, .. }
-                if !has_init.contains(&l.nid) && bitvec_sorts.contains(sort) =>
-            {
-                Some((l.nid, *sort))
+/// A cell with no `next` (a `--cutpoint`, a black-boxed output, an `'x`) is free at every cycle
+/// and is not a start value (mununu#578). In file order.
+pub(crate) fn free_start_cells(file: &Btor2File) -> Vec<Nid> {
+    let mut has_init = std::collections::HashSet::new();
+    let mut has_next = std::collections::HashSet::new();
+    for l in &file.lines {
+        match &l.node {
+            Node::Init { state, .. } => {
+                has_init.insert(*state);
             }
-            _ => None,
+            Node::Next { state, .. } => {
+                has_next.insert(*state);
+            }
+            _ => {}
+        }
+    }
+    file.lines
+        .iter()
+        .filter(|l| {
+            matches!(l.node, Node::State { .. })
+                && !has_init.contains(&l.nid)
+                && has_next.contains(&l.nid)
         })
-        .collect();
-    if initless.is_empty() {
-        return Ok(content.to_string());
-    }
+        .map(|l| l.nid)
+        .collect()
+}
 
-    let mut next_nid: Nid = file.lines.iter().map(|l| l.nid).max().unwrap_or(0) + 1;
-    let mut appended: Vec<String> = Vec::new();
-    for (state_nid, sort_nid) in &initless {
-        let const_nid = next_nid;
-        next_nid += 1;
-        let init_nid = next_nid;
-        next_nid += 1;
-        appended.push(format!("{const_nid} constd {sort_nid} 0"));
-        appended.push(format!(
-            "{init_nid} init {sort_nid} {state_nid} {const_nid}"
-        ));
-    }
-    Ok(format!("{}\n{}\n", content.trim_end(), appended.join("\n")))
+/// [`free_start_cells`] by the names the design gives them, sorted. Empty when `btor2` does not parse: the verb that reads it reports that.
+pub(crate) fn free_start_registers(btor2: &str) -> Vec<String> {
+    let Ok(file) = crate::adapter::btor2::parser::parse(btor2) else {
+        return Vec::new();
+    };
+    // The name `check-fsm` reports a register under (its own symbol, or the alias yosys gives
+    // its current value); an unnamed cell by its node id.
+    let names_of = crate::adapter::btor2::parser::canonical_register_names(&file);
+    let mut names: Vec<String> = free_start_cells(&file)
+        .into_iter()
+        .map(|n| names_of.get(&n).cloned().unwrap_or_else(|| format!("n{n}")))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 #[cfg(test)]
@@ -500,6 +370,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::adapter::btor2::bit_blast::eval_const_value;
 
     /// Resolve a state cell's init value (mirrors how the exact engine's
     /// `initial_state_bdd` reads the BTOR2 init), for assertions.
@@ -529,6 +400,119 @@ mod tests {
                 _ => None,
             }
         })
+    }
+
+    /// The value the injected `init` of `state_symbol` gives it, in full, at the cell's width.
+    fn init_value_wide(content: &str, state_symbol: &str) -> Option<BigUint> {
+        let file = parser::parse(content).ok()?;
+        let symbols = parser::collect_symbols(&file);
+        let (state_nid, sort) = file.lines.iter().find_map(|l| match &l.node {
+            Node::State { sort, .. }
+                if symbols.get(&l.nid).map(String::as_str) == Some(state_symbol) =>
+            {
+                Some((l.nid, *sort))
+            }
+            _ => None,
+        })?;
+        let value_op = file.lines.iter().find_map(|l| match &l.node {
+            Node::Init { state, value, .. } if *state == state_nid => Some(*value),
+            _ => None,
+        })?;
+        let width = parser::bv_width(&file, sort)?;
+        match &file.lookup(value_op.nid())?.node {
+            Node::Const { value, .. } => Some(eval_const_value(value, width).ok()?.to_biguint()),
+            _ => None,
+        }
+    }
+
+    /// mununu#1284 — what varies: the width of the register, the spelling of its reset literal,
+    /// and whether the model reads a memory (the pass once had a second reader for that case;
+    /// it has one now). Every case starts the register at the literal's full value.
+    #[test]
+    fn x1284_a_reset_value_is_written_at_the_registers_full_width_with_or_without_a_memory() {
+        let top_bit_200 = BigUint::from(1u8) << 199u32;
+        let ones = |w: u32| (BigUint::from(1u8) << w) - BigUint::from(1u8);
+        let cases: Vec<(&str, u32, String, BigUint)> = vec![
+            (
+                "small decimal",
+                200,
+                "constd 2 5".to_string(),
+                BigUint::from(5u8),
+            ),
+            (
+                "hex, bit 199 set",
+                200,
+                format!("consth 2 8{}", "0".repeat(49)),
+                top_bit_200.clone(),
+            ),
+            (
+                "binary, bit 199 set",
+                200,
+                format!("const 2 1{}", "0".repeat(199)),
+                top_bit_200.clone(),
+            ),
+            ("ones, 200 bits", 200, "ones 2".to_string(), ones(200)),
+            ("ones, 128 bits", 128, "ones 2".to_string(), ones(128)),
+            ("ones, 129 bits", 129, "ones 2".to_string(), ones(129)),
+            ("ones, 8 bits", 8, "ones 2".to_string(), ones(8)),
+        ];
+        for (label, width, literal, want) in &cases {
+            let design = format!(
+                "1 sort bitvec 1\n2 sort bitvec {width}\n3 input 1 rst\n4 state 2 q\n\
+                 5 {literal}\n6 ite 2 3 5 4\n7 next 2 4 6\n"
+            );
+            // The same design reading a memory: a `read` has no known value, and the reset
+            // value does not depend on it.
+            let with_memory =
+                format!("{design}8 sort array 1 1\n9 state 8 mem\n10 read 1 9 3\n11 output 10 o\n");
+            for (reader, content) in [("no memory", &design), ("memory", &with_memory)] {
+                let out = inject_reset_init(content, &[("rst".to_string(), 0)])
+                    .unwrap_or_else(|e| panic!("{label} / {reader}: {}", e.message));
+                assert_eq!(
+                    init_value_wide(&out, "q").as_ref(),
+                    Some(want),
+                    "{label} / {reader}: the register starts at its reset value in full\n{out}"
+                );
+            }
+        }
+    }
+
+    /// mununu#1283 — a design that reads a memory and whose reset value is COMPUTED (not a
+    /// literal on the reset mux's arm) gets that value. The reader this replaced only took a
+    /// literal arm there and left such a register free; the withheld `VIOLATED` of mununu#577
+    /// covered for it, and that withholding is gone.
+    ///
+    /// Also here: a register whose reset arm reads the memory has no known value and stays free.
+    #[test]
+    fn x1283_a_computed_reset_value_is_read_in_a_design_with_a_memory() {
+        const SRC: &str = "\
+1 sort bitvec 1
+2 sort bitvec 8
+3 input 1 rst
+4 state 2 q
+5 constd 2 5
+6 constd 2 3
+7 add 2 5 6
+8 ite 2 3 7 4
+9 next 2 4 8
+10 sort array 1 2
+11 state 10 mem
+12 read 2 11 3
+13 state 2 from_mem
+14 ite 2 3 12 13
+15 next 2 13 14
+";
+        let out = inject_reset_init(SRC, &[("rst".to_string(), 0)]).expect("readable");
+        assert_eq!(
+            init_value_wide(&out, "q"),
+            Some(BigUint::from(8u8)),
+            "`q` resets to 5 + 3:\n{out}"
+        );
+        assert_eq!(
+            init_value_wide(&out, "from_mem"),
+            None,
+            "a reset value read from a memory word is not known, so the register stays free:\n{out}"
+        );
     }
 
     // Async-reset FSM, active-HIGH reset: `next(fsm) = ite(rst, 1, 2)` — asserting
@@ -576,6 +560,136 @@ mod tests {
         );
     }
 
+    /// mununu#1280 — the lift of the issue's `tog` (`MUNUNU_SHADOW_BTOR2_DUMP`, the reset still an
+    /// input): `a_q` toggles under an enable in an `always_ff @(posedge clk_i)` with no reset,
+    /// the unnamed cell 8 is `b_q`, reset to 0.
+    const TOG_1280: &str = "1 sort bitvec 1\n2 input 1 clk_i\n3 input 1 en_i\n4 input 1 rst_ni\n\
+                            5 state 1 a_q\n6 output 5 a_o\n7 const 1 0\n8 state 1\n9 ite 1 4 8 7\n\
+                            10 output 9 b_o\n11 uext 1 9 0 b_q\n17 not 1 5\n18 ite 1 3 17 5\n\
+                            19 next 1 5 18\n20 not 1 9\n21 ite 1 3 20 9\n22 ite 1 4 21 7\n\
+                            23 next 1 8 22\n";
+
+    /// The state cells of `out` that carry an `init`, by node id.
+    fn inited(out: &str) -> Vec<Nid> {
+        let file = parser::parse(out).expect("output parses");
+        let mut v: Vec<Nid> = file
+            .lines
+            .iter()
+            .filter_map(|l| match &l.node {
+                Node::Init { state, .. } => Some(*state),
+                _ => None,
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// mununu#1280 — a register no reset reaches gets no `init`.
+    ///
+    /// The pass simulated one reset cycle from zero in every cell and wrote what came out, so
+    /// `a_q` was given `init 0`: a power-up the design does not promise. `a_o == b_o` then held
+    /// on a model that could only start with the two equal, and SymbiYosys refutes it at step 2.
+    #[test]
+    fn x1280_a_register_no_reset_reaches_is_left_free() {
+        let out = inject_reset_init(TOG_1280, &[("rst_ni".into(), 1)]).expect("simulable");
+        assert_eq!(
+            inited(&out),
+            vec![8],
+            "`b_q` (cell 8) starts at its reset value; `a_q` (cell 5) has none and stays free:\n{out}"
+        );
+    }
+
+    /// The class of mununu#1280: what the next-value of an init-less cell reads during the reset
+    /// cycle. Only a value the resets and constants fix becomes an `init`; every other cell stays
+    /// free, with or without a memory in the model.
+    #[test]
+    fn every_source_of_a_post_reset_value_is_an_init_or_left_free() {
+        /// A case, its model, the cells expected to carry an init, and one of them with its value.
+        type Case = (
+            &'static str,
+            &'static str,
+            &'static [Nid],
+            Option<(&'static str, u128)>,
+        );
+        let cases: &[Case] = &[
+            (
+                "the reset arm is a literal",
+                "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst\n4 input 2 d\n5 state 2 q\n\
+                 6 constd 2 2\n7 ite 2 3 6 4\n8 next 2 5 7\n",
+                &[5],
+                Some(("q", 2)),
+            ),
+            (
+                "the reset arm is computed from constants",
+                "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst\n4 input 2 d\n5 state 2 q\n\
+                 6 constd 2 2\n7 constd 2 1\n8 add 2 6 7\n9 ite 2 3 8 4\n10 next 2 5 9\n",
+                &[5],
+                Some(("q", 3)),
+            ),
+            (
+                "the reset is read through a negated operand",
+                "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst\n4 input 2 d\n5 state 2 q\n\
+                 6 constd 2 2\n7 ite 2 -3 4 6\n8 next 2 5 7\n",
+                &[5],
+                Some(("q", 2)),
+            ),
+            (
+                "no reset: the cell holds or toggles its own value",
+                "1 sort bitvec 1\n3 input 1 rst\n4 input 1 en\n5 state 1 q\n6 not 1 5\n\
+                 7 ite 1 4 6 5\n8 next 1 5 7\n",
+                &[],
+                None,
+            ),
+            (
+                "no reset: the cell loads a data input",
+                "1 sort bitvec 1\n3 input 1 rst\n4 input 1 d\n5 state 1 q\n6 next 1 5 4\n",
+                &[],
+                None,
+            ),
+            (
+                "the reset arm is the cell itself (it holds through reset)",
+                "1 sort bitvec 1\n3 input 1 rst\n4 input 1 d\n5 state 1 q\n6 ite 1 3 5 4\n\
+                 7 next 1 5 6\n",
+                &[],
+                None,
+            ),
+            (
+                "no reset: the cell copies a register that has one",
+                "1 sort bitvec 1\n3 input 1 rst\n4 input 1 d\n5 state 1 q1\n6 zero 1\n\
+                 7 ite 1 3 6 4\n8 next 1 5 7\n9 state 1 q2\n10 next 1 9 5\n",
+                &[5],
+                Some(("q1", 0)),
+            ),
+            (
+                "the reset mux is chosen by a cell with no reset",
+                "1 sort bitvec 1\n3 input 1 rst\n4 input 1 d\n5 state 1 sel\n6 next 1 5 5\n\
+                 7 state 1 q\n8 zero 1\n9 ite 1 5 8 4\n10 next 1 7 9\n",
+                &[],
+                None,
+            ),
+            (
+                "the reset fixes the value through an absorbing operand",
+                "1 sort bitvec 1\n3 input 1 rst\n5 state 1 q\n6 and 1 -3 5\n7 next 1 5 6\n",
+                &[5],
+                Some(("q", 0)),
+            ),
+            (
+                "an ite on an unknown condition whose arms agree",
+                "1 sort bitvec 1\n3 input 1 rst\n4 input 1 d\n5 state 1 q\n6 zero 1\n\
+                 7 ite 1 4 6 6\n8 next 1 5 7\n",
+                &[],
+                None,
+            ),
+        ];
+        for (case, model, want, value) in cases {
+            let out = inject_reset_init(model, &[("rst".into(), 0)]).expect(case);
+            assert_eq!(&inited(&out), want, "{case}:\n{out}");
+            if let Some((name, v)) = value {
+                assert_eq!(init_value(&out, name), Some(*v), "{case}:\n{out}");
+            }
+        }
+    }
+
     #[test]
     fn no_op_without_resets() {
         let out = inject_reset_init(ASYNC_RESET_HIGH, &[]).unwrap();
@@ -598,65 +712,5 @@ mod tests {
 "#;
         let out = inject_reset_init(src, &[("rst".to_string(), 0)]).unwrap();
         assert_eq!(out, src, "existing init is authoritative ⇒ unchanged");
-    }
-
-    // A reset-less design with a PARTIAL initial: `st` (2-bit) carries an
-    // authoritative `init 2`, but `stall` (1-bit) has none. `inject_zero_init`
-    // must complete `stall` to 0 (matching the cube/exact power-up) while leaving
-    // `st`'s init untouched — the wbicapetwo shape that caused the exact-vs-
-    // portfolio disagreement.
-    const PARTIAL_INITIAL: &str = r#"1 sort bitvec 1
-2 sort bitvec 2
-3 state 2 st
-4 state 1 stall
-5 constd 2 2
-6 init 2 3 5
-7 constd 2 0
-8 next 2 3 7
-9 constd 1 1
-10 next 1 4 9
-"#;
-
-    #[test]
-    fn zero_init_completes_initless_bitvec_cell() {
-        let out = inject_zero_init(PARTIAL_INITIAL).unwrap();
-        // `stall` gets an explicit 0 init; `st` keeps its authoritative 2.
-        assert_eq!(init_value(&out, "stall"), Some(0), "init-less stall ⇒ 0");
-        assert_eq!(
-            init_value(&out, "st"),
-            Some(2),
-            "authoritative st untouched"
-        );
-    }
-
-    #[test]
-    fn zero_init_no_op_when_all_cells_initialised() {
-        // Every state already has an init ⇒ unchanged.
-        let src = r#"1 sort bitvec 1
-2 state 1 q
-3 constd 1 1
-4 init 1 2 3
-5 next 1 2 3
-"#;
-        assert_eq!(inject_zero_init(src).unwrap(), src, "all-init ⇒ unchanged");
-    }
-
-    #[test]
-    fn zero_init_skips_array_sorted_state() {
-        // An array-sorted state (a memory) must NOT get a `constd` init (ill-typed);
-        // the bitvec `q` still gets its 0.
-        let src = r#"1 sort bitvec 1
-2 sort bitvec 8
-3 sort array 1 2
-4 state 3 mem
-5 state 1 q
-6 next 1 5 5
-"#;
-        let out = inject_zero_init(src).unwrap();
-        assert_eq!(init_value(&out, "q"), Some(0), "bitvec q ⇒ 0");
-        assert!(
-            !out.contains("init 3 4"),
-            "array-sorted mem must not be zero-inited"
-        );
     }
 }
