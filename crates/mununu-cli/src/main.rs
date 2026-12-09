@@ -8051,8 +8051,9 @@ fn sv_discover(args: SvDiscoverArgs) -> Result<(), String> {
         ..Default::default()
     };
 
-    let cells = mununu_core::adapter::yosys::sv_discover_state_cells(&content, &yopts)
+    let discovery = mununu_core::adapter::yosys::sv_discover_state_cells(&content, &yopts)
         .map_err(|e| format!("sv discover: {e}"))?;
+    let cells = discovery.cells;
 
     let module = args.top.clone().unwrap_or_else(|| "TOP_MODULE".to_string());
     let skeleton = build_discover_skeleton(&module, &cells);
@@ -8070,6 +8071,11 @@ fn sv_discover(args: SvDiscoverArgs) -> Result<(), String> {
         multi_bit,
         cells.len() - multi_bit,
     );
+    // mununu#1215 — what the lift decided (a module cut to free outputs, an `x` constant read
+    // as free, a second run of the script): the cells above are those of that model.
+    for line in &discovery.lift_notes {
+        eprintln!("sv discover: {line}");
+    }
     if total_bits > 20 {
         eprintln!(
             "sv discover: raw state width {total_bits} exceeds MAX_STATE_BITS=20 — \

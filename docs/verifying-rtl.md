@@ -1276,12 +1276,22 @@ The `control-slice` note lists the nets the request *asked* to cut. The lift doe
 which names it applied: a name outside the net grammar is skipped without a message, on every
 verb, `sv verify-auto` included (mununu#1217, open).
 
-Still not in any report: the sources a `--lift-override` replaced (mununu#1214), and the value the
-lift reads an `x` constant as (mununu#1216). The operations that lift and return the model alone
-(the model loader and `POST /translate` with `sv-yosys`, `context import`, `verify project`,
-`sv discover`, the per-module lift, `sv cegar` on the command line) report none of the above
-(mununu#1215, mununu#1190). Before mununu#1189 only `sv verify-auto` reported any of these
-decisions; the other verbs returned a result on the cut or re-sized model with nothing about it.
+Still not in any report: the sources a `--lift-override` replaced (mununu#1214).
+
+The operations that load the design as a model say the same decisions in lines, one per
+decision, each starting with the note's kind (`blackbox-cut: …`, `x-read-as-free: …`,
+`lift-retry: …`) and ending with the modules or signals in brackets (mununu#1215):
+
+| operation | where the lines are |
+|---|---|
+| a `.sv` path given to `mununu context …` or `mununu synthesize`, `context import` | printed as `adapter warning: …` on standard error |
+| `POST /api/v1/translate` with the `sv-yosys` adapter | the response's `warnings` |
+| `mununu verify` on a project with a SystemVerilog source (with or without `predicates`) | the source's warnings in the report |
+| `mununu sv discover` | printed as `sv discover: …` on standard error; the cells listed are the registers, so the outputs of a cut module and the `x` constants are not among them |
+| `mununu sv emit-btor2-per-module`, a project source with `multi_module = true` | no report: a design that instantiates a module with no body is refused, and the refusal names the modules. Add their sources |
+
+Before mununu#1189 only `sv verify-auto` reported any of these decisions; the other verbs returned
+a result on the cut or re-sized model with nothing about it.
 
 ### Clock-domain crossings: `sv cdc-lint` and the functional recipe (2026-10-24)
 

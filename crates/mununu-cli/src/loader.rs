@@ -196,14 +196,19 @@ pub(crate) fn load_with_adapter_mode_extra(
             // used to live inline here only, so the verify path diverged.
             // Silently skips when no sidecar exists / it does not parse.
             let mut widened_sidecar_json: Option<String> = None;
-            let init_policy_overrides: mununu_core::adapter::yosys::InitPolicyOverrides =
+            {
                 {
-                    let mut overrides = mununu_core::adapter::yosys::InitPolicyOverrides::new();
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                         let candidate = path.with_file_name(format!("{stem}.mununu.json"));
                         if candidate.exists()
                             && let Ok(content) = fs::read_to_string(&candidate)
                         {
+                            // mununu#1215 — a sidecar with the removed `init_policy` key is
+                            // refused here too: this loader does not run the sidecar lint.
+                            mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+                                &content,
+                                &candidate.display().to_string(),
+                            )?;
                             let widened =
                             mununu_core::adapter::systemverilog::sidecar_widening::widen_sidecar(
                                 &content, &source, &additional,
@@ -220,15 +225,13 @@ pub(crate) fn load_with_adapter_mode_extra(
                                 eprintln!("dumped widened sidecar to {dump_path}");
                             }
                             widened_sidecar_json = widened.widened_json;
-                            overrides = widened.init_policy_overrides;
                         }
                     }
-                    overrides
-                };
+                }
+            }
             let yopts = mununu_core::adapter::yosys::YosysOptions {
                 primary_source_path: Some(path.to_string_lossy().into_owned()),
                 additional_sources: additional,
-                init_policy_overrides,
                 ..Default::default()
             };
             // R-S5: if R-S5 widened the sidecar in-place, propagate

@@ -7181,8 +7181,16 @@ endmodule
                 reached.push(reader);
             }
         }
+        // The two readers that are not behind an `sv/` route write lines, not `lift_notes`:
+        // the model load (`POST /translate`, the CLI loader, `verify project`) and `sv discover`
+        // (CLI). `x1215_every_lift_entry_reports_a_cut_module_or_refuses_it` walks those.
+        let lines_only = [LiftReader::Model, LiftReader::StateCells];
         for reader in LiftReader::ALL {
-            assert!(reached.contains(&reader), "no route reads as {reader:?}");
+            assert_eq!(
+                reached.contains(&reader),
+                !lines_only.contains(&reader),
+                "{reader:?}: every reader is behind a route here or writes lines elsewhere"
+            );
         }
 
         // `sv/cdc-lint` has no blocking body of its own: these are its three steps. Its notes

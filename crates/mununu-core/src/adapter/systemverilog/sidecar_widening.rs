@@ -3,11 +3,11 @@
 //! The CLI `context eval` loader and the verify-framework `sv-yosys`
 //! orchestrator both consume a `.mununu.json` sidecar, but before this
 //! module they diverged: the loader applied the R-S5 / R-S4 / R-S3 / R-S7
-//! abstraction-widening + R-Y2 init-policy extraction, while the verify
+//! abstraction-widening, while the verify
 //! path (the R4W-3.5 `sidecar = "..."` wiring) consumed the **raw**
 //! sidecar. For the same `.mununu.json` this yielded a *coarser*
 //! abstraction on the verify route — it dropped the typedef
-//! `UNMATCHED_<n>` widening and the per-signal `init_policy: anyconst`
+//! `UNMATCHED_<n>` widening
 //! that bug detection (e.g. the Caliptra CWE-1245 analysis) relies on, so
 //! a bug-detecting verdict could silently become a spurious "safe".
 //! (See `.claude/reviews/sidecar-auditor/audit-2026-06-17.md` F1.)
@@ -19,7 +19,6 @@ use std::collections::HashMap;
 
 use crate::adapter::systemverilog::annotation::SvAnnotation;
 use crate::adapter::systemverilog::{case_literal_extract, typedef_extract};
-use crate::adapter::yosys::InitPolicyOverrides;
 
 /// Result of applying the sidecar abstraction-widening chain.
 #[derive(Debug, Default, Clone)]
@@ -27,8 +26,6 @@ pub struct SidecarWidening {
     /// Re-serialised widened annotation JSON. `None` when no stage fired
     /// (the caller keeps the raw sidecar).
     pub widened_json: Option<String>,
-    /// R-Y2 per-signal init-policy overrides for `YosysOptions`.
-    pub init_policy_overrides: InitPolicyOverrides,
     /// Per-stage human-readable summary (for CLI feedback / `tracing`).
     /// Empty when nothing changed.
     pub summary: Vec<String>,
@@ -129,21 +126,8 @@ pub fn widen_sidecar(
         None
     };
 
-    let init_policy_overrides = ann.init_policy_overrides();
-    if !init_policy_overrides.is_empty() {
-        summary.push(format!(
-            "per-signal init-policy overrides: {}",
-            init_policy_overrides
-                .iter()
-                .map(|(n, p)| format!("{n}={}", p.as_str()))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-
     SidecarWidening {
         widened_json,
-        init_policy_overrides,
         summary,
     }
 }
@@ -236,7 +220,6 @@ module m(input logic clk); my_state_e st; endmodule
     fn unparseable_sidecar_yields_empty_widening() {
         let w = widen_sidecar("{ not valid json", SV_WITH_ENUM, &[]);
         assert!(w.widened_json.is_none());
-        assert!(w.init_policy_overrides.is_empty());
         assert!(w.summary.is_empty());
     }
 

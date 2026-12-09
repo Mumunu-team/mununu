@@ -39,6 +39,6 @@
 
 ## Not covered here
 
-- The `init_policy` key itself is still accepted, and its `zero` value is still handed to the lift's yosys script: #1215.
+- The `init_policy` key itself was still accepted when this was written, and its `zero` value still handed to the lift's yosys script. It is removed since (#1215, [the briefing](2026-12-model-loads-report-the-lift.md)).
 - `simulate_reset` and `vcd_traces` only widen a signal's value set and are unchanged.
 - Not measured on a design: the examples under `examples/verify/` that lift RTL were not rerun, and what the added start states cost on a large model is not known.

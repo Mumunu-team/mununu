@@ -1086,14 +1086,12 @@ fn dispatch_sv_yosys(
     //
     // sidecar-audit F1 (2026-06-17) — the raw sidecar is run through the
     // SHARED widening (`sidecar_widening::widen_sidecar`) — the SAME
-    // R-S5/R-S4/R-S3/R-S7 value widening + R-Y2 init-policy extraction the
+    // R-S5/R-S4/R-S3/R-S7 value widening the
     // CLI `context eval` loader applies — so a `verify.toml` and a
     // `context eval` produce an IDENTICAL abstraction for the same
     // sidecar. Before F1 the verify path consumed the raw sidecar, which
-    // dropped the typedef `UNMATCHED_<n>` widening + per-signal
-    // `init_policy: anyconst` and could yield a coarser, bug-masking
+    // dropped the typedef `UNMATCHED_<n>` widening and could yield a coarser, bug-masking
     // abstraction than the eval route.
-    let mut init_policy_overrides = crate::adapter::yosys::InitPolicyOverrides::new();
     let sidecar_json = match options.get("sidecar").and_then(|v| v.as_str()) {
         Some(rel) => {
             let path = resolve_path(base_dir, Path::new(rel));
@@ -1127,7 +1125,6 @@ fn dispatch_sv_yosys(
             for line in &widened.summary {
                 tracing::info!(source_id, "sv-yosys sidecar widening: {line}");
             }
-            init_policy_overrides = widened.init_policy_overrides;
             // Use the widened sidecar when any value-widening stage fired;
             // otherwise the raw sidecar (the init-policy overrides ride
             // YosysOptions, not the sidecar JSON).
@@ -1196,7 +1193,6 @@ fn dispatch_sv_yosys(
             top,
             per_module_btor: true,
             additional_sources,
-            init_policy_overrides: init_policy_overrides.clone(),
             ..Default::default()
         };
         let comp =
@@ -1221,7 +1217,6 @@ fn dispatch_sv_yosys(
 
     let yopts = crate::adapter::yosys::YosysOptions {
         additional_sources,
-        init_policy_overrides,
         ..Default::default()
     };
     crate::adapter::yosys::translate_sv(content, &opts, &yopts)
@@ -1287,8 +1282,14 @@ fn dispatch_sv_predicate_cube(
         additional_sources,
         ..Default::default()
     };
-    let btor2 = crate::adapter::yosys::sv_to_btor2(content, &yopts)
-        .map_err(|err| translate_err(format!("SV → BTOR2: {}", err.message)))?;
+    // mununu#1215 — the entry that returns what the lift decided: a module cut to free outputs
+    // and the other decisions go beside the source in the report (`lift_lines` below).
+    let (btor2, lift_lines) = crate::adapter::yosys::sv_to_btor2_with_lines(
+        content,
+        &yopts,
+        crate::adapter::lift_decisions::LiftReader::Cegar,
+    )
+    .map_err(|err| translate_err(format!("SV → BTOR2: {}", err.message)))?;
 
     let predicates: Vec<PredicateSpec> = ann
         .predicates
@@ -1327,7 +1328,11 @@ fn dispatch_sv_predicate_cube(
     }
     // mununu#1106 item 3 — the lift's warnings (a predicate it could not bind, an
     // unestablished initial cube, …) reach the report beside the source, not the log alone.
-    let carried: Vec<String> = result.warnings.iter().map(|w| w.message.clone()).collect();
+    let mut carried: Vec<String> = result.warnings.iter().map(|w| w.message.clone()).collect();
+    for line in lift_lines {
+        tracing::warn!(source_id, "{line}");
+        carried.push(line);
+    }
 
     // Automaton name = the SV module; the verify.toml property `over` must
     // reference it (the same name the module declares).
