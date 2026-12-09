@@ -2035,9 +2035,11 @@ enum SvCommand {
     /// instance below the top as the design elaborates it: with the
     /// parameter values of that instance, not the defaults of its module
     /// type (mununu#1248). Instances whose models are the same share one
-    /// BTOR2. The files feed the R.2 KMTS lifter; the top-module netlist
-    /// drives composition (see docs/design/native-sv-abstraction.md
-    /// §3 + §4).
+    /// BTOR2. Each model is the instance alone: its inputs are free, and
+    /// what the top ties to a port (a constant, another instance, its own
+    /// logic) is not in it. The files feed the R.2 KMTS lifter; the
+    /// top-module netlist drives composition (see
+    /// docs/design/native-sv-abstraction.md §3 + §4).
     ///
     /// Output: writes `<output-dir>/<module>.btor2` when every instance of
     /// a module type is the same model, and one

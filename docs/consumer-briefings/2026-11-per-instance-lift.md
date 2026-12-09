@@ -1,6 +1,6 @@
 # Consumer briefing: `sv emit-btor2-per-module` lifts each instance as the design elaborates it (2026-11)
 
-> Source of truth: [`translate_sv_per_module`](../../crates/mununu-core/src/adapter/yosys/mod.rs#L2614) and [`sv_emit_btor2_per_module`](../../crates/mununu-cli/src/main.rs#L8151) — surface: CLI+API — `mununu sv emit-btor2-per-module` (CLI); the composition behind `multi_module = true` (`mununu verify`, `POST /api/v1/verify`) reads the same lift and stays refused
+> Source of truth: [`translate_sv_per_module`](../../crates/mununu-core/src/adapter/yosys/mod.rs#L2572) and [`sv_emit_btor2_per_module`](../../crates/mununu-cli/src/main.rs#L8142) — surface: CLI+API — `mununu sv emit-btor2-per-module` (CLI); the composition behind `multi_module = true` (`mununu verify`, `POST /api/v1/verify`) reads the same lift and stays refused
 
 **Audience:** anyone who runs `mununu sv emit-btor2-per-module`, reads the BTOR2 files it writes, or parses what it prints; and anyone who reads the text of the `multi_module = true` refusal.
 

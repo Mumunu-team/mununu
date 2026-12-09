@@ -2562,8 +2562,8 @@ fn instance_paths_of<'a>(module_type: &str, instance_modules: &'a [String]) -> V
 ///    when there is only one module in the design (the list is then the top alone).
 /// 2. **Per-instance emission pass.** For each instance's module, the same read, then
 ///    `hierarchy -check -top <type>$<instance path>`, `flatten` (the instances below it), and
-///    the `async2sync; chformal -lower; dffunmap; setundef …; write_btor` tail of the
-///    single-BTOR2 path. mununu#1248 — the pass used to read the sources again with
+///    the `async2sync; chformal -lower; dffunmap; <the x reading>; write_btor` tail of the
+///    single-BTOR2 path ([`READ_X_AS_FREE`], mununu#1216). mununu#1248 — the pass used to read the sources again with
 ///    `--top <type>`, which elaborates the type as a top of its own, at its DEFAULT parameters:
 ///    an instance the design overrides was lifted as another module.
 ///

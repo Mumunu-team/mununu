@@ -167,6 +167,50 @@ fn nested(default: u8, overrides: &str) -> String {
         ))
 }
 
+/// An array of two instances of `child`, `u[1:0]`, each element driving one bit of `busy`;
+/// `after` goes on the line below (a `defparam` on one element, or nothing).
+fn arrayed(stuck: u8, after: &str) -> String {
+    child(1)
+        + &top(&format!(
+            "  logic [1:0] busy;\n  child #(.STUCK({stuck})) u[1:0](.clk(clk), .rst(rst), .go(go), .busy(busy));\n{after}"
+        ))
+}
+
+/// A register `W` bits wide that follows `go`; `W` sets the port widths.
+fn wide(default: u8) -> String {
+    format!(
+        "module wide #(parameter int W = {default}) \
+         (input logic clk, input logic rst, input logic [W-1:0] go, output logic [W-1:0] busy);\n\
+         \x20 always_ff @(posedge clk or posedge rst) begin\n\
+         \x20   if (rst) busy <= '0;\n\
+         \x20   else busy <= go;\n\
+         \x20 end\n\
+         endmodule\n"
+    )
+}
+
+/// One instance of `wide` at its default width `w`, the top handing it `w` bits of `go`.
+fn wide_one(w: u8) -> String {
+    wide(w)
+        + &format!(
+            "module top(input logic clk, input logic rst, input logic [3:0] go);\n\
+             \x20 logic [{w}-1:0] busy;\n\
+             \x20 wide u_c(.clk(clk), .rst(rst), .go(go[{w}-1:0]), .busy(busy));\n\
+             endmodule\n"
+        )
+}
+
+/// Two instances of `wide` (default width 1), one at `W = 1` and one at `W = 2`.
+fn two_widths() -> String {
+    wide(1)
+        + "module top(input logic clk, input logic rst, input logic [3:0] go);\n\
+           \x20 logic [0:0] busy_a;\n\
+           \x20 logic [1:0] busy_b;\n\
+           \x20 wide #(.W(1)) u_a(.clk(clk), .rst(rst), .go(go[0:0]), .busy(busy_a));\n\
+           \x20 wide #(.W(2)) u_b(.clk(clk), .rst(rst), .go(go[1:0]), .busy(busy_b));\n\
+           endmodule\n"
+}
+
 /// One model of a per-module lift: the instances it is the elaboration of, and its BTOR2
 /// without the comment lines (yosys names the module and the file only there).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,6 +392,37 @@ fn lift_rows() -> Vec<(&'static str, String, Vec<Expected>)> {
             ],
         ),
         (
+            "an array of instances, every element at the same override",
+            arrayed(0, ""),
+            vec![follows("child", &["top.u[0]", "top.u[1]"])],
+        ),
+        (
+            "an array of instances, a defparam on one element",
+            arrayed(0, "  defparam u[1].STUCK = 1;\n"),
+            vec![
+                follows("child$top.u[0]", &["top.u[0]"]),
+                stuck("child$top.u[1]", &["top.u[1]"]),
+            ],
+        ),
+        (
+            "a parameter that sets the port widths, two instances of different widths",
+            two_widths(),
+            vec![
+                Expected {
+                    model: "wide$top.u_a",
+                    instances: &["top.u_a"],
+                    as_instantiated: (wide_one(1), "wide"),
+                    not_this: (wide_one(2), "wide"),
+                },
+                Expected {
+                    model: "wide$top.u_b",
+                    instances: &["top.u_b"],
+                    as_instantiated: (wide_one(2), "wide"),
+                    not_this: (wide_one(1), "wide"),
+                },
+            ],
+        ),
+        (
             // The reader names the instance's module `child$v2$top.u_c`: the type is not the
             // text before the first `$`.
             "an override on an instance of a type whose own name has a `$`",
@@ -417,6 +492,75 @@ fn x1248_each_instance_is_lifted_as_the_design_elaborates_it() {
             );
         }
     }
+}
+
+/// mununu#1248 — the shapes the case table measures rather than reads, pinned as the lift
+/// behaves today (measured 2026-12-09 in `mununu-sva`, yosys 0.68+120): an instance of a module
+/// with no body directly under the top is left out of the models with nothing said; one below a
+/// lifted instance stops yosys at `write_btor` with its own text (both until mununu#1215's
+/// refusal of an unreported cut module, PR #1310, which reads the whole snapshot before any
+/// instance is lifted); a hierarchical reference across a kept boundary stops slang at the
+/// discovery read with its own text (mununu#1311). The per-instance script has no
+/// `cutpoint -blackbox` on purpose: the cut would be a free output nobody reports, which is the
+/// silence #1215 closes.
+#[test]
+fn x1248_a_bodiless_instance_and_a_hierarchical_reference_are_measured() {
+    if !crate::support::slang_lift_available() {
+        eprintln!("skip: no yosys that reads SystemVerilog");
+        return;
+    }
+    let hole = "module hole(input logic clk, input logic go, output logic q);\nendmodule\n";
+    let bodiless_under_top = child(1)
+        + hole
+        + &top(
+            "  logic busy, q;\n  child u_c(.clk(clk), .rst(rst), .go(go), .busy(busy));\n  hole u_h(.clk(clk), .go(go), .q(q));\n",
+        );
+    let bodiless_below = child(1).replace("module child", "module leaf")
+        + hole
+        + "module mid(input logic clk, input logic rst, input logic go, output logic busy);\n\
+           \x20 logic q;\n\
+           \x20 hole u_h(.clk(clk), .go(go), .q(q));\n\
+           \x20 leaf u_l(.clk(clk), .rst(rst), .go(q), .busy(busy));\n\
+           endmodule\n"
+        + &top("  logic busy;\n  mid u_m(.clk(clk), .rst(rst), .go(go), .busy(busy));\n");
+    let hierarchical_reference = child(1)
+        + &top(
+            "  logic busy, seen;\n  child u_c(.clk(clk), .rst(rst), .go(go), .busy(busy));\n\
+             \x20 always_ff @(posedge clk) seen <= u_c.busy;\n",
+        );
+    let lift = |design: &str| {
+        let yopts = YosysOptions {
+            top: Some("top".to_string()),
+            per_module_btor: true,
+            ..Default::default()
+        };
+        translate_sv_per_module(design, &AdapterOptions::default(), &yopts)
+    };
+
+    // (a) under the top: lifted, and the bodiless instance is not among the models.
+    let outputs = lift(&bodiless_under_top).expect("the design lifts");
+    let models: Vec<&str> = outputs.iter().map(|o| o.module_name.as_str()).collect();
+    assert_eq!(
+        models,
+        ["child"],
+        "`hole` is left out with nothing said (mununu#1215)"
+    );
+
+    // (b) below a lifted instance: yosys stops at `write_btor`, in its own words.
+    let err = lift(&bodiless_below).expect_err("the instance above the hole does not lift");
+    let text = err.to_string();
+    assert!(
+        text.contains("Unsupported cell type hole"),
+        "yosys's own text reaches the user until mununu#1215: {text}"
+    );
+
+    // (c) a hierarchical reference across a kept boundary: slang stops the discovery read.
+    let err = lift(&hierarchical_reference).expect_err("the discovery read does not elaborate");
+    let text = err.to_string();
+    assert!(
+        text.contains("hierarchical reference across preserved module boundary"),
+        "slang's own text reaches the user (mununu#1311): {text}"
+    );
 }
 
 /// A signal of a verdict row: its name in the composition, its name in the flattened model, and

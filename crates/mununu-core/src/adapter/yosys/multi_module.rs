@@ -327,7 +327,13 @@ pub fn compose_sv_multi_module(
             .get(inst.module_type.as_str())
             .map(|&model| &realised[model])
         else {
-            continue; // type not lifted (black-box / unsupported) — skip
+            // SOUNDNESS: an instance with no model (a black box, a module the lift did not
+            // take) is left out of the product, so its outputs are free wherever a lifted
+            // instance reads them: an OVER-approximation, sound for a HOLDS of a universal
+            // property and for nothing else, and nothing in the report says so. Unreachable
+            // from `verify` while `multi_module = true` is refused (mununu#1273, until
+            // mununu#1249); the fix of #1249 reports the instances left out.
+            continue;
         };
         let dirs = directions.get(&inst.module_type);
         let mut readers: HashMap<String, String> = HashMap::new();
