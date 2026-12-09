@@ -288,6 +288,15 @@ where
     matches!(solver.check(), z3::SatResult::Sat)
 }
 
+/// The start values [`smt_cube_feasible_at_cycle_zero`] asserts: `narrow`, each register at one
+/// of its admissible 64-bit values, and `wide`, each start value past 64 bits at the cell's
+/// width (mununu#1292).
+#[derive(Clone, Copy)]
+pub(crate) struct CycleZeroPins<'a> {
+    pub(crate) narrow: &'a HashMap<String, Vec<u64>>,
+    pub(crate) wide: &'a std::collections::BTreeMap<String, num_bigint::BigUint>,
+}
+
 /// mununu#637 — does a concrete CYCLE-0 state inhabit the cube? `Sat` when Z3 finds a state
 /// satisfying every predicate at its cube polarity — by the uniform source rule
 /// ([`term_source_bv`]), so a combinational dimension reads its real term over `(s, i)` rather
@@ -305,11 +314,28 @@ pub(crate) fn smt_cube_feasible_at_cycle_zero<P: PredicateLike>(
     cube_bits: u64,
     predicates: &[P],
     nid_map: &HashMap<String, Nid>,
-    pins: &HashMap<String, Vec<u64>>,
+    start: CycleZeroPins<'_>,
     array_inits: &HashMap<Nid, z3::ast::Array>,
     timeout_ms: u32,
 ) -> z3::SatResult {
     let mut constraints: Vec<z3::ast::Bool> = Vec::new();
+    // mununu#1292 — a start value past 64 bits, asserted at the cell's width. `pins` cannot
+    // carry it, and without it the cell is free at cycle 0 in this query: a cube only a start
+    // state the design lacks inhabits would count as inhabited. A value the solver's literal
+    // cannot spell is an `Unknown`, which the caller keeps on doubt.
+    let CycleZeroPins {
+        narrow: pins,
+        wide: wide_pins,
+    } = start;
+    for (name, value) in wide_pins {
+        let Some(bv) = nid_map.get(name).and_then(|nid| term_source_bv(view, *nid)) else {
+            continue;
+        };
+        let Some(literal) = z3::ast::BV::from_str(bv.get_size(), &value.to_string()) else {
+            return z3::SatResult::Unknown;
+        };
+        constraints.push(z3::ast::Ast::eq(bv, &literal));
+    }
     // mununu#1061 — a memory with an `init` line starts AT that value. `pins` carries scalar
     // values only, and an array has no bit-vector term to compare one with, so the memory's pin
     // was dropped by the `continue` below and the memory was free at cycle 0: a cube that needs

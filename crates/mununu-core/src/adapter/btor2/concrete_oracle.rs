@@ -97,6 +97,17 @@ pub(crate) fn init_not_carried(file: &Btor2File) -> std::collections::BTreeSet<S
 /// Every named state cell with an `init` line: its value when it is a constant that fits 128
 /// bits in full, `None` otherwise.
 fn init_values_by_cell(file: &Btor2File) -> BTreeMap<String, Option<u128>> {
+    init_values_full(file)
+        .into_iter()
+        .map(|(name, v)| (name, v.and_then(|v| u128::try_from(v).ok())))
+        .collect()
+}
+
+/// Every named state cell with an `init` line, with its value in full at the cell's width
+/// (`None` when the `init` operand is not a constant). The one reader of an `init` literal: the
+/// fixed-width tables ([`init_valuation`], the cube lift's 64-bit pins, `sv verify-auto`'s) keep
+/// a value only when it fits them, and ask here for what does not (mununu#1292).
+pub(crate) fn init_values_full(file: &Btor2File) -> BTreeMap<String, Option<num_bigint::BigUint>> {
     let symbols = parser::collect_symbols(file);
     let mut out = BTreeMap::new();
     for line in &file.lines {
@@ -106,17 +117,17 @@ fn init_values_by_cell(file: &Btor2File) -> BTreeMap<String, Option<u128>> {
         let Some(name) = symbols.get(state) else {
             continue;
         };
-        let carried = file.lookup(value.nid()).and_then(|cl| match &cl.node {
+        let full = file.lookup(value.nid()).and_then(|cl| match &cl.node {
             Node::Const { sort, value: cv } => {
                 // The literal at its width, in full; `init s -N` is the constant's bit-not
                 // within that width (PR A5).
                 let bv = bit_blast::eval_const_value(cv, bv_width(file, *sort)?).ok()?;
                 let bv = if value.is_negated() { bv.not() } else { bv };
-                u128::try_from(bv.to_biguint()).ok()
+                Some(bv.to_biguint())
             }
             _ => None,
         });
-        out.insert(name.clone(), carried);
+        out.insert(name.clone(), full);
     }
     out
 }
