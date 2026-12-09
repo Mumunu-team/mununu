@@ -2872,8 +2872,7 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
                                 .and_then(|b| b.knob())
                                 .map(str::to_string),
                             registers: match r {
-                                BottomReason::UnestablishedInitialState { registers, .. }
-                                | BottomReason::UnestablishedInitialCubes { registers, .. } => {
+                                BottomReason::UnestablishedInitialCubes { registers, .. } => {
                                     Some(registers.len())
                                 }
                                 _ => None,
@@ -3264,7 +3263,6 @@ pub struct BottomReasonView {
     /// | `engine-contradiction` | 🔴 **SOUNDNESS ALARM.** Two engines returned OPPOSITE definite verdicts; one is unsound. **Retrying is actively wrong.** Escalate, do not re-run |
     /// | `report-self-contradiction` | 🔴 **SOUNDNESS ALARM (mununu#579).** Two properties of the SAME model came back with definite verdicts that cannot both be right — one engine disagreeing with itself across properties, where `engine-contradiction` compares engines on one property. **Both** are withheld, deliberately: a contradiction says one verdict is broken, not which. **Retrying is actively wrong**, and so is believing whichever looks more plausible. Escalate |
     /// | `engine-crashed` | the engine process died. Not an abstention; report it |
-    /// | `unestablished-initial-state` | 🔴 **the withheld VIOLATED.** The property's cone touches `registers` register(s) with no established cycle-0 value. A free start set over-approximates reachability, which licenses a definite `HOLDS` but never a definite `VIOLATED` — so the violation is withheld. **Retrying cannot help.** Since mununu#578 recoverable reset values are established automatically, so a register still free here has none to recover: it holds through reset, no reset reaches it, or it is a `--cutpoint` / blackboxed output (free at every cycle by construction). `detail` names the registers: give them a reset value in the RTL and keep reset-gating on (`sv verify-auto` cannot take an initial value today — a mununu limitation), or drop the cutpoint |
     /// | `violation-over-free-leaves` | 🔴 **the withheld VIOLATED, again (mununu#750).** The violation was found through an undriven net — an unconnected wire or the output of a module missing from the source set, free at every cycle — so its trace (kept in `counterexample`) is a MAY-trace: the real driver may never produce those values. `detail` names the nets. **Retrying cannot help**; vendor the missing module or provide the driver. A deliberate cut — a `--cutpoint` or a `(* blackbox *)` stub — is not counted (mununu#578) |
     /// | `violation-over-clock-as-data` | 🔴 **a withheld VIOLATED (mununu#1030).** The property's cone reads a clock net as DATA — a latch enabled by a clock level, or other logic on the clock — which the model treats as a free input, not as the clock the flops fire on; the trace (kept in `counterexample`) is a MAY-trace that may need a clock value between edges the hardware never shows. `detail` names the clocks. **Retrying cannot help**; a `holds` over the same model transfers |
     /// | `existential-holds-over-free-leaves` | **a withheld existential HOLDS (mununu#1126).** A cover / `EF` row was reached on a model that reads undriven nets, free at every cycle, so the run that reaches the target may be one the real driver never produces; the HOLDS is withheld (no trace: a cover carries none). `detail` names the nets. **Retrying cannot help**; vendor the missing module or provide the driver |
@@ -3317,7 +3315,7 @@ pub struct BottomReasonView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_knob: Option<String>,
     /// mununu#577 — how many registers in THIS property's cone have no established cycle-0 value,
-    /// for `unestablished-initial-state` and `unestablished-initial-cubes` only.
+    /// for `unestablished-initial-cubes` only.
     ///
     /// Per-property, from the property's own cone — not a whole-design count — so it is the number
     /// that sizes the remedy. It is a field for the same reason `budget` is: the count is otherwise
@@ -4276,7 +4274,7 @@ mod bottom_reason_view_tests {
         );
     }
 
-    /// mununu#577 — the withheld-VIOLATED reason must cross the API boundary with its COUNT as a
+    /// mununu#577 — a reason that counts registers crosses the API boundary with its COUNT as a
     /// field, not only inside `detail`'s prose.
     ///
     /// The count is per-property (each property's own cone), so a gate sizing the remedy reads it
@@ -4284,11 +4282,12 @@ mod bottom_reason_view_tests {
     /// into prose and forced a consumer to grep for it — which is the defect mununu#553 was filed
     /// against, and it would arrive here through the very field added to fix it.
     #[test]
-    fn the_withheld_violated_carries_its_register_count_as_a_field() {
+    fn the_unread_initial_cubes_reason_carries_its_register_count_as_a_field() {
         let report = AutoVerifyReport {
-            properties: vec![bottom_prop(Some(BottomReason::UnestablishedInitialState {
+            properties: vec![bottom_prop(Some(BottomReason::UnestablishedInitialCubes {
+                free_dimensions: 40,
+                cap: 16,
                 registers: (0..6).map(|i| format!("r{i}_q")).collect(),
-                gated_resets: vec!["rst_n".into()],
             }))],
             ..Default::default()
         };
@@ -4297,26 +4296,15 @@ mod bottom_reason_view_tests {
         let r = view.properties[0]
             .bottom_reason
             .as_ref()
-            .expect("a withheld VIOLATED must carry its reason across the API boundary");
+            .expect("the reason must cross the API boundary");
 
-        assert_eq!(
-            r.kind, "unestablished-initial-state",
-            "the tag is what a gate branches on"
-        );
+        assert_eq!(r.kind, "unestablished-initial-cubes");
         assert_eq!(
             r.registers,
             Some(6),
             "the register count must be a FIELD — a consumer must not have to parse `detail`"
         );
-        assert_eq!(
-            r.determinism, "reproducible",
-            "this is a property of the model, not of the host: re-running will not change it"
-        );
-        assert!(
-            r.budget.is_none() && r.budget_knob.is_none(),
-            "no engine budget fired — raising one cannot help, and claiming a knob would send a \
-             gate into a retry loop: {r:?}"
-        );
+        assert_eq!(r.determinism, "reproducible");
     }
 
     /// `decided_by` must vary PER PROPERTY within a single report.

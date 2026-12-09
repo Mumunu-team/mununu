@@ -817,23 +817,6 @@ impl BottomReason {
                  memory, a smaller cone, or a lower engine tier can. Host-dependent without a \
                  clock: RSS varies with allocator state and neighbouring processes"
                 .to_string(),
-            Self::UnestablishedInitialState {
-                registers,
-                gated_resets,
-            } => format!(
-                "the property's cone touches {} register(s) whose INITIAL VALUE is not \
-                 established ({}), with {} pinned inactive. A free cycle-0 state OVER-approximates \
-                 reachability, and that licenses a definite HOLDS but never a definite VIOLATED — \
-                 so the violation is withheld rather than reported. Since mununu#578 the reset \
-                 values that CAN be recovered are established automatically, so a register still \
-                 free here is one with no reset value to recover — it HOLDS through reset \
-                 (`next = ite(rst, d, q)`), or no reset reaches it. {} A `--cutpoint` is deliberately free and is NOT \
-                 counted here.",
-                registers.len(),
-                named_registers(registers),
-                gated_resets.join(", "),
-                INIT_REMEDY
-            ),
             Self::ViolationOverFreeLeaves { leaves } => format!(
                 "the violation was found on a model FREER than the RTL: the property's cone reads \
                  {} undriven net(s) ({}) — an unconnected wire or the output of a module \
