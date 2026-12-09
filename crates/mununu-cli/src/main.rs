@@ -3779,6 +3779,11 @@ fn btor2_check_fsm(args: Btor2CheckFsmArgs) -> Result<(), String> {
             mununu_core::adapter::fsm_scan::fsm_liveness_scan(&content, args.max_width, &terminal)?;
         summary["liveness"] = liveness_json(&inv);
     }
+    // mununu#1285 — the registers the scan's model starts at any value.
+    attach_lift_notes(
+        &mut summary,
+        &mununu_core::adapter::fsm_scan::start_value_notes(&content, args.liveness),
+    )?;
     print_json_summary(&summary)?;
 
     // Exit code: the worst verdict across the checked registers.
@@ -3966,13 +3971,23 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         .map(|s| parse_extra_predicate(s))
         .collect::<Result<Vec<_>, _>>()?;
     let config_specs = parse_config_value_specs(&args.partition)?;
+    let original = content;
     let (content, applied_pins) =
-        mununu_core::adapter::recoverability::apply_pins(&content, &sorted_pins(&args.pin)?)?;
+        mununu_core::adapter::recoverability::apply_pins(&original, &sorted_pins(&args.pin)?)?;
 
     let mut summary = serde_json::json!({
         "file": args.file.display().to_string(),
         "property": recoverability_property_str(&args.target),
     });
+    // mununu#1285 — the registers the decided model starts at any value.
+    attach_lift_notes(
+        &mut summary,
+        &mununu_core::adapter::recoverability::start_value_notes(
+            &original,
+            &content,
+            &applied_pins,
+        ),
+    )?;
     if !applied_pins.is_empty() {
         summary["pins"] = serde_json::json!(applied_pins);
     }

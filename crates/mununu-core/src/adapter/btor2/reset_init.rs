@@ -57,7 +57,7 @@
 //! and it produced confident violations of properties the hardware satisfies.
 
 use crate::adapter::AdapterError;
-use crate::adapter::btor2::ast::{Nid, Node, Sort};
+use crate::adapter::btor2::ast::{Btor2File, Nid, Node, Sort};
 use crate::adapter::btor2::bit_blast::known_values;
 use crate::adapter::btor2::bv::Bv;
 use crate::adapter::btor2::parser;
@@ -239,6 +239,52 @@ fn const_line(nid: Nid, sort: Nid, value: &BigUint) -> String {
     } else {
         format!("{nid} consth {sort} {value:x}")
     }
+}
+
+/// The state cells of `file` that start at any value: a cell with a `next` and no `init`.
+///
+/// A cell with no `next` (a `--cutpoint`, a black-boxed output, an `'x`) is free at every cycle
+/// and is not a start value (mununu#578). In file order.
+pub(crate) fn free_start_cells(file: &Btor2File) -> Vec<Nid> {
+    let mut has_init = std::collections::HashSet::new();
+    let mut has_next = std::collections::HashSet::new();
+    for l in &file.lines {
+        match &l.node {
+            Node::Init { state, .. } => {
+                has_init.insert(*state);
+            }
+            Node::Next { state, .. } => {
+                has_next.insert(*state);
+            }
+            _ => {}
+        }
+    }
+    file.lines
+        .iter()
+        .filter(|l| {
+            matches!(l.node, Node::State { .. })
+                && !has_init.contains(&l.nid)
+                && has_next.contains(&l.nid)
+        })
+        .map(|l| l.nid)
+        .collect()
+}
+
+/// [`free_start_cells`] by the names the design gives them, sorted. Empty when `btor2` does not parse: the verb that reads it reports that.
+pub(crate) fn free_start_registers(btor2: &str) -> Vec<String> {
+    let Ok(file) = crate::adapter::btor2::parser::parse(btor2) else {
+        return Vec::new();
+    };
+    // The name `check-fsm` reports a register under (its own symbol, or the alias yosys gives
+    // its current value); an unnamed cell by its node id.
+    let names_of = crate::adapter::btor2::parser::canonical_register_names(&file);
+    let mut names: Vec<String> = free_start_cells(&file)
+        .into_iter()
+        .map(|n| names_of.get(&n).cloned().unwrap_or_else(|| format!("n{n}")))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 #[cfg(test)]
