@@ -1117,10 +1117,22 @@ them:
 adapter/yosys: the design has 2 clock domains (clk_dst (posedge, 2 cells), clk_src (posedge, 1 cell)); …
 ```
 
-Lifting such a design onto one clock steps every domain together, which is an
-UNDER-approximation of the real interleavings: a crossing defect that needs one domain to tick
-while another does not (a lost pulse, an incoherent multi-bit bus) cannot happen in that model,
-so a HOLDS does not transfer. Until 2026-10 the lift did exactly that, silently, for any clock
+Lifting such a design onto one clock steps every domain together: a crossing defect that needs
+one domain to tick while another does not (a lost pulse, an incoherent multi-bit bus) cannot
+happen in that model, so a HOLDS does not transfer. What a VIOLATED is worth depends on what was
+merged (mununu#1202):
+
+| what was merged | the lockstep model | HOLDS | VIOLATED |
+|---|---|---|---|
+| several input clocks | a subset of the design's runs | does not transfer | transfers: the domains can tick together |
+| a gated clock | the run where the enable stays high | does not transfer | transfers |
+| a divided clock | not a run of the design | does not transfer | does not transfer |
+| a clock tied to a constant; a clock with no driver in the lifted design (undriven, a black box, a cut net, several drivers) | not a run of the design, or not known to be one | does not transfer | does not transfer |
+| both edges of one clock | not a run of the design: the two edges never tick together | does not transfer | does not transfer |
+
+The caveat's summary and detail say which case the run is in. The lift does not tell a gated
+clock from a divided one (both are `derived`), so for a derived clock the caveat says a VIOLATED
+transfers only if it is a gate. Until 2026-10 the lift did exactly that, silently, for any clock
 not named like `clk` / `clk_i` (mununu#758). `--merge-clock-domains` (API `merge_clock_domains`)
 keeps that reading as an explicit choice, and every verb that takes it says so in its report: the
 `clock-domains-merged` soundness caveat lists the domains (its `items`) and says what a verdict is
@@ -1217,7 +1229,7 @@ verb that lifts has them in `lift_notes`, after the clock notes of the section a
 |---|---|---|---|
 | `lift-retry` | `info` | the lift ran its yosys script a second time (the BTOR backend's "topological loop", under [The server host needs the SV toolchain](#1-the-server-host-needs-the-sv-toolchain)) | none; the reason is in the summary |
 | `parameter-override` | `scope-caveat` | the request set module parameters (`--param`, API `lift.params`) | one `NAME=VALUE` each |
-| `control-slice` | `scope-caveat` | the request asked for cut points (`--cutpoint`, API `lift.cutpoints`) | the nets asked for |
+| `control-slice` | `soundness-caveat` (a `scope-caveat` before 0.5.12, mununu#1219) | the request asked for cut points (`--cutpoint`, API `lift.cutpoints`) | the nets asked for |
 | `flop-stub` | `info` | a flop primitive the sources do not define was lifted with a behavioural model (`sv verify-auto`'s lift, which the plan and `sv mutate` share) | the primitives |
 | `blackbox-cut` | `soundness-caveat` | the sources hold no body for a module the design instantiates | the modules |
 

@@ -15788,6 +15788,54 @@ module uart_tx(); endmodule"#;
         assert!(config_inferred_counter_bounds(&translated, &[]).is_empty());
     }
 
+    /// mununu#1202 — under merged clocks `coverage-summary` and `abstraction-posture` point at
+    /// the caveat; without a merge they do not. Before, both said "a definite verdict transfers
+    /// to the RTL" beside a caveat saying it does not.
+    #[test]
+    fn x1202_the_summary_and_posture_notes_defer_to_the_merged_clock_caveat() {
+        for (merged, posture) in [
+            (true, NotePosture::Exact),
+            (true, NotePosture::Cube),
+            (false, NotePosture::Exact),
+        ] {
+            let mut report = AutoVerifyReport::default();
+            if merged {
+                report.diagnostics.merged_clock_domains = vec![
+                    "clk (negedge, 1 cell)".to_string(),
+                    "clk (posedge, 1 cell)".to_string(),
+                ];
+            }
+            let notes = build_notes(&report, "none", &[], &[], &[], &[], &posture);
+            for kind in ["coverage-summary", "abstraction-posture"] {
+                let note = notes.iter().find(|n| n.kind == kind).expect(kind);
+                assert_eq!(
+                    note.detail.contains("`clock-domains-merged` caveat"),
+                    merged,
+                    "{kind}: {}",
+                    note.detail
+                );
+            }
+            let caveat = notes.iter().find(|n| n.kind == "clock-domains-merged");
+            assert_eq!(caveat.is_some(), merged);
+            if let Some(c) = caveat {
+                assert!(
+                    c.summary.contains("neither verdict transfers"),
+                    "both edges of one clock: {}",
+                    c.summary
+                );
+            }
+            // The rebuilt summary keeps the sentence.
+            report.notes = notes;
+            refresh_coverage_summary(&mut report);
+            let cov = report
+                .notes
+                .iter()
+                .find(|n| n.kind == "coverage-summary")
+                .expect("summary");
+            assert_eq!(cov.detail.contains("`clock-domains-merged` caveat"), merged);
+        }
+    }
+
     #[test]
     fn build_notes_surfaces_every_decision() {
         // H.J.a — the provenance notes cover the coverage tally, the abstraction
@@ -16235,7 +16283,7 @@ module uart_tx(); endmodule"#;
 
     #[test]
     fn control_slice_note_present_when_cutpoints_given() {
-        // The control-slice note is a ScopeCaveat present iff nets were cut, carrying
+        // The control-slice note is a SoundnessCaveat (mununu#1219) present iff nets were cut, carrying
         // the cut list and the over-approximation posture. It documents that a HOLDS
         // is sound but a VIOLATED is sound only when guard-independent (orphan case).
         let report = AutoVerifyReport {
@@ -16282,7 +16330,7 @@ module uart_tx(); endmodule"#;
             .iter()
             .find(|n| n.kind == "control-slice")
             .expect("control-slice note present when cut points given");
-        assert_eq!(cs.level, NoteLevel::ScopeCaveat);
+        assert_eq!(cs.level, NoteLevel::SoundnessCaveat);
         assert!(cs.items.contains(&"must_refresh".to_string()));
         assert!(cs.summary.contains("over-approximation"), "{}", cs.summary);
         // No cut points ⇒ no control-slice note.
