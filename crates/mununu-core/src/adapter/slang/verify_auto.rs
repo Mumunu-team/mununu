@@ -4382,8 +4382,9 @@ fn state_cell_init_values(
         if let Node::Init { state, value, .. } = &line.node
             && let Some(cl) = file.lookup(value.nid())
             && let Node::Const { sort, value: cv } = &cl.node
+            && let Some(v) = const_to_u64(file, *sort, cv, value.is_negated())
         {
-            init_of_state.insert(*state, const_to_u64(file, *sort, cv));
+            init_of_state.insert(*state, v);
         }
     }
     let mut out = std::collections::HashMap::new();
@@ -4434,7 +4435,9 @@ fn cycle_zero_class(
             Node::Init { state, value, .. } if *state == nid => {
                 let cl = file.lookup(value.nid())?;
                 match &cl.node {
-                    Node::Const { sort, value: cv } => Some(const_to_u64(file, *sort, cv)),
+                    Node::Const { sort, value: cv } => {
+                        const_to_u64(file, *sort, cv, value.is_negated())
+                    }
                     _ => None,
                 }
             }
@@ -4463,28 +4466,20 @@ fn cycle_zero_class(
     }
 }
 
-/// A BTOR2 constant value → `u64` (all-ones needs the sort width).
+/// A BTOR2 constant, as an `init` operand names it → `u64` when its value, read at the sort's
+/// width, fits 64 bits; `None` otherwise. A literal past 64 bits used to read as 0 (and all-ones as `u64::MAX`), which gave
+/// the cube path a start value the model does not have (mununu#1292).
 fn const_to_u64(
     file: &crate::adapter::btor2::ast::Btor2File,
     sort_nid: crate::adapter::btor2::ast::Nid,
     cv: &crate::adapter::btor2::ast::ConstValue,
-) -> u64 {
-    use crate::adapter::btor2::ast::ConstValue::*;
-    match cv {
-        Zero => 0,
-        One => 1,
-        Ones => {
-            let w = crate::adapter::btor2::parser::bv_width(file, sort_nid).unwrap_or(0);
-            if w == 0 || w >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << w) - 1
-            }
-        }
-        Dec(d) => *d as u64,
-        Bin(b) => u64::from_str_radix(b, 2).unwrap_or(0),
-        Hex(h) => u64::from_str_radix(h, 16).unwrap_or(0),
-    }
+    negated: bool,
+) -> Option<u64> {
+    let width = crate::adapter::btor2::parser::bv_width(file, sort_nid)?;
+    let bv = crate::adapter::btor2::bit_blast::eval_const_value(cv, width).ok()?;
+    // `init s -N` is the constant's bit-not within its width.
+    let bv = if negated { bv.not() } else { bv };
+    u64::try_from(bv.to_biguint()).ok()
 }
 
 /// H.B — the set of initial cube indices: the pinned-state `base` cube ⊗ every
@@ -7752,8 +7747,16 @@ pub(crate) fn verify_auto_impl(
                 .iter()
                 .map(|(k, v)| (k.clone(), vec![*v]))
                 .collect();
+            // mununu#1292 — the start values `pins` cannot carry (past 64 bits, or not a
+            // constant): the cells are free dimensions above, and the query asserts the wide
+            // ones in full so that only the cubes the design's start state inhabits are kept.
             let cubes = crate::adapter::btor2::kmts_lift::cycle_zero_feasible_cubes(
-                &file, &dims, &exprs, init_cubes, &pins,
+                &file,
+                &dims,
+                &exprs,
+                init_cubes,
+                &pins,
+                &crate::adapter::btor2::kmts_lift::StartBeyondPins::of(&file),
             );
             let names: Vec<String> = dims.into_iter().map(|d| d.name).collect();
             (cubes, names)
@@ -13158,6 +13161,42 @@ mod tests {
             .filter_map(|n| n.property.clone())
             .collect();
         assert_eq!(rows, vec!["over_real_reg".to_string()]);
+    }
+
+    /// mununu#1292 — the cube path's 64-bit start values: a value is carried only when it fits,
+    /// read at the cell's width, with the `init` operand's negation applied. A literal past 64
+    /// bits used to read as 0, all-ones past 64 bits as `u64::MAX`, and a negation was ignored.
+    #[test]
+    fn x1292_a_start_value_past_64_bits_is_not_carried_by_the_cube_path() {
+        let top = format!("consth 2 1{}", "0".repeat(24));
+        let cases: [(&str, u32, &str, bool, Option<u64>); 8] = [
+            ("small, 100 bits", 100, "constd 2 5", false, Some(5)),
+            ("bit 96 set", 100, &top, false, None),
+            ("ones, 100 bits", 100, "ones 2", false, None),
+            ("ones, 64 bits", 64, "ones 2", false, Some(u64::MAX)),
+            ("ones, 8 bits", 8, "ones 2", false, Some(255)),
+            ("minus one, 8 bits", 8, "constd 2 -1", false, Some(255)),
+            ("not zero, 8 bits", 8, "zero 2", true, Some(255)),
+            ("not ones, 100 bits", 100, "ones 2", true, Some(0)),
+        ];
+        for (label, width, literal, negated, want) in cases {
+            let sign = if negated { "-" } else { "" };
+            let src = format!(
+                "1 sort bitvec 1\n2 sort bitvec {width}\n3 state 2 q\n4 {literal}\n\
+                 5 init 2 3 {sign}4\n6 next 2 3 3\n"
+            );
+            let file = crate::adapter::btor2::parser::parse(&src).expect("parses");
+            assert_eq!(
+                state_cell_init_values(&file).get("q").copied(),
+                want,
+                "{label}"
+            );
+            let class = cycle_zero_class(&file, "q", false);
+            match want {
+                Some(v) => assert_eq!(class, CycleZero::Established(v), "{label}"),
+                None => assert_eq!(class, CycleZero::Unestablished, "{label}"),
+            }
+        }
     }
 
     /// mununu#579 — the three evaluation paths now read an init-less state cell the same way at
