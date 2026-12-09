@@ -1845,6 +1845,50 @@ it in a line of `notes` when a multi-bit bus row ran the gray-step check.
 **A `--cutpoint` is not listed.** A cut lifts to a state with no `next`: free at every cycle
 because you asked for it. Its own caveat in the coverage summary governs a violation under a cut.
 
+### An `x` in the design: `x-read-as-free`, `verdict-over-x` (mununu#1216)
+
+> Source of truth: [`x_free_note`](../crates/mununu-core/src/adapter/lift_decisions.rs) + [`READ_X_AS_FREE`](../crates/mununu-core/src/adapter/yosys/mod.rs) — surface: (CLI+API)
+
+An `x` the design assigns leaves a value open: `o = 'x;` in a `default:` branch, `q <= 'x;` as a
+reset value. A tool that builds the design may pick any value there, and a different one at each
+use. mununu reads it the same way on every `sv` verb: **any value, a fresh one at every step.**
+No flag picks another reading.
+
+Both verdicts over such a value are definite for the design as written:
+
+- a verdict that speaks of every run (a `HOLDS` of an assertion, a cover that is never reached) is
+  for every value, so for whatever is built;
+- a verdict that needs some run to exist (a `VIOLATED` assertion, a cover that is reached) may
+  need an `x` at a particular value. It is reported as it is, with its trace.
+
+The report says so in two kinds of note:
+
+- `x-read-as-free` (scope caveat), once per run: how many `x` constants the design has, their
+  width in bits, and in `items` the first named signals they reach, which is where to look in the
+  source. On `sv verify-auto` it is in `notes`; on the other verbs in `lift_notes`, with a
+  sentence for what that verb computes; on `sv cdc-lint` it is a line of `notes`.
+- `verdict-over-x` (scope caveat), on `sv verify-auto`, once per row whose verdict may need one
+  at a particular value and whose cone holds one. `property` names the row.
+
+```bash
+# the rows whose verdict may need an `x` of the design at a particular value
+mununu --quiet sv verify-auto design.sv --json \
+  | jq '[.notes[] | select(.kind == "verdict-over-x") | .property]'
+```
+
+To close a value, assign it in the RTL. To say the environment keeps a signal at one, add an
+`assume` on that signal.
+
+**What changed in 0.5.12.** Every lift read an `x` as 0 and no report said so: a property that
+fails for another value came back `HOLDS`. `sv cegar` and `sv emit-btor2-per-module` had
+`--setundef-anyseq` / `--setundef-anyconst` (API `setundef_anyseq`, `setundef_anyconst` on
+`sv/cegar`; `MUNUNU_YOSYS_SETUNDEF_ANYSEQ`, `MUNUNU_YOSYS_SETUNDEF_ANYCONST` for the model
+loader) to choose another reading; those are removed: a request that passes a flag or field is refused
+as unknown, and the variables are no longer read. The explicit model (`mununu context …` on an RTL or BTOR2 file, a
+`verify` project with an RTL source) now reads a state nothing drives as an input, so an `x` and
+a cut point are free at every step there as well; each adds input bits to that model's
+enumeration, and a design with many may pass its input limit and be refused with that reason.
+
 ### A violation through an undriven net: `violation-over-free-leaves` (mununu#750)
 
 > Source of truth: [`BottomReason::ViolationOverFreeLeaves`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`withhold_violated_over_free_leaves`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2101) — surface: (CLI+API)

@@ -781,8 +781,6 @@ The CEGAR fields (`formula`, `predicates`, `controllable`, `predicate_source`, `
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `lift` | `SvLiftRequest` | Yes | The design and how to lift it: `source` (required), `source_name`, `additional_sources`, `top`, `params`, `lift_overrides`, `cutpoints`, `merge_clock_domains` — shared by every `sv` route (0.5; `frontend` was removed with the slang-only lift, 2026-11-04 — the lift is yosys-slang's `read_slang`). |
-| `setundef_anyseq` | `boolean` | No | Yosys `setundef -anyseq` (per-cycle havoc on undefined nets). Defaults to `false`. |
-| `setundef_anyconst` | `boolean` | No | Yosys `setundef -anyconst` (one nondeterministic constant per undefined bit — the Caliptra CWE-1245 power-up policy). Defaults to `false`. |
 | `formula` | `string` | Yes | μ-calculus formula (see `/btor2/cegar`). |
 | `predicates` | `PredicateSpecRequest[]` | Yes | Initial predicate set (see `/btor2/cegar`). |
 | _CEGAR fields…_ | | No | `controllable`, `predicate_source`, `max_iterations`, `must_edge_inference`, `may_edge_inference`, `init_values`, `emit_ctxdsl` — identical to `/btor2/cegar`. |

@@ -2150,15 +2150,6 @@ pub struct SvMutateResponse {
 pub struct SvCegarRequest {
     /// The SV design and how to lift it (the CLI's shared lift flags).
     pub lift: SvLiftRequest,
-    /// Yosys `setundef -anyseq` (per-cycle havoc on undefined nets).
-    /// Mirrors the CLI `--setundef-anyseq`.
-    #[serde(default)]
-    pub setundef_anyseq: bool,
-    /// Yosys `setundef -anyconst` (one nondeterministic constant input
-    /// per undefined bit — the Caliptra CWE-1245 power-up policy).
-    /// Mirrors the CLI `--setundef-anyconst`.
-    #[serde(default)]
-    pub setundef_anyconst: bool,
 
     // --- CEGAR parameters (identical to Btor2CegarRequest) ---
     /// μ-calculus formula evaluated over the lifted KMTS.

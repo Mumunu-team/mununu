@@ -484,6 +484,12 @@ pub(super) const UNDER_MERGED_CLOCKS: &str = " With the clock domains of this li
      that is a statement about the lockstep model: what a verdict says of the design is in the \
      `clock-domains-merged` caveat.";
 
+/// What `sv verify-auto` may conclude over the `x` constants of a design (the detail of its
+/// `x-read-as-free` note; the other verbs have `LiftReader::on_an_x_value`).
+const ON_AN_X_VALUE: &str = "A HOLDS of an assertion is for every value they take. A VIOLATED of \
+     one, or a cover that is reached, may need one of them at a particular value: each such row \
+     has a `verdict-over-x` note.";
+
 pub(super) fn build_notes(
     report: &AutoVerifyReport,
     must_edge_posture: &str,
@@ -506,6 +512,13 @@ pub(super) fn build_notes(
         d.lift_retry
             .as_deref()
             .map(crate::adapter::lift_decisions::lift_retry_note),
+    );
+    // The `x` constants of the design (ScopeCaveat, mununu#1216): the note every other `sv`
+    // verb puts in its `lift_notes`, with this verb's own conclusion.
+    notes.extend(
+        d.x_constants
+            .as_ref()
+            .map(|x| crate::adapter::lift_decisions::x_free_note(x, ON_AN_X_VALUE)),
     );
 
     // Config concretization (ScopeCaveat) — H.J.b; present only when the user

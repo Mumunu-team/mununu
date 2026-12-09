@@ -2252,11 +2252,7 @@ fn sv_cegar_handler_impl(request: SvCegarRequest) -> ApiResult<Json<Btor2CegarRe
         result: btor2,
     } = sv_lift_of(&request.lift)?
         .lift_with_notes_under(crate::adapter::sv_verify::LiftReader::Cegar, |yopts| {
-            YosysOptions {
-                setundef_anyseq: request.setundef_anyseq,
-                setundef_anyconst: request.setundef_anyconst,
-                ..yopts
-            }
+            YosysOptions { ..yopts }
         })
         .map_err(|message| ApiError::BadRequest {
             message,
@@ -5466,8 +5462,6 @@ members = ["x"]
                 source: "module m(input logic clk); endmodule\n".to_string(),
                 ..Default::default()
             },
-            setundef_anyseq: false,
-            setundef_anyconst: false,
             formula: "nu X. < true > X".to_string(),
             predicates: vec![],
             controllable: vec![],
@@ -5512,8 +5506,6 @@ endmodule
                 source: sv.to_string(),
                 ..Default::default()
             },
-            setundef_anyseq: false,
-            setundef_anyconst: false,
             formula: "nu X. < true > X".to_string(),
             predicates: vec![PredicateSpecRequest {
                 name: "burst_zero".to_string(),

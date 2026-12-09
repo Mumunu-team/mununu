@@ -2217,21 +2217,6 @@ struct SvEmitBtor2PerModuleArgs {
     /// to the directory of the primary input.
     #[arg(long = "output-dir", value_name = "DIR")]
     output_dir: Option<PathBuf>,
-    /// Use Yosys's `setundef -anyseq` instead of the default
-    /// `setundef -zero`. Preserves CWE-1245-class semantics at the
-    /// cost of introducing `$anyseq` state cells.
-    #[arg(long = "setundef-anyseq")]
-    setundef_anyseq: bool,
-    /// R-Y1 (§Phase 8) — Use Yosys's `setundef -anyconst` instead of
-    /// the default `setundef -zero`. Adds one nondeterministic
-    /// **constant input** per undef bit (NOT per-cycle state cells).
-    /// Preserves CWE-1245-class bug-bearing semantics at zero extra
-    /// state-cell cost — the intermediate between `-zero` (masks
-    /// bugs) and `-anyseq` (state-space explosion). When both
-    /// `--setundef-anyseq` and `--setundef-anyconst` are passed,
-    /// `--setundef-anyseq` wins (strictly more permissive).
-    #[arg(long = "setundef-anyconst")]
-    setundef_anyconst: bool,
 }
 
 /// cegar-extraction Stage 2 — `mununu sv cegar`. SV-direct CEGAR in one
@@ -2243,15 +2228,6 @@ struct SvEmitBtor2PerModuleArgs {
 struct SvCegarArgs {
     #[command(flatten)]
     lift: SvLiftArgs,
-    /// Use Yosys's `setundef -anyseq` instead of the default
-    /// `setundef -zero` (per-cycle havoc on undefined nets).
-    #[arg(long = "setundef-anyseq")]
-    setundef_anyseq: bool,
-    /// Use Yosys's `setundef -anyconst` (one nondeterministic constant
-    /// input per undef bit — the Caliptra CWE-1245 power-up policy).
-    /// `--setundef-anyseq` wins when both are set.
-    #[arg(long = "setundef-anyconst")]
-    setundef_anyconst: bool,
 
     // --- CEGAR flags (identical to `btor2 cegar`) ---
     /// μ-calculus formula evaluated over the lifted KMTS.
@@ -4770,7 +4746,6 @@ fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
         ));
     }
 
-    let (setundef_anyseq, setundef_anyconst) = (args.setundef_anyseq, args.setundef_anyconst);
     let primary_source_path = args.lift.file.as_ref().map(|p| p.display().to_string());
     // SV → single flattened BTOR2 (the predicate-cube lift wants one transition system, not the
     // per-module split), through the carrier of every lifting `sv` verb: the route's own call.
@@ -4780,8 +4755,6 @@ fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
     } = read_sv_lift(&args.lift)?
         .lift_with_notes_under(LiftReader::Cegar, |yopts| {
             mununu_core::adapter::yosys::YosysOptions {
-                setundef_anyseq,
-                setundef_anyconst,
                 primary_source_path,
                 ..yopts
             }
@@ -8192,8 +8165,6 @@ fn sv_emit_btor2_per_module(args: SvEmitBtor2PerModuleArgs) -> Result<(), String
         additional_sources: additional.into_iter().collect(),
         primary_source_path: Some(args.file.display().to_string()),
         frontend: mununu_core::adapter::yosys::SvFrontend::Slang,
-        setundef_anyseq: args.setundef_anyseq,
-        setundef_anyconst: args.setundef_anyconst,
         per_module_btor: true,
         per_module_output_dir: Some(output_dir.clone()),
         ..Default::default()

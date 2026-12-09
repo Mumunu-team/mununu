@@ -52,13 +52,17 @@ pub(crate) const EVERY_RUN_AND_MORE: &str =
 /// The note kind of the registers that start at any value (mununu#1283, mununu#1285).
 pub(crate) const FREE_START_VALUES: &str = "free-start-values";
 
+/// The note kind of the `x` constants of the design, read as free at every step (mununu#1216).
+pub(crate) const X_READ_AS_FREE: &str = "x-read-as-free";
+
 /// The most register names a start-value note lists; the rest are counted.
 pub(crate) const FREE_START_NAMES_LISTED: usize = 32;
 
-/// The five kinds above, in the order a report lists them.
+/// The kinds of the lift's decisions, in the order a report lists them.
 #[cfg(test)]
-pub(crate) const LIFT_DECISION_KINDS: [&str; 5] = [
+pub(crate) const LIFT_DECISION_KINDS: [&str; 6] = [
     LIFT_RETRY,
+    X_READ_AS_FREE,
     PARAMETER_OVERRIDE,
     CONTROL_SLICE,
     FLOP_STUB,
@@ -136,6 +140,59 @@ impl LiftReader {
             | LiftReader::MutationTargets
             | LiftReader::Mutation
             | LiftReader::Plan => "A result computed on the model is for every such value.",
+        }
+    }
+
+    /// What this reader's result means when the design leaves values open with `x` constants,
+    /// which the model reads as free at every step ([`x_free_note`]).
+    ///
+    /// SOUNDNESS: the model has every run of every implementation of the source. A claim about
+    /// every run is one about whatever is built. A claim that some run exists may need an `x`
+    /// at a particular value, which the source allows and one implementation may not give.
+    /// Exhaustive over the readers: a new one is a compile error here.
+    pub(crate) fn on_an_x_value(self) -> &'static str {
+        match self {
+            LiftReader::ResponseLiveness => {
+                "A HOLDS is for every value they take. A VIOLATED may be a run that needs one \
+                 of them at a particular value: the source allows it, and what is built from \
+                 it may not."
+            }
+            LiftReader::Recoverability => {
+                "Neither verdict is for one implementation on its own: a HOLDS may get back to \
+                 the target only through a value one of them takes, and a VIOLATED may be a \
+                 state only such a value reaches."
+            }
+            LiftReader::FsmEncoding => {
+                "A register reported as staying within its encodings does so for every value \
+                 they take. A reachable illegal encoding may be reached only through one of \
+                 them: the source allows it."
+            }
+            LiftReader::FsmLiveness => {
+                "In `registers`, a register reported as staying within its encodings does so \
+                 for every value they take, and a reachable illegal encoding may be reached \
+                 only through one of them. In `liveness`, an encoding listed as never reached \
+                 is never reached for any value, and every other entry may rest on one."
+            }
+            LiftReader::Lint => {
+                "A finding on a signal that reads one of them describes the model with that \
+                 value free."
+            }
+            LiftReader::Cegar => {
+                "A verdict that speaks of every run is for every value they take. One that \
+                 needs some run to exist may rest on a value one of them takes."
+            }
+            LiftReader::MutationTargets => {
+                "They are not registers of the design, so none of them is a mutation target."
+            }
+            LiftReader::Mutation => {
+                "The two verdicts compared for each property are `sv verify-auto`'s on this \
+                 model, and that verb's note of the same kind says what such a value means for \
+                 them."
+            }
+            LiftReader::Plan => {
+                "`sv verify-auto` on the same request reports this note with what such a value \
+                 means for each verdict."
+            }
         }
     }
 
@@ -274,6 +331,8 @@ pub(crate) struct LiftDecisions<'a> {
     /// Known flop primitives with no definition in the sources, lifted with a behavioural stub.
     /// Only `sv verify-auto`'s lift supplies one ([`Self::of_report`]).
     pub stubs: &'a [String],
+    /// The `x` constants of the design, read as free at every step.
+    pub x: Option<XConstants>,
 }
 
 impl<'a> LiftDecisions<'a> {
@@ -288,6 +347,7 @@ impl<'a> LiftDecisions<'a> {
             retry: lifted.backend_retry.as_deref(),
             // This lift supplies no stub: a primitive with no definition is a lift error here.
             stubs: &[],
+            x: x_constants(&lifted.btor2),
         }
     }
 
@@ -301,7 +361,157 @@ impl<'a> LiftDecisions<'a> {
             params: &yopts.params,
             retry: report.diagnostics.lift_retry.as_deref(),
             stubs: &report.diagnostics.auto_provided_stubs,
+            x: report.diagnostics.x_constants.clone(),
         }
+    }
+}
+
+/// mununu#1216 — the `x` constants of a lifted design: how many the lift replaced, how wide
+/// they are together, and the first named signals each one reaches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XConstants {
+    /// How many constants (one per `x` the netlist held, whatever its width).
+    pub count: usize,
+    /// Their widths, summed.
+    pub bits: u64,
+    /// The named signals they drive, through unnamed logic only: where to look in the source.
+    /// Sorted, each once, at most [`FREE_START_NAMES_LISTED`].
+    pub reaches: Vec<String>,
+}
+
+/// Whether `name` is one the lift's script gives an `x` constant: the prefix and a number.
+pub(crate) fn is_x_constant_name(name: &str) -> bool {
+    name.strip_prefix(crate::adapter::yosys::X_STATE_PREFIX)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The `x` constants in a lifted model, read off the names the lift's script gave them
+/// (`yosys::X_STATE_PREFIX`). `None` when the model has none or does not parse.
+pub(crate) fn x_constants(btor2: &str) -> Option<XConstants> {
+    use crate::adapter::btor2::ast::{Nid, Node, Sort};
+    let file = crate::adapter::btor2::parser::parse(btor2).ok()?;
+    let is_x = |symbol: &Option<String>| symbol.as_deref().is_some_and(is_x_constant_name);
+    let xs: Vec<(Nid, Nid)> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::State { sort, symbol } | Node::Input { sort, symbol } if is_x(symbol) => {
+                Some((l.nid, *sort))
+            }
+            _ => None,
+        })
+        .collect();
+    if xs.is_empty() {
+        return None;
+    }
+    let bits = xs
+        .iter()
+        .map(|(_, sort)| match file.lookup(*sort).map(|l| &l.node) {
+            Some(Node::Sort {
+                sort: Sort::BitVec { width },
+            }) => u64::from(*width),
+            _ => 0,
+        })
+        .sum();
+    // Who reads each node: an operator its arguments, a register its `next`, an output its net.
+    let mut readers: std::collections::HashMap<Nid, Vec<Nid>> = std::collections::HashMap::new();
+    for l in &file.lines {
+        match &l.node {
+            Node::Op { args, .. } => {
+                for a in args {
+                    readers.entry(a.nid()).or_default().push(l.nid);
+                }
+            }
+            Node::Next { state, value, .. } => {
+                readers.entry(value.nid()).or_default().push(*state);
+            }
+            Node::Output { signal, .. } => readers.entry(signal.nid()).or_default().push(l.nid),
+            _ => {}
+        }
+    }
+    // The name of a node that reads another and has one: a named operator (yosys writes a net's
+    // name as `uext … 0 NAME` over its driver), a named register, a named output.
+    let name_of = |nid: Nid| -> Option<&String> {
+        match file.lookup(nid).map(|l| &l.node) {
+            Some(
+                Node::Op {
+                    symbol: Some(name), ..
+                }
+                | Node::State {
+                    symbol: Some(name), ..
+                }
+                | Node::Output {
+                    symbol: Some(name), ..
+                },
+            ) if !is_x_constant_name(name) => Some(name),
+            _ => None,
+        }
+    };
+    let mut reaches = std::collections::BTreeSet::new();
+    let mut seen: std::collections::HashSet<Nid> = xs.iter().map(|(nid, _)| *nid).collect();
+    let mut stack: Vec<Nid> = xs.iter().map(|(nid, _)| *nid).collect();
+    while let Some(nid) = stack.pop() {
+        let read_by = readers.get(&nid).map(Vec::as_slice).unwrap_or_default();
+        // The net's own names first (an alias, an output); a register it feeds is one step on,
+        // and is named only when the net itself has no name.
+        let (registers, nets): (Vec<Nid>, Vec<Nid>) = read_by
+            .iter()
+            .copied()
+            .filter(|r| name_of(*r).is_some())
+            .partition(|r| matches!(file.lookup(*r).map(|l| &l.node), Some(Node::State { .. })));
+        let named = if nets.is_empty() { registers } else { nets };
+        if !named.is_empty() {
+            // The net has a name here: that is where to look, and the walk stops.
+            reaches.extend(named.into_iter().filter_map(name_of).cloned());
+            continue;
+        }
+        for reader in read_by {
+            if seen.insert(*reader) {
+                stack.push(*reader);
+            }
+        }
+    }
+    Some(XConstants {
+        count: xs.len(),
+        bits,
+        reaches: reaches.into_iter().take(FREE_START_NAMES_LISTED).collect(),
+    })
+}
+
+/// The `x-read-as-free` note (ScopeCaveat): the design leaves values open with `x` constants,
+/// and the model reads each as any value, a fresh one at every step. `conclusion` is what the
+/// reader may conclude ([`LiftReader::on_an_x_value`]; `sv verify-auto` words its own, with a
+/// note per row).
+///
+/// SOUNDNESS: every run of every implementation of the source is in the model (see
+/// `yosys::READ_X_AS_FREE`), so the note is a scope caveat, not a soundness one: no verdict is
+/// wrong for the design as written.
+pub(crate) fn x_free_note(x: &XConstants, conclusion: &str) -> VerificationNote {
+    let reaches = if x.reaches.is_empty() {
+        "No named signal reads them through unnamed logic alone.".to_string()
+    } else {
+        format!(
+            "The first named signals they reach: {}.",
+            x.reaches.join(", ")
+        )
+    };
+    VerificationNote {
+        kind: X_READ_AS_FREE.to_string(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "{} `x` constant(s) of the design ({} bit(s)) are read as any value, a fresh one at \
+             every step.",
+            x.count, x.bits
+        ),
+        detail: format!(
+            "The design assigns `x` there (an `'x` in an assignment, a `default:` branch or a \
+             reset value), which leaves the value open: a tool that builds the design may pick \
+             any, and a different one at each use. {reaches} {conclusion} To close a value, \
+             assign it in the RTL; to say the environment keeps a signal at one, add an \
+             `assume` on that signal."
+        ),
+        items: x.reaches.clone(),
+        property: None,
     }
 }
 
@@ -498,6 +708,12 @@ pub(crate) fn lift_decision_notes(
     let clocked = decisions.clock_notes.iter().any(|n| is_clock_note(&n.kind));
     let mut notes = decisions.clock_notes;
     notes.extend(decisions.retry.map(lift_retry_note));
+    notes.extend(
+        decisions
+            .x
+            .as_ref()
+            .map(|x| x_free_note(x, reader.on_an_x_value())),
+    );
     if !decisions.params.is_empty() {
         notes.push(parameter_override_note(decisions.params));
     }
@@ -568,6 +784,22 @@ pub(crate) fn cdc_lint_lift_lines(decisions: &LiftDecisions<'_>) -> Vec<String> 
              gray-step check"
         ));
     }
+    if let Some(x) = &decisions.x {
+        let reaches = if x.reaches.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (the first named signals they reach: {})",
+                x.reaches.join(", ")
+            )
+        };
+        lines.push(format!(
+            "{} `x` constant(s) of the design ({} bit(s)) are read as any value at every \
+             step{reaches}: the walk of the netlist reads no value, and a gray-step violation \
+             may need one of them at a particular value",
+            x.count, x.bits
+        ));
+    }
     if !decisions.params.is_empty() {
         let params: Vec<String> = decisions
             .params
@@ -609,14 +841,16 @@ mod tests {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Decision {
         Retry,
+        XConstant,
         Parameter,
         CutPoint,
         FlopStub,
         CutModule,
     }
 
-    const DECISIONS: [Decision; 5] = [
+    const DECISIONS: [Decision; 6] = [
         Decision::Retry,
+        Decision::XConstant,
         Decision::Parameter,
         Decision::CutPoint,
         Decision::FlopStub,
@@ -627,6 +861,7 @@ mod tests {
         fn kind(self) -> &'static str {
             match self {
                 Decision::Retry => LIFT_RETRY,
+                Decision::XConstant => X_READ_AS_FREE,
                 Decision::Parameter => PARAMETER_OVERRIDE,
                 Decision::CutPoint => CONTROL_SLICE,
                 Decision::FlopStub => FLOP_STUB,
@@ -639,7 +874,8 @@ mod tests {
         fn level(self) -> NoteLevel {
             match self {
                 Decision::Retry | Decision::FlopStub => NoteLevel::Info,
-                Decision::Parameter => NoteLevel::ScopeCaveat,
+                // The source leaves the value open: every verdict is one about the source.
+                Decision::Parameter | Decision::XConstant => NoteLevel::ScopeCaveat,
                 // mununu#1219 — both cuts leave nets free: one level for both.
                 Decision::CutPoint | Decision::CutModule => NoteLevel::SoundnessCaveat,
             }
@@ -649,6 +885,7 @@ mod tests {
         fn items(self) -> Vec<String> {
             match self {
                 Decision::Retry => Vec::new(),
+                Decision::XConstant => names(&["u_fsm.state_d"]),
                 Decision::Parameter => names(&["top.DEPTH=4"]),
                 Decision::CutPoint => names(&["u_dp.sum"]),
                 Decision::FlopStub => names(&["prim_flop"]),
@@ -668,6 +905,7 @@ mod tests {
         params: Vec<(String, String)>,
         retry: Option<String>,
         stubs: Vec<String>,
+        x: Option<XConstants>,
     }
 
     impl Fixture {
@@ -678,6 +916,7 @@ mod tests {
                 params: Vec::new(),
                 retry: None,
                 stubs: Vec::new(),
+                x: None,
             }
         }
 
@@ -685,6 +924,13 @@ mod tests {
             let mut f = Fixture::none();
             match decision {
                 Decision::Retry => f.retry = Some("the backend reported a loop".into()),
+                Decision::XConstant => {
+                    f.x = Some(XConstants {
+                        count: 2,
+                        bits: 5,
+                        reaches: names(&["u_fsm.state_d"]),
+                    })
+                }
                 Decision::Parameter => f.params = vec![("top.DEPTH".into(), "4".into())],
                 Decision::CutPoint => f.points = names(&["u_dp.sum"]),
                 Decision::FlopStub => f.stubs = names(&["prim_flop"]),
@@ -702,6 +948,7 @@ mod tests {
                 f.params.extend(one.params);
                 f.stubs.extend(one.stubs);
                 f.retry = f.retry.or(one.retry);
+                f.x = f.x.or(one.x);
             }
             f
         }
@@ -714,6 +961,7 @@ mod tests {
                 params: &self.params,
                 retry: self.retry.as_deref(),
                 stubs: &self.stubs,
+                x: self.x.clone(),
             }
         }
     }
@@ -798,6 +1046,61 @@ mod tests {
                 "{decision:?}: one wording for every reader"
             );
         }
+    }
+
+    /// mununu#1216 — the `x` constants of a model are read off the names the lift gave them:
+    /// how many, how wide, and the first named signals each reaches (through unnamed logic, and
+    /// through a register's `next`). A cut point, also a state nothing drives, is not one, and
+    /// neither is a net of the design whose name only starts like theirs.
+    #[test]
+    fn x1216_the_x_constants_of_a_model_are_counted_and_located() {
+        // `o` reads a 4-bit `x` in a `default:` branch; `q` takes a 4-bit `x` under reset.
+        let model = "1 sort bitvec 2\n2 input 1 sel\n3 sort bitvec 1\n4 input 3 rst_n\n\
+                     6 sort bitvec 4\n7 state 6 mununu_x_2\n8 state 6\n9 ite 6 4 8 7\n\
+                     10 output 9 r\n11 state 6 mununu_x_1\n12 const 6 0010\n13 const 1 01\n\
+                     14 eq 3 2 13\n15 ite 6 14 12 11\n20 output 15 o\n21 uext 6 9 0 q\n\
+                     22 state 6 mununu_x_0\n23 const 6 0001\n24 add 6 9 23\n\
+                     25 ite 6 4 24 22\n26 next 6 8 25\n27 state 6 cut\n\
+                     28 state 3 mununu_x_ray\n";
+        let x = x_constants(model).expect("three `x` constants");
+        assert_eq!((x.count, x.bits), (3, 12));
+        assert_eq!(x.reaches, names(&["o", "q", "r"]));
+        // The walk stops where the net first has a name: `d` is named, so the register it
+        // feeds (`reg`) and what reads the register (`far`) are not listed.
+        let stops = "1 sort bitvec 1\n2 state 1 mununu_x_0\n3 input 1 a\n4 and 1 2 3\n\
+                     5 uext 1 4 0 d\n6 state 1 reg\n7 next 1 6 4\n8 output 6 far\n";
+        assert_eq!(x_constants(stops).expect("one").reaches, names(&["d"]));
+        let none = "1 sort bitvec 1\n2 state 1 cut\n3 state 1 mununu_x_ray\n";
+        assert_eq!(x_constants(none), None);
+        assert_eq!(x_constants("not btor2"), None);
+    }
+
+    /// mununu#1216 — every reader says what an `x` value means for what it computes, in its
+    /// own words, and the note names the remedy on the design and on the environment.
+    #[test]
+    fn x1216_an_x_value_is_worded_for_what_the_reader_computes() {
+        let fixture = Fixture::only(Decision::XConstant);
+        let details: std::collections::BTreeSet<String> = LiftReader::ALL
+            .into_iter()
+            .map(|reader| {
+                let mut notes = lift_decision_notes(reader, fixture.decisions(Vec::new()));
+                let note = notes.pop().expect("one note");
+                assert!(
+                    note.summary.starts_with("2 `x` constant(s)"),
+                    "{}",
+                    note.summary
+                );
+                assert!(note.detail.contains(reader.on_an_x_value()), "{reader:?}");
+                assert!(note.detail.contains("u_fsm.state_d"), "{reader:?}");
+                assert!(note.detail.contains("assign it in the RTL"), "{reader:?}");
+                assert!(note.detail.contains("`assume`"), "{reader:?}");
+                note.detail
+            })
+            .collect();
+        assert_eq!(details.len(), LiftReader::ALL.len());
+        let lines = cdc_lint_lift_lines(&fixture.decisions(Vec::new()));
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].contains("2 `x` constant(s)") && lines[0].contains("u_fsm.state_d"));
     }
 
     /// The readers whose rule lets a result transfer from a model with free nets. Under a clock
@@ -929,6 +1232,11 @@ mod tests {
         report.diagnostics.blackboxed_modules = names(&["vendor_pll"]);
         report.diagnostics.auto_provided_stubs = names(&["prim_flop"]);
         report.diagnostics.lift_retry = Some("the backend reported a loop".into());
+        report.diagnostics.x_constants = Some(XConstants {
+            count: 1,
+            bits: 4,
+            reaches: names(&["u_dec.o"]),
+        });
         let yopts = YosysOptions {
             cutpoint_signals: names(&["u_dp.sum"]),
             params: vec![("top.DEPTH".into(), "4".into())],

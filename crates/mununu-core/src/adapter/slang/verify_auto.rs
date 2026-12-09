@@ -564,6 +564,9 @@ pub struct ModelDiagnostics {
     /// stub is an exact behavioral model of the flop datapath; auto-injection is
     /// reported here so it is never silent.
     pub auto_provided_stubs: Vec<String>,
+    /// mununu#1216 — the `x` constants of the design, which the model reads as free at every
+    /// step. `None` when the design has none. The `x-read-as-free` note is built from it.
+    pub x_constants: Option<crate::adapter::lift_decisions::XConstants>,
     /// The RTL front end that produced the lift (`SvFrontend::lift_label`): `yosys-slang
     /// (read_slang)` on every product lift (N1, 2026-11-04 — one front end, so the #464/#465
     /// class of two lifts disagreeing on partial writes is gone by construction); `read_verilog
@@ -2070,6 +2073,102 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
         });
     }
     report.notes.extend(rows);
+}
+
+/// mununu#1216 — say which verdicts may need an `x` constant of the design at a particular
+/// value. The model's own note (`x-read-as-free`) is one of the lift's and is built with them
+/// (`build_notes`); this pass adds the rows, from the verdicts as they stand when it runs.
+///
+/// SOUNDNESS: an `x` in the source leaves the value open, so the model has every run of every
+/// implementation and each verdict is definite for the design as written. A verdict that speaks
+/// of every run (a universal HOLDS, an existential VIOLATED) is the same for whatever is built.
+/// One that needs some run to exist (a universal VIOLATED, an existential HOLDS, either verdict
+/// of a branching formula) may rest on a value an `x` takes: the row is kept and its note names
+/// the signals to read in the source. Unlike a net the lift left undriven
+/// ([`withhold_violated_over_free_leaves`]) nothing is withheld: no driver is missing.
+fn note_x_constants(report: &mut AutoVerifyReport, model_btor2: &str) {
+    const KIND: &str = "verdict-over-x";
+    // A second run reads the verdicts again: an escalation may have moved one.
+    report.notes.retain(|n| n.kind != KIND);
+    if report.diagnostics.x_constants.is_none() {
+        return;
+    }
+    let Ok(file) = crate::adapter::btor2::parser::parse(model_btor2) else {
+        return;
+    };
+    let mut rows: Vec<VerificationNote> = Vec::new();
+    for p in &report.properties {
+        let violated = matches!(p.outcome, VerifyOutcome::Violated { .. });
+        let holds = matches!(p.outcome, VerifyOutcome::Holds);
+        if !violated && !holds {
+            continue;
+        }
+        let Ok(formula) = crate::mu_calculus::parser::parse(&p.formula) else {
+            continue;
+        };
+        let for_every_value = match path_quantification(&formula) {
+            PathQuantification::Universal => holds,
+            PathQuantification::Existential => violated,
+            PathQuantification::Branching => false,
+            // A state predicate at the start: a HOLDS is for every value there.
+            PathQuantification::None => holds,
+        };
+        if for_every_value {
+            continue;
+        }
+        let atoms = crate::adapter::btor2::symbolic_bitblast::formula_seed_atoms(&formula);
+        let cone = crate::adapter::btor2::dep_graph::cone_leaf_nids(&file, &atoms);
+        let Some(touched) = x_constants_among(&file, &cone) else {
+            continue;
+        };
+        let verdict = if violated { "VIOLATED" } else { "HOLDS" };
+        rows.push(VerificationNote {
+            kind: KIND.to_string(),
+            level: NoteLevel::ScopeCaveat,
+            summary: format!(
+                "{}: {verdict}, and {touched} `x` constant(s) of the design are in its cone",
+                p.name
+            ),
+            detail: format!(
+                "The {} may need one of them at a particular value. It is a run of the design \
+                 as written: the source leaves those values open, and what is built from it may \
+                 pick others. The `x-read-as-free` note lists the signals they reach. To close \
+                 a value, assign it in the RTL; to say the environment keeps a signal at one, \
+                 add an `assume` on that signal; then run again.",
+                if violated {
+                    "counterexample"
+                } else {
+                    "witness"
+                }
+            ),
+            items: Vec::new(),
+            property: Some(p.name.clone()),
+        });
+    }
+    report.notes.extend(rows);
+}
+
+/// How many of the nodes in `cone` are `x` constants of the design; `None` for none.
+fn x_constants_among(
+    file: &crate::adapter::btor2::ast::Btor2File,
+    cone: &std::collections::HashSet<crate::adapter::btor2::ast::Nid>,
+) -> Option<usize> {
+    use crate::adapter::btor2::ast::Node;
+    let n = file
+        .lines
+        .iter()
+        .filter(|l| cone.contains(&l.nid))
+        .filter(|l| match &l.node {
+            Node::State {
+                symbol: Some(s), ..
+            }
+            | Node::Input {
+                symbol: Some(s), ..
+            } => crate::adapter::lift_decisions::is_x_constant_name(s),
+            _ => false,
+        })
+        .count();
+    (n > 0).then_some(n)
 }
 
 /// How a formula quantifies over paths, read off its modalities under polarity (a `[]` under an
@@ -4871,6 +4970,7 @@ pub(crate) fn replan_merged(
     attach_safety_witnesses(report, design_btor2, reset_pinned);
     withhold_violated_over_free_leaves(report, design_btor2);
     note_free_start_values(report, design_btor2);
+    note_x_constants(report, design_btor2);
     report.notes.extend(notes);
     refresh_coverage_summary(report);
     drop_stale_bottom_reasons(report);
@@ -5686,6 +5786,7 @@ pub(crate) fn prepare_model(
     report.notes.extend(clock_root_notes(&clock_domains));
     report.diagnostics.blackboxed_modules = blackboxed_modules;
     report.diagnostics.auto_provided_stubs = auto_provided_stubs;
+    report.diagnostics.x_constants = crate::adapter::lift_decisions::x_constants(&btor2);
     // Which RTL front end produced this lift — provenance on the report.
     report.diagnostics.frontend = Some(frontend_used.lift_label().to_string());
     report.diagnostics.lift_retry = backend_retry;
@@ -7915,6 +8016,7 @@ pub(crate) fn verify_auto_impl(
     // mununu#1283 — which registers start free, and which VIOLATED rows can start from one. A
     // post-pass, after the rescue/escalation ladder, so it sees every path's final verdicts.
     note_free_start_values(&mut report, &btor2);
+    note_x_constants(&mut report, &btor2);
     // PR A1 — under a fault posture, the antecedent-vacuity check of every sec_cm chain row.
     if let Some(applied) = fault.as_ref() {
         check_antecedent_vacuity(&mut report, &btor2, reset_pinned, &applied.sec_cm_rows);
@@ -12620,6 +12722,105 @@ mod tests {
         report
     }
 
+    /// mununu#1216 — the verdicts of a model with `x` constants are kept, and the report says
+    /// which may need one at a particular value. The rows are verdict × how the formula
+    /// quantifies over paths: a universal HOLDS and an existential VIOLATED are for every value
+    /// and carry no note; a universal VIOLATED, an existential HOLDS and both verdicts of a
+    /// branching formula carry one, when an `x` is in the row's cone. A row that reads no `x`
+    /// carries none, and a model with no `x` has no note at all.
+    #[test]
+    fn x1216_a_verdict_over_an_x_constant_is_kept_and_says_so() {
+        // `o` reads the `x` constant `mununu_x_0` (a state nothing drives); `q` reads none.
+        const WITH_X: &str = "\
+1 sort bitvec 4
+2 state 1 mununu_x_0
+3 input 1 d
+4 and 1 2 3 o
+5 state 1 q
+6 zero 1
+7 init 1 5 6
+8 next 1 5 5
+";
+        let rows = [
+            ("univ_violated", "nu X. ((o <= 1) && [] X)", true, true),
+            ("univ_holds", "nu X. ((o <= 15) && [] X)", false, false),
+            ("exist_holds", "mu X. ((o >= 9) || <> X)", false, true),
+            ("exist_violated", "mu X. ((o >= 16) || <> X)", true, false),
+            (
+                "branch_holds",
+                "nu X. ((mu Y. ((o >= 1) || <> Y)) && [] X)",
+                false,
+                true,
+            ),
+            (
+                "branch_violated",
+                "nu X. ((mu Y. ((o >= 16) || <> Y)) && [] X)",
+                true,
+                true,
+            ),
+            ("no_x_in_cone", "nu X. ((q <= 0) && [] X)", true, false),
+        ];
+        let mut report = start_value_report(
+            &rows.map(|(name, formula, violated, _)| (name, formula, violated)),
+            &[],
+        );
+        report.diagnostics.x_constants = crate::adapter::lift_decisions::x_constants(WITH_X);
+        let before: Vec<&str> = report
+            .properties
+            .iter()
+            .map(|p| p.outcome.label())
+            .collect();
+
+        note_x_constants(&mut report, WITH_X);
+
+        let after: Vec<&str> = report
+            .properties
+            .iter()
+            .map(|p| p.outcome.label())
+            .collect();
+        assert_eq!(before, after, "no verdict moves");
+        let built = build_notes(
+            &report,
+            must_edge_posture_label(MustEdgeInference::Off, false),
+            &[],
+            &[],
+            &[],
+            &[],
+            &NotePosture::Cube,
+        );
+        let model: Vec<_> = built
+            .iter()
+            .filter(|n| n.kind == "x-read-as-free")
+            .collect();
+        assert_eq!(model.len(), 1, "{built:?}");
+        assert!(
+            model[0].summary.starts_with("1 `x` constant(s)"),
+            "{}",
+            model[0].summary
+        );
+        assert_eq!(model[0].items, vec!["o".to_string()]);
+        assert!(model[0].detail.contains("`verdict-over-x`"));
+        for (name, _, _, noted) in rows {
+            let n = report
+                .notes
+                .iter()
+                .filter(|n| n.kind == "verdict-over-x" && n.property.as_deref() == Some(name))
+                .count();
+            assert_eq!(n, usize::from(noted), "{name}");
+        }
+        // Running the pass again leaves the same rows.
+        let count = report.notes.len();
+        note_x_constants(&mut report, WITH_X);
+        assert_eq!(report.notes.len(), count);
+
+        // A model with no `x` constant: no note.
+        let mut plain = start_value_report(&[("p", "nu X. ((q <= 0) && [] X)", true)], &[]);
+        plain.diagnostics.x_constants =
+            crate::adapter::lift_decisions::x_constants("1 sort bitvec 1\n2 state 1 q\n");
+        note_x_constants(&mut plain, "1 sort bitvec 1\n2 state 1 q\n");
+        assert!(plain.notes.is_empty(), "{:?}", plain.notes);
+    }
+
     /// mununu#1283 — a `Violated` whose cone reads a register that starts at any value STAYS
     /// `Violated`, and the report says so twice: one note lists the free registers of the model,
     /// one note per such row names the registers that row reads.
@@ -16093,7 +16294,7 @@ module uart_tx(); endmodule"#;
     impl<T> Pipe for T {}
 
     /// mununu#1189 — `sv verify-auto` is one row of the decision × verb table: its notes name the
-    /// lift's five decisions under the kinds every other `sv` verb puts in its `lift_notes`
+    /// lift's decisions under the kinds every other `sv` verb puts in its `lift_notes`
     /// (the other rows are `x1189_every_reader_reports_every_lift_decision`), each once.
     #[test]
     fn x1189_verify_auto_reports_the_lift_decisions_under_the_shared_kinds() {
@@ -16103,6 +16304,11 @@ module uart_tx(); endmodule"#;
                 blackboxed_modules: vec!["vendor_ram".into()],
                 auto_provided_stubs: vec!["prim_flop".into()],
                 lift_retry: Some("the backend refused the first script".into()),
+                x_constants: Some(crate::adapter::lift_decisions::XConstants {
+                    count: 1,
+                    bits: 4,
+                    reaches: vec!["u_dec.o".into()],
+                }),
                 ..Default::default()
             },
             ..Default::default()
@@ -16123,8 +16329,9 @@ module uart_tx(); endmodule"#;
                 .map(|n| n.items.clone())
                 .collect()
         };
-        let want: [Vec<String>; 5] = [
+        let want: [Vec<String>; 6] = [
             Vec::new(),
+            vec!["u_dec.o".to_string()],
             vec!["WIDTH=8".to_string()],
             vec!["busy".to_string()],
             vec!["prim_flop".to_string()],
