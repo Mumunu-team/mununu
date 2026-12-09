@@ -58,8 +58,9 @@
 
 use crate::adapter::AdapterError;
 use crate::adapter::btor2::ast::{Nid, Node, Sort};
-use crate::adapter::btor2::bit_blast::simulate_one_step_probe;
+use crate::adapter::btor2::bit_blast::{eval_const_value, simulate_one_step_probe};
 use crate::adapter::btor2::parser;
+use num_bigint::BigUint;
 use std::collections::HashMap;
 
 /// Inject `init` lines at the post-reset state for a reset-gated async-reset
@@ -230,12 +231,18 @@ pub fn inject_reset_init(content: &str, resets: &[(String, u64)]) -> Result<Stri
                 if !established.contains(state_nid) {
                     continue;
                 }
-                let value = post_reset.get(key).copied().unwrap_or(0);
+                // A cell wider than 128 bits is read in full: `next_state` holds its low 128
+                // bits only, and an `init` from those starts the cell at a value the reset does
+                // not give it (mununu#1284).
+                let value =
+                    step.wide_next_state.get(key).cloned().unwrap_or_else(|| {
+                        BigUint::from(post_reset.get(key).copied().unwrap_or(0))
+                    });
                 let const_nid = next_nid;
                 next_nid += 1;
                 let init_nid = next_nid;
                 next_nid += 1;
-                appended.push(format!("{const_nid} constd {sort_nid} {value}"));
+                appended.push(const_line(const_nid, *sort_nid, &value));
                 appended.push(format!(
                     "{init_nid} init {sort_nid} {state_nid} {const_nid}"
                 ));
@@ -353,7 +360,7 @@ fn reset_init_from_mux_arms(
     states: &[(Nid, Nid, String)],
     resets: &[(String, u64)],
 ) -> Vec<String> {
-    use crate::adapter::btor2::ast::{ConstValue, Op};
+    use crate::adapter::btor2::ast::Op;
 
     // Reset INPUT nids — this runs before the pin, so a reset is still a free input.
     let symbols = parser::collect_symbols(file);
@@ -417,32 +424,35 @@ fn reset_init_from_mux_arms(
         let Node::Const { value, .. } = &line.node else {
             continue;
         };
-        let decimal: u128 = match value {
-            ConstValue::Zero => 0,
-            ConstValue::One => 1,
-            ConstValue::Bin(b) => match u128::from_str_radix(b, 2) {
-                Ok(v) => v,
-                Err(_) => continue,
-            },
-            ConstValue::Hex(h) => match u128::from_str_radix(h, 16) {
-                Ok(v) => v,
-                Err(_) => continue,
-            },
-            ConstValue::Dec(d) if *d >= 0 => *d as u128,
-            // `ones` needs the sort width to render as a decimal, and a negative `constd` is not a
-            // reset literal yosys emits. Skip rather than mis-render.
-            _ => continue,
+        // The literal is evaluated at the cell's width, in full: a `ones`, a negative `constd`
+        // and a value past 128 bits are all reset values, and a cell skipped here starts free
+        // where the design gives it a value (mununu#1284).
+        let Some(width) = parser::bv_width(file, *sort_nid) else {
+            continue;
+        };
+        let Ok(literal) = eval_const_value(value, width) else {
+            continue;
         };
         let const_nid = next_nid;
         next_nid += 1;
         let init_nid = next_nid;
         next_nid += 1;
-        appended.push(format!("{const_nid} constd {sort_nid} {decimal}"));
+        appended.push(const_line(const_nid, *sort_nid, &literal.to_biguint()));
         appended.push(format!(
             "{init_nid} init {sort_nid} {state_nid} {const_nid}"
         ));
     }
     appended
+}
+
+/// The constant line of an injected `init`. A value that fits the parser's decimal literal is
+/// written as `constd`; a larger one as `consth`, which has no width limit.
+fn const_line(nid: Nid, sort: Nid, value: &BigUint) -> String {
+    if value.bits() <= 126 {
+        format!("{nid} constd {sort} {value}")
+    } else {
+        format!("{nid} consth {sort} {value:x}")
+    }
 }
 
 /// Complete the BTOR2 init to the `setundef -zero` power-on: append an `init … 0`
@@ -636,6 +646,81 @@ mod tests {
                 _ => None,
             }
         })
+    }
+
+    /// The value the injected `init` of `state_symbol` gives it, in full, at the cell's width.
+    fn init_value_wide(content: &str, state_symbol: &str) -> Option<BigUint> {
+        let file = parser::parse(content).ok()?;
+        let symbols = parser::collect_symbols(&file);
+        let (state_nid, sort) = file.lines.iter().find_map(|l| match &l.node {
+            Node::State { sort, .. }
+                if symbols.get(&l.nid).map(String::as_str) == Some(state_symbol) =>
+            {
+                Some((l.nid, *sort))
+            }
+            _ => None,
+        })?;
+        let value_op = file.lines.iter().find_map(|l| match &l.node {
+            Node::Init { state, value, .. } if *state == state_nid => Some(*value),
+            _ => None,
+        })?;
+        let width = parser::bv_width(&file, sort)?;
+        match &file.lookup(value_op.nid())?.node {
+            Node::Const { value, .. } => Some(eval_const_value(value, width).ok()?.to_biguint()),
+            _ => None,
+        }
+    }
+
+    /// mununu#1284 — what varies: the width of the register, the spelling of its reset literal,
+    /// and which of the pass's two readers runs (the simulation, or the reset mux's dead arm when
+    /// the model reads a memory). Every case starts the register at the literal's full value.
+    #[test]
+    fn x1284_a_reset_value_is_written_at_the_registers_full_width_by_both_readers() {
+        let top_bit_200 = BigUint::from(1u8) << 199u32;
+        let ones = |w: u32| (BigUint::from(1u8) << w) - BigUint::from(1u8);
+        let cases: Vec<(&str, u32, String, BigUint)> = vec![
+            (
+                "small decimal",
+                200,
+                "constd 2 5".to_string(),
+                BigUint::from(5u8),
+            ),
+            (
+                "hex, bit 199 set",
+                200,
+                format!("consth 2 8{}", "0".repeat(49)),
+                top_bit_200.clone(),
+            ),
+            (
+                "binary, bit 199 set",
+                200,
+                format!("const 2 1{}", "0".repeat(199)),
+                top_bit_200.clone(),
+            ),
+            ("ones, 200 bits", 200, "ones 2".to_string(), ones(200)),
+            ("ones, 128 bits", 128, "ones 2".to_string(), ones(128)),
+            ("ones, 129 bits", 129, "ones 2".to_string(), ones(129)),
+            ("ones, 8 bits", 8, "ones 2".to_string(), ones(8)),
+        ];
+        for (label, width, literal, want) in &cases {
+            let design = format!(
+                "1 sort bitvec 1\n2 sort bitvec {width}\n3 input 1 rst\n4 state 2 q\n\
+                 5 {literal}\n6 ite 2 3 5 4\n7 next 2 4 6\n"
+            );
+            // The same design reading a memory: the simulation refuses the `read`, so the pass
+            // falls back to the mux arm.
+            let with_memory =
+                format!("{design}8 sort array 1 1\n9 state 8 mem\n10 read 1 9 3\n11 output 10 o\n");
+            for (reader, content) in [("simulation", &design), ("mux arm", &with_memory)] {
+                let out = inject_reset_init(content, &[("rst".to_string(), 0)])
+                    .unwrap_or_else(|e| panic!("{label} / {reader}: {}", e.message));
+                assert_eq!(
+                    init_value_wide(&out, "q").as_ref(),
+                    Some(want),
+                    "{label} / {reader}: the register starts at its reset value in full\n{out}"
+                );
+            }
+        }
     }
 
     // Async-reset FSM, active-HIGH reset: `next(fsm) = ite(rst, 1, 2)` — asserting

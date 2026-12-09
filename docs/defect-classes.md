@@ -188,13 +188,13 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 | the reset mux is chosen by a cell with no reset | left free | mununu#1280 |
 | a value fixed by the reset through an operator the rule does not read (`and(rst, q)` under `rst = 0`; an `ite` whose two arms agree) | left free: the rule reads less than the design allows, on the sound side | mununu#1280 (decided, not a fix) |
 | a cell that already carries an `init`; an array-sorted cell; a cell with no `next` (a `--cutpoint`, a black-box output) | untouched | mununu#578 |
-| a register wider than 128 bits with a reset value | open: the simulation reader writes the low 128 bits of the value (right when the upper bits reset to 0); the mux-arm reader skips a literal it cannot fit and leaves the cell free | — |
+| a register wider than 128 bits with a reset value | the value is written in full by both readers: the simulation reader reads the cell at its width, and the mux-arm reader evaluates the literal at the cell's width (a `ones` and a negative `constd` included, which it used to skip). Before, the simulation reader wrote the low 128 bits: a 200-bit register reset to `1 << 199` started at 0, and an assertion that the bit is set was `violated` | mununu#1284 |
 | a design with no reset at all under `sv verify-auto` | every init-less cell starts at 0 (`inject_zero_init`, the `setundef -zero` power-up), by an earlier decision; the report does not say so: open | — |
 | the explicit lift of `btor2 verify` (`bit_blast::apply_auto_reset`) | one reset cycle from zero in every cell, the same stand-in, written into the single start state: open | — |
 
 **Callers of the pass** (each now meets a free cell where it met a made-up value): `sv verify-auto` (a `holds` is sound; a universal `violated` is withheld with `unestablished-initial-state`, which names the register); `verify-recoverability` under a pinned reset and the assumption search's operational model (`recoverability.rs`); `sv check-fsm` (`fsm_scan.rs`, whose notes already say an entry may rest on a free value); `sv cdc-lint`'s Gray-step check (`cdc_lint.rs`). What the last three report over a free start cell was not measured for this fix: open.
 
-**Enumerating test:** `every_source_of_a_post_reset_value_is_an_init_or_left_free` (`adapter/btor2/reset_init.rs`) holds the simulation reader to the first eight rows; `x1280_a_register_no_reset_reaches_is_left_free` pins the issue's lift. `a_cutpoint_state_is_left_free_because_no_reset_reaches_it` and `no_op_when_init_already_present` hold the untouched rows.
+**Enumerating test:** `every_source_of_a_post_reset_value_is_an_init_or_left_free` (`adapter/btor2/reset_init.rs`) holds the simulation reader to the first eight rows; `x1280_a_register_no_reset_reaches_is_left_free` pins the issue's lift. `x1284_a_reset_value_is_written_at_the_registers_full_width_by_both_readers` holds the wide-register row on both readers, over the literal's spelling. `a_cutpoint_state_is_left_free_because_no_reset_reaches_it` and `no_op_when_init_already_present` hold the untouched rows.
 
 ### `lift-script-path`
 
