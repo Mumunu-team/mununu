@@ -824,7 +824,9 @@ pub fn safety_witness_by(
     }
     // mununu#1057 — the slice and `--localize` read this trace cycle by cycle, so a path the
     // carrier did not establish as the shortest is re-derived bounded by its own depth.
-    let shipped = crate::adapter::btor2::witness::shortest_path_for(&file, shipped);
+    // mununu#1288 — only within `k`, the depth the bounded search above is given: a deeper
+    // path ships as its carrier found it.
+    let shipped = crate::adapter::btor2::witness::shortest_path_for(&file, shipped, k);
     match (shipped.trace, shipped.unavailable_reason) {
         (Some(trace), _) => Ok((trace, shipped.by.unwrap_or("native-bmc"))),
         (None, reason) => Err(WitnessMiss {
@@ -862,6 +864,44 @@ mod tests {
 
     fn parse(s: &str) -> Formula {
         mu_parser::parse(s).unwrap_or_else(|e| panic!("parse `{s}`: {e:?}"))
+    }
+
+    /// REPRODUCER (mununu#1288) — a counterexample deeper than the bounded search's depth ships as
+    /// its carrier found it. The model is the one `sv verify-auto` ran on a 7-bit counter with
+    /// an enable input and the assertion `!q_o[6]` (taken with `MUNUNU_SHADOW_BTOR2_DUMP`,
+    /// reset pinned): the first violation is at depth 64, past `k = 60`. On the parent the path
+    /// was re-derived by native BMC, one refutation per depth (12 s here; 166 s one bit wider).
+    #[test]
+    fn x1288_a_path_deeper_than_the_bounded_search_ships_as_carried() {
+        const C7: &str = "1 sort bitvec 1\n2 input 1 clk_i\n3 input 1 en_i\n4 one 1 rst_ni\n5 sort bitvec 7\n6 const 5 0000000\n7 state 5\n8 ite 5 4 7 6\n9 output 8 q_o\n10 uext 1 2 0 i_chk.clk_i\n11 uext 1 3 0 i_chk.en_i\n12 uext 5 8 0 i_chk.q_o\n13 uext 1 4 0 i_chk.rst_ni\n14 const 5 0000001\n15 add 5 8 14\n16 ite 5 3 15 8\n17 ite 5 4 16 6\n18 next 5 7 17\n19 constd 5 0\n20 init 5 7 19\n21 slice 1 8 6 6 q_o__bits6_6\n";
+        let f = parse("nu X. (((!(q_o__bits6_6))) && [] X)");
+        let (trace, by) = safety_witness_by(C7, &f, false, 60).expect("a path");
+        assert_eq!(trace.states.len(), 65, "64 enabled steps from reset");
+        assert_ne!(by, "native-bmc", "a path past the bound is not re-derived");
+        // The SAT BMC dynamic step alone answers this model with idle cycles between the
+        // enabled ones (measured: 229 steps for the 129-step answer one bit wider). Past the
+        // bound its path loses them by replay — every frame repeats the one before an idle
+        // cycle, so the loops are cut — and keeps its carrier.
+        let (monitored, depth) = safety_bad_model(C7, &f, false).unwrap();
+        let file = parser::parse(&monitored).unwrap();
+        let k = 60 + u32::try_from(depth).unwrap();
+        let found = crate::adapter::btor2::witness::search_witness(
+            &file,
+            k,
+            None,
+            crate::adapter::run_budget::SetBy::Mununu,
+            &[("ic3", String::new())],
+            true,
+        );
+        assert_eq!(found.by, Some("sat-bmc"));
+        let carried = found.trace.as_ref().map(|t| t.states.len());
+        let shipped = crate::adapter::btor2::witness::shortest_path_for(&file, found, k);
+        assert_eq!(shipped.by, Some("sat-bmc"));
+        assert_eq!(
+            shipped.trace.map(|t| t.states.len()),
+            Some(65),
+            "carried: {carried:?} frames"
+        );
     }
 
     /// 2-bit counter 0→1→2→3→0.
