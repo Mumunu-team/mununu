@@ -3426,9 +3426,12 @@ fn enumerate_and_blast(
                 .cloned()
                 .unwrap_or_else(|| format!("in{idx}_n{}", l.nid));
             let is_clock = looks_like_clock(&symbol);
+            let width = parser::bv_width(file, sort_of(&l.node)).expect("validated above");
             // F1.0 — a clock is never also a reset; sidecar wins over the
-            // name heuristic.
-            let is_reset = if is_clock {
+            // name heuristic. Only a 1-bit input is a reset: the same inputs
+            // `explicit_lift_resets` reads the start values under, so an input held
+            // inactive here is one whose reset values the model starts at.
+            let is_reset = if is_clock || width != 1 {
                 None
             } else if let Some((rname, active_high)) = &sidecar_reset {
                 if rname == &symbol {
@@ -3441,7 +3444,7 @@ fn enumerate_and_blast(
             };
             InputMeta {
                 nid: l.nid,
-                width: parser::bv_width(file, sort_of(&l.node)).expect("validated above"),
+                width,
                 symbol,
                 controllable: false, // resolved below
                 is_clock,
@@ -3744,32 +3747,46 @@ fn enumerate_and_blast(
         &input_meta,
     ));
     warnings.extend(reset_hold_warning(options));
+    warnings.extend(bounded_init_warnings(
+        &state_meta,
+        &nondet_init_nids,
+        &bounded_init_overrides,
+    ));
 
     let init_state_indices: Vec<usize> = {
         let mut init_env = make_initial_env(file, &state_meta, &input_meta, true);
         evaluate_pure(file, &mut init_env, /*honor_init=*/ true)?;
-        let combos = enumerate_initial_combos(
+        // A start value the model has no state for is refused, by the register's name: the
+        // design's own (an initializer, the value the reset leaves) first, then a sidecar's.
+        refuse_start_outside_abstraction(
             &init_env,
             &state_meta,
             &cells,
             &nondet_init_nids,
             &bounded_init_overrides,
-        );
-        if combos.is_empty() && !nondet_init_nids.is_empty() {
-            // Every start value a `bounded_init` lists is outside its cell's abstraction.
-            return Err(AdapterError {
-                kind: AdapterErrorKind::IrConsistencyError,
-                message: "the model has no start state: a sidecar `bounded_init` lists only \
-                          values its signal's `abstraction` does not have. List values of the \
-                          abstraction, or take `bounded_init` out."
-                    .to_string(),
-                location: None,
-            });
-        }
-        if combos.is_empty() {
+        )?;
+        let no_start_state = || AdapterError {
+            kind: AdapterErrorKind::IrConsistencyError,
+            message: crate::adapter::owner::mununu_defect(
+                "the explicit model has no start state although every register's start \
+                 values are within its abstraction",
+            ),
+            location: None,
+        };
+        if nondet_init_nids.is_empty() {
             // Every cell has an `init`: one start state.
-            vec![encode_state(&init_env, &state_meta, &cells).unwrap_or(0)]
+            vec![encode_state(&init_env, &state_meta, &cells).ok_or_else(no_start_state)?]
         } else {
+            let combos = enumerate_initial_combos(
+                &init_env,
+                &state_meta,
+                &cells,
+                &nondet_init_nids,
+                &bounded_init_overrides,
+            );
+            if combos.is_empty() {
+                return Err(no_start_state());
+            }
             combos
         }
     };
@@ -6231,6 +6248,127 @@ fn free_start_warning(
     })
 }
 
+/// mununu#1297 — refuse a start value the model has no state for, naming the register.
+///
+/// A sidecar `abstraction` gives a register fewer values than its width (a counter's `bound`,
+/// an enum's `value_map` with no catch-all variant). Two ways a start value can fall outside:
+/// the design's own (an `init` line, or the value the reset leaves, which `reset_init` writes
+/// in as one), and every value a sidecar `bounded_init` lists for a register the design gives
+/// none.
+///
+/// SOUNDNESS: the lift used to start at state 0 in the first case (`encode_state(..)
+/// .unwrap_or(0)`), with nothing said: a start the design does not have, and its real one
+/// left out. There is no state of the model that stands for the value, so the lift refuses;
+/// the sidecar is what the user changes.
+fn refuse_start_outside_abstraction(
+    init_env: &Env,
+    state_meta: &[StateMeta],
+    cells: &CellEnumeration,
+    free: &std::collections::HashSet<Nid>,
+    bounded: &std::collections::HashMap<Nid, Vec<u128>>,
+) -> Result<(), AdapterError> {
+    let has = |i: usize, v: u128| cells.per_cell[i].contains(&v) || cells.catch_all[i].is_some();
+    let values_of = |i: usize| {
+        cells.per_cell[i]
+            .iter()
+            .map(u128::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let refuse = |message: String| {
+        Err(AdapterError {
+            kind: AdapterErrorKind::IrConsistencyError,
+            message,
+            location: None,
+        })
+    };
+    for (i, sm) in state_meta.iter().enumerate() {
+        if !free.contains(&sm.nid) {
+            let value = init_env
+                .values
+                .get(&sm.nid)
+                .map(|v| v.low128())
+                .unwrap_or(0);
+            if !has(i, value) {
+                return refuse(format!(
+                    "the register `{}` starts at {value} in the design (its initializer, or the \
+                     value its reset leaves), and the sidecar's `abstraction` for it has no \
+                     such value (it has: {}). The model would have no state for the design's \
+                     start. Widen the entry so that it has {value} (a counter's `bound`, an \
+                     enum's `variants` / `value_map`), or take the entry out of `signals[]`.",
+                    sm.symbol,
+                    values_of(i)
+                ));
+            }
+        } else if let Some(listed) = bounded.get(&sm.nid)
+            && !listed.iter().any(|v| has(i, *v))
+        {
+            return refuse(format!(
+                "the sidecar's `bounded_init` for `{}` lists only values its `abstraction` \
+                 does not have (listed: {}; the abstraction has: {}), so the model would have \
+                 no start state. List values of the abstraction, or take `bounded_init` out \
+                 of the entry.",
+                sm.symbol,
+                listed
+                    .iter()
+                    .map(u128::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                values_of(i)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// mununu#1297 — what a sidecar `bounded_init` did, said where the model's other warnings
+/// are: applied to a register the design gives no start value, it is an assumption of the
+/// sidecar's and every result is under it; on a register the design does give a value, it is
+/// not applied.
+fn bounded_init_warnings(
+    state_meta: &[StateMeta],
+    free: &std::collections::HashSet<Nid>,
+    bounded: &std::collections::HashMap<Nid, Vec<u128>>,
+) -> Vec<AdapterWarning> {
+    let warn = |message: String| AdapterWarning {
+        kind: WarningKind::ApproximateTranslation,
+        message,
+        location: None,
+    };
+    let mut out = Vec::new();
+    let mut applied: Vec<String> = Vec::new();
+    let mut ignored: Vec<&str> = Vec::new();
+    for sm in state_meta {
+        let Some(values) = bounded.get(&sm.nid) else {
+            continue;
+        };
+        if free.contains(&sm.nid) {
+            let listed: Vec<String> = values.iter().map(u128::to_string).collect();
+            applied.push(format!("{} in {{{}}}", sm.symbol, listed.join(", ")));
+        } else {
+            ignored.push(sm.symbol.as_str());
+        }
+    }
+    if !applied.is_empty() {
+        out.push(warn(format!(
+            "start values assumed from the sidecar's `bounded_init`: {}. The design gives \
+             these registers no start value; the model starts them at the listed values \
+             only (a listed value wider than the register is cut to its width), so every \
+             result is under that assumption.",
+            applied.join("; ")
+        )));
+    }
+    if !ignored.is_empty() {
+        out.push(warn(format!(
+            "sidecar `bounded_init` not applied to {}: the design gives a start value there \
+             (an initializer, or the value the reset leaves), and the model starts at it. \
+             Take `bounded_init` out of the entry.",
+            ignored.join(", ")
+        )));
+    }
+    out
+}
+
 /// mununu#1297 — a sidecar `reset_sequence` that asks for more than one held cycle: the lift
 /// reads the value each register takes in ONE cycle with the reset asserted, whatever its
 /// power-up state. A register that needs a second cycle to settle stays free, which the
@@ -6247,7 +6385,10 @@ fn reset_hold_warning(options: &AdapterOptions) -> Option<AdapterWarning> {
              register has after one cycle with `{}` asserted, from any power-up state. A \
              register that settles only in a later cycle of the hold starts at any value \
              (the start-value warning names it); the model has more start states than the \
-             hold leaves, never fewer.",
+             hold leaves, never fewer. A hold of several cycles is not modelled (a mununu \
+             limitation): to start such a register where the hold leaves it, list its \
+             values as `bounded_init` on its `signals[]` entry, or reset it in one cycle in \
+             the RTL.",
             seq.hold_cycles, seq.reset_input
         ),
         location: None,
@@ -10254,6 +10395,8 @@ mod tests {
             starts: &'static [&'static str],
             // A fragment of the start-value warning, or `None` when every register has a value.
             warns: Option<&'static str>,
+            // A fragment of the `bounded_init` warning, or `None` when the model has none.
+            bounded: Option<&'static str>,
         }
         // One 2-bit register `q` that holds its value, `bad` when it is 3.
         const HOLDS: &str = "1 sort bitvec 2\n2 ones 1\n3 state 1 q\n4 next 1 3 3\n\
@@ -10302,6 +10445,7 @@ mod tests {
                 sidecar: None,
                 starts: &["s2"],
                 warns: None,
+                bounded: None,
             },
             Case {
                 what: "no start value and no reset: every value (it was 0 alone)",
@@ -10309,6 +10453,7 @@ mod tests {
                 sidecar: None,
                 starts: &["s0", "s1", "s2", "s3"],
                 warns: Some("no reset was found: q."),
+                bounded: None,
             },
             Case {
                 what: "the value the reset leaves",
@@ -10316,6 +10461,7 @@ mod tests {
                 sidecar: None,
                 starts: &["s1"],
                 warns: None,
+                bounded: None,
             },
             Case {
                 what: "the value a reset the sidecar names leaves",
@@ -10323,6 +10469,7 @@ mod tests {
                 sidecar: Some(reset_sequence("clear", 1, 1)),
                 starts: &["s1"],
                 warns: None,
+                bounded: None,
             },
             Case {
                 what: "the same design when nothing names the reset: `clear` is an input",
@@ -10330,6 +10477,7 @@ mod tests {
                 sidecar: None,
                 starts: &["s0", "s1", "s2", "s3"],
                 warns: Some("no reset was found: q."),
+                bounded: None,
             },
             Case {
                 what: "a register that holds through the reset (it was 0, simulated from 0)",
@@ -10337,13 +10485,31 @@ mod tests {
                 sidecar: None,
                 starts: &["s0", "s1", "s2", "s3"],
                 warns: Some("the reset (rst) does not give them a value: q."),
+                bounded: None,
             },
             Case {
-                what: "start values a sidecar lists",
+                what: "start values a sidecar lists: applied, and said to be an assumption",
                 btor2: HOLDS,
                 sidecar: Some(signal(serde_json::json!({"bounded_init": [0, 2]}))),
                 starts: &["s0", "s2"],
                 warns: None,
+                bounded: Some("assumed from the sidecar's `bounded_init`: q in {0, 2}."),
+            },
+            Case {
+                what: "start values a sidecar lists for a register the design initialises",
+                btor2: INITIALISED,
+                sidecar: Some(signal(serde_json::json!({"bounded_init": [0, 1]}))),
+                starts: &["s2"],
+                warns: None,
+                bounded: Some("`bounded_init` not applied to q:"),
+            },
+            Case {
+                what: "a `reset_sequence` over a register with an initializer: the initializer",
+                btor2: INITIALISED,
+                sidecar: Some(reset_sequence("rst", 1, 1)),
+                starts: &["s2"],
+                warns: None,
+                bounded: None,
             },
             Case {
                 what: "an empty list narrows nothing",
@@ -10351,6 +10517,7 @@ mod tests {
                 sidecar: Some(signal(serde_json::json!({"bounded_init": []}))),
                 starts: &["s0", "s1", "s2", "s3"],
                 warns: Some("no reset was found: q."),
+                bounded: None,
             },
             Case {
                 what: "one register initialised, one not: the product",
@@ -10358,6 +10525,7 @@ mod tests {
                 sidecar: None,
                 starts: &["s0", "s2"],
                 warns: Some("no reset was found: q2."),
+                bounded: None,
             },
         ];
         for case in cases {
@@ -10389,12 +10557,79 @@ mod tests {
                     assert!(warned[0].contains("`bounded_init`"), "{}", warned[0]);
                 }
             }
+            let bounded: Vec<&str> = out
+                .warnings
+                .iter()
+                .map(|w| w.message.as_str())
+                .filter(|m| m.contains("`bounded_init`") && !m.contains("start at any value"))
+                .collect();
+            match case.bounded {
+                None => assert!(bounded.is_empty(), "{}: {bounded:?}", case.what),
+                Some(fragment) => {
+                    assert_eq!(bounded.len(), 1, "{}: {:?}", case.what, out.warnings);
+                    assert!(
+                        bounded[0].contains(fragment),
+                        "{}: {}",
+                        case.what,
+                        bounded[0]
+                    );
+                }
+            }
             // The reset is held inactive on every step and is no label of the model.
             assert!(
                 !out.ctxdsl.contains("rst_0") && !out.ctxdsl.contains("rst_1"),
                 "{}",
                 case.what
             );
+        }
+
+        // A start value the model has no state for is refused, by the register's name (it
+        // started at state 0 with nothing said): the design's own, then a sidecar's.
+        let counter = |bound: u64, extra: serde_json::Value| {
+            let mut q = serde_json::json!({
+                "name": "q", "abstraction": "bounded_counter", "bound": bound
+            });
+            for (k, v) in extra.as_object().expect("an object") {
+                q[k] = v.clone();
+            }
+            AdapterOptions {
+                sidecar_json: Some(
+                    serde_json::json!({
+                        "$schema": "mununu_sv_annotation_v1", "module": "t", "signals": [q]
+                    })
+                    .to_string(),
+                ),
+                ..Default::default()
+            }
+        };
+        let refusals = [
+            (
+                "an initializer outside the abstraction",
+                INITIALISED,
+                counter(1, serde_json::json!({})),
+                ["the register `q` starts at 2", "Widen the entry"],
+            ),
+            (
+                "a reset value outside the abstraction",
+                RESET,
+                counter(0, serde_json::json!({})),
+                ["the register `q` starts at 1", "Widen the entry"],
+            ),
+            (
+                "a `bounded_init` with no value of the abstraction",
+                HOLDS,
+                counter(1, serde_json::json!({"bounded_init": [3]})),
+                ["`bounded_init` for `q` lists only values", "listed: 3"],
+            ),
+        ];
+        for (what, btor2, opts, needed) in refusals {
+            let err = match translate(btor2, &opts) {
+                Err(e) => e.message,
+                Ok(out) => panic!("{what}: lifted:\n{}", out.ctxdsl),
+            };
+            for fragment in needed {
+                assert!(err.contains(fragment), "{what}: `{fragment}` not in: {err}");
+            }
         }
     }
 
