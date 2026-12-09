@@ -6624,6 +6624,62 @@ fn read_operand(env: &Env, op: Operand) -> Option<Bv> {
     }
 }
 
+/// The value at cycle 0 of every node that all start states agree on.
+///
+/// The constants, then one pass in declaration order. A state cell has the value of its `init`
+/// line when that value is a constant or already known; an `ite` whose condition is known has the
+/// value of the arm it selects, when that arm is known; any other operator has a value when all
+/// its operands do. A state cell with no `init`, an input and an array are unknown, and so is
+/// everything that reads one outside a dead `ite` arm.
+///
+/// SOUNDNESS: a node is given a value only when no free cell or input can change it, so the
+/// value holds in every start state. The rule reads less than the design allows (`and(0, x)`
+/// stays unknown); a node missed that way is treated by the caller as not constant, the sound
+/// side.
+pub(crate) fn start_constants(file: &Btor2File) -> std::collections::HashMap<Nid, Bv> {
+    let init_of: std::collections::HashMap<Nid, Operand> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::Init { state, value, .. } => Some((*state, *value)),
+            _ => None,
+        })
+        .collect();
+    let mut env = Env::default();
+    // The constants first: an `init` line may name one declared after its state cell.
+    for line in &file.lines {
+        if let Node::Const { sort, value } = &line.node
+            && let Some(v) =
+                super::parser::bv_width(file, *sort).and_then(|w| eval_const_value(value, w).ok())
+        {
+            env.values.insert(line.nid, v);
+        }
+    }
+    for line in &file.lines {
+        let value = match &line.node {
+            Node::Const { .. } => continue,
+            Node::State { .. } => init_of
+                .get(&line.nid)
+                .and_then(|op| read_operand(&env, *op)),
+            Node::Op {
+                op: Op::Ite, args, ..
+            } => match args.as_slice() {
+                [cond, then_arm, else_arm] => read_operand(&env, *cond).and_then(|c| {
+                    read_operand(&env, if c.to_bool() { *then_arm } else { *else_arm })
+                }),
+                _ => None,
+            },
+            Node::Op { sort, op, args, .. } => super::parser::bv_width(file, *sort)
+                .and_then(|w| eval_op(*op, &line.immediates, args, w, &env).ok()),
+            _ => None,
+        };
+        if let Some(v) = value {
+            env.values.insert(line.nid, v);
+        }
+    }
+    env.values
+}
+
 /// Evaluate every node in declaration order, populating `env` with the
 /// computed value for each NID.
 ///
