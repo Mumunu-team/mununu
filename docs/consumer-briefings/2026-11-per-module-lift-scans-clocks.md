@@ -1,6 +1,6 @@
 # Consumer briefing: the per-module SV lift scans clocks and refuses what the flattened lift refuses (2026-11)
 
-> Source of truth: [`refuse_module_clocks`](../../crates/mununu-core/src/adapter/yosys/mod.rs#L3024) — surface: CLI+API — `sv emit-btor2-per-module`, and `mununu verify` / `POST /api/v1/verify` with an `sv-yosys` source set to `multi_module = true`.
+> Source of truth: [`refuse_module_clocks`](../../crates/mununu-core/src/adapter/yosys/mod.rs#L2973) — surface: CLI+API — `sv emit-btor2-per-module`, and `mununu verify` / `POST /api/v1/verify` with an `sv-yosys` source set to `multi_module = true`.
 
 **Audience:** rosf, monono, mununu-ui, and anyone who lifts a SystemVerilog design one module at a time or composes it from its instances.
 
@@ -21,7 +21,7 @@ Measured 2026-11-23 in `mununu-sva` (yosys 0.68+120), with a CLI built from this
 `sv emit-btor2-per-module` on a module with two clock inputs, exit code 1, nothing in `--output-dir`:
 
 ```text
-sv emit-btor2-per-module: adapter/yosys: module `child`, lifted as a design of its own: the design has 2 clock domains (clk_a (posedge, 1 cell), clk_b (posedge, 1 cell)); the model has one implicit clock, so lifting it would step every domain together and hide every crossing defect. Run `mununu sv cdc-lint` to classify the crossings, or verify each domain on its own; this operation has no opt-in to lift the design as it is (a mununu limitation); elsewhere, `--merge-clock-domains` on `sv verify-auto` / `sv verify-liveness` / `sv verify-liveness-all` / `sv verify-recoverability` / `sv check-fsm` / `sv lint` / `sv mutate` (API `lift.merge_clock_domains`) accepts that under-approximation explicitly, and the report then says so in a `clock-domains-merged` note.
+sv emit-btor2-per-module: adapter/yosys: module `child`, lifted as a design of its own: the design has 2 clock domains (clk_a (posedge, 1 cell), clk_b (posedge, 1 cell)); the model has one implicit clock, so lifting it would step every domain together and hide every crossing defect. Run `mununu sv cdc-lint` to classify the crossings, or verify each domain on its own; this operation has no opt-in to lift the design as it is (a mununu limitation); elsewhere, `--merge-clock-domains` on `sv verify-auto` / `sv verify-liveness` / `sv verify-recoverability` / `sv cegar` / `sv check-fsm` / `sv lint` / `sv mutate` (API `lift.merge_clock_domains`) accepts that under-approximation explicitly, and the report then says so in a `clock-domains-merged` note.
 ```
 
 `mununu verify` with `multi_module = true` on a design with a gated clock, exit code 1. The text after `adapter/yosys:` is what `multi_module = false` prints for the same design:
@@ -69,7 +69,7 @@ On that design `multi_module = false` lifts and answers (measured, the same buil
 ## Provenance
 
 - **mununu#1191**, class `clock-net-driver` in [`docs/defect-classes.md`](../defect-classes.md). Found internally, reading which lift entries return a model without the clock scan.
-- **Tests.** In the image: `e2e_x1191_the_per_module_lift_refuses_what_the_flattened_lift_refuses` runs both per-module entries beside the flattened lift on every refused shape, on the tied-clock module, on the default-parameter case, and on what reaches `--output-dir`. Without yosys: the `x1191_…` lib tests pin the script text, the wording and the snapshot reader, and the policy test `per_module_lift_scans_clocks_1191` lists every script that writes a model, every yosys run and every function that returns a lifted model with the clock scan it makes.
+- **Tests.** In the image: `e2e_x1191_the_per_module_lift_refuses_what_the_flattened_lift_refuses` runs both per-module entries beside the flattened lift on the two-clock, gated, divided and constant shapes (the other four refused shapes are checked at the seam with hand-built domains), on the tied-clock module, on the default-parameter case, and on what reaches `--output-dir`. Without yosys: the `x1191_…` lib tests pin the script text, the wording and the snapshot reader, and the policy test `per_module_lift_scans_clocks_1191` lists every script that writes a model, every yosys run and every function that returns a lifted model with the clock scan it makes.
 - engine: none. The change is in the lift (yosys scripts and the clock scan); no verification engine is involved.
 
 ## Not covered here
