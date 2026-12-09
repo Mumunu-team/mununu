@@ -1442,7 +1442,15 @@ fn btor2_verify_recoverability_handler_impl(
         };
 
     Ok(Json(Btor2VerifyRecoverabilityResponse {
-        lift_notes: Vec::new(),
+        // A BTOR2 request has no lift; the one note it can owe is about the model's start
+        // values (mununu#1285).
+        lift_notes: crate::api::models::lift_note_views(
+            &crate::adapter::recoverability::start_value_notes(
+                &request.content,
+                &content,
+                &applied_pins,
+            ),
+        ),
         outcome: verdict.as_str().to_string(),
         property: recoverability_property_str(&request.target),
         pins: applied_pins,
@@ -1518,7 +1526,11 @@ fn btor2_check_fsm_handler_impl(
     };
 
     Ok(Json(Btor2CheckFsmResponse {
-        lift_notes: Vec::new(),
+        // A BTOR2 request has no lift; the one note it can owe is about the model's start
+        // values (mununu#1285).
+        lift_notes: crate::api::models::lift_note_views(
+            &crate::adapter::fsm_scan::start_value_notes(&request.content, request.liveness),
+        ),
         fsm_registers_checked: findings.iter().filter(|f| f.is_checked()).count(),
         illegal_encodings_found,
         registers,

@@ -1980,33 +1980,10 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
     let Ok(file) = crate::adapter::btor2::parser::parse(model_btor2) else {
         return;
     };
-    use crate::adapter::btor2::ast::Node;
-    let has_init: std::collections::HashSet<crate::adapter::btor2::ast::Nid> = file
-        .lines
-        .iter()
-        .filter_map(|l| match &l.node {
-            Node::Init { state, .. } => Some(*state),
-            _ => None,
-        })
-        .collect();
-    let has_next: std::collections::HashSet<crate::adapter::btor2::ast::Nid> = file
-        .lines
-        .iter()
-        .filter_map(|l| match &l.node {
-            Node::Next { state, .. } => Some(*state),
-            _ => None,
-        })
-        .collect();
-    let free: std::collections::HashSet<crate::adapter::btor2::ast::Nid> = file
-        .lines
-        .iter()
-        .filter(|l| {
-            matches!(l.node, Node::State { .. })
-                && !has_init.contains(&l.nid)
-                && has_next.contains(&l.nid)
-        })
-        .map(|l| l.nid)
-        .collect();
+    let free: std::collections::HashSet<crate::adapter::btor2::ast::Nid> =
+        crate::adapter::btor2::reset_init::free_start_cells(&file)
+            .into_iter()
+            .collect();
     if free.is_empty() {
         return;
     }

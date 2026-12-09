@@ -72,6 +72,20 @@ impl<T> Lifted<T> {
             result: f(self.result)?,
         })
     }
+
+    /// [`Self::try_map`] for a step that has notes of its own about the model it decided on
+    /// (the registers that start at any value, mununu#1285): they follow the lift's.
+    pub fn try_map_noting<U, E>(
+        mut self,
+        f: impl FnOnce(T) -> Result<(U, Vec<VerificationNote>), E>,
+    ) -> Result<Lifted<U>, E> {
+        let (result, notes) = f(self.result)?;
+        self.lift_notes.extend(notes);
+        Ok(Lifted {
+            lift_notes: self.lift_notes,
+            result,
+        })
+    }
 }
 
 /// The SV → BTOR2 lift inputs shared by every SV-direct verb: the CLI's `SvLiftArgs` and the
@@ -357,9 +371,11 @@ pub fn sv_verify_recoverability_explained(
     parse_predicate_expr(target).map_err(|e| {
         format!("recoverability target `{target}` is not a register-comparison atom: {e}")
     })?;
-    lift.lift_named(LiftReader::Recoverability)?
-        .try_map(|(lifted, names)| -> Result<_, String> {
+    lift.lift_named(LiftReader::Recoverability)?.try_map_noting(
+        |(lifted, names)| -> Result<_, String> {
             let (btor2, applied) = crate::adapter::recoverability::apply_pins(&lifted, pins)?;
+            let start =
+                crate::adapter::recoverability::start_value_notes(&lifted, &btor2, &applied);
             let (verdict, mut attribution) =
                 crate::adapter::recoverability::verify_recoverability_explained(
                     &btor2,
@@ -368,8 +384,9 @@ pub fn sv_verify_recoverability_explained(
                     &crate::adapter::btor2::symbolic_bitblast::ExactSymbolicOptions::default(),
                 )?;
             attribution.trace = attribution.trace.map(|t| names.tidy(t));
-            Ok((verdict, attribution, applied))
-        })
+            Ok(((verdict, attribution, applied), start))
+        },
+    )
 }
 
 /// `sv verify-recoverability --refine` — lift SV and decide `AG EF target`, returning the canonical
@@ -417,9 +434,11 @@ pub fn sv_verify_recoverability_refined_explained(
     parse_predicate_expr(target).map_err(|e| {
         format!("recoverability target `{target}` is not a register-comparison atom: {e}")
     })?;
-    lift.lift_named(LiftReader::Recoverability)?
-        .try_map(|(lifted, names)| -> Result<_, String> {
+    lift.lift_named(LiftReader::Recoverability)?.try_map_noting(
+        |(lifted, names)| -> Result<_, String> {
             let (btor2, applied) = crate::adapter::recoverability::apply_pins(&lifted, pins)?;
+            let start =
+                crate::adapter::recoverability::start_value_notes(&lifted, &btor2, &applied);
             let (verdict, refinement, mut attribution) =
                 crate::adapter::recoverability::verify_recoverability_refined_explained(
                     &btor2,
@@ -431,8 +450,9 @@ pub fn sv_verify_recoverability_refined_explained(
             if let Some(a) = attribution.as_mut() {
                 a.trace = a.trace.take().map(|t| names.tidy(t));
             }
-            Ok((verdict, refinement, attribution, applied))
-        })
+            Ok(((verdict, refinement, attribution, applied), start))
+        },
+    )
 }
 
 /// What `sv check-fsm` computed on one lift.
@@ -469,15 +489,17 @@ pub fn sv_check_fsm(
     liveness: Option<&[(String, u64)]>,
 ) -> Result<Lifted<FsmCheck>, String> {
     lift.lift_with_notes(fsm_check_reader(liveness.is_some()))?
-        .try_map(|btor2| {
-            Ok::<_, String>(FsmCheck {
+        .try_map_noting(|btor2| {
+            let check = FsmCheck {
                 registers: crate::adapter::fsm_scan::fsm_encoding_scan(&btor2, max_width)?,
                 liveness: liveness
                     .map(|terminal| {
                         crate::adapter::fsm_scan::fsm_liveness_scan(&btor2, max_width, terminal)
                     })
                     .transpose()?,
-            })
+            };
+            let start = crate::adapter::fsm_scan::start_value_notes(&btor2, liveness.is_some());
+            Ok::<_, String>((check, start))
         })
 }
 
