@@ -878,6 +878,30 @@ mod tests {
         let (trace, by) = safety_witness_by(C7, &f, false, 60).expect("a path");
         assert_eq!(trace.states.len(), 65, "64 enabled steps from reset");
         assert_ne!(by, "native-bmc", "a path past the bound is not re-derived");
+        // The SAT BMC dynamic step alone answers this model with idle cycles between the
+        // enabled ones (measured: 229 steps for the 129-step answer one bit wider). Past the
+        // bound its path loses them by replay — every frame repeats the one before an idle
+        // cycle, so the loops are cut — and keeps its carrier.
+        let (monitored, depth) = safety_bad_model(C7, &f, false).unwrap();
+        let file = parser::parse(&monitored).unwrap();
+        let k = 60 + u32::try_from(depth).unwrap();
+        let found = crate::adapter::btor2::witness::search_witness(
+            &file,
+            k,
+            None,
+            crate::adapter::run_budget::SetBy::Mununu,
+            &[("ic3", String::new())],
+            true,
+        );
+        assert_eq!(found.by, Some("sat-bmc"));
+        let carried = found.trace.as_ref().map(|t| t.states.len());
+        let shipped = crate::adapter::btor2::witness::shortest_path_for(&file, found, k);
+        assert_eq!(shipped.by, Some("sat-bmc"));
+        assert_eq!(
+            shipped.trace.map(|t| t.states.len()),
+            Some(65),
+            "carried: {carried:?} frames"
+        );
     }
 
     /// 2-bit counter 0→1→2→3→0.

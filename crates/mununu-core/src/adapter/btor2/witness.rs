@@ -710,8 +710,9 @@ pub fn search_witness(
 /// touched. Without a trace, unchanged.
 ///
 /// mununu#1288 — a carried path deeper than `max_depth` (the depth the caller's own bounded
-/// search is given) is not re-derived: it ships as carried, with the carrier's claim, and the
-/// log says so. Every depth below the answer is a refutation, and on a counter behind a free
+/// search is given) is not re-derived: it is shortened by replay alone ([`shrink_by_replay`])
+/// and ships with the carrier's claim, and the log says so. Every depth below the answer is a
+/// refutation, and on a counter behind a free
 /// enable their cost grew about tenfold per doubling of the depth (12 s at 64, 166 s at 128,
 /// an hour at 131,072), after the verdict and outside any per-property budget.
 ///
@@ -731,15 +732,25 @@ pub fn shortest_path_for(
     }
     let depth = u32::try_from(trace.states.len().saturating_sub(1)).unwrap_or(u32::MAX);
     if depth > max_depth {
-        // Silence is a defect: the log names the path that ships and why it was not shortened.
+        // No solver past the bound: the path is shortened by replay alone (its loops cut, then
+        // the cycles it does not need removed), and ships without a claim to be the shortest.
+        let shrunk = shrink_by_replay(file, trace, SHRINK_FRAME_BUDGET);
+        // Silence is a defect: the log names the path that ships and what was done to it.
         tracing::info!(
             by = shipped.by,
             depth,
             max_depth,
-            "witness: the carried path is deeper than the bounded search's depth; it ships as \
-             carried, not established shortest"
+            shrunk_to = shrunk.as_ref().map(|t| t.states.len().saturating_sub(1)),
+            "witness: the carried path is deeper than the bounded search's depth; it is \
+             shortened by replay where the simulator can carry it, not established shortest"
         );
-        return shipped;
+        return match shrunk {
+            Some(t) => ShippedWitness {
+                trace: Some(t),
+                ..shipped
+            },
+            None => shipped,
+        };
     }
     match bmc_bad_reachable_witness(file, depth) {
         Ok((BmcOutcome::Violated { depth: first }, Some(shortest))) => {
@@ -774,6 +785,208 @@ pub fn shortest_path_for(
             shipped
         }
     }
+}
+
+/// The simulated cycles [`shrink_by_replay`] may spend on one path (mununu#1288): a count, not
+/// a clock, so the same path is shortened the same way on every host. About one and a half
+/// replays of a 131,072-step path; a path of a few hundred steps is reduced until no single
+/// cycle can be removed.
+const SHRINK_FRAME_BUDGET: usize = 200_000;
+
+/// mununu#1288 — a path to `bad` shortened by replay alone, for a path too deep to re-derive
+/// by search. Two passes, each candidate checked on the concrete simulator
+/// ([`replay_witness`], ending at the first cycle that fires `bad`, every `init` and
+/// `constraint` checked as for a tool's witness):
+///
+/// 1. **loops** — a cycle whose named-state frame equals an earlier one closes a loop; the
+///    cycles of the loop are dropped (the `sat-bmc` dynamic step returns such paths: 229 steps
+///    where 129 reach `bad`, the rest idle);
+/// 2. **delta debugging** — halves, then quarters, and so on down to single cycles: a run of
+///    cycles is dropped when the replay still reaches `bad` without it.
+///
+/// The result is a real path of the file, never longer than `trace`; with the budget unspent,
+/// one from which no single cycle can be removed. It is NOT established as the shortest: a
+/// shorter path through other input values is not looked for. `None` — the caller ships the
+/// path as carried — when the file has not exactly one `bad`, or the simulator does not replay
+/// the carried path from its named cells (a cell wider than 128 bits, an array state, an
+/// unnamed register that starts at no constant), or nothing could be removed.
+///
+/// engine: the concrete one-step simulator (owned, `simulate_one_step_probe`), at most
+/// `frame_budget` simulated cycles; role: shortening a counterexample another member found —
+/// no verdict is read or changed here.
+fn shrink_by_replay(file: &Btor2File, trace: &BmcTrace, frame_budget: usize) -> Option<BmcTrace> {
+    let symbols = parser::collect_symbols(file);
+    if file
+        .lines
+        .iter()
+        .filter(|l| matches!(l.node, Node::Bad { .. }))
+        .count()
+        != 1
+    {
+        return None;
+    }
+    // Declaration positions and widths of the named cells, and the registers without `next`.
+    let with_next: HashSet<Nid> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::Next { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    let mut state_idx: HashMap<&str, (usize, u32, bool)> = HashMap::new();
+    let mut input_idx: HashMap<&str, (usize, u32)> = HashMap::new();
+    let (mut n_states, mut n_inputs) = (0usize, 0usize);
+    for l in &file.lines {
+        let (sort, is_state) = match &l.node {
+            Node::State { sort, .. } => (*sort, true),
+            Node::Input { sort, .. } => (*sort, false),
+            _ => continue,
+        };
+        let width = parser::bv_width(file, sort)?;
+        if let Some(name) = symbols.get(&l.nid) {
+            if is_state {
+                state_idx.insert(
+                    name.as_str(),
+                    (n_states, width, !with_next.contains(&l.nid)),
+                );
+            } else {
+                input_idx.insert(name.as_str(), (n_inputs, width));
+            }
+        }
+        if is_state {
+            n_states += 1;
+        } else {
+            n_inputs += 1;
+        }
+    }
+    let bits_of = |v: &CexValue, width: u32| -> Option<String> {
+        let hex = v.to_hex();
+        let mut bits = String::with_capacity(hex.len() * 4);
+        for c in hex.trim_start_matches("0x").chars() {
+            bits.push_str(&format!("{:04b}", c.to_digit(16)?));
+        }
+        let width = width as usize;
+        match bits.len().cmp(&width) {
+            std::cmp::Ordering::Less => Some(format!("{bits:0>width$}")),
+            _ => Some(bits[bits.len() - width..].to_string()),
+        }
+    };
+    // The witness of the cycles `keep` (indices into `trace`, increasing, starting at 0).
+    let witness_of = |keep: &[usize]| -> Option<Btor2Witness> {
+        let first = trace.states.first()?;
+        let mut init = Vec::with_capacity(first.len());
+        for (name, v) in first {
+            let (idx, width, _) = *state_idx.get(name.as_str())?;
+            init.push((idx, bits_of(v, width)?));
+        }
+        let mut frames = Vec::with_capacity(keep.len());
+        let mut states = Vec::new();
+        for (k, &j) in keep.iter().enumerate() {
+            let mut frame = Vec::new();
+            for (name, v) in trace.inputs.get(j)? {
+                let (idx, width) = *input_idx.get(name.as_str())?;
+                frame.push((idx, bits_of(v, width)?));
+            }
+            frames.push(frame);
+            if k > 0 {
+                // A register without `next` is free at every cycle: it keeps the carried value.
+                let mut free = Vec::new();
+                for (name, v) in trace.states.get(j)? {
+                    let (idx, width, nextless) = *state_idx.get(name.as_str())?;
+                    if nextless {
+                        free.push((idx, bits_of(v, width)?));
+                    }
+                }
+                if !free.is_empty() {
+                    states.push((k, free));
+                }
+            }
+        }
+        Some(Btor2Witness {
+            bad: 0,
+            init,
+            frames,
+            states,
+        })
+    };
+    let spent = std::cell::Cell::new(0usize);
+    // Replay the cycles `keep`; `Some(n)` when `bad` fires, at cycle `n` of the candidate.
+    let exhausted = std::cell::Cell::new(false);
+    let reaches = |keep: &[usize]| -> Option<usize> {
+        if spent.get().saturating_add(keep.len()) > frame_budget {
+            exhausted.set(true);
+            return None;
+        }
+        spent.set(spent.get() + keep.len());
+        let w = witness_of(keep)?;
+        replay_witness(file, &w, ReplayEnd::FirstFiring)
+            .ok()
+            .map(|t| t.states.len())
+    };
+    // The carried path itself must replay from its named cells, or nothing here is checkable.
+    let all: Vec<usize> = (0..trace.states.len().min(trace.inputs.len())).collect();
+    let fired = reaches(&all)?;
+    let mut keep: Vec<usize> = all[..fired].to_vec();
+
+    // Pass 1 — loops over the named-state frames, checked by one replay.
+    let mut seen: HashMap<&Vec<(String, CexValue)>, usize> = HashMap::new();
+    let mut unlooped: Vec<usize> = Vec::with_capacity(keep.len());
+    for &j in &keep {
+        let frame = &trace.states[j];
+        if let Some(&at) = seen.get(frame) {
+            // Back to the frame first seen at position `at`: the cycles since are a loop.
+            for dropped in unlooped.drain(at..) {
+                seen.remove(&trace.states[dropped]);
+            }
+        }
+        seen.insert(frame, unlooped.len());
+        unlooped.push(j);
+    }
+    if unlooped.len() < keep.len()
+        && let Some(n) = reaches(&unlooped)
+    {
+        unlooped.truncate(n);
+        keep = unlooped;
+    }
+
+    // Pass 2 — delta debugging over runs of cycles; frame 0 (the initial state) always stays.
+    let mut parts = 2usize;
+    while keep.len() > 2 {
+        let body = keep.len() - 1;
+        let chunk = body.div_ceil(parts.min(body));
+        let mut removed = false;
+        let mut start = 1usize;
+        while start < keep.len() {
+            let end = (start + chunk).min(keep.len());
+            let candidate: Vec<usize> = keep[..start].iter().chain(&keep[end..]).copied().collect();
+            if candidate.len() > 1
+                && let Some(n) = reaches(&candidate)
+            {
+                keep = candidate;
+                keep.truncate(n);
+                removed = true;
+                // The same position now holds the cycles that followed the removed run.
+            } else if exhausted.get() {
+                break;
+            } else {
+                start = end;
+            }
+        }
+        if exhausted.get() || (chunk == 1 && !removed) {
+            break;
+        }
+        parts = if removed {
+            parts.saturating_sub(1).max(2)
+        } else {
+            (parts * 2).min(keep.len() - 1)
+        };
+    }
+    if keep.len() >= trace.states.len() {
+        return None;
+    }
+    // The shipped trace is the replay's own: every frame recomputed by the simulator.
+    replay_witness(file, &witness_of(&keep)?, ReplayEnd::FirstFiring).ok()
 }
 
 fn search_witness_with(
@@ -1368,6 +1581,76 @@ mod tests {
             let w = shortest_path_for(&file, shipped(Some(six_steps.clone()), claim), 6);
             assert_eq!((w.by, w.shortest), (Some("native-bmc"), Some(true)));
         }
+    }
+
+    /// mununu#1288 — a path past the bound is shortened by replay alone. On the two-counter
+    /// design, a 5-step path that raises `i` three times with two idle cycles between (every
+    /// frame differs, so no loop closes: `b` counts the idle cycles) loses both idle cycles —
+    /// the 3-step path — and keeps its carrier and its claim. Without the budget for one
+    /// replay, and for a path the simulator does not replay, it ships as carried.
+    #[test]
+    fn a_path_past_the_bound_loses_the_cycles_it_does_not_need() {
+        let two_counters = "1 sort bitvec 3\n2 sort bitvec 1\n3 zero 1\n4 state 1 a\n5 init 1 4 3\n\
+                            6 state 1 b\n7 init 1 6 3\n8 input 2 i\n9 one 1\n10 add 1 4 9\n\
+                            11 add 1 6 9\n12 ite 1 8 10 4\n13 next 1 4 12\n14 ite 1 8 6 11\n\
+                            15 next 1 6 14\n16 constd 1 3\n17 eq 2 4 16\n18 constd 1 6\n\
+                            19 eq 2 6 18\n20 or 2 17 19\n21 bad 20\n";
+        let file = parser::parse(two_counters).unwrap();
+        let i = |v: &str| vec![(0usize, v.to_string())];
+        let idle = Btor2Witness {
+            bad: 0,
+            init: Vec::new(),
+            frames: vec![i("1"), i("0"), i("1"), i("0"), i("1"), i("0")],
+            states: Vec::new(),
+        };
+        let carried = trace_from_witness(&file, &idle).unwrap();
+        assert_eq!(carried.states.len(), 6);
+        let shipped = |trace: BmcTrace| ShippedWitness {
+            trace: Some(trace),
+            by: Some("sat-bmc"),
+            shortest: Some(false),
+            unavailable_within_k: None,
+            unavailable_reason: None,
+            contradicted_by: Vec::new(),
+        };
+        let w = shortest_path_for(&file, shipped(carried.clone()), 2);
+        assert_eq!((w.by, w.shortest), (Some("sat-bmc"), Some(false)));
+        let t = w.trace.expect("a path");
+        assert_eq!(t.states.len(), 4, "{t:?}");
+        let a_at = |t: &BmcTrace, k: usize| {
+            t.states[k]
+                .iter()
+                .find(|(n, _)| n == "a")
+                .and_then(|(_, v)| v.as_u64())
+        };
+        assert_eq!(
+            (0..4).map(|k| a_at(&t, k)).collect::<Vec<_>>(),
+            [Some(0), Some(1), Some(2), Some(3)]
+        );
+        let direct = Btor2Witness {
+            bad: 0,
+            init: Vec::new(),
+            frames: vec![i("1"), i("1"), i("1"), i("0")],
+            states: Vec::new(),
+        };
+        let already_short = trace_from_witness(&file, &direct).unwrap();
+        // Nothing to remove: the carried path ships, the same object.
+        assert_eq!(
+            shrink_by_replay(&file, &already_short, SHRINK_FRAME_BUDGET),
+            None
+        );
+        // No budget for the first replay: nothing is done.
+        assert_eq!(shrink_by_replay(&file, &carried, 5), None);
+        // A budget that covers the first replay and no candidate: nothing removed.
+        assert_eq!(shrink_by_replay(&file, &carried, 6), None);
+        // A path whose cells the file does not name is not replayed: shipped as carried.
+        let unnamed = BmcTrace {
+            states: vec![vec![("zz".to_string(), CexValue::from_u64(0, 3))]; 6],
+            inputs: vec![vec![]; 6],
+        };
+        assert_eq!(shrink_by_replay(&file, &unnamed, SHRINK_FRAME_BUDGET), None);
+        let w = shortest_path_for(&file, shipped(unnamed.clone()), 2);
+        assert_eq!(w.trace, Some(unnamed));
     }
 
     /// REPRODUCER (mununu#1076) — the fallback names the members that proved `bad` unreachable
