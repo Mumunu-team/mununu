@@ -3319,16 +3319,20 @@ enum StartBit {
 }
 
 /// The names of the model's state cells and inputs: what BTOR2 leaves free at cycle 0 when no
-/// `init` line says otherwise.
+/// `init` line says otherwise. A cell that has an `init` the start valuation does not carry (a
+/// value past 128 bits, a non-constant operand) is left out: it has one start value, so it is
+/// not free, and [`start_bit`] reads a predicate over it as [`StartBit::Derived`] (mununu#1292).
 fn start_cell_names(
     file: &crate::adapter::btor2::ast::Btor2File,
 ) -> std::collections::HashSet<String> {
     use crate::adapter::btor2::ast::Node;
     let symbols = crate::adapter::btor2::parser::collect_symbols(file);
+    let not_carried = crate::adapter::btor2::concrete_oracle::init_not_carried(file);
     file.lines
         .iter()
         .filter(|l| matches!(l.node, Node::State { .. } | Node::Input { .. }))
         .filter_map(|l| symbols.get(&l.nid).cloned())
+        .filter(|name| !not_carried.contains(name))
         .collect()
 }
 
@@ -4077,6 +4081,20 @@ mod tests {
         ] {
             assert_eq!(start_bit(&names, &init, &cells), want, "{names:?}");
         }
+        // mununu#1292 — a cell with an `init` the start valuation cannot carry is not free.
+        let wide = crate::adapter::btor2::parser::parse(&format!(
+            "1 sort bitvec 200\n2 state 1 q\n3 consth 1 8{}\n4 init 1 2 3\n5 next 1 2 2\n",
+            "0".repeat(49)
+        ))
+        .expect("parses");
+        assert_eq!(
+            start_bit(
+                &n(&["q"]),
+                &crate::adapter::btor2::concrete_oracle::init_valuation(&wide),
+                &start_cell_names(&wide)
+            ),
+            StartBit::Derived
+        );
         // A `False` flavour of a derived bit is `Unknown`; of a free bit, `Violated`.
         let at = |cube: usize| {
             if cube & 1 == 1 {
