@@ -431,8 +431,10 @@ The reports that state a stop at a time limit:
 |---|---|---|
 | a member that searches depth by depth | the trace is the shortest; the report says so | mununu#1080 |
 | the SAT BMC dynamic step (one query per window) | the trace is the first found; the report says how far below it was refuted | mununu#1057, mununu#1080 |
+| `sv verify-auto`'s safety path and the fault adversary's attack, carried path at or below the bounded search's depth (60 cycles plus the monitor's depth, or `--witness-max-k`) | re-derived by native BMC, one query per depth: the shortest ships | mununu#1057 |
+| the same, carried path deeper than that depth | ships as its carrier found it, not established shortest; the log says so. Before, it was re-derived with no bound: an hour after the verdict on a 131,072-step path | mununu#1288 |
 
-**Enumerating test:** none recorded. **Open:** constraints asserted past the bad frame in the dynamic step (mununu#1141).
+**Enumerating test:** `a_path_not_established_shortest_is_rederived_bounded_by_its_depth` (`adapter/btor2/witness.rs`) for the last two rows and the carrier's three claims; none recorded for the first two. **Open:** constraints asserted past the bad frame in the dynamic step (mununu#1141).
 
 ### `unpinned-source-built-tool`
 

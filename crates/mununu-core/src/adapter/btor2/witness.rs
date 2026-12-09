@@ -709,9 +709,20 @@ pub fn search_witness(
 /// an encode failure) keeps the carried trace and says so in the log; the verdict is never
 /// touched. Without a trace, unchanged.
 ///
-/// engine: native BMC (owned, z3 QF_BV unrolling to the carried depth, under this thread's
-/// run budget); role: the shortest trace behind a verdict another member decided.
-pub fn shortest_path_for(file: &Btor2File, shipped: ShippedWitness) -> ShippedWitness {
+/// mununu#1288 — a carried path deeper than `max_depth` (the depth the caller's own bounded
+/// search is given) is not re-derived: it ships as carried, with the carrier's claim, and the
+/// log says so. Every depth below the answer is a refutation, and on a counter behind a free
+/// enable their cost grew about tenfold per doubling of the depth (12 s at 64, 166 s at 128,
+/// an hour at 131,072), after the verdict and outside any per-property budget.
+///
+/// engine: native BMC (owned, z3 QF_BV unrolling to the carried depth when it is at most
+/// `max_depth`, under this thread's run budget); role: the shortest trace behind a verdict
+/// another member decided.
+pub fn shortest_path_for(
+    file: &Btor2File,
+    shipped: ShippedWitness,
+    max_depth: u32,
+) -> ShippedWitness {
     let Some(trace) = &shipped.trace else {
         return shipped;
     };
@@ -719,6 +730,17 @@ pub fn shortest_path_for(file: &Btor2File, shipped: ShippedWitness) -> ShippedWi
         return shipped;
     }
     let depth = u32::try_from(trace.states.len().saturating_sub(1)).unwrap_or(u32::MAX);
+    if depth > max_depth {
+        // Silence is a defect: the log names the path that ships and why it was not shortened.
+        tracing::info!(
+            by = shipped.by,
+            depth,
+            max_depth,
+            "witness: the carried path is deeper than the bounded search's depth; it ships as \
+             carried, not established shortest"
+        );
+        return shipped;
+    }
     match bmc_bad_reachable_witness(file, depth) {
         Ok((BmcOutcome::Violated { depth: first }, Some(shortest))) => {
             tracing::info!(
@@ -1312,19 +1334,19 @@ mod tests {
             unavailable_reason: None,
             contradicted_by: Vec::new(),
         };
-        let w = shortest_path_for(&file, shipped(Some(six_steps.clone()), Some(false)));
+        let w = shortest_path_for(&file, shipped(Some(six_steps.clone()), Some(false)), 60);
         assert_eq!((w.by, w.shortest), (Some("native-bmc"), Some(true)));
         let t = w.trace.expect("the re-derived path");
         assert_eq!(t.states.len(), 4, "{t:?}");
         // The same without a claim either way (`ic3`'s trace) is re-derived too.
-        let w = shortest_path_for(&file, shipped(Some(six_steps.clone()), None));
+        let w = shortest_path_for(&file, shipped(Some(six_steps.clone()), None), 60);
         assert_eq!((w.by, w.shortest), (Some("native-bmc"), Some(true)));
         // Established shortest: ships as it is, no search.
-        let w = shortest_path_for(&file, shipped(Some(six_steps.clone()), Some(true)));
+        let w = shortest_path_for(&file, shipped(Some(six_steps.clone()), Some(true)), 60);
         assert_eq!((w.by, w.shortest), (Some("sat-bmc"), Some(true)));
-        assert_eq!(w.trace, Some(six_steps));
+        assert_eq!(w.trace, Some(six_steps.clone()));
         // No trace: unchanged.
-        let w = shortest_path_for(&file, shipped(None, None));
+        let w = shortest_path_for(&file, shipped(None, None), 60);
         assert_eq!((w.trace, w.by), (None, None));
         // A depth native BMC finds nothing within (a 1-step "path" on a design whose first
         // violation is at depth 3): the carried path ships, unchanged.
@@ -1332,9 +1354,20 @@ mod tests {
             states: vec![vec![]; 2],
             inputs: vec![vec![]; 2],
         };
-        let w = shortest_path_for(&file, shipped(Some(one_step.clone()), Some(false)));
+        let w = shortest_path_for(&file, shipped(Some(one_step.clone()), Some(false)), 60);
         assert_eq!((w.by, w.shortest), (Some("sat-bmc"), Some(false)));
         assert_eq!(w.trace, Some(one_step));
+        // mununu#1288 — a path deeper than the bound is not re-derived, whatever its carrier
+        // claimed short of "shortest": the 6-step path ships as carried under a bound of 5 (the
+        // 3-step one exists, and the bound of 6 above finds it), and the bound itself is
+        // inclusive.
+        for claim in [Some(false), None] {
+            let w = shortest_path_for(&file, shipped(Some(six_steps.clone()), claim), 5);
+            assert_eq!((w.by, w.shortest), (Some("sat-bmc"), claim));
+            assert_eq!(w.trace, Some(six_steps.clone()));
+            let w = shortest_path_for(&file, shipped(Some(six_steps.clone()), claim), 6);
+            assert_eq!((w.by, w.shortest), (Some("native-bmc"), Some(true)));
+        }
     }
 
     /// REPRODUCER (mununu#1076) — the fallback names the members that proved `bad` unreachable
