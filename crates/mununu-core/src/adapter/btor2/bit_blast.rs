@@ -223,6 +223,9 @@ pub fn simulate_one_step_observe(
 pub struct ProbedStep {
     /// The post-step state values, keyed by step name (as [`simulate_one_step`]).
     pub next_state: std::collections::HashMap<String, u128>,
+    /// The post-step value, in full, of every state cell wider than 128 bits (same keys).
+    /// `next_state` holds only the low 128 bits of such a cell (mununu#1284).
+    pub wide_next_state: std::collections::HashMap<String, num_bigint::BigUint>,
     /// The current-cycle value (low 128 bits) of every requested node the evaluator computed.
     pub probed: std::collections::HashMap<Nid, u128>,
     /// Whether every `constraint` holds under this `(state, inputs)` assignment.
@@ -442,8 +445,19 @@ impl<'a> PreparedStep<'a> {
                 )
             })
             .collect();
+        let wide_next_state = self
+            .states
+            .iter()
+            .filter(|sv| sv.width > 128)
+            .filter_map(|sv| {
+                env.values
+                    .get(&sv.nid)
+                    .map(|v| (sv.symbol.clone(), v.to_biguint()))
+            })
+            .collect();
         Ok(ProbedStep {
             next_state,
+            wide_next_state,
             probed,
             admissible,
         })
