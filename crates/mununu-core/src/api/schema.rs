@@ -334,6 +334,7 @@ mod tests {
                 blackboxed_modules: vec!["m".into()],
                 gated_resets: vec!["rst_n=1".into()],
                 auto_provided_stubs: vec![],
+                x_constants: None,
                 frontend: Some("yosys-slang (read_slang)".into()),
                 lift_retry: Some("the BTOR backend reported a topological loop".into()),
                 merged_clock_domains: vec![

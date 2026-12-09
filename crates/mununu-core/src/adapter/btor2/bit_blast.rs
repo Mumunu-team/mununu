@@ -7146,7 +7146,9 @@ impl crate::adapter::btor2::term_backend::BvTermBackend for ConcreteBackend<'_> 
 
 /// High-level entry: parse + bit-blast + emit.
 pub fn translate(content: &str, options: &AdapterOptions) -> Result<AdapterOutput, AdapterError> {
-    let file = super::parser::parse(content)?;
+    // A state nothing drives is free at every step (a cut point, an `x` constant of the design,
+    // mununu#1216): read here as the input it is, not as a register held at one value.
+    let file = super::parser::nextless_states_as_inputs(super::parser::parse(content)?);
     let (ir, warnings, partition_summary) = to_ir(&file, options)?;
 
     let state_count = ir.automata.first().map(|a| a.states.len()).unwrap_or(0);

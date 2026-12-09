@@ -1,0 +1,44 @@
+# Consumer briefing: an `x` in the design is any value at every step, on every verb, and the report says so (2026-12)
+
+> Source of truth: [`READ_X_AS_FREE`](../../crates/mununu-core/src/adapter/yosys/mod.rs), [`x_free_note`](../../crates/mununu-core/src/adapter/lift_decisions.rs) and [`nextless_states_as_inputs`](../../crates/mununu-core/src/adapter/btor2/parser.rs) — surface: CLI+API — every `mununu sv …` verb and its `/api/v1/sv/…` route, `mununu context …` and `mununu verify` on an RTL source
+
+**Audience:** anyone who verifies RTL that assigns `'x` (a `default:` branch, a reset value, a don't-care), who passes `--setundef-anyseq` / `--setundef-anyconst` or their API fields, or who sets `MUNUNU_YOSYS_SETUNDEF_ANYSEQ` / `MUNUNU_YOSYS_SETUNDEF_ANYCONST`.
+
+## TL;DR
+
+- **Verdicts can change.** Until now every lift read an `x` constant as `0` and no report said so. A property that holds for 0 and fails for another value came back `HOLDS`. An `x` is now **any value, a fresh one at every step**, on every verb. A `HOLDS` that rested on the 0 becomes `VIOLATED`, with a trace; a cover that needed a non-zero value becomes reached.
+- **The report says it.** A design with `x` constants gets an `x-read-as-free` note (level `scope-caveat`): how many, how many bits, and in `items` the first named signals they reach. It is in `notes` on `sv verify-auto`, in `lift_notes` on the other verbs (with a sentence for what that verb computes), and a line of `notes` on `sv cdc-lint`. A design with none gets no note and lifts as before.
+- **`sv verify-auto` marks the rows.** A row whose verdict may need an `x` at a particular value (a `VIOLATED` assertion, a reached cover, either verdict of a formula that nests both kinds of modality) and whose cone holds one gets a `verdict-over-x` note with `property` set. The verdict is kept: it is a run of the design as written.
+- **Three ways to choose a reading are removed**, with nothing in their place: the CLI flags `--setundef-anyseq` and `--setundef-anyconst` (`sv cegar`, `sv emit-btor2-per-module`), the API fields `setundef_anyseq` and `setundef_anyconst` (`POST /api/v1/sv/cegar`), and the environment variables `MUNUNU_YOSYS_SETUNDEF_ANYSEQ` and `MUNUNU_YOSYS_SETUNDEF_ANYCONST`. A request with one of the flags or fields is refused as an unknown flag or field. The variables are no longer read.
+- **The remedy is in the sources.** To close a value, assign it in the RTL. To say the environment keeps a signal at one value, add an `assume` on that signal.
+- **The explicit model reads a state nothing drives as an input.** `mununu context …` on an RTL or BTOR2 file, and a `verify` project with an RTL source, held such a state (an `x`, a cut point, a black box's output) at one value for the whole run. It is now free at every step there too. Each one adds input bits to that model's enumeration; a design with many can pass the input limit and is then refused with that reason.
+
+## Per consumer
+
+| consumer | what changes for you | action |
+|---|---|---|
+| **rosf** | a verdict over a design with `x` constants can move from `HOLDS` to `VIOLATED`; `notes` / `lift_notes` can carry `x-read-as-free` and `verdict-over-x` | read the rows that moved against the note's `items`; close the value in the RTL or add the `assume`; drop the removed flags, fields and variables from any script |
+| **monono** | the same; a generated design that uses `'x` as a don't-care is the likely place | the same |
+| **mununu-ui** | none for the `sv` verbs (no panel). A model imported from RTL can have more inputs, or be refused past the input limit | none |
+
+## Docker rebuild
+
+| image | rebuild? | why |
+|---|---|---|
+| `mununu/docker/Dockerfile` (production), the on-prem bundle (`docker/Dockerfile.bundle`), `mununu/docker/Dockerfile.sva` | Yes. | They ship the `mununu` binary, and the change is in it. |
+| `Dockerfile.dev`, `Dockerfile.profile`, `Dockerfile.extract*` | No. | They build from source per use. |
+| rosf `docker/Dockerfile*`, monono `docker/Dockerfile.dev`, `Dockerfile.vexriscv` | Only those that pin a `mununu` image. | They consume the binary. |
+
+A lift cache (`MUNUNU_LIFT_CACHE_DIR`) needs no clearing: its key holds the lift's script, which changed.
+
+## Provenance
+
+- **Fixes:** #1216.
+- **Class:** `lift-decision-report` in [`docs/defect-classes.md`](../defect-classes.md).
+- **Tests:** `x1216_both_lift_scripts_read_an_x_constant_as_free_and_name_it`, `x1216_the_x_constants_of_a_model_are_counted_and_located`, `x1216_an_x_value_is_worded_for_what_the_reader_computes`, `x1216_a_verdict_over_an_x_constant_is_kept_and_says_so`, `x1216_a_state_with_no_next_and_no_init_is_an_input`.
+
+## Not covered here
+
+- A per-signal initial-value policy from an annotation sidecar (`init_policy`) is still applied by the model loader and `verify` projects and named in no report: #1215, #1297.
+- The note says which named signals an `x` reaches, not the source line that assigns it.
+- An `x` in a declaration initializer (`logic q = 'x;`) was not measured.
