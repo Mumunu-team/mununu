@@ -1126,8 +1126,7 @@ fn dispatch_sv_yosys(
                 tracing::info!(source_id, "sv-yosys sidecar widening: {line}");
             }
             // Use the widened sidecar when any value-widening stage fired;
-            // otherwise the raw sidecar (the init-policy overrides ride
-            // YosysOptions, not the sidecar JSON).
+            // otherwise the raw sidecar.
             Some(widened.widened_json.unwrap_or(raw))
         }
         None => None,

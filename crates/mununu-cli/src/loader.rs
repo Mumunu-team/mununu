@@ -114,18 +114,22 @@ pub(crate) fn load_with_adapter_mode_extra(
     // BTOR2 / sv-yosys auto-load `.mununu.json` next to the source so
     // the bit-blaster's `FieldDomain` abstraction kicks in. SV adapter
     // already does this via filesystem convention; this mirrors it.
-    let load_btor_sidecar = |opts: &AdapterOptions| -> AdapterOptions {
+    let load_btor_sidecar = |opts: &AdapterOptions| -> Result<AdapterOptions, String> {
         let mut o = opts.clone();
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             let candidate = path.with_file_name(format!("{stem}.mununu.json"));
             if candidate.exists()
                 && let Ok(content) = fs::read_to_string(&candidate)
             {
+                mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+                    &content,
+                    &candidate.display().to_string(),
+                )?;
                 eprintln!("Loaded sidecar: {}", candidate.display());
                 o.sidecar_json = Some(content);
             }
         }
-        o
+        Ok(o)
     };
 
     let (ctxdsl_source, state_valuations) = match adapter {
@@ -140,7 +144,7 @@ pub(crate) fn load_with_adapter_mode_extra(
         Some("btor2") | Some("btor") => log_adapter_output(
             mununu_core::adapter::btor2::Btor2Adapter::translate(
                 &source,
-                &load_btor_sidecar(&options_default),
+                &load_btor_sidecar(&options_default)?,
             )
             .map_err(|e| format!("BTOR2 adapter error: {e}"))?,
         ),
@@ -179,7 +183,7 @@ pub(crate) fn load_with_adapter_mode_extra(
             // R-Y2 (§Phase 8 §8.1) + R-S5 (§Phase 9 §9.1) — load the
             // SV sidecar if it exists, apply type-driven widening from
             // typedef enums in the SV source (R-S5), then extract
-            // per-signal init-policy overrides (R-Y2). Widened
+            // typedef enums in the SV source (R-S5). Widened
             // annotation is also serialised back into the JSON the
             // BTOR2 lifter consumes so the auto-widened `variants` +
             // `value_map` flow into the abstraction set. Silently
@@ -243,7 +247,7 @@ pub(crate) fn load_with_adapter_mode_extra(
                 o.sidecar_json = Some(json);
                 o
             } else {
-                load_btor_sidecar(&options_default)
+                load_btor_sidecar(&options_default)?
             };
             log_adapter_output_with_dir(
                 mununu_core::adapter::yosys::translate_sv(&source, &btor_opts, &yopts)

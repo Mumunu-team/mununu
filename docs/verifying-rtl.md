@@ -1284,7 +1284,8 @@ decision, each starting with the note's kind (`blackbox-cut: …`, `x-read-as-fr
 
 | operation | where the lines are |
 |---|---|
-| a `.sv` path given to `mununu context …` or `mununu synthesize`, `context import` | printed as `adapter warning: …` on standard error |
+| a `.sv` path given to `mununu context …` or `mununu synthesize` | printed as `adapter warning: …` on standard error |
+| `POST /api/v1/context/import` | in the response's `warnings` |
 | `POST /api/v1/translate` with the `sv-yosys` adapter | the response's `warnings` |
 | `mununu verify` on a project with a SystemVerilog source (with or without `predicates`) | the source's warnings in the report |
 | `mununu sv discover` | printed as `sv discover: …` on standard error; the cells listed are the registers, so the outputs of a cut module and the `x` constants are not among them |

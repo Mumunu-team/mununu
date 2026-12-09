@@ -95,7 +95,7 @@ pub enum LiftReader {
     /// `sv plan`: the routing `sv verify-auto` would follow on the lifted model.
     Plan,
     /// The design loaded as a model (mununu#1215): `context …` and `synthesize` on a `.sv`
-    /// path, `context import`, `POST /api/v1/translate`, a SystemVerilog source of
+    /// path, `POST /api/v1/context/import`, `POST /api/v1/translate`, a SystemVerilog source of
     /// `verify project`. What is computed on it comes later and is the caller's.
     Model,
     /// `sv discover`: the registers of the lifted model, for a sidecar skeleton.

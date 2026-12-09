@@ -10,11 +10,13 @@
 - **No verdict changes from this part.** The model is the same; the lines are new. A consumer that treats any warning as a failure will now fail on such a design.
 - **`sv discover` lists registers only.** The output of a cut module and an `x` constant were listed as state cells; they are values the model picks at every step, and are left out. The same lines are printed on standard error. The skeleton on standard output has the same shape.
 - **The per-module lift refuses a cut module by name.** `sv emit-btor2-per-module` and a project source with `multi_module = true` write one model per module and have no report. A design with a module that has no body already failed there, inside yosys, with the script as the message; it is now refused before that, naming the modules: add their sources.
-- **The sidecar key `init_policy` is removed.** A sidecar that carries it (in a `signals[]` or `inputs[]` entry) is refused, naming the entry and what to do:
+- **The sidecar key `init_policy` is removed.** A sidecar that carries it (in a `signals[]` or `inputs[]` entry) is refused where it is read — a model load from a `.sv` or `.btor2` path, `mununu verify`, `btor2 cegar --sidecar`, `btor2 discover` merging into an existing sidecar, `POST /api/v1/context/import` — naming the entry and what to do. In a `signals[]` entry:
   - `anyconst`: delete the key. A register the design gives no start value already starts at any value.
   - `anyseq`: delete the key. It never changed the model. To leave a net free at every step, pass `--cutpoint <net>` to an `mununu sv` verb.
   - `zero`: give the register its value in the RTL (an initializer or its reset), or keep `"bounded_init": [0]` on the same entry for a model loaded from the file.
   - `inherit`: delete the key.
+
+  In an `inputs[]` entry, whatever the value: delete the key. An input takes every value at every step in the model, and no sidecar key gives an input a start value (a mununu limitation).
 
 ## Per consumer
 

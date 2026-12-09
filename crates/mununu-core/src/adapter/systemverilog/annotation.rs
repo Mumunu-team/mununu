@@ -1364,8 +1364,12 @@ fn collect_unknown_key_warnings(
 /// SOUNDNESS: ignoring the key would lift a `zero` signal with a free start (more runs, an
 /// over-approximation of what the user asked for) and an `anyseq` signal as before (fewer
 /// runs than asked): in both cases a result on a model the sidecar does not describe. So it
-/// is refused. Every reader of a sidecar calls this: [`lint_annotation_json`] and the CLI's
-/// model loader.
+/// is refused. Every place that takes a sidecar from the user calls this, directly or through
+/// [`lint_annotation_json`]; the policy test
+/// `x1215_every_reader_of_a_user_sidecar_refuses_the_removed_key` holds the list.
+///
+/// An `inputs[]` entry gets its own remedy: an input takes every value at every step in the
+/// model, `bounded_init` is not a key of an input, and no key gives an input a start value.
 pub fn refuse_removed_sidecar_keys(content: &str, label: &str) -> Result<(), String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
         return Ok(()); // a parse error surfaces in the real deserialize
@@ -1381,18 +1385,23 @@ pub fn refuse_removed_sidecar_keys(content: &str, label: &str) -> Result<(), Str
                 continue;
             };
             let name = entry.get("name").and_then(|n| n.as_str()).unwrap_or("?");
-            let remedy = match policy.as_str() {
-                Some("zero") => format!(
+            let remedy = match (section, policy.as_str()) {
+                ("inputs", _) => format!(
+                    "An input takes every value at every step in the model, and no sidecar \
+                     key gives an input a start value (a mununu limitation, nothing to change \
+                     in the design): delete the key from `{name}`"
+                ),
+                (_, Some("zero")) => format!(
                     "To start `{name}` at 0, give it that value in the RTL (an initializer, or \
                      its reset), or for a model loaded from the file (`mununu context …`, \
                      `mununu verify`) restrict its start values with `\"bounded_init\": [0]` \
                      on the same entry"
                 ),
-                Some("anyconst") => format!(
+                (_, Some("anyconst")) => format!(
                     "A register the design gives no start value already starts at any value: \
                      delete the key from `{name}`"
                 ),
-                Some("anyseq") => format!(
+                (_, Some("anyseq")) => format!(
                     "The key never changed the model for this value: delete the key from \
                      `{name}`, and to leave a net free at every step pass `--cutpoint {name}` \
                      to a `mununu sv` verb"
@@ -3025,7 +3034,9 @@ mod tests {
                                       "init_policy": "{value}" }} ] }}"#
             )
         };
-        // Every value the key took × both places it was read.
+        // Every value the key took × both places it was read. An input has one remedy whatever
+        // the value: `bounded_init` is not a key of an `inputs[]` entry, and a register's rule
+        // does not apply to an input.
         let remedies = [
             ("zero", "bounded_init"),
             ("anyconst", "already starts at any value"),
@@ -3033,8 +3044,14 @@ mod tests {
             ("inherit", "delete the key"),
             ("typo", "delete the key"),
         ];
+        assert!(!SV_INPUT_KEYS.contains(&"bounded_init"));
         for section in ["signals", "inputs"] {
             for (value, remedy) in remedies {
+                let remedy = if section == "inputs" {
+                    "no sidecar key gives an input a start value (a mununu limitation"
+                } else {
+                    remedy
+                };
                 let json = with(section, value);
                 let err = refuse_removed_sidecar_keys(&json, "boot.mununu.json")
                     .expect_err("the removed key is refused");
@@ -3043,6 +3060,11 @@ mod tests {
                         err.contains(needed),
                         "{section} × {value}: `{needed}` not in: {err}"
                     );
+                }
+                if section == "inputs" {
+                    for wrong in ["bounded_init", "A register", "--cutpoint"] {
+                        assert!(!err.contains(wrong), "inputs × {value}: {err}");
+                    }
                 }
                 assert_eq!(
                     lint_annotation_json(&json, "boot.mununu.json").expect_err("the lint too"),

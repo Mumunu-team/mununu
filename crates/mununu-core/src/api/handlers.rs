@@ -572,6 +572,16 @@ fn context_import_handler_impl(
     // by the slot-3 close cadence checkpoint at
     // .claude/reviews/slot-3-close-cadence-2026-06-12.md
     // (R-S2b.6 + R-S6.6 unreachable from API before this wire-in).
+    if let Some(sidecar) = request.sidecar.as_deref() {
+        crate::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            sidecar,
+            "the request's `sidecar`",
+        )
+        .map_err(|message| ApiError::BadRequest {
+            message,
+            details: None,
+        })?;
+    }
     let options = AdapterOptions {
         sidecar_json: request.sidecar.clone(),
         sv_source_path: request

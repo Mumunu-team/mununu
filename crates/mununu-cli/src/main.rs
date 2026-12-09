@@ -5809,6 +5809,10 @@ fn run_symbolic_cegar_cli(
     if let Some(p) = sidecar {
         let sidecar_content = std::fs::read_to_string(p)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", p.display()))?;
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &sidecar_content,
+            &p.display().to_string(),
+        )?;
         options.sidecar_json = Some(sidecar_content);
     }
     // R-F5.5b — the symbolic CEGAR loop (WP refinement on ⊥, rebuilding the BDD
@@ -6052,6 +6056,10 @@ fn run_cegar_cli(
     if let Some(sidecar_path) = params.sidecar {
         let sidecar_content = std::fs::read_to_string(sidecar_path)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", sidecar_path.display()))?;
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &sidecar_content,
+            &sidecar_path.display().to_string(),
+        )?;
         adapter_options.sidecar_json = Some(sidecar_content);
         adapter_options.sidecar_path = Some(sidecar_path.to_path_buf());
     }
@@ -6308,6 +6316,12 @@ fn btor2_discover(args: Btor2DiscoverArgs) -> Result<(), String> {
                 sidecar_path.display()
             )
         })?;
+        // mununu#1215 — the merge would write the sidecar back without the removed key and
+        // say nothing; the user is told what the key was and what to do instead.
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &body,
+            &sidecar_path.display().to_string(),
+        )?;
         serde_json::from_str(&body).map_err(|e| {
             format!(
                 "Failed to parse existing sidecar '{}': {e}",

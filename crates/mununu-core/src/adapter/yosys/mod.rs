@@ -4295,7 +4295,7 @@ fn read_slang_cmd(
 }
 
 // The lift-script builder threads each independent Yosys-pass knob (top, output
-// paths, per-signal init overrides, and the cut points)
+// paths, and the cut points)
 // as its own argument; bundling them into a struct would not improve clarity here.
 #[allow(clippy::too_many_arguments)]
 fn build_script(

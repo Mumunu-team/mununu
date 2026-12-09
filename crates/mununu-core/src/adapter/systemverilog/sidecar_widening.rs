@@ -38,11 +38,10 @@ pub struct SidecarWidening {
 /// - **R-S4** equivalence-class seeding (before R-S3; mutually exclusive
 ///   per signal);
 /// - **R-S3** case-literal discriminator seeding;
-/// - **R-S7** property-syntactic discriminator seeding;
-/// - **R-Y2** per-signal init-policy override extraction.
+/// - **R-S7** property-syntactic discriminator seeding.
 ///
 /// Returns the re-serialised widened JSON (when any value-widening stage
-/// fired), the init-policy overrides, and a per-stage summary. Best-effort
+/// fired) and a per-stage summary. Best-effort
 /// and pure (no I/O, no logging): a sidecar that does not parse yields an
 /// empty result, so the caller keeps the raw sidecar. Both the CLI loader
 /// and the verify orchestrator call this so their abstraction is identical.
@@ -114,8 +113,7 @@ pub fn widen_sidecar(
     }
 
     // Re-serialise only when a value-widening stage actually changed the
-    // annotation; the init-policy overrides are returned separately
-    // (they drive YosysOptions, not the sidecar JSON).
+    // annotation.
     let widened_json = if !widened.is_empty()
         || !class_seeded.is_empty()
         || !case_seeded.is_empty()
