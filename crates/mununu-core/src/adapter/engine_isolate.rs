@@ -40,6 +40,14 @@
 //!   not. Documented here because a silently thinner result is worse than a stated one.
 //! * **Opt-in.** Isolation costs a process and a BTOR2 write per property. Turn it on when a lane
 //!   cannot absorb a lost run.
+//!
+//! # What ends the child (mununu#1196)
+//!
+//! The child is spawned and waited on by the adapters' one subprocess helper, so it has the stops
+//! the in-process engine has: the time the property has left is its wall, and a cancelled run (an
+//! HTTP request past its timeout) kills it. Either is [`Isolated::Stopped`] — a budget stop, not
+//! a death. The first slice waited with a bare `output()`: a child on a hard design ran until it
+//! finished, whatever the budget said and whether or not anyone was still waiting for the answer.
 
 use std::io::Write;
 
@@ -60,6 +68,20 @@ pub(crate) enum Isolated {
     /// from `Died` on purpose: a consumer must be able to tell "the engine crashed" from "we could
     /// not run the engine", because the first is a finding and the second is our problem.
     Unavailable(String),
+    /// mununu#1196 — the PARENT ended the child before it answered. Distinct from `Died` on
+    /// purpose: the engine did not crash, it ran out of the time it was given, and the two need
+    /// opposite responses (report a defect / give it more budget).
+    Stopped(IsolatedStop),
+}
+
+/// Why the parent ended an isolated child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IsolatedStop {
+    /// The time the property had left ran out. `given_ms` is what the child was given when it
+    /// started; `0` means the budget was already spent and no child was started.
+    BudgetSpent { given_ms: u64 },
+    /// The run that asked for the verdict was cancelled (the request that started it is gone).
+    RunCancelled,
 }
 
 /// The env var that turns isolation on, and the guard that stops a child isolating again.
@@ -100,13 +122,30 @@ pub(crate) fn exact_symbolic_with_exe(
     btor2: &str,
     formula_src: &str,
 ) -> Isolated {
+    // mununu#1196 — the child's stops are read off the thread's run budget, which at the one
+    // call site is the property's own (a child of the run's). A budget that is already spent or
+    // cancelled starts no child: the in-process engine is not started on one either.
+    let budget = crate::adapter::run_budget::current();
+    if crate::adapter::run_budget::cancelled() {
+        return Isolated::Stopped(IsolatedStop::RunCancelled);
+    }
+    let left_ms = budget.remaining_ms();
+    if left_ms == Some(0) {
+        return Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms: 0 });
+    }
+
     // The BTOR2 goes through a file rather than argv or stdin: it can be megabytes, and a file is
     // also what a consumer can keep for a reproducer if the child dies.
     let dir = std::env::temp_dir().join(format!("mununu-isolate-{}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return Isolated::Unavailable(format!("cannot create {}: {e}", dir.display()));
     }
-    let model = dir.join("model.btor2");
+    // One file per CALL (mununu#1221). The name used to be the same for every evaluation of the
+    // process, so two at once (two requests on one server) shared it: a child could read the
+    // other evaluation's model and its verdict be reported for this formula.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let model = dir.join(format!("model-{call}.btor2"));
     match std::fs::File::create(&model).and_then(|mut f| f.write_all(btor2.as_bytes())) {
         Ok(()) => {}
         Err(e) => return Isolated::Unavailable(format!("cannot write the model: {e}")),
@@ -119,13 +158,27 @@ pub(crate) fn exact_symbolic_with_exe(
         .arg("--formula")
         .arg(formula_src)
         .env(CHILD_GUARD_ENV, "1");
-    let out = match cmd.output() {
-        Ok(o) => o,
-        Err(e) => return Isolated::Unavailable(format!("cannot spawn the engine child: {e}")),
+    // The wall is the time the property has left; with no budget there is none, as in process.
+    // No caller's flag: nothing races this engine at its call site. The helper adds the third
+    // stop itself, the kill on a cancelled run.
+    let waited = match left_ms {
+        Some(ms) => {
+            crate::adapter::run_with_timeout(&mut cmd, None, std::time::Duration::from_millis(ms))
+                .map(|done| done.ok_or(ms))
+        }
+        None => crate::adapter::run_to_end(&mut cmd).map(Ok),
     };
+    // Best effort: a model file left behind costs disk in the temporary directory, nothing else.
     let _ = std::fs::remove_file(&model);
+    let (status, stdout, stderr) = match waited {
+        Ok(Ok(done)) => done,
+        Ok(Err(given_ms)) => return Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms }),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+            return Isolated::Stopped(IsolatedStop::RunCancelled);
+        }
+        Err(e) => return Isolated::Unavailable(format!("cannot run the engine child: {e}")),
+    };
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
     let line = stdout.lines().rev().find(|l| l.starts_with("VERDICT "));
     match line.map(|l| l.trim_start_matches("VERDICT ").trim()) {
         Some("holds") => Isolated::Holds,
@@ -137,11 +190,10 @@ pub(crate) fn exact_symbolic_with_exe(
         // for a reason it did report on stderr — keep the last stderr lines so the difference is
         // visible rather than guessed at.
         _ => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
             let mut last: Vec<&str> = stderr.lines().rev().take(3).collect();
             last.reverse();
             let tail = last.join(" | ");
-            Isolated::Died(format!("{} — stderr: {tail}", describe_status(&out.status)))
+            Isolated::Died(format!("{} — stderr: {tail}", describe_status(&status)))
         }
     }
 }
@@ -252,8 +304,246 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).ok()?;
+            crate::adapter::stand_in_script::wait_out_a_busy_script(&p, "--probe");
         }
         Some(p)
+    }
+
+    /// What a stand-in for the engine child does.
+    #[derive(Debug, Clone, Copy)]
+    enum StandIn {
+        /// Never answers: sleeps 30 s.
+        Hangs,
+        /// Writes this line on stdout and exits 0.
+        Says(&'static str),
+        /// Writes one line on stderr and exits with this code.
+        Exits { code: i32, stderr: &'static str },
+        /// Waits 300 ms, then reads the model file it was handed and answers `holds` when the
+        /// file contains the word, `violated` otherwise.
+        AnswersByItsModel,
+    }
+
+    /// The bound a test puts on a stop: far from both the 300 ms a stop takes and the 30 s the
+    /// hanging stand-in sleeps (what the wait took before), so a loaded host does not blur them.
+    const STOPPED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// A stand-in for the engine child, written into `dir`. It exists on every OS (the OS
+    /// matrix's same-tests rule): a `/bin/sh` script on Unix, a `.bat` + PowerShell pair on
+    /// Windows, as the solver stand-ins of `native_interp`'s tests are.
+    #[cfg(unix)]
+    fn stand_in(dir: &std::path::Path, what: StandIn) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let body = match what {
+            StandIn::Hangs => "exec sleep 30".to_string(),
+            StandIn::Says(line) => format!("echo '{line}'"),
+            StandIn::Exits { code, stderr } => format!("echo '{stderr}' >&2\nexit {code}"),
+            // `$3` is the path after `internal-engine-eval --btor2`.
+            StandIn::AnswersByItsModel => "sleep 0.3\nif grep -q holds \"$3\"; then\n  \
+                 echo 'VERDICT holds'\nelse\n  echo 'VERDICT violated'\nfi"
+                .to_string(),
+        };
+        let fake = dir.join("engine-child");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\nif [ \"$1\" = --probe ]; then\n  exit 0\nfi\n{body}\n"),
+        )
+        .expect("write the stand-in");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::adapter::stand_in_script::wait_out_a_busy_script(&fake, "--probe");
+        fake
+    }
+
+    #[cfg(windows)]
+    fn stand_in(dir: &std::path::Path, what: StandIn) -> std::path::PathBuf {
+        let body = match what {
+            StandIn::Hangs => "Start-Sleep 30\r\n".to_string(),
+            StandIn::Says(line) => format!("[Console]::Out.WriteLine('{line}')\r\nexit 0\r\n"),
+            StandIn::Exits { code, stderr } => {
+                format!("[Console]::Error.WriteLine('{stderr}')\r\nexit {code}\r\n")
+            }
+            StandIn::AnswersByItsModel => "Start-Sleep -Milliseconds 300\r\n\
+                 if (Select-String -Path $args[2] -Pattern 'holds' -Quiet) \
+                 { [Console]::Out.WriteLine('VERDICT holds') } \
+                 else { [Console]::Out.WriteLine('VERDICT violated') }\r\nexit 0\r\n"
+                .to_string(),
+        };
+        let ps = dir.join("engine-child.ps1");
+        std::fs::write(&ps, body).expect("write the stand-in");
+        let bat = dir.join("engine-child.bat");
+        std::fs::write(
+            &bat,
+            format!(
+                "@powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                ps.display()
+            ),
+        )
+        .expect("write the stand-in's launcher");
+        bat
+    }
+
+    const MODEL: &str = "1 sort bitvec 1\n";
+
+    /// REPRODUCER (mununu#1221) — two isolated evaluations at once in one process each get the
+    /// verdict of THEIR model. The stand-in waits, then answers by the content of the file it was
+    /// handed. With one file name per process the second write replaced the first model before
+    /// the first child read it, and that child's answer was reported for the wrong evaluation.
+    #[test]
+    fn x1221_two_isolated_evaluations_at_once_each_read_their_own_model() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let child = stand_in(dir.path(), StandIn::AnswersByItsModel);
+        for round in 0..3 {
+            let (a, b) = std::thread::scope(|s| {
+                let a = s.spawn(|| {
+                    exact_symbolic_with_exe(&child, "; holds\n1 sort bitvec 1\n", "true")
+                });
+                // Inside the first child's 300 ms wait.
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let b = s.spawn(|| {
+                    exact_symbolic_with_exe(&child, "; other\n1 sort bitvec 1\n", "true")
+                });
+                (a.join().expect("first"), b.join().expect("second"))
+            });
+            assert_eq!(
+                a,
+                Isolated::Holds,
+                "round {round}: the first read its own model"
+            );
+            assert_eq!(
+                b,
+                Isolated::Violated,
+                "round {round}: the second read its own"
+            );
+        }
+    }
+
+    /// REPRODUCER (mununu#1196) — an isolated child that is still running when the property's
+    /// budget ends is ended there, and the result says it was stopped, not that it died. Fails
+    /// on the parent, where the wait was a bare `output()`: the call returned when the stand-in
+    /// did, 30 s later, whatever the budget.
+    #[test]
+    fn x1196_an_isolated_child_past_the_property_s_budget_is_ended_and_reported_as_a_stop() {
+        use crate::adapter::run_budget::{Budget, enter};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let child = stand_in(dir.path(), StandIn::Hangs);
+        let budget = Budget::with_ms(300);
+        let _g = enter(&budget);
+        let t0 = std::time::Instant::now();
+        let got = exact_symbolic_with_exe(&child, MODEL, "true");
+        assert!(
+            t0.elapsed() < STOPPED_WITHIN,
+            "ended at the budget, not when the child chose to: {:?}",
+            t0.elapsed()
+        );
+        match got {
+            Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms }) => assert!(
+                (1..=300).contains(&given_ms),
+                "the child was given what the budget had left: {given_ms} ms"
+            ),
+            other => panic!("a child ended at the budget is a stop, got {other:?}"),
+        }
+    }
+
+    /// The second stop: the run is cancelled while the child runs (an HTTP request past its
+    /// timeout cancels its budget). The child is killed then, with no deadline involved.
+    #[test]
+    fn x1196_a_cancelled_run_ends_the_isolated_child() {
+        use crate::adapter::run_budget::{Budget, enter};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let child = stand_in(dir.path(), StandIn::Hangs);
+        let budget = Budget::unbounded();
+        let _g = enter(&budget);
+        let flag = budget.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            flag.cancel();
+        });
+        let t0 = std::time::Instant::now();
+        let got = exact_symbolic_with_exe(&child, MODEL, "true");
+        assert!(
+            t0.elapsed() < STOPPED_WITHIN,
+            "killed on the cancel: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(got, Isolated::Stopped(IsolatedStop::RunCancelled));
+    }
+
+    /// A budget that is already spent, or a run already cancelled, starts no child: the path
+    /// handed in does not exist, and the answer is still the stop, not "could not run".
+    #[test]
+    fn x1196_a_spent_budget_or_a_cancelled_run_starts_no_child() {
+        use crate::adapter::run_budget::{Budget, enter};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nothing = dir.path().join("no-such-engine-child");
+        {
+            let budget = Budget::with_ms(0);
+            let _g = enter(&budget);
+            assert_eq!(
+                exact_symbolic_with_exe(&nothing, MODEL, "true"),
+                Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms: 0 })
+            );
+        }
+        {
+            let budget = Budget::unbounded();
+            budget.cancel();
+            let _g = enter(&budget);
+            assert_eq!(
+                exact_symbolic_with_exe(&nothing, MODEL, "true"),
+                Isolated::Stopped(IsolatedStop::RunCancelled)
+            );
+        }
+        // The control: with a budget to spend, the missing child is what is reported.
+        let budget = Budget::with_ms(60_000);
+        let _g = enter(&budget);
+        assert!(matches!(
+            exact_symbolic_with_exe(&nothing, MODEL, "true"),
+            Isolated::Unavailable(_)
+        ));
+    }
+
+    /// The control for the three tests above, and the table of what a child can say: with time
+    /// left (and with no budget at all) every reply is read as it was before the wait moved onto
+    /// the shared helper — on every OS, which the shell stubs above this block do not reach.
+    #[test]
+    fn x1196_a_child_that_answers_inside_its_budget_is_read_as_it_answered() {
+        use crate::adapter::run_budget::{Budget, enter};
+        /// Whether a reply was read as the stand-in's row says.
+        type Reading = fn(&Isolated) -> bool;
+        let replies: [(StandIn, Reading); 5] = [
+            (StandIn::Says("VERDICT holds"), |r| *r == Isolated::Holds),
+            (StandIn::Says("VERDICT violated"), |r| {
+                *r == Isolated::Violated
+            }),
+            (StandIn::Says("VERDICT abstained bit cap"), |r| {
+                *r == Isolated::Abstained("bit cap".into())
+            }),
+            (StandIn::Says("no verdict here"), |r| {
+                matches!(r, Isolated::Died(_))
+            }),
+            (
+                StandIn::Exits {
+                    code: 3,
+                    stderr: "oops",
+                },
+                |r| matches!(r, Isolated::Died(why) if why.contains('3') && why.contains("oops")),
+            ),
+        ];
+        for bounded in [true, false] {
+            let budget = if bounded {
+                Budget::with_ms(120_000)
+            } else {
+                Budget::unbounded()
+            };
+            let _g = enter(&budget);
+            for (what, expected) in replies {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let child = stand_in(dir.path(), what);
+                let got = exact_symbolic_with_exe(&child, MODEL, "true");
+                assert!(
+                    expected(&got),
+                    "{what:?} (budget: {bounded}) was read as {got:?}"
+                );
+            }
+        }
     }
 
     /// `Died` and `Unavailable` must stay distinguishable — the first is a finding about the

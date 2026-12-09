@@ -149,59 +149,15 @@ pub struct YosysOptions {
     /// The RTL front end: [`SvFrontend::Slang`] (the default and the only product front
     /// end); [`SvFrontend::Verilog`] is the dev-only oracle of `test_support` builds.
     pub frontend: SvFrontend,
-    /// When `true`, Yosys's `setundef -anyseq` pass replaces every
-    /// undefined net with a fresh symbolic choice instead of pinning
-    /// it to zero. Preserves CWE-1245-class bug-bearing semantics
-    /// (the unmatched-case path admits any value) at the cost of
-    /// introducing `$anyseq` state cells — the bit-blast state-bit
-    /// count can grow substantially. **Default: `false`** (matches
-    /// historical `setundef -zero` behaviour; small state space; bug
-    /// silently transformed away). See the SOUNDNESS comment in
-    /// [`build_script`] for the trade-off.
-    ///
-    /// **Precedence**: when both `setundef_anyseq` and
-    /// [`Self::setundef_anyconst`] are `true`, `setundef_anyseq`
-    /// wins (it is the strictly more permissive policy).
-    pub setundef_anyseq: bool,
-    /// R-Y1 (§Phase 8) — When `true`, Yosys's `setundef -anyconst`
-    /// pass replaces every undefined net with a single nondeterministic
-    /// constant input (NOT a per-cycle state cell). The solver chooses
-    /// any concrete value at init; the value is then fixed for the
-    /// entire run. Strictly between `-zero` (deterministic; masks
-    /// bugs) and `-anyseq` (per-cycle havoc; state-space explosion):
-    /// adds `|undef_bits|` constant *inputs* without inflating the
-    /// per-cycle state count.
-    ///
-    /// **The intermediate the Caliptra CWE-1245 fixture has been
-    /// waiting for.** Under `-zero` the bug encodings `{5, 6, 7}` of
-    /// `boot_fsm_ns` are unreachable from the deterministic 0-init;
-    /// under `-anyseq` they appear but the state-bit count exceeds
-    /// `MAX_STATE_BITS = 20`. Under `-anyconst` the solver picks an
-    /// init in `{0..7}` and the run proceeds with that init held
-    /// constant; the bug-bearing encodings become reachable without
-    /// per-cycle havoc inflation.
-    ///
-    /// **Default: `false`** (preserves the historical `-zero`
-    /// behaviour; existing fixtures' verdicts unchanged). Opt in
-    /// via the API field or the CLI flag once R.0a / R.0b expose
-    /// it.
-    ///
-    /// **Precedence**: when both this and `setundef_anyseq` are
-    /// `true`, `setundef_anyseq` wins (strictly more permissive).
-    pub setundef_anyconst: bool,
     /// R-Y2 (§Phase 8 §8.1) — Per-signal init-policy overrides:
     /// `(signal_name, InitPolicy)` pairs. The Yosys script-builder
     /// emits `setattr -set <attr> <val> w:<signal>` for each entry
     /// between `hierarchy` and `proc`, giving surgical control over
-    /// individual signals. **Per-signal overrides take precedence
-    /// over the global `setundef_*` flags for the signals listed**
-    /// — e.g. set `setundef_anyconst = false` globally but list
-    /// `("boot_fsm_ns", InitPolicy::Anyconst)` in this vector to
-    /// apply anyconst only to that one signal (the Caliptra fixture
-    /// pattern; closes §Phase 8 §8.2's load-bearing fix).
+    /// individual signals: list `("boot_fsm_ns", InitPolicy::Anyconst)`
+    /// in this vector to apply anyconst to that one signal (the
+    /// Caliptra fixture pattern; closes §Phase 8 §8.2's load-bearing fix).
     ///
-    /// **Default**: empty vec (no overrides; global policy applies
-    /// to all signals). Populated by `crates/mununu-cli/src/loader.rs`
+    /// **Default**: empty vec (no overrides). Populated by `crates/mununu-cli/src/loader.rs`
     /// from the sidecar's `SvAnnotation::init_policy_overrides()` —
     /// see that helper for the deterministic ordering.
     pub init_policy_overrides: InitPolicyOverrides,
@@ -267,12 +223,16 @@ pub struct YosysOptions {
     pub cutpoint_signals: Vec<String>,
     /// When `true`, a design whose flops sit in more than one clock domain (distinct clock nets,
     /// or both edges of one net) is lifted anyway, every domain stepping on the one implicit
-    /// clock of the BTOR2 model. **SOUNDNESS — an UNDER-approximation of the interleavings:**
-    /// the domains only ever tick together, so a crossing defect that needs one domain to tick
-    /// while the other does not (a lost pulse, an incoherent multi-bit bus) is invisible and a
-    /// HOLDS does not transfer. Roadmap B2: it also lets through a design whose one domain is a
+    /// clock of the BTOR2 model. **SOUNDNESS:** the domains only ever tick together, so a
+    /// crossing defect that needs one domain to tick while the other does not (a lost pulse, an
+    /// incoherent multi-bit bus) is invisible and a HOLDS does not transfer. For several input
+    /// clocks or a gated clock that is an under-approximation of the interleavings and a
+    /// VIOLATED transfers; for a divided clock, a constant, a clock with no driver in the lifted
+    /// design or both edges of one clock, lockstep is not a run of the design and neither verdict
+    /// transfers (mununu#1202; `MergedClockShape` words the report's caveat by the shape).
+    /// Roadmap B2: it also lets through a design whose one domain is a
     /// DERIVED clock (gated, divided, muxed — [`ClockDomain::derived_from`]), which the model then
-    /// ticks on every step; for a divided clock neither verdict transfers. Default `false`: such a
+    /// ticks on every step. Default `false`: such a
     /// design is refused at lift time ([`clock_domains_with_hierarchy`]). It also lets through a clock the
     /// lifted design holds no driver for (mununu#1148, mununu#1180).
     ///
@@ -352,7 +312,7 @@ const PORT_NET_TYPE_KEYWORDS: &[&str] = &[
 /// SCOPE: **ports only.** INTERNAL net-type declarations are left untouched:
 /// their pull (`tri0` reads 0 undriven) and wired-resolution (`wand`/`wor`)
 /// semantics DO affect the modeled behaviour, and stripping them soundly depends
-/// on the `setundef` polarity (default `-zero` matches `tri0` but not `tri1`) —
+/// on how an undriven net is read (`0` matches `tri0` but not `tri1`) —
 /// a separate, gated follow-up. Port stripping needs no such gate because a port
 /// net type is invisible to isolated single-module verification.
 ///
@@ -925,8 +885,6 @@ fn plan_lift(content: &str, yopts: &YosysOptions, dir: &Path) -> Result<LiftPlan
         yopts.top.as_deref(),
         Path::new(STAGED_BTOR),
         Path::new(STAGED_HIER_JSON),
-        yopts.setundef_anyseq,
-        yopts.setundef_anyconst,
         &yopts.init_policy_overrides,
         &yopts.cutpoint_signals,
     );
@@ -1065,13 +1023,9 @@ fn run_lift_script(
     // same helper for the per-module path all along.
     let outcome = match crate::adapter::lift_timeout() {
         Some(t) => crate::adapter::run_with_timeout(&mut yosys_cmd, None, t),
-        None => yosys_cmd.output().map(|o| {
-            Some((
-                o.status,
-                String::from_utf8_lossy(&o.stdout).into_owned(),
-                String::from_utf8_lossy(&o.stderr).into_owned(),
-            ))
-        }),
+        // mununu#1196 — with the wall turned off the tool is still waited on through the
+        // helper: no deadline, and a cancelled run ends it.
+        None => crate::adapter::run_to_end(&mut yosys_cmd).map(Some),
     }
     .map_err(|e| AdapterError {
         kind: AdapterErrorKind::ParseError,
@@ -1319,7 +1273,7 @@ fn merge_opt_in_remedy(opt_in: MergeOptIn, accepts: &str, report: &str) -> Strin
     };
     format!(
         "{here}`--merge-clock-domains` on `sv verify-auto` / `sv verify-liveness` / \
-         `sv verify-liveness-all` / `sv verify-recoverability` / `sv check-fsm` / `sv lint` / \
+         `sv verify-recoverability` / `sv cegar` / `sv check-fsm` / `sv lint` / \
          `sv mutate` (API `lift.merge_clock_domains`) accepts {accepts} explicitly, and the \
          report then {report}."
     )
@@ -1458,7 +1412,7 @@ fn free_source_wording(d: &ClockDomain) -> (String, &'static str, &'static str) 
         ),
         ClockRoot::Cut => (
             "a cut net (the output of a declared or empty black box, or a cut point: \
-             `--cutpoint` on the `sv` verbs)"
+             `--cutpoint` on the `sv` verbs that take it)"
                 .to_string(),
             FREE,
             "provide the black box's source, or remove the cut point from the clock net",
@@ -1674,15 +1628,12 @@ pub fn translate_sv(
     Ok(out)
 }
 
-/// Run the flattened Yosys script and return *just*
-/// the design's BTOR2 text. This is the SV-direct CEGAR one-call
-/// frontend: `mununu sv cegar` and `POST /api/v1/sv/cegar` lift SV to a
-/// single flattened BTOR2 here, then hand it to `cegar_refine_loop` (the
-/// predicate-cube lift operates on one transition system, so the
-/// flattened single-BTOR2 shape — not the per-module split — is the
-/// right input for the cube). Thin wrapper over [`run_sv_flatten_btor2`];
-/// for multi-module *composition* (not single-system CEGAR) use
-/// [`translate_sv_per_module`] instead.
+/// Run the flattened Yosys script and return *just* the design's BTOR2 text: one flattened
+/// transition system, not the per-module split. `verify project` lifts a SystemVerilog source
+/// for the predicate cube with it. `sv cegar` and `POST /api/v1/sv/cegar` lift with
+/// [`sv_to_btor2_with_blackboxes`], which also returns what the lift did. Thin wrapper over
+/// [`run_sv_flatten_btor2`]; for multi-module *composition* use [`translate_sv_per_module`]
+/// instead.
 ///
 /// mununu#1181 — this entry returns the model and nothing about the lift, so it cannot say that
 /// clock domains were merged: it refuses [`YosysOptions::merge_clock_domains`]. A verb that
@@ -2843,8 +2794,6 @@ fn translate_sv_per_module_impl(
             &sources,
             module_name,
             Path::new(&btor_name),
-            yopts.setundef_anyseq,
-            yopts.setundef_anyconst,
             &yopts.init_policy_overrides,
             &yopts.params,
         );
@@ -3192,14 +3141,11 @@ fn build_per_module_script(
     sources: &[PathBuf],
     module: &str,
     btor_out: &Path,
-    setundef_anyseq: bool,
-    setundef_anyconst: bool,
     init_policy_overrides: &InitPolicyOverrides,
     params: &[(String, String)],
 ) -> String {
     // Parameter overrides apply to this submodule's own top (`module`) at read time (`-G`).
     let read = read_slang_cmd(sources, Some(module), params, &[]);
-    let setundef_pass = select_setundef_pass(setundef_anyseq, setundef_anyconst);
     let per_signal = emit_init_policy_setattrs(init_policy_overrides);
     format!(
         // `memory_collect` normalizes memory read/write accesses into `$mem` cells
@@ -3209,36 +3155,37 @@ fn build_per_module_script(
         // explosion). Unlike `memory`/`memory -nomap`, it runs NO internal `opt_clean`,
         // so it does not drop dead registers (which would change memory-free lifts).
         // No-op when the design has no memories.
-        "{read}; hierarchy -check -top {module}; {per_signal}proc; write_json {}; memory_collect; flatten; {}; async2sync; chformal -lower; dffunmap; {setundef_pass}; write_btor {}",
+        "{read}; hierarchy -check -top {module}; {per_signal}proc; write_json {}; memory_collect; flatten; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
         yosys_path_arg(Path::new(&module_hier_json_name(module))),
         clock_snapshot_passes(Path::new(&module_clocks_json_name(module))),
         yosys_path_arg(btor_out)
     )
 }
 
-/// R-Y1 (§Phase 8) — Three-way precedence for the Yosys `setundef`
-/// pass selection. `anyseq` wins over `anyconst` (strictly more
-/// permissive); `anyconst` wins over the default `zero`.
+/// The prefix of the name the lift gives each state that stands for an `x` constant of the
+/// design ([`READ_X_AS_FREE`]). A net of the design with such a name would be counted as one;
+/// yosys numbers past a name already taken, so the model is the same either way.
+pub(crate) const X_STATE_PREFIX: &str = "mununu_x_";
+
+/// mununu#1216 — how the lift reads an `x` constant left in the design after `proc` (an
+/// assigned `'x`, a `default: … = 'x` branch, a reset value of `'x`): as ANY value, a fresh one
+/// at every step. `setundef -anyseq` puts an `$anyseq` cell in its place, which `write_btor`
+/// writes as a `state` with no `next` and no `init`; every engine reads that as a free value at
+/// each step (`parser::nextless_states_as_inputs`, `parser::nextless_states_free`).
 ///
-/// Trade-off table per §Phase 8 §8.1:
+/// SOUNDNESS: the language leaves the value open, and a synthesis tool may pick a different one
+/// at each use, so "any value at every step" is every run of every implementation: an
+/// OVER-approximation of the one that is built. `setundef -zero`, the reading until #1216, was
+/// one implementation among them with nothing said: a property that fails for another value was
+/// reported as holding. There is no option for a narrower reading; a design that means a value
+/// assigns it, and an environment that pins one says so with an `assume`.
 ///
-/// ```text
-///                  | extra state cells       | bug-bearing semantics
-/// -----------------+-------------------------+--------------------------
-/// `setundef -zero` | 0                       | NO (silently masks CWE-1245-class)
-/// `-anyconst`      | 0 (constant inputs)     | YES (init nondeterminism)
-/// `-anyseq`        | N per cycle per undef   | YES (per-cycle nondeterminism)
-/// ```
-///
-/// **Default**: `-zero` (preserves historical behaviour; existing
-/// fixtures' verdicts unchanged).
-fn select_setundef_pass(anyseq: bool, anyconst: bool) -> &'static str {
-    match (anyseq, anyconst) {
-        (true, _) => "setundef -anyseq",
-        (false, true) => "setundef -anyconst",
-        (false, false) => "setundef -zero",
-    }
-}
+/// The cells already free before the pass (a `--cutpoint`, a black box's outputs) are marked
+/// first, so the `rename` names only the ones the pass adds: [`X_STATE_PREFIX`] and a number.
+/// The names are how the report counts them (`lift_decisions::x_constants`): they are in the
+/// BTOR2 itself, so a lift read from the cache says the same.
+const READ_X_AS_FREE: &str = "setattr -set mununu_free_before_x 1 t:$anyseq; setundef -anyseq; \
+     rename -enumerate -pattern mununu_x_% t:$anyseq a:mununu_free_before_x %d";
 
 /// Spawn Yosys with the given script. Captures stdout/stderr — and the `error` lines of the
 /// full log kept at `log` (`-l`; `-q` keeps sv-elab's diagnostics off the console) — into the
@@ -3951,7 +3898,8 @@ fn absolute_include_dir(p: &Path) -> Result<PathBuf, AdapterError> {
         kind: AdapterErrorKind::ParseError,
         message: format!(
             "adapter/yosys: the include directory `{}` is relative and the working directory \
-             cannot be read ({e}); give `--include-dir` an absolute path on the `sv` verbs",
+             cannot be read ({e}); give `--include-dir` an absolute path on the `sv` verbs \
+             that take it",
             p.display()
         ),
         location: None,
@@ -4110,13 +4058,9 @@ fn run_sv2v(
     // mununu#504 — bounded; see the note on the main yosys lift.
     let outcome = match crate::adapter::lift_timeout() {
         Some(t) => crate::adapter::run_with_timeout(&mut cmd, None, t),
-        None => cmd.output().map(|o| {
-            Some((
-                o.status,
-                String::from_utf8_lossy(&o.stdout).into_owned(),
-                String::from_utf8_lossy(&o.stderr).into_owned(),
-            ))
-        }),
+        // mununu#1196 — with the wall turned off the tool is still waited on through the
+        // helper: no deadline, and a cancelled run ends it.
+        None => crate::adapter::run_to_end(&mut cmd).map(Some),
     }
     .map_err(|e| AdapterError {
         kind: AdapterErrorKind::ParseError,
@@ -4220,8 +4164,8 @@ fn tool_version(bin: &Path, flag: &str, label: &str) -> Result<String, AdapterEr
 //     SVA is present in the design.
 //  8. `dffunmap` — unmap SDFF (synchronous-reset) cells to plain DFF +
 //     explicit reset logic (write_btor only accepts plain DFF).
-//  9. `setundef -zero` — replace any remaining X / undef bits with 0
-//     (deterministic; bit-blaster does not model X-prop).
+//  9. `setundef -anyseq` — replace any remaining X / undef bits with a value
+//     that is free at every step, and name what was added ([`READ_X_AS_FREE`]).
 // 10. `write_btor` — emit the BTOR2.
 
 /// R-Y2 (§Phase 8 §8.1) — Per-signal init-policy override list.
@@ -4397,7 +4341,7 @@ pub(crate) fn validate_lift_inputs(yopts: &YosysOptions) -> Result<(), AdapterEr
                 "the include directory",
                 "",
                 "a directory path",
-                "check the path given to `--include-dir` on the `sv` verbs",
+                "check the path given to `--include-dir` on the `sv` verbs that take it",
             ));
         }
         let abs = absolute_include_dir(dir)?;
@@ -4412,7 +4356,8 @@ pub(crate) fn validate_lift_inputs(yopts: &YosysOptions) -> Result<(), AdapterEr
                 &text,
                 "a path without whitespace, quotes or `;` on this platform (slang takes it as \
                  one unquoted token and the lift stages no link here)",
-                "move or rename the directory given to `--include-dir` on the `sv` verbs",
+                "move or rename the directory given to `--include-dir` on the `sv` verbs that \
+                 take it",
             ));
         }
     }
@@ -4575,7 +4520,7 @@ fn build_clock_scan_script(
     // the pipeline succeed even when the blackbox body is empty — the
     // blackbox's outputs become uncontrollable free signals, exactly
     // the chaotic-stub semantics Document A §2 prescribes.
-    //
+    // How an `x` constant is read: [`READ_X_AS_FREE`], in the tail [`build_script`] adds.
     // `memory_collect` (see the single-module lift above): normalize memory ports
     // for BTOR2 array emission, no opt_clean / map-to-flops. No-op when memory-free.
     // The explicit control-slice cut points splice in just before `cutpoint -blackbox`
@@ -4593,7 +4538,7 @@ fn build_clock_scan_script(
 }
 
 // The lift-script builder threads each independent Yosys-pass knob (top, output
-// paths, the two setundef flags, per-signal init overrides, and now the cut points)
+// paths, per-signal init overrides, and the cut points)
 // as its own argument; bundling them into a struct would not improve clarity here.
 #[allow(clippy::too_many_arguments)]
 fn build_script(
@@ -4602,8 +4547,6 @@ fn build_script(
     top: Option<&str>,
     btor_out: &Path,
     hier_json_out: &Path,
-    setundef_anyseq: bool,
-    setundef_anyconst: bool,
     init_policy_overrides: &InitPolicyOverrides,
     cutpoint_signals: &[String],
 ) -> String {
@@ -4618,46 +4561,9 @@ fn build_script(
         init_policy_overrides,
         cutpoint_signals,
     );
-    // SOUNDNESS — `setundef` three-way trade-off (R-Y1, §Phase 8 §8.1):
-    //
-    // `setundef` decides how Yosys treats nets that have no assigned
-    // value on some path (an `always_comb` case statement with no
-    // `default:` arm; an `unique casez` with unmatched encodings).
-    //
-    // - `-zero` (default) pins them to 0. Deterministic; state space
-    //   stays small; **silently de-bugs CWE-1245-class defects**
-    //   because the unmatched-case path becomes a deterministic
-    //   transition to 0 instead of an admissible-any-value sink.
-    //
-    // - `-anyconst` introduces one nondeterministic *constant input*
-    //   per undef bit (NOT per-cycle state cells). Solver picks any
-    //   concrete value at init; value is then fixed for the run.
-    //   Preserves CWE-1245-class bug-bearing semantics at zero
-    //   extra state-cell cost — for a 3-bit FSM register this is 3
-    //   constant inputs ≡ 8 init choices, vs `-anyseq`'s 2^56
-    //   inflation on the Caliptra fixture. This is **the
-    //   intermediate the Caliptra CWE-1245 fixture has been
-    //   waiting for.** Opt in via `YosysOptions::setundef_anyconst`.
-    //
-    // - `-anyseq` makes them free symbolic choices each cycle.
-    //   Preserves the bug-bearing semantics, but introduces fresh
-    //   `$anyseq` state cells at each undefined point — the
-    //   state-bit count explodes (≈ 56 bits on the Caliptra fixture
-    //   vs ≈ 19 bits under `-zero`). For designs near the
-    //   `MAX_STATE_BITS` cap, `-anyseq` pushes the design *over*
-    //   the cap and the bit-blaster refuses it. Opt in via
-    //   `YosysOptions::setundef_anyseq`.
-    //
-    // Precedence when multiple flags are set: `-anyseq` wins over
-    // `-anyconst` (strictly more permissive); `-anyconst` wins over
-    // the default `-zero`. mununu defaults to `-zero` (small state
-    // space; CWE-1245 hidden unless re-instated). The Phase A.4
-    // step 4.6 + §Phase 8 §8.2 documented this trade-off explicitly.
-    // Per-signal granularity (anyconst only on selected registers)
-    // is R-Y2 (§Phase 8 §8.1), shipping post-R-Y1.
-    let setundef_pass = select_setundef_pass(setundef_anyseq, setundef_anyconst);
+    // How an `x` constant is read: [`READ_X_AS_FREE`] (mununu#1216).
     format!(
-        "{scan}; async2sync; chformal -lower; dffunmap; {setundef_pass}; write_btor {}",
+        "{scan}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
         yosys_path_arg(btor_out)
     )
 }
@@ -5030,8 +4936,6 @@ mod tests {
             top,
             Path::new("/tmp/out.btor"),
             Path::new("/tmp/hier.json"),
-            false,
-            false,
             &overrides,
             cuts,
         )
@@ -5081,8 +4985,6 @@ mod tests {
             top,
             Path::new("/tmp/out.btor"),
             Path::new("/tmp/hier.json"),
-            false,
-            false,
             &overrides,
             &[],
         )
@@ -5094,13 +4996,13 @@ mod tests {
     fn backend_loop_error_retries_with_opt_clean_before_write_btor_only() {
         let script = "read_slang --top t a.sv; hierarchy -top t; proc; write_json h.json; \
                       cutpoint -blackbox; memory_collect; flatten; async2sync; chformal -lower; \
-                      dffunmap; setundef -zero; write_btor d.btor";
+                      dffunmap; setundef -anyseq; write_btor d.btor";
         let loop_err =
             "ERROR: Found topological loop while processing cell $6638. Active cells:\n    $6602\n";
         let retried = backend_loop_retry_script(script, loop_err).expect("the loop error retries");
         assert!(
             retried.ends_with(&format!(
-                "; setundef -zero; {KEEP_NAMED_NETS}; opt_clean; write_btor d.btor"
+                "; setundef -anyseq; {KEEP_NAMED_NETS}; opt_clean; write_btor d.btor"
             )),
             "{retried}"
         );
@@ -5954,8 +5856,8 @@ endmodule
     /// mununu#1181 — a clock refusal names the opt-in in the terms of the surface that reads it
     /// (failure-paths rule 5). Every refused shape, on both kinds of entry: behind a verb that
     /// takes the flag the last sentence names the flag, the verbs it is on and its API field;
-    /// behind an entry that returns the model alone (`sv discover`, `sv cegar` on the command
-    /// line, `/translate`, `verify project`, `context import`), which has no such flag, it says
+    /// behind an entry that returns the model alone (`sv discover`, `/translate`,
+    /// `verify project`, `context import`), which has no such flag, it says
     /// first that this operation has none, and nothing else differs. Which verbs the sentence
     /// names is checked against the verbs' definitions by the policy tests
     /// `every_flag_a_message_names_is_on_the_verb_that_produced_it` (each one takes the flag)
@@ -7226,69 +7128,44 @@ endmodule
         assert!(vals.contains(&"F"), "valid=F in some state");
     }
 
-    // ----- R-Y1 (§Phase 8): setundef 3-way precedence ----------------
+    // ----- mununu#1216: an `x` constant is read as free at every step -----
 
+    /// Both script builders (the flattened lift and the per-module one) read an `x` constant
+    /// the same way: no `-zero`, no `-anyconst`, and the states the pass adds are named after
+    /// the ones already free were marked.
     #[test]
-    fn select_setundef_pass_defaults_to_zero() {
-        assert_eq!(select_setundef_pass(false, false), "setundef -zero");
-    }
-
-    #[test]
-    fn select_setundef_pass_anyconst_wins_over_zero() {
-        assert_eq!(select_setundef_pass(false, true), "setundef -anyconst");
-    }
-
-    #[test]
-    fn select_setundef_pass_anyseq_wins_over_anyconst() {
-        // Precedence: anyseq is strictly more permissive than anyconst.
-        // When both flags are set, anyseq must win so the caller gets
-        // the most-bug-bearing semantics (zero false-negatives at the
-        // cost of state-space).
-        assert_eq!(select_setundef_pass(true, true), "setundef -anyseq");
-    }
-
-    #[test]
-    fn select_setundef_pass_anyseq_wins_when_alone() {
-        assert_eq!(select_setundef_pass(true, false), "setundef -anyseq");
-    }
-
-    #[test]
-    fn yosys_options_default_has_setundef_anyconst_false() {
-        // R-Y1 strict additivity: the new field must default to false
-        // so existing fixtures' verdicts are unchanged.
-        let opts = YosysOptions::default();
-        assert!(!opts.setundef_anyconst);
-        assert!(!opts.setundef_anyseq);
-    }
-
-    #[test]
-    fn build_per_module_script_emits_anyconst_when_flagged() {
+    fn x1216_both_lift_scripts_read_an_x_constant_as_free_and_name_it() {
         use std::path::PathBuf;
-        let sources = vec![PathBuf::from("/tmp/foo.sv")];
-        let btor = PathBuf::from("/tmp/out.btor");
         let no_overrides: InitPolicyOverrides = Vec::new();
-
-        let zero_script =
-            build_per_module_script(&sources, "top", &btor, false, false, &no_overrides, &[]);
-        assert!(zero_script.contains("setundef -zero"));
-        assert!(!zero_script.contains("setundef -anyconst"));
-        assert!(!zero_script.contains("setundef -anyseq"));
-
-        let anyconst_script =
-            build_per_module_script(&sources, "top", &btor, false, true, &no_overrides, &[]);
-        assert!(anyconst_script.contains("setundef -anyconst"));
-        assert!(!anyconst_script.contains("setundef -zero"));
-
-        let anyseq_script =
-            build_per_module_script(&sources, "top", &btor, true, false, &no_overrides, &[]);
-        assert!(anyseq_script.contains("setundef -anyseq"));
-        assert!(!anyseq_script.contains("setundef -anyconst"));
-
-        // Precedence: both flags set → anyseq wins
-        let both_script =
-            build_per_module_script(&sources, "top", &btor, true, true, &no_overrides, &[]);
-        assert!(both_script.contains("setundef -anyseq"));
-        assert!(!both_script.contains("setundef -anyconst"));
+        let per_module = build_per_module_script(
+            &[PathBuf::from("foo.sv")],
+            "top",
+            Path::new("out.btor"),
+            &no_overrides,
+            &[],
+        );
+        let flattened = build_script(
+            &["read_slang foo.sv".to_string()],
+            "",
+            Some("top"),
+            Path::new("out.btor"),
+            Path::new("hier.json"),
+            &no_overrides,
+            &[],
+        );
+        for script in [per_module, flattened] {
+            assert!(!script.contains("setundef -zero"), "{script}");
+            assert!(!script.contains("setundef -anyconst"), "{script}");
+            let mark = script
+                .find("setattr -set mununu_free_before_x 1 t:$anyseq")
+                .unwrap_or_else(|| panic!("the cells already free are marked: {script}"));
+            let pass = script.find("setundef -anyseq").expect("the pass");
+            let name = script
+                .find(&format!("rename -enumerate -pattern {X_STATE_PREFIX}%"))
+                .unwrap_or_else(|| panic!("the added cells are named: {script}"));
+            let write = script.find("write_btor").expect("the backend");
+            assert!(mark < pass && pass < name && name < write, "{script}");
+        }
     }
 
     // ---- R-Y2 (§Phase 8 §8.1): per-signal init policy ----
@@ -7329,16 +7206,11 @@ endmodule
         let btor = PathBuf::from("/tmp/out.btor");
         let overrides: InitPolicyOverrides =
             vec![("boot_fsm_ns".to_string(), InitPolicy::Anyconst)];
-        // Global policy stays default (-zero); per-signal anyconst
-        // applies only to boot_fsm_ns.
-        let script = build_per_module_script(&sources, "top", &btor, false, false, &overrides, &[]);
+        // Per-signal anyconst applies only to boot_fsm_ns.
+        let script = build_per_module_script(&sources, "top", &btor, &overrides, &[]);
         assert!(
             script.contains("setattr -set anyconst 1 w:boot_fsm_ns"),
             "per-signal setattr missing from script: {script}"
-        );
-        assert!(
-            script.contains("setundef -zero"),
-            "global -zero policy should still apply: {script}"
         );
         // Per-signal setattr comes between hierarchy and proc.
         let hier_pos = script.find("hierarchy").expect("hierarchy command present");
@@ -7898,12 +7770,12 @@ endmodule
             per_module_output_dir(Path::new("a\"b")).expect("a quote"),
             cwd.join("a\"b")
         );
+        // mununu#1191 — the script names its outputs relative to the staging directory yosys
+        // runs in; the output directory is written to afterwards, by a copy.
         let script = build_per_module_script(
             &[PathBuf::from("work.sv")],
             "m",
             Path::new(&module_btor_name("m")),
-            false,
-            false,
             &Default::default(),
             &[],
         );
@@ -7932,8 +7804,6 @@ endmodule
             Some("m"),
             Path::new("design.btor"),
             Path::new("hier.json"),
-            false,
-            false,
             &none,
             &[],
         );
@@ -7944,8 +7814,8 @@ endmodule
                  work.sv; hierarchy -top m; proc; write_json hier.json; delete \
                  =A:{MISSING_MODULE_ATTR}; cutpoint -blackbox; memory_collect; flatten; design \
                  -save mununu_pre_clocks; {KEEP_NAMED_NETS}; opt_clean; write_json clocks.json; \
-                 design -load mununu_pre_clocks; async2sync; chformal -lower; dffunmap; setundef \
-                 -zero; write_btor design.btor"
+                 design -load mununu_pre_clocks; async2sync; chformal -lower; dffunmap; \
+                 {READ_X_AS_FREE}; write_btor design.btor"
             )
         );
         let scan = build_clock_scan_script(
@@ -7965,15 +7835,15 @@ endmodule
             .expect("the flattened script starts with the scan script");
         assert_eq!(
             tail,
-            "; async2sync; chformal -lower; dffunmap; setundef -zero; write_btor design.btor"
+            format!(
+                "; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor design.btor"
+            )
         );
 
         let per_module = build_per_module_script(
             &[PathBuf::from("work.sv")],
             "m",
             Path::new("m.btor2"),
-            false,
-            false,
             &none,
             &[],
         );
@@ -8565,8 +8435,6 @@ endmodule
             &[PathBuf::from("work.sv")],
             "m",
             Path::new("/out dir/m.btor2"),
-            false,
-            false,
             &Default::default(),
             &[],
         );
@@ -9468,6 +9336,9 @@ mod lift_cache_tests {
         )
         .expect("write fake yosys");
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // The fake has no probe of its own: run with `-V` it finds no script, fails to write
+        // its output and exits; only whether the kernel ran it matters here.
+        crate::adapter::stand_in_script::wait_out_a_busy_script(&fake, "-V");
         fake
     }
 

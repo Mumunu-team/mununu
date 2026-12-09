@@ -159,7 +159,7 @@ proc; flatten;
 async2sync;          # NOT clk2fflogic — preserves the synchronous structure
 chformal -lower;     # SVA → bad / constraint / fair / justice
 dffunmap;
-setundef -zero;      # X → 0; bit-blaster does not model X-prop
+setundef -anyseq;    # an `x` constant → any value, a fresh one at every step (named mununu_x_<n>)
 write_btor design.btor
 ```
 
@@ -202,7 +202,7 @@ mununu context eval design.btor --adapter btor2 --formula safety_bad_0 --automat
 - **Bit-blasting is exact** for the operators marked `is_blastable()` in [`btor2::ast::Op`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/btor2/ast.rs).
 - **Implicit clock is sound for single-clock designs.** The SV lift counts the clock domains of the flattened netlist — every distinct (clock net, edge) a flop or memory port fires on ([`clock_domains_with_hierarchy`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/yosys/mod.rs)) — and refuses a design with more than one, naming them (mununu#758; before that only clock-shaped input *names* were refused, so `clk_src` / `clk_dst` lifted silently as one clock). `--merge-clock-domains` (API `merge_clock_domains`) lifts it anyway as an explicit under-approximation: every verb's report then carries the `clock-domains-merged` soundness caveat (in `notes` on `sv verify-auto`, in `lift_notes` on the other `sv` verbs and routes, mununu#1181) and a HOLDS does not transfer to the design.
 - **`async2sync` preserves synchronous structure** for both register cells and `chformal`-lowered assertions.
-- **`setundef -zero`** in the Yosys script makes X / undef bits deterministic; X-aware verification is out of mununu's roadmap scope.
+- **An `x` constant is any value at every step** (`setundef -anyseq`, mununu#1216): an `'x` the design assigns, in a `default:` branch or as a reset value, is a free value in the model, and every `sv` verb's report says so in an `x-read-as-free` note. Until 0.5.12 it was read as 0 with nothing said. See [verifying RTL](../docs/verifying-rtl.md).
 - **Verific check:** the driver refuses to use a Yosys binary built with the commercial Verific frontend (license-incompatible).
 
 See the in-repo `examples/btor2/README.md` for a concrete corpus walkthrough (`safety_demo`, `traffic_light`, `bounded_counter_with_assume`, `fair_arbiter`, `handshake_protocol`).

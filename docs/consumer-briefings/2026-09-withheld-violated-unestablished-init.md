@@ -1,5 +1,7 @@
 # Consumer briefing — 2026-09 a VIOLATED that rested on an unestablished initial value is now withheld
 
+> Superseded (2026-12): the withholding described here is retired; a `violated` from a free start value is reported with a note. See [the free-start-values briefing](2026-12-free-start-values-reported-not-withheld.md).
+
 > **Audience:** monono first — this came out of your [#577](https://github.com/Mumunu-team/mununu/issues/577) and it changes how you should read verdicts you already have. Also ROSF, and anyone verifying a design with an **asynchronous** reset.
 >
 > **Related:** contains [mununu#577](https://github.com/Mumunu-team/mununu/issues/577); does **not** close it. The cause is [mununu#578](https://github.com/Mumunu-team/mununu/issues/578); the missing self-check is [mununu#579](https://github.com/Mumunu-team/mununu/issues/579).

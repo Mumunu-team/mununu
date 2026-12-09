@@ -295,8 +295,8 @@ unlock paths.
 - [`crates/mununu-core/src/adapter/sidecar/predicate_image/`](../../crates/mununu-core/src/adapter/sidecar/predicate_image/) — new module (~700 LOC)
 - [`crates/mununu-core/tests/predicate_image_recall.rs`](../../crates/mununu-core/tests/predicate_image_recall.rs) — recall harness
 - [`crates/mununu-cli/src/main.rs`](../../crates/mununu-cli/src/main.rs) — `mununu btor2 discover` subcommand
-- [`crates/mununu-core/src/adapter/yosys/mod.rs`](../../crates/mununu-core/src/adapter/yosys/mod.rs) — `YosysOptions::setundef_anyseq` opt-in
-- [`crates/mununu-cli/src/loader.rs`](../../crates/mununu-cli/src/loader.rs) — `MUNUNU_YOSYS_SETUNDEF_ANYSEQ` env-var
+- [`crates/mununu-core/src/adapter/yosys/mod.rs`](../../crates/mununu-core/src/adapter/yosys/mod.rs) — `READ_X_AS_FREE` (the opt-in `YosysOptions::setundef_anyseq` of this entry was removed 2026-12, mununu#1216: `-anyseq` is the lift's only reading)
+- [`crates/mununu-cli/src/loader.rs`](../../crates/mununu-cli/src/loader.rs) — the model loader (the `MUNUNU_YOSYS_SETUNDEF_ANYSEQ` variable of this entry was removed with it)
 - [`crates/mununu-core/Cargo.toml`](../../crates/mununu-core/Cargo.toml) + [`crates/mununu-cli/Cargo.toml`](../../crates/mununu-cli/Cargo.toml) — Z3 mandatory
 - [`examples/verify/bench_predicate_image_a4/`](../../examples/verify/bench_predicate_image_a4/) — 10-fixture benchmark
 
@@ -443,7 +443,7 @@ without modifying that file.
 **Recommended engineering work to unlock pipeline D for modern RTL.**
 
 - Add an `sv2v`-based preprocessing stage to the sv-yosys driver
-  ([`crates/mununu-core/src/adapter/yosys/mod.rs:3676`](../../crates/mununu-core/src/adapter/yosys/mod.rs#L4102)). Source: [`zachjs/sv2v`](https://github.com/zachjs/sv2v) is the de-facto open-source preprocessor for this layer; integrates as a stdin/stdout filter.
+  ([`crates/mununu-core/src/adapter/yosys/mod.rs:3676`](../../crates/mununu-core/src/adapter/yosys/mod.rs#L3863)). Source: [`zachjs/sv2v`](https://github.com/zachjs/sv2v) is the de-facto open-source preprocessor for this layer; integrates as a stdin/stdout filter.
 - Tracking issue and scoping: outside this plan's READY-pipelines-only constraint.
 
 **Reproduction.**

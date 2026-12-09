@@ -295,8 +295,6 @@ pub fn run_fingerprint(
         params,
         primary_source_path,
         frontend,
-        setundef_anyseq,
-        setundef_anyconst,
         init_policy_overrides,
         per_module_btor,
         // Where per-module BTOR2 files are written: an output location, not a verdict input.
@@ -313,7 +311,7 @@ pub fn run_fingerprint(
     let _ = writeln!(
         t,
         "include_dirs {extra_include_dirs:?} params {params:?} primary {primary_source_path:?} \
-         frontend {frontend:?} anyseq {setundef_anyseq} anyconst {setundef_anyconst} init \
+         frontend {frontend:?} init \
          {init_policy_overrides:?} per_module {per_module_btor} cutpoints {cutpoint_signals:?} \
          merge_clocks {merge_clock_domains}"
     );
