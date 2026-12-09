@@ -42,3 +42,5 @@ A lift cache (`MUNUNU_LIFT_CACHE_DIR`) needs no clearing: its key holds the lift
 - A per-signal initial-value policy from an annotation sidecar (`init_policy`) is still applied by the model loader and `verify` projects and named in no report: #1215, #1297.
 - The note says which named signals an `x` reaches, not the source line that assigns it.
 - An `x` in a declaration initializer (`logic q = 'x;`) was not measured.
+- A counterexample lists the design's inputs and registers at each step, not the value an `x` took.
+- Measured on one small design; how often an `x` reaches the lift on real designs, and what the added inputs cost there, was not measured.

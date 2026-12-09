@@ -429,29 +429,45 @@ pub(crate) fn x_constants(btor2: &str) -> Option<XConstants> {
             _ => {}
         }
     }
+    // The name of a node that reads another and has one: a named operator (yosys writes a net's
+    // name as `uext … 0 NAME` over its driver), a named register, a named output.
+    let name_of = |nid: Nid| -> Option<&String> {
+        match file.lookup(nid).map(|l| &l.node) {
+            Some(
+                Node::Op {
+                    symbol: Some(name), ..
+                }
+                | Node::State {
+                    symbol: Some(name), ..
+                }
+                | Node::Output {
+                    symbol: Some(name), ..
+                },
+            ) if !is_x_constant_name(name) => Some(name),
+            _ => None,
+        }
+    };
     let mut reaches = std::collections::BTreeSet::new();
     let mut seen: std::collections::HashSet<Nid> = xs.iter().map(|(nid, _)| *nid).collect();
     let mut stack: Vec<Nid> = xs.iter().map(|(nid, _)| *nid).collect();
     while let Some(nid) = stack.pop() {
-        for reader in readers.get(&nid).into_iter().flatten() {
-            if !seen.insert(*reader) {
-                continue;
-            }
-            match file.lookup(*reader).map(|l| &l.node) {
-                Some(
-                    Node::Op {
-                        symbol: Some(name), ..
-                    }
-                    | Node::State {
-                        symbol: Some(name), ..
-                    }
-                    | Node::Output {
-                        symbol: Some(name), ..
-                    },
-                ) if !is_x(&Some(name.clone())) => {
-                    reaches.insert(name.clone());
-                }
-                _ => stack.push(*reader),
+        let read_by = readers.get(&nid).map(Vec::as_slice).unwrap_or_default();
+        // The net's own names first (an alias, an output); a register it feeds is one step on,
+        // and is named only when the net itself has no name.
+        let (registers, nets): (Vec<Nid>, Vec<Nid>) = read_by
+            .iter()
+            .copied()
+            .filter(|r| name_of(*r).is_some())
+            .partition(|r| matches!(file.lookup(*r).map(|l| &l.node), Some(Node::State { .. })));
+        let named = if nets.is_empty() { registers } else { nets };
+        if !named.is_empty() {
+            // The net has a name here: that is where to look, and the walk stops.
+            reaches.extend(named.into_iter().filter_map(name_of).cloned());
+            continue;
+        }
+        for reader in read_by {
+            if seen.insert(*reader) {
+                stack.push(*reader);
             }
         }
     }
@@ -1049,6 +1065,11 @@ mod tests {
         let x = x_constants(model).expect("three `x` constants");
         assert_eq!((x.count, x.bits), (3, 12));
         assert_eq!(x.reaches, names(&["o", "q", "r"]));
+        // The walk stops where the net first has a name: `d` is named, so the register it
+        // feeds (`reg`) and what reads the register (`far`) are not listed.
+        let stops = "1 sort bitvec 1\n2 state 1 mununu_x_0\n3 input 1 a\n4 and 1 2 3\n\
+                     5 uext 1 4 0 d\n6 state 1 reg\n7 next 1 6 4\n8 output 6 far\n";
+        assert_eq!(x_constants(stops).expect("one").reaches, names(&["d"]));
         let none = "1 sort bitvec 1\n2 state 1 cut\n3 state 1 mununu_x_ray\n";
         assert_eq!(x_constants(none), None);
         assert_eq!(x_constants("not btor2"), None);

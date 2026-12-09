@@ -3748,21 +3748,10 @@ fn enumerate_and_blast(
     let nondet_init_nids =
         nondeterministic_init_cells(file, &state_meta, &symbols, &anyconst_symbols);
 
-    // SOUNDNESS (§Phase 8 §8.2 — Path 3 follow-up): warn when state
-    // cells silently default to zero. A cell without an `Init` line in
-    // the BTOR2 source AND without a sidecar `init_policy: anyconst`
-    // declaration is being deterministically pinned to zero by the
-    // legacy init path. This is sound iff Yosys ran with
-    // `setundef -zero` (the default) which explicitly zeroes undef
-    // bits. Under `setundef -anyseq/-anyconst` (R-Y1 global flag or
-    // R-Y2 per-signal attribute on a different cell) the cell's
-    // initial value is nondeterministic, and defaulting to zero hides
-    // a class of reset samples from the verdict.
-    //
-    // We cannot tell from BTOR2 alone which policy was used (Yosys
-    // does not annotate the `state` lines with provenance), so this
-    // warning is conservative: it fires whenever the situation
-    // exists, and the user decides whether their flow makes it safe.
+    // SOUNDNESS (mununu#1297, open): a cell with no `init` line and no sidecar
+    // `init_policy: anyconst` starts at 0 here, one start among those the design allows: an
+    // UNDER-approximation of the start states, so a HOLDS covers that start only. The warning
+    // says so and names the cells.
     let uncovered_uninit_signals: Vec<String> =
         uncovered_uninit_cells(file, &state_meta, &symbols, &anyconst_symbols);
     if !uncovered_uninit_signals.is_empty() {
@@ -3783,12 +3772,10 @@ fn enumerate_and_blast(
         warnings.push(AdapterWarning {
             kind: WarningKind::ApproximateTranslation,
             message: format!(
-                "{n} state cell(s) without explicit `Init` line default to zero: \
-                 {names}{suffix}. SOUND only if upstream Yosys ran with \
-                 `setundef -zero` (the default). Under `setundef -anyseq/-anyconst` \
-                 these cells' initial values are nondeterministic; declare them in \
-                 the sidecar with `init_policy: anyconst` so the lift enumerates their \
-                 admissible initial values.",
+                "{n} register(s) the design gives no start value start at 0 in this model: \
+                 {names}{suffix}. The design can start them at any value, so a result here \
+                 covers that one start only. To cover the others, declare each in the \
+                 sidecar with `init_policy: anyconst`.",
                 n = uncovered_uninit_signals.len(),
                 names = shown.join(", "),
                 suffix = suffix
@@ -9926,7 +9913,7 @@ mod tests {
         let soundness_warning = out
             .warnings
             .iter()
-            .find(|w| w.message.contains("default to zero"))
+            .find(|w| w.message.contains("start at 0 in this model"))
             .expect("expected SOUNDNESS warning for uninit cell");
         assert!(
             soundness_warning.message.contains("q"),
@@ -9969,7 +9956,7 @@ mod tests {
         assert!(
             !out.warnings
                 .iter()
-                .any(|w| w.message.contains("default to zero")),
+                .any(|w| w.message.contains("start at 0 in this model")),
             "no soundness warning expected when cell is covered by anyconst sidecar"
         );
     }
@@ -9989,7 +9976,7 @@ mod tests {
         assert!(
             !out.warnings
                 .iter()
-                .any(|w| w.message.contains("default to zero")),
+                .any(|w| w.message.contains("start at 0 in this model")),
             "no soundness warning when cell has explicit init"
         );
     }
