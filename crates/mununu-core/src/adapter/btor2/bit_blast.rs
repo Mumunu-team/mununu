@@ -3426,9 +3426,12 @@ fn enumerate_and_blast(
                 .cloned()
                 .unwrap_or_else(|| format!("in{idx}_n{}", l.nid));
             let is_clock = looks_like_clock(&symbol);
+            let width = parser::bv_width(file, sort_of(&l.node)).expect("validated above");
             // F1.0 — a clock is never also a reset; sidecar wins over the
-            // name heuristic.
-            let is_reset = if is_clock {
+            // name heuristic. Only a 1-bit input is a reset: the same inputs
+            // `explicit_lift_resets` reads the start values under, so an input held
+            // inactive here is one whose reset values the model starts at.
+            let is_reset = if is_clock || width != 1 {
                 None
             } else if let Some((rname, active_high)) = &sidecar_reset {
                 if rname == &symbol {
@@ -3441,7 +3444,7 @@ fn enumerate_and_blast(
             };
             InputMeta {
                 nid: l.nid,
-                width: parser::bv_width(file, sort_of(&l.node)).expect("validated above"),
+                width,
                 symbol,
                 controllable: false, // resolved below
                 is_clock,
@@ -3713,125 +3716,77 @@ fn enumerate_and_blast(
 
     let state_names = enumerate_state_names(total_state_combos);
 
-    // Initial state(s) derived from `init` lines.
+    // The start states (mununu#1297). A start value comes from the design: an `init` line, which
+    // is a declaration initializer or the value the reset leaves ([`translate`] writes those in
+    // with the one reader every other path uses, `reset_init::inject_reset_init`). A cell with
+    // no `init` starts at ANY value of its abstraction: each is a start state.
     //
-    // Path 3 / Option A (§Phase 8 §8.2 residual closure): when a state
-    // cell has NO `Node::Init` line (which is how Yosys's
-    // `(* anyconst *)` attribute survives lowering to BTOR2), its
-    // initial value is **nondeterministic** — under R-Y2 + R-S5, every
-    // value in the cell's declared abstraction is an admissible init
-    // sample. The bit-blaster used to silently default such cells to
-    // zero, producing a single abstract initial state that hid the
-    // anyconst nondeterminism from the verdict (the residual the Path 3
-    // design note flagged on the Caliptra fixture).
-    //
-    // Stage 1: detect nondeterministic cells (no `Init` line in the
-    // BTOR2 file).
-    // Stage 2: enumerate the cartesian product of {deterministic init
-    // value for each cell WITH init} × {all admissible values for each
-    // cell WITHOUT init}, encode each combination as a state index.
-    //
-    // To bound state explosion when many anyconst cells coexist, the
-    // cartesian product is capped at `MAX_INITIAL_STATES = 256`. On
-    // cap exceedance, fall back to the legacy single-init behaviour
-    // and emit a soundness warning so the user can narrow the
-    // abstraction set or limit the per-signal init policy.
-    const MAX_INITIAL_STATES: usize = 256;
-    // Path 3 — restrict the nondeterministic-init set to the cells
-    // the user EXPLICITLY marked `init_policy: anyconst` via R-Y2
-    // sidecar. Yosys emits many cells without `Init` lines (reset
-    // synchronizers, FSM intermediates, undef bits under
-    // `setundef -anyseq/-anyconst` global policy); enumerating all
-    // of them as initial blows up immediately. Surgical anyconst
-    // declarations are the user's signal of intent.
-    let anyconst_symbols = sidecar_anyconst_symbols(options);
-    let nondet_init_nids =
-        nondeterministic_init_cells(file, &state_meta, &symbols, &anyconst_symbols);
-
-    // SOUNDNESS (mununu#1297, open): a cell with no `init` line and no sidecar
-    // `init_policy: anyconst` starts at 0 here, one start among those the design allows: an
-    // UNDER-approximation of the start states, so a HOLDS covers that start only. The warning
-    // says so and names the cells.
-    let uncovered_uninit_signals: Vec<String> =
-        uncovered_uninit_cells(file, &state_meta, &symbols, &anyconst_symbols);
-    if !uncovered_uninit_signals.is_empty() {
-        // Cap the listed names so the warning stays readable on large designs.
-        let shown: Vec<&str> = uncovered_uninit_signals
-            .iter()
-            .take(5)
-            .map(String::as_str)
-            .collect();
-        let suffix = if uncovered_uninit_signals.len() > shown.len() {
-            format!(
-                " (and {} more)",
-                uncovered_uninit_signals.len() - shown.len()
-            )
-        } else {
-            String::new()
-        };
-        warnings.push(AdapterWarning {
-            kind: WarningKind::ApproximateTranslation,
-            message: format!(
-                "{n} register(s) the design gives no start value start at 0 in this model: \
-                 {names}{suffix}. The design can start them at any value, so a result here \
-                 covers that one start only. To cover the others, declare each in the \
-                 sidecar with `init_policy: anyconst`.",
-                n = uncovered_uninit_signals.len(),
-                names = shown.join(", "),
-                suffix = suffix
-            ),
-            location: None,
-        });
-    }
+    // SOUNDNESS: exact for the design as written. Until #1297 such a cell started at 0, and
+    // under a detected reset the start state was one reset cycle simulated from that 0: one
+    // power-up among those the design allows, an UNDER-approximation of the start states that
+    // a HOLDS then rested on. A sidecar `bounded_init` narrows a cell's start values to the
+    // ones it lists: an assumption the sidecar states, and the only narrowing there is.
+    let has_init: std::collections::HashSet<Nid> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::Init { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    let nondet_init_nids: std::collections::HashSet<Nid> = state_meta
+        .iter()
+        .filter(|sm| !has_init.contains(&sm.nid))
+        .map(|sm| sm.nid)
+        .collect();
+    let bounded_init_overrides = sidecar_bounded_init_overrides(options, &state_meta, &symbols);
+    warnings.extend(free_start_warning(
+        &state_meta,
+        &nondet_init_nids,
+        &bounded_init_overrides,
+        &input_meta,
+    ));
+    warnings.extend(reset_hold_warning(options));
+    warnings.extend(bounded_init_warnings(
+        &state_meta,
+        &nondet_init_nids,
+        &bounded_init_overrides,
+    ));
 
     let init_state_indices: Vec<usize> = {
         let mut init_env = make_initial_env(file, &state_meta, &input_meta, true);
         evaluate_pure(file, &mut init_env, /*honor_init=*/ true)?;
-        // R-Y6 (§Phase 8) — reset-sequence-aware init. When the
-        // sidecar declares `reset_sequence: {...}`, run K cycles of
-        // reset-asserted simulation before enumerating initial states.
-        // The state after the K-cycle hold becomes the effective
-        // initial state. No-op when the sidecar lacks the field.
-        apply_reset_sequence(
-            file,
-            &mut init_env,
-            &state_meta,
-            &input_meta,
-            &symbols,
-            options,
-        )?;
-        // F1.1 — auto-reset initial state for async-reset designs with no
-        // BTOR2 Init line (no-op when reset_sequence already handled init,
-        // no reset is detected, or any cell has an Init line).
-        apply_auto_reset(file, &mut init_env, &state_meta, &input_meta, options)?;
-        // R-Y4 — bounded-init overrides from the sidecar.
-        let bounded_init_overrides = sidecar_bounded_init_overrides(options, &state_meta, &symbols);
-        let combos = enumerate_initial_combos(
+        // A start value the model has no state for is refused, by the register's name: the
+        // design's own (an initializer, the value the reset leaves) first, then a sidecar's.
+        refuse_start_outside_abstraction(
             &init_env,
             &state_meta,
             &cells,
             &nondet_init_nids,
             &bounded_init_overrides,
-        );
-        if combos.len() > MAX_INITIAL_STATES {
-            warnings.push(AdapterWarning {
-                kind: WarningKind::ApproximateTranslation,
-                message: format!(
-                    "anyconst-driven initial state set has {n} entries (cap {cap}); \
-                     falling back to single-init state — verdict at init is unsound \
-                     for the nondeterministic init samples beyond the first.",
-                    n = combos.len(),
-                    cap = MAX_INITIAL_STATES
-                ),
-                location: None,
-            });
-            let single = encode_state(&init_env, &state_meta, &cells).unwrap_or(0);
-            vec![single]
-        } else if combos.is_empty() {
-            // Fallback to legacy: no nondet cells, single init state.
-            let single = encode_state(&init_env, &state_meta, &cells).unwrap_or(0);
-            vec![single]
+        )?;
+        let no_start_state = || AdapterError {
+            kind: AdapterErrorKind::IrConsistencyError,
+            message: crate::adapter::owner::mununu_defect(
+                "the explicit model has no start state although every register's start \
+                 values are within its abstraction",
+            ),
+            location: None,
+        };
+        if nondet_init_nids.is_empty() {
+            // Every cell has an `init`: one start state.
+            vec![encode_state(&init_env, &state_meta, &cells).ok_or_else(no_start_state)?]
         } else {
+            let combos = enumerate_initial_combos(
+                &init_env,
+                &state_meta,
+                &cells,
+                &nondet_init_nids,
+                &bounded_init_overrides,
+            );
+            if combos.is_empty() {
+                return Err(no_start_state());
+            }
             combos
         }
     };
@@ -4538,7 +4493,7 @@ struct InputMeta {
     /// for every runtime transition (like clocks are pinned, but to
     /// inactive rather than 1) and (b) excluded from the transition label
     /// alphabet. The reset-active behaviour is captured exactly once, as
-    /// the initial state (see `apply_auto_reset`). Without this, Yosys's
+    /// the initial state (`reset_init::inject_reset_init`). Without this, Yosys's
     /// lowering of `posedge rst` makes `rst` a free input whose asserted
     /// edge returns every state to init — vacuously satisfying
     /// liveness/recovery properties and masking stuck-state bugs.
@@ -5021,7 +4976,7 @@ impl InputCellEnumeration {
                 // F1: a reset input is pinned to its INACTIVE level for
                 // runtime transitions (active-high → 0, active-low → all
                 // ones). The reset-active edge is captured only as the
-                // initial state (apply_auto_reset), never as a runtime
+                // initial state (`reset_init::inject_reset_init`), never as a runtime
                 // recovery transition — matching the native pipeline and
                 // keeping liveness/recovery verdicts sound.
                 if let Some(active_high) = im.is_reset {
@@ -5380,21 +5335,6 @@ fn make_step_env(
     env
 }
 
-/// Path 3 / Option A (§Phase 8 §8.2 residual closure) — return the
-/// NIDs of state cells the user EXPLICITLY marked `init_policy: anyconst`
-/// in the sidecar.
-///
-/// Restricted to user-declared anyconst (not every BTOR2 cell without
-/// an `Init` line) because Yosys emits many cells without init lines
-/// for non-anyconst reasons (reset synchronizers, undef bits under
-/// the global `setundef` policy, FSM intermediates). Enumerating all
-/// of them as initial blows up immediately; the explicit per-signal
-/// anyconst declaration is the user's signal of intent.
-///
-/// `anyconst_symbols` is the set of signal names from the sidecar's
-/// `signals[].init_policy == anyconst` entries (see
-/// [`sidecar_anyconst_symbols`]). Empty set ⇒ no Path 3 enumeration;
-/// falls back to the legacy single-init behaviour.
 /// R-S2a (§Phase 9 §9.1) — BTOR2 init-line seeding. Walks every
 /// `Node::Init { state, value }` line in the BTOR2 file; for each
 /// state cell with a sidecar-declared `EnumValues` abstraction whose
@@ -6168,113 +6108,10 @@ pub fn collect_btor2_constants(file: &Btor2File) -> Vec<u64> {
     out.into_iter().collect()
 }
 
-fn nondeterministic_init_cells(
-    file: &Btor2File,
-    state_meta: &[StateMeta],
-    symbols: &std::collections::HashMap<i64, String>,
-    anyconst_symbols: &std::collections::HashSet<String>,
-) -> std::collections::HashSet<Nid> {
-    if anyconst_symbols.is_empty() {
-        return std::collections::HashSet::new();
-    }
-    let mut has_init: std::collections::HashSet<Nid> = std::collections::HashSet::new();
-    for line in &file.lines {
-        if let Node::Init { state, .. } = &line.node {
-            has_init.insert(*state);
-        }
-    }
-    state_meta
-        .iter()
-        .filter(|sm| !has_init.contains(&sm.nid))
-        .filter(|sm| {
-            symbols
-                .get(&sm.nid)
-                .map(|name| anyconst_symbols.contains(name))
-                .unwrap_or(false)
-        })
-        .map(|sm| sm.nid)
-        .collect()
-}
-
-/// Soundness companion to [`nondeterministic_init_cells`] — return
-/// the signal names of state cells that have NO `Init` line AND are
-/// NOT in `anyconst_symbols`. These cells silently default to zero
-/// in the legacy init path; the caller emits a SOUNDNESS warning so
-/// the user knows whether their upstream `setundef` policy makes
-/// that safe (sound under `-zero`; unsound under `-anyseq/-anyconst`).
-///
-/// Cells without a recoverable symbol name (Yosys synthetic state
-/// cells without user-visible names) are silently skipped — they
-/// don't appear in the user-facing warning either way, and Yosys
-/// almost always emits Init lines for synthetic intermediate cells
-/// it created itself.
-fn uncovered_uninit_cells(
-    file: &Btor2File,
-    state_meta: &[StateMeta],
-    symbols: &std::collections::HashMap<i64, String>,
-    anyconst_symbols: &std::collections::HashSet<String>,
-) -> Vec<String> {
-    let mut has_init: std::collections::HashSet<Nid> = std::collections::HashSet::new();
-    for line in &file.lines {
-        if let Node::Init { state, .. } = &line.node {
-            has_init.insert(*state);
-        }
-    }
-    let mut out: Vec<String> = Vec::new();
-    for sm in state_meta {
-        if has_init.contains(&sm.nid) {
-            continue;
-        }
-        let Some(name) = symbols.get(&sm.nid) else {
-            continue;
-        };
-        if anyconst_symbols.contains(name) {
-            continue;
-        }
-        out.push(name.clone());
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Path 3 — collect the set of signal names declared with
-/// `init_policy: anyconst` in the sidecar. Used by
-/// [`nondeterministic_init_cells`] to restrict init enumeration to
-/// user-declared anyconst cells (avoiding the state explosion on
-/// every Yosys-emitted cell-without-init).
-fn sidecar_anyconst_symbols(options: &AdapterOptions) -> std::collections::HashSet<String> {
-    let Some(json) = &options.sidecar_json else {
-        return std::collections::HashSet::new();
-    };
-    let Ok(ann) =
-        serde_json::from_str::<crate::adapter::systemverilog::annotation::SvAnnotation>(json)
-    else {
-        return std::collections::HashSet::new();
-    };
-    ann.init_policy_overrides()
-        .into_iter()
-        .filter(|(_, p)| {
-            matches!(
-                p,
-                crate::adapter::systemverilog::annotation::InitPolicy::Anyconst
-            )
-        })
-        .map(|(name, _)| name)
-        .collect()
-}
-
-/// Path 3 / Option A — enumerate the cartesian product of admissible
-/// initial-state combinations. Cells WITH an init line contribute
-/// their single pinned value (from the already-evaluated `init_env`);
-/// cells WITHOUT an init line contribute every value in their
-/// `CellEnumeration` per-cell admissible set.
-///
-/// Returns an empty vec when there are no nondeterministic cells —
-/// signals the caller to use the legacy single-init path. Cells
-/// whose pinned init value isn't in their declared abstraction are
-/// silently dropped (cannot encode); a deterministic init outside
-/// the abstraction was already a soundness issue pre-Path 3.
+/// The start states: the cartesian product of each cell's start values, encoded. A cell in
+/// `nondet_nids` (no `init` line) contributes every value of its abstraction, or the values a
+/// sidecar `bounded_init` lists for it; every other cell its `init` value. Empty when no cell
+/// is in `nondet_nids` (the caller then has the one start state the `init` lines give).
 fn enumerate_initial_combos(
     init_env: &Env,
     state_meta: &[StateMeta],
@@ -6325,172 +6162,243 @@ fn enumerate_initial_combos(
     combos
 }
 
-/// R-Y6 (§Phase 8) — apply the sidecar-declared reset-hold sequence
-/// to the init env. Pins the named input signal to its asserted value
-/// and runs `hold_cycles` cycles of `evaluate_pure` + `apply_next`,
-/// mutating `init_env` to reflect the state AFTER the reset hold.
-///
-/// No-op when:
-/// - The sidecar JSON is absent / unparseable.
-/// - No `reset_sequence` field is declared in the SvAnnotation.
-/// - `hold_cycles == 0`.
-/// - The named reset input does not resolve to a BTOR2 input symbol
-///   (silently skipped to keep the precondition behaviour additive).
-///
-/// SOUNDNESS: this is an exact transformation of the init env per the
-/// design's own reset semantics — the K-cycle hold is what the
-/// downstream verification engine would do anyway if it could
-/// observe time before cycle 0. No abstraction tradeoff; the init
-/// state set after R-Y6 represents "what the design's state is after
-/// the reset hold settles", which is the intended initial state for
-/// most real designs with multi-stage reset synchronisers (e.g.
-/// OpenTitan's `prim_reset_sync`).
-fn apply_reset_sequence(
-    file: &Btor2File,
-    init_env: &mut Env,
-    state_meta: &[StateMeta],
-    input_meta: &[InputMeta],
-    symbols: &std::collections::HashMap<i64, String>,
-    options: &AdapterOptions,
-) -> Result<(), AdapterError> {
-    let Some(json) = &options.sidecar_json else {
-        return Ok(());
-    };
-    let Ok(ann) =
-        serde_json::from_str::<crate::adapter::systemverilog::annotation::SvAnnotation>(json)
-    else {
-        return Ok(());
-    };
-    let Some(seq) = ann.reset_sequence.as_ref() else {
-        return Ok(());
-    };
-    if seq.hold_cycles == 0 {
-        return Ok(());
-    }
-    // Resolve reset input name to BTOR2 input NID + width.
-    let reset_nid_width: Option<(Nid, u32)> = input_meta
+/// The resets of the explicit lift, as `(input, inactive level)`: the sidecar's
+/// `reset_sequence.reset_input` when it names one, and every 1-bit input whose name is a
+/// reset's ([`looks_like_reset`]). The same inputs the lift holds inactive on every step
+/// (`InputMeta::is_reset`); [`translate`] hands them to `reset_init::inject_reset_init`, which
+/// writes in the value each register takes in a cycle with them asserted.
+fn explicit_lift_resets(file: &Btor2File, options: &AdapterOptions) -> Vec<(String, u64)> {
+    let symbols = parser::collect_symbols(file);
+    let sidecar_reset = sidecar_reset_signal(options);
+    file.lines
         .iter()
-        .filter_map(|im| {
-            symbols.get(&im.nid).and_then(|name| {
-                if name == &seq.reset_input {
-                    Some((im.nid, im.width))
-                } else {
-                    None
-                }
-            })
+        .filter_map(|l| {
+            let Node::Input { sort, .. } = &l.node else {
+                return None;
+            };
+            if parser::bv_width(file, *sort) != Some(1) {
+                return None;
+            }
+            let symbol = symbols.get(&l.nid)?;
+            if looks_like_clock(symbol) {
+                return None;
+            }
+            let active_high = match &sidecar_reset {
+                Some((name, active_high)) if name == symbol => Some(*active_high),
+                _ => looks_like_reset(symbol),
+            }?;
+            Some((symbol.clone(), u64::from(!active_high)))
         })
-        .next();
-    let Some((reset_nid, width)) = reset_nid_width else {
-        // Silently skip — the reset_input name didn't match any BTOR2
-        // input. Additive: leaves init_env unchanged.
-        return Ok(());
-    };
-    let mask = if width >= 128 {
-        u128::MAX
-    } else {
-        (1u128 << width) - 1
-    };
-    let asserted_bv = Bv::from_u128_width(seq.asserted_value as u128 & mask, width);
-    apply_reset_hold(
-        file,
-        init_env,
-        state_meta,
-        reset_nid,
-        asserted_bv,
-        seq.hold_cycles,
-    )
+        .collect()
 }
 
-/// Core reset-hold loop shared by [`apply_reset_sequence`] (sidecar) and
-/// [`apply_auto_reset`] (auto-detected). For each held cycle: pin the
-/// reset input to its asserted value, re-evaluate combinational logic
-/// (`honor_init=false`, past cycle 0), then advance state cells via their
-/// next-state functions. The post-loop `init_env` state is the effective
-/// initial state.
-fn apply_reset_hold(
-    file: &Btor2File,
-    init_env: &mut Env,
+/// mununu#1297 — the registers that start at any value in the explicit model, as a warning
+/// that names them (the first [`FREE_START_NAMES_LISTED`], then a count). `None` when every
+/// register has a start value.
+fn free_start_warning(
     state_meta: &[StateMeta],
-    reset_nid: Nid,
-    asserted_bv: Bv,
-    hold_cycles: u32,
+    free: &std::collections::HashSet<Nid>,
+    bounded: &std::collections::HashMap<Nid, Vec<u128>>,
+    input_meta: &[InputMeta],
+) -> Option<AdapterWarning> {
+    use crate::adapter::lift_decisions::FREE_START_NAMES_LISTED;
+    let mut names: Vec<&str> = state_meta
+        .iter()
+        .filter(|sm| free.contains(&sm.nid) && !bounded.contains_key(&sm.nid))
+        .map(|sm| sm.symbol.as_str())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    names.sort_unstable();
+    let shown = names
+        .iter()
+        .take(FREE_START_NAMES_LISTED)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let listed = match names.len().saturating_sub(FREE_START_NAMES_LISTED) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    };
+    let resets: Vec<&str> = input_meta
+        .iter()
+        .filter(|im| im.is_reset.is_some())
+        .map(|im| im.symbol.as_str())
+        .collect();
+    let reset = if resets.is_empty() {
+        "no reset was found".to_string()
+    } else {
+        format!(
+            "the reset ({}) does not give them a value",
+            resets.join(", ")
+        )
+    };
+    Some(AdapterWarning {
+        kind: WarningKind::ApproximateTranslation,
+        message: format!(
+            "{} register(s) start at any value: the design does not initialise them and \
+             {reset}: {listed}. Every value of each is a start state of this model, so a result \
+             is for all of them. To fix a register's start value, reset it in the RTL or give \
+             it a declaration initializer; to say it starts within a set of values, list them \
+             as `bounded_init` on its `signals[]` entry in the sidecar.",
+            names.len()
+        ),
+        location: None,
+    })
+}
+
+/// mununu#1297 — refuse a start value the model has no state for, naming the register.
+///
+/// A sidecar `abstraction` gives a register fewer values than its width (a counter's `bound`,
+/// an enum's `value_map` with no catch-all variant). Two ways a start value can fall outside:
+/// the design's own (an `init` line, or the value the reset leaves, which `reset_init` writes
+/// in as one), and every value a sidecar `bounded_init` lists for a register the design gives
+/// none.
+///
+/// SOUNDNESS: the lift used to start at state 0 in the first case (`encode_state(..)
+/// .unwrap_or(0)`), with nothing said: a start the design does not have, and its real one
+/// left out. There is no state of the model that stands for the value, so the lift refuses;
+/// the sidecar is what the user changes.
+fn refuse_start_outside_abstraction(
+    init_env: &Env,
+    state_meta: &[StateMeta],
+    cells: &CellEnumeration,
+    free: &std::collections::HashSet<Nid>,
+    bounded: &std::collections::HashMap<Nid, Vec<u128>>,
 ) -> Result<(), AdapterError> {
-    for _ in 0..hold_cycles {
-        init_env.values.insert(reset_nid, asserted_bv.clone());
-        evaluate_pure(file, init_env, /*honor_init=*/ false)?;
-        apply_next(file, init_env, state_meta)?;
+    let has = |i: usize, v: u128| cells.per_cell[i].contains(&v) || cells.catch_all[i].is_some();
+    let values_of = |i: usize| {
+        cells.per_cell[i]
+            .iter()
+            .map(u128::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let refuse = |message: String| {
+        Err(AdapterError {
+            kind: AdapterErrorKind::IrConsistencyError,
+            message,
+            location: None,
+        })
+    };
+    for (i, sm) in state_meta.iter().enumerate() {
+        if !free.contains(&sm.nid) {
+            let value = init_env
+                .values
+                .get(&sm.nid)
+                .map(|v| v.low128())
+                .unwrap_or(0);
+            if !has(i, value) {
+                return refuse(format!(
+                    "the register `{}` starts at {value} in the design (its initializer, or the \
+                     value its reset leaves), and the sidecar's `abstraction` for it has no \
+                     such value (it has: {}). The model would have no state for the design's \
+                     start. Widen the entry so that it has {value} (a counter's `bound`, an \
+                     enum's `variants` / `value_map`), or take the entry out of `signals[]`.",
+                    sm.symbol,
+                    values_of(i)
+                ));
+            }
+        } else if let Some(listed) = bounded.get(&sm.nid)
+            && !listed.iter().any(|v| has(i, *v))
+        {
+            return refuse(format!(
+                "the sidecar's `bounded_init` for `{}` lists only values its `abstraction` \
+                 does not have (listed: {}; the abstraction has: {}), so the model would have \
+                 no start state. List values of the abstraction, or take `bounded_init` out \
+                 of the entry.",
+                sm.symbol,
+                listed
+                    .iter()
+                    .map(u128::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                values_of(i)
+            ));
+        }
     }
     Ok(())
 }
 
-/// F1.1 (S-track KMTS-fidelity, 2026-06-14) — auto-reset initial state.
-///
-/// When the design has an auto-detected async reset (an `InputMeta` with
-/// `is_reset = Some(_)`) and **no** state cell carries a BTOR2 `Init`
-/// line — the async-reset shape, where *reset* (not init) establishes the
-/// start state — assert the reset for one cycle to derive the post-reset
-/// initial state. Without this, the uninitialised power-on cube (all
-/// state cells default 0) becomes the initial state; once the enum
-/// catch-all clamp runs, that lands in a catch-all variant (e.g.
-/// cwe1245's `UNDEF`) rather than the design's real reset state (`IDLE`).
-/// Mirrors the native pipeline, which starts in the reset state.
-///
-/// No-op when: a sidecar `reset_sequence` (hold>0) already established
-/// init (handled by [`apply_reset_sequence`]); no reset is detected; or
-/// any state cell has an `Init` line (then the BTOR2 init is
-/// authoritative and we must not advance past it).
-fn apply_auto_reset(
-    file: &Btor2File,
-    init_env: &mut Env,
+/// mununu#1297 — what a sidecar `bounded_init` did, said where the model's other warnings
+/// are: applied to a register the design gives no start value, it is an assumption of the
+/// sidecar's and every result is under it; on a register the design does give a value, it is
+/// not applied.
+fn bounded_init_warnings(
     state_meta: &[StateMeta],
-    input_meta: &[InputMeta],
-    options: &AdapterOptions,
-) -> Result<(), AdapterError> {
-    // Skip if a sidecar reset_sequence with a real hold already ran.
-    if let Some(json) = &options.sidecar_json
-        && let Ok(ann) =
-            serde_json::from_str::<crate::adapter::systemverilog::annotation::SvAnnotation>(json)
-        && ann
-            .reset_sequence
-            .as_ref()
-            .is_some_and(|s| s.hold_cycles > 0)
-    {
-        return Ok(());
-    }
-    // The auto-detected reset input (first is_reset; single-reset scope).
-    let Some(reset_im) = input_meta.iter().find(|im| im.is_reset.is_some()) else {
-        return Ok(());
+    free: &std::collections::HashSet<Nid>,
+    bounded: &std::collections::HashMap<Nid, Vec<u128>>,
+) -> Vec<AdapterWarning> {
+    let warn = |message: String| AdapterWarning {
+        kind: WarningKind::ApproximateTranslation,
+        message,
+        location: None,
     };
-    let active_high = reset_im.is_reset == Some(true);
-    // Guard: only the pure-async-reset shape (no Init line on any state
-    // cell). If any cell has init, the BTOR2 init is authoritative.
-    let any_init = file
-        .lines
-        .iter()
-        .any(|l| matches!(&l.node, Node::Init { state, .. } if state_meta.iter().any(|sm| sm.nid == *state)));
-    if any_init {
-        return Ok(());
+    let mut out = Vec::new();
+    let mut applied: Vec<String> = Vec::new();
+    let mut ignored: Vec<&str> = Vec::new();
+    for sm in state_meta {
+        let Some(values) = bounded.get(&sm.nid) else {
+            continue;
+        };
+        if free.contains(&sm.nid) {
+            let listed: Vec<String> = values.iter().map(u128::to_string).collect();
+            applied.push(format!("{} in {{{}}}", sm.symbol, listed.join(", ")));
+        } else {
+            ignored.push(sm.symbol.as_str());
+        }
     }
-    let mask = if reset_im.width >= 128 {
-        u128::MAX
-    } else {
-        (1u128 << reset_im.width) - 1
-    };
-    let asserted = if active_high { 1u128 & mask } else { 0u128 };
-    let asserted_bv = Bv::from_u128_width(asserted, reset_im.width);
-    apply_reset_hold(file, init_env, state_meta, reset_im.nid, asserted_bv, 1)
+    if !applied.is_empty() {
+        out.push(warn(format!(
+            "start values assumed from the sidecar's `bounded_init`: {}. The design gives \
+             these registers no start value; the model starts them at the listed values \
+             only (a listed value wider than the register is cut to its width), so every \
+             result is under that assumption.",
+            applied.join("; ")
+        )));
+    }
+    if !ignored.is_empty() {
+        out.push(warn(format!(
+            "sidecar `bounded_init` not applied to {}: the design gives a start value there \
+             (an initializer, or the value the reset leaves), and the model starts at it. \
+             Take `bounded_init` out of the entry.",
+            ignored.join(", ")
+        )));
+    }
+    out
 }
 
-/// R-Y4 (§Phase 8) — collect per-signal bounded-init overrides from
-/// the sidecar. For each `signals[]` entry with both
-/// `init_policy: anyconst` AND a non-empty `bounded_init: [...]`,
-/// returns `(NID, [values])` keyed by the BTOR2 state-cell NID.
-///
-/// Values are masked to the cell's bit-width to avoid surprising
-/// encode failures on values that span more bits than the cell admits.
-/// Cells whose symbol does not resolve to a state-meta entry are
-/// silently skipped (defensive — typically can't happen if the
-/// sidecar names match the SV source).
+/// mununu#1297 — a sidecar `reset_sequence` that asks for more than one held cycle: the lift
+/// reads the value each register takes in ONE cycle with the reset asserted, whatever its
+/// power-up state. A register that needs a second cycle to settle stays free, which the
+/// start-value warning names. `None` for a sidecar that asks for one cycle or none.
+fn reset_hold_warning(options: &AdapterOptions) -> Option<AdapterWarning> {
+    let json = options.sidecar_json.as_ref()?;
+    let ann = serde_json::from_str::<crate::adapter::systemverilog::annotation::SvAnnotation>(json)
+        .ok()?;
+    let seq = ann.reset_sequence.as_ref()?;
+    (seq.hold_cycles > 1).then(|| AdapterWarning {
+        kind: WarningKind::ApproximateTranslation,
+        message: format!(
+            "sidecar `reset_sequence.hold_cycles` is {}: the model takes the value each \
+             register has after one cycle with `{}` asserted, from any power-up state. A \
+             register that settles only in a later cycle of the hold starts at any value \
+             (the start-value warning names it); the model has more start states than the \
+             hold leaves, never fewer. A hold of several cycles is not modelled (a mununu \
+             limitation): to start such a register where the hold leaves it, list its \
+             values as `bounded_init` on its `signals[]` entry, or reset it in one cycle in \
+             the RTL.",
+            seq.hold_cycles, seq.reset_input
+        ),
+        location: None,
+    })
+}
+
+/// The start values a sidecar lists for a register (`signals[].bounded_init`), keyed by the
+/// BTOR2 state cell: an assumption on where the register starts, applied to a cell the design
+/// gives no start value. Values are masked to the cell's width. An entry that names no state
+/// cell is skipped here; `warn_unmatched_sidecar_signals` reports it.
 fn sidecar_bounded_init_overrides(
     options: &AdapterOptions,
     state_meta: &[StateMeta],
@@ -6514,12 +6422,6 @@ fn sidecar_bounded_init_overrides(
         .collect();
     let mut out = std::collections::HashMap::new();
     for sig in &ann.signals {
-        if !matches!(
-            sig.init_policy,
-            crate::adapter::systemverilog::annotation::InitPolicy::Anyconst
-        ) {
-            continue;
-        }
         let Some(bounded) = sig.bounded_init.as_ref() else {
             continue;
         };
@@ -7133,9 +7035,14 @@ impl crate::adapter::btor2::term_backend::BvTermBackend for ConcreteBackend<'_> 
 
 /// High-level entry: parse + bit-blast + emit.
 pub fn translate(content: &str, options: &AdapterOptions) -> Result<AdapterOutput, AdapterError> {
+    // mununu#1297 — the value each register takes under the reset, written in as its `init`
+    // by the reader every other path uses. A register the reset does not set gets none and
+    // starts at any value (`enumerate_and_blast`).
+    let resets = explicit_lift_resets(&super::parser::parse(content)?, options);
+    let content = super::reset_init::inject_reset_init(content, &resets)?;
     // A state nothing drives is free at every step (a cut point, an `x` constant of the design,
     // mununu#1216): read here as the input it is, not as a register held at one value.
-    let file = super::parser::nextless_states_as_inputs(super::parser::parse(content)?);
+    let file = super::parser::nextless_states_as_inputs(super::parser::parse(&content)?);
     let (ir, warnings, partition_summary) = to_ir(&file, options)?;
 
     let state_count = ir.automata.first().map(|a| a.states.len()).unwrap_or(0);
@@ -9892,95 +9799,6 @@ mod tests {
         assert_eq!(initial_count, 1, "exactly one initial-state declaration");
     }
 
-    #[test]
-    fn path3_uninit_cell_without_anyconst_emits_soundness_warning() {
-        // 2-bit state q with NO init line and NO sidecar anyconst
-        // declaration — the cell defaults to zero. Sound only under
-        // `setundef -zero`; unsound under any nondeterministic policy.
-        // The translator must emit a soundness warning naming the
-        // uncovered cell.
-        let src = r#"
-1 sort bitvec 2
-2 zero 1
-3 ones 1
-4 state 1 q
-5 next 1 4 4
-6 eq 8 4 3
-7 bad 6
-8 sort bitvec 1
-"#;
-        let out = translate(src, &AdapterOptions::default()).expect("translate");
-        let soundness_warning = out
-            .warnings
-            .iter()
-            .find(|w| w.message.contains("start at 0 in this model"))
-            .expect("expected SOUNDNESS warning for uninit cell");
-        assert!(
-            soundness_warning.message.contains("q"),
-            "warning should name the uncovered cell: {}",
-            soundness_warning.message
-        );
-        assert!(
-            soundness_warning.message.contains("init_policy: anyconst"),
-            "warning should point at the remediation"
-        );
-    }
-
-    #[test]
-    fn path3_uninit_cell_with_anyconst_emits_no_soundness_warning() {
-        // Same fixture as above, but `q` is declared anyconst in the
-        // sidecar — the soundness concern is resolved by Path 3
-        // enumeration, no warning emitted.
-        let src = r#"
-1 sort bitvec 2
-2 zero 1
-3 ones 1
-4 state 1 q
-5 next 1 4 4
-6 eq 8 4 3
-7 bad 6
-8 sort bitvec 1
-"#;
-        let sidecar = serde_json::json!({
-            "$schema": "mununu_sv_annotation_v1",
-            "module": "test",
-            "signals": [
-                {"name": "q", "abstraction": "bit_blast", "init_policy": "anyconst"}
-            ]
-        });
-        let opts = AdapterOptions {
-            sidecar_json: Some(sidecar.to_string()),
-            ..Default::default()
-        };
-        let out = translate(src, &opts).expect("translate");
-        assert!(
-            !out.warnings
-                .iter()
-                .any(|w| w.message.contains("start at 0 in this model")),
-            "no soundness warning expected when cell is covered by anyconst sidecar"
-        );
-    }
-
-    #[test]
-    fn path3_init_line_present_emits_no_soundness_warning() {
-        // Baseline: cell has an explicit Init line — no warning needed
-        // because the init value is determined, not defaulted.
-        let src = r#"
-1 sort bitvec 1
-2 zero 1
-3 state 1 q
-4 init 1 3 2
-5 next 1 3 3
-"#;
-        let out = translate(src, &AdapterOptions::default()).expect("translate");
-        assert!(
-            !out.warnings
-                .iter()
-                .any(|w| w.message.contains("start at 0 in this model")),
-            "no soundness warning when cell has explicit init"
-        );
-    }
-
     // ---- R-S2a (§Phase 9 §9.1) — BTOR2 init-line seeding ----
 
     #[test]
@@ -10544,128 +10362,6 @@ mod tests {
         assert_eq!(initial_count, 1);
     }
 
-    #[test]
-    fn r_y6_with_sidecar_advances_init_state_by_k_cycles() {
-        // Counter q increments every cycle UNLESS rst_n=0 (active-low
-        // reset) which holds q at 0. R-Y6 with hold_cycles=2,
-        // asserted_value=0 → q held at 0 for 2 cycles, then init is
-        // computed from the post-reset state (still 0; counter never
-        // increments while rst_n=0).
-        let src = r#"
-1 sort bitvec 2
-2 zero 1
-3 state 1 q
-4 init 1 3 2
-5 one 1
-6 add 1 3 5
-7 input 1 rst_n
-8 ite 1 7 6 2
-9 next 1 3 8
-10 ones 1
-11 eq 13 3 10
-12 bad 11
-13 sort bitvec 1
-"#;
-        let sidecar = serde_json::json!({
-            "$schema": "mununu_sv_annotation_v1",
-            "module": "test",
-            "reset_sequence": {
-                "reset_input": "rst_n",
-                "asserted_value": 0,
-                "hold_cycles": 2
-            }
-        });
-        let opts = AdapterOptions {
-            sidecar_json: Some(sidecar.to_string()),
-            ..Default::default()
-        };
-        let out = translate(src, &opts).expect("translate");
-        // Single init state — q still 0 after 2 reset cycles.
-        let initial_count = out.ctxdsl.lines().filter(|l| l.contains("initial")).count();
-        assert_eq!(initial_count, 1);
-    }
-
-    #[test]
-    fn r_y6_runs_design_logic_for_k_cycles_without_reset() {
-        // Counter q increments every cycle unconditionally (no reset
-        // logic in the next-state function). R-Y6 still pins the
-        // declared "reset" input but the design ignores it. After
-        // hold_cycles=3 cycles, q should be at value 3.
-        let src = r#"
-1 sort bitvec 3
-2 zero 1
-3 state 1 q
-4 init 1 3 2
-5 one 1
-6 add 1 3 5
-7 next 1 3 6
-8 input 1 rst_n
-9 ones 1
-10 eq 12 3 9
-11 bad 10
-12 sort bitvec 1
-"#;
-        let sidecar = serde_json::json!({
-            "$schema": "mununu_sv_annotation_v1",
-            "module": "test",
-            "reset_sequence": {
-                "reset_input": "rst_n",
-                "asserted_value": 0,
-                "hold_cycles": 3
-            }
-        });
-        let opts = AdapterOptions {
-            sidecar_json: Some(sidecar.to_string()),
-            ..Default::default()
-        };
-        let out = translate(src, &opts).expect("translate");
-        // q advances from 0 → 1 → 2 → 3 over the 3 reset cycles.
-        // The bad signal `eq 1 3 9` (=q==7) is not satisfied at q=3,
-        // so init state q=3 satisfies. The CTXDSL has a `q = 3`
-        // valuation block on the initial state.
-        assert!(
-            out.ctxdsl.contains("q = 3"),
-            "expected init valuation q = 3 after 3-cycle reset hold; got:\n{}",
-            out.ctxdsl
-        );
-    }
-
-    #[test]
-    fn r_y6_unknown_reset_input_is_silent_no_op() {
-        // Sidecar names a reset signal that doesn't exist in the
-        // BTOR2. R-Y6 silently skips (additive); init state computed
-        // normally.
-        let src = r#"
-1 sort bitvec 2
-2 zero 1
-3 state 1 q
-4 init 1 3 2
-5 one 1
-6 add 1 3 5
-7 next 1 3 6
-8 ones 1
-9 eq 11 3 8
-10 bad 9
-11 sort bitvec 1
-"#;
-        let sidecar = serde_json::json!({
-            "$schema": "mununu_sv_annotation_v1",
-            "module": "test",
-            "reset_sequence": {
-                "reset_input": "nonexistent_reset",
-                "asserted_value": 0,
-                "hold_cycles": 3
-            }
-        });
-        let opts = AdapterOptions {
-            sidecar_json: Some(sidecar.to_string()),
-            ..Default::default()
-        };
-        let out = translate(src, &opts).expect("translate");
-        // Without applicable reset signal, init state is cycle 0 (q=0).
-        assert!(out.ctxdsl.contains("q = 0"));
-    }
-
     // ---- F1 (S-track KMTS-fidelity) — async-reset modeling ----
 
     #[test]
@@ -10683,48 +10379,307 @@ mod tests {
         assert_eq!(looks_like_reset("address"), None); // contains no reset word
     }
 
+    /// mununu#1297 — where the explicit model starts, by where a register's start value comes
+    /// from. The class's table (`defect-classes.md` → `post-reset-value-source`), at the seam
+    /// the model is built at: a start value is one the design gives (an `init` line, or the
+    /// value the reset leaves, read by `reset_init`), every other register starts at any value
+    /// and is named, and a sidecar `bounded_init` is the one way to narrow that.
+    ///
+    /// The state `s<n>` is the register at value `n` (two registers: `q1 + 2*q2`).
     #[test]
-    fn f1_auto_reset_inits_at_reset_value_and_excludes_rst_label() {
-        // Async-reset shape: state `fsm` has NO `init` line; its next is
-        // `ite(rst, 1, 2)` — asserting rst forces fsm to the reset value
-        // 1, otherwise it goes to 2. The name `rst` is auto-detected
-        // (active-high), so F1 should (a) init at fsm=1 (reset value),
-        // NOT fsm=0 (uninitialised power-on), and (b) pin rst inactive →
-        // no `rst_*` label in the alphabet.
-        let src = r#"
-1 sort bitvec 1
-2 sort bitvec 2
-3 state 2 fsm
-4 constd 2 1
-5 constd 2 2
-6 input 1 rst
-7 ite 2 6 4 5
-8 next 2 3 7
-9 ones 2
-10 eq 1 3 9
-11 bad 10
-"#;
-        let opts = AdapterOptions::default();
-        let out = translate(src, &opts).expect("translate");
-        // F1.1 — initial state is the reset value (fsm=1 → state name s1),
-        // not the uninitialised default (fsm=0 → s0).
+    fn x1297_the_explicit_model_starts_where_the_design_does_and_nowhere_it_does_not() {
+        struct Case {
+            what: &'static str,
+            btor2: &'static str,
+            sidecar: Option<serde_json::Value>,
+            starts: &'static [&'static str],
+            // A fragment of the start-value warning, or `None` when every register has a value.
+            warns: Option<&'static str>,
+            // A fragment of the `bounded_init` warning, or `None` when the model has none.
+            bounded: Option<&'static str>,
+        }
+        // One 2-bit register `q` that holds its value, `bad` when it is 3.
+        const HOLDS: &str = "1 sort bitvec 2\n2 ones 1\n3 state 1 q\n4 next 1 3 3\n\
+                             5 sort bitvec 1\n6 eq 5 3 2\n7 bad 6\n";
+        // The same with a declaration initializer of 2.
+        const INITIALISED: &str = "1 sort bitvec 2\n2 ones 1\n3 state 1 q\n4 next 1 3 3\n\
+                                   5 sort bitvec 1\n6 eq 5 3 2\n7 bad 6\n8 constd 1 2\n\
+                                   9 init 1 3 8\n";
+        // `q` takes 1 under the active-high reset `rst`, and 2 otherwise.
+        const RESET: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 state 2 q\n4 constd 2 1\n\
+                             5 constd 2 2\n6 input 1 rst\n7 ite 2 6 4 5\n8 next 2 3 7\n\
+                             9 ones 2\n10 eq 1 3 9\n11 bad 10\n";
+        // The same reset shape under a name no heuristic knows.
+        const RESET_NAMED_CLEAR: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 state 2 q\n\
+                                         4 constd 2 1\n5 constd 2 2\n6 input 1 clear\n\
+                                         7 ite 2 6 4 5\n8 next 2 3 7\n9 ones 2\n10 eq 1 3 9\n\
+                                         11 bad 10\n";
+        // `q` holds through the reset: `next = ite(rst, q, 2)`.
+        const HOLDS_THROUGH_RESET: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 state 2 q\n\
+                                           4 constd 2 2\n5 input 1 rst\n6 ite 2 5 3 4\n\
+                                           7 next 2 3 6\n8 ones 2\n9 eq 1 3 8\n10 bad 9\n";
+        // `q1` is initialised to 0, `q2` is not; both 1 bit.
+        const MIXED: &str = "1 sort bitvec 1\n2 zero 1\n3 ones 1\n4 state 1 q1\n5 state 1 q2\n\
+                             6 init 1 4 2\n7 next 1 4 4\n8 next 1 5 5\n9 and 1 4 5\n10 bad 9\n";
+        let signal = |extra: serde_json::Value| {
+            let mut q = serde_json::json!({"name": "q", "abstraction": "bit_blast"});
+            for (k, v) in extra.as_object().expect("an object") {
+                q[k] = v.clone();
+            }
+            serde_json::json!({
+                "$schema": "mununu_sv_annotation_v1", "module": "t", "signals": [q]
+            })
+        };
+        let reset_sequence = |input: &str, asserted: u64, hold: u32| {
+            serde_json::json!({
+                "$schema": "mununu_sv_annotation_v1", "module": "t",
+                "reset_sequence": {
+                    "reset_input": input, "asserted_value": asserted, "hold_cycles": hold
+                }
+            })
+        };
+        let cases = [
+            Case {
+                what: "a declaration initializer",
+                btor2: INITIALISED,
+                sidecar: None,
+                starts: &["s2"],
+                warns: None,
+                bounded: None,
+            },
+            Case {
+                what: "no start value and no reset: every value (it was 0 alone)",
+                btor2: HOLDS,
+                sidecar: None,
+                starts: &["s0", "s1", "s2", "s3"],
+                warns: Some("no reset was found: q."),
+                bounded: None,
+            },
+            Case {
+                what: "the value the reset leaves",
+                btor2: RESET,
+                sidecar: None,
+                starts: &["s1"],
+                warns: None,
+                bounded: None,
+            },
+            Case {
+                what: "the value a reset the sidecar names leaves",
+                btor2: RESET_NAMED_CLEAR,
+                sidecar: Some(reset_sequence("clear", 1, 1)),
+                starts: &["s1"],
+                warns: None,
+                bounded: None,
+            },
+            Case {
+                what: "the same design when nothing names the reset: `clear` is an input",
+                btor2: RESET_NAMED_CLEAR,
+                sidecar: None,
+                starts: &["s0", "s1", "s2", "s3"],
+                warns: Some("no reset was found: q."),
+                bounded: None,
+            },
+            Case {
+                what: "a register that holds through the reset (it was 0, simulated from 0)",
+                btor2: HOLDS_THROUGH_RESET,
+                sidecar: None,
+                starts: &["s0", "s1", "s2", "s3"],
+                warns: Some("the reset (rst) does not give them a value: q."),
+                bounded: None,
+            },
+            Case {
+                what: "start values a sidecar lists: applied, and said to be an assumption",
+                btor2: HOLDS,
+                sidecar: Some(signal(serde_json::json!({"bounded_init": [0, 2]}))),
+                starts: &["s0", "s2"],
+                warns: None,
+                bounded: Some("assumed from the sidecar's `bounded_init`: q in {0, 2}."),
+            },
+            Case {
+                what: "start values a sidecar lists for a register the design initialises",
+                btor2: INITIALISED,
+                sidecar: Some(signal(serde_json::json!({"bounded_init": [0, 1]}))),
+                starts: &["s2"],
+                warns: None,
+                bounded: Some("`bounded_init` not applied to q:"),
+            },
+            Case {
+                what: "a `reset_sequence` over a register with an initializer: the initializer",
+                btor2: INITIALISED,
+                sidecar: Some(reset_sequence("rst", 1, 1)),
+                starts: &["s2"],
+                warns: None,
+                bounded: None,
+            },
+            Case {
+                what: "an empty list narrows nothing",
+                btor2: HOLDS,
+                sidecar: Some(signal(serde_json::json!({"bounded_init": []}))),
+                starts: &["s0", "s1", "s2", "s3"],
+                warns: Some("no reset was found: q."),
+                bounded: None,
+            },
+            Case {
+                what: "one register initialised, one not: the product",
+                btor2: MIXED,
+                sidecar: None,
+                starts: &["s0", "s2"],
+                warns: Some("no reset was found: q2."),
+                bounded: None,
+            },
+        ];
+        for case in cases {
+            let opts = AdapterOptions {
+                sidecar_json: case.sidecar.as_ref().map(|s| s.to_string()),
+                ..Default::default()
+            };
+            let out = translate(case.btor2, &opts)
+                .unwrap_or_else(|e| panic!("{}: {}", case.what, e.message));
+            let mut starts: Vec<&str> = out
+                .ctxdsl
+                .lines()
+                .filter(|l| l.contains(" initial"))
+                .filter_map(|l| l.trim().strip_prefix("state ")?.split_whitespace().next())
+                .collect();
+            starts.sort_unstable();
+            assert_eq!(starts, case.starts, "{}:\n{}", case.what, out.ctxdsl);
+            let warned: Vec<&str> = out
+                .warnings
+                .iter()
+                .map(|w| w.message.as_str())
+                .filter(|m| m.contains("start at any value"))
+                .collect();
+            match case.warns {
+                None => assert!(warned.is_empty(), "{}: {warned:?}", case.what),
+                Some(fragment) => {
+                    assert_eq!(warned.len(), 1, "{}: {:?}", case.what, out.warnings);
+                    assert!(warned[0].contains(fragment), "{}: {}", case.what, warned[0]);
+                    assert!(warned[0].contains("`bounded_init`"), "{}", warned[0]);
+                }
+            }
+            let bounded: Vec<&str> = out
+                .warnings
+                .iter()
+                .map(|w| w.message.as_str())
+                .filter(|m| m.contains("`bounded_init`") && !m.contains("start at any value"))
+                .collect();
+            match case.bounded {
+                None => assert!(bounded.is_empty(), "{}: {bounded:?}", case.what),
+                Some(fragment) => {
+                    assert_eq!(bounded.len(), 1, "{}: {:?}", case.what, out.warnings);
+                    assert!(
+                        bounded[0].contains(fragment),
+                        "{}: {}",
+                        case.what,
+                        bounded[0]
+                    );
+                }
+            }
+            // The reset is held inactive on every step and is no label of the model.
+            assert!(
+                !out.ctxdsl.contains("rst_0") && !out.ctxdsl.contains("rst_1"),
+                "{}",
+                case.what
+            );
+        }
+
+        // A start value the model has no state for is refused, by the register's name (it
+        // started at state 0 with nothing said): the design's own, then a sidecar's.
+        let counter = |bound: u64, extra: serde_json::Value| {
+            let mut q = serde_json::json!({
+                "name": "q", "abstraction": "bounded_counter", "bound": bound
+            });
+            for (k, v) in extra.as_object().expect("an object") {
+                q[k] = v.clone();
+            }
+            AdapterOptions {
+                sidecar_json: Some(
+                    serde_json::json!({
+                        "$schema": "mununu_sv_annotation_v1", "module": "t", "signals": [q]
+                    })
+                    .to_string(),
+                ),
+                ..Default::default()
+            }
+        };
+        let refusals = [
+            (
+                "an initializer outside the abstraction",
+                INITIALISED,
+                counter(1, serde_json::json!({})),
+                ["the register `q` starts at 2", "Widen the entry"],
+            ),
+            (
+                "a reset value outside the abstraction",
+                RESET,
+                counter(0, serde_json::json!({})),
+                ["the register `q` starts at 1", "Widen the entry"],
+            ),
+            (
+                "a `bounded_init` with no value of the abstraction",
+                HOLDS,
+                counter(1, serde_json::json!({"bounded_init": [3]})),
+                ["`bounded_init` for `q` lists only values", "listed: 3"],
+            ),
+        ];
+        for (what, btor2, opts, needed) in refusals {
+            let err = match translate(btor2, &opts) {
+                Err(e) => e.message,
+                Ok(out) => panic!("{what}: lifted:\n{}", out.ctxdsl),
+            };
+            for fragment in needed {
+                assert!(err.contains(fragment), "{what}: `{fragment}` not in: {err}");
+            }
+        }
+    }
+
+    /// mununu#1297 — a sidecar that asks for a reset held several cycles is told what the
+    /// model does with it: the values of one reset cycle, the rest left free. A hold of one
+    /// cycle, and no `reset_sequence`, say nothing.
+    #[test]
+    fn x1297_a_reset_hold_of_several_cycles_is_answered() {
+        // `a` takes 1 under `rst`; `b` takes `a`: it settles in the second cycle of a hold.
+        const TWO_STAGE: &str = "1 sort bitvec 1\n2 one 1\n3 zero 1\n4 input 1 rst\n\
+                                 5 state 1 a\n6 state 1 b\n7 ite 1 4 2 5\n8 next 1 5 7\n\
+                                 9 next 1 6 5\n10 and 1 5 6\n11 bad 10\n";
+        let hold = |cycles: u32| AdapterOptions {
+            sidecar_json: Some(
+                serde_json::json!({
+                    "$schema": "mununu_sv_annotation_v1", "module": "t",
+                    "reset_sequence": {
+                        "reset_input": "rst", "asserted_value": 1, "hold_cycles": cycles
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        };
+        let said = |opts: &AdapterOptions| -> Vec<String> {
+            translate(TWO_STAGE, opts)
+                .expect("translate")
+                .warnings
+                .into_iter()
+                .map(|w| w.message)
+                .collect()
+        };
+        let two = said(&hold(2));
         assert!(
-            out.ctxdsl.contains("s1 initial"),
-            "F1.1: expected initial state = reset value fsm=1 (s1); got:\n{}",
-            out.ctxdsl
+            two.iter()
+                .any(|m| m.contains("`reset_sequence.hold_cycles` is 2")),
+            "{two:?}"
         );
+        // `b` is the register the second cycle would have set: it is named as free.
         assert!(
-            !out.ctxdsl.contains("s0 initial"),
-            "F1.1: initial state must not be the uninitialised default fsm=0 (s0); got:\n{}",
-            out.ctxdsl
+            two.iter()
+                .any(|m| m.contains("start at any value") && m.contains(": b.")),
+            "{two:?}"
         );
-        // F1.2 — rst is pinned inactive and excluded from the label
-        // alphabet (no `rst_0`/`rst_1` labels), matching native.
-        assert!(
-            !out.ctxdsl.contains("rst_0") && !out.ctxdsl.contains("rst_1"),
-            "F1.2: reset input must be excluded from the transition labels; got:\n{}",
-            out.ctxdsl
-        );
+        for quiet in [hold(1), AdapterOptions::default()] {
+            assert!(
+                !said(&quiet).iter().any(|m| m.contains("hold_cycles")),
+                "one cycle is what the model reads"
+            );
+        }
     }
 
     #[test]
@@ -10853,124 +10808,6 @@ mod tests {
     // ---- R-Y4 (§Phase 8) — bounded-havoc init value sets ----
 
     #[test]
-    fn r_y4_bounded_init_restricts_path3_enumeration() {
-        // 2-bit state q with anyconst init policy + bounded_init: [0, 2].
-        // Path 3 should enumerate exactly 2 init states (q=0, q=2)
-        // instead of all 4 admissible values.
-        let src = r#"
-1 sort bitvec 2
-2 zero 1
-3 ones 1
-4 state 1 q
-5 next 1 4 4
-6 eq 8 4 3
-7 bad 6
-8 sort bitvec 1
-"#;
-        let sidecar = serde_json::json!({
-            "$schema": "mununu_sv_annotation_v1",
-            "module": "test",
-            "signals": [
-                {
-                    "name": "q",
-                    "abstraction": "bit_blast",
-                    "init_policy": "anyconst",
-                    "bounded_init": [0, 2]
-                }
-            ]
-        });
-        let opts = AdapterOptions {
-            sidecar_json: Some(sidecar.to_string()),
-            ..Default::default()
-        };
-        let out = translate(src, &opts).expect("translate");
-        // 4 abstract states; 2 are initial (the bounded set).
-        assert_eq!(out.source_info.state_count, 4);
-        let initial_count = out.ctxdsl.lines().filter(|l| l.contains("initial")).count();
-        assert_eq!(
-            initial_count, 2,
-            "bounded_init restricts enumeration to {{0, 2}} = 2 init states"
-        );
-    }
-
-    #[test]
-    fn r_y4_empty_bounded_init_falls_back_to_full_anyconst() {
-        // bounded_init: [] should be treated as "no bounding" — Path 3
-        // enumerates the full admissible set per the anyconst policy.
-        let src = r#"
-1 sort bitvec 2
-2 zero 1
-3 ones 1
-4 state 1 q
-5 next 1 4 4
-6 eq 8 4 3
-7 bad 6
-8 sort bitvec 1
-"#;
-        let sidecar = serde_json::json!({
-            "$schema": "mununu_sv_annotation_v1",
-            "module": "test",
-            "signals": [
-                {
-                    "name": "q",
-                    "abstraction": "bit_blast",
-                    "init_policy": "anyconst",
-                    "bounded_init": []
-                }
-            ]
-        });
-        let opts = AdapterOptions {
-            sidecar_json: Some(sidecar.to_string()),
-            ..Default::default()
-        };
-        let out = translate(src, &opts).expect("translate");
-        let initial_count = out.ctxdsl.lines().filter(|l| l.contains("initial")).count();
-        assert_eq!(
-            initial_count, 4,
-            "empty bounded_init → full anyconst enumeration"
-        );
-    }
-
-    #[test]
-    fn r_y4_no_op_when_init_policy_not_anyconst() {
-        // bounded_init declared but init_policy not anyconst — Path 3
-        // does not fire (no nondet_init_nids); bounded_init is
-        // collected but ignored. Legacy single-init runs.
-        let src = r#"
-1 sort bitvec 2
-2 zero 1
-3 ones 1
-4 state 1 q
-5 init 1 4 2
-6 next 1 4 4
-7 eq 9 4 3
-8 bad 7
-9 sort bitvec 1
-"#;
-        let sidecar = serde_json::json!({
-            "$schema": "mununu_sv_annotation_v1",
-            "module": "test",
-            "signals": [
-                {
-                    "name": "q",
-                    "abstraction": "bit_blast",
-                    "bounded_init": [1, 2]
-                }
-            ]
-        });
-        let opts = AdapterOptions {
-            sidecar_json: Some(sidecar.to_string()),
-            ..Default::default()
-        };
-        let out = translate(src, &opts).expect("translate");
-        let initial_count = out.ctxdsl.lines().filter(|l| l.contains("initial")).count();
-        assert_eq!(
-            initial_count, 1,
-            "no anyconst → no Path 3 enumeration → legacy single-init"
-        );
-    }
-
-    #[test]
     fn r_y3_default_off_preserves_full_bit_blast() {
         // 2-bit state q with init=1; NO sidecar entry. Default
         // R-Y3 off → full bit-blast = 4 states.
@@ -11076,104 +10913,6 @@ mod tests {
         let out = translate(src, &opts).expect("translate");
         // Full bit-blast (no init to pin to) = 4 states.
         assert_eq!(out.source_info.state_count, 4);
-    }
-
-    #[test]
-    fn path3_no_anyconst_sidecar_means_legacy_single_init_even_for_uninit_cells() {
-        // 2-bit state q with NO init line, NO sidecar. The `bad` line
-        // pins q into the property cone so auto-COI doesn't drop it.
-        // Path 3 is surgical — without sidecar anyconst, q defaults
-        // to zero (legacy single-init).
-        let src = r#"
-1 sort bitvec 2
-2 zero 1
-3 ones 1
-4 state 1 q
-5 next 1 4 4
-6 eq 8 4 3
-7 bad 6
-8 sort bitvec 1
-"#;
-        let out = translate(src, &AdapterOptions::default()).expect("translate");
-        assert_eq!(out.source_info.state_count, 4);
-        let initial_count = out.ctxdsl.lines().filter(|l| l.contains("initial")).count();
-        assert_eq!(
-            initial_count, 1,
-            "no sidecar anyconst declaration ⇒ legacy single-init"
-        );
-    }
-
-    #[test]
-    fn path3_anyconst_sidecar_enumerates_all_admissible_init_values() {
-        // 2-bit state q with NO init line + bad q==3 (so partition
-        // keeps q). Sidecar declares anyconst on q → all 4 admissible
-        // values become initial states.
-        let src = r#"
-1 sort bitvec 2
-2 zero 1
-3 ones 1
-4 state 1 q
-5 next 1 4 4
-6 eq 8 4 3
-7 bad 6
-8 sort bitvec 1
-"#;
-        let sidecar = serde_json::json!({
-            "$schema": "mununu_sv_annotation_v1",
-            "module": "test",
-            "signals": [
-                {"name": "q", "abstraction": "bit_blast", "init_policy": "anyconst"}
-            ]
-        });
-        let opts = AdapterOptions {
-            sidecar_json: Some(sidecar.to_string()),
-            ..Default::default()
-        };
-        let out = translate(src, &opts).expect("translate");
-        assert_eq!(out.source_info.state_count, 4);
-        let initial_count = out.ctxdsl.lines().filter(|l| l.contains("initial")).count();
-        assert_eq!(
-            initial_count, 4,
-            "sidecar-declared anyconst ⇒ every admissible init value is initial"
-        );
-    }
-
-    #[test]
-    fn path3_mixed_some_deterministic_some_anyconst_init() {
-        // Two state cells: q1 (init 0), q2 (no init). Sidecar declares
-        // anyconst on q2 only. The `bad` line keeps both in the cone.
-        // Expected initial states: {(q1=0, q2=0), (q1=0, q2=1)} = 2.
-        let src = r#"
-1 sort bitvec 1
-2 zero 1
-3 ones 1
-4 state 1 q1
-5 state 1 q2
-6 init 1 4 2
-7 next 1 4 4
-8 next 1 5 5
-9 eq 1 4 3
-10 bad 9
-"#;
-        let sidecar = serde_json::json!({
-            "$schema": "mununu_sv_annotation_v1",
-            "module": "test",
-            "signals": [
-                {"name": "q1", "abstraction": "bit_blast"},
-                {"name": "q2", "abstraction": "bit_blast", "init_policy": "anyconst"}
-            ]
-        });
-        let opts = AdapterOptions {
-            sidecar_json: Some(sidecar.to_string()),
-            ..Default::default()
-        };
-        let out = translate(src, &opts).expect("translate");
-        assert_eq!(out.source_info.state_count, 4);
-        let initial_count = out.ctxdsl.lines().filter(|l| l.contains("initial")).count();
-        assert_eq!(
-            initial_count, 2,
-            "cartesian product collapses on the pinned cell"
-        );
     }
 
     // ---- R.5b lifter integration MVP — UF wrapping tests ----
