@@ -1865,6 +1865,26 @@ fn contradicted_row(
 }
 
 fn attach_safety_witnesses(report: &mut AutoVerifyReport, design_btor2: &str, reset_pinned: bool) {
+    attach_safety_witnesses_within(
+        report,
+        design_btor2,
+        reset_pinned,
+        crate::adapter::run_budget::rescue_slice_ms(),
+    );
+}
+
+/// [`attach_safety_witnesses`] with the slice each row's path search runs under (mununu#1288).
+/// The search runs after the verdict, where no per-property budget is in effect any more: with
+/// no slice its members ran to their own limits — one subprocess for an hour — so a deep
+/// counterexample cost 948 s where the verdict took seconds. The slice is the one the rescue's
+/// own path search already runs under (`MUNUNU_RESCUE_SLICE_MS`, 60 s; `None` when it is
+/// disabled); a search it stops leaves the row VIOLATED with a `witness-unavailable` note.
+fn attach_safety_witnesses_within(
+    report: &mut AutoVerifyReport,
+    design_btor2: &str,
+    reset_pinned: bool,
+    slice_ms: Option<u64>,
+) {
     use crate::mu_calculus::{PropertyClass, parser as mu_parser};
     let mut misses: Vec<VerificationNote> = Vec::new();
     let explained: std::collections::HashSet<String> = report
@@ -1906,12 +1926,18 @@ fn attach_safety_witnesses(report: &mut AutoVerifyReport, design_btor2: &str, re
             }
             continue;
         }
-        match crate::adapter::reach_rescue::safety_witness(
-            design_btor2,
-            &formula,
-            reset_pinned,
-            SAFETY_WITNESS_MAX_K,
-        ) {
+        // The slice's own expiry needs no flag here: the search names the limit that stopped
+        // it in the miss it returns.
+        let mut slice_expired = false;
+        let witness = under_rescue_slice(slice_ms, &mut slice_expired, || {
+            crate::adapter::reach_rescue::safety_witness(
+                design_btor2,
+                &formula,
+                reset_pinned,
+                SAFETY_WITNESS_MAX_K,
+            )
+        });
+        match witness {
             Ok(trace) => prop.counterexample = Some(safety_counterexample(trace)),
             // mununu#1076 — a contradiction is not a miss: the row leaves `violated`.
             Err(miss) if miss.proved_unreachable() => {
@@ -15075,6 +15101,52 @@ module uart_tx(); endmodule"#;
             report.properties[0].counterexample.is_some(),
             "the row carries its path; notes: {:?}",
             report.notes.iter().map(|n| &n.summary).collect::<Vec<_>>()
+        );
+    }
+
+    /// mununu#1288 — the post-verdict path search runs under the slice it is given: with none
+    /// of it left the row stays VIOLATED, ships no path, and a `witness-unavailable` note says
+    /// no search ran; with the default slice the same row ships its path.
+    #[test]
+    fn x1288_the_post_verdict_path_search_runs_under_its_slice() {
+        let text = "nu X. ((!(a_q && b_q)) && [] X)";
+        let row = || PropertyVerdict {
+            name: "p".into(),
+            label: None,
+            kind: SvaKind::Assert,
+            formula: text.into(),
+            outcome: VerifyOutcome::Violated { false_cells: 1 },
+            seeded_predicates: vec![],
+            counterexample: None,
+            bottom_reason: None,
+            decided_by: Some("exact-symbolic".into()),
+            vacuity: None,
+            portfolio: None,
+        };
+        let mut spent = AutoVerifyReport::default();
+        spent.properties.push(row());
+        attach_safety_witnesses_within(&mut spent, TWO_BIT_PULSES, false, Some(0));
+        assert!(spent.properties[0].counterexample.is_none());
+        assert!(matches!(
+            spent.properties[0].outcome,
+            VerifyOutcome::Violated { .. }
+        ));
+        let note = spent
+            .notes
+            .iter()
+            .find(|n| n.kind == "witness-unavailable" && n.property.as_deref() == Some("p"))
+            .unwrap_or_else(|| panic!("a note: {:?}", spent.notes));
+        assert!(
+            format!("{} {}", note.summary, note.detail).contains("no witness search ran"),
+            "{note:?}"
+        );
+        let mut within = AutoVerifyReport::default();
+        within.properties.push(row());
+        attach_safety_witnesses_within(&mut within, TWO_BIT_PULSES, false, Some(60_000));
+        assert!(
+            within.properties[0].counterexample.is_some(),
+            "notes: {:?}",
+            within.notes
         );
     }
 
