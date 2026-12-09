@@ -1779,75 +1779,57 @@ The success documents are schema-pinned and drift-tested like `sv verify-auto`'s
 [`sv-verify-liveness-all-report`](api-schemas/sv-verify-liveness-all-report.schema.json) (the
 `--response` form).
 
-### The withheld VIOLATED: `unestablished-initial-state` (mununu#577)
+### A register that starts at any value: `free-start-values`, `violated-from-free-start` (mununu#1283)
 
-> Source of truth: [`BottomReason::UnestablishedInitialState`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`downgrade_violated_on_unestablished_init`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L1931) — surface: (CLI+API)
+> Source of truth: [`note_free_start_values`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`reset_init::inject_reset_init`](../crates/mununu-core/src/adapter/btor2/reset_init.rs) — surface: (CLI+API)
 
-Every other `⊥` on this page is an engine that did not finish. This one is a verdict that was
-**withheld because it could not be trusted** — the only place mununu turns a definite answer back
-into `unknown`.
+A register starts at a value only when the design text gives it one: a declaration initializer
+(`logic q = 1'b0;`, an `initial` block), or the value the reset leaves in it. mununu does not make
+one up. Every other register is **free at cycle 0**: each of its values is a start state of the
+model. That covers a register no reset reaches (`always_ff @(posedge clk) if (en) q <= d;`), one
+that holds through reset (`next = ite(rst, d, q)`), one whose reset value is read from a memory
+word, and every register of a design with no reset at all.
 
-**The mechanism.** An **asynchronous** reset lowers through yosys `async2sync` into a **mux**, not
-a BTOR2 `init` line. If nothing re-establishes those values, pinning the reset *inactive* removes
-the last path to them and the affected registers are **free at cycle 0** and stay free. A measured
-case: eleven state cells, **one** `init` line — and three confident violations of properties the
-hardware satisfies. [`reset_init::inject_reset_init`](../crates/mununu-core/src/adapter/btor2/reset_init.rs)
-now re-establishes them (mununu#578), so what remains is the residue described below.
+Both verdicts over a free start value are definite:
 
-A free start set **over-approximates** reachability, and [`CLAUDE.md` §Soundness
-Guarantees](../CLAUDE.md#soundness-guarantees) is explicit about what that licenses — sound for
-`HOLDS`, **unsound for `VIOLATED`**. So a universal property can be genuinely violated *in the
-model* by a start state the hardware never occupies. On the design that found this, `AG(drop_q <= k)`
-was violated for every `k` from 1 to 1022 and held only at 1023: the model believed a counter the
-RTL bounds at 1 could begin at its 10-bit maximum.
+- a `HOLDS` is for every power-up value;
+- a `VIOLATED` is a run of the design as written, starting from one of them. It is reported as
+  `violated`, with its trace.
 
-**What is withheld, and what is not.** Only a `Violated` on a **universal** property (Safety /
-Mixed) whose cone touches an init-less register, and only when a reset was pinned inactive.
+The report says what was free, in two kinds of note:
 
-- `HOLDS` is untouched — that is the direction over-approximation makes sound.
-- An **existential** refutation is untouched: a freer start set makes strictly more states
-  reachable, so *"unreachable even from this larger set"* is a **stronger** claim, and an `EF`
-  VIOLATED stays sound for exactly the reason the `AG` one does not.
-  ⚠️ **That holds only for a refutation computed over the same freer model.** It is not a licence to
-  trust any `EF` VIOLATED sitting next to an unsound `AG`: if the two were decided by engines that
-  disagree about the initial state, the `EF` can be wrong on its own terms. Measured on mununu#577's
-  own model, the target its `EF` called unreachable was reachable at cycle 0 — see
-  [mununu#579](https://github.com/Mumunu-team/mununu/issues/579).
+- `free-start-values`, once per run: how many registers start at any value, their names (the
+  first 32, then a count), and whether a reset was pinned.
+- `violated-from-free-start`, once per `violated` row whose cone reads such a register: the
+  registers that row reads. `property` names the row, and the note is a scope caveat.
 
 ```bash
-# which properties had a verdict withheld, and how many registers each cone needs established
+# the violated rows whose run can start from a value the design does not set
 mununu --quiet sv verify-auto design.sv --json \
-  | jq '[.properties[] | select(.bottom_reason.kind == "unestablished-initial-state")
-         | {property: .name, registers: .bottom_reason.registers}]'
+  | jq '[.notes[] | select(.kind == "violated-from-free-start")
+         | {property, registers: .items}]'
 ```
 
-`registers` is per-property, from that property's own cone. `determinism` is `reproducible`: this is
-a property of the model, not of the host, and **no budget is named because raising one cannot help.**
+If the hardware cannot start there, say so in the design: reset the register in the RTL, or give
+it a declaration initializer. An `assume` over the register restricts the runs too, at every
+cycle and not the first only. No flag sets a start value.
 
-**Since [mununu#578](https://github.com/Mumunu-team/mununu/issues/578) the recoverable reset values
-are established automatically**, so this `⊥` no longer fires for the async-reset case that named it.
-A register still free here is one with **no reset value to recover**: it **holds through reset**
-(`next = ite(rst, d, q)`), or **no reset reaches it** (`always_ff @(posedge clk) if (en) q <= d;`),
-so the design genuinely never resets it. Until mununu#1280 a register of the second kind was given
-the value one simulated reset cycle from zero left in it — a power-up the design does not promise —
-on every design the simulation could run (one that reads no memory), and a `HOLDS` could rest on it.
+**What changed in 0.5.12.** Two readings are gone. On a design with **no reset**, every such
+register was started at 0 and the report did not say so; a `HOLDS` could rest on that 0. On a
+design **with** a reset, a universal `VIOLATED` whose cone read such a register was turned into
+`unknown` with `bottom_reason.kind = "unestablished-initial-state"` (mununu#577); that kind is no
+longer produced. The reset values themselves are read by one rule, with or without a memory in
+the model: a register gets its post-reset value when its next-value, under the asserted reset,
+is fixed by the reset and constants alone.
 
-**A `--cutpoint` is deliberately free and is NOT counted.** A cut lifts to a state with no `next` —
-free at every cycle because you asked for it, not because a reset path was lost. Withholding a
-verdict over one would be a precision loss rather than a soundness win, and would break the
-cut-point contract that applying a cut may not change a verdict; the existing cut-point caveat in
-the coverage summary is what governs a violation under a cut.
-
-The remedy is in the RTL: `detail` names the registers; give them a reset value (a reset branch, or
-a declaration initializer) and keep reset-gating on, which is what turns a reset's values into
-`init` lines. `sv verify-auto` cannot take an initial value from the command line or the request
-today — a mununu limitation. Retrying is never the answer.
+**A `--cutpoint` is not listed.** A cut lifts to a state with no `next`: free at every cycle
+because you asked for it. Its own caveat in the coverage summary governs a violation under a cut.
 
 ### A violation through an undriven net: `violation-over-free-leaves` (mununu#750)
 
 > Source of truth: [`BottomReason::ViolationOverFreeLeaves`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`withhold_violated_over_free_leaves`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2101) — surface: (CLI+API)
 
-The second withheld VIOLATED. A module missing from the source set is not modelled: the lift
+A withheld VIOLATED. A module missing from the source set is not modelled: the lift
 leaves its outputs as undriven nets, free at every cycle, and so is any unconnected wire. A
 `HOLDS` over such a model transfers to the RTL; a `VIOLATED` does not — the trace may need values
 the real module never produces. On the OpenTitan census, four rows violated over a missing
@@ -1869,7 +1851,7 @@ sv-elab needs" under the agent-over-HTTP section.)
 
 > Source of truth: [`BottomReason::ViolationOverClockAsData`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`trap_certificate::named_inputs_in_cone`](../crates/mununu-core/src/adapter/trap_certificate.rs) — surface: (CLI+API)
 
-The third withheld VIOLATED. The model steps once per clock edge, so a flop never sees its clock
+Another withheld VIOLATED. The model steps once per clock edge, so a flop never sees its clock
 as a value. Logic that reads the clock *level* does: a latch enabled by the clock
 (`always_latch if (!clk) l = d;`, the classic clock-gate and latch-based pipeline) lifts as
 `l = ite(clk, S, d)`, and `clk` becomes a free input, unrelated to the edges the flops fire on.
@@ -1950,8 +1932,7 @@ every cube consistent with the `init` lines (config pins still take precedence).
 enumerates it only up to **16**; past that the property abstains with
 `bottom_reason.kind == "unestablished-initial-cubes"` — `free_dimensions`, `cap`, and `registers`
 (how many init-less registers contribute, i.e. the size of the remedy). `determinism` is
-`reproducible`; no budget is named because none applies. Unlike `unestablished-initial-state` above,
-**nothing was decided and then withheld** — the start set was never read.
+`reproducible`; no budget is named because none applies. **Nothing was decided and then withheld** — the start set was never read.
 
 The remedy is the same: establish the value in the RTL — `detail` names the registers; give them a
 reset value and keep reset-gating on (the reset's values are injected as `init`). `--pin` ties a

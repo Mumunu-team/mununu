@@ -1954,16 +1954,33 @@ fn attach_safety_witnesses_within(
     report.notes.extend(misses);
 }
 
-fn downgrade_violated_on_unestablished_init(report: &mut AutoVerifyReport, model_btor2: &str) {
-    // Only fires when a reset was pinned inactive — that pin is what removes the reset path.
-    if report.diagnostics.gated_resets.is_empty() {
+/// The most register names a start-value note lists; the rest are counted.
+const FREE_START_NAMES_LISTED: usize = 32;
+
+/// mununu#1283 — say which registers start FREE, and which `VIOLATED` rows can start from one.
+///
+/// A state cell with no `init` line is free at cycle 0: the design neither initialises it nor
+/// gives it a value under the reset that was pinned, so every value is a start state. That is
+/// the model's reading of an uninitialised register, and both verdicts over it are definite: a
+/// `HOLDS` is for every such value, and a `VIOLATED` is a run from one of them.
+///
+/// Until this change the reading was hidden twice. On a design with no reset every such cell
+/// was started at 0 with nothing said; on a design with a reset a `VIOLATED` whose cone
+/// touched one was withheld as `unestablished-initial-state` (mununu#577). The second was also
+/// the net under a reset value the lift could not read; the one reader of `reset_init` now
+/// reads those, so a cell still free is one whose value after reset depends on its power-up.
+///
+/// A cell with no `next` (a `--cutpoint`, a black-boxed output) is free at every cycle by the
+/// user's choice and has its own note; it is not listed here (mununu#578).
+fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
+    const KIND: &str = "free-start-values";
+    if report.notes.iter().any(|n| n.kind == KIND) {
         return;
     }
     let Ok(file) = crate::adapter::btor2::parser::parse(model_btor2) else {
         return;
     };
     use crate::adapter::btor2::ast::Node;
-    // State cells carrying no `init` line: their cycle-0 value is unconstrained.
     let has_init: std::collections::HashSet<crate::adapter::btor2::ast::Nid> = file
         .lines
         .iter()
@@ -1972,20 +1989,6 @@ fn downgrade_violated_on_unestablished_init(report: &mut AutoVerifyReport, model
             _ => None,
         })
         .collect();
-    // mununu#578 — a state with NO `next` is excluded, and the distinction is load-bearing.
-    //
-    // Such a cell is a `--cutpoint` or a blackboxed submodule output: free at EVERY cycle because
-    // the user asked for it, not because a reset path was lost. Withholding a `Violated` over one
-    // is not a soundness win, it is a precision loss — the cutpoint contract already states that a
-    // violation under a cut may be spurious, and mununu warns accordingly rather than abstaining.
-    //
-    // Measured: with these included, `e2e_cutpoint_stays_an_over_approximation_no_verdict_flips`
-    // fails. Cutting a register leaves it init-less, and `AG(st_q == 0)` — violated because `st_q`
-    // leaves 0, which freeing the cut register can only make *more* reachable — was downgraded to
-    // ⊥ purely because a cut cell sat in its cone. A cut point must not change a verdict.
-    //
-    // This is the same line `reset_init::inject_reset_init` draws: free-by-construction is not a
-    // reset question. Both sides now agree on it.
     let has_next: std::collections::HashSet<crate::adapter::btor2::ast::Nid> = file
         .lines
         .iter()
@@ -1994,7 +1997,7 @@ fn downgrade_violated_on_unestablished_init(report: &mut AutoVerifyReport, model
             _ => None,
         })
         .collect();
-    let uninit: std::collections::HashSet<crate::adapter::btor2::ast::Nid> = file
+    let free: std::collections::HashSet<crate::adapter::btor2::ast::Nid> = file
         .lines
         .iter()
         .filter(|l| {
@@ -2004,45 +2007,92 @@ fn downgrade_violated_on_unestablished_init(report: &mut AutoVerifyReport, model
         })
         .map(|l| l.nid)
         .collect();
-    if uninit.is_empty() {
+    if free.is_empty() {
         return;
     }
     let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
+    // The registers by the names the design gives them (an unnamed state by its node id).
+    let named = |nids: &mut dyn Iterator<Item = crate::adapter::btor2::ast::Nid>| -> Vec<String> {
+        let mut names: Vec<String> = nids
+            .map(|n| symbols.get(&n).cloned().unwrap_or_else(|| format!("n{n}")))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    let listed = |names: &[String]| -> String {
+        let shown = names
+            .iter()
+            .take(FREE_START_NAMES_LISTED)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        match names.len().saturating_sub(FREE_START_NAMES_LISTED) {
+            0 => shown,
+            more => format!("{shown} and {more} more"),
+        }
+    };
+    let reset = if report.diagnostics.gated_resets.is_empty() {
+        "no reset was found or pinned".to_string()
+    } else {
+        format!(
+            "the reset pinned inactive ({}) does not give them a value",
+            report.diagnostics.gated_resets.join(", ")
+        )
+    };
+    let all = named(&mut free.iter().copied());
+    report.notes.push(VerificationNote {
+        kind: KIND.to_string(),
+        level: NoteLevel::Info,
+        summary: format!(
+            "{} register(s) start at any value: the design does not initialise them and {reset}",
+            all.len()
+        ),
+        detail: format!(
+            "Every value of these registers is a start state of the model: {}. A HOLDS is for \
+             every such value. A VIOLATED may start from one of them; the rows that can are \
+             listed in their own notes. To fix a register's start value, reset it in the RTL \
+             or give it a declaration initializer (`logic q = 1'b0;`).",
+            listed(&all)
+        ),
+        items: all.iter().take(FREE_START_NAMES_LISTED).cloned().collect(),
+        property: None,
+    });
 
-    for p in report.properties.iter_mut() {
+    let mut rows: Vec<VerificationNote> = Vec::new();
+    for p in &report.properties {
         if !matches!(p.outcome, VerifyOutcome::Violated { .. }) {
             continue;
         }
         let Ok(formula) = crate::mu_calculus::parser::parse(&p.formula) else {
             continue;
         };
-        // Existential refutations stay sound under a freer start set (see above).
-        if !matches!(
-            formula.property_class(),
-            crate::mu_calculus::PropertyClass::Safety | crate::mu_calculus::PropertyClass::Mixed
-        ) {
-            continue;
-        }
         let atoms = crate::adapter::btor2::symbolic_bitblast::formula_seed_atoms(&formula);
         let cone = crate::adapter::btor2::dep_graph::cone_leaf_nids(&file, &atoms);
-        // mununu#1121 — the registers by the names the design gives them (an unnamed state by
-        // its BTOR2 node id), so the remedy can point at them.
-        let mut touched: Vec<String> = cone
-            .iter()
-            .filter(|n| uninit.contains(n))
-            .map(|n| symbols.get(n).cloned().unwrap_or_else(|| format!("n{n}")))
-            .collect();
-        touched.sort();
-        touched.dedup();
+        let touched = named(&mut cone.iter().copied().filter(|n| free.contains(n)));
         if touched.is_empty() {
             continue;
         }
-        p.outcome = VerifyOutcome::Unknown { unknown_cells: 0 };
-        p.bottom_reason = Some(BottomReason::UnestablishedInitialState {
-            registers: touched,
-            gated_resets: report.diagnostics.gated_resets.clone(),
+        rows.push(VerificationNote {
+            kind: "violated-from-free-start".to_string(),
+            level: NoteLevel::ScopeCaveat,
+            summary: format!(
+                "{}: VIOLATED, and {} register(s) it reads start at any value",
+                p.name,
+                touched.len()
+            ),
+            detail: format!(
+                "The counterexample may start from a value of {} that the design never \
+                 establishes. It is a run of the design as written: nothing resets or \
+                 initialises those registers. If the hardware cannot start there, reset the \
+                 register in the RTL or give it a declaration initializer, and run again.",
+                listed(&touched)
+            ),
+            items: touched.into_iter().take(FREE_START_NAMES_LISTED).collect(),
+            property: Some(p.name.clone()),
         });
     }
+    report.notes.extend(rows);
 }
 
 /// How a formula quantifies over paths, read off its modalities under polarity (a `[]` under an
@@ -4841,9 +4891,9 @@ pub(crate) fn replan_merged(
             breadcrumb.record(i, &p.name, p.outcome.label(), "escalated", None);
         }
     }
-    downgrade_violated_on_unestablished_init(report, design_btor2);
     attach_safety_witnesses(report, design_btor2, reset_pinned);
     withhold_violated_over_free_leaves(report, design_btor2);
+    note_free_start_values(report, design_btor2);
     report.notes.extend(notes);
     refresh_coverage_summary(report);
     drop_stale_bottom_reasons(report);
@@ -5693,12 +5743,9 @@ pub(crate) fn prepare_model(
     // state, not the init-less 0). Runs on the reset-FREE BTOR2 (before the pin below).
     btor2 = crate::adapter::btor2::reset_init::inject_reset_init(&btor2, &reset_pins)?;
 
-    // Complete the init to the `setundef -zero` power-up for a RESET-LESS design, so every engine
-    // starts from the same state (the portfolio otherwise leaves an init-less cell free → engine
-    // disagreement). Scoped to reset-less designs; a reset-based design's free-init is real behavior.
-    if opts.gate_reset && reset_pins.is_empty() {
-        btor2 = crate::adapter::btor2::reset_init::inject_zero_init(&btor2)?;
-    }
+    // A design with no reset gets no start value from this tool (mununu#1283): a register the
+    // design does not initialise is free at cycle 0, every value a start state. It used to be
+    // started at 0 here, and a HOLDS could rest on that power-up without the report saying so.
 
     // Augment only the `__past` shadows whose base resolves to a shadowable
     // signal — a state cell or a primary input (a renamed base is skipped → its
@@ -7888,10 +7935,9 @@ pub(crate) fn verify_auto_impl(
         .map(|(sig, val)| format!("{sig}={val}"))
         .collect();
     report.diagnostics.cutpoint_signals = yosys_opts.cutpoint_signals.clone();
-    // mununu#577 — withhold a `Violated` that rests on a register whose initial value was never
-    // established. Runs as a post-pass, after the rescue/escalation ladder, so it catches every
-    // path that can produce one rather than nine push sites.
-    downgrade_violated_on_unestablished_init(&mut report, &btor2);
+    // mununu#1283 — which registers start free, and which VIOLATED rows can start from one. A
+    // post-pass, after the rescue/escalation ladder, so it sees every path's final verdicts.
+    note_free_start_values(&mut report, &btor2);
     // PR A1 — under a fault posture, the antecedent-vacuity check of every sec_cm chain row.
     if let Some(applied) = fault.as_ref() {
         check_antecedent_vacuity(&mut report, &btor2, reset_pinned, &applied.sec_cm_rows);
@@ -8753,23 +8799,6 @@ pub enum BottomReason {
     /// that engine's own message. This one is the harness budget, and it is the one case where
     /// "retry with more budget" is the right consumer response.
     BudgetExpired,
-    /// mununu#577 — the property's cone contains a register whose INITIAL VALUE was never
-    /// established, so a `Violated` cannot be trusted.
-    ///
-    /// An async reset lowers to a mux rather than a BTOR2 `init`; reset-gating then pins the reset
-    /// INACTIVE, removing the only path that would drive those registers to their reset values.
-    /// The result is a free cycle-0 state — an over-approximation of reachability, which licenses
-    /// a definite `HOLDS` and **never** a definite `VIOLATED`.
-    ///
-    /// `determinism` is `Reproducible`: this is a property of the model, not of the host. Re-running
-    /// will not change it; establishing the reset values will.
-    UnestablishedInitialState {
-        /// The init-less registers the property's cone touches, by the design's names (an
-        /// unnamed BTOR2 state as `n<id>`), sorted. The API's `registers` field is their count.
-        registers: Vec<String>,
-        /// The resets pinned inactive, which is what removed the reset path.
-        gated_resets: Vec<String>,
-    },
     /// mununu#750 — the property was refuted on a model that is FREER than the RTL: its cone reads
     /// an undriven net (an anonymous BTOR2 `input`: an unconnected wire, or the output of a module
     /// missing from the source set). The trace is a may-trace: the real driver may never produce
@@ -8951,7 +8980,6 @@ impl BottomReason {
             Self::SafetyShapeNotReducible
             | Self::NoStateModelNonSafety
             | Self::EngineContradiction { .. }
-            | Self::UnestablishedInitialState { .. }
             | Self::ViolationOverFreeLeaves { .. }
             | Self::ViolationOverClockAsData { .. }
             | Self::ExistentialHoldsOverFreeLeaves { .. }
@@ -8974,7 +9002,6 @@ impl BottomReason {
             Self::EngineCrashed { .. } => "engine-crashed",
             Self::BudgetExpired => "budget-expired",
             Self::MemoryCeilingExceeded => "memory-ceiling-exceeded",
-            Self::UnestablishedInitialState { .. } => "unestablished-initial-state",
             Self::ViolationOverFreeLeaves { .. } => "violation-over-free-leaves",
             Self::ViolationOverClockAsData { .. } => "violation-over-clock-as-data",
             Self::ExistentialHoldsOverFreeLeaves { .. } => "existential-holds-over-free-leaves",
@@ -12586,86 +12613,103 @@ mod tests {
         );
     }
 
-    /// mununu#577 REPRODUCER — a `Violated` resting on an unestablished initial value is withheld.
+    /// A report of `Violated` rows (and one `Holds`) over the given formulas, for the start-value
+    /// notes.
+    fn start_value_report(rows: &[(&str, &str, bool)], gated: &[&str]) -> AutoVerifyReport {
+        let mut report = AutoVerifyReport {
+            properties: rows
+                .iter()
+                .map(|(name, formula, violated)| PropertyVerdict {
+                    name: (*name).into(),
+                    label: None,
+                    kind: SvaKind::Assert,
+                    formula: (*formula).into(),
+                    outcome: if *violated {
+                        VerifyOutcome::Violated { false_cells: 1 }
+                    } else {
+                        VerifyOutcome::Holds
+                    },
+                    seeded_predicates: Vec::new(),
+                    counterexample: None,
+                    bottom_reason: None,
+                    decided_by: None,
+                    vacuity: None,
+                    portfolio: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        report.diagnostics.gated_resets = gated.iter().map(|g| (*g).to_string()).collect();
+        report
+    }
+
+    /// mununu#1283 — a `Violated` whose cone reads a register that starts at any value STAYS
+    /// `Violated`, and the report says so twice: one note lists the free registers of the model,
+    /// one note per such row names the registers that row reads.
     ///
-    /// Measured on `sprite_eval`: an async reset lifts to a mux rather than a BTOR2 `init`, so the
-    /// model carried ONE `init` line for ELEVEN state cells; reset-gating then pinned `rst_n`
-    /// inactive, removing the last path to the reset values. `AG(drop_q <= 1)` came back a
-    /// confident VIOLATED on a counter the RTL bounds at 1, because in the model `drop_q` may
-    /// simply START at 1023.
-    ///
-    /// Fails on the parent commit, where the violation was reported as-is.
+    /// This replaces the mununu#577 withholding (`unestablished-initial-state`), under which the
+    /// row became `unknown`. A register the design neither resets nor initialises does start at
+    /// any value, so the run is one of the design as written.
     #[test]
-    fn a_violated_resting_on_an_unestablished_initial_value_is_withheld() {
-        // `cnt` has NO `init` line: its cycle-0 value is unconstrained.
+    fn x1283_a_violated_from_a_free_start_value_stays_violated_and_names_the_registers() {
+        // `cnt` has NO `init` line: its cycle-0 value is unconstrained. `ok` has one.
         const NO_INIT: &str = "\
 1 sort bitvec 10
 2 state 1 cnt
 3 one 1
 4 add 1 2 3
 5 next 1 2 4
+6 state 1 ok
+7 zero 1
+8 init 1 6 7
+9 next 1 6 6
 ";
-        let mk = |name: &str, formula: &str, outcome: VerifyOutcome| PropertyVerdict {
-            name: name.into(),
-            label: None,
-            kind: SvaKind::Assert,
-            formula: formula.into(),
-            outcome,
-            seeded_predicates: Vec::new(),
-            counterexample: None,
-            bottom_reason: None,
-            decided_by: None,
-            vacuity: None,
-            portfolio: None,
-        };
-        let mut report = AutoVerifyReport {
-            properties: vec![
-                // universal, cone touches `cnt`, VIOLATED → must be withheld
-                mk(
-                    "ag",
-                    "nu X. ((cnt <= 1) && [] X)",
-                    VerifyOutcome::Violated { false_cells: 1 },
-                ),
-                // existential refutation → stays sound under a freer start set, left alone
-                mk(
-                    "ef",
-                    "mu Z. ((cnt == 2) || <> Z)",
-                    VerifyOutcome::Violated { false_cells: 1 },
-                ),
-                // a HOLDS is never made unsound by a freer start set
-                mk(
-                    "hold",
-                    "nu X. ((cnt <= 1023) && [] X)",
-                    VerifyOutcome::Holds,
-                ),
+        let mut report = start_value_report(
+            &[
+                ("ag", "nu X. ((cnt <= 1) && [] X)", true),
+                ("ag_ok", "nu X. ((ok <= 1) && [] X)", true),
+                ("hold", "nu X. ((cnt <= 1023) && [] X)", false),
             ],
-            ..Default::default()
-        };
-        report.diagnostics.gated_resets = vec!["rst_n=1".into()];
-
-        downgrade_violated_on_unestablished_init(&mut report, NO_INIT);
-
-        let by = |n: &str| report.properties.iter().find(|p| p.name == n).unwrap();
-        assert!(
-            matches!(by("ag").outcome, VerifyOutcome::Unknown { .. }),
-            "a universal VIOLATED over an init-less register must be withheld: {:?}",
-            by("ag").outcome
+            &["rst_n=1"],
         );
-        match &by("ag").bottom_reason {
-            Some(BottomReason::UnestablishedInitialState { registers, .. }) => {
-                assert_eq!(registers.len(), 1, "one init-less register in the cone");
-            }
-            other => panic!("expected the named reason, got {other:?}"),
+
+        note_free_start_values(&mut report, NO_INIT);
+
+        for p in &report.properties {
+            assert!(p.bottom_reason.is_none(), "{}: nothing is withheld", p.name);
         }
-        assert!(
-            matches!(by("ef").outcome, VerifyOutcome::Violated { .. }),
-            "an EXISTENTIAL refutation is stronger under over-approximation and stays: {:?}",
-            by("ef").outcome
+        let by = |n: &str| report.properties.iter().find(|p| p.name == n).unwrap();
+        assert!(matches!(by("ag").outcome, VerifyOutcome::Violated { .. }));
+        assert!(matches!(by("hold").outcome, VerifyOutcome::Holds));
+
+        let model: Vec<_> = report
+            .notes
+            .iter()
+            .filter(|n| n.kind == "free-start-values")
+            .collect();
+        assert_eq!(model.len(), 1, "one note for the model: {:?}", report.notes);
+        assert_eq!(model[0].items, vec!["cnt".to_string()], "`ok` has an init");
+        assert!(model[0].summary.contains("rst_n=1"), "{}", model[0].summary);
+        assert!(model[0].property.is_none());
+
+        let rows: Vec<_> = report
+            .notes
+            .iter()
+            .filter(|n| n.kind == "violated-from-free-start")
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "only the violated row that reads `cnt` gets a note: {rows:?}"
         );
-        assert!(
-            matches!(by("hold").outcome, VerifyOutcome::Holds),
-            "a HOLDS is sound under a freer start set and must not be touched"
-        );
+        assert_eq!(rows[0].property.as_deref(), Some("ag"));
+        assert_eq!(rows[0].level, NoteLevel::ScopeCaveat);
+        assert_eq!(rows[0].items, vec!["cnt".to_string()]);
+
+        // Running the pass again adds nothing.
+        let before = report.notes.len();
+        note_free_start_values(&mut report, NO_INIT);
+        assert_eq!(report.notes.len(), before);
     }
 
     /// mununu#1126 — the other direction: an existential HOLDS (a cover, an `EF`) whose cone
@@ -13078,18 +13122,13 @@ mod tests {
         );
     }
 
-    /// mununu#578 — a `--cutpoint` in the cone must NOT withhold a verdict.
+    /// mununu#578 — a `--cutpoint` is not a free START value.
     ///
     /// A cut register lifts to a state with no `next`: free at every cycle because the user asked
-    /// for it, not because a reset path was lost. Counting it as "unestablished" converts a sound
-    /// `VIOLATED` into ⊥ — a precision loss, not a soundness win — and breaks the cut-point
-    /// contract that applying a cut may not change a verdict.
-    ///
-    /// The e2e `e2e_cutpoint_stays_an_over_approximation_no_verdict_flips` is what caught this, and
-    /// it needs slang + yosys and a container. This is the same question at the layer the decision
-    /// is actually made (CLAUDE.md §14): `cut` has no `next`, `cnt` does, and only `cnt` may count.
+    /// for it. It has its own note, and listing it among the registers the design does not
+    /// initialise would send the reader to add a reset to a net they cut on purpose.
     #[test]
-    fn a_cutpoint_in_the_cone_does_not_withhold_a_violated() {
+    fn a_cutpoint_is_not_listed_among_the_free_start_values() {
         // `cut` is a cut register: a state with NO `next`. `cnt` is an ordinary init-less register.
         const WITH_CUT: &str = "\
 1 sort bitvec 10
@@ -13099,42 +13138,29 @@ mod tests {
 5 next 1 2 4
 6 state 1 cut
 ";
-        let mk = |name: &str, formula: &str| PropertyVerdict {
-            name: name.into(),
-            label: None,
-            kind: SvaKind::Assert,
-            formula: formula.into(),
-            outcome: VerifyOutcome::Violated { false_cells: 1 },
-            seeded_predicates: Vec::new(),
-            counterexample: None,
-            bottom_reason: None,
-            decided_by: None,
-            vacuity: None,
-            portfolio: None,
-        };
-        let mut report = AutoVerifyReport {
-            properties: vec![
-                mk("over_cut_only", "nu X. ((cut <= 1) && [] X)"),
-                mk("over_real_reg", "nu X. ((cnt <= 1) && [] X)"),
+        let mut report = start_value_report(
+            &[
+                ("over_cut_only", "nu X. ((cut <= 1) && [] X)", true),
+                ("over_real_reg", "nu X. ((cnt <= 1) && [] X)", true),
             ],
-            ..Default::default()
-        };
-        report.diagnostics.gated_resets = vec!["rst_n=1".into()];
-
-        downgrade_violated_on_unestablished_init(&mut report, WITH_CUT);
-
-        let by = |n: &str| report.properties.iter().find(|p| p.name == n).unwrap();
-        assert!(
-            matches!(by("over_cut_only").outcome, VerifyOutcome::Violated { .. }),
-            "a cut point is free BY CONSTRUCTION, so it must not withhold a verdict: {:?}",
-            by("over_cut_only").outcome
+            &["rst_n=1"],
         );
-        assert!(
-            matches!(by("over_real_reg").outcome, VerifyOutcome::Unknown { .. }),
-            "a genuine init-less REGISTER must still be withheld — narrowing the guard must not \
-             disable it: {:?}",
-            by("over_real_reg").outcome
-        );
+
+        note_free_start_values(&mut report, WITH_CUT);
+
+        let model = report
+            .notes
+            .iter()
+            .find(|n| n.kind == "free-start-values")
+            .expect("`cnt` starts free");
+        assert_eq!(model.items, vec!["cnt".to_string()]);
+        let rows: Vec<_> = report
+            .notes
+            .iter()
+            .filter(|n| n.kind == "violated-from-free-start")
+            .filter_map(|n| n.property.clone())
+            .collect();
+        assert_eq!(rows, vec!["over_real_reg".to_string()]);
     }
 
     /// mununu#1292 — the cube path's 64-bit start values: a value is carried only when it fits,
@@ -13720,33 +13746,27 @@ mod tests {
         }
     }
 
-    /// mununu#577 — the guard must NOT fire when no reset was pinned: then the free initial value
-    /// is the design's own, not something mununu removed.
+    /// mununu#1283 — a design with NO reset has its init-less registers free too, and the note
+    /// says no reset was found. Before, such a register was started at 0 with nothing said.
     #[test]
-    fn the_init_guard_does_not_fire_without_a_pinned_reset() {
+    fn x1283_the_free_start_note_says_when_no_reset_was_found() {
         const NO_INIT: &str =
             "1 sort bitvec 10\n2 state 1 cnt\n3 one 1\n4 add 1 2 3\n5 next 1 2 4\n";
-        let mut report = AutoVerifyReport {
-            properties: vec![PropertyVerdict {
-                name: "ag".into(),
-                label: None,
-                kind: SvaKind::Assert,
-                formula: "nu X. ((cnt <= 1) && [] X)".into(),
-                outcome: VerifyOutcome::Violated { false_cells: 1 },
-                seeded_predicates: Vec::new(),
-                counterexample: None,
-                bottom_reason: None,
-                decided_by: None,
-                vacuity: None,
-                portfolio: None,
-            }],
-            ..Default::default()
-        };
-        // gated_resets deliberately EMPTY.
-        downgrade_violated_on_unestablished_init(&mut report, NO_INIT);
+        let mut report = start_value_report(&[("ag", "nu X. ((cnt <= 1) && [] X)", true)], &[]);
+        note_free_start_values(&mut report, NO_INIT);
+        assert!(matches!(
+            report.properties[0].outcome,
+            VerifyOutcome::Violated { .. }
+        ));
+        let model = report
+            .notes
+            .iter()
+            .find(|n| n.kind == "free-start-values")
+            .expect("the free register is reported with or without a reset");
         assert!(
-            matches!(report.properties[0].outcome, VerifyOutcome::Violated { .. }),
-            "with no reset pinned there is nothing mununu removed, so the verdict stands"
+            model.summary.contains("no reset was found or pinned"),
+            "{}",
+            model.summary
         );
     }
 
@@ -13785,57 +13805,33 @@ mod tests {
         );
     }
 
-    /// mununu#1121 (U2.1) — the withheld VIOLATED names the init-less registers and a remedy
-    /// that exists on this verb. The old text said "supply an `init` via a sidecar": `sv
-    /// verify-auto` takes no sidecar and no key is called `init`, so the reader had nothing to
-    /// do. Built through the real withholding path over a BTOR2 with a named init-less state.
+    /// mununu#1121 (U2.1) — the note on a `VIOLATED` from a free start value names the registers
+    /// and a remedy the user can take: a change to the RTL. No flag of this verb sets a start
+    /// value, so none is named.
     #[test]
-    fn x1121_the_withheld_violation_names_the_registers_and_a_remedy_this_verb_has() {
+    fn x1121_the_free_start_notes_name_the_registers_and_a_remedy_the_user_can_take() {
         const NO_INIT: &str =
             "1 sort bitvec 10\n2 state 1 cnt\n3 one 1\n4 add 1 2 3\n5 next 1 2 4\n";
-        let mut report = AutoVerifyReport {
-            properties: vec![PropertyVerdict {
-                name: "ag".into(),
-                label: None,
-                kind: SvaKind::Assert,
-                formula: "nu X. ((cnt <= 1) && [] X)".into(),
-                outcome: VerifyOutcome::Violated { false_cells: 1 },
-                seeded_predicates: Vec::new(),
-                counterexample: None,
-                bottom_reason: None,
-                decided_by: None,
-                vacuity: None,
-                portfolio: None,
-            }],
-            diagnostics: ModelDiagnostics {
-                gated_resets: vec!["rst".into()],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        downgrade_violated_on_unestablished_init(&mut report, NO_INIT);
-        let reason = report.properties[0]
-            .bottom_reason
-            .as_ref()
-            .expect("the violation over a free cnt is withheld");
-        assert_eq!(reason.tag(), "unestablished-initial-state");
-        let line = reason.one_line();
-        assert!(
-            line.contains("(cnt)"),
-            "the register the cone touches is named: {line}"
-        );
-        assert!(
-            line.contains("reset value in the RTL") && line.contains("`--no-gate-reset`"),
-            "the remedy is one this verb has: {line}"
-        );
-        assert!(
-            line.contains("cannot take an initial value") && line.contains("mununu limitation"),
-            "the missing input is owned, not hidden: {line}"
-        );
-        assert!(
-            !line.contains("sidecar"),
-            "no sidecar exists on this verb: {line}"
-        );
+        let mut report =
+            start_value_report(&[("ag", "nu X. ((cnt <= 1) && [] X)", true)], &["rst"]);
+        note_free_start_values(&mut report, NO_INIT);
+        for kind in ["free-start-values", "violated-from-free-start"] {
+            let note = report
+                .notes
+                .iter()
+                .find(|n| n.kind == kind)
+                .unwrap_or_else(|| panic!("no `{kind}` note"));
+            let text = &note.detail;
+            assert!(text.contains("cnt"), "the register is named: {text}");
+            assert!(
+                text.contains("reset") && text.contains("declaration initializer"),
+                "the remedy is an RTL change: {text}"
+            );
+            assert!(
+                !text.contains("sidecar") && !text.contains("--"),
+                "no flag or sidecar sets a start value on this verb: {text}"
+            );
+        }
     }
 
     /// mununu#1121 (U2.1) — the cube path's abstention names its registers the same way, and a

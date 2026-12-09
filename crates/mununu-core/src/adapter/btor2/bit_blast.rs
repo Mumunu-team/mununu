@@ -6637,6 +6637,28 @@ fn read_operand(env: &Env, op: Operand) -> Option<Bv> {
 /// stays unknown); a node missed that way is treated by the caller as not constant, the sound
 /// side.
 pub(crate) fn start_constants(file: &Btor2File) -> std::collections::HashMap<Nid, Bv> {
+    known_values(file, &std::collections::HashMap::new(), true)
+}
+
+/// The value of every node that no free state cell and no free input can change, in one cycle.
+///
+/// `inputs` gives the inputs that are held (a reset at its asserted level); every other input
+/// is unknown. With `honor_init` a state cell has the value of its `init` line (the start of a
+/// run); without it every state cell is unknown (any cycle, or a reset cycle entered from any
+/// power-up state).
+///
+/// The rule is the one of [`start_constants`], plus two that need one operand only: an `and`
+/// with a known all-zero operand is zero, and an `or` with a known all-ones operand is all
+/// ones.
+///
+/// SOUNDNESS: a value is given only when it holds whatever the unknowns are. The rule reads
+/// less than the design allows (`x - x` stays unknown); a node missed that way is treated by
+/// the caller as not constant, the sound side.
+pub(crate) fn known_values(
+    file: &Btor2File,
+    inputs: &std::collections::HashMap<Nid, Bv>,
+    honor_init: bool,
+) -> std::collections::HashMap<Nid, Bv> {
     let init_of: std::collections::HashMap<Nid, Operand> = file
         .lines
         .iter()
@@ -6658,7 +6680,8 @@ pub(crate) fn start_constants(file: &Btor2File) -> std::collections::HashMap<Nid
     for line in &file.lines {
         let value = match &line.node {
             Node::Const { .. } => continue,
-            Node::State { .. } => init_of
+            Node::Input { .. } => inputs.get(&line.nid).cloned(),
+            Node::State { .. } if honor_init => init_of
                 .get(&line.nid)
                 .and_then(|op| read_operand(&env, *op)),
             Node::Op {
@@ -6669,8 +6692,23 @@ pub(crate) fn start_constants(file: &Btor2File) -> std::collections::HashMap<Nid
                 }),
                 _ => None,
             },
-            Node::Op { sort, op, args, .. } => super::parser::bv_width(file, *sort)
-                .and_then(|w| eval_op(*op, &line.immediates, args, w, &env).ok()),
+            Node::Op { sort, op, args, .. } => super::parser::bv_width(file, *sort).and_then(|w| {
+                // One operand decides: `and` with zero, `or` with all ones.
+                let absorbing = match op {
+                    Op::And => Some(Bv::zero(w)),
+                    Op::Or => Some(Bv::ones(w)),
+                    _ => None,
+                };
+                if let Some(absorbing) = absorbing
+                    && args
+                        .iter()
+                        .take(2)
+                        .any(|a| read_operand(&env, *a).as_ref() == Some(&absorbing))
+                {
+                    return Some(absorbing);
+                }
+                eval_op(*op, &line.immediates, args, w, &env).ok()
+            }),
             _ => None,
         };
         if let Some(v) = value {
