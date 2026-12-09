@@ -169,6 +169,7 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 | a design `init` did not encode | withheld; reproducible | mununu#1061, mununu#1085 |
 | a memory `init` did not encode | withheld; outranks an inconclusive query; remedy per cause | mununu#1085, mununu#1106 |
 | the candidate set proved empty | withheld; its own remedy | mununu#1085 |
+| the verbs' own cube ladder (`sv` / `btor2 verify-recoverability`, `btor2 verify --engine cube`): a predicate over a name that is a wire or an output, not a state cell or an input | its start value is read off the model when every start state agrees on it (`c = rstn ? cell : 0` with `rstn` starting at 0 is 0); otherwise both truth values over-approximate the start set and a `violated` read only there is `unknown`. Before, a name with no `init` was read as free whatever it was, and a start state the design does not have shipped as `violated` with no trace | mununu#1277 |
 
 **Enumerating test:** none recorded.
 
