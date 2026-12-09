@@ -1846,7 +1846,10 @@ pub struct SvLiftRequest {
     #[serde(default)]
     pub cutpoints: Vec<String>,
     /// Lift a multi-clock design onto the model's one implicit clock instead of refusing it.
-    /// An UNDER-approximation: the domains only ever tick together, so a HOLDS does not transfer.
+    /// Every clock of the model then ticks on every step, so a HOLDS does not transfer to the
+    /// design. A VIOLATED transfers only when the merged clocks can tick together: several input
+    /// clocks, or a gated clock. With a divided clock, a clock tied to a constant, a clock with
+    /// no driver in the lifted design, or both edges of one clock, neither verdict transfers.
     /// Also lets through a design clocked only by a derived (gated, divided, muxed) clock, which
     /// then ticks on every step, and a clock with no driver in the lifted design (a black box, a
     /// cut net, a constant, undriven). Every route reports what was merged: `sv/verify-auto` in
@@ -3195,8 +3198,9 @@ pub struct ModelDiagnosticsView {
     pub lift_retry: Option<String>,
     /// The clock domains `merge_clock_domains` lifted onto one clock, each
     /// `"<net> (<edge>, <n> cells)"`, a derived clock suffixed `", derived: driven by \`<cell>\`"`;
-    /// empty for a design on one root clock. Non-empty means every verdict assumes the domains
-    /// tick together, and a derived one on every step (the `clock-domains-merged` note).
+    /// empty for a design on one root clock. Non-empty means the model ticks every one of them on
+    /// every step; what a verdict is then worth depends on what was merged and is in the
+    /// `clock-domains-merged` note (for some shapes neither verdict transfers).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// mununu#1148, mununu#1180 — a domain whose root the model ticks every step without a
     /// driver it can read ends with ", rooted at black box `<cell>`", ", rooted at a cut net

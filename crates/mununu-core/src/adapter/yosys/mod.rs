@@ -267,12 +267,16 @@ pub struct YosysOptions {
     pub cutpoint_signals: Vec<String>,
     /// When `true`, a design whose flops sit in more than one clock domain (distinct clock nets,
     /// or both edges of one net) is lifted anyway, every domain stepping on the one implicit
-    /// clock of the BTOR2 model. **SOUNDNESS — an UNDER-approximation of the interleavings:**
-    /// the domains only ever tick together, so a crossing defect that needs one domain to tick
-    /// while the other does not (a lost pulse, an incoherent multi-bit bus) is invisible and a
-    /// HOLDS does not transfer. Roadmap B2: it also lets through a design whose one domain is a
+    /// clock of the BTOR2 model. **SOUNDNESS:** the domains only ever tick together, so a
+    /// crossing defect that needs one domain to tick while the other does not (a lost pulse, an
+    /// incoherent multi-bit bus) is invisible and a HOLDS does not transfer. For several input
+    /// clocks or a gated clock that is an under-approximation of the interleavings and a
+    /// VIOLATED transfers; for a divided clock, a constant, a clock with no driver in the lifted
+    /// design or both edges of one clock, lockstep is not a run of the design and neither verdict
+    /// transfers (mununu#1202; `MergedClockShape` words the report's caveat by the shape).
+    /// Roadmap B2: it also lets through a design whose one domain is a
     /// DERIVED clock (gated, divided, muxed — [`ClockDomain::derived_from`]), which the model then
-    /// ticks on every step; for a divided clock neither verdict transfers. Default `false`: such a
+    /// ticks on every step. Default `false`: such a
     /// design is refused at lift time ([`clock_domains_with_hierarchy`]). It also lets through a clock the
     /// lifted design holds no driver for (mununu#1148, mununu#1180).
     ///

@@ -504,7 +504,10 @@ pub(crate) fn lift_decision_notes(
     if !decisions.cut_points.is_empty() {
         notes.push(VerificationNote {
             kind: CONTROL_SLICE.into(),
-            level: NoteLevel::ScopeCaveat,
+            // mununu#1219 — a soundness caveat on every reader, like `blackbox-cut`: what a
+            // result under a cut says of the design is in the detail, and for some readers it
+            // is nothing.
+            level: NoteLevel::SoundnessCaveat,
             summary: if clocked {
                 format!(
                     "{} cut point(s) requested — a net cut there is a free value in the model, \
@@ -636,8 +639,9 @@ mod tests {
         fn level(self) -> NoteLevel {
             match self {
                 Decision::Retry | Decision::FlopStub => NoteLevel::Info,
-                Decision::Parameter | Decision::CutPoint => NoteLevel::ScopeCaveat,
-                Decision::CutModule => NoteLevel::SoundnessCaveat,
+                Decision::Parameter => NoteLevel::ScopeCaveat,
+                // mununu#1219 — both cuts leave nets free: one level for both.
+                Decision::CutPoint | Decision::CutModule => NoteLevel::SoundnessCaveat,
             }
         }
 
@@ -966,6 +970,92 @@ mod tests {
             cdc_lint_lift_lines(&Fixture::all().decisions(Vec::new())).len(),
             in_the_lint_lift.count()
         );
+    }
+
+    /// mununu#1202 — what varies is the shape that was merged. Every root the lift can describe
+    /// has a shape (exhaustive: a new `ClockRoot` is a compile error in `root_of`), both edges
+    /// of one net is a shape no root distinguishes, and the caveat says "neither verdict
+    /// transfers" exactly for the shapes under which lockstep is not a run of the design.
+    #[test]
+    fn x1202_every_clock_root_has_a_merged_shape() {
+        use crate::adapter::slang::verify_auto_text::{
+            MergedClockShape as Shape, merged_clock_domains_note,
+        };
+        use crate::adapter::yosys::{ClockDomain, ClockRoot, describe_clock_domains};
+        fn expected(root: &ClockRoot) -> Shape {
+            match root {
+                ClockRoot::Input => Shape::IndependentInputs,
+                ClockRoot::Derived(_) => Shape::Derived,
+                ClockRoot::Undriven
+                | ClockRoot::Constant { .. }
+                | ClockRoot::BlackBox(_)
+                | ClockRoot::BlackBoxPort(_)
+                | ClockRoot::MultiDriven(_)
+                | ClockRoot::Cut => Shape::NotARunOfTheDesign,
+            }
+        }
+        let domain = |net: &str, posedge: bool, root: ClockRoot| ClockDomain {
+            net: net.to_string(),
+            posedge,
+            cells: 2,
+            root,
+        };
+        let describe = |domains: &[ClockDomain]| -> Vec<String> {
+            domains
+                .iter()
+                .map(|d| describe_clock_domains(std::slice::from_ref(d)))
+                .collect()
+        };
+        let roots = [
+            ClockRoot::Input,
+            ClockRoot::Derived("$and".into()),
+            ClockRoot::Undriven,
+            ClockRoot::Constant {
+                value: "0".into(),
+                register: "q".into(),
+            },
+            ClockRoot::BlackBox("pll".into()),
+            ClockRoot::BlackBoxPort(names(&["pad"])),
+            ClockRoot::MultiDriven(names(&["$and", "osc"])),
+            ClockRoot::Cut,
+        ];
+        for root in roots {
+            // Beside a plain input clock on another net, the root decides the shape.
+            let merged = describe(&[
+                domain("clk_a", true, ClockRoot::Input),
+                domain("clk_b", true, root.clone()),
+            ]);
+            let want = expected(&root);
+            assert_eq!(Shape::of(&merged), want, "{root:?}: {merged:?}");
+            let note = merged_clock_domains_note(&merged).expect("two domains");
+            assert_eq!(note.level, NoteLevel::SoundnessCaveat);
+            for text in [&note.summary, &note.detail] {
+                assert_eq!(
+                    text.to_lowercase().contains("neither verdict transfers"),
+                    want == Shape::NotARunOfTheDesign,
+                    "{root:?}: {text}"
+                );
+            }
+            assert_eq!(
+                note.detail
+                    .contains("A VIOLATED is a run of the design in which"),
+                want == Shape::IndependentInputs,
+                "{root:?}: {}",
+                note.detail
+            );
+        }
+        // Both edges of ONE input clock: two plain-input domains that never tick together.
+        let both = describe(&[
+            domain("clk", true, ClockRoot::Input),
+            domain("clk", false, ClockRoot::Input),
+        ]);
+        assert_eq!(Shape::of(&both), Shape::NotARunOfTheDesign, "{both:?}");
+        // Opposite edges of two different clocks can coincide.
+        let two = describe(&[
+            domain("clk_a", true, ClockRoot::Input),
+            domain("clk_b", false, ClockRoot::Input),
+        ]);
+        assert_eq!(Shape::of(&two), Shape::IndependentInputs, "{two:?}");
     }
 
     /// mununu#1285 — every reader has a sentence for a register that starts at any value, the

@@ -2568,8 +2568,11 @@ struct SvLiftArgs {
     #[arg(long = "top", value_name = "NAME")]
     top: Option<String>,
     /// Lift a multi-clock design onto the model's one implicit clock instead of refusing it.
-    /// An UNDER-approximation: the domains only ever tick together, so a crossing defect cannot
-    /// occur and a HOLDS does not transfer. Every verb's report says so: the
+    /// Every clock of the model then ticks on every step, so a HOLDS does not transfer to the
+    /// design. A VIOLATED transfers only when the merged clocks can tick together: several input
+    /// clocks, or a gated clock. With a divided clock, a clock tied to a constant, a clock with
+    /// no driver in the lifted design, or both edges of one clock, neither verdict transfers.
+    /// Every verb's report says which it is: the
     /// `clock-domains-merged` soundness caveat, in `notes` on `sv verify-auto` and in
     /// `lift_notes` on the other verbs. Also lets through a design clocked only by a derived
     /// (gated, divided, muxed) clock, which then ticks on every step, and a clock with no

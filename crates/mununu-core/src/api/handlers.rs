@@ -7137,7 +7137,7 @@ endmodule
         });
         let want = [
             (PARAMETER_OVERRIDE, "scope-caveat", "LIMIT=2"),
-            (CONTROL_SLICE, "scope-caveat", "busy"),
+            (CONTROL_SLICE, "soundness-caveat", "busy"),
             (BLACKBOX_CUT, "soundness-caveat", "vendor_cell"),
         ];
         // The decisions a note list does not report, as `(kind, why)`.
