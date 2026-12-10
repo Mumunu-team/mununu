@@ -5817,6 +5817,10 @@ fn run_symbolic_cegar_cli(
     if let Some(p) = sidecar {
         let sidecar_content = std::fs::read_to_string(p)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", p.display()))?;
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &sidecar_content,
+            &p.display().to_string(),
+        )?;
         options.sidecar_json = Some(sidecar_content);
     }
     // R-F5.5b — the symbolic CEGAR loop (WP refinement on ⊥, rebuilding the BDD
@@ -6060,6 +6064,10 @@ fn run_cegar_cli(
     if let Some(sidecar_path) = params.sidecar {
         let sidecar_content = std::fs::read_to_string(sidecar_path)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", sidecar_path.display()))?;
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &sidecar_content,
+            &sidecar_path.display().to_string(),
+        )?;
         adapter_options.sidecar_json = Some(sidecar_content);
         adapter_options.sidecar_path = Some(sidecar_path.to_path_buf());
     }
@@ -6316,6 +6324,12 @@ fn btor2_discover(args: Btor2DiscoverArgs) -> Result<(), String> {
                 sidecar_path.display()
             )
         })?;
+        // mununu#1215 — the merge would write the sidecar back without the removed key and
+        // say nothing; the user is told what the key was and what to do instead.
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &body,
+            &sidecar_path.display().to_string(),
+        )?;
         serde_json::from_str(&body).map_err(|e| {
             format!(
                 "Failed to parse existing sidecar '{}': {e}",
@@ -8059,8 +8073,9 @@ fn sv_discover(args: SvDiscoverArgs) -> Result<(), String> {
         ..Default::default()
     };
 
-    let cells = mununu_core::adapter::yosys::sv_discover_state_cells(&content, &yopts)
+    let discovery = mununu_core::adapter::yosys::sv_discover_state_cells(&content, &yopts)
         .map_err(|e| format!("sv discover: {e}"))?;
+    let cells = discovery.cells;
 
     let module = args.top.clone().unwrap_or_else(|| "TOP_MODULE".to_string());
     let skeleton = build_discover_skeleton(&module, &cells);
@@ -8078,6 +8093,11 @@ fn sv_discover(args: SvDiscoverArgs) -> Result<(), String> {
         multi_bit,
         cells.len() - multi_bit,
     );
+    // mununu#1215 — what the lift decided (a module cut to free outputs, an `x` constant read
+    // as free, a second run of the script): the cells above are those of that model.
+    for line in &discovery.lift_notes {
+        eprintln!("sv discover: {line}");
+    }
     if total_bits > 20 {
         eprintln!(
             "sv discover: raw state width {total_bits} exceeds MAX_STATE_BITS=20 — \

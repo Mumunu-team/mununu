@@ -629,29 +629,15 @@ pub struct SignalAnnotation {
     #[serde(default, skip_serializing_if = "is_false")]
     pub combinational: bool,
 
-    /// R-Y2 (§Phase 8 §8.1) — per-signal init policy override. When
-    /// not `Inherit`, this signal's undef bits are treated per the
-    /// chosen policy (zero / anyconst / anyseq) regardless of the
-    /// global `YosysOptions::setundef_*` flags. The Yosys script-
-    /// builder emits `setattr -mod -set <attr> <val> w:<name>`
-    /// between `read_verilog` and `proc` to apply the override.
-    /// **Default `Inherit`** — strict additivity; legacy sidecars
-    /// unchanged.
-    #[serde(default, skip_serializing_if = "is_inherit_init_policy")]
-    pub init_policy: InitPolicy,
-
-    /// R-Y4 (§Phase 8) — bounded-havoc init value set. When set AND
-    /// `init_policy == Anyconst`, Path 3's per-anyconst-value
-    /// initial-state enumeration restricts the admissible init
-    /// values for this signal to the listed values (instead of
-    /// enumerating every value in the cell's abstract admissible
-    /// set). Useful when the hardware spec documents a restricted
-    /// reset-sample range (e.g. "reset value is one of 0..4" on a
-    /// 3-bit register that admits 0..7) or when the user wants to
-    /// focus the verifier on specific bug-relevant init samples.
+    /// R-Y4 (§Phase 8) — bounded start-value set. A register the design gives no start
+    /// value starts at any value in the explicit model (mununu#1297); when this is set, the
+    /// enumeration of its start values is restricted to the listed ones (instead of every
+    /// value in the cell's abstract admissible set). Useful when the hardware spec documents
+    /// a restricted reset-sample range (e.g. "reset value is one of 0..4" on a 3-bit register
+    /// that admits 0..7) or when the user wants to focus the verifier on specific start
+    /// values. It is an assumption of the user's, and the lift says it was applied.
     ///
-    /// Strictly additive: when empty/None OR when `init_policy` is
-    /// not `Anyconst`, Path 3's existing enumeration runs unchanged.
+    /// When empty/None the full enumeration runs.
     /// Values outside the cell's abstract admissible set (e.g.
     /// outside the typedef's UNMATCHED-extended set after R-S5
     /// widening) are silently skipped by the cartesian product
@@ -693,8 +679,8 @@ pub struct SignalAnnotation {
     /// start"); refinement narrows on demand.
     ///
     /// Distinct from [`Self::bounded_init`] (R-Y4): `bounded_init`
-    /// is the BIT-BLAST path's per-anyconst-value initial-state
-    /// enumeration (`init_policy: Anyconst` only); `config_values`
+    /// is the BIT-BLAST path's start-value enumeration of a register
+    /// the design gives no start value; `config_values`
     /// is the PREDICATE-CUBE path's hyper-must initial-state
     /// admission. Both fields may coexist on the same signal — the
     /// bit-blast path reads `bounded_init`; the cube path reads
@@ -753,12 +739,6 @@ pub struct SignalAnnotation {
     pub note: Option<String>,
 }
 
-/// R-Y2 — serde skip-helper: skip serialising `init_policy` when it
-/// is the default `Inherit`. Keeps existing sidecars round-trip stable.
-fn is_inherit_init_policy(p: &InitPolicy) -> bool {
-    matches!(p, InitPolicy::Inherit)
-}
-
 impl SvAnnotation {
     /// R-S1 (§Phase 9 §9.1, 2026-06-11) — compute the effective
     /// parameter override map for this annotation.
@@ -786,30 +766,6 @@ impl SvAnnotation {
         let mut out: HashMap<String, i64> = self.parameters.clone();
         for (name, concretization) in &self.parameter_concretizations {
             out.insert(name.clone(), concretization.value);
-        }
-        out
-    }
-
-    /// R-Y2 (§Phase 8 §8.1) — Collect per-signal init-policy overrides
-    /// from the sidecar's `signals` + `inputs` declarations. Returns
-    /// `(signal_name, InitPolicy)` pairs for every signal whose policy
-    /// is not `Inherit`. The Yosys script-builder consumes this to
-    /// emit `setattr -mod -set <attr> <val> w:<signal>` commands.
-    ///
-    /// Order is deterministic (signals first, in declaration order,
-    /// then inputs in declaration order) so the emitted script is
-    /// stable across runs.
-    pub fn init_policy_overrides(&self) -> Vec<(String, InitPolicy)> {
-        let mut out: Vec<(String, InitPolicy)> = Vec::new();
-        for sig in &self.signals {
-            if !matches!(sig.init_policy, InitPolicy::Inherit) {
-                out.push((sig.name.clone(), sig.init_policy));
-            }
-        }
-        for inp in &self.inputs {
-            if !matches!(inp.init_policy, InitPolicy::Inherit) {
-                out.push((inp.name.clone(), inp.init_policy));
-            }
         }
         out
     }
@@ -1216,14 +1172,6 @@ pub struct InputAnnotation {
     /// between driving and receiving modules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_name: Option<String>,
-
-    /// R-Y2 (§Phase 8 §8.1) — per-input init policy override. Same
-    /// semantics as `SignalAnnotation::init_policy`; used when an
-    /// input port is the under-constrained constant the property
-    /// depends on (e.g. fuse / strap bits in the Caliptra context).
-    /// **Default `Inherit`** — strict additivity.
-    #[serde(default, skip_serializing_if = "is_inherit_init_policy")]
-    pub init_policy: InitPolicy,
 }
 
 /// Abstraction strategy for a signal.
@@ -1250,74 +1198,6 @@ pub enum SignalAbstraction {
 pub struct ValueMapEntry {
     pub name: String,
     pub value: i64,
-}
-
-/// R-Y2 (§Phase 8 §8.1) — Per-signal init policy. Selects which
-/// Yosys `setundef`-style treatment applies to *this signal* in
-/// isolation, overriding the global `setundef_zero` / `setundef_anyseq`
-/// / `setundef_anyconst` policy from `YosysOptions`.
-///
-/// The Yosys mechanism is the `(* anyconst *)` net attribute applied
-/// per signal via the `setattr -mod -set anyconst 1 w:<signal>`
-/// script command between `read_verilog` and `proc` passes. This
-/// gives surgical control — `anyconst` only on the bug-relevant
-/// register (e.g. `boot_fsm_ns` in the Caliptra fixture) while
-/// other undefs stay `zero`.
-///
-/// **Default**: `Inherit` — apply the global policy from
-/// `YosysOptions`. Explicit per-signal opt-in is the load-bearing
-/// case for the Caliptra anchor per §Phase 8 §8.2.
-///
-/// **Strict additivity**: legacy sidecars without this field
-/// continue to load (default `Inherit`); existing fixtures'
-/// verdicts unchanged.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InitPolicy {
-    /// Defer to the global `YosysOptions::setundef_*` flags. This
-    /// is the legacy behaviour and the load-preserving default for
-    /// sidecars that pre-date R-Y2.
-    #[default]
-    Inherit,
-    /// Override: pin this signal's undefined bits to 0. Cheapest;
-    /// matches the global `setundef -zero` semantics for this
-    /// signal alone.
-    Zero,
-    /// Override: this signal's undefined bits become one
-    /// nondeterministic constant input each. Solver picks any
-    /// concrete value at init; value stays fixed for the run. The
-    /// Caliptra anchor uses this on `boot_fsm_ns` (3 bits → 8 init
-    /// choices) while other undefs stay `zero`.
-    Anyconst,
-    /// Override: this signal's undefined bits become free symbolic
-    /// choices each cycle. Per-signal `$anyseq` cells; small
-    /// per-signal cost.
-    Anyseq,
-}
-
-impl InitPolicy {
-    /// Returns the Yosys per-signal attribute name + value pair,
-    /// or `None` for `Inherit` (the global policy applies).
-    /// Used by the Yosys script-builder to emit `setattr` commands.
-    pub fn yosys_attribute(self) -> Option<(&'static str, u32)> {
-        match self {
-            InitPolicy::Inherit => None,
-            InitPolicy::Zero => Some(("init", 0)), // emitted as `setattr -set init 0`
-            InitPolicy::Anyconst => Some(("anyconst", 1)),
-            InitPolicy::Anyseq => Some(("anyseq", 1)),
-        }
-    }
-
-    /// The sidecar spelling of the policy (`inherit`, `zero`, `anyconst`, `anyseq`), as the
-    /// `init_policy` key reads it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            InitPolicy::Inherit => "inherit",
-            InitPolicy::Zero => "zero",
-            InitPolicy::Anyconst => "anyconst",
-            InitPolicy::Anyseq => "anyseq",
-        }
-    }
 }
 
 /// A property to verify.
@@ -1425,7 +1305,6 @@ const SV_SIGNAL_KEYS: &[&str] = &[
     "variants",
     "value_map",
     "combinational",
-    "init_policy",
     "bounded_init",
     "equivalence_classes",
     "config_values",
@@ -1441,7 +1320,6 @@ const SV_INPUT_KEYS: &[&str] = &[
     "variants",
     "value_map",
     "label_name",
-    "init_policy",
 ];
 const SV_PROPERTY_KEYS: &[&str] = &["id", "formula", "description", "role", "template_ref"];
 
@@ -1472,6 +1350,73 @@ fn collect_unknown_key_warnings(
     }
 }
 
+/// mununu#1215 — refuse a sidecar that carries the removed per-signal `init_policy` key
+/// (`signals[]` / `inputs[]`), naming the entry and what to do for the value it carried.
+///
+/// The key set yosys attributes on the net before `proc`. Measured 2026-12-09 on the lift's
+/// own script: `anyconst` and `anyseq` left the model unchanged (yosys reads those attributes
+/// only when its own front end parses them in the source), and `zero` gave the register a
+/// start value the design does not, with nothing in any report. A register the design gives
+/// no start value now starts at any value on every lift (mununu#1283, mununu#1297), so the
+/// one policy that was meant to widen is the default and the one that narrowed is an
+/// assumption the user states where it is reported.
+///
+/// SOUNDNESS: ignoring the key would lift a `zero` signal with a free start (more runs, an
+/// over-approximation of what the user asked for) and an `anyseq` signal as before (fewer
+/// runs than asked): in both cases a result on a model the sidecar does not describe. So it
+/// is refused. Every place that takes a sidecar from the user calls this, directly or through
+/// [`lint_annotation_json`]; the policy test
+/// `x1215_every_reader_of_a_user_sidecar_refuses_the_removed_key` holds the list.
+///
+/// An `inputs[]` entry gets its own remedy: an input takes every value at every step in the
+/// model, `bounded_init` is not a key of an input, and no key gives an input a start value.
+pub fn refuse_removed_sidecar_keys(content: &str, label: &str) -> Result<(), String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
+        return Ok(()); // a parse error surfaces in the real deserialize
+    };
+    for section in ["signals", "inputs"] {
+        for entry in value
+            .get(section)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(policy) = entry.get("init_policy") else {
+                continue;
+            };
+            let name = entry.get("name").and_then(|n| n.as_str()).unwrap_or("?");
+            let remedy = match (section, policy.as_str()) {
+                ("inputs", _) => format!(
+                    "An input takes every value at every step in the model, and no sidecar \
+                     key gives an input a start value (a mununu limitation, nothing to change \
+                     in the design): delete the key from `{name}`"
+                ),
+                (_, Some("zero")) => format!(
+                    "To start `{name}` at 0, give it that value in the RTL (an initializer, or \
+                     its reset), or for a model loaded from the file (`mununu context …`, \
+                     `mununu verify`) restrict its start values with `\"bounded_init\": [0]` \
+                     on the same entry"
+                ),
+                (_, Some("anyconst")) => format!(
+                    "A register the design gives no start value already starts at any value: \
+                     delete the key from `{name}`"
+                ),
+                (_, Some("anyseq")) => format!(
+                    "The key never changed the model for this value: delete the key from \
+                     `{name}`, and to leave a net free at every step pass `--cutpoint {name}` \
+                     to a `mununu sv` verb"
+                ),
+                _ => format!("It has no effect to keep: delete the key from `{name}`"),
+            };
+            return Err(format!(
+                "sidecar `{label}`: `init_policy` (in the {section}[] entry `{name}`) is no \
+                 longer read; the key was removed. {remedy}."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Lint a sidecar's raw JSON before it is deserialized into [`SvAnnotation`].
 ///
 /// Returns the list of non-fatal warnings (unknown fields at the root /
@@ -1488,6 +1433,7 @@ fn collect_unknown_key_warnings(
 /// logging inside) keeps the detection testable; callers log each via
 /// `tracing::warn!`.
 pub fn lint_annotation_json(content: &str, label: &str) -> Result<Vec<String>, String> {
+    refuse_removed_sidecar_keys(content, label)?;
     let mut warnings = Vec::new();
     let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
         return Ok(warnings); // parse error surfaces in the real deserialize
@@ -1599,110 +1545,6 @@ fn default_other() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ---- R-Y2 (§Phase 8 §8.1) — per-signal init policy ----
-
-    #[test]
-    fn init_policy_defaults_to_inherit() {
-        assert!(matches!(InitPolicy::default(), InitPolicy::Inherit));
-    }
-
-    #[test]
-    fn init_policy_yosys_attribute_inherit_is_none() {
-        assert!(InitPolicy::Inherit.yosys_attribute().is_none());
-    }
-
-    #[test]
-    fn init_policy_yosys_attribute_anyconst() {
-        assert_eq!(
-            InitPolicy::Anyconst.yosys_attribute(),
-            Some(("anyconst", 1))
-        );
-    }
-
-    #[test]
-    fn init_policy_yosys_attribute_anyseq() {
-        assert_eq!(InitPolicy::Anyseq.yosys_attribute(), Some(("anyseq", 1)));
-    }
-
-    #[test]
-    fn init_policy_yosys_attribute_zero() {
-        assert_eq!(InitPolicy::Zero.yosys_attribute(), Some(("init", 0)));
-    }
-
-    #[test]
-    fn legacy_sidecar_without_init_policy_loads_with_inherit() {
-        // R-Y2 strict additivity: a sidecar that pre-dates R-Y2
-        // (no init_policy fields) must deserialise cleanly with
-        // init_policy = Inherit on every signal/input.
-        let json = r#"{
-            "$schema": "mununu_sv_annotation_v1",
-            "module": "legacy",
-            "signals": [
-                { "name": "reg_a", "abstraction": "boolean" }
-            ],
-            "inputs": [
-                { "name": "in_b", "abstraction": "boolean" }
-            ]
-        }"#;
-        let ann: SvAnnotation = serde_json::from_str(json).expect("legacy sidecar parses");
-        assert_eq!(ann.signals.len(), 1);
-        assert!(matches!(ann.signals[0].init_policy, InitPolicy::Inherit));
-        assert_eq!(ann.inputs.len(), 1);
-        assert!(matches!(ann.inputs[0].init_policy, InitPolicy::Inherit));
-        // init_policy_overrides() should return empty for an
-        // all-inherit sidecar.
-        assert!(ann.init_policy_overrides().is_empty());
-    }
-
-    #[test]
-    fn sidecar_with_anyconst_override_round_trips() {
-        let json = r#"{
-            "$schema": "mununu_sv_annotation_v1",
-            "module": "caliptra",
-            "signals": [
-                {
-                    "name": "boot_fsm_ns",
-                    "abstraction": "boolean",
-                    "init_policy": "anyconst"
-                },
-                { "name": "other_reg", "abstraction": "boolean" }
-            ]
-        }"#;
-        let ann: SvAnnotation = serde_json::from_str(json).expect("parses");
-        assert!(matches!(ann.signals[0].init_policy, InitPolicy::Anyconst));
-        assert!(matches!(ann.signals[1].init_policy, InitPolicy::Inherit));
-        let overrides = ann.init_policy_overrides();
-        assert_eq!(overrides.len(), 1);
-        assert_eq!(overrides[0].0, "boot_fsm_ns");
-        assert!(matches!(overrides[0].1, InitPolicy::Anyconst));
-    }
-
-    #[test]
-    fn init_policy_overrides_orders_signals_then_inputs() {
-        let json = r#"{
-            "$schema": "mununu_sv_annotation_v1",
-            "module": "demo",
-            "signals": [
-                { "name": "sig_a", "abstraction": "boolean", "init_policy": "anyconst" },
-                { "name": "sig_b", "abstraction": "boolean" },
-                { "name": "sig_c", "abstraction": "boolean", "init_policy": "anyseq" }
-            ],
-            "inputs": [
-                { "name": "in_x", "abstraction": "boolean", "init_policy": "zero" },
-                { "name": "in_y", "abstraction": "boolean" }
-            ]
-        }"#;
-        let ann: SvAnnotation = serde_json::from_str(json).expect("parses");
-        let overrides = ann.init_policy_overrides();
-        // signals first (in declaration order, skipping Inherit), then inputs.
-        let names: Vec<&str> = overrides.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, vec!["sig_a", "sig_c", "in_x"]);
-        // policies preserved
-        assert!(matches!(overrides[0].1, InitPolicy::Anyconst));
-        assert!(matches!(overrides[1].1, InitPolicy::Anyseq));
-        assert!(matches!(overrides[2].1, InitPolicy::Zero));
-    }
 
     #[test]
     fn parse_minimal_sidecar() {
@@ -1880,7 +1722,6 @@ mod tests {
             variants: None,
             value_map: None,
             combinational: false,
-            init_policy: InitPolicy::Inherit,
             bounded_init: None,
             drives: None,
             equivalence_classes: false,
@@ -1933,7 +1774,6 @@ mod tests {
             variants: None,
             value_map: None,
             combinational: false,
-            init_policy: InitPolicy::Inherit,
             bounded_init: None,
             drives: None,
             equivalence_classes: false,
@@ -2045,7 +1885,6 @@ mod tests {
             variants: None,
             value_map: None,
             combinational: false,
-            init_policy: InitPolicy::Inherit,
             bounded_init: None,
             drives: None,
             equivalence_classes: false,
@@ -2093,7 +1932,6 @@ mod tests {
                 },
             ]),
             combinational: false,
-            init_policy: InitPolicy::Inherit,
             bounded_init: None,
             drives: None,
             equivalence_classes: false,
@@ -2128,7 +1966,6 @@ mod tests {
             variants: None,
             value_map: None,
             combinational: false,
-            init_policy: InitPolicy::Inherit,
             bounded_init: None,
             drives: None,
             equivalence_classes: false,
@@ -2163,7 +2000,6 @@ mod tests {
                 value: 3,
             }]),
             combinational: false,
-            init_policy: InitPolicy::Inherit,
             bounded_init: None,
             drives: None,
             equivalence_classes: false,
@@ -2195,7 +2031,6 @@ mod tests {
             variants: None,
             value_map: None,
             combinational: false,
-            init_policy: InitPolicy::Inherit,
             bounded_init: None,
             drives: None,
             equivalence_classes: false,
@@ -3160,7 +2995,6 @@ mod tests {
                 value: 0,
             }]),
             combinational: true,
-            init_policy: InitPolicy::Zero,
             bounded_init: Some(vec![0]),
             equivalence_classes: true,
             config_values: Some(vec![0u64]),
@@ -3189,19 +3023,61 @@ mod tests {
         }
     }
 
-    /// mununu#1121 — the policy's name is the sidecar spelling: it reads back through the
-    /// `init_policy` key.
+    /// mununu#1215 — the removed `init_policy` key is refused wherever a sidecar is read,
+    /// with what to do for the value it carried; a sidecar without it is not.
     #[test]
-    fn x1121_the_init_policy_name_is_the_sidecar_spelling() {
-        for p in [
-            InitPolicy::Inherit,
-            InitPolicy::Zero,
-            InitPolicy::Anyconst,
-            InitPolicy::Anyseq,
-        ] {
-            let back: InitPolicy = serde_json::from_str(&format!("\"{}\"", p.as_str()))
-                .expect("the sidecar key accepts the name");
-            assert_eq!(back, p);
+    fn x1215_a_sidecar_with_the_removed_init_policy_key_is_refused_with_what_to_do() {
+        let with = |section: &str, value: &str| {
+            format!(
+                r#"{{ "$schema": "mununu_sv_annotation_v1", "module": "m",
+                     "{section}": [ {{ "name": "boot_q", "abstraction": "boolean",
+                                      "init_policy": "{value}" }} ] }}"#
+            )
+        };
+        // Every value the key took × both places it was read. An input has one remedy whatever
+        // the value: `bounded_init` is not a key of an `inputs[]` entry, and a register's rule
+        // does not apply to an input.
+        let remedies = [
+            ("zero", "bounded_init"),
+            ("anyconst", "already starts at any value"),
+            ("anyseq", "--cutpoint"),
+            ("inherit", "delete the key"),
+            ("typo", "delete the key"),
+        ];
+        assert!(!SV_INPUT_KEYS.contains(&"bounded_init"));
+        for section in ["signals", "inputs"] {
+            for (value, remedy) in remedies {
+                let remedy = if section == "inputs" {
+                    "no sidecar key gives an input a start value (a mununu limitation"
+                } else {
+                    remedy
+                };
+                let json = with(section, value);
+                let err = refuse_removed_sidecar_keys(&json, "boot.mununu.json")
+                    .expect_err("the removed key is refused");
+                for needed in ["boot.mununu.json", "`init_policy`", "boot_q", remedy] {
+                    assert!(
+                        err.contains(needed),
+                        "{section} × {value}: `{needed}` not in: {err}"
+                    );
+                }
+                if section == "inputs" {
+                    for wrong in ["bounded_init", "A register", "--cutpoint"] {
+                        assert!(!err.contains(wrong), "inputs × {value}: {err}");
+                    }
+                }
+                assert_eq!(
+                    lint_annotation_json(&json, "boot.mununu.json").expect_err("the lint too"),
+                    err
+                );
+            }
         }
+        let without = r#"{ "$schema": "mununu_sv_annotation_v1", "module": "m",
+                           "signals": [ { "name": "boot_q", "abstraction": "boolean",
+                                          "bounded_init": [0] } ],
+                           "_init_policy": "a comment key is not the key" }"#;
+        assert!(refuse_removed_sidecar_keys(without, "ok").is_ok());
+        // Text that does not parse is the real deserialize's error to report.
+        assert!(refuse_removed_sidecar_keys("{", "broken").is_ok());
     }
 }

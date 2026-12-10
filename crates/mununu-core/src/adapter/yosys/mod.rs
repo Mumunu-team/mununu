@@ -44,6 +44,7 @@ pub mod multi_module;
 pub mod netlist;
 pub mod source_manifest;
 
+use crate::adapter::lift_decisions::{LiftDecisions, LiftReader, lift_decision_notes, note_line};
 use crate::adapter::{
     AdapterError, AdapterErrorKind, AdapterOptions, AdapterOutput, FormatAdapter, SourceFormat,
     SourceInfo,
@@ -149,18 +150,6 @@ pub struct YosysOptions {
     /// The RTL front end: [`SvFrontend::Slang`] (the default and the only product front
     /// end); [`SvFrontend::Verilog`] is the dev-only oracle of `test_support` builds.
     pub frontend: SvFrontend,
-    /// R-Y2 (§Phase 8 §8.1) — Per-signal init-policy overrides:
-    /// `(signal_name, InitPolicy)` pairs. The Yosys script-builder
-    /// emits `setattr -set <attr> <val> w:<signal>` for each entry
-    /// between `hierarchy` and `proc`, giving surgical control over
-    /// individual signals: list `("boot_fsm_ns", InitPolicy::Anyconst)`
-    /// in this vector to apply anyconst to that one signal (the
-    /// Caliptra fixture pattern; closes §Phase 8 §8.2's load-bearing fix).
-    ///
-    /// **Default**: empty vec (no overrides). Populated by `crates/mununu-cli/src/loader.rs`
-    /// from the sidecar's `SvAnnotation::init_policy_overrides()` —
-    /// see that helper for the deterministic ordering.
-    pub init_policy_overrides: InitPolicyOverrides,
     /// When `true`, the per-submodule BTOR2 emission path is engaged
     /// (R.0b — KMTS pivot). Each submodule reachable from the top is
     /// emitted as its own BTOR2 file by running Yosys once per
@@ -885,7 +874,6 @@ fn plan_lift(content: &str, yopts: &YosysOptions, dir: &Path) -> Result<LiftPlan
         yopts.top.as_deref(),
         Path::new(STAGED_BTOR),
         Path::new(STAGED_HIER_JSON),
-        &yopts.init_policy_overrides,
         &yopts.cutpoint_signals,
     );
     Ok(LiftPlan {
@@ -1486,24 +1474,55 @@ pub struct SvStateCell {
     pub width: u32,
 }
 
+/// What [`sv_discover_state_cells`] found: the registers of the lifted model, and what the
+/// lift did that the list depends on.
+#[derive(Debug, Clone)]
+pub struct SvDiscovery {
+    /// The named registers. Sorted by name; deduped.
+    pub cells: Vec<SvStateCell>,
+    /// mununu#1215 — one line per decision of the lift (a module with no body cut to free
+    /// outputs, an `x` constant read as free, a second run of the script): the list above is
+    /// that of the model these describe.
+    pub lift_notes: Vec<String>,
+}
+
 /// Drive the slang lift → Yosys-flatten → BTOR2 and return the design's named state
 /// cells (sidecar-audit C1.1 / finding E1). Unlike [`translate_sv`], this
 /// does NOT bit-blast, so it succeeds on cap-busting designs — exactly the
 /// case where the author needs the dotted state-cell names to write a
 /// param-concretization sidecar. Cells without a Yosys symbol (synthetic
-/// `chformal`-lowered flops) are skipped. Sorted by name; deduped.
+/// `chformal`-lowered flops) are skipped.
+///
+/// mununu#1215 — the lift's decisions come back beside the cells
+/// ([`SvDiscovery::lift_notes`]); before, a design with a module cut to free outputs gave a
+/// list with nothing to say it was partial.
 pub fn sv_discover_state_cells(
     content: &str,
     yopts: &YosysOptions,
-) -> Result<Vec<SvStateCell>, AdapterError> {
-    use super::btor2::ast::Node;
+) -> Result<SvDiscovery, AdapterError> {
     refuse_merge_without_domains(yopts)?;
-    let artifacts = run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered)?;
-    let file = super::btor2::parser::parse(&artifacts.btor2).map_err(|e| AdapterError {
+    let lifted = run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered)?.into_lift_result();
+    let cells = state_cells_of(&lifted.btor2)?;
+    let lift_notes = lift_lines(LiftReader::StateCells, &lifted, yopts);
+    Ok(SvDiscovery { cells, lift_notes })
+}
+
+/// The named registers of a lifted model, sorted and deduped.
+///
+/// SOUNDNESS: a `state` with no `next` and no `init` is not a register: it is a value the
+/// model picks at every step (the output of a module with no body, a cut point, an `x`
+/// constant of the design — `parser::nextless_states_as_inputs`). Listing one as a cell would
+/// offer it to a sidecar as a register to abstract (mununu#1215: the output of a cut module was
+/// listed, and after mununu#1216 every `x` constant would have been). They are left out, and
+/// the lift notes say what they are.
+fn state_cells_of(btor2: &str) -> Result<Vec<SvStateCell>, AdapterError> {
+    use super::btor2::ast::Node;
+    let file = super::btor2::parser::parse(btor2).map_err(|e| AdapterError {
         kind: AdapterErrorKind::ParseError,
         message: format!("adapter/yosys: discover could not parse the BTOR2: {e}"),
         location: None,
     })?;
+    let file = super::btor2::parser::nextless_states_as_inputs(file);
     let symbols = super::btor2::parser::collect_symbols(&file);
     let mut cells: Vec<SvStateCell> = file
         .lines
@@ -1522,18 +1541,33 @@ pub fn sv_discover_state_cells(
     Ok(cells)
 }
 
+/// mununu#1215 — what a lift decided, as lines, for an entry whose output carries lines: the
+/// clock notes, then one line per decision ([`lift_decision_notes`]), worded for `reader`.
+fn lift_lines(reader: LiftReader, lifted: &SvLiftResult, yopts: &YosysOptions) -> Vec<String> {
+    lift_decision_notes(reader, LiftDecisions::of_lift(lifted, yopts))
+        .iter()
+        .map(note_line)
+        .collect()
+}
+
+/// Lift a SystemVerilog design to the explicit model (the flattened BTOR2, bit-blasted).
+///
+/// mununu#1215 — what the lift decided is in the output's `warnings`, one per decision
+/// ([`lift_lines`], reader [`LiftReader::Model`]): a module with no body cut to free outputs,
+/// an `x` constant read as free, a second run of the script. Every caller shows the warnings
+/// where its user reads the result (the CLI prints them, `POST /api/v1/translate` returns
+/// them, `verify project` puts them beside the source).
 pub fn translate_sv(
     content: &str,
     options: &AdapterOptions,
     yopts: &YosysOptions,
 ) -> Result<AdapterOutput, AdapterError> {
     refuse_merge_without_domains(yopts)?;
-    let SvFlattenArtifacts {
-        btor2: btor,
-        hier_json,
-        staged_primary,
-        ..
-    } = run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered)?;
+    let artifacts = run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered)?;
+    let hier_json = artifacts.hier_json.clone();
+    let staged_primary = artifacts.staged_primary.clone();
+    let lifted = artifacts.into_lift_result();
+    let btor = &lifted.btor2;
 
     // Document B task B1: capture the top module's port directions
     // from the pre-flatten hierarchy snapshot, feed them through the
@@ -1559,11 +1593,10 @@ pub fn translate_sv(
     };
 
     // Hand the BTOR2 to the BTOR2 adapter.
-    let mut out =
-        super::btor2::Btor2Adapter::translate(&btor, &btor_options).map_err(|mut e| {
-            e.message = format!("adapter/yosys: BTOR2 reader failed: {}", e.message);
-            e
-        })?;
+    let mut out = super::btor2::Btor2Adapter::translate(btor, &btor_options).map_err(|mut e| {
+        e.message = format!("adapter/yosys: BTOR2 reader failed: {}", e.message);
+        e
+    })?;
 
     // Re-tag the source format so users see this as the SV-via-Yosys path.
     out.source_info = SourceInfo {
@@ -1603,6 +1636,17 @@ pub fn translate_sv(
         }
     }
 
+    // mununu#1215 — what the lift decided, where the caller's user reads the result.
+    out.warnings.extend(
+        lift_lines(LiftReader::Model, &lifted, yopts)
+            .into_iter()
+            .map(|message| crate::adapter::AdapterWarning {
+                kind: crate::adapter::WarningKind::ApproximateTranslation,
+                message: format!("adapter/yosys: {message}"),
+                location: None,
+            }),
+    );
+
     // mununu#988 — the lift dropped every immediate assertion (`--ignore-assertions`, see
     // `read_slang_command`): say so, or a design whose only checks are immediate ones lifts to a
     // model with no property and no word about why.
@@ -1638,9 +1682,72 @@ pub fn translate_sv(
 /// mununu#1181 — this entry returns the model and nothing about the lift, so it cannot say that
 /// clock domains were merged: it refuses [`YosysOptions::merge_clock_domains`]. A verb that
 /// takes the opt-in lifts with [`sv_to_btor2_with_blackboxes`] and reports the domains.
+///
+/// mununu#1215 — for the same reason it refuses a design the lift cut a module of: the outputs
+/// of a module with no body are free in the model, and this entry cannot say so
+/// ([`refuse_cut_modules_unreported`]). No surface lifts through it today.
 pub fn sv_to_btor2(content: &str, yopts: &YosysOptions) -> Result<String, AdapterError> {
     refuse_merge_without_domains(yopts)?;
-    run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered).map(|a| a.btor2)
+    let artifacts = run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered)?;
+    refuse_cut_modules_unreported(
+        "a lift that returns the model alone",
+        &blackboxed_module_names(&artifacts.hier_json),
+    )?;
+    Ok(artifacts.btor2)
+}
+
+/// mununu#1215 — the flattened model with what the lift decided as lines, worded for `reader`:
+/// for a caller that carries lines beside its result and takes no clock opt-in (`verify
+/// project`'s predicate-cube source). Like the other entries that do not return the clock
+/// domains it refuses the merge opt-in, and its default refusal of a multi-clock design does
+/// not offer a flag its caller lacks.
+pub(crate) fn sv_to_btor2_with_lines(
+    content: &str,
+    yopts: &YosysOptions,
+    reader: LiftReader,
+) -> Result<(String, Vec<String>), AdapterError> {
+    refuse_merge_without_domains(yopts)?;
+    let lifted = run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered)?.into_lift_result();
+    let lines = lift_lines(reader, &lifted, yopts);
+    Ok((lifted.btor2, lines))
+}
+
+/// The modules of a `read_slang --keep-hierarchy` snapshot that have no body, by their type:
+/// the reader names a module after its instance (`<type>$<top>.<path>`), and a refusal names
+/// what the user wrote. Sorted, each once.
+fn cut_module_types(hier_json: &str, top: Option<&str>) -> Vec<String> {
+    let types: std::collections::BTreeSet<String> = blackboxed_module_names(hier_json)
+        .into_iter()
+        .map(|name| match top {
+            Some(top) => slang_module_type(&name, top).to_string(),
+            None => name,
+        })
+        .collect();
+    types.into_iter().collect()
+}
+
+/// mununu#1215 — the refusal of a lift that has nowhere to say a module was cut: `what` (the
+/// operation, in the user's words) does not lift a design that instantiates a module with no
+/// body. The names are the modules; the remedy is the user's.
+///
+/// SOUNDNESS: the alternative is a model in which every output of those modules is free and
+/// nothing says so; whoever reads a result on it takes an over-approximation for the design.
+fn refuse_cut_modules_unreported(what: &str, cut: &[String]) -> Result<(), AdapterError> {
+    if cut.is_empty() {
+        return Ok(());
+    }
+    Err(AdapterError {
+        kind: AdapterErrorKind::UnsupportedConstruct,
+        message: format!(
+            "adapter/yosys: {what} does not lift a design that instantiates a module with no \
+             body ({}): the outputs of such a module would be free values in the model, and \
+             this operation has no report to say so in. Add the source of each module to the \
+             sources, or run a verb that reports the cut (`mununu sv verify-auto`, `mununu sv \
+             lint`)",
+            cut.join(", ")
+        ),
+        location: None,
+    })
 }
 
 /// mununu#1181 — the refusal of every lift entry that returns a model and not its clock domains
@@ -1685,16 +1792,23 @@ pub fn sv_to_btor2_with_blackboxes(
     content: &str,
     yopts: &YosysOptions,
 ) -> Result<SvLiftResult, AdapterError> {
-    let artifacts = run_sv_flatten_btor2(content, yopts, MergeOptIn::Offered)?;
-    Ok(SvLiftResult {
-        btor2: artifacts.btor2,
-        blackboxed_modules: blackboxed_module_names(&artifacts.hier_json),
-        frontend_used: artifacts.frontend_used,
-        backend_retry: artifacts.backend_retry,
-        clock_domains: artifacts.clock_domains,
-        flat_netlist_json: artifacts.flat_netlist_json,
-        lift_cache: artifacts.cache,
-    })
+    Ok(run_sv_flatten_btor2(content, yopts, MergeOptIn::Offered)?.into_lift_result())
+}
+
+impl SvFlattenArtifacts {
+    /// The lift's result with what it decided: the shape every reporting entry returns or
+    /// reads its notes from.
+    fn into_lift_result(self) -> SvLiftResult {
+        SvLiftResult {
+            blackboxed_modules: blackboxed_module_names(&self.hier_json),
+            btor2: self.btor2,
+            frontend_used: self.frontend_used,
+            backend_retry: self.backend_retry,
+            clock_domains: self.clock_domains,
+            flat_netlist_json: self.flat_netlist_json,
+            lift_cache: self.cache,
+        }
+    }
 }
 
 /// The SV → BTOR2 lift result: the BTOR2 text, the modules the lift could not
@@ -2756,6 +2870,16 @@ fn translate_sv_per_module_impl(
         .top
         .clone()
         .or_else(|| marked_top(&snapshot).map(str::to_string));
+    // mununu#1215 — the per-module lift writes one model per instance and has no report: a
+    // design with a module that has no body is refused here, by the module's name, before any
+    // instance is lifted. The whole snapshot is read, so a bodiless module directly under
+    // the top (left out of the models with nothing said) and one below a lifted instance
+    // (the second pass died in yosys on the cell, with the script as the message) are both
+    // refused.
+    refuse_cut_modules_unreported(
+        "the per-module lift",
+        &cut_module_types(&hier_body, top_name.as_deref()),
+    )?;
     // mununu#1248 — the snapshot is read as the reader wrote it: one module per instance.
     let instance_modules = enumerate_submodules(&hier_body, yopts.top.as_deref());
     if instance_modules.is_empty() {
@@ -2811,7 +2935,6 @@ fn translate_sv_per_module_impl(
             yopts.top.as_deref(),
             instance_module,
             Path::new(&staged_btor),
-            &yopts.init_policy_overrides,
             &yopts.params,
         );
         run_yosys(
@@ -2975,7 +3098,6 @@ fn scan_composed_design_clocks(
         yopts.top.as_deref(),
         Path::new(DESIGN_SCAN_HIER_JSON),
         Path::new(DESIGN_SCAN_CLOCKS_JSON),
-        &yopts.init_policy_overrides,
         &[],
     );
     run_yosys(
@@ -3251,11 +3373,9 @@ fn build_per_instance_script(
     top: Option<&str>,
     instance_module: &str,
     btor_out: &Path,
-    init_policy_overrides: &InitPolicyOverrides,
     params: &[(String, String)],
 ) -> String {
     let read = keep_hierarchy_read(sources, top, params);
-    let per_signal = emit_init_policy_setattrs(init_policy_overrides);
     let (hier_json, clocks_json) = staged_snapshot_names(btor_out);
     format!(
         // `memory_collect` normalizes memory read/write accesses into `$mem` cells
@@ -3265,7 +3385,7 @@ fn build_per_instance_script(
         // explosion). Unlike `memory`/`memory -nomap`, it runs NO internal `opt_clean`,
         // so it does not drop dead registers (which would change memory-free lifts).
         // No-op when the design has no memories.
-        "{read}; hierarchy -check -top {instance_module}; flatten; {per_signal}proc; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
+        "{read}; hierarchy -check -top {instance_module}; flatten; proc; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
         yosys_path_arg(&hier_json),
         clock_snapshot_passes(&clocks_json),
         yosys_path_arg(btor_out)
@@ -4263,37 +4383,6 @@ fn tool_version(bin: &Path, flag: &str, label: &str) -> Result<String, AdapterEr
 //     that is free at every step, and name what was added ([`READ_X_AS_FREE`]).
 // 10. `write_btor` — emit the BTOR2.
 
-/// R-Y2 (§Phase 8 §8.1) — Per-signal init-policy override list.
-///
-/// Each pair is `(signal_name, InitPolicy)`. The Yosys script-builder
-/// emits `setattr -mod -set <attr> <val> w:<signal>` for each entry
-/// between `read_verilog` and `proc`, giving surgical control over
-/// individual signals (e.g. anyconst on `boot_fsm_ns` while other
-/// undefs stay zero on the Caliptra fixture).
-pub type InitPolicyOverrides = Vec<(
-    String,
-    crate::adapter::systemverilog::annotation::InitPolicy,
-)>;
-
-/// R-Y2 — Emit one Yosys `setattr` command per init-policy override.
-/// Returns an empty string when overrides is empty (no-op insertion
-/// preserves the legacy script shape).
-fn emit_init_policy_setattrs(overrides: &InitPolicyOverrides) -> String {
-    let mut commands: Vec<String> = Vec::new();
-    for (name, policy) in overrides {
-        if let Some((attr, val)) = policy.yosys_attribute() {
-            commands.push(format!("setattr -set {attr} {val} w:{name}"));
-        }
-    }
-    if commands.is_empty() {
-        String::new()
-    } else {
-        // Trailing semicolon so the caller can concatenate without
-        // worrying about whether overrides are present.
-        format!("{}; ", commands.join("; "))
-    }
-}
-
 /// A Yosys net name is safe to interpolate into the `-p` script iff it is a
 /// plain identifier (optionally hierarchical `a.b.c` or bit-selected `sig[3:0]`).
 /// This is a security gate: the whole script is one `-p` argument, so a name
@@ -4427,18 +4516,6 @@ pub(crate) fn validate_lift_inputs(yopts: &YosysOptions) -> Result<(), AdapterEr
                 name,
                 "a plain relative file name (letters, digits, `_`, `-`, `.`, `/`)",
                 "rename the file (`additional_sources` / the extra `.sv` arguments)",
-            ));
-        }
-    }
-    // The annotation sidecar's init-policy overrides name signals that `setattr … w:<name>`
-    // writes into the same script (the sibling the first sweep missed).
-    for (name, _) in &yopts.init_policy_overrides {
-        if !is_valid_net_name(name) {
-            return Err(refuse_lift_input(
-                "the init-policy override's signal name",
-                name,
-                "a plain net name (letters, digits, `_`, `$`, `.`, a `[hi:lo]` select)",
-                "name the signal as the RTL declares it in the annotation sidecar",
             ));
         }
     }
@@ -4611,7 +4688,6 @@ fn build_clock_scan_script(
     top: Option<&str>,
     hier_json_out: &Path,
     clocks_json_out: &Path,
-    init_policy_overrides: &InitPolicyOverrides,
     cutpoint_signals: &[String],
 ) -> String {
     // The read command(s) come from the caller — [`read_slang_cmd`] for the product lift, the
@@ -4621,7 +4697,13 @@ fn build_clock_scan_script(
         Some(t) => format!("{chparam}hierarchy -top {t}"),
         None => format!("{chparam}hierarchy -auto-top"),
     };
-    let per_signal = emit_init_policy_setattrs(init_policy_overrides);
+    // `cutpoint -blackbox` between the hierarchy snapshot and `flatten`
+    // replaces every output of every `(* blackbox *)` cell with an
+    // `$anyseq` (free variable) cell. This is what makes the rest of
+    // the pipeline succeed even when the blackbox body is empty — the
+    // blackbox's outputs become uncontrollable free signals, exactly
+    // the chaotic-stub semantics Document A §2 prescribes.
+    // How an `x` constant is read: [`READ_X_AS_FREE`].
     // Explicit control-slice cut points, spliced after the discovery `write_json`
     // snapshot (so state-cell discovery still sees the real signals) and before
     // `flatten`/bit-blast: each named net is driven by a free `$anyseq`, and
@@ -4644,7 +4726,7 @@ fn build_clock_scan_script(
         // named in the hierarchy JSON and is now removed, so its cell is undefined when the BTOR2 is
         // written — the old reader's missing-module shape (anonymous inputs). The `=` includes
         // black-box modules in the selection; with no such module the pass is a no-op.
-        "{}; {hier}; {per_signal}proc; write_json {}; delete =A:{MISSING_MODULE_ATTR}; {cutpoints}cutpoint -blackbox; memory_collect; flatten; {}",
+        "{}; {hier}; proc; write_json {}; delete =A:{MISSING_MODULE_ATTR}; {cutpoints}cutpoint -blackbox; memory_collect; flatten; {}",
         read_cmds.join("; "),
         yosys_path_arg(hier_json_out),
         clock_snapshot_passes(clocks_json_out)
@@ -4652,7 +4734,7 @@ fn build_clock_scan_script(
 }
 
 // The lift-script builder threads each independent Yosys-pass knob (top, output
-// paths, per-signal init overrides, and the cut points)
+// paths, and the cut points)
 // as its own argument; bundling them into a struct would not improve clarity here.
 #[allow(clippy::too_many_arguments)]
 fn build_script(
@@ -4661,7 +4743,6 @@ fn build_script(
     top: Option<&str>,
     btor_out: &Path,
     hier_json_out: &Path,
-    init_policy_overrides: &InitPolicyOverrides,
     cutpoint_signals: &[String],
 ) -> String {
     // Everything up to the clock scan's snapshot is [`build_clock_scan_script`]; what follows
@@ -4672,7 +4753,6 @@ fn build_script(
         top,
         hier_json_out,
         &clock_json_path(btor_out),
-        init_policy_overrides,
         cutpoint_signals,
     );
     // How an `x` constant is read: [`READ_X_AS_FREE`] (mununu#1216).
@@ -5043,14 +5123,12 @@ mod tests {
         inc: &[PathBuf],
         params: &[(String, String)],
     ) -> String {
-        let overrides: InitPolicyOverrides = Vec::new();
         build_script(
             &[read_slang_cmd(sources, top, params, inc)],
             "",
             top,
             Path::new("/tmp/out.btor"),
             Path::new("/tmp/hier.json"),
-            &overrides,
             cuts,
         )
     }
@@ -5092,14 +5170,12 @@ mod tests {
         inc: &[PathBuf],
         params: &[(String, String)],
     ) -> String {
-        let overrides: InitPolicyOverrides = Vec::new();
         build_script(
             &oracle_read_cmds(sources, inc),
             &build_chparam_passes(params, top),
             top,
             Path::new("/tmp/out.btor"),
             Path::new("/tmp/hier.json"),
-            &overrides,
             &[],
         )
     }
@@ -7181,7 +7257,6 @@ endmodule
                 top,
                 "child$top.u_c",
                 Path::new("instance-0.btor2"),
-                &Default::default(),
                 &params,
             );
             for script in [&discovery, &emission] {
@@ -7447,13 +7522,11 @@ endmodule
     #[test]
     fn x1216_both_lift_scripts_read_an_x_constant_as_free_and_name_it() {
         use std::path::PathBuf;
-        let no_overrides: InitPolicyOverrides = Vec::new();
         let per_module = build_per_instance_script(
             &[PathBuf::from("foo.sv")],
             None,
             "top",
             Path::new("out.btor"),
-            &no_overrides,
             &[],
         );
         let flattened = build_script(
@@ -7462,7 +7535,6 @@ endmodule
             Some("top"),
             Path::new("out.btor"),
             Path::new("hier.json"),
-            &no_overrides,
             &[],
         );
         for script in [per_module, flattened] {
@@ -7478,66 +7550,6 @@ endmodule
             let write = script.find("write_btor").expect("the backend");
             assert!(mark < pass && pass < name && name < write, "{script}");
         }
-    }
-
-    // ---- R-Y2 (§Phase 8 §8.1): per-signal init policy ----
-
-    #[test]
-    fn emit_init_policy_setattrs_empty_returns_empty_string() {
-        let empty: InitPolicyOverrides = Vec::new();
-        assert!(emit_init_policy_setattrs(&empty).is_empty());
-    }
-
-    #[test]
-    fn emit_init_policy_setattrs_skips_inherit() {
-        use crate::adapter::systemverilog::annotation::InitPolicy;
-        let overrides: InitPolicyOverrides = vec![("ignored".to_string(), InitPolicy::Inherit)];
-        // Inherit yields no attribute → emitted string is empty.
-        assert!(emit_init_policy_setattrs(&overrides).is_empty());
-    }
-
-    #[test]
-    fn emit_init_policy_setattrs_anyconst_per_signal() {
-        use crate::adapter::systemverilog::annotation::InitPolicy;
-        let overrides: InitPolicyOverrides = vec![
-            ("boot_fsm_ns".to_string(), InitPolicy::Anyconst),
-            ("other_reg".to_string(), InitPolicy::Zero),
-        ];
-        let cmds = emit_init_policy_setattrs(&overrides);
-        assert!(cmds.contains("setattr -set anyconst 1 w:boot_fsm_ns"));
-        assert!(cmds.contains("setattr -set init 0 w:other_reg"));
-        // Trailing semicolon-space so caller can concatenate.
-        assert!(cmds.ends_with("; "));
-    }
-
-    #[test]
-    fn build_per_instance_script_includes_per_signal_setattrs() {
-        use crate::adapter::systemverilog::annotation::InitPolicy;
-        use std::path::PathBuf;
-        let sources = vec![PathBuf::from("/tmp/foo.sv")];
-        let btor = PathBuf::from("/tmp/out.btor");
-        let overrides: InitPolicyOverrides =
-            vec![("boot_fsm_ns".to_string(), InitPolicy::Anyconst)];
-        // Per-signal anyconst applies only to boot_fsm_ns.
-        let script = build_per_instance_script(&sources, None, "top", &btor, &overrides, &[]);
-        assert!(
-            script.contains("setattr -set anyconst 1 w:boot_fsm_ns"),
-            "per-signal setattr missing from script: {script}"
-        );
-        // Per-signal setattr comes between hierarchy and proc.
-        let hier_pos = script.find("hierarchy").expect("hierarchy command present");
-        // mununu#1248 — and after `flatten`, so a signal of an instance below the module is
-        // selected under its flattened name.
-        let flatten_pos = script.find("; flatten;").expect("flatten present");
-        assert!(hier_pos < flatten_pos, "{script}");
-        let setattr_pos = script
-            .find("setattr -set anyconst")
-            .expect("setattr present");
-        let proc_pos = script.find("; proc;").expect("proc command present");
-        assert!(
-            flatten_pos < setattr_pos && setattr_pos < proc_pos,
-            "setattr must appear between hierarchy and proc; ordering = hier@{hier_pos} setattr@{setattr_pos} proc@{proc_pos}"
-        );
     }
 
     // ----- Lift-input validation (yosys-free) --------------------------
@@ -7606,16 +7618,6 @@ endmodule
                 "additional source name",
             ),
             (
-                "init-policy override name with a command",
-                &|o| {
-                    o.init_policy_overrides = vec![(
-                        "q; shell id".into(),
-                        crate::adapter::systemverilog::annotation::InitPolicy::Zero,
-                    )]
-                },
-                "init-policy override's signal name",
-            ),
-            (
                 "an empty include directory",
                 &|o| o.extra_include_dirs = vec![PathBuf::new()],
                 "include directory",
@@ -7653,16 +7655,9 @@ endmodule
                 o.additional_sources =
                     vec![("rtl/sub-mod_v2.sv".into(), "module s; endmodule\n".into())]
             }),
-            (
-                "a hierarchical override name and a plain include dir",
-                &|o| {
-                    o.init_policy_overrides = vec![(
-                        "core.q_reg[3:0]".into(),
-                        crate::adapter::systemverilog::annotation::InitPolicy::Zero,
-                    )];
-                    o.extra_include_dirs = vec![PathBuf::from("rtl/include")];
-                },
-            ),
+            ("a plain include dir", &|o| {
+                o.extra_include_dirs = vec![PathBuf::from("rtl/include")]
+            }),
         ];
         for (what, mutate) in plain {
             if let Err(e) = plan(*mutate) {
@@ -8097,7 +8092,6 @@ endmodule
             Some("t"),
             "m$t.u_m",
             Path::new(&staged_instance_file(0, "btor2")),
-            &Default::default(),
             &[],
         );
         for needle in [
@@ -8124,14 +8118,12 @@ endmodule
             &[],
             &[],
         )];
-        let none: InitPolicyOverrides = Vec::new();
         let flattened = build_script(
             &read,
             "",
             Some("m"),
             Path::new("design.btor"),
             Path::new("hier.json"),
-            &none,
             &[],
         );
         assert_eq!(
@@ -8151,7 +8143,6 @@ endmodule
             Some("m"),
             Path::new("hier.json"),
             Path::new("clocks.json"),
-            &none,
             &[],
         );
         let snapshot = clock_snapshot_passes(Path::new("clocks.json"));
@@ -8172,7 +8163,6 @@ endmodule
             Some("m"),
             "m",
             Path::new("instance-0.btor2"),
-            &none,
             &[],
         );
         let at = |needle: &str| {
@@ -8763,7 +8753,6 @@ endmodule
             None,
             "m",
             Path::new("/out dir/m.btor2"),
-            &Default::default(),
             &[],
         );
         assert!(
@@ -8869,6 +8858,255 @@ endmodule
             lifted.as_ref().is_ok_and(|b| !b.is_empty()),
             "the slang front-end should lift the while loop, got {lifted:?}"
         );
+    }
+
+    // ----- mununu#1215: a lift entry reports what the lift cut, or refuses ------------------
+
+    /// A design that instantiates a module with no body: the lift cuts `ext` to free outputs.
+    const X1215_CUT: &str = "\
+(* blackbox *)
+module ext(input logic clk, input logic a, output logic y);
+endmodule
+module top(input logic clk, input logic rst, input logic a, output logic ok);
+  logic y;
+  ext u_ext(.clk(clk), .a(a), .y(y));
+  logic seen;
+  always_ff @(posedge clk) if (rst) seen <= 1'b0; else seen <= seen | y;
+  assign ok = !seen;
+endmodule
+";
+
+    /// The class's enumerating test (mununu#1215): every entry of the lift × a cut module.
+    /// An entry with a report names the module in it; an entry with none refuses, by the
+    /// module's name. A new entry is a row here.
+    #[test]
+    fn x1215_every_lift_entry_reports_a_cut_module_or_refuses_it() {
+        if !yosys_available() {
+            eprintln!("skipping: no yosys that reads slang here");
+            return;
+        }
+        let yopts = YosysOptions {
+            top: Some("top".into()),
+            ..Default::default()
+        };
+        let names_the_cut = |entry: &str, text: &str| {
+            assert!(
+                text.contains("ext") && text.contains("no body"),
+                "{entry}: the cut module is not named: {text}"
+            );
+        };
+
+        // With a report.
+        let lifted = sv_to_btor2_with_blackboxes(X1215_CUT, &yopts).expect("the lift");
+        assert_eq!(lifted.blackboxed_modules, vec!["ext".to_string()]);
+
+        let out = translate_sv(X1215_CUT, &AdapterOptions::default(), &yopts).expect("the model");
+        let cut: Vec<&str> = out
+            .warnings
+            .iter()
+            .map(|w| w.message.as_str())
+            .filter(|m| m.contains(crate::adapter::lift_decisions::BLACKBOX_CUT))
+            .collect();
+        assert_eq!(cut.len(), 1, "translate_sv: {:#?}", out.warnings);
+        names_the_cut("translate_sv", cut[0]);
+
+        let found = sv_discover_state_cells(X1215_CUT, &yopts).expect("the cells");
+        let names: Vec<&str> = found.cells.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["seen"],
+            "the output of the cut module is a free value, not a register"
+        );
+        assert_eq!(found.lift_notes.len(), 1, "{:#?}", found.lift_notes);
+        names_the_cut("sv_discover_state_cells", &found.lift_notes[0]);
+
+        // With none.
+        let refusals = [
+            ("sv_to_btor2", sv_to_btor2(X1215_CUT, &yopts).err()),
+            (
+                "translate_sv_per_module",
+                translate_sv_per_module(
+                    X1215_CUT,
+                    &AdapterOptions::default(),
+                    &YosysOptions {
+                        per_module_btor: true,
+                        ..yopts.clone()
+                    },
+                )
+                .err(),
+            ),
+            (
+                "translate_sv_per_module_with_connectivity",
+                translate_sv_per_module_with_connectivity(
+                    X1215_CUT,
+                    &AdapterOptions::default(),
+                    &YosysOptions {
+                        per_module_btor: true,
+                        ..yopts.clone()
+                    },
+                )
+                .err(),
+            ),
+        ];
+        for (entry, err) in refusals {
+            let err = err.unwrap_or_else(|| panic!("{entry} lifted a cut module and said nothing"));
+            names_the_cut(entry, &err.message);
+            assert!(
+                err.message.contains("Add the source"),
+                "{entry}: the refusal names what the user can do: {}",
+                err.message
+            );
+        }
+
+        // The control: a design with every body lifts through each of them with nothing said.
+        let whole = X1215_CUT
+            .replace("(* blackbox *)\n", "")
+            .replace("output logic y);\n", "output logic y);\n  assign y = a;\n");
+        let out = translate_sv(&whole, &AdapterOptions::default(), &yopts).expect("the model");
+        assert!(
+            out.warnings.iter().all(|w| !w
+                .message
+                .contains(crate::adapter::lift_decisions::BLACKBOX_CUT)),
+            "{:#?}",
+            out.warnings
+        );
+        assert!(
+            sv_discover_state_cells(&whole, &yopts)
+                .expect("the cells")
+                .lift_notes
+                .is_empty()
+        );
+        sv_to_btor2(&whole, &yopts).expect("sv_to_btor2 lifts a design with every body");
+        translate_sv_per_module(
+            &whole,
+            &AdapterOptions::default(),
+            &YosysOptions {
+                per_module_btor: true,
+                ..yopts.clone()
+            },
+        )
+        .expect("the per-module lift takes a design with every body");
+    }
+
+    /// The seam under the test above, with no tool: the lines an entry writes for a lift that
+    /// cut a module, read an `x` as free and ran its script twice, for each of the two readers
+    /// that write lines.
+    #[test]
+    fn x1215_the_lines_of_a_lift_say_each_decision_for_the_reader() {
+        let lifted = SvLiftResult {
+            // A register, the free output of the cut module, and one `x` constant.
+            btor2: "1 sort bitvec 1\n2 state 1 seen\n3 state 1 y\n4 state 1 mununu_x_0\n\
+                    5 or 1 2 3\n6 and 1 5 4\n7 next 1 2 6\n"
+                .to_string(),
+            blackboxed_modules: vec!["ext".to_string()],
+            frontend_used: SvFrontend::Slang,
+            backend_retry: Some("the BTOR backend reported a loop".to_string()),
+            clock_domains: Vec::new(),
+            flat_netlist_json: String::new(),
+            lift_cache: LiftCacheOutcome::Off,
+        };
+        let yopts = YosysOptions::default();
+        for reader in [LiftReader::Model, LiftReader::StateCells, LiftReader::Cegar] {
+            let lines = lift_lines(reader, &lifted, &yopts);
+            let kinds: Vec<&str> = lines
+                .iter()
+                .map(|l| l.split(':').next().unwrap_or_default())
+                .collect();
+            assert_eq!(
+                kinds,
+                ["lift-retry", "x-read-as-free", "blackbox-cut"],
+                "{reader:?}: {lines:#?}"
+            );
+            assert!(
+                lines[2].contains("[ext]") && lines[2].contains(reader.on_a_free_net()),
+                "{reader:?}: the cut names the module and says what the reader may conclude: {}",
+                lines[2]
+            );
+            assert!(lines[1].contains(reader.on_an_x_value()), "{reader:?}");
+        }
+        let none = SvLiftResult {
+            btor2: "1 sort bitvec 1\n2 state 1 seen\n3 next 1 2 2\n".to_string(),
+            blackboxed_modules: Vec::new(),
+            backend_retry: None,
+            ..lifted
+        };
+        assert!(lift_lines(LiftReader::Model, &none, &yopts).is_empty());
+    }
+
+    /// The registers `sv discover` lists are the registers: a state the model picks at every
+    /// step (a cut module's output, an `x` constant) is not one.
+    #[test]
+    fn x1215_the_cells_listed_leave_out_the_free_values() {
+        let btor2 = "1 sort bitvec 1\n2 sort bitvec 4\n3 state 2 count\n4 state 1 y\n\
+                     5 state 2 mununu_x_0\n6 state 1 flag\n7 zero 1\n8 init 1 6 7\n\
+                     9 add 2 3 5\n10 next 2 3 9\n11 next 1 6 4\n";
+        let cells = state_cells_of(btor2).expect("the model parses");
+        assert_eq!(
+            cells,
+            vec![
+                SvStateCell {
+                    name: "count".into(),
+                    width: 4
+                },
+                SvStateCell {
+                    name: "flag".into(),
+                    width: 1
+                },
+            ]
+        );
+    }
+
+    /// The per-instance snapshot names a module after its instance; the refusal names the type,
+    /// once, whether the bodiless module sits under the top or below another instance.
+    #[test]
+    fn x1215_a_cut_module_of_a_per_instance_snapshot_is_named_by_its_type() {
+        let hier = r#"{ "modules": {
+            "top": { "attributes": { "top": "00000000000000000000000000000001" }, "ports": {},
+                     "cells": { "u_h": { "type": "hole$top.u_h" },
+                                "u_m": { "type": "mid$top.u_m" } } },
+            "mid$top.u_m": { "attributes": {}, "ports": {},
+                             "cells": { "u_h": { "type": "hole$top.u_m.u_h" } } },
+            "hole$top.u_h": { "attributes": { "blackbox": "00000000000000000000000000000001" },
+                              "ports": {} },
+            "hole$top.u_m.u_h": { "attributes": { "blackbox": "00000000000000000000000000000001" },
+                                  "ports": {} }
+        } }"#;
+        assert_eq!(cut_module_types(hier, Some("top")), ["hole"]);
+        assert_eq!(
+            cut_module_types(hier, None),
+            ["hole$top.u_h", "hole$top.u_m.u_h"]
+        );
+        assert!(
+            refuse_cut_modules_unreported(
+                "the per-module lift",
+                &cut_module_types(hier, Some("top"))
+            )
+            .expect_err("refused")
+            .message
+            .contains("(hole)")
+        );
+    }
+
+    /// The refusal of an entry with no report names every cut module and what the user can do;
+    /// a lift that cut none is not refused.
+    #[test]
+    fn x1215_a_cut_module_is_refused_by_name_where_there_is_no_report() {
+        assert!(refuse_cut_modules_unreported("the per-module lift", &[]).is_ok());
+        let err = refuse_cut_modules_unreported(
+            "the per-module lift",
+            &["ext".to_string(), "vendor_ram".to_string()],
+        )
+        .expect_err("a cut with nowhere to say it");
+        assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
+        for needed in [
+            "the per-module lift",
+            "ext, vendor_ram",
+            "no body",
+            "Add the source",
+            "`mununu sv verify-auto`",
+        ] {
+            assert!(err.message.contains(needed), "{needed}: {}", err.message);
+        }
     }
 
     // ----- Hierarchy JSON parser tests (yosys-free) ------------------
@@ -9406,7 +9644,9 @@ endmodule
             top: Some("dut".into()),
             ..Default::default()
         };
-        let cells = sv_discover_state_cells(dut, &yopts).expect("discover state cells");
+        let cells = sv_discover_state_cells(dut, &yopts)
+            .expect("discover state cells")
+            .cells;
         let wide = cells
             .iter()
             .find(|c| c.name == "wide")

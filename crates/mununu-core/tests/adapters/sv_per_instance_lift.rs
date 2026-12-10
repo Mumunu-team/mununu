@@ -494,15 +494,14 @@ fn x1248_each_instance_is_lifted_as_the_design_elaborates_it() {
     }
 }
 
-/// mununu#1248 — the shapes the case table measures rather than reads, pinned as the lift
-/// behaves today (measured 2026-12-09 in `mununu-sva`, yosys 0.68+120): an instance of a module
-/// with no body directly under the top is left out of the models with nothing said; one below a
-/// lifted instance stops yosys at `write_btor` with its own text (both until mununu#1215's
-/// refusal of an unreported cut module, PR #1310, which reads the whole snapshot before any
-/// instance is lifted); a hierarchical reference across a kept boundary stops slang at the
-/// discovery read with its own text (mununu#1311). The per-instance script has no
-/// `cutpoint -blackbox` on purpose: the cut would be a free output nobody reports, which is the
-/// silence #1215 closes.
+/// mununu#1248 — the shapes the case table does not lift. An instance of a module with no body
+/// is refused by the module's name before any instance is lifted, whether it sits directly
+/// under the top or below a lifted instance (mununu#1215: measured 2026-12-09 in `mununu-sva`,
+/// yosys 0.68+120, before that refusal the first was left out of the models with nothing said
+/// and the second stopped yosys at `write_btor` with its own text). A hierarchical reference
+/// across a kept boundary stops slang at the discovery read with its own text (mununu#1311).
+/// The per-instance script has no `cutpoint -blackbox` on purpose: the cut would be a free
+/// output nobody reports.
 #[test]
 fn x1248_a_bodiless_instance_and_a_hierarchical_reference_are_measured() {
     if !crate::support::slang_lift_available() {
@@ -537,22 +536,20 @@ fn x1248_a_bodiless_instance_and_a_hierarchical_reference_are_measured() {
         translate_sv_per_module(design, &AdapterOptions::default(), &yopts)
     };
 
-    // (a) under the top: lifted, and the bodiless instance is not among the models.
-    let outputs = lift(&bodiless_under_top).expect("the design lifts");
-    let models: Vec<&str> = outputs.iter().map(|o| o.module_name.as_str()).collect();
-    assert_eq!(
-        models,
-        ["child"],
-        "`hole` is left out with nothing said (mununu#1215)"
-    );
-
-    // (b) below a lifted instance: yosys stops at `write_btor`, in its own words.
-    let err = lift(&bodiless_below).expect_err("the instance above the hole does not lift");
-    let text = err.to_string();
-    assert!(
-        text.contains("Unsupported cell type hole"),
-        "yosys's own text reaches the user until mununu#1215: {text}"
-    );
+    // (a) under the top and (b) below a lifted instance: refused by the module's type, once,
+    // in mununu's words, and not in yosys's.
+    for (place, design) in [
+        ("under the top", &bodiless_under_top),
+        ("below a lifted instance", &bodiless_below),
+    ] {
+        let err = lift(design).expect_err("a module with no body and no report to say so in");
+        let text = err.to_string();
+        assert!(
+            text.contains("a module with no body (hole)"),
+            "{place}: the refusal names the module by its type: {text}"
+        );
+        assert!(!text.contains("Unsupported cell type"), "{place}: {text}");
+    }
 
     // (c) a hierarchical reference across a kept boundary: slang stops the discovery read.
     let err = lift(&hierarchical_reference).expect_err("the discovery read does not elaborate");
