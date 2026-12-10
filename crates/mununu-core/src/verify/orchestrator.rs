@@ -925,9 +925,9 @@ fn dispatch_adapter(
         // netlist.
         // Requires `yosys` on PATH; absence surfaces as an
         // `AdapterTranslationFailed` (locate_yosys error), not silently.
-        // `"sv-yosys"`, by the constant the validation tests the adapter with when it refuses
-        // `multi_module = true`: the arm that reaches the option's reader and the refusal
-        // name the same adapter.
+        // `"sv-yosys"`, by the constant the option's reader is keyed on (`multi_module = true`
+        // is read for this adapter alone): the arm that reaches the reader and the reader name
+        // the same adapter.
         crate::verify::config::PER_MODULE_COMPOSITION_ADAPTER => dispatch_sv_yosys(
             source_id,
             content,

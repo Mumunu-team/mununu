@@ -2735,6 +2735,22 @@ pub struct ConnectedLift {
     /// ([`TopConnections::needs_shell`]), its driven instance inputs surfaced as valuations
     /// under their everted names ([`everted_port_name`]).
     pub shell: Option<AdapterOutput>,
+    /// The components whose BTOR2 holds a `constraint` line (an assumption): the models by name,
+    /// the shell as [`TOP_SHELL_COMPONENT`]. Such a component is not input-enabled — the reader
+    /// drops a step the constraint forbids — which the composition's removal of dead product
+    /// states relies on (mununu#1249). The lift's read ignores assertions, so today none does.
+    pub constrained: Vec<String>,
+}
+
+/// The name the top shell is composed and reported under (mununu#1249).
+pub const TOP_SHELL_COMPONENT: &str = "the top module's own logic";
+
+/// Whether a BTOR2 text holds a `constraint` line: `<nid> constraint <signal>`.
+pub(crate) fn btor2_has_constraint(btor2: &str) -> bool {
+    btor2
+        .lines()
+        .filter(|line| !line.trim_start().starts_with(';'))
+        .any(|line| line.split_whitespace().nth(1) == Some("constraint"))
 }
 
 /// R-MM — Like [`translate_sv_per_module`] but additionally returns the
@@ -2775,6 +2791,7 @@ pub fn translate_sv_per_module_with_connectivity(
         directions,
         top_connections: lift.top_connections,
         shell: lift.shell,
+        constrained: lift.constrained,
     })
 }
 
@@ -2785,6 +2802,8 @@ struct PerModuleLift {
     hier_body: String,
     top_connections: TopConnections,
     shell: Option<AdapterOutput>,
+    /// [`ConnectedLift::constrained`].
+    constrained: Vec<String>,
 }
 
 /// R-MM-4d — Output ports that drive a connected net: a port `P` of an instance's
@@ -2947,6 +2966,7 @@ fn translate_sv_per_module_impl(
     // (the shell's clocks are among that design's) and before the instances: a top whose logic
     // the composition cannot carry is refused before any instance is lifted.
     let top_connections = classify_top_connections(&hier_body, top_name.as_deref());
+    let mut constrained: Vec<String> = Vec::new();
     let shell = if usage == PerModuleUse::Composed {
         lift_top_shell(
             &yosys,
@@ -2958,6 +2978,7 @@ fn translate_sv_per_module_impl(
             options,
             &directions_per_module,
             &top_connections,
+            &mut constrained,
         )?
     } else {
         None
@@ -3049,6 +3070,9 @@ fn translate_sv_per_module_impl(
         let first = group.members[0];
         let (first_module, btor) = &staged[first];
         let module_name = group.name;
+        if btor2_has_constraint(btor) {
+            constrained.push(module_name.clone());
+        }
 
         // A persisted model is written under its final name, with the yosys log of the run
         // that produced it beside it (`<name>.yosys.log`).
@@ -3110,6 +3134,7 @@ fn translate_sv_per_module_impl(
         hier_body,
         top_connections,
         shell,
+        constrained,
     })
 }
 
@@ -3512,6 +3537,7 @@ fn lift_top_shell(
     options: &AdapterOptions,
     directions: &PortDirectionsPerModule,
     connections: &TopConnections,
+    constrained: &mut Vec<String>,
 ) -> Result<Option<AdapterOutput>, AdapterError> {
     use super::btor2::bit_blast::COMB_SPLIT_CAP;
     if !connections.needs_shell() {
@@ -3574,6 +3600,9 @@ fn lift_top_shell(
         ),
         location: None,
     })?;
+    if btor2_has_constraint(&btor) {
+        constrained.push(TOP_SHELL_COMPONENT.to_string());
+    }
     let btor_options = AdapterOptions {
         surface_output_ports: driven,
         port_directions: directions.get(top).cloned().unwrap_or_default(),
@@ -3950,6 +3979,12 @@ pub fn parse_instance_connections(
             .and_then(|t| t.as_str())
             .unwrap_or("")
             .to_string();
+        // mununu#1249 — an instance is a cell whose type is a module of the snapshot; the top's
+        // own cells (`$and`, `$dff`, `$scopeinfo`) are its logic, which the top shell models,
+        // not instances without a model.
+        if !modules.contains_key(&module_type) {
+            continue;
+        }
         let mut port_to_net: BTreeMap<String, String> = BTreeMap::new();
         if let Some(conns) = body.get("connections").and_then(|c| c.as_object()) {
             for (port, bits_val) in conns {
@@ -7439,6 +7474,8 @@ endmodule
             "valid": { "bits": [7] }
           }
         },
+        "bounded_buffer": { "ports": {}, "cells": {}, "netnames": {} },
+        "consumer": { "ports": {}, "cells": {}, "netnames": {} },
         "producer": { "ports": { "valid": { "direction": "output", "bits": [2] } } }
       }
     }"#;
@@ -8023,6 +8060,13 @@ endmodule
         );
         assert_eq!(top.driven_everted_ports(), vec!["u_b__d", "u_c__d"]);
         assert!(top.top_has_cells && top.needs_shell());
+        // The instances are the cells whose type is a module of the snapshot: the top's own
+        // cells are not instances without a model.
+        let instances: Vec<String> = parse_instance_connections(X1249_TOP_SNAPSHOT, Some("top"))
+            .into_iter()
+            .map(|c| c.instance)
+            .collect();
+        assert_eq!(instances, ["u_a", "u_b", "u_c", "u_d"]);
         // The auto-top is the marked module.
         assert_eq!(classify_top_connections(X1249_TOP_SNAPSHOT, None), top);
 
@@ -8094,6 +8138,19 @@ endmodule
         assert_eq!(everted_port_name("u_b", "d"), "u_b__d");
     }
 
+    /// mununu#1249 — a `constraint` line is found by its keyword in the second column; a symbol
+    /// or a comment that says the word is not one.
+    #[test]
+    fn x1249_a_constraint_line_of_a_btor2_text_is_recognised() {
+        assert!(btor2_has_constraint(
+            "1 sort bitvec 1\n2 input 1 d\n3 constraint 2\n"
+        ));
+        assert!(!btor2_has_constraint(
+            "1 sort bitvec 1\n2 input 1 constraint\n; constraint none\n3 bad 2\n"
+        ));
+        assert!(!btor2_has_constraint(""));
+    }
+
     /// mununu#1249 — a top whose own logic feeds more instance inputs than one component is
     /// split over is refused before yosys runs (the yosys given here does not exist), naming the
     /// inputs, the cap and the flattened lift; a top with nothing of its own lifts no shell.
@@ -8117,6 +8174,7 @@ endmodule
                 &AdapterOptions::default(),
                 &directions,
                 connections,
+                &mut Vec::new(),
             )
         };
         let mut many = TopConnections::default();
@@ -8164,6 +8222,7 @@ endmodule
             &AdapterOptions::default(),
             &directions,
             &cells,
+            &mut Vec::new(),
         )
         .expect_err("refused");
         assert!(err.message.contains("a mununu defect"), "{}", err.message);

@@ -35,7 +35,8 @@
 //! Modality (may/must), structured valuations, and 3-valued predicates are
 //! preserved (the composed property reads them).
 
-use super::{ConnectedLift, YosysOptions, everted_port_name};
+use super::{ConnectedLift, TOP_SHELL_COMPONENT, YosysOptions, everted_port_name};
+use crate::adapter::btor2::bit_blast::{COMB_SPLIT_TRUNCATED, SURFACED_OUTPUT_ONE_BIT};
 use crate::adapter::{AdapterError, AdapterErrorKind, AdapterOptions};
 use crate::clts::{Clts, CltsResult, DefaultLabelIdx, DefaultStateIdx, LabelId, StateId};
 use crate::composition::{CompositionOptions, CompositionSemantics, compose};
@@ -362,6 +363,7 @@ pub fn compose_sv_multi_module(
         directions,
         top_connections,
         shell,
+        constrained,
     } = super::translate_sv_per_module_with_connectivity(content, options, yopts)?;
     if connectivity.is_empty() {
         return Err(AdapterError {
@@ -381,6 +383,7 @@ pub fn compose_sv_multi_module(
         Vec::with_capacity(outputs.len());
     let mut model_of_instance_module: HashMap<&str, usize> = HashMap::new();
     for out in &outputs {
+        carry_component_warnings(&out.module_name, &out.output.warnings, &mut notes)?;
         let clts = realize_module_clts(&out.output.ctxdsl).map_err(|e| AdapterError {
             kind: AdapterErrorKind::ParseError,
             message: format!(
@@ -411,6 +414,7 @@ pub fn compose_sv_multi_module(
     // The top shell first: the top's own logic, when it has any.
     let top_shell = match shell {
         Some(shell) => {
+            carry_component_warnings(TOP_SHELL_COMPONENT, &shell.warnings, &mut notes)?;
             let shell_clts = realize_module_clts(&shell.ctxdsl).map_err(|e| AdapterError {
                 kind: AdapterErrorKind::ParseError,
                 message: format!("adapter/yosys multi-module: realising the top shell failed: {e}"),
@@ -533,11 +537,14 @@ pub fn compose_sv_multi_module(
     // step really reaches is the one whose inputs the partners offer on the next step. In the
     // product the other variants have no step: a dead initial variant fails every property
     // that needs a step from the start, a dead reachable one holds every `nu` vacuously.
-    let composed = prune_dead_states(&acc).map_err(|e| AdapterError {
+    let (composed, removed) = prune_dead_states(&acc).map_err(|e| AdapterError {
         kind: AdapterErrorKind::ParseError,
         message: format!("adapter/yosys multi-module: pruning the composed model failed: {e}"),
         location: None,
     })?;
+    if let Some(note) = dead_states_removed(removed, &constrained)? {
+        notes.push(note);
+    }
 
     Ok(MultiModuleComposition {
         composed,
@@ -560,7 +567,7 @@ pub fn compose_sv_multi_module(
 /// deadlock hidden here; none of the lift's components is.
 pub fn prune_dead_states(
     clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
-) -> CltsResult<Clts<DefaultStateIdx, DefaultLabelIdx>> {
+) -> CltsResult<(Clts<DefaultStateIdx, DefaultLabelIdx>, usize)> {
     // Alive = has a step to an alive state; iterate from "every state with a step" down.
     let mut alive: std::collections::HashSet<StateId<DefaultStateIdx>> = clts
         .states()
@@ -579,9 +586,11 @@ pub fn prune_dead_states(
             alive.remove(&s);
         }
     }
-    if alive.len() == clts.states().count() {
-        return Ok(clts.clone());
+    let total = clts.states().count();
+    if alive.len() == total {
+        return Ok((clts.clone(), 0));
     }
+    let removed = total - alive.len();
 
     let mut builder = Clts::builder();
     let mut mapping: HashMap<StateId<DefaultStateIdx>, StateId<DefaultStateIdx>> = HashMap::new();
@@ -630,11 +639,82 @@ pub fn prune_dead_states(
             );
         }
     }
-    builder.build()
+    Ok((builder.build()?, removed))
 }
 
-/// The name the top shell is composed under (an error names the component it was composing).
-const TOP_SHELL_COMPONENT: &str = "the top module's own logic";
+/// mununu#1249 — a component's own warnings reach the report as notes naming the component; two
+/// of them are refusals here, because the composition cannot carry what they describe: a
+/// surfaced port wider than one bit, split on zero / non-zero ([`SURFACED_OUTPUT_ONE_BIT`]), whose
+/// driver labels would carry one bit of the port, and a split cut at [`COMB_SPLIT_TRUNCATED`],
+/// which leaves a driven port free (the defect of the issue, again). Both are a limit of the
+/// technique with the flattened lift as the fix.
+fn carry_component_warnings(
+    component: &str,
+    warnings: &[crate::adapter::AdapterWarning],
+    notes: &mut Vec<String>,
+) -> Result<(), AdapterError> {
+    for warning in warnings {
+        if warning.message.contains(SURFACED_OUTPUT_ONE_BIT)
+            || warning.message.contains(COMB_SPLIT_TRUNCATED)
+        {
+            return Err(AdapterError {
+                kind: AdapterErrorKind::UnsupportedConstruct,
+                message: crate::adapter::owner::technique_limit(
+                    &format!(
+                        "adapter/yosys multi-module: the composition cannot carry `{component}` \
+                         as lifted: {}",
+                        warning.message
+                    ),
+                    "`multi_module = false` on the source lifts the design flattened, as one \
+                     module, which carries every port at its width",
+                ),
+                location: None,
+            });
+        }
+        notes.push(format!("multi-module: `{component}`: {}", warning.message));
+    }
+    Ok(())
+}
+
+/// mununu#1249 — what the removal of `removed` dead product states means: nothing when none was
+/// removed; a note with the count when every component is input-enabled (no `constraint`); a
+/// refusal when a component holds a `constraint`, because a state the assumption leaves without
+/// a step cannot be told from a variant no partner offers, and removing it would hide a state
+/// the design reaches (a limit of the technique; the flattened lift carries the assumption).
+fn dead_states_removed(
+    removed: usize,
+    constrained: &[String],
+) -> Result<Option<String>, AdapterError> {
+    if removed == 0 {
+        return Ok(None);
+    }
+    if !constrained.is_empty() {
+        return Err(AdapterError {
+            kind: AdapterErrorKind::UnsupportedConstruct,
+            message: crate::adapter::owner::technique_limit(
+                &format!(
+                    "adapter/yosys multi-module: {removed} state(s) of the composed model have \
+                     no step, and {} hold(s) a `constraint` (an assumption): a state the \
+                     assumption leaves without a step cannot be told from a value a \
+                     combinational port between components cannot take, so the composition \
+                     cannot carry both",
+                    constrained
+                        .iter()
+                        .map(|c| format!("`{c}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                "`multi_module = false` on the source lifts the design flattened, as one module, \
+                 with its assumptions",
+            ),
+            location: None,
+        });
+    }
+    Ok(Some(format!(
+        "multi-module: {removed} state(s) of the composed model with no step were removed: \
+         values a combinational port between components cannot take at that step"
+    )))
+}
 
 /// `instance.port` for a report.
 fn instance_port(instance: &str, port: &str) -> String {
@@ -1337,7 +1417,8 @@ mod tests {
         );
         let product = b.build().unwrap();
 
-        let pruned = prune_dead_states(&product).unwrap();
+        let (pruned, removed) = prune_dead_states(&product).unwrap();
+        assert_eq!(removed, 3);
         let names: Vec<&str> = pruned
             .states()
             .filter_map(|s| pruned.state_name(s))
@@ -1383,8 +1464,54 @@ mod tests {
             Some(LabelControllability::Uncontrollable)
         );
         // Nothing dead: the same model comes back.
-        let again = prune_dead_states(&pruned).unwrap();
-        assert_eq!(again.states().count(), 2);
+        let (again, removed) = prune_dead_states(&pruned).unwrap();
+        assert_eq!((again.states().count(), removed), (2, 0));
+
+        // What the removal means: nothing to say for none; a note with the count; a refusal
+        // naming the constrained component, with the flattened lift as the fix.
+        assert_eq!(dead_states_removed(0, &["m".to_string()]).unwrap(), None);
+        let note = dead_states_removed(3, &[]).unwrap().expect("a note");
+        assert!(note.starts_with("multi-module: 3 state(s)"), "{note}");
+        let err = dead_states_removed(1, &["child".to_string()]).expect_err("refused");
+        assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
+        assert!(
+            err.message.contains("`child`") && err.message.contains("multi_module = false"),
+            "{}",
+            err.message
+        );
+    }
+
+    /// mununu#1249 — a component's warnings reach the notes under its name; the two the
+    /// composition cannot carry — a surfaced port wider than one bit, a split cut at the cap —
+    /// are refusals naming the component and the flattened lift.
+    #[test]
+    fn x1249_a_component_s_warnings_are_notes_and_two_of_them_refusals() {
+        use crate::adapter::{AdapterWarning, WarningKind};
+        let warn = |message: &str| AdapterWarning {
+            kind: WarningKind::ApproximateTranslation,
+            message: message.to_string(),
+            location: None,
+        };
+        let mut notes = Vec::new();
+        carry_component_warnings("child", &[warn("1 x constant read as free")], &mut notes)
+            .unwrap();
+        assert_eq!(notes, ["multi-module: `child`: 1 x constant read as free"]);
+        for refused in [
+            format!("surfaced output `cnt` is 2 bits wide and {SURFACED_OUTPUT_ONE_BIT}"),
+            format!("9 property-referenced combinational signals {COMB_SPLIT_TRUNCATED} (8)"),
+        ] {
+            let err = carry_component_warnings(TOP_SHELL_COMPONENT, &[warn(&refused)], &mut notes)
+                .expect_err("refused");
+            assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
+            assert!(
+                err.message.contains(TOP_SHELL_COMPONENT)
+                    && err.message.contains(&refused)
+                    && err.message.contains("multi_module = false"),
+                "{}",
+                err.message
+            );
+        }
+        assert_eq!(notes.len(), 1, "a refusal adds no note");
     }
 
     /// mununu#1249 — an instance input the top's logic feeds meets the shell on the everted net:

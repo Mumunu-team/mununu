@@ -199,6 +199,15 @@ fn x1249_the_composition_models_the_top_module_on_every_row() {
             );
             assert!(top_note.contains("it drives u_"), "{what}: {top_note}");
         }
+        // The top's own cells are not instances left out of the model: no row says so.
+        assert!(
+            !composition
+                .notes
+                .iter()
+                .any(|n| n.contains("has no model and is left out")),
+            "{what}: {:?}",
+            composition.notes
+        );
         // Every row has `u_a` reading the design's input `go` directly, and the note says so.
         let direct = composition
             .notes
@@ -211,6 +220,60 @@ fn x1249_the_composition_models_the_top_module_on_every_row() {
                 )
             });
         assert!(direct.contains("u_a.d (go)"), "{what}: {direct}");
+    }
+}
+
+/// mununu#1249 — a port wider than one bit between components is refused, by its name, with the
+/// flattened lift as the fix: the split carries a combinational signal as zero / non-zero, so the
+/// driver labels of a 2-bit port would carry one bit of it. Both kinds: an instance input the
+/// top's logic feeds (the shell drives it), and an instance's combinational output read by
+/// another instance. A 2-bit REGISTER output between instances is numeric and composes
+/// (`x1248_the_composition_agrees_with_the_flattened_lift_on_every_row`, the width row).
+#[test]
+fn x1249_a_port_wider_than_one_bit_between_components_is_refused() {
+    if !crate::support::slang_lift_available() {
+        eprintln!("skip: no yosys that reads SystemVerilog");
+        return;
+    }
+    const WIDE: &str = "module wide(input logic clk, input logic rst, input logic [1:0] d, output logic q);\n\
+      \x20 always_ff @(posedge clk or posedge rst) if (rst) q <= 1'b0; else q <= d[1];\n\
+      endmodule\n";
+    let fed_by_the_top = format!(
+        "{WIDE}{}",
+        top("  logic [1:0] cnt;\n  logic b;\n\
+             \x20 always_ff @(posedge clk or posedge rst) if (rst) cnt <= 2'd0; else cnt <= cnt + 2'd1;\n\
+             \x20 wide u_w(.clk(clk), .rst(rst), .d(cnt), .q(b));\n")
+    );
+    let combinational_between_instances = format!(
+        "module pair(input logic d, input logic en, output logic [1:0] q);\n\
+         \x20 assign q = {{d, en}};\n\
+         endmodule\n{WIDE}{}",
+        top("  logic [1:0] k;\n  logic b;\n\
+             \x20 pair u_p(.d(a), .en(go), .q(k));\n\
+             \x20 wide u_w(.clk(clk), .rst(rst), .d(k), .q(b));\n")
+    );
+    let yopts = YosysOptions {
+        top: Some("top".to_string()),
+        per_module_btor: true,
+        ..Default::default()
+    };
+    for (what, design, port) in [
+        ("fed by the top", fed_by_the_top, "u_w__d"),
+        (
+            "combinational between instances",
+            combinational_between_instances,
+            "q",
+        ),
+    ] {
+        let err = compose_sv_multi_module(&design, &AdapterOptions::default(), &yopts)
+            .err()
+            .unwrap_or_else(|| panic!("{what}: a 2-bit port composed:\n{design}"));
+        assert!(
+            err.message.contains(&format!("`{port}` is 2 bits wide"))
+                && err.message.contains("multi_module = false"),
+            "{what}: {}",
+            err.message
+        );
     }
 }
 
