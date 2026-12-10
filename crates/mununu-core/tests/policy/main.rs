@@ -14,6 +14,7 @@ mod env_vars_documented_d1;
 mod hook_features_match_the_cli_1165;
 mod ignored_tests_have_a_runner;
 mod licence_never_reaches_a_verdict_h1;
+mod lift_scripts_run_opt_muxtree_after_proc_1303;
 mod merged_clock_domains_reported_1181;
 mod no_links_into_untracked_paths_g4;
 mod no_source_indentation_in_messages_1209;

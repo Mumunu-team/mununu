@@ -7021,7 +7021,8 @@ endmodule
     /// it transfers from; every route says so with the `clock-domains-merged` soundness caveat
     /// in `lift_notes`. Fails on the parent, where no row carried it: the routes lifted through
     /// entries that drop the clock domains. The same routes on the design with one clock carry
-    /// no `lift_notes` key at all.
+    /// no `clock-*` note (other notes, such as the registers that start at any value, are not
+    /// about clocks and may be there).
     #[test]
     #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
     fn e2e_x1181_every_sv_route_reports_the_merged_clock_domains() {
@@ -7047,12 +7048,24 @@ endmodule
             "input logic clk_a, input logic clk_a,",
             "input logic clk_a,",
         );
+        // Since mununu#1283 / #1285 a route's `lift_notes` may carry notes that are not about
+        // clocks (the registers that start at any value, the `x` constants read as free); the
+        // one-clock design says nothing about its CLOCKS, which is every kind named `clock-*`.
         for merge in [false, true] {
             for (route, response) in every_response(&lift_of(&one_clock, merge)) {
+                let clock_notes: Vec<&Value> = response["lift_notes"]
+                    .as_array()
+                    .map(|notes| {
+                        notes
+                            .iter()
+                            .filter(|n| n["kind"].as_str().is_some_and(|k| k.starts_with("clock-")))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 assert!(
-                    response.get("lift_notes").is_none(),
+                    clock_notes.is_empty(),
                     "{route} (merge_clock_domains: {merge}): a design on one input clock has \
-                     nothing to say about its clocks: {response:#}"
+                     nothing to say about its clocks: {clock_notes:#?}"
                 );
             }
         }
