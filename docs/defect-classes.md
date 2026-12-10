@@ -491,10 +491,10 @@ The reports that state a stop at a time limit:
 | the BTOR2 file handed to pono and to rIC3 | already correct: the process id and a per-call count | — |
 | the lift's staging directory and mununu's own Verilator work directory | already correct: the process id, the thread, a per-call count and the clock | — |
 | the slang extraction's directory | already correct: the process id, the clock and a per-call count | — |
-| the CLI's `--emit-testbench DIR` | the user's directory, by the user's choice; two runs given the same directory share it | — |
-| two server processes on one host | already apart: the process id is in every name above | — |
+| a path the user names (the CLI's `--emit-testbench DIR`; `MUNUNU_VERIFY_AUTO_PARTIAL_JSON` and `MUNUNU_SHADOW_BTOR2_DUMP`, which on a server are one path for every request) | the user's path, by the user's choice; two runs given the same path share it | — |
+| two processes with one process id (two containers on one mounted cache or staging directory) | the names that take `per_call_tag` carry the clock at the process's first call; the names with a count of their own carry the clock or sit under the system temporary directory, which containers do not share by default | mununu#1302 |
 
-**Enumerating test:** `x1302_every_name_built_from_the_process_id_has_a_per_call_count` (`tests/policy`), over every source file of the three crates: a file that uses the process id is listed with the number of uses and holds at least as many per-call counts; a new use fails until it is listed, and `per_call_tag` is the way to add one. The replay's name is pinned by `x1302_two_replays_of_the_same_row_and_name_get_two_directories`, the model file by `x1221_two_isolated_evaluations_at_once_each_read_their_own_model`.
+**Enumerating test:** `x1302_every_name_built_from_the_process_id_has_a_per_call_count` (`tests/policy`), over every source file of the three crates: a file that uses the process id is listed with the number of uses and holds at least as many per-call counts; a new use fails until it is listed, and `per_call_tag` is the way to add one. Its control is `a_name_built_from_the_process_id_alone_is_seen`. The replay's name is pinned by `x1302_two_replays_of_the_same_row_and_name_get_two_directories`, the model file by `x1221_two_isolated_evaluations_at_once_each_read_their_own_model`.
 
 ### `composition-top-logic`
 
