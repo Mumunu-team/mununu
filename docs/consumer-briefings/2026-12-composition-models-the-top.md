@@ -1,6 +1,6 @@
 # Consumer briefing: `multi_module = true` runs again, and the composed model holds the top module's own logic (2026-12)
 
-> Source of truth: [`compose_sv_multi_module`](../../crates/mununu-core/src/adapter/yosys/multi_module.rs#L335) and [`lift_top_shell`](../../crates/mununu-core/src/adapter/yosys/mod.rs#L3294) — surface: CLI+API — `mununu verify`, `mununu verify --print-alphabet`, `POST /api/v1/verify`
+> Source of truth: [`compose_sv_multi_module`](../../crates/mununu-core/src/adapter/yosys/multi_module.rs#L335) and [`lift_top_shell`](../../crates/mununu-core/src/adapter/yosys/mod.rs#L3505) — surface: CLI+API — `mununu verify`, `mununu verify --print-alphabet`, `POST /api/v1/verify`
 
 **Audience:** anyone whose `verify.toml` (or the `config` of a `POST /api/v1/verify` request) has an `sv-yosys` source with `[sources.options] multi_module = true`, and anyone who matched the text of its refusal.
 

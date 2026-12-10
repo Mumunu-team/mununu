@@ -1093,21 +1093,12 @@ fn run_sv_flatten_btor2_concrete(
     // empty, it switched off the multi-clock refusal and the black-box scan silently, and the
     // lift cache stored that (mununu#957). So did one that was there and was not a netlist —
     // truncated, or JSON of another shape (mununu#1198). A lift error instead — never cached.
-    let hier_json = read_lift_snapshot(&plan.hier_json_path, "hierarchy")?;
-
+    //
     // The BTOR2 model has ONE implicit clock: every `next` fires on it. A design whose flops sit
     // in two domains was lifted as if they ticked together — silently, because the old refusal
     // matched clock-shaped input NAMES (`clk`, `clk_i`, …) and `clk_src`/`clk_dst` passed.
-    let flat_netlist_json =
-        read_lift_snapshot(&clock_json_path(&plan.btor_path), "flattened netlist")?;
-    let clock_domains =
-        clock_domains_with_hierarchy(&flat_netlist_json, &hier_json).map_err(|damage| {
-            lift_snapshot_error(
-                &clock_json_path(&plan.btor_path),
-                "flattened netlist",
-                &damage.to_string(),
-            )
-        })?;
+    let (hier_json, flat_netlist_json, clock_domains) =
+        scan_lifted_clocks(&plan.hier_json_path, &clock_json_path(&plan.btor_path))?;
     refuse_merged_clock_domains(&clock_domains, yopts, opt_in)?;
 
     Ok(SvFlattenArtifacts {
@@ -1125,6 +1116,24 @@ fn run_sv_flatten_btor2_concrete(
         flat_netlist_json,
         cache: LiftCacheOutcome::Off,
     })
+}
+
+/// The two snapshots a lift script wrote, read back, and the clock domains of the lifted design:
+/// `(hierarchy snapshot, flattened netlist, domains)`. The one reader behind every lift that
+/// returns a model — the flattened lift, each module of the per-module lift and the per-module
+/// lift's scan of the composed design (mununu#1191) — so the three judge a snapshot, and name a
+/// damaged one, the same way.
+fn scan_lifted_clocks(
+    hier_json_path: &Path,
+    clocks_json_path: &Path,
+) -> Result<(String, String, Vec<ClockDomain>), AdapterError> {
+    let hier_json = read_lift_snapshot(hier_json_path, "hierarchy")?;
+    let flat_netlist_json = read_lift_snapshot(clocks_json_path, "flattened netlist")?;
+    let clock_domains =
+        clock_domains_with_hierarchy(&flat_netlist_json, &hier_json).map_err(|damage| {
+            lift_snapshot_error(clocks_json_path, "flattened netlist", &damage.to_string())
+        })?;
+    Ok((hier_json, flat_netlist_json, clock_domains))
 }
 
 /// A JSON snapshot the lift's script writes, read back; missing or empty is a lift error that
@@ -1222,9 +1231,11 @@ pub(crate) enum MergeOptIn {
     /// flag (API `lift.merge_clock_domains`) and reports the domains.
     Offered,
     /// The entries that return the model alone ([`sv_to_btor2`], [`sv_discover_state_cells`],
-    /// [`translate_sv`]): `sv discover`, `POST /translate` with `sv-yosys`, `verify project`,
-    /// `context import`. None of them takes the flag, and
-    /// the entries refuse it ([`refuse_merge_without_domains`]).
+    /// [`translate_sv`], and the per-module lift's two, [`translate_sv_per_module`] and
+    /// [`translate_sv_per_module_with_connectivity`]): `sv discover`, `sv cegar` and
+    /// `sv emit-btor2-per-module` on the command line, `POST /translate` with `sv-yosys`,
+    /// `verify project` (with `multi_module` or without), `context import`. None of them takes
+    /// the flag, and the entries refuse it ([`refuse_merge_without_domains`]).
     NotOffered,
 }
 
@@ -1740,9 +1751,10 @@ fn refuse_cut_modules_unreported(what: &str, cut: &[String]) -> Result<(), Adapt
 }
 
 /// mununu#1181 — the refusal of every lift entry that returns a model and not its clock domains
-/// ([`sv_to_btor2`], [`sv_discover_state_cells`], [`translate_sv`]): asked to merge clock
-/// domains, it would lift an under-approximation nobody downstream can report, so it refuses
-/// before any tool runs. No surface passes the opt-in to one of them today; a caller that starts
+/// ([`sv_to_btor2`], [`sv_discover_state_cells`], [`translate_sv`], and since mununu#1191 the
+/// per-module lift's [`translate_sv_per_module`] and
+/// [`translate_sv_per_module_with_connectivity`]): asked to merge clock domains, it would lift
+/// an under-approximation nobody downstream can report, so it refuses before any tool runs. No surface passes the opt-in to one of them today; a caller that starts
 /// to is a defect of mununu, and this is where it stops.
 fn refuse_merge_without_domains(yopts: &YosysOptions) -> Result<(), AdapterError> {
     if !yopts.merge_clock_domains {
@@ -2683,12 +2695,20 @@ fn instance_paths_of<'a>(module_type: &str, instance_modules: &'a [String]) -> V
 ///
 /// The cost is one yosys run per instance, each re-reading the whole source set. Each run is
 /// capped at [`PER_MODULE_YOSYS_TIMEOUT`] and fails with an error rather than hanging.
+///
+/// mununu#1191 — each model is one instance's module lifted as a design of its own, so its
+/// clocks are scanned as the flattened lift scans a design's, and a module the flattened lift
+/// would refuse as a top is refused here in the same words ([`refuse_module_clocks`],
+/// [`PerModuleUse::Standalone`]). Like every entry that returns models alone, it refuses
+/// [`YosysOptions::merge_clock_domains`]. A model reaches the caller's directory only once
+/// every instance has lifted and passed its clock scan (the files are written after the
+/// grouping, below).
 pub fn translate_sv_per_module(
     content: &str,
     options: &AdapterOptions,
     yopts: &YosysOptions,
 ) -> Result<Vec<PerModuleOutput>, AdapterError> {
-    translate_sv_per_module_impl(content, options, yopts, /*surface_net_driving=*/ false)
+    translate_sv_per_module_impl(content, options, yopts, PerModuleUse::Standalone)
         .map(|lift| lift.outputs)
 }
 
@@ -2733,15 +2753,20 @@ pub struct ConnectedLift {
 /// output values to synthesise the `<net>_<v>` rendezvous labels. The
 /// surface set is computed from the connectivity + directions (output ports
 /// that drive a connected net), so single-module designs / parse misses
-/// surface nothing. It also lifts the top shell (mununu#1249): the top's own logic, which
-/// the instances' composition alone would leave out.
+/// surface nothing.
+///
+/// mununu#1191 — the models are composed into ONE design, so the clocks of that design are
+/// scanned first, as the flattened lift scans them, and refused in its words
+/// ([`scan_composed_design_clocks`]); each module as lifted is then scanned too
+/// ([`refuse_module_clocks`], [`PerModuleUse::Composed`]). It also lifts the top shell (mununu#1249): the top's own
+/// logic, which the instances' composition alone would leave out, scanned like a module of the
+/// composed design.
 pub fn translate_sv_per_module_with_connectivity(
     content: &str,
     options: &AdapterOptions,
     yopts: &YosysOptions,
 ) -> Result<ConnectedLift, AdapterError> {
-    let lift =
-        translate_sv_per_module_impl(content, options, yopts, /*surface_net_driving=*/ true)?;
+    let lift = translate_sv_per_module_impl(content, options, yopts, PerModuleUse::Composed)?;
     let connectivity = parse_instance_connections(&lift.hier_body, yopts.top.as_deref());
     let directions = parse_port_directions_per_module(&lift.hier_body, yopts.top.as_deref());
     Ok(ConnectedLift {
@@ -2790,15 +2815,17 @@ fn net_driving_output_ports(
 /// [`translate_sv_per_module_with_connectivity`]: runs the two-pass Yosys
 /// flow and returns the per-module outputs alongside the raw discovery-pass
 /// hierarchy JSON (so the connectivity wrapper can parse it without a
-/// second Yosys run). When `surface_net_driving` is set, net-driving output
+/// second Yosys run). Under [`PerModuleUse::Composed`], net-driving output
 /// ports (computed from the connectivity + directions in the same hier.json)
 /// are surfaced as per-state valuations in every per-module lift.
 fn translate_sv_per_module_impl(
     content: &str,
     options: &AdapterOptions,
     yopts: &YosysOptions,
-    surface_net_driving: bool,
+    usage: PerModuleUse,
 ) -> Result<PerModuleLift, AdapterError> {
+    // mununu#1181 / mununu#1191 — both entries return models and nothing about the lift.
+    refuse_merge_without_domains(yopts)?;
     let yosys = locate_yosys()?;
     let plugin = slang_plugin_arg();
     let tmp = TempDir::new("mununu-yosys-per-module")?;
@@ -2900,26 +2927,34 @@ fn translate_sv_per_module_impl(
     // output ports from the connectivity + directions (same hier.json) so
     // each per-module lift surfaces them (R-MM-4b) for the driver's
     // rendezvous-label synthesis.
-    let surface_outputs: Vec<String> = if surface_net_driving {
+    let surface_outputs: Vec<String> = if usage == PerModuleUse::Composed {
         let connectivity = parse_instance_connections(&hier_body, yopts.top.as_deref());
         net_driving_output_ports(&connectivity, &directions_per_module)
     } else {
         Vec::new()
     };
 
+    // mununu#1191 — the models are composed into one design: scan that design's clocks before
+    // any instance is lifted, so a design the flattened lift refuses is refused here first, in
+    // the flattened lift's words.
+    if usage == PerModuleUse::Composed {
+        scan_composed_design_clocks(&yosys, plugin.as_deref(), &sources, yopts, tmp.path())?;
+    }
+
     // mununu#1249 — the top module's own logic, as one more component of the composition: what
     // feeds each instance input is read from the same snapshot, and when the top holds a cell of
-    // its own, the top is lifted with its instances everted (before the instances: a top whose
-    // logic the composition cannot carry is refused before any instance is lifted).
+    // its own, the top is lifted with its instances everted — after the composed design's scan
+    // (the shell's clocks are among that design's) and before the instances: a top whose logic
+    // the composition cannot carry is refused before any instance is lifted.
     let top_connections = classify_top_connections(&hier_body, top_name.as_deref());
-    let shell = if surface_net_driving {
+    let shell = if usage == PerModuleUse::Composed {
         lift_top_shell(
             &yosys,
             plugin.as_deref(),
             tmp.path(),
             &sources,
             top_name.as_deref(),
-            &yopts.params,
+            yopts,
             options,
             &directions_per_module,
             &top_connections,
@@ -2961,6 +2996,28 @@ fn translate_sv_per_module_impl(
             &tmp.path().join(staged_instance_file(index, "yosys.log")),
             tmp.path(),
         )?;
+
+        // mununu#1191 — the instance's clocks, read from the snapshots its script wrote, before
+        // its model is read: the BTOR2 has ONE implicit clock, whoever lifted it.
+        let (_hier, _flat, clock_domains) = scan_lifted_clocks(
+            &tmp.path().join(staged_instance_file(index, "hier.json")),
+            &tmp.path().join(staged_instance_file(index, "clocks.json")),
+        )?;
+        // Named for the user as the module type and the instance path (`child`, `top.u_c`); a
+        // snapshot with no marked top has only the module's own name.
+        let (module_type, instance_path) = match top_name.as_deref() {
+            Some(top) => {
+                let ty = slang_module_type(instance_module, top);
+                let path = instance_paths_of(ty, std::slice::from_ref(instance_module))
+                    .first()
+                    .copied()
+                    .unwrap_or(instance_module.as_str());
+                (ty, path)
+            }
+            None => (instance_module.as_str(), instance_module.as_str()),
+        };
+        refuse_module_clocks(module_type, instance_path, &clock_domains, yopts, usage)?;
+
         let btor_path = tmp.path().join(&staged_btor);
         let btor = std::fs::read_to_string(&btor_path).map_err(|e| AdapterError {
             kind: AdapterErrorKind::ParseError,
@@ -3056,10 +3113,145 @@ fn translate_sv_per_module_impl(
     })
 }
 
+/// How the per-module lift's models are used by the entry that asked for them. It decides what
+/// the clock scan of one module refuses ([`refuse_module_clocks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerModuleUse {
+    /// [`translate_sv_per_module`]: each model is returned as a design of its own.
+    Standalone,
+    /// [`translate_sv_per_module_with_connectivity`]: the models are composed along the top's
+    /// connectivity, and the clocks of the design they are composed into are scanned once,
+    /// before any module is lifted ([`scan_composed_design_clocks`]).
+    Composed,
+}
+
+/// The two snapshots of [`scan_composed_design_clocks`], relative to the staging directory. The
+/// `-` keeps them apart from every module's files.
+const DESIGN_SCAN_HIER_JSON: &str = "design-scan.hier.json";
+const DESIGN_SCAN_CLOCKS_JSON: &str = "design-scan.clocks.json";
+
+/// mununu#1191 — the clock scan of the design the per-module models are composed into: one
+/// yosys run of the flattened lift's script up to its clock snapshot
+/// ([`build_clock_scan_script`]; no BTOR2 is written), then the flattened lift's reader and its
+/// refusal, word for word ([`MergeOptIn::NotOffered`]: the surface that composes modules has no
+/// opt-in to merge domains). The read is the discovery pass's read without `--keep-hierarchy`;
+/// no cut points, because the per-module lift takes none.
+fn scan_composed_design_clocks(
+    yosys: &Path,
+    plugin: Option<&str>,
+    sources: &[PathBuf],
+    yopts: &YosysOptions,
+    staging: &Path,
+) -> Result<(), AdapterError> {
+    let script = build_clock_scan_script(
+        &[read_slang_cmd(
+            sources,
+            yopts.top.as_deref(),
+            &yopts.params,
+            &[],
+        )],
+        "",
+        yopts.top.as_deref(),
+        Path::new(DESIGN_SCAN_HIER_JSON),
+        Path::new(DESIGN_SCAN_CLOCKS_JSON),
+        &[],
+    );
+    run_yosys(
+        yosys,
+        &script,
+        PER_MODULE_YOSYS_TIMEOUT,
+        plugin,
+        &staging.join("design-scan.yosys.log"),
+        staging,
+    )?;
+    let (_hier, _flat, clock_domains) = scan_lifted_clocks(
+        &staging.join(DESIGN_SCAN_HIER_JSON),
+        &staging.join(DESIGN_SCAN_CLOCKS_JSON),
+    )?;
+    refuse_merged_clock_domains(&clock_domains, yopts, MergeOptIn::NotOffered)
+}
+
+/// mununu#1191 — the clock refusal of ONE instance's module of the per-module lift, from the
+/// domains of the module as it was lifted (a design of its own, elaborated as the design
+/// instantiates it, mununu#1248). The words are the flattened lift's
+/// ([`refuse_merged_clock_domains`]) with the module named ([`module_clock_refusal`]).
+///
+/// SOUNDNESS: under [`PerModuleUse::Standalone`] the model returned IS the module as a design
+/// of its own, so everything the flattened lift refuses of a top is refused: two domains, a
+/// derived clock, a free-source root. Under [`PerModuleUse::Composed`] a module whose every
+/// domain is rooted at one of its own inputs passes, however many such domains it has: whether
+/// two clock ports are two clocks is decided by the design that instantiates the module (the
+/// parent may tie both to one clock), and [`scan_composed_design_clocks`] has already refused
+/// the design if they are. A root that is NOT an input of the module (derived, constant,
+/// undriven, cut, a black box, several drivers) is refused in both uses: the model would tick
+/// a clock on every step that the lifted netlist gates, divides or never runs. Since
+/// mununu#1248 the instance is lifted as the design elaborates it, so under
+/// [`PerModuleUse::Composed`] such a root is one the design scan has already refused; the
+/// refusal here is the same answer, named for the instance.
+fn refuse_module_clocks(
+    module: &str,
+    instance: &str,
+    domains: &[ClockDomain],
+    yopts: &YosysOptions,
+    usage: PerModuleUse,
+) -> Result<(), AdapterError> {
+    let every_root_is_an_input = domains.iter().all(|d| matches!(d.root, ClockRoot::Input));
+    if usage == PerModuleUse::Composed && every_root_is_an_input {
+        return Ok(());
+    }
+    refuse_merged_clock_domains(domains, yopts, MergeOptIn::NotOffered).map_err(|mut e| {
+        e.message = module_clock_refusal(module, instance, usage, &e.message);
+        e
+    })
+}
+
+/// What [`module_clock_refusal`] says after the flattened lift's words when the module is one
+/// of a composed design: why the module was refused although the design's clocks were accepted,
+/// whose limit that is, and the fix that exists on the surface that composes modules
+/// (`verify project`: the source option `multi_module`).
+const COMPOSED_MODULE_REMEDY: &str = "The per-module lift lifts each instance's module on its \
+    own, and a clock it cannot follow from the module's own ports is refused there (a mununu \
+    limitation). `multi_module = false` on the source lifts the flattened design instead.";
+
+/// The flattened lift's clock refusal (`flattened`, as [`refuse_merged_clock_domains`] words
+/// it), re-addressed to one instance's module of the per-module lift: the module type and the
+/// instance path (`top.u_c`; mununu#1248, two instances of one type can be two models) are
+/// named first, and a composed use says after it what to do there ([`COMPOSED_MODULE_REMEDY`]).
+fn module_clock_refusal(
+    module: &str,
+    instance: &str,
+    usage: PerModuleUse,
+    flattened: &str,
+) -> String {
+    let rest = flattened
+        .strip_prefix("adapter/yosys: ")
+        .unwrap_or(flattened);
+    match usage {
+        PerModuleUse::Standalone => format!(
+            "adapter/yosys: module `{module}` (instance `{instance}`), lifted as a design of its \
+             own: {rest}"
+        ),
+        PerModuleUse::Composed => format!(
+            "adapter/yosys: module `{module}` (instance `{instance}`), lifted on its own as the \
+             design instantiates it: {rest} {COMPOSED_MODULE_REMEDY}"
+        ),
+    }
+}
+
 /// The name of an instance's file inside the staging directory (`instance-3.btor2`): neutral,
 /// because the name a model is kept under depends on the grouping.
 fn staged_instance_file(index: usize, extension: &str) -> String {
     format!("instance-{index}.{extension}")
+}
+
+/// mununu#1191 — the two snapshots of one instance's clock scan, named after its staged model
+/// (`instance-3.btor2` → `instance-3.hier.json`, `instance-3.clocks.json`): the names the
+/// script writes and the names [`translate_sv_per_module_impl`] reads back.
+fn staged_snapshot_names(btor_out: &Path) -> (PathBuf, PathBuf) {
+    (
+        btor_out.with_extension("hier.json"),
+        btor_out.with_extension("clocks.json"),
+    )
 }
 
 /// The instance modules that are one model, and the name the model is kept under.
@@ -3225,6 +3417,12 @@ fn build_discovery_script(
 /// *discovery* boundary (so the enumeration sees real module
 /// boundaries) and at *cross-submodule composition* (driven by the
 /// top-level netlist, not by Yosys).
+///
+/// mununu#1191 — the script also writes the two snapshots the clock scan reads, as
+/// [`build_script`] does: the module's hierarchy after `proc` and its flattened, cleaned
+/// netlist ([`clock_snapshot_passes`]), both under the staged file's name with `.hier.json`
+/// and `.clocks.json` in place of `.btor2`, relative to yosys's working directory, the staging
+/// directory ([`staged_snapshot_names`]).
 #[allow(clippy::too_many_arguments)]
 fn build_per_instance_script(
     sources: &[PathBuf],
@@ -3234,6 +3432,7 @@ fn build_per_instance_script(
     params: &[(String, String)],
 ) -> String {
     let read = keep_hierarchy_read(sources, top, params);
+    let (hier_json, clocks_json) = staged_snapshot_names(btor_out);
     format!(
         // `memory_collect` normalizes memory read/write accesses into `$mem` cells
         // (fixing an internal yosys assert on some fifo styles when a raw `$mem`
@@ -3242,7 +3441,9 @@ fn build_per_instance_script(
         // explosion). Unlike `memory`/`memory -nomap`, it runs NO internal `opt_clean`,
         // so it does not drop dead registers (which would change memory-free lifts).
         // No-op when the design has no memories.
-        "{read}; hierarchy -check -top {instance_module}; flatten; proc; memory_collect; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
+        "{read}; hierarchy -check -top {instance_module}; flatten; proc; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
+        yosys_path_arg(&hier_json),
+        clock_snapshot_passes(&clocks_json),
         yosys_path_arg(btor_out)
     )
 }
@@ -3279,8 +3480,14 @@ fn build_top_shell_script(
     params: &[(String, String)],
 ) -> String {
     let read = keep_hierarchy_read(sources, Some(top), params);
+    // The clock snapshots (mununu#1191) are taken of the shell as it is lifted, after the
+    // eversion: the design's clocks were scanned before this script runs, and the shell's are
+    // read back like an instance's.
+    let (hier_json, clocks_json) = staged_snapshot_names(btor_out);
     format!(
-        "{read}; hierarchy -check -top {top}; proc; expose -evert -sep {SHELL_PORT_SEPARATOR} {top}; opt_clean; memory_collect; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
+        "{read}; hierarchy -check -top {top}; proc; expose -evert -sep {SHELL_PORT_SEPARATOR} {top}; opt_clean; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
+        yosys_path_arg(&hier_json),
+        clock_snapshot_passes(&clocks_json),
         yosys_path_arg(btor_out)
     )
 }
@@ -3290,6 +3497,10 @@ fn build_top_shell_script(
 /// its own to model). A top whose own logic feeds more instance inputs than one component can
 /// carry ([`COMB_SPLIT_CAP`]: each driven input is a surfaced output, and each one doubles the
 /// component's states) is refused before yosys runs, naming the inputs and the flattened lift.
+/// The shell's clocks are read back and refused as an instance's of the composed design are
+/// (mununu#1191, [`refuse_module_clocks`]): the design's own scan ran first, and a clock the
+/// shell cannot follow from its ports — every instance output is one of them after the eversion
+/// — is a clock the design's scan already judged.
 #[allow(clippy::too_many_arguments)]
 fn lift_top_shell(
     yosys: &Path,
@@ -3297,7 +3508,7 @@ fn lift_top_shell(
     staging: &Path,
     sources: &[PathBuf],
     top: Option<&str>,
-    params: &[(String, String)],
+    yopts: &YosysOptions,
     options: &AdapterOptions,
     directions: &PortDirectionsPerModule,
     connections: &TopConnections,
@@ -3340,7 +3551,7 @@ fn lift_top_shell(
         });
     }
     let staged_btor = staged_shell_file("btor2");
-    let script = build_top_shell_script(sources, top, Path::new(&staged_btor), params);
+    let script = build_top_shell_script(sources, top, Path::new(&staged_btor), &yopts.params);
     run_yosys(
         yosys,
         &script,
@@ -3349,6 +3560,11 @@ fn lift_top_shell(
         &staging.join(staged_shell_file("yosys.log")),
         staging,
     )?;
+    let (_hier, _flat, clock_domains) = scan_lifted_clocks(
+        &staging.join(staged_shell_file("hier.json")),
+        &staging.join(staged_shell_file("clocks.json")),
+    )?;
+    refuse_module_clocks(top, top, &clock_domains, yopts, PerModuleUse::Composed)?;
     let btor_path = staging.join(&staged_btor);
     let btor = std::fs::read_to_string(&btor_path).map_err(|e| AdapterError {
         kind: AdapterErrorKind::ParseError,
@@ -4733,6 +4949,10 @@ pub(crate) fn validate_lift_inputs(yopts: &YosysOptions) -> Result<(), AdapterEr
 /// directory. mununu#1248 — the models are written there by mununu once the instances are
 /// grouped, so the path reaches no yosys script and any directory the platform takes is
 /// accepted. Pure: the caller creates it.
+///
+/// mununu#1191 — no yosys script names this directory: every instance is lifted into the
+/// staging directory under a neutral name, and the models are written here once all of them
+/// lifted and passed the clock scan, so a `"` or a line break in it is not refused.
 fn per_module_output_dir(dir: &Path) -> Result<PathBuf, AdapterError> {
     let cwd = || std::env::current_dir().map_err(io_err);
     Ok(if dir.as_os_str().is_empty() {
@@ -4829,16 +5049,34 @@ fn read_slang_cmd(
     )
 }
 
-// The lift-script builder threads each independent Yosys-pass knob (top, output
-// paths, and the cut points)
-// as its own argument; bundling them into a struct would not improve clarity here.
-#[allow(clippy::too_many_arguments)]
-fn build_script(
+/// The passes that write the clock scan's netlist to `clocks_json_out` and leave the design as
+/// it was before them. Every script that ends in `write_btor` holds them
+/// (`tests/policy/per_module_lift_scans_clocks_1191.rs` pins that), so a model is never written
+/// from a design whose clocks nobody read (mununu#1191).
+///
+/// SOUNDNESS (mununu#1229): the clock scan reads a cleaned COPY of the design (`design -save` /
+/// `-load` around it). The copy must hold every storage cell the BTOR2 holds, or a clock domain
+/// of the model goes uncounted and the multi-clock refusal is skipped with nothing said:
+/// [`KEEP_NAMED_NETS`] before the copy's `opt_clean` makes it so. The marks are on the copy
+/// only; the design `write_btor` reads is the saved one.
+fn clock_snapshot_passes(clocks_json_out: &Path) -> String {
+    format!(
+        "design -save mununu_pre_clocks; {KEEP_NAMED_NETS}; opt_clean; write_json {}; design -load mununu_pre_clocks",
+        yosys_path_arg(clocks_json_out)
+    )
+}
+
+/// The flattened lift up to and including its two snapshots: the hierarchy (`hier_json_out`,
+/// written right after `proc`) and the flattened, cleaned netlist the clock scan reads
+/// (`clocks_json_out`). [`build_script`] is this script followed by the passes that write the
+/// BTOR2; the per-module lift's composed entry runs it alone, to scan the clocks of the design
+/// the modules are composed into (mununu#1191).
+fn build_clock_scan_script(
     read_cmds: &[String],
     chparam: &str,
     top: Option<&str>,
-    btor_out: &Path,
     hier_json_out: &Path,
+    clocks_json_out: &Path,
     cutpoint_signals: &[String],
 ) -> String {
     // The read command(s) come from the caller — [`read_slang_cmd`] for the product lift, the
@@ -4861,6 +5099,13 @@ fn build_script(
     // cone-of-influence drops its now-dead datapath fanin. Over-approximation —
     // see `YosysOptions::cutpoint_signals`.
     let cutpoints = emit_cutpoints(cutpoint_signals);
+    // `cutpoint -blackbox` between the hierarchy snapshot and `flatten`
+    // replaces every output of every `(* blackbox *)` cell with an
+    // `$anyseq` (free variable) cell. This is what makes the rest of
+    // the pipeline succeed even when the blackbox body is empty — the
+    // blackbox's outputs become uncontrollable free signals, exactly
+    // the chaotic-stub semantics Document A §2 prescribes.
+    // How an `x` constant is read: [`READ_X_AS_FREE`], in the tail [`build_script`] adds.
     // `memory_collect` (see the single-module lift above): normalize memory ports
     // for BTOR2 array emission, no opt_clean / map-to-flops. No-op when memory-free.
     // The explicit control-slice cut points splice in just before `cutpoint -blackbox`
@@ -4870,16 +5115,38 @@ fn build_script(
         // named in the hierarchy JSON and is now removed, so its cell is undefined when the BTOR2 is
         // written — the old reader's missing-module shape (anonymous inputs). The `=` includes
         // black-box modules in the selection; with no such module the pass is a no-op.
-        //
-        // SOUNDNESS (mununu#1229): the clock scan reads a cleaned COPY of the design (`design
-        // -save` / `-load` around it). The copy must hold every storage cell the BTOR2 holds, or
-        // a clock domain of the model goes uncounted and the multi-clock refusal is skipped with
-        // nothing said: [`KEEP_NAMED_NETS`] before the copy's `opt_clean` makes it so. The marks
-        // are on the copy only; the design `write_btor` reads is the saved one.
-        "{}; {hier}; proc; write_json {}; delete =A:{MISSING_MODULE_ATTR}; {cutpoints}cutpoint -blackbox; memory_collect; flatten; design -save mununu_pre_clocks; {KEEP_NAMED_NETS}; opt_clean; write_json {}; design -load mununu_pre_clocks; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
+        "{}; {hier}; proc; write_json {}; delete =A:{MISSING_MODULE_ATTR}; {cutpoints}cutpoint -blackbox; memory_collect; flatten; {}",
         read_cmds.join("; "),
         yosys_path_arg(hier_json_out),
-        yosys_path_arg(&clock_json_path(btor_out)),
+        clock_snapshot_passes(clocks_json_out)
+    )
+}
+
+// The lift-script builder threads each independent Yosys-pass knob (top, output
+// paths, and the cut points)
+// as its own argument; bundling them into a struct would not improve clarity here.
+#[allow(clippy::too_many_arguments)]
+fn build_script(
+    read_cmds: &[String],
+    chparam: &str,
+    top: Option<&str>,
+    btor_out: &Path,
+    hier_json_out: &Path,
+    cutpoint_signals: &[String],
+) -> String {
+    // Everything up to the clock scan's snapshot is [`build_clock_scan_script`]; what follows
+    // it here turns the same design into the BTOR2.
+    let scan = build_clock_scan_script(
+        read_cmds,
+        chparam,
+        top,
+        hier_json_out,
+        &clock_json_path(btor_out),
+        cutpoint_signals,
+    );
+    // How an `x` constant is read: [`READ_X_AS_FREE`] (mununu#1216).
+    format!(
+        "{scan}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
         yosys_path_arg(btor_out)
     )
 }
@@ -6092,6 +6359,7 @@ endmodule
         };
         // One row per entry that calls the flatten lift and returns no `clock_domains`; the
         // fourth caller, `sv_to_btor2_with_blackboxes`, returns them and is the one that merges.
+        // mununu#1191 — and the per-module lift's two entries, which return models alone too.
         let refusals = [
             ("sv_to_btor2", sv_to_btor2(SV, &merged).err()),
             (
@@ -6101,6 +6369,15 @@ endmodule
             (
                 "translate_sv",
                 translate_sv(SV, &AdapterOptions::default(), &merged).err(),
+            ),
+            (
+                "translate_sv_per_module",
+                translate_sv_per_module(SV, &AdapterOptions::default(), &merged).err(),
+            ),
+            (
+                "translate_sv_per_module_with_connectivity",
+                translate_sv_per_module_with_connectivity(SV, &AdapterOptions::default(), &merged)
+                    .err(),
             ),
         ];
         for (entry, err) in refusals {
@@ -7799,6 +8076,17 @@ endmodule
                 && at(READ_X_AS_FREE) < at("write_btor instance-shell.btor2"),
             "{script}"
         );
+        // mununu#1191 — the clock snapshots are of the shell as lifted: after the eversion,
+        // before the passes that write the model.
+        assert!(
+            at("expose -evert") < at("write_json instance-shell.hier.json; ")
+                && at("write_json instance-shell.hier.json; ")
+                    < at(&clock_snapshot_passes(Path::new(
+                        "instance-shell.clocks.json"
+                    )))
+                && at("instance-shell.clocks.json") < at("async2sync; "),
+            "{script}"
+        );
         assert!(
             script.ends_with("write_btor instance-shell.btor2"),
             "{script}"
@@ -7817,6 +8105,7 @@ endmodule
         let staging = std::env::temp_dir();
         let sources = [PathBuf::from("work.sv")];
         let directions = PortDirectionsPerModule::new();
+        let yopts = YosysOptions::default();
         let lift = |connections: &TopConnections| {
             lift_top_shell(
                 no_yosys,
@@ -7824,7 +8113,7 @@ endmodule
                 &staging,
                 &sources,
                 Some("top"),
-                &[],
+                &yopts,
                 &AdapterOptions::default(),
                 &directions,
                 connections,
@@ -7869,7 +8158,7 @@ endmodule
             &staging,
             &sources,
             None,
-            &[],
+            &yopts,
             &AdapterOptions::default(),
             &directions,
             &cells,
@@ -8391,6 +8680,9 @@ endmodule
 
     /// mununu#1138 — the per-module output directory is absolute whatever the caller gave: a
     /// relative directory resolves against mununu's working directory, the CLI's empty default
+    /// is that directory, an absolute one is kept. mununu#1191 — no script names it any more
+    /// (the script's outputs are the module's three files, relative to the staging directory
+    /// yosys runs in), so a `"` in it is carried, not refused.
     /// is that directory, an absolute one is kept. mununu#1248 — the per-instance script names
     /// only a file inside the staging directory yosys runs in, so a directory with a space or a
     /// `"` is taken as it is.
@@ -8402,10 +8694,15 @@ endmodule
             cwd.join("build/sub")
         );
         assert_eq!(per_module_output_dir(Path::new("")).expect("empty"), cwd);
-        for name in ["out dir", "a\"b"] {
-            let abs = cwd.join(name);
-            assert_eq!(per_module_output_dir(&abs).expect("absolute"), abs);
-        }
+        let abs = cwd.join("out dir");
+        assert_eq!(per_module_output_dir(&abs).expect("absolute"), abs);
+        assert_eq!(
+            per_module_output_dir(Path::new("a\"b")).expect("a quote"),
+            cwd.join("a\"b")
+        );
+        // mununu#1191 — the script names its outputs relative to the staging directory yosys
+        // runs in (the staged file and its two snapshots); the output directory is written to
+        // afterwards, by mununu.
         let script = build_per_instance_script(
             &[PathBuf::from("work.sv")],
             Some("t"),
@@ -8413,7 +8710,532 @@ endmodule
             Path::new(&staged_instance_file(0, "btor2")),
             &[],
         );
-        assert!(script.ends_with("write_btor instance-0.btor2"), "{script}");
+        for needle in [
+            "write_json instance-0.hier.json; ",
+            "write_json instance-0.clocks.json; ",
+        ] {
+            assert!(script.contains(needle), "{needle} not in {script}");
+        }
+        assert!(
+            script.ends_with("; write_btor instance-0.btor2"),
+            "{script}"
+        );
+    }
+
+    /// mununu#1191 — the flattened lift's script is the clock-scan script and a tail, and it is
+    /// the text it was before the split (the lift cache keys on it). The scan script alone —
+    /// what the per-module lift runs on the design it composes — writes both snapshots and no
+    /// model; the per-module script takes the same clock snapshot, under the module's names.
+    #[test]
+    fn x1191_every_lift_script_takes_the_clock_snapshot_the_flattened_lift_takes() {
+        let read = [read_slang_cmd(
+            &[PathBuf::from("work.sv")],
+            Some("m"),
+            &[],
+            &[],
+        )];
+        let flattened = build_script(
+            &read,
+            "",
+            Some("m"),
+            Path::new("design.btor"),
+            Path::new("hier.json"),
+            &[],
+        );
+        assert_eq!(
+            flattened,
+            format!(
+                "read_slang --ignore-assertions --ignore-timing --empty-blackboxes --top m -I. \
+                 work.sv; hierarchy -top m; proc; write_json hier.json; delete \
+                 =A:{MISSING_MODULE_ATTR}; cutpoint -blackbox; memory_collect; flatten; design \
+                 -save mununu_pre_clocks; {KEEP_NAMED_NETS}; opt_clean; write_json clocks.json; \
+                 design -load mununu_pre_clocks; async2sync; chformal -lower; dffunmap; \
+                 {READ_X_AS_FREE}; write_btor design.btor"
+            )
+        );
+        let scan = build_clock_scan_script(
+            &read,
+            "",
+            Some("m"),
+            Path::new("hier.json"),
+            Path::new("clocks.json"),
+            &[],
+        );
+        let snapshot = clock_snapshot_passes(Path::new("clocks.json"));
+        assert!(scan.ends_with(&snapshot), "{scan}");
+        assert!(!scan.contains("write_btor"), "the scan writes no model");
+        let tail = flattened
+            .strip_prefix(scan.as_str())
+            .expect("the flattened script starts with the scan script");
+        assert_eq!(
+            tail,
+            format!(
+                "; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor design.btor"
+            )
+        );
+
+        let per_module = build_per_instance_script(
+            &[PathBuf::from("work.sv")],
+            Some("m"),
+            "m",
+            Path::new("instance-0.btor2"),
+            &[],
+        );
+        let at = |needle: &str| {
+            per_module
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` not in {per_module}"))
+        };
+        let module_snapshot = clock_snapshot_passes(Path::new("instance-0.clocks.json"));
+        // mununu#1248 — the per-instance script flattens first (the instances below it), so its
+        // hierarchy snapshot follows `flatten`; the clock snapshot follows the memory pass, as
+        // in the flattened script, and both come before the passes that rewrite the storage.
+        assert!(at("; flatten; ") < at("write_json instance-0.hier.json; "));
+        assert!(at("write_json instance-0.hier.json; ") < at(&module_snapshot));
+        assert!(
+            per_module.ends_with(&format!(
+                "{module_snapshot}{}",
+                tail.replace("design.btor", "instance-0.btor2")
+            )),
+            "{per_module}"
+        );
+    }
+
+    /// mununu#1191 — one module of the per-module lift, over every shape the flattened lift
+    /// refuses of a top. Returned as a design of its own, the module is refused for each of
+    /// them, in the flattened lift's words with the module named. Composed into a design whose
+    /// clocks were scanned, two clock INPUTS pass (the design decides whether they are two
+    /// clocks) and every other root is refused the same way, with what to do on that surface.
+    #[test]
+    fn x1191_a_module_of_the_per_module_lift_is_refused_as_the_flattened_lift_refuses_a_top() {
+        let yopts = YosysOptions::default();
+        let shapes = every_refused_clock_shape();
+        assert_eq!(shapes.len(), 8, "two input clocks and seven refused roots");
+        for (shape, domains) in &shapes {
+            let flattened = refuse_merged_clock_domains(domains, &yopts, MergeOptIn::NotOffered)
+                .expect_err("a refused shape");
+            let rest = flattened
+                .message
+                .strip_prefix("adapter/yosys: ")
+                .expect("the adapter's prefix");
+            let only_inputs = domains.iter().all(|d| d.root == ClockRoot::Input);
+            for usage in [PerModuleUse::Standalone, PerModuleUse::Composed] {
+                let verdict = refuse_module_clocks("m", "top.u_m", domains, &yopts, usage);
+                if usage == PerModuleUse::Composed && only_inputs {
+                    verdict.unwrap_or_else(|e| {
+                        panic!(
+                            "{shape}: two clock inputs of a composed module: {}",
+                            e.message
+                        )
+                    });
+                    continue;
+                }
+                let err = verdict
+                    .err()
+                    .unwrap_or_else(|| panic!("{shape} / {usage:?}: lifted"));
+                assert_eq!(err.kind, flattened.kind, "{shape} / {usage:?}");
+                assert_eq!(
+                    err.message,
+                    module_clock_refusal("m", "top.u_m", usage, &flattened.message),
+                    "{shape} / {usage:?}"
+                );
+                // The module's name, then the flattened lift's words, whole; a surface with
+                // no merge opt-in is told so once.
+                let (named, words) = (err.message.find("`m`"), err.message.find(rest));
+                assert!(
+                    matches!((named, words), (Some(n), Some(w)) if n < w),
+                    "{shape} / {usage:?}: {}",
+                    err.message
+                );
+                assert_eq!(
+                    err.message.matches(MERGE_NOT_OFFERED_HERE).count(),
+                    1,
+                    "{shape} / {usage:?}: {}",
+                    err.message
+                );
+                assert_eq!(
+                    err.message.ends_with(COMPOSED_MODULE_REMEDY),
+                    usage == PerModuleUse::Composed,
+                    "{shape} / {usage:?}: {}",
+                    err.message
+                );
+            }
+        }
+        // What lifts in both uses: one input clock, and a module with no storage cell.
+        let one_input = vec![ClockDomain {
+            net: "clk".into(),
+            posedge: true,
+            cells: 1,
+            root: ClockRoot::Input,
+        }];
+        for usage in [PerModuleUse::Standalone, PerModuleUse::Composed] {
+            for domains in [&one_input[..], &[][..]] {
+                refuse_module_clocks("m", "top.u_m", domains, &yopts, usage)
+                    .unwrap_or_else(|e| panic!("{usage:?}: {}", e.message));
+            }
+        }
+        // A clock input beside a clock that is not one: the composed relaxation asks that
+        // EVERY root is an input.
+        let mut mixed = one_input.clone();
+        mixed.push(ClockDomain {
+            net: "gclk".into(),
+            posedge: true,
+            cells: 1,
+            root: ClockRoot::Derived("$and".into()),
+        });
+        assert!(
+            refuse_module_clocks("m", "top.u_m", &mixed, &yopts, PerModuleUse::Composed).is_err()
+        );
+    }
+
+    /// mununu#1191 — the one reader of a lift's two snapshots, as each module of the
+    /// per-module lift and its design scan now call it: a pair of netlists is the domains, and
+    /// a missing or damaged file of either is a lift error naming THAT file.
+    #[test]
+    fn x1191_the_snapshot_reader_names_whichever_of_the_two_files_is_damaged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (hier, clocks) = staged_snapshot_names(&dir.path().join("instance-0.btor2"));
+        assert_ne!(hier, clocks);
+        for (netlist, domains) in [(ONE_CLOCK_NETLIST, 1), (COMBINATIONAL_NETLIST, 0)] {
+            std::fs::write(&hier, netlist).expect("write");
+            std::fs::write(&clocks, netlist).expect("write");
+            let (hier_text, flat_text, found) =
+                scan_lifted_clocks(&hier, &clocks).unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!((hier_text.as_str(), flat_text.as_str()), (netlist, netlist));
+            assert_eq!(found.len(), domains);
+        }
+        let names = |path: &Path| path.file_name().and_then(|n| n.to_str()).map(String::from);
+        let (hier_name, clocks_name) = (
+            names(&hier).expect("a name"),
+            names(&clocks).expect("a name"),
+        );
+        for (case, text, _) in damaged_snapshots() {
+            for (damaged, sound, damaged_name, sound_name) in [
+                (&hier, &clocks, &hier_name, &clocks_name),
+                (&clocks, &hier, &clocks_name, &hier_name),
+            ] {
+                std::fs::write(damaged, &text).expect("write");
+                std::fs::write(sound, ONE_CLOCK_NETLIST).expect("write");
+                let err = scan_lifted_clocks(&hier, &clocks)
+                    .expect_err(&format!("{case}: {damaged_name} is not a netlist"));
+                assert_eq!(err.kind, AdapterErrorKind::ParseError, "{case}");
+                assert!(
+                    err.message.contains(damaged_name.as_str())
+                        && !err.message.contains(sound_name.as_str()),
+                    "{case}: {}",
+                    err.message
+                );
+            }
+        }
+        std::fs::write(&hier, ONE_CLOCK_NETLIST).expect("write");
+        std::fs::remove_file(&clocks).expect("remove");
+        let err = scan_lifted_clocks(&hier, &clocks).expect_err("a missing clock snapshot");
+        assert!(
+            err.message.contains(clocks_name.as_str()),
+            "{}",
+            err.message
+        );
+    }
+
+    /// mununu#1191 — the per-module lift through the real tools, beside the flattened lift of
+    /// the same sources (the entry that returns a model alone, so both word the refusal for a
+    /// surface with no merge opt-in). Every shape the flattened lift refuses of a top is
+    /// refused of a module lifted as a design of its own, in the flattened lift's words with
+    /// the module named, and of the design the modules are composed into, word for word. A
+    /// module whose two clock ports the design ties to one clock is refused on its own and
+    /// accepted composed. A module the design instantiates ungated, and whose default
+    /// parameters gate its clock, is lifted as instantiated and passes both scans (mununu#1248;
+    /// before it, lifted at its defaults, it was refused in both uses). No model reaches the
+    /// caller's directory unless every module lifted and passed
+    /// its clock scan; a module mununu's own BTOR2 reader then cannot take fails the lift and
+    /// leaves the models, the one that reader refused among them.
+    ///
+    /// Before, every lift below but the last returned models: the per-module script took no
+    /// clock snapshot.
+    #[test]
+    #[ignore = "requires yosys (mununu-sva image)"]
+    fn e2e_x1191_the_per_module_lift_refuses_what_the_flattened_lift_refuses() {
+        const WRAPPER: &str = "\
+module top(input logic clk, input logic en, input logic d, output logic o);
+  child u_c(.clk(clk), .en(en), .d(d), .q(o));
+endmodule
+";
+        let child = |body: &str| {
+            format!(
+                "module child(input logic clk, input logic en, input logic d, output logic q);\n\
+                 {body}endmodule\n{WRAPPER}"
+            )
+        };
+        let opts = AdapterOptions::default();
+        let top_is = |top: &str| YosysOptions {
+            top: Some(top.into()),
+            ..Default::default()
+        };
+        let flattened = |case: &str, src: &str, top: &str| {
+            sv_to_btor2(src, &top_is(top))
+                .err()
+                .unwrap_or_else(|| panic!("{case}: the flattened lift takes `{top}` as a top"))
+        };
+        let design_domains = |case: &str, src: &str, yopts: &YosysOptions| {
+            sv_to_btor2_with_blackboxes(src, yopts)
+                .unwrap_or_else(|e| panic!("{case}: {}", e.message))
+                .clock_domains
+        };
+        let standalone = |src: &str| translate_sv_per_module(src, &opts, &top_is("top"));
+        let composed = |src: &str| {
+            translate_sv_per_module_with_connectivity(src, &opts, &top_is("top"))
+                .map(|lift| lift.outputs)
+        };
+        let refused = |case: &str, lifted: Result<Vec<PerModuleOutput>, AdapterError>| {
+            lifted.err().unwrap_or_else(|| panic!("{case}: lifted"))
+        };
+        let modules = |case: &str, lifted: Result<Vec<PerModuleOutput>, AdapterError>| {
+            lifted
+                .unwrap_or_else(|e| panic!("{case}: {}", e.message))
+                .into_iter()
+                .map(|o| o.module_name)
+                .collect::<Vec<_>>()
+        };
+
+        // (shape, the child's body, what the clock scan finds in the child taken as a top)
+        type Found = fn(&[ClockDomain]) -> bool;
+        let shapes: [(&str, &str, Found); 4] = [
+            (
+                "two clocks",
+                "  logic a;\n  always_ff @(posedge clk) a <= d;\n  \
+                 always_ff @(posedge en) q <= a;\n",
+                |found| found.len() == 2 && found.iter().all(|d| d.root == ClockRoot::Input),
+            ),
+            (
+                "a gated clock",
+                "  logic gclk;\n  assign gclk = clk & en;\n  \
+                 always_ff @(posedge gclk) q <= d;\n",
+                |found| {
+                    found
+                        .iter()
+                        .any(|d| matches!(d.root, ClockRoot::Derived(_)))
+                },
+            ),
+            (
+                "a divided clock",
+                "  logic div;\n  always_ff @(posedge clk) div <= div ^ en;\n  \
+                 always_ff @(posedge div) q <= d;\n",
+                |found| {
+                    found
+                        .iter()
+                        .any(|d| matches!(d.root, ClockRoot::Derived(_)))
+                },
+            ),
+            (
+                "a constant clock",
+                "  logic a;\n  wire pclk = 1'b0;\n  always_ff @(posedge clk) a <= d ^ en;\n  \
+                 always_ff @(posedge pclk) q <= a;\n",
+                |found| {
+                    found
+                        .iter()
+                        .any(|d| matches!(d.root, ClockRoot::Constant { .. }))
+                },
+            ),
+        ];
+        for (shape, body, found) in shapes {
+            let src = child(body);
+            let domains = design_domains(
+                shape,
+                &src,
+                &YosysOptions {
+                    merge_clock_domains: true,
+                    ..top_is("child")
+                },
+            );
+            assert!(
+                found(&domains),
+                "{shape}: {}",
+                describe_clock_domains(&domains)
+            );
+            let of_child = flattened(shape, &src, "child");
+            let alone = refused(shape, standalone(&src));
+            assert_eq!(alone.kind, of_child.kind, "{shape}");
+            assert_eq!(
+                alone.message,
+                module_clock_refusal(
+                    "child",
+                    "top.u_c",
+                    PerModuleUse::Standalone,
+                    &of_child.message
+                ),
+                "{shape}"
+            );
+            // The wrapper passes the child's ports through, so the design has the child's
+            // clocks: it is refused before any module is lifted, as the flattened lift does.
+            let of_design = flattened(shape, &src, "top");
+            let design = refused(shape, composed(&src));
+            assert_eq!(design.kind, of_design.kind, "{shape}");
+            assert_eq!(design.message, of_design.message, "{shape}");
+        }
+
+        // Two clock ports on the module, one clock in the design.
+        const TIED_PORTS: &str = "\
+module pair(input logic clk_a, input logic clk_b, input logic d, output logic q);
+  logic a;
+  always_ff @(posedge clk_a) a <= d;
+  always_ff @(posedge clk_b) q <= a;
+endmodule
+module top(input logic clk, input logic d, output logic o);
+  pair u_p(.clk_a(clk), .clk_b(clk), .d(d), .q(o));
+endmodule
+";
+        let domains = design_domains("tied ports", TIED_PORTS, &top_is("top"));
+        assert_eq!(domains.len(), 1, "{}", describe_clock_domains(&domains));
+        let of_pair = flattened("tied ports", TIED_PORTS, "pair");
+        assert_eq!(
+            refused("tied ports, alone", standalone(TIED_PORTS)).message,
+            module_clock_refusal(
+                "pair",
+                "top.u_p",
+                PerModuleUse::Standalone,
+                &of_pair.message
+            )
+        );
+        assert_eq!(
+            modules("tied ports, composed", composed(TIED_PORTS)),
+            ["pair"]
+        );
+
+        // The design instantiates the stage ungated; the stage's default parameter gates it.
+        const GATED_BY_DEFAULT: &str = "\
+module stage #(parameter int GATE = 1)
+              (input logic clk, input logic en, input logic d, output logic q);
+  logic gclk;
+  if (GATE) begin : g
+    assign gclk = clk & en;
+  end else begin : g
+    assign gclk = clk;
+  end
+  always_ff @(posedge gclk) q <= d;
+endmodule
+module top(input logic clk, input logic en, input logic d, output logic o);
+  stage #(.GATE(0)) u_s(.clk(clk), .en(en), .d(d), .q(o));
+endmodule
+";
+        let domains = design_domains("gated by default", GATED_BY_DEFAULT, &top_is("top"));
+        assert!(
+            domains.len() == 1 && domains[0].root == ClockRoot::Input,
+            "{}",
+            describe_clock_domains(&domains)
+        );
+        // mununu#1248 — the instance is lifted as the design elaborates it (GATE = 0), so it has
+        // the one clean clock the design has and passes both scans; the type lifted as a top of
+        // its own (GATE = 1) is still refused by the flattened lift, which is not what the
+        // per-module lift reads any more.
+        let _refused_as_a_top = flattened("gated by default", GATED_BY_DEFAULT, "stage");
+        assert_eq!(
+            modules("gated by default, alone", standalone(GATED_BY_DEFAULT)),
+            ["stage"]
+        );
+        assert_eq!(
+            modules("gated by default, composed", composed(GATED_BY_DEFAULT)),
+            ["stage"]
+        );
+
+        // The first module passes and the second is refused: nothing is left in the directory
+        // the caller asked the models to be kept in. Composed, both pass and both are kept.
+        const ONE_REFUSED: &str = "\
+module a_ok(input logic clk, input logic d, output logic q);
+  always_ff @(posedge clk) q <= d;
+endmodule
+module z_two(input logic clk_a, input logic clk_b, input logic d, output logic q);
+  logic a;
+  always_ff @(posedge clk_a) a <= d;
+  always_ff @(posedge clk_b) q <= a;
+endmodule
+module top(input logic clk, input logic d, output logic o);
+  logic m;
+  a_ok u_a(.clk(clk), .d(d), .q(m));
+  z_two u_z(.clk_a(clk), .clk_b(clk), .d(m), .q(o));
+endmodule
+";
+        let out = tempfile::tempdir().expect("tempdir");
+        let kept = || {
+            let mut names: Vec<String> = std::fs::read_dir(out.path())
+                .expect("read_dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let keep = YosysOptions {
+            per_module_output_dir: Some(out.path().to_path_buf()),
+            ..top_is("top")
+        };
+        let of_two = flattened("one refused", ONE_REFUSED, "z_two");
+        assert_eq!(
+            refused(
+                "one refused",
+                translate_sv_per_module(ONE_REFUSED, &opts, &keep)
+            )
+            .message,
+            module_clock_refusal(
+                "z_two",
+                "top.u_z",
+                PerModuleUse::Standalone,
+                &of_two.message
+            )
+        );
+        assert_eq!(kept(), Vec::<String>::new(), "a refused lift kept files");
+        let ConnectedLift { outputs, .. } =
+            translate_sv_per_module_with_connectivity(ONE_REFUSED, &opts, &keep)
+                .unwrap_or_else(|e| panic!("one clock in the design: {}", e.message));
+        for o in &outputs {
+            let path = o
+                .btor2_path
+                .as_deref()
+                .unwrap_or_else(|| panic!("`{}` was kept and is not named", o.module_name));
+            assert_eq!(path, out.path().join(format!("{}.btor2", o.module_name)));
+            let model = std::fs::read_to_string(path).expect("the kept model");
+            assert!(model.contains(" sort "), "`{}`: {model}", o.module_name);
+        }
+        // Each kept model has the yosys log that produced it beside it (mununu#1248).
+        assert_eq!(
+            kept(),
+            [
+                "a_ok.btor2",
+                "a_ok.yosys.log",
+                "z_two.btor2",
+                "z_two.yosys.log"
+            ]
+        );
+
+        // Every module lifts and passes its clock scan, and mununu's own reader cannot take one
+        // of them (more input combinations per step than it enumerates): the lift fails, and
+        // the models the caller asked for are there — the kept file is the one the reader
+        // refuses when it is read directly.
+        const READER_REFUSES: &str = "\
+module wide(input logic clk, input logic [11:0] d, output logic q);
+  always_ff @(posedge clk) q <= ^d;
+endmodule
+module top(input logic clk, input logic [11:0] d, output logic o);
+  wide u_w(.clk(clk), .d(d), .q(o));
+endmodule
+";
+        let out = tempfile::tempdir().expect("tempdir");
+        let keep = YosysOptions {
+            per_module_output_dir: Some(out.path().to_path_buf()),
+            ..top_is("top")
+        };
+        let err = refused(
+            "the reader refuses",
+            translate_sv_per_module(READER_REFUSES, &opts, &keep),
+        );
+        let model = std::fs::read_to_string(out.path().join("wide.btor2"))
+            .expect("the model is kept although the reader refused it");
+        let Err(direct) = crate::adapter::btor2::Btor2Adapter::translate(&model, &opts) else {
+            panic!("the reader refuses the kept model read directly");
+        };
+        assert_eq!(
+            err.kind, direct.kind,
+            "{} / {}",
+            err.message, direct.message
+        );
     }
 
     /// mununu#1138 — a caller include directory with a space in its path is staged as a link
