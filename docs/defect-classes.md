@@ -479,6 +479,23 @@ The reports that state a stop at a time limit:
 
 **Enumerating test:** `every_test_that_writes_a_script_and_runs_it_waits_out_a_busy_file` (`tests/policy`), over every Rust file of the crates: a line that makes a file executable is followed by the wait, or its file is listed with the reason no other thread can fork; its control is `a_script_run_with_no_wait_is_seen`. The wait itself is pinned by `x1247_the_wait_pauses_once_per_busy_refusal_and_ends_at_the_first_other_answer` (the loop, on every OS) and `x1247_a_script_still_open_for_writing_elsewhere_is_waited_out` (the kernel's side).
 
+### `scratch-name-per-call`
+
+**What varies:** the scratch file or directory mununu writes for one piece of work, and what its name is built from. A server answers every request from one process, so a name built from the process id and the request's own data (a row index, a property's name, a cache key) is the same name for two requests at once: one reads what the other wrote, or loses its files to the other's clean-up, and the result it reports is not the result for its own input. The CLI runs one request per process and is not exposed.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| the HTTP replay's scratch directory (`POST /api/v1/sv/verify-auto` with `replay`) | one directory per call (`per_call_tag` in the name). Before: the process id, the row's index and the property's name, so two requests replaying the same row shared the directory | mununu#1302 |
+| the isolated engine's model file | one file per call inside the process's directory. Before: one name for every evaluation of the process | mununu#1221 |
+| the lift cache's staging directory, before an entry is renamed into place | one per call. Before: the key, the process id and the clock's nanoseconds, which is two stores of one key apart only by the clock | mununu#1302 |
+| the BTOR2 file handed to pono and to rIC3 | already correct: the process id and a per-call count | — |
+| the lift's staging directory and mununu's own Verilator work directory | already correct: the process id, the thread, a per-call count and the clock | — |
+| the slang extraction's directory | already correct: the process id, the clock and a per-call count | — |
+| a path the user names (the CLI's `--emit-testbench DIR`; `MUNUNU_VERIFY_AUTO_PARTIAL_JSON` and `MUNUNU_SHADOW_BTOR2_DUMP`, which on a server are one path for every request) | the user's path, by the user's choice; two runs given the same path share it | — |
+| two processes with one process id (two containers on one mounted cache or staging directory) | the names that take `per_call_tag` carry the clock at the process's first call; the names with a count of their own carry the clock or sit under the system temporary directory, which containers do not share by default | mununu#1302 |
+
+**Enumerating test:** `x1302_every_name_built_from_the_process_id_has_a_per_call_count` (`tests/policy`), over every source file of the three crates: a file that uses the process id is listed with the number of uses and holds at least as many per-call counts; a new use fails until it is listed, and `per_call_tag` is the way to add one. Its control is `a_name_built_from_the_process_id_alone_is_seen`. The replay's name is pinned by `x1302_two_replays_of_the_same_row_and_name_get_two_directories`, the model file by `x1221_two_isolated_evaluations_at_once_each_read_their_own_model`.
+
 ### `composition-top-logic`
 
 **What varies:** what the top module holds besides instances, when `multi_module = true` composes the instances of an `sv-yosys` source. The composition gets each instance's model and the top's netlist; an instance input fed by anything but a port of the top or another instance's output — a gate of the top, a register of the top, a constant, a slice or concatenation — was fed by nothing in the model, so the input read as a free value and the model had runs the design does not (mununu#1249: a reachability the design does not have was SATISFIED, a safety property it has was VIOLATED). The fix lifts the top as one more component, the top shell: the top with every instance everted (`expose -evert`, `build_top_shell_script` in `adapter/yosys/mod.rs`), so what remains is the top's own logic between the ports of the top and the ports of its instances; `classify_top_connections` reads from the snapshot what feeds each instance input, and `compose_sv_multi_module` (`adapter/yosys/multi_module.rs`) composes the shell with the instances on the top's nets. The cases are the ways an instance input can be fed, and the other things a top can hold.

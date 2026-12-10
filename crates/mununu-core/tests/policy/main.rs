@@ -23,6 +23,7 @@ mod per_module_lift_scans_clocks_1191;
 mod remedies_name_real_flags_1106;
 mod remedies_on_the_verb_1121;
 mod removed_sidecar_key_refused_1215;
+mod scratch_names_are_per_call_1302;
 mod server_paths_resolve_through_one_function;
 mod source_built_tools_are_pinned_1242;
 mod source_scan;

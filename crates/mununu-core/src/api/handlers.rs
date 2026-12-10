@@ -2496,13 +2496,12 @@ fn attach_testbenches(
             // uses (`MUNUNU_LIFT_STAGING_ROOT`, else the system temporary directory); a root
             // whose path has whitespace is refused there with the variable to set
             // (mununu#1176) and reaches the row as `replay: unavailable — …`.
-            let dir = crate::adapter::verilator::scratch_root().map(|root| {
-                root.join(format!(
-                    "mununu-replay-{}-{idx}-{}",
-                    std::process::id(),
-                    p.name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-                ))
-            });
+            // One directory per CALL (mununu#1302): the row index and the property's name are
+            // the same for two requests replaying the same row at once, and a name built from
+            // them and the process id alone was one directory for both — one request's build
+            // read the other's sources, or lost its files to the other's clean-up.
+            let dir = crate::adapter::verilator::scratch_root()
+                .map(|root| root.join(replay_scratch_name(idx, &p.name)));
             let at: Result<&std::path::Path, String> = dir.as_deref().map_err(Clone::clone);
             let staged: Result<&std::path::Path, String> = at.and_then(|dir| {
                 std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -4630,6 +4629,50 @@ fn codesign_emit_chaotic_stub_handler_impl(
     };
     let ctxdsl = emit_chaotic_stub_ctxdsl(&request.register_map, &opts);
     Ok(Json(CodesignEmitChaoticStubResponse { ctxdsl, warnings }))
+}
+
+/// mununu#1302 — the name of the scratch directory one replay of one row builds in: the row's
+/// index and the property's name for whoever reads the directory listing, and
+/// [`crate::adapter::per_call_tag`] so that two requests replaying the same row at once each
+/// get their own.
+fn replay_scratch_name(idx: usize, property: &str) -> String {
+    format!(
+        "mununu-replay-{}-{idx}-{}",
+        crate::adapter::per_call_tag(),
+        property.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+    )
+}
+
+#[cfg(test)]
+mod replay_scratch_tests {
+    use super::replay_scratch_name;
+
+    /// mununu#1302 — two replays of the same row index and property name, as two concurrent
+    /// requests over the same design make them, build in two directories; the name still says
+    /// which row and property it is, and holds nothing a path cannot.
+    #[test]
+    fn x1302_two_replays_of_the_same_row_and_name_get_two_directories() {
+        let names: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| replay_scratch_name(3, "a.b/never grant")))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("no panic"))
+                .collect()
+        });
+        let distinct: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(distinct.len(), names.len(), "{names:?}");
+        for name in &names {
+            assert!(name.starts_with("mununu-replay-"), "{name}");
+            assert!(name.ends_with("-3-a_b_never_grant"), "{name}");
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "{name}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
