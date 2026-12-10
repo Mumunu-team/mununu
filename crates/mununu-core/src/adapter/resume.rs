@@ -295,7 +295,6 @@ pub fn run_fingerprint(
         params,
         primary_source_path,
         frontend,
-        init_policy_overrides,
         per_module_btor,
         // Where per-module BTOR2 files are written: an output location, not a verdict input.
         per_module_output_dir: _,
@@ -311,8 +310,7 @@ pub fn run_fingerprint(
     let _ = writeln!(
         t,
         "include_dirs {extra_include_dirs:?} params {params:?} primary {primary_source_path:?} \
-         frontend {frontend:?} init \
-         {init_policy_overrides:?} per_module {per_module_btor} cutpoints {cutpoint_signals:?} \
+         frontend {frontend:?} per_module {per_module_btor} cutpoints {cutpoint_signals:?} \
          merge_clocks {merge_clock_domains}"
     );
     // mununu#1146 — what the include directories hold is a verdict input (a `\`include`d header

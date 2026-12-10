@@ -157,6 +157,8 @@ on the three sources and confirms a non-vacuous verdict.
   of the legal sparse FSM encodings). The FSM's `always_comb` then
   computes `state_d` from `state_q` + inputs each cycle, so the
   initial bogus value is overwritten on the first edge. The
-  warning is informational under the default; under
-  `setundef -anyseq`/`-anyconst` the user should declare
-  `state_d` with `init_policy: anyconst` (§Phase 8 R-Y2).
+  warning is informational under the default.
+  (This note predates mununu#1216, mununu#1297 and mununu#1215 and has not been
+  measured again: the lift no longer reads an undriven value as 0, a register
+  the design gives no start value starts at any value, and the sidecar
+  `init_policy` key is removed.)
