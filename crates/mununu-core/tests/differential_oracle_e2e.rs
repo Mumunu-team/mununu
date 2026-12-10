@@ -3435,12 +3435,57 @@ fn e2e_opentitan_ip_edn_sec_cm_posture() {
         "rows off their pins:\n{}",
         drift.join("\n")
     );
+    // How many rows are shown non-vacuous is bounded by how many DECIDE within the wall-clock
+    // budget, which the pins above tolerate per row — so the count is not pinned (#1314,
+    // 2026-12-10, each head alone in `mununu-sva`, the same 21 sites: `main` 05a57907 7 HOLD /
+    // 8 ⊥ → 6 notes; ab7aab35 5 HOLD / 10 ⊥ → 4 notes; the deciding sets differed in both
+    // directions — the main FSM row decided only on ab7aab35, the counter and the two
+    // write-pointer rows only on `main`; the two read-pointer rows decided on both and were
+    // non-vacuous on both). The invariant that does not move with the clock: every chain that
+    // decides is shown non-vacuous — one `antecedent-reachable` note, no vacuity finding — the
+    // one-hot row excepted (its documented limit, below), and at least one chain is exercised.
+    let decided: Vec<_> = rows
+        .iter()
+        .copied()
+        .filter(|p| {
+            matches!(p.outcome, VerifyOutcome::Holds)
+                && p.label.as_deref() != Some("FpvSecCmRegWeOnehotCheck_A")
+        })
+        .collect();
+    assert!(!decided.is_empty(), "no chain decided within the budget");
+    for p in &decided {
+        let notes = after
+            .notes
+            .iter()
+            .filter(|n| {
+                n.kind == "antecedent-reachable" && n.property.as_deref() == Some(p.name.as_str())
+            })
+            .count();
+        assert_eq!(
+            notes,
+            1,
+            "{}: a deciding chain is shown non-vacuous once (vacuity={:?})",
+            p.name,
+            p.vacuity.as_ref().map(|v| v.kind.tag())
+        );
+        assert!(
+            p.vacuity.is_none(),
+            "{}: a deciding chain is not vacuous under the posture",
+            p.name
+        );
+    }
+    // The check runs only on rows that hold, so a ⊥ row carries no antecedent note.
     let reachable = after
         .notes
         .iter()
         .filter(|n| n.kind == "antecedent-reachable")
         .count();
-    assert!(reachable >= 6, "{reachable} rows shown non-vacuous");
+    assert_eq!(
+        reachable,
+        decided.len(),
+        "{reachable} rows shown non-vacuous for {} deciding chains",
+        decided.len()
+    );
     // The one-hot row's flag reads the register-write enables, not state: its `cone-fallback`
     // sites cannot raise it, so it stays vacuous — a site-selection limit, recorded, not hidden.
     assert!(

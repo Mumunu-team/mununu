@@ -9712,12 +9712,12 @@ endmodule
     /// The frontends the lift has here: read_slang, and the sv2v + `read_verilog` oracle when
     /// `test_support` builds it and sv2v is on PATH (required under `MUNUNU_REQUIRE_TOOLS=1`).
     fn x1303_frontends() -> Vec<SvFrontend> {
-        let mut frontends = vec![YosysOptions::default().frontend];
+        let slang = YosysOptions::default().frontend;
         #[cfg(feature = "test_support")]
         if crate::adapter::require_tool("sv2v", sv2v_available()) {
-            frontends.push(SvFrontend::Verilog);
+            return vec![slang, SvFrontend::Verilog];
         }
-        frontends
+        vec![slang]
     }
 
     /// One lift of `src` through the real flattened script — the plan, its staging (sv2v for
