@@ -1465,7 +1465,6 @@ fn compose_and_register(
             .iter()
             .map(|m| resolve_member_name(m, constants))
             .collect();
-        composition_members.insert(composition_name.clone(), member_names.clone());
 
         if member_names.is_empty() {
             return Err(RealizationError::InvalidComposition {
@@ -1499,53 +1498,103 @@ fn compose_and_register(
             .with_sync_vectors(sync_vectors.into_iter().collect())
             .with_dead_vectors_as_errors(!composition.allow_dead_vectors);
 
-        // Compose members left-associatively.
         // Members can be base automata (from context) or previously realized compositions.
-        let first_name = &member_names[0];
-        let mut composed_name = first_name.clone();
-        let mut composed_clts = context
-            .clts(first_name)
-            .or_else(|| realized.get(first_name.as_str()))
-            .ok_or_else(|| {
-                RealizationError::UnknownAutomaton(format!(
-                    "composition '{}' references unknown member '{}'",
-                    composition_name, first_name
-                ))
-            })?
-            .clone();
+        let mut member_clts: Vec<Clts<DefaultStateIdx, DefaultLabelIdx>> =
+            Vec::with_capacity(member_names.len());
+        for member_name in &member_names {
+            member_clts.push(
+                context
+                    .clts(member_name)
+                    .or_else(|| realized.get(member_name.as_str()))
+                    .ok_or_else(|| {
+                        RealizationError::UnknownAutomaton(format!(
+                            "composition '{}' references unknown member '{}'",
+                            composition_name, member_name
+                        ))
+                    })?
+                    .clone(),
+            );
+        }
 
-        for member_name in member_names.iter().skip(1) {
-            let member_clts = context
-                .clts(member_name)
-                .or_else(|| realized.get(member_name as &str))
-                .ok_or_else(|| {
-                    RealizationError::UnknownAutomaton(format!(
-                        "composition '{}' references unknown member '{}'",
-                        composition_name, member_name
-                    ))
-                })?
-                .clone();
+        // An asynchronous composition folds its members group by group: members that share no
+        // label (directly, through other members, or through a synchronisation vector) never
+        // synchronise, and folding them one by one into a single growing product makes the
+        // intermediate products far larger than the result. Within a group, and for the other
+        // semantics, the fold is left-associative in the listed order, as before.
+        let groups: Vec<Vec<usize>> = if semantics == CompositionSemantics::Asynchronous {
+            let alphabets: Vec<std::collections::BTreeSet<String>> = member_clts
+                .iter()
+                .map(|m| m.alphabet().into_iter().collect())
+                .collect();
+            crate::composition::fold_groups(&alphabets, &options.sync_vectors)
+        } else {
+            vec![(0..member_names.len()).collect()]
+        };
 
-            // Create a temporary context for composition.
-            // Use finish() (no controllability re-validation) because members
-            // may themselves be composed CLTS that carry inherited labels.
-            // The original automata were already validated at registration time.
-            // mununu#1106 item 5 — composed directly (no `left` / `right` temp context), so the
-            // notes a fold produces name the members the user wrote, and reach the result.
-            let (next, fold_notes) =
-                crate::composition::compose_with_notes(&composed_clts, &member_clts, &options)
-                    .map_err(|e| RealizationError::InvalidComposition {
-                        name: composition_name.clone(),
-                        reason: format!("failed to compose automata: {}", e),
-                    })?;
-            composed_clts = next;
+        // A product state is named `part|part|…` in the order the members were folded, and
+        // `environment_for` finds a member's part by the member's position in this list. So the
+        // list is the FOLD order: recorded in the listed order, a member's predicate would be
+        // read off another member's part and silently evaluate false.
+        composition_members.insert(
+            composition_name.clone(),
+            groups
+                .iter()
+                .flatten()
+                .map(|&index| member_names[index].clone())
+                .collect(),
+        );
+
+        // mununu#1106 item 5 — composed directly (no `left` / `right` temp context), so the
+        // notes a fold produces name the members the user wrote, and reach the result.
+        let mut fold = |left: (String, Clts<DefaultStateIdx, DefaultLabelIdx>),
+                        right: (String, Clts<DefaultStateIdx, DefaultLabelIdx>)|
+         -> Result<
+            (String, Clts<DefaultStateIdx, DefaultLabelIdx>),
+            RealizationError,
+        > {
+            let (next, fold_notes) = crate::composition::compose_with_notes(
+                &left.1, &right.1, &options,
+            )
+            .map_err(|e| RealizationError::InvalidComposition {
+                name: composition_name.clone(),
+                reason: format!("failed to compose automata: {}", e),
+            })?;
             for note in &fold_notes {
-                let text = note.render(&composed_name, member_name);
+                let text = note.render(&left.0, &right.0);
                 tracing::warn!(composition = %composition_name, "{text}");
                 notes.push(format!("composition `{composition_name}`: {text}"));
             }
-            composed_name = format!("{composed_name} ∥ {member_name}");
+            Ok((format!("{} ∥ {}", left.0, right.0), next))
+        };
+
+        let mut member_slots: Vec<Option<Clts<DefaultStateIdx, DefaultLabelIdx>>> =
+            member_clts.into_iter().map(Some).collect();
+        let mut composed: Option<(String, Clts<DefaultStateIdx, DefaultLabelIdx>)> = None;
+        for group in &groups {
+            let mut group_product: Option<(String, Clts<DefaultStateIdx, DefaultLabelIdx>)> = None;
+            for &index in group {
+                let Some(member) = member_slots.get_mut(index).and_then(Option::take) else {
+                    continue;
+                };
+                let next = (member_names[index].clone(), member);
+                group_product = Some(match group_product {
+                    Some(so_far) => fold(so_far, next)?,
+                    None => next,
+                });
+            }
+            if let Some(group_product) = group_product {
+                composed = Some(match composed {
+                    Some(so_far) => fold(so_far, group_product)?,
+                    None => group_product,
+                });
+            }
         }
+        let Some((_, composed_clts)) = composed else {
+            return Err(RealizationError::InvalidComposition {
+                name: composition_name,
+                reason: "composition has no members".to_string(),
+            });
+        };
 
         realized.insert(composition_name, composed_clts);
     }
@@ -4196,6 +4245,126 @@ context C {
         assert!(
             reaches_s1("Z", "J, L, Z"),
             "owner last, named to sort last: the vector fires"
+        );
+    }
+
+    /// An asynchronous composition folds its members group by group (members that share no
+    /// label are independent). The result must be the composition the user would get by nesting
+    /// the groups by hand: the same product states and the same number of steps.
+    #[test]
+    fn a_flat_composition_of_independent_groups_equals_the_hand_nested_one() {
+        let cell = |i: usize| {
+            format!(
+                r#"
+        automaton Asker{i} {{
+            controllable {{ label ask{i}; }}
+            states {{ state A{i}idle initial; state A{i}waiting; state A{i}done; }}
+            transitions {{
+                transition A{i}idle -> A{i}waiting on label ask{i};
+                transition A{i}waiting -> A{i}done on label ok{i};
+                transition A{i}waiting -> A{i}idle on label fail{i};
+            }}
+        }}
+        automaton Worker{i} {{
+            controllable {{ }}
+            states {{ state W{i}idle initial; state W{i}busy; }}
+            transitions {{
+                transition W{i}idle -> W{i}busy on label ask{i};
+                transition W{i}busy -> W{i}idle on label ok{i};
+                transition W{i}busy -> W{i}idle on label fail{i};
+            }}
+        }}
+        automaton Ledger{i} {{
+            controllable {{ }}
+            states {{ state L{i}none initial; state L{i}once; state L{i}twice; }}
+            transitions {{
+                transition L{i}none -> L{i}once on label ok{i};
+                transition L{i}once -> L{i}twice on label ok{i};
+                transition L{i}twice -> L{i}twice on label ok{i};
+            }}
+        }}
+"#
+            )
+        };
+        // (sorted product-state names, number of steps); with `sort_parts`, each name's parts
+        // are sorted too, so two products that differ only in the order of the parts compare equal.
+        let shape = |compositions: &str, sort_parts: bool| -> (Vec<String>, usize) {
+            // One formula per member state the check below reads, so each is a predicate.
+            let atoms = ["A0waiting", "W1busy", "L1twice", "L2once", "W2idle"];
+            let formulas: String = atoms
+                .iter()
+                .map(|a| format!("formula f_{a} {{ over Sys; body = {a}; }} "))
+                .collect();
+            let src = format!(
+                "context G {{ automata {{ {} {} {} }} composition {{ {compositions} }} \
+                 mu_formulas {{ {formulas} }} }}",
+                cell(0),
+                cell(1),
+                cell(2)
+            );
+            let doc = parse(&src).expect("parses");
+            let realized = realize(&doc, &[]).expect("realizes");
+            let p = realized.context.clts("Sys").expect("the product");
+            // A member's state, used as an atom, holds in exactly the product states whose name
+            // carries it. A member list in another order than the fold reads the wrong part.
+            let env = realized.environment_for("Sys");
+            for atom in atoms {
+                let bits = env
+                    .predicate(atom)
+                    .unwrap_or_else(|| panic!("`{atom}` is a predicate"));
+                for s in p.states() {
+                    let named = p
+                        .state_name(s)
+                        .is_some_and(|n| n.split('|').any(|part| part == atom));
+                    assert_eq!(
+                        bits.get(s.index()).is_some_and(|b| *b),
+                        named,
+                        "`{atom}` in product state {:?} ({compositions})",
+                        p.state_name(s)
+                    );
+                }
+            }
+            let mut names: Vec<String> = p
+                .states()
+                .map(|s| {
+                    let name = p.state_name(s).unwrap_or_default().to_string();
+                    if sort_parts {
+                        let mut parts: Vec<&str> = name.split('|').collect();
+                        parts.sort_unstable();
+                        parts.join("|")
+                    } else {
+                        name
+                    }
+                })
+                .collect();
+            names.sort();
+            let steps = p.states().map(|s| p.outgoing(s).iter().count()).sum();
+            (names, steps)
+        };
+        let nested = "asynchronous C0 { members [Asker0, Worker0, Ledger0]; } \
+                      asynchronous C1 { members [Asker1, Worker1, Ledger1]; } \
+                      asynchronous C2 { members [Asker2, Worker2, Ledger2]; } \
+                      asynchronous Sys { members [C0, C1, C2]; }";
+        let together = "asynchronous Sys { members [Asker0, Worker0, Ledger0, Asker1, Worker1, \
+                        Ledger1, Asker2, Worker2, Ledger2]; }";
+        let interleaved = "asynchronous Sys { members [Asker0, Asker1, Asker2, Worker0, Worker1, \
+                           Worker2, Ledger0, Ledger1, Ledger2]; }";
+
+        let (nested_names, nested_steps) = shape(nested, false);
+        assert!(nested_names.len() > 1, "the product is not degenerate");
+        // Groups listed together: the very same state names as the hand-nested composition.
+        assert_eq!(shape(together, false), (nested_names, nested_steps));
+        // Groups listed interleaved: the same states and steps; a name's parts follow the groups.
+        assert_eq!(shape(interleaved, true), shape(nested, true));
+        assert!(
+            shape(interleaved, false).0.iter().all(|n| {
+                let parts: Vec<&str> = n.split('|').collect();
+                parts.len() == 9
+                    && parts[..3].iter().all(|part| part[1..].starts_with('0'))
+                    && parts[3..6].iter().all(|part| part[1..].starts_with('1'))
+            }),
+            "an interleaved listing names each product state group by group: {:?}",
+            shape(interleaved, false).0.first()
         );
     }
 

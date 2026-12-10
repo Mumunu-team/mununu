@@ -626,6 +626,64 @@ fn completes_a_vector_piece(vectors: &[BTreeSet<String>], union: &[String]) -> b
     vectors.iter().any(|v| union.iter().all(|l| v.contains(l)))
 }
 
+/// The groups an asynchronous composition's members fall into before they are folded: two
+/// members are in one group when they share a label, directly or through other members, or
+/// when one synchronisation vector names a label of each.
+///
+/// Members of different groups never synchronise, so their product is a plain interleaving.
+/// Folding every member into one growing product instead lets a member whose partners come
+/// later move freely in the meantime, and the intermediate products grow far beyond the final
+/// one (14 members in two groups: 3 to 5 s folded flat, 0.07 s folded per group).
+///
+/// Each group lists its members' indices in ascending order; the groups are ordered by their
+/// first member. One group, or one member per group, means the listed order is already the
+/// fold order.
+pub fn fold_groups(
+    alphabets: &[BTreeSet<String>],
+    vectors: &[BTreeSet<String>],
+) -> Vec<Vec<usize>> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<usize> = (0..alphabets.len()).collect();
+    let join = |parent: &mut [usize], a: usize, b: usize| {
+        let (ra, rb) = (root(parent, a), root(parent, b));
+        // The smaller index stays the root, so a group's root is its first member.
+        parent[ra.max(rb)] = ra.min(rb);
+    };
+    let mut first_holder: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, alphabet) in alphabets.iter().enumerate() {
+        for label in alphabet {
+            match first_holder.get(label.as_str()) {
+                Some(&holder) => join(&mut parent, holder, i),
+                None => {
+                    first_holder.insert(label.as_str(), i);
+                }
+            }
+        }
+    }
+    for vector in vectors {
+        let mut holders = vector
+            .iter()
+            .filter_map(|label| first_holder.get(label.as_str()).copied());
+        if let Some(first) = holders.next() {
+            for other in holders {
+                join(&mut parent, first, other);
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..alphabets.len() {
+        let r = root(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    groups.into_values().collect()
+}
+
 /// Compose two CLTS instances according to the requested semantics.
 ///
 /// The resulting CLTS contains only reachable product states, mirroring the
@@ -1250,6 +1308,52 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
 
     type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn alphabets(members: &[&[&str]]) -> Vec<BTreeSet<String>> {
+        members
+            .iter()
+            .map(|m| m.iter().map(|l| (*l).to_string()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn fold_groups_separates_members_that_share_no_label() {
+        // Two desks listed one after the other, then the same two listed interleaved.
+        let together = alphabets(&[&["a", "x"], &["x", "b"], &["c", "y"], &["y"]]);
+        assert_eq!(fold_groups(&together, &[]), vec![vec![0, 1], vec![2, 3]]);
+        let interleaved = alphabets(&[&["a", "x"], &["c", "y"], &["x", "b"], &["y"]]);
+        assert_eq!(fold_groups(&interleaved, &[]), vec![vec![0, 2], vec![1, 3]]);
+    }
+
+    #[test]
+    fn fold_groups_joins_members_linked_only_through_a_third() {
+        // 0 and 2 share nothing with each other; both share a label with 1.
+        let chained = alphabets(&[&["a"], &["a", "b"], &["b"], &["z"]]);
+        assert_eq!(fold_groups(&chained, &[]), vec![vec![0, 1, 2], vec![3]]);
+    }
+
+    #[test]
+    fn fold_groups_keeps_the_partners_of_a_synchronisation_vector_together() {
+        // No member holds both `a` and `b`, but a vector over {a, b} makes their holders partners.
+        let members = alphabets(&[&["a"], &["b"], &["c"]]);
+        let vector: BTreeSet<String> = ["a", "b"].iter().map(|l| (*l).to_string()).collect();
+        assert_eq!(fold_groups(&members, &[]), vec![vec![0], vec![1], vec![2]]);
+        assert_eq!(fold_groups(&members, &[vector]), vec![vec![0, 1], vec![2]]);
+    }
+
+    #[test]
+    fn fold_groups_of_one_group_or_no_member_is_the_listed_order() {
+        assert_eq!(
+            fold_groups(&alphabets(&[&["a"], &["a"], &["a"]]), &[]),
+            vec![vec![0, 1, 2]]
+        );
+        assert!(fold_groups(&[], &[]).is_empty());
+        // A member with no label at all is a group of its own.
+        assert_eq!(
+            fold_groups(&alphabets(&[&[], &["a"]]), &[]),
+            vec![vec![0], vec![1]]
+        );
+    }
 
     fn singleton(
         label: &[&str],
