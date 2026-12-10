@@ -1,16 +1,23 @@
 # sv_multi_module — verify framework end-to-end transcript
 # Regenerated via examples/verify/sv_multi_module/validate.sh
 #
-# AT PRESENT THE RUN IS REFUSED: `multi_module = true` is refused until
-# mununu#1249 is fixed, so what follows is the refusal,
-# not a report. What the option asks for, for when it is back:
-#
 # Producer + consumer SV modules composed via the sv-yosys
 # multi-module path: a top module instantiates both submodules,
 # each is lifted to a KMTS, and the shared `valid` net rendezvouses
 # across the synchronous composition (composed automaton = Circuit).
 
 === mununu verify (human-readable) ===
-verify config has 1 validation issue(s):
-  - [[sources]] `system`: options.multi_module = true is refused — the per-module composition leaves the top module's own logic out of the model (mununu#1249), so a verdict on that model is not a verdict on the design; that is a mununu defect, not something to change in the design, and the option comes back when it is fixed. Remove the key or set `multi_module = false`: the design is then lifted flattened, as one module, and a property names the signals of that model instead of `<instance>__<signal>`
-
+mununu: evaluation: 29 day(s) left of 30 without a licence file (docs/licensing.md)
+WARN [mununu#592] label `valid_0` is controllable in `right` but `left` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `right` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label.
+WARN [mununu#592] label `valid_1` is controllable in `right` but `left` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `right` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label.
+INFO multi-module: the top module holds only instances and the wires between them; the model is their composition source_id="system"
+INFO multi-module: instance inputs read directly — from the design's inputs: u_consumer.clk (clk), u_consumer.rst (rst), u_producer.clk (clk), u_producer.enable (enable), u_producer.rst (rst); from another instance: u_consumer.valid (valid) source_id="system"
+verify report — project `SvMultiModule`:
+  composition: synchronous ProducerConsumerSystem { members = [Circuit] }
+  sources:
+    - system (adapter = sv-yosys, automaton = Circuit)
+      warning: multi-module: the top module holds only instances and the wires between them; the model is their composition
+      warning: multi-module: instance inputs read directly — from the design's inputs: u_consumer.clk (clk), u_consumer.rst (rst), u_producer.clk (clk), u_producer.enable (enable), u_producer.rst (rst); from another instance: u_consumer.valid (valid)
+  properties (2):
+    system_alive: SATISFIED (4/4 states, 1/1 initial) [inline, over = Circuit]
+    consumer_reacts: SATISFIED (4/4 states, 1/1 initial) [inline, over = Circuit]

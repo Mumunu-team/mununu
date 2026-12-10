@@ -1289,7 +1289,8 @@ decision, each starting with the note's kind (`blackbox-cut: …`, `x-read-as-fr
 | `POST /api/v1/translate` with the `sv-yosys` adapter | the response's `warnings` |
 | `mununu verify` on a project with a SystemVerilog source (with or without `predicates`) | the source's warnings in the report |
 | `mununu sv discover` | printed as `sv discover: …` on standard error; the cells listed are the registers, so the outputs of a cut module and the `x` constants are not among them |
-| `mununu sv emit-btor2-per-module`, a project source with `multi_module = true` | no report: a design that instantiates a module with no body is refused, and the refusal names the modules. Add their sources |
+| `mununu sv emit-btor2-per-module` | no report: a design that instantiates a module with no body is refused, and the refusal names the modules. Add their sources |
+| a project source with `multi_module = true` | the same refusal before anything is composed; a composition that runs puts its notes under the source's `warnings` (what the model holds of the top module, which instance inputs read the design directly, a component's own warnings) |
 
 Before mununu#1189 only `sv verify-auto` reported any of these decisions; the other verbs returned
 a result on the cut or re-sized model with nothing about it.

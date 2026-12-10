@@ -96,8 +96,37 @@ fn typed(default: &str, overrides: &str) -> String {
     ))
 }
 
+/// A generate block picks the register's reset under a parameter: asynchronous, or synchronous.
+/// Both elaborations lift (one clock, rooted at the input); their models differ.
+fn reset_chosen(default: u8, overrides: &str) -> String {
+    format!(
+        "module child #(parameter bit ASYNC = {default}) (input logic clk, input logic rst, \
+         input logic go, output logic busy);\n\
+         \x20 generate\n\
+         \x20   if (ASYNC) begin : g\n\
+         \x20     always_ff @(posedge clk or posedge rst) begin\n\
+         \x20       if (rst) busy <= 1'b0;\n\
+         \x20       else busy <= go;\n\
+         \x20     end\n\
+         \x20   end else begin : g\n\
+         \x20     always_ff @(posedge clk) begin\n\
+         \x20       if (rst) busy <= 1'b0;\n\
+         \x20       else busy <= go;\n\
+         \x20     end\n\
+         \x20   end\n\
+         \x20 endgenerate\n\
+         endmodule\n\
+         module top(input logic clk, input logic rst, input logic go);\n\
+         \x20 logic busy;\n\
+         \x20 child {overrides} u_c(.clk(clk), .rst(rst), .go(go), .busy(busy));\n\
+         endmodule\n"
+    )
+}
+
 /// A generate block picks the register's clock under a parameter: the input gated by `en`, or
-/// the input itself.
+/// the input itself. The gated elaboration is one the lift refuses (mununu#1191: a clock derived
+/// from logic), so it is not a row of the table; `x1248_the_instance_s_elaboration_is_lifted_where_the_type_s_default_is_refused`
+/// uses it.
 fn clock_chosen(default: u8, overrides: &str) -> String {
     format!(
         "module child #(parameter bit GATE = {default}) (input logic clk, input logic rst, \
@@ -343,13 +372,13 @@ fn lift_rows() -> Vec<(&'static str, String, Vec<Expected>)> {
             }],
         ),
         (
-            "a parameter that selects the clock in a generate block",
-            clock_chosen(1, "#(.GATE(0))"),
+            "a parameter that selects the register's reset in a generate block",
+            reset_chosen(1, "#(.ASYNC(0))"),
             vec![Expected {
                 model: "child",
                 instances: &["top.u_c"],
-                as_instantiated: (clock_chosen(0, ""), "child"),
-                not_this: (clock_chosen(1, ""), "child"),
+                as_instantiated: (reset_chosen(0, ""), "child"),
+                not_this: (reset_chosen(1, ""), "child"),
             }],
         ),
         (
@@ -494,6 +523,41 @@ fn x1248_each_instance_is_lifted_as_the_design_elaborates_it() {
     }
 }
 
+/// mununu#1248 + mununu#1191 — an instance whose override picks a clock the lift can follow,
+/// of a type whose default picks one it refuses (a generate block gating the clock): the
+/// instance's elaboration is lifted, and is the ungated module's model; the default, lifted as
+/// a design, is refused naming the derived clock. Had the lift used the type's defaults, this
+/// instance would have been refused. (The row sat in the table above until #1306 made the
+/// gated default a refusal rather than a model.)
+#[test]
+fn x1248_the_instance_s_elaboration_is_lifted_where_the_type_s_default_is_refused() {
+    if !crate::support::slang_lift_available() {
+        eprintln!("skip: no yosys that reads SystemVerilog");
+        return;
+    }
+    let models = lift(&clock_chosen(1, "#(.GATE(0))"));
+    assert_eq!(models.keys().collect::<Vec<_>>(), ["child"]);
+    assert_eq!(models["child"].instances, ["top.u_c"]);
+    let mut lifted = BTreeMap::new();
+    assert_eq!(
+        models["child"].btor,
+        reference(&mut lifted, &(clock_chosen(0, ""), "child")),
+        "the instance's elaboration: the ungated clock"
+    );
+    let yopts = YosysOptions {
+        top: Some("top".to_string()),
+        per_module_btor: true,
+        ..Default::default()
+    };
+    let err = translate_sv_per_module(&clock_chosen(1, ""), &AdapterOptions::default(), &yopts)
+        .expect_err("the gated default is refused");
+    assert!(
+        err.message.contains("`gclk`") && err.message.contains("derived from logic"),
+        "{}",
+        err.message
+    );
+}
+
 /// mununu#1248 — the shapes the case table does not lift. An instance of a module with no body
 /// is refused by the module's name before any instance is lifted, whether it sits directly
 /// under the top or below a lifted instance (mununu#1215: measured 2026-12-09 in `mununu-sva`,
@@ -615,7 +679,7 @@ fn verdict_rows() -> Vec<(&'static str, String, Vec<Signal>)> {
 
 /// A project with one source and, per signal, the two properties: the signal can rise, and
 /// the signal never rises.
-fn project(source: &str, signals: &[&str]) -> String {
+pub(crate) fn project(source: &str, signals: &[&str]) -> String {
     let mut manifest = format!(
         r#"
 [project]
@@ -654,7 +718,7 @@ over = "Circuit"
 
 /// Per signal, `(can rise, never rises)` as the verify framework answers on the project in
 /// `dir`.
-fn verdicts(manifest: &str, dir: &std::path::Path, signals: usize) -> Vec<(bool, bool)> {
+pub(crate) fn verdicts(manifest: &str, dir: &std::path::Path, signals: usize) -> Vec<(bool, bool)> {
     let config = VerifyConfig::from_toml(manifest).expect("the manifest parses");
     let report =
         verify_project(&config, dir).unwrap_or_else(|err| panic!("no report: {err:?}\n{manifest}"));

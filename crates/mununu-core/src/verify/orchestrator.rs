@@ -831,8 +831,8 @@ pub fn inspect_project(
 ///   fixes). The SV adapter has its own per-source sidecar conventions
 ///   (`.mununu.json` next to the `.sv` file). Requires `yosys` on PATH.
 ///   `multi_module = true` (+ optional `top`) asks for the per-module
-///   composition; the config validation refuses it until mununu#1249
-///   is fixed, so this dispatcher is not reached with it.
+///   composition: each instance lifted as the design elaborates it, the
+///   top's own logic as a component of its own, composed on the top's nets.
 /// - `"crewai"` — uses [`crate::adapter::crewai::CrewaiAdapter`].
 ///   Per-agent automata + sequential supervisor + asynchronous
 ///   composition. Options currently ignored.
@@ -922,12 +922,12 @@ fn dispatch_adapter(
         // auto-COI) + MIG-2 (OOB-sink) soundness fixes. Single-module by
         // default. The source option `multi_module = true` (+ optional
         // `top`) asks for the per-module composition driven from the top
-        // netlist; the config validation refuses it (mununu#1249).
+        // netlist.
         // Requires `yosys` on PATH; absence surfaces as an
         // `AdapterTranslationFailed` (locate_yosys error), not silently.
-        // `"sv-yosys"`, by the constant the validation tests the adapter with when it refuses
-        // `multi_module = true`: the arm that reaches the option's reader and the refusal
-        // name the same adapter.
+        // `"sv-yosys"`, by the constant the option's reader is keyed on (`multi_module = true`
+        // is read for this adapter alone): the arm that reaches the reader and the reader name
+        // the same adapter.
         crate::verify::config::PER_MODULE_COMPOSITION_ADAPTER => dispatch_sv_yosys(
             source_id,
             content,
@@ -1053,13 +1053,10 @@ fn is_sv_adapter(adapter: &str) -> bool {
 ///
 /// R-MM-5b — multi-module composition route, behind the source option
 /// `multi_module = true` (optional `top = "<module>"`; the top is
-/// auto-detected from the netlist when omitted). NOT REACHED from
-/// `verify_project` / `inspect_project` at present: the config validation
-/// they both start with refuses the option, because this route leaves the
-/// top's own logic out (mununu#1249). The branch stays for the fix of that,
-/// which lifts the refusal. The driver lifts each instance
-/// of a submodule to a KMTS, renames each instance's ports to the connected
-/// nets, and synchronously fold-composes the instances
+/// auto-detected from the netlist when omitted). The driver lifts each instance
+/// of a submodule to a KMTS as the design elaborates it (mununu#1248), lifts
+/// the top module's own logic as the top shell (mununu#1249), renames each
+/// instance's ports to the connected nets, and synchronously fold-composes them
 /// ([`crate::adapter::yosys::multi_module::compose_sv_multi_module`]); the
 /// composed product is serialised back to CTXDSL
 /// ([`crate::adapter::yosys::multi_module::clts_to_ctxdsl`], automaton
@@ -1153,9 +1150,8 @@ fn dispatch_sv_yosys(
         ..AdapterOptions::default()
     };
 
-    // Read by the one function the validation's refusal reads it with
-    // (mununu#1249): while that refusal stands, this is `false` on every call that came
-    // through `verify_project` or `inspect_project`.
+    // Read by the one function the project validation reads it with, so the two cannot come to
+    // read it differently.
     let is_multi_module = crate::verify::config::asks_for_per_module_composition(options);
 
     // IR-track P3.3 — predicate-cube verify path. When the (widened)
@@ -1210,6 +1206,12 @@ fn dispatch_sv_yosys(
                     adapter: "sv-yosys".to_string(),
                     message: err.to_string(),
                 })?;
+        // mununu#1249 — what the composition did with the top's netlist (the top's own logic,
+        // the inputs read directly, an instance left out) rides with the source into the report.
+        for note in &comp.notes {
+            tracing::info!(source_id, "{note}");
+        }
+        carried.extend(comp.notes.iter().cloned());
         let ctxdsl = crate::adapter::yosys::multi_module::clts_to_ctxdsl(
             &comp.composed,
             "Circuit",

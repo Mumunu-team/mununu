@@ -3812,20 +3812,35 @@ fn enumerate_and_blast(
     // state-splitting + `build_state_valuations` surface them per state — the
     // values the multi-module driver turns into `net_<v>` rendezvous labels.
     for (nid, name) in output_port_nids(&options.surface_output_ports, file) {
+        // mununu#1249 — the split records a combinational signal as zero / non-zero: a surfaced
+        // port wider than one bit is carried as one bit. Only the per-module composition
+        // surfaces ports (its driver labels read this value), so the warning says what it
+        // loses; a property atom over such a signal is refused as unbound on every route
+        // (measured 2026-12-10: `y == 2` over a 2-bit `assign y = cnt`).
+        if let Some(width) = super::mutate::nid_width(file, nid)
+            && width > 1
+        {
+            warnings.push(AdapterWarning {
+                kind: WarningKind::ApproximateTranslation,
+                message: format!(
+                    "surfaced output `{name}` is {width} bits wide and {SURFACED_OUTPUT_ONE_BIT}: \
+                     a component that reads it through the composition is given one bit of it"
+                ),
+                location: None,
+            });
+        }
         if !comb_nids.iter().any(|(_, n)| n == &name) {
             comb_nids.push((nid, name));
         }
     }
     // Cap the split factor at 2^COMB_SPLIT_CAP variants per register-state.
-    const COMB_SPLIT_CAP: usize = 8;
     if comb_nids.len() > COMB_SPLIT_CAP {
         warnings.push(AdapterWarning {
             kind: WarningKind::ApproximateTranslation,
             message: format!(
-                "{n} property-referenced combinational signals exceed the \
-                 state-splitting cap ({cap}); only the first {cap} are split \
-                 (joint) — joint/`_F_` properties over the excess may be \
-                 unsound. Reduce the property's combinational signal count.",
+                "{n} property-referenced combinational signals {COMB_SPLIT_TRUNCATED} ({cap}); \
+                 only the first {cap} are split (joint) — joint/`_F_` properties over the excess \
+                 may be unsound. Reduce the property's combinational signal count.",
                 n = comb_nids.len(),
                 cap = COMB_SPLIT_CAP
             ),
@@ -5205,6 +5220,23 @@ fn combinational_signal_nids(
     }
     out
 }
+
+/// The most property-referenced or surfaced combinational signals one model is split over: each
+/// one adds a bit to every register-state's variants (`2^n` of them). Past it the split is
+/// truncated with a warning; the per-module composition refuses to build the top's component
+/// past it instead (mununu#1249), since a truncated driver would feed an instance a value the
+/// top does not give it.
+pub(crate) const COMB_SPLIT_CAP: usize = 8;
+
+/// The words of the warning that says the split dropped surfaced signals past
+/// [`COMB_SPLIT_CAP`]; a consumer that needs every surfaced signal (the per-module composition,
+/// mununu#1249) refuses a model whose warnings hold them.
+pub(crate) const COMB_SPLIT_TRUNCATED: &str = "exceed the state-splitting cap";
+
+/// The words of the warning that says a surfaced output wider than one bit is split on zero /
+/// non-zero only (mununu#1249); the per-module composition refuses a model whose warnings hold
+/// them, since its driver labels would carry one bit of a wider port.
+pub(crate) const SURFACED_OUTPUT_ONE_BIT: &str = "is carried as zero / non-zero";
 
 /// R-MM-4b — Resolve the BTOR2 value-node NID for each requested OUTPUT
 /// PORT name. An output port carries its name on a `Node::Output` line

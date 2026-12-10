@@ -72,6 +72,12 @@ const MODEL_SCRIPTS: &[(&str, Snapshot)] = &[
         "build_per_instance_script",
         Snapshot::Calls("clock_snapshot_passes"),
     ),
+    (
+        // The top shell of the composition (mununu#1249): the top's own logic with its instances
+        // everted, snapshotted after the eversion.
+        "build_top_shell_script",
+        Snapshot::Calls("clock_snapshot_passes"),
+    ),
 ];
 
 /// The function that writes the scan-only script, and the call that makes it a scan.
@@ -100,6 +106,9 @@ const RUNS: &[(&str, usize, &str)] = &[
     // The discovery script (it lists the modules and writes no model), then one script per
     // module, each scanned before its model is read.
     ("translate_sv_per_module_impl", 2, "refuse_module_clocks"),
+    // The top shell (mununu#1249): one script that writes the shell's model, scanned as a module
+    // of the composed design before it is read.
+    ("lift_top_shell", 1, "refuse_module_clocks"),
 ];
 
 /// The functions of the lift that start a process. The first two run a script; the others run

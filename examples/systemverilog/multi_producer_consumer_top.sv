@@ -6,9 +6,8 @@
 //
 // Property of interest: the buffer never overflows (count < 3).
 //
-// NOTE: `mununu verify` refuses `multi_module = true` until mununu#1249 is
-//   fixed (the per-module composition leaves the top's own logic out). Until then set
-//   `multi_module = false`: the design is lifted flattened, as one module.
+// `multi_module = true` composes the per-instance models with the top's own logic
+//   (mununu#1249); `multi_module = false` lifts the design flattened, as one module.
 //
 // Usage (sv-yosys multi-module path; requires yosys + sv2v):
 //   A verify.toml source lists this top module + its submodules and sets
