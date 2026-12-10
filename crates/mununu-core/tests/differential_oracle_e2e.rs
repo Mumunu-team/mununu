@@ -3436,14 +3436,17 @@ fn e2e_opentitan_ip_edn_sec_cm_posture() {
         drift.join("\n")
     );
     // How many rows are shown non-vacuous is bounded by how many DECIDE within the wall-clock
-    // budget, which the pins above tolerate per row — so the count is not pinned (#1314,
-    // 2026-12-10, each head alone in `mununu-sva`, the same 21 sites: `main` 05a57907 7 HOLD /
-    // 8 ⊥ → 6 notes; ab7aab35 5 HOLD / 10 ⊥ → 4 notes; the deciding sets differed in both
-    // directions — the main FSM row decided only on ab7aab35, the counter and the two
-    // write-pointer rows only on `main`; the two read-pointer rows decided on both and were
-    // non-vacuous on both). The invariant that does not move with the clock: every chain that
-    // decides is shown non-vacuous — one `antecedent-reachable` note, no vacuity finding — the
-    // one-hot row excepted (its documented limit, below), and at least one chain is exercised.
+    // budget, which the pins above tolerate per row — so the count is not pinned. Measured
+    // 2026-12-10, each head alone in `mununu-sva`, the same 21 sites (mununu#1317): `main`
+    // 05a57907 7 HOLD / 8 ⊥ → 6 notes; #1314 ab7aab35 (the dead undefs of `proc`'s mux trees
+    // removed, 58 → 38 free cells in the rows' cones) 5 HOLD / 10 ⊥ → 4 notes. A consistent,
+    // model-dependent decide set, not run-to-run variance — 4 on all three heads of #1314, ≥ 6 on
+    // every `main` sweep since #1306: the head's model decides the main FSM row and ack ep1,
+    // which `main`'s does not, and loses the counter row, ack ep3 and the two write-pointer
+    // rows; the two read-pointer rows decided on both. Every deciding chain was non-vacuous on
+    // both heads. The invariant that does not move with the clock: every chain that decides is
+    // shown non-vacuous — one `antecedent-reachable` note, no vacuity finding — the one-hot row
+    // excepted (its documented limit, below), and at least one chain is exercised.
     let decided: Vec<_> = rows
         .iter()
         .copied()
