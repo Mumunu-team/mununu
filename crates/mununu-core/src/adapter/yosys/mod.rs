@@ -8577,7 +8577,16 @@ endmodule
             let model = std::fs::read_to_string(path).expect("the kept model");
             assert!(model.contains(" sort "), "`{}`: {model}", o.module_name);
         }
-        assert_eq!(kept(), ["a_ok.btor2", "z_two.btor2"]);
+        // Each kept model has the yosys log that produced it beside it (mununu#1248).
+        assert_eq!(
+            kept(),
+            [
+                "a_ok.btor2",
+                "a_ok.yosys.log",
+                "z_two.btor2",
+                "z_two.yosys.log"
+            ]
+        );
 
         // Every module lifts and passes its clock scan, and mununu's own reader cannot take one
         // of them (more input combinations per step than it enumerates): the lift fails, and
