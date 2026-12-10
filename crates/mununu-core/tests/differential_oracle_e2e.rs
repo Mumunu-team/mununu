@@ -2089,6 +2089,13 @@ fn e2e_p3_verilator_replays_ag_ef_trap_counterexample() {
         observe_registers: vec!["st_o".to_string()],
     };
     let tb = build_trace_replay_tb_cpp(&cfg).expect("render replay testbench");
+    // mununu#1305 — values the trace gives `x` constants of the design are not driven (the
+    // RTL has no such signal). This design's trap needs none of them: the replay below must
+    // reach it whatever the simulator makes of an `x`.
+    let assumed = mununu_core::adapter::verilator::trace_replay_x_values(&cfg);
+    if !assumed.is_empty() {
+        eprintln!("replay: the trace assumed values for {assumed:?}; not driven");
+    }
 
     // 3. Compile the design + testbench under Verilator and run.
     let ver = locate_verilator().expect("verilator present (mununu-sva)");
