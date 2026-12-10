@@ -68,8 +68,8 @@ const MODEL_SCRIPTS: &[(&str, Snapshot)] = &[
         Snapshot::Calls("build_clock_scan_script"),
     ),
     (
-        // One module of the per-module lift.
-        "build_per_module_script",
+        // One instance's module of the per-module lift (mununu#1248: lifted as instantiated).
+        "build_per_instance_script",
         Snapshot::Calls("clock_snapshot_passes"),
     ),
 ];

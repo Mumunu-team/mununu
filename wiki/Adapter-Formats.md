@@ -127,7 +127,9 @@ Derived from port directions: `input` ports → **uncontrollable** (environment)
 
 ### Multi-module composition
 
-A top module that instantiates submodules composes structurally: each instance is lifted to a KMTS, its ports renamed to the connected nets (from the Yosys netlist), and the instances synchronously composed. Opt in with `[sources.options] multi_module = true` (+ optional `top`) on a `verify.toml` source. The composed automaton is named `Circuit`.
+By default a top module and the submodules it instantiates are lifted flattened, as one module: the model is the whole design, and a property names its signals.
+
+The per-module composition is **refused until mununu#1249 is fixed**. It is asked for with `[sources.options] multi_module = true` (+ optional `top`) on a `verify.toml` source: each instance is lifted to a KMTS, its ports renamed to the connected nets (from the Yosys netlist), and the instances synchronously composed into an automaton named `Circuit`. That composition leaves the top module's own logic out of the model, so its verdicts were not about the design. `mununu verify` (and `--print-alphabet`) and `POST /api/v1/verify` now answer such a project with a validation error that says this, before anything is lifted. Remove the key or set `multi_module = false`.
 
 > Source of truth: [`mununu_core::adapter::yosys::translate_sv_per_module_with_connectivity`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/yosys/mod.rs) — surface: CLI+API (`mununu verify`, `POST /api/v1/verify`).
 
@@ -203,6 +205,7 @@ mununu context eval design.btor --adapter btor2 --formula safety_bad_0 --automat
 - **Implicit clock is sound for single-clock designs.** The SV lift counts the clock domains of the flattened netlist — every distinct (clock net, edge) a flop or memory port fires on ([`clock_domains_with_hierarchy`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/yosys/mod.rs)) — and refuses a design with more than one, naming them (mununu#758; before that only clock-shaped input *names* were refused, so `clk_src` / `clk_dst` lifted silently as one clock). `--merge-clock-domains` (API `merge_clock_domains`) lifts it anyway as an explicit under-approximation: every verb's report then carries the `clock-domains-merged` soundness caveat (in `notes` on `sv verify-auto`, in `lift_notes` on the other `sv` verbs and routes, mununu#1181) and a HOLDS does not transfer to the design.
 - **`async2sync` preserves synchronous structure** for both register cells and `chformal`-lowered assertions.
 - **An `x` constant is any value at every step** (`setundef -anyseq`, mununu#1216): an `'x` the design assigns, in a `default:` branch or as a reset value, is a free value in the model, and every `sv` verb's report says so in an `x-read-as-free` note. Until 0.5.12 it was read as 0 with nothing said. See [verifying RTL](../docs/verifying-rtl.md).
+- **A register starts where the design says, and anywhere else it can** (mununu#1297). A start value is a declaration initializer or the value the reset leaves; the reset is an input named like one (`rst`, `rst_n`, `rst_ni`, …) or the sidecar's `reset_sequence.reset_input`. Every other register starts at each value of its abstraction, and a warning names it. To narrow that, list the values as `bounded_init` on the register's `signals[]` entry. Until 0.5.12 such a register started at 0.
 - **Verific check:** the driver refuses to use a Yosys binary built with the commercial Verific frontend (license-incompatible).
 
 See the in-repo `examples/btor2/README.md` for a concrete corpus walkthrough (`safety_demo`, `traffic_light`, `bounded_counter_with_assume`, `fair_arbiter`, `handshake_protocol`).

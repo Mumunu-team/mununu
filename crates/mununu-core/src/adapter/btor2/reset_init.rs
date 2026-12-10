@@ -36,9 +36,9 @@
 //!
 //! This transformation restores the intended semantics. BEFORE the reset is
 //! pinned inactive, it derives the post-reset state by simulating one cycle with
-//! the reset ASSERTED (the same 1-cycle hold as
-//! [`crate::adapter::btor2::bit_blast`]'s F1.1 `apply_auto_reset`, which does the
-//! equivalent for the enum/CTXDSL path) and appends an `init` line per state
+//! the reset ASSERTED (the explicit lift,
+//! [`crate::adapter::btor2::bit_blast`], reads its start values through this module
+//! too, mununu#1297) and appends an `init` line per state
 //! cell at that value. Working at the BTOR2 **text** level means both
 //! verify-auto engines — which each re-parse the text and read `init` lines —
 //! pick up the reset state with no per-engine change.
@@ -71,7 +71,7 @@ use std::collections::HashMap;
 /// No-op (returns `content` unchanged) when `resets` is empty or no state cell is eligible.
 ///
 /// Eligibility is per cell (mununu#578). A cell is skipped when it already carries an `init`
-/// (authoritative — must not be advanced past, matching `apply_auto_reset`'s guard), when its sort
+/// (authoritative — must not be advanced past), when its sort
 /// is an array (a `constd` init is ill-typed, and a memory's power-up is not a scalar reset value),
 /// or when it has no `next` (a `--cutpoint` or blackboxed output: free at every cycle by
 /// deliberate construction, and pinning cycle 0 would narrow that abstraction — which removes

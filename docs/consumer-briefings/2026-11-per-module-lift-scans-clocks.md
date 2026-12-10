@@ -30,13 +30,13 @@ sv emit-btor2-per-module: adapter/yosys: module `child`, lifted as a design of i
 source `system` adapter `sv-yosys` failed to translate: adapter/yosys: the clock net `u_c.gclk` is derived from logic (driven by `$and`: a gated, divided or muxed clock); the model has one implicit clock that ticks on every step, so lifting it would ignore the logic that gates or divides the clock and every verdict could be wrong. …
 ```
 
-One case is new to the composed path. The per-module lift lifts each module type on its own, with its default parameters (mununu#1248). A design can instantiate a module with its clock gate switched off by a parameter, so the design has one clean clock and the module as lifted has a gated one. The design scan passes and the module is refused, with what to do:
+One case is specific to the composed path. Each instance's module is lifted on its own as the design instantiates it (mununu#1248, merged before this change), so a clock the module's own logic derives is one the design scan has already refused; the per-instance scan then refuses it again naming the module, with the one fix that exists on the surface that composes modules:
 
 ```text
-… adapter/yosys: module `stage`, lifted on its own with its default parameters: the clock net `gclk` is derived from logic … The per-module lift lifts each module on its own with its default parameters, and the clocks of the design as a whole were accepted, so this is not the module as the design instantiates it (a mununu limitation). `multi_module = false` on the source lifts the flattened design instead.
+… adapter/yosys: module `stage$top.u_s`, lifted on its own as the design instantiates it: the clock net `gclk` is derived from logic … The per-module lift lifts each instance's module on its own, and a clock it cannot follow from the module's own ports is refused there (a mununu limitation). `multi_module = false` on the source lifts the flattened design instead.
 ```
 
-On that design `multi_module = false` lifts and answers (measured, the same build).
+A module whose default parameter gates a clock, instantiated with the gate switched off, is lifted as instantiated and passes both scans (before #1248 it was lifted at its defaults and refused here). On a design the scans refuse, `multi_module = false` lifts and answers (measured, the same build).
 
 ## What each scan refuses
 
@@ -74,6 +74,6 @@ On that design `multi_module = false` lifts and answers (measured, the same buil
 
 ## Not covered here
 
-- **The per-module lift still uses each module's default parameters** (mununu#1248) **and still leaves the top's own logic out of the composed model** (mununu#1249). Both can give a wrong verdict under `multi_module = true` on a single-clock design, and this change fixes neither. Until they are fixed, `multi_module = false` is the lift to trust for a design with a parameter override on an instance or with logic in its top.
+- **The per-module lift still leaves the top's own logic out of the composed model** (mununu#1249), which can give a wrong verdict under `multi_module = true` on a single-clock design; this change does not fix it (each instance's parameters are now the design's, mununu#1248, merged before this change). Until they are fixed, `multi_module = false` is the lift to trust for a design with a parameter override on an instance or with logic in its top.
 - A module with no body is not cut by the per-module lift; yosys's own error ends the run (mununu#1215).
 - A module that mununu's own BTOR2 reader cannot take (more input combinations per step than it enumerates) still fails `sv emit-btor2-per-module` after the files are written, as before.

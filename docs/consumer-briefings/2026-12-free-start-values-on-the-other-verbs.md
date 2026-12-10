@@ -36,6 +36,6 @@
 
 ## Not covered here
 
-- The explicit BTOR2 lift (the sidecar-driven model) still starts a register with no `init` at 0: #1297.
+- The explicit BTOR2 lift (the sidecar-driven model) started a register with no `init` at 0 when this was written; fixed since (#1297).
 - `sv verify-liveness` reads the lifted model with the reset as a free input and has no start-value note.
 - `sv cdc-lint` was not run on a design for this change; its line is held by a unit test.
