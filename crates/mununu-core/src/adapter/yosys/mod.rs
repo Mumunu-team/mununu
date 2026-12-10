@@ -1439,6 +1439,42 @@ fn first_line(stderr: &str) -> &str {
 /// the storage cells themselves would count a flop the model has dropped.
 const KEEP_NAMED_NETS: &str = "setattr -set keep 1 w:* w:$* %d";
 
+/// The pass every script that writes BTOR2 runs RIGHT AFTER `proc` (mununu#1303). `proc` leaves
+/// DEAD undefs in the mux trees it builds for `if (!rst) q <= 0; else case (q) …` — the inner
+/// mux's else branch is an `x` that is selected only when the outer mux overrides it — and the x
+/// reading ([`READ_X_AS_FREE`]) would make a free cell and an `x-read-as-free` note out of an `x`
+/// the design cannot observe and never wrote. `opt_muxtree` removes the branches a select signal
+/// makes unreachable and reads no `x` as a don't-care, so a live `'x` (a `default: q <= 'x`)
+/// stays any value. Measured 2026-12-09 in `mununu-sva`: a sync-reset case with no `x` in the
+/// source made 1 free cell, 0 with the pass; the same with `default: q <= 'x` made 2, 1 with it.
+/// (`opt_expr -mux_undef` would fold the live one too.)
+///
+/// The pass runs inside a `keep` bracket because its roots are CELLS, PORTS and `keep` wires: a
+/// `$mux` whose output reaches only a named wire through a connection has no root, the pass
+/// finds every port of it dead and removes the cell, the wire is left undriven (yosys: `No
+/// driver for signal …`) and `setundef -anyseq` then reads it as an ANONYMOUS free input — the
+/// #507 refusal of every property over it, with the cause unattributed. sv2v's width conversion
+/// of `assign r = c ? K : a[2:1]` is such a connection (measured 2026-12-10 on the
+/// minted-expression oracle: `r3` lost its mux; read_slang inserts an extension cell, a root,
+/// and never showed it), and after `dffunmap` the same happened to a register (3 states → 1,
+/// "No driver for signal \\b_q"). The bracket marks every named wire `keep`
+/// ([`KEEP_NAMED_NETS`]: the nets the backend writes and a property or a minted expression reads
+/// after the lift) for the pass and unmarks them after it, except the wires the design marked
+/// itself (`(* keep *)`, saved first in the `mununu_user_keep` selection), so the hierarchy
+/// snapshot written next carries the design's `keep`s and no other and `opt_clean` later (the
+/// clock snapshot's copy, the backend-loop retry) removes what it removed before. The readers
+/// the pass does not see are covered: a property or a minted atom resolved after the lift reads
+/// a NAMED net (kept); `write_btor` writes every named wire (kept); `expose -evert` in the top
+/// shell turns named wires into ports (kept before it runs); `async2sync`, `chformal -lower`,
+/// `memory_collect`, `cutpoint` and `delete` rewrite cells that exist at this point, whose
+/// inputs are roots already; a `$`-named wire no cell reads is dead for the backend as well.
+/// `select` is design-wide, so where the pass runs before `flatten` the wires of every module
+/// are marked. Measured 2026-12-10 in `mununu-sva` on every fixture of
+/// `x1303_no_lift_script_leaves_a_signal_undriven`: no `No driver`, the same dead undefs removed
+/// (2 → 1 states on the partial case, 3 → 2 on the full case), a user `(* keep *)` the only
+/// `keep` left in the hierarchy JSON.
+const DEAD_MUX_BRANCHES: &str = "select -set mununu_user_keep w:* a:keep %i; setattr -set keep 1 w:* w:$* %d; opt_muxtree; setattr -unset keep w:* @mununu_user_keep %d";
+
 /// The lift script with [`KEEP_NAMED_NETS`] and `opt_clean` spliced in before `write_btor`,
 /// when `stderr` is the BTOR backend's `Found topological loop` error — `None` for any other
 /// failure (those are not retried). `opt_clean` folds `$buf` cells into connections and drops
@@ -3467,7 +3503,7 @@ fn build_per_instance_script(
         // explosion). Unlike `memory`/`memory -nomap`, it runs NO internal `opt_clean`,
         // so it does not drop dead registers (which would change memory-free lifts).
         // No-op when the design has no memories.
-        "{read}; hierarchy -check -top {instance_module}; flatten; proc; opt_muxtree; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
+        "{read}; hierarchy -check -top {instance_module}; flatten; proc; {DEAD_MUX_BRANCHES}; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
         yosys_path_arg(&hier_json),
         clock_snapshot_passes(&clocks_json),
         yosys_path_arg(btor_out)
@@ -3511,7 +3547,7 @@ fn build_top_shell_script(
     // read back like an instance's.
     let (hier_json, clocks_json) = staged_snapshot_names(btor_out);
     format!(
-        "{read}; hierarchy -check -top {top}; proc; opt_muxtree; expose -evert -sep {SHELL_PORT_SEPARATOR} {top}; opt_clean; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
+        "{read}; hierarchy -check -top {top}; proc; {DEAD_MUX_BRANCHES}; expose -evert -sep {SHELL_PORT_SEPARATOR} {top}; opt_clean; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
         yosys_path_arg(&hier_json),
         clock_snapshot_passes(&clocks_json),
         yosys_path_arg(btor_out)
@@ -3642,22 +3678,16 @@ pub(crate) const X_STATE_PREFIX: &str = "mununu_x_";
 /// reported as holding. There is no option for a narrower reading; a design that means a value
 /// assigns it, and an environment that pins one says so with an `assume`.
 ///
-/// Every script that writes BTOR2 runs `opt_muxtree` RIGHT AFTER `proc` (mununu#1303), not here:
-/// `proc` leaves DEAD undefs in the mux trees it builds for `if (!rst) q <= 0; else case (q) …`
-/// — the inner mux's else branch is an `x` that is selected only when the outer mux overrides it
-/// — and `setundef` would make a free cell and an `x-read-as-free` note out of an `x` the design
-/// cannot observe and never wrote. `opt_muxtree` removes the branches a select signal makes
-/// unreachable and reads no `x` as a don't-care, so a live `'x` (a `default: q <= 'x`) stays any
-/// value. Measured 2026-12-09 in `mununu-sva`: a sync-reset case with no `x` in the source made 1
-/// free cell, 0 with the pass; the same with `default: q <= 'x` made 2, 1 with it. (`opt_expr
-/// -mux_undef` would fold the live one too.) The position matters: run after `dffunmap`, at the
-/// head of this constant, the same pass left a partially written 16-bit register and its fully
-/// written neighbour undriven (measured 2026-12-10: 3 states → 1, yosys "No driver for signal
-/// \\b_q"), which `setundef` then read as free inputs — a register discovered no more, a
-/// fully written register flagged as a partial write, a minted cone with a free input in it.
-/// Right after `proc` the same designs keep every register, and the hierarchy and clock
-/// snapshots written after it see the same non-mux cells, ports, instances and flip-flop
-/// clocks (measured on `producer_consumer_top` and on a gated-clock design).
+/// Every script that writes BTOR2 runs [`DEAD_MUX_BRANCHES`] RIGHT AFTER `proc` (mununu#1303),
+/// never here: the undefs `proc` leaves in dead branches of its mux trees must go before this
+/// reading makes free cells of them, and the pass run after `dffunmap` left a partially written
+/// 16-bit register and its fully written neighbour undriven (measured 2026-12-10: 3 states → 1,
+/// yosys "No driver for signal \\b_q"), which this reading then turned into free inputs — a
+/// register discovered no more, a fully written register flagged as a partial write, a minted
+/// cone with a free input in it. Right after `proc` the same designs keep every register, and
+/// the hierarchy and clock snapshots written after it see the same non-mux cells, ports,
+/// instances and flip-flop clocks (measured on `producer_consumer_top` and on a gated-clock
+/// design).
 ///
 /// The cells already free before the pass (a `--cutpoint`, a black box's outputs) are marked
 /// first, so the `rename` names only the ones the pass adds: [`X_STATE_PREFIX`] and a number.
@@ -5168,7 +5198,7 @@ fn build_clock_scan_script(
         // named in the hierarchy JSON and is now removed, so its cell is undefined when the BTOR2 is
         // written — the old reader's missing-module shape (anonymous inputs). The `=` includes
         // black-box modules in the selection; with no such module the pass is a no-op.
-        "{}; {hier}; proc; opt_muxtree; write_json {}; delete =A:{MISSING_MODULE_ATTR}; {cutpoints}cutpoint -blackbox; memory_collect; flatten; {}",
+        "{}; {hier}; proc; {DEAD_MUX_BRANCHES}; write_json {}; delete =A:{MISSING_MODULE_ATTR}; {cutpoints}cutpoint -blackbox; memory_collect; flatten; {}",
         read_cmds.join("; "),
         yosys_path_arg(hier_json_out),
         clock_snapshot_passes(clocks_json_out)
@@ -7993,9 +8023,11 @@ endmodule
         for script in [per_module, flattened, shell] {
             assert!(!script.contains("setundef -zero"), "{script}");
             assert!(!script.contains("setundef -anyconst"), "{script}");
-            let dead = script.find("proc; opt_muxtree; ").unwrap_or_else(|| {
-                panic!("the dead mux branches go right after `proc` (mununu#1303): {script}")
-            });
+            let dead = script
+                .find(&format!("proc; {DEAD_MUX_BRANCHES}; "))
+                .unwrap_or_else(|| {
+                    panic!("the dead mux branches go right after `proc` (mununu#1303): {script}")
+                });
             assert!(
                 !READ_X_AS_FREE.contains("opt_muxtree"),
                 "after `dffunmap` the pass leaves registers undriven (mununu#1303)"
@@ -8834,7 +8866,7 @@ endmodule
             flattened,
             format!(
                 "read_slang --ignore-assertions --ignore-timing --empty-blackboxes --top m -I. \
-                 work.sv; hierarchy -top m; proc; opt_muxtree; write_json hier.json; delete \
+                 work.sv; hierarchy -top m; proc; {DEAD_MUX_BRANCHES}; write_json hier.json; delete \
                  =A:{MISSING_MODULE_ATTR}; cutpoint -blackbox; memory_collect; flatten; design \
                  -save mununu_pre_clocks; {KEEP_NAMED_NETS}; opt_clean; write_json clocks.json; \
                  design -load mununu_pre_clocks; async2sync; chformal -lower; dffunmap; \
@@ -9574,6 +9606,329 @@ endmodule
         );
     }
 
+    /// mununu#1303 — a 16-bit register written in part beside one written in full: the x
+    /// reading adds one cell for the unwritten bits, and the dead-branch pass run after
+    /// `dffunmap` left both registers undriven.
+    const X1303_PARTSEL: &str = "module partsel (input logic clk, input logic rst_n, input logic [3:0] val);\n\
+        logic [15:0] a_q;\n  logic [15:0] b_q;\n\
+        always_ff @(posedge clk or negedge rst_n) begin\n\
+          if (!rst_n) begin a_q <= '0; b_q <= '0; end\n\
+          else begin a_q[11:8] <= val; b_q <= {12'b0, val}; end\n\
+        end\n\
+      endmodule\n";
+
+    /// mununu#1303 — a mux whose output reaches only a named wire through a connection: sv2v
+    /// lowers the 64-bit sink to a plain `assign`, so the `$mux` has no cell, port or `keep`
+    /// root (the minted-expression oracle's `r3`, 2026-12-10).
+    const X1303_NAMED_WIRE_SINK: &str = "module t (input logic clk, input logic c, input logic [3:0] a, output logic [1:0] y);\n\
+        logic signed [63:0] r;\n\
+        assign r = c ? $countones(6'h2a * 2'd3) : a[2:1];\n\
+        always_ff @(posedge clk) y <= a[1:0];\n\
+      endmodule\n";
+
+    /// mununu#1303 — the same with no width conversion at all.
+    const X1303_UNREAD_WIRE: &str = "module t (input logic clk, input logic c, input logic [3:0] a, output logic [1:0] y);\n\
+        logic [1:0] k;\n\
+        assign k = c ? 2'd1 : a[1:0];\n\
+        always_ff @(posedge clk) y <= a[1:0];\n\
+      endmodule\n";
+
+    /// mununu#1303 — a wire the design marks `(* keep *)` beside one it does not: the bracket's
+    /// marks must leave the first and not the second.
+    const X1303_USER_KEEP: &str = "module t (input logic clk, input logic c, input logic [1:0] a, output logic [1:0] y);\n\
+        (* keep *) logic [1:0] k;\n\
+        logic [1:0] r;\n\
+        assign k = c ? 2'd1 : a;\n\
+        assign r = c ? 2'd2 : a;\n\
+        always_ff @(posedge clk) y <= r;\n\
+      endmodule\n";
+
+    /// mununu#1303 — the unread wire sits in a submodule: the pass runs before `flatten` in the
+    /// flattened script, so the bracket must mark the wires of every module.
+    const X1303_SUBMODULE_WIRE: &str = "module sub (input wire c, input wire [3:0] a, output wire [1:0] o);\n\
+        wire [1:0] w;\n\
+        assign w = c ? 2'd1 : a[2:1];\n\
+        assign o = a[1:0];\n\
+      endmodule\n\
+      module top (input wire clk, input wire c, input wire [3:0] a, output reg [1:0] y);\n\
+        wire [1:0] o;\n\
+        sub u (.c(c), .a(a), .o(o));\n\
+        always @(posedge clk) y <= o;\n\
+      endmodule\n";
+
+    /// mununu#1303 — a sync-reset case whose `default:` arm is `default_arm`: `proc` leaves a
+    /// dead undef in its mux tree whatever the arm says (the inner mux's else branch, overridden
+    /// by the reset mux); a `'x` in the arm is the one live undef.
+    fn x1303_case(default_arm: &str) -> String {
+        format!(
+            "module t(input logic clk, input logic rst_n, input logic d, output logic [1:0] st);\n\
+               always_ff @(posedge clk)\n\
+                 if (!rst_n) st <= 2'd0;\n\
+                 else case (st)\n\
+                   2'd0: st <= d ? 2'd1 : 2'd0;\n\
+                   2'd1: st <= 2'd2;\n\
+                   default: st <= {default_arm};\n\
+                 endcase\n\
+             endmodule\n"
+        )
+    }
+
+    /// mununu#1303 — every shape the dead-branch pass must leave driven, as `(what, top,
+    /// source)`: the ones it has left undriven (a register after `dffunmap`, a mux read only by
+    /// a named wire) and the ones its bracket must not disturb. A new shape of the class is a
+    /// row here; `x1303_no_lift_script_leaves_a_signal_undriven` lifts each on every frontend.
+    fn x1303_shapes() -> Vec<(&'static str, &'static str, String)> {
+        vec![
+            (
+                "a register written in part beside one written in full",
+                "partsel",
+                X1303_PARTSEL.to_string(),
+            ),
+            (
+                "a mux read only by a named 64-bit wire",
+                "t",
+                X1303_NAMED_WIRE_SINK.to_string(),
+            ),
+            (
+                "a mux read only by a named wire of its own width",
+                "t",
+                X1303_UNREAD_WIRE.to_string(),
+            ),
+            (
+                "a wire the design marks keep beside one it does not",
+                "t",
+                X1303_USER_KEEP.to_string(),
+            ),
+            (
+                "a submodule's unread wire, lifted before flatten",
+                "top",
+                X1303_SUBMODULE_WIRE.to_string(),
+            ),
+            ("a sync-reset case with no x", "t", x1303_case("2'd0")),
+            ("a sync-reset case with a default 'x", "t", x1303_case("'x")),
+        ]
+    }
+
+    /// The frontends the lift has here: read_slang, and the sv2v + `read_verilog` oracle when
+    /// `test_support` builds it and sv2v is on PATH (required under `MUNUNU_REQUIRE_TOOLS=1`).
+    fn x1303_frontends() -> Vec<SvFrontend> {
+        let mut frontends = vec![YosysOptions::default().frontend];
+        #[cfg(feature = "test_support")]
+        if crate::adapter::require_tool("sv2v", sv2v_available()) {
+            frontends.push(SvFrontend::Verilog);
+        }
+        frontends
+    }
+
+    /// One lift of `src` through the real flattened script — the plan, its staging (sv2v for
+    /// the oracle frontend) and one yosys run, as [`run_sv_flatten_btor2_concrete`] does them —
+    /// returning the kept yosys log, the BTOR2, the hierarchy snapshot and the clock snapshot.
+    fn x1303_lift(src: &str, yopts: &YosysOptions) -> (String, String, String, String) {
+        let yosys = locate_yosys().expect("yosys");
+        let tmp = TempDir::new("mununu-x1303").expect("a staging directory");
+        let plan = plan_lift(src, yopts, tmp.path()).expect("the lift plan");
+        stage_lift(&plan).expect("the staged sources");
+        let out = run_lift_script(&yosys, &plan, &plan.script).expect("yosys ran");
+        assert!(
+            out.status.success(),
+            "yosys failed on {}:\n{}\n{}\n{}",
+            plan.script,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            yosys_log_errors(&lift_log_path(&plan))
+        );
+        let read = |p: &Path| {
+            std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+        };
+        (
+            read(&lift_log_path(&plan)),
+            read(&plan.btor_path),
+            read(&plan.hier_json_path),
+            read(&clock_json_path(&plan.btor_path)),
+        )
+    }
+
+    /// The anonymous inputs of a BTOR2 text — `N input S` with no symbol, what `setundef
+    /// -anyseq` makes of a signal nothing drives.
+    fn anonymous_inputs(btor2: &str) -> Vec<&str> {
+        btor2
+            .lines()
+            .filter(|l| {
+                let fields: Vec<&str> = l
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect();
+                fields.len() == 3 && fields[1] == "input"
+            })
+            .collect()
+    }
+
+    /// The wires of every module of a `write_json` snapshot that carry a `keep` attribute, sorted.
+    fn kept_wires(netlist_json: &str) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(netlist_json).expect("a yosys netlist");
+        let mut kept: Vec<String> = v["modules"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, m)| m["netnames"].as_object().into_iter().flatten())
+            .filter(|(_, net)| net["attributes"].get("keep").is_some())
+            .map(|(name, _)| name.clone())
+            .collect();
+        kept.sort();
+        kept
+    }
+
+    /// mununu#1303 — the tripwire of the class: no lift script leaves a signal undriven. The
+    /// dead-branch pass did it twice (a register after `dffunmap`, a mux read only by a named
+    /// wire), each time read by `setundef -anyseq` as an anonymous free input and refused by
+    /// #507 with the cause unattributed. Every shape of [`x1303_shapes`] goes through the real
+    /// flattened script on every frontend here; the kept yosys log must carry no `No driver for
+    /// signal` and the BTOR2 no anonymous input. yosys + read_slang (and sv2v for the oracle)
+    /// gated → the tool-required tier.
+    #[test]
+    fn x1303_no_lift_script_leaves_a_signal_undriven() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        for frontend in x1303_frontends() {
+            for (what, top, src) in x1303_shapes() {
+                let yopts = YosysOptions {
+                    top: Some(top.to_string()),
+                    frontend,
+                    ..Default::default()
+                };
+                let (log, btor2, _, _) = x1303_lift(&src, &yopts);
+                let undriven: Vec<&str> = log
+                    .lines()
+                    .filter(|l| l.contains("No driver for signal"))
+                    .collect();
+                assert!(
+                    undriven.is_empty(),
+                    "{what} ({}): the lift left a signal undriven: {undriven:?}\n{btor2}",
+                    frontend.lift_label()
+                );
+                let anonymous = anonymous_inputs(&btor2);
+                assert!(
+                    anonymous.is_empty(),
+                    "{what} ({}): anonymous input(s) {anonymous:?} in\n{btor2}",
+                    frontend.lift_label()
+                );
+            }
+        }
+    }
+
+    /// mununu#1303 — a mux whose output reaches only a named wire through a connection keeps its
+    /// mux through the lift: `r` is driven by its `ite` and the model has no anonymous input, on
+    /// the oracle frontend (sv2v, where `opt_muxtree` alone removed it: 2026-12-10, `r3` of the
+    /// minted-expression oracle refused on every property) and on read_slang alike.
+    #[test]
+    fn x1303_a_mux_read_only_by_a_named_wire_keeps_its_mux_through_the_lift() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        for frontend in x1303_frontends() {
+            let yopts = YosysOptions {
+                top: Some("t".to_string()),
+                frontend,
+                ..Default::default()
+            };
+            let btor2 = sv_to_btor2(X1303_NAMED_WIRE_SINK, &yopts).expect("the design lifts");
+            let label = frontend.lift_label();
+            assert!(
+                anonymous_inputs(&btor2).is_empty(),
+                "{label}: the wire's mux was removed and the wire read as an anonymous input:\n{btor2}"
+            );
+            // `r`'s line, then the node it extends (yosys puts the symbol on the extension);
+            // that node is the mux.
+            let fields = |id: &str| -> Vec<&str> {
+                btor2
+                    .lines()
+                    .map(|l| {
+                        l.split(';')
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                    })
+                    .find(|f| f.first() == Some(&id))
+                    .unwrap_or_else(|| panic!("{label}: no node {id} in\n{btor2}"))
+            };
+            let r = btor2
+                .lines()
+                .map(|l| {
+                    l.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                })
+                .find(|f| f.last() == Some(&"r"))
+                .unwrap_or_else(|| panic!("{label}: `r` is not in the model:\n{btor2}"));
+            let mut node = r;
+            while matches!(node[1], "uext" | "sext") {
+                node = fields(node[3]);
+            }
+            assert_eq!(
+                node[1], "ite",
+                "{label}: `r` is not driven by its mux:\n{btor2}"
+            );
+        }
+    }
+
+    /// mununu#1303 — the bracket's `keep` marks do not leak: after the pass the hierarchy
+    /// snapshot carries `keep` on exactly the wires the design marked (here `k`), while the
+    /// clock snapshot, taken on a copy with every named net kept ([`KEEP_NAMED_NETS`]), carries
+    /// it on the unmarked `r` too. A leaked mark would change what `opt_clean` removes there and
+    /// in the backend-loop retry.
+    #[test]
+    fn x1303_the_hierarchy_snapshot_carries_only_the_designs_own_keep() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        let (_, btor2, hier, clocks) = x1303_lift(X1303_USER_KEEP, &yopts);
+        assert_eq!(
+            kept_wires(&hier),
+            vec!["k".to_string()],
+            "the hierarchy snapshot carries the design's keep and no other:\n{hier}"
+        );
+        let on_the_copy = kept_wires(&clocks);
+        assert!(
+            on_the_copy.contains(&"k".to_string()) && on_the_copy.contains(&"r".to_string()),
+            "the clock snapshot's copy keeps every named net: {on_the_copy:?}"
+        );
+        assert!(anonymous_inputs(&btor2).is_empty(), "{btor2}");
+    }
+
+    /// mununu#1303 — the pass's bracket: the design's own `keep`s saved, the named nets marked
+    /// ([`KEEP_NAMED_NETS`], the same selection the snapshots and the retry use), the pass, the
+    /// marks lifted from every wire but the saved ones.
+    #[test]
+    fn x1303_the_dead_branch_pass_runs_inside_the_keep_bracket() {
+        let at = |cmd: &str| {
+            DEAD_MUX_BRANCHES
+                .find(cmd)
+                .unwrap_or_else(|| panic!("`{cmd}` is not in {DEAD_MUX_BRANCHES}"))
+        };
+        let save = at("select -set mununu_user_keep w:* a:keep %i");
+        let mark = at(KEEP_NAMED_NETS);
+        let pass = at("opt_muxtree");
+        let unmark = at("setattr -unset keep w:* @mununu_user_keep %d");
+        assert!(
+            save < mark && mark < pass && pass < unmark,
+            "{DEAD_MUX_BRANCHES}"
+        );
+        assert_eq!(DEAD_MUX_BRANCHES.matches("opt_muxtree").count(), 1);
+    }
+
     /// mununu#1303 — the pass that drops dead mux branches runs right after `proc`, never after
     /// `dffunmap`: there it left a 16-bit register written in part and its neighbour written in
     /// full undriven (measured 2026-12-10 in `mununu-sva`: 3 states → 1, yosys "No driver for
@@ -9586,18 +9941,11 @@ endmodule
             eprintln!("skipping: yosys not on PATH");
             return;
         }
-        const SRC: &str = "module partsel (input logic clk, input logic rst_n, input logic [3:0] val);\n\
-            logic [15:0] a_q;\n  logic [15:0] b_q;\n\
-            always_ff @(posedge clk or negedge rst_n) begin\n\
-              if (!rst_n) begin a_q <= '0; b_q <= '0; end\n\
-              else begin a_q[11:8] <= val; b_q <= {12'b0, val}; end\n\
-            end\n\
-          endmodule\n";
         let yopts = YosysOptions {
             top: Some("partsel".to_string()),
             ..Default::default()
         };
-        let btor2 = sv_to_btor2(SRC, &yopts).expect("the design lifts");
+        let btor2 = sv_to_btor2(X1303_PARTSEL, &yopts).expect("the design lifts");
         let states: Vec<&str> = btor2
             .lines()
             .filter(|l| l.split_whitespace().nth(1) == Some("state"))
@@ -9622,25 +9970,12 @@ endmodule
     #[test]
     #[ignore = "requires the mununu-sva image (yosys + slang); run by the e2e sweep"]
     fn e2e_x1303_a_dead_undef_of_the_mux_tree_is_not_an_x_constant() {
-        let case = |default_arm: &str| {
-            format!(
-                "module t(input logic clk, input logic rst_n, input logic d, output logic [1:0] st);\n\
-                   always_ff @(posedge clk)\n\
-                     if (!rst_n) st <= 2'd0;\n\
-                     else case (st)\n\
-                       2'd0: st <= d ? 2'd1 : 2'd0;\n\
-                       2'd1: st <= 2'd2;\n\
-                       default: st <= {default_arm};\n\
-                     endcase\n\
-                 endmodule\n"
-            )
-        };
         let yopts = YosysOptions {
             top: Some("t".to_string()),
             ..Default::default()
         };
         for (arm, cells) in [("2'd0", 0usize), ("'x", 1)] {
-            let btor2 = sv_to_btor2(&case(arm), &yopts).expect("the design lifts");
+            let btor2 = sv_to_btor2(&x1303_case(arm), &yopts).expect("the design lifts");
             let found = btor2.lines().filter(|l| l.contains(X_STATE_PREFIX)).count();
             assert_eq!(
                 found, cells,
