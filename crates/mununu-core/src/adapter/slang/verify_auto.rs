@@ -6396,7 +6396,7 @@ fn apply_fault_posture(
 ) -> Result<(String, crate::adapter::btor2::fault::FaultApplied), AdapterError> {
     use crate::adapter::btor2::fault::{
         FaultApplied, FaultBound, FaultSelection, FaultSite, FaultSiteReport, FaultSpec,
-        cells_compared_by, inject_faults,
+        cells_compared_by, inject_faults, split_free_cells,
     };
     let err = |message: String| AdapterError {
         kind: AdapterErrorKind::UnsupportedConstruct,
@@ -6437,8 +6437,18 @@ fn apply_fault_posture(
             let mut by_register: std::collections::BTreeMap<String, (String, Vec<String>)> =
                 std::collections::BTreeMap::new();
             let mut without = Vec::new();
+            // mununu#1304 — the free cells the walk met (a cut point, an `x` constant): not
+            // fault sites, left out by name and counted in the label.
+            let mut free_cells: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut registers_compared_by =
+                |file: &crate::adapter::btor2::ast::Btor2File, atom: &str| {
+                    let (registers, free) = split_free_cells(file, cells_compared_by(file, atom));
+                    free_cells.extend(free);
+                    registers
+                };
             for (row, atom) in &sec_cm_rows {
-                let mut cells = cells_compared_by(&file, atom);
+                let mut cells = registers_compared_by(&file, atom);
                 // A sparse-FSM flag the lift left constant (A0's strip of the enum-method loop):
                 // re-mint it from the state's compared constants, so the state cell is the site
                 // and a corruption outside the encoding raises the flag as the RTL's would.
@@ -6458,7 +6468,7 @@ fn apply_fault_posture(
                         .or_insert_with(|| ("fsm-mint".to_string(), Vec::new()));
                     e.1.push(row.clone());
                     let _ = nid;
-                    cells = cells_compared_by(&file, atom);
+                    cells = registers_compared_by(&file, atom);
                     if !cells.is_empty() {
                         continue;
                     }
@@ -6509,8 +6519,18 @@ fn apply_fault_posture(
                 bound: *bound,
                 warmup: posture.warmup,
             };
+            let left_out = if free_cells.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; {} free cell(s) in the rows' cones are not sites (a cut point or an `x` \
+                     constant of the design takes every value already): {}",
+                    free_cells.len(),
+                    free_cells.iter().cloned().collect::<Vec<_>>().join(", ")
+                )
+            };
             let label = format!(
-                "fault-model sec-cm ({}, warm-up {}): {} site(s) from {} chain row(s){}",
+                "fault-model sec-cm ({}, warm-up {}): {} site(s) from {} chain row(s){}{left_out}",
                 describe(*bound),
                 posture.warmup,
                 sites.len(),
@@ -16233,6 +16253,37 @@ module uart_tx(); endmodule"#;
             "{model1}"
         );
         assert_eq!(applied1.sites[0].width, 2);
+        assert!(!applied1.label.contains("free cell"), "{}", applied1.label);
+        // mununu#1304 — the same design with an `x` constant in the flag's cone (`err_o`'s
+        // next reads `a != b | x`): the selection ran into the posture's refusal of a free
+        // cell and the whole run stopped. The `x` cell is left out, the two copies are still
+        // the sites, and the label says what was left out.
+        let with_x = format!(
+            "{}27 state 1 mununu_x_0\n28 or 1 17 27\n29 next 1 18 28\n",
+            WIRED.replace("20 next 1 18 17\n", "")
+        );
+        let (model_x, applied_x) = apply_fault_posture(
+            &with_x,
+            &extraction,
+            &FaultPosture {
+                selection: FaultSelection::SecCm(FaultBound::AtMost(1)),
+                warmup: 2,
+            },
+        )
+        .expect("an `x` constant in the cone does not stop the selection");
+        let regs: Vec<&str> = applied_x
+            .sites
+            .iter()
+            .map(|s| s.register.as_str())
+            .collect();
+        assert_eq!(regs, vec!["a", "b"]);
+        assert_eq!(applied_x.injected.len(), 2);
+        assert!(
+            applied_x.label.contains("1 free cell(s)") && applied_x.label.contains("mununu_x_0"),
+            "{}",
+            applied_x.label
+        );
+        assert!(model_x.contains("mununu_fault_en_0"), "{model_x}");
         // the vacuity post-pass: a HOLDS row on each model
         let row = |model: &str| {
             AutoVerifyReport {
