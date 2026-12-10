@@ -429,6 +429,13 @@ pub(crate) fn is_x_constant_name(name: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether `name` is how a trace spells a value of an `x` constant: the cell's own name, or
+/// that name with `$next`, which is how the predicate-cube engines name the input they read a
+/// state with no `next` through (`btor2::parser::nextless_states_free`).
+pub(crate) fn is_x_value_name(name: &str) -> bool {
+    is_x_constant_name(name.strip_suffix("$next").unwrap_or(name))
+}
+
 /// The `x` constants in a lifted model, read off the names the lift's script gave them
 /// (`yosys::X_STATE_PREFIX`). `None` when the model has none or does not parse.
 pub(crate) fn x_constants(btor2: &str) -> Option<XConstants> {
