@@ -24,6 +24,7 @@ mod emit_valuations_roundtrip;
 mod extraction_composition_e2e;
 mod past_shadow_input_e2e;
 mod support;
+mod sv_composition_top_logic;
 mod sv_per_instance_lift;
 mod sv_per_module_btor2;
 mod sv_state_splitting;

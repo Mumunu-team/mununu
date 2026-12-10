@@ -1,109 +1,72 @@
-//! mununu#1249 — an `sv-yosys` source with `multi_module = true` is refused by
-//! every entry of the verify framework, before anything is read or lifted.
+//! `multi_module = true` on an `sv-yosys` source, through the verify framework.
 //!
-//! The per-module composition leaves the top module's own logic out, so its verdicts are not
-//! about the design. (It also lifted each module at its default parameter values, mununu#1248;
-//! that is fixed, and `sv_per_instance_lift.rs` holds its tests.) Until mununu#1249 is fixed
-//! the option is refused by the project validation, which `verify_project` (the `verify`
-//! command and the HTTP route) and `inspect_project` (`verify --print-alphabet`) both start
-//! with. This file used to run the composition end to end and read its verdicts; that test
-//! comes back with the fix. The composition itself keeps its tests in
+//! The option asks for the per-module composition: each instance lifted as the design
+//! elaborates it (mununu#1248, `sv_per_instance_lift.rs`), the top module's own logic as a
+//! component of its own (mununu#1249, `sv_composition_top_logic.rs`), composed on the nets of
+//! the top. The project validation refused the option from mununu#1273 until both were fixed;
+//! this file held the refusal's tests then, and now runs the option's example project end to
+//! end and reads its verdicts and its notes. The composition itself keeps its tests in
 //! `adapter/yosys/multi_module.rs`.
 //!
-//! The refusal needs no tool: it comes before the first file is opened, so the directory given
-//! to those tests is empty. The last test follows the remedy the refusal names once, on the
-//! example project, and needs a yosys that reads SystemVerilog.
+//! Both tests need a yosys that reads SystemVerilog.
 
-use mununu_core::verify::config::{ConfigIssue, VerifyConfig};
-use mununu_core::verify::report::VerifyError;
-use mununu_core::verify::{inspect_project, verify_project};
-use std::path::Path;
+use mununu_core::verify::config::VerifyConfig;
+use mununu_core::verify::verify_project;
+use std::path::{Path, PathBuf};
 
-/// The manifest of the multi-module example, as it was run before the refusal.
-fn manifest(multi_module: &str) -> String {
-    format!(
-        r#"
-[project]
-name = "MMSys"
-
-[[sources]]
-id = "system"
-adapter = "sv-yosys"
-files = [
-    "multi_producer_consumer_top.sv",
-    "multi_producer.sv",
-    "multi_consumer.sv",
-    "bounded_buffer.sv",
-]
-
-[sources.options]
-multi_module = {multi_module}
-top = "producer_consumer_top"
-
-[alphabet]
-strategy = "direct"
-
-[composition]
-semantics = "synchronous"
-members = ["system"]
-name = "MMSystem"
-
-[[properties]]
-name = "consumer_busy_reachable"
-formula = "mu X. ((u_consumer__state == 2) || (<> X))"
-over = "Circuit"
-"#
-    )
+/// The example project of the option: a top that instantiates a producer and a consumer and
+/// wires the producer's `valid` to the consumer's.
+fn example_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/verify/sv_multi_module")
 }
 
-/// Whether `err` is the validation failing with the refusal of `multi_module = true` on the
-/// source `system`, and with nothing else.
-fn is_the_refusal(err: &VerifyError) -> bool {
-    match err {
-        VerifyError::ConfigValidationFailed(issues) => matches!(
-            issues.as_slice(),
-            [ConfigIssue::SourceOptionRefused { source_id, option, .. }]
-                if source_id == "system" && *option == "multi_module = true"
-        ),
-        _ => false,
+/// The example project as checked in, with `multi_module = true`: the consumer reacts to the
+/// producer through the shared net, and the report says what the composition did with the top.
+#[test]
+fn x1249_the_example_project_composes_per_module_and_its_consumer_reacts() {
+    if !crate::support::slang_lift_available() {
+        eprintln!("skip: no yosys that reads SystemVerilog");
+        return;
     }
-}
-
-#[test]
-fn x1248_verify_refuses_the_per_module_composition_before_reading_a_file() {
-    let empty = tempfile::tempdir().expect("a directory");
-    let config = VerifyConfig::from_toml(&manifest("true")).expect("the manifest parses");
-    let err = verify_project(&config, empty.path()).expect_err("no report: the option is refused");
-    assert!(is_the_refusal(&err), "{err:?}");
-}
-
-#[test]
-fn x1248_the_alphabet_inspection_refuses_it_too() {
-    let empty = tempfile::tempdir().expect("a directory");
-    let config = VerifyConfig::from_toml(&manifest("true")).expect("the manifest parses");
-    let err = inspect_project(&config, empty.path()).expect_err("no inspection of that model");
-    assert!(is_the_refusal(&err), "{err:?}");
-}
-
-/// The control: with `multi_module = false` the same project passes the validation and goes on
-/// to its files — which are not in the empty directory, so the run stops there, on something
-/// that is not the refusal.
-#[test]
-fn x1248_the_flattened_lift_of_the_same_project_is_not_refused() {
-    let empty = tempfile::tempdir().expect("a directory");
-    let config = VerifyConfig::from_toml(&manifest("false")).expect("the manifest parses");
+    let dir = example_dir();
+    let manifest = std::fs::read_to_string(dir.join("verify.toml")).expect("the example manifest");
+    let config = VerifyConfig::from_toml(&manifest).expect("the manifest parses");
     assert!(config.validate().is_empty(), "{:?}", config.validate());
-    let err = verify_project(&config, empty.path()).expect_err("the files are not there");
+    let report = verify_project(&config, &dir).expect("the composition runs");
+    let verdict = |name: &str| {
+        report
+            .property_verdicts
+            .iter()
+            .find(|v| v.name == name)
+            .unwrap_or_else(|| panic!("no verdict for `{name}`"))
+    };
     assert!(
-        matches!(err, VerifyError::SourceReadFailed { .. }),
-        "{err:?}"
+        verdict("system_alive").satisfied(),
+        "the product is non-empty"
+    );
+    assert!(
+        verdict("consumer_reacts").satisfied(),
+        "the consumer gets to BUSY through the shared net"
+    );
+    // mununu#1249 — the source's notes say what the model holds of the top module: this top
+    // holds only the two instances and the wire between them.
+    let source = report
+        .sources
+        .iter()
+        .find(|s| s.id == "system")
+        .expect("the source is in the report");
+    assert!(
+        source
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("multi-module: the top module")),
+        "the report says what the composition did with the top: {:?}",
+        source.warnings
     );
 }
 
-/// The example project of the option (`examples/verify/sv_multi_module`: a top that instantiates
-/// a producer and a consumer), with the option off. The consumer's state is 0, 1 or 2; in the
-/// flattened model it is `u_consumer_state`, where the composition called it
-/// `u_consumer__state`.
+/// The example project with the option off. The consumer's state is 0, 1 or 2; in the flattened
+/// model it is `u_consumer_state`, where the composition calls it `u_consumer__state`.
 const FLATTENED_EXAMPLE: &str = r#"
 [project]
 name = "SvMultiModuleFlattened"
@@ -145,19 +108,18 @@ formula = "mu X. ((u_consumer_state == 3) || (<> X))"
 over = "Circuit"
 "#;
 
-/// The remedy, followed once: with `multi_module = false` the example project is lifted
-/// flattened and its properties get verdicts. The three together show the atom reads the
-/// consumer's state and is not a constant: it holds at some states and not at others, a value
-/// the consumer takes is reachable, and a value it never takes is not.
+/// The control: with `multi_module = false` the example project is lifted flattened and its
+/// properties get verdicts. The three together show the atom reads the consumer's state and is
+/// not a constant: it holds at some states and not at others, a value the consumer takes is
+/// reachable, and a value it never takes is not.
 #[test]
-fn x1248_the_remedy_the_refusal_names_gives_the_example_its_verdicts() {
+fn x1249_the_flattened_lift_of_the_example_gives_its_verdicts() {
     if !crate::support::slang_lift_available() {
         eprintln!("skip: no yosys that reads SystemVerilog");
         return;
     }
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/verify/sv_multi_module");
     let config = VerifyConfig::from_toml(FLATTENED_EXAMPLE).expect("the manifest parses");
-    let report = verify_project(&config, &dir).expect("the flattened lift is not refused");
+    let report = verify_project(&config, &example_dir()).expect("the flattened lift runs");
     let verdict = |name: &str| {
         report
             .property_verdicts

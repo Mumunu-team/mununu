@@ -2689,13 +2689,33 @@ pub fn translate_sv_per_module(
     yopts: &YosysOptions,
 ) -> Result<Vec<PerModuleOutput>, AdapterError> {
     translate_sv_per_module_impl(content, options, yopts, /*surface_net_driving=*/ false)
-        .map(|(outputs, _hier)| outputs)
+        .map(|lift| lift.outputs)
 }
 
 /// Per-module port-direction map: `module → (port → direction)`, keyed by the module names of
 /// the hierarchy snapshot (under the slang reader, one `<type>$<instance path>` per instance).
 pub type PortDirectionsPerModule =
     HashMap<String, HashMap<String, crate::controllability::BoundaryDirection>>;
+
+/// What the per-module composition is given (R-MM, mununu#1249): the per-instance models, the
+/// top module's netlist read as the instances' connectivity and as what feeds each instance
+/// input, the port directions, and — when the top has logic of its own — the top shell, the
+/// top lifted with its instances everted ([`build_top_shell_script`]).
+pub struct ConnectedLift {
+    /// One model per distinct elaboration, as [`translate_sv_per_module`] returns them.
+    pub outputs: Vec<PerModuleOutput>,
+    /// Each instance of the top with its ports resolved to the named nets of the top.
+    pub connectivity: Vec<InstanceConnections>,
+    /// `module → (port → direction)`, every module of the snapshot (the top included).
+    pub directions: PortDirectionsPerModule,
+    /// What feeds each instance input: a port of the top, another instance, or the top's own
+    /// logic ([`classify_top_connections`]).
+    pub top_connections: TopConnections,
+    /// The top shell's model: `Some` when the top holds a cell of its own
+    /// ([`TopConnections::needs_shell`]), its driven instance inputs surfaced as valuations
+    /// under their everted names ([`everted_port_name`]).
+    pub shell: Option<AdapterOutput>,
+}
 
 /// R-MM — Like [`translate_sv_per_module`] but additionally returns the
 /// top module's instance connectivity + per-module port directions, parsed
@@ -2713,24 +2733,33 @@ pub type PortDirectionsPerModule =
 /// output values to synthesise the `<net>_<v>` rendezvous labels. The
 /// surface set is computed from the connectivity + directions (output ports
 /// that drive a connected net), so single-module designs / parse misses
-/// surface nothing.
+/// surface nothing. It also lifts the top shell (mununu#1249): the top's own logic, which
+/// the instances' composition alone would leave out.
 pub fn translate_sv_per_module_with_connectivity(
     content: &str,
     options: &AdapterOptions,
     yopts: &YosysOptions,
-) -> Result<
-    (
-        Vec<PerModuleOutput>,
-        Vec<InstanceConnections>,
-        PortDirectionsPerModule,
-    ),
-    AdapterError,
-> {
-    let (outputs, hier_body) =
+) -> Result<ConnectedLift, AdapterError> {
+    let lift =
         translate_sv_per_module_impl(content, options, yopts, /*surface_net_driving=*/ true)?;
-    let connectivity = parse_instance_connections(&hier_body, yopts.top.as_deref());
-    let directions = parse_port_directions_per_module(&hier_body, yopts.top.as_deref());
-    Ok((outputs, connectivity, directions))
+    let connectivity = parse_instance_connections(&lift.hier_body, yopts.top.as_deref());
+    let directions = parse_port_directions_per_module(&lift.hier_body, yopts.top.as_deref());
+    Ok(ConnectedLift {
+        outputs: lift.outputs,
+        connectivity,
+        directions,
+        top_connections: lift.top_connections,
+        shell: lift.shell,
+    })
+}
+
+/// What [`translate_sv_per_module_impl`] produces: the models, the discovery snapshot they were
+/// enumerated from, and the top's own part of the design when the caller composes.
+struct PerModuleLift {
+    outputs: Vec<PerModuleOutput>,
+    hier_body: String,
+    top_connections: TopConnections,
+    shell: Option<AdapterOutput>,
 }
 
 /// R-MM-4d — Output ports that drive a connected net: a port `P` of an instance's
@@ -2769,7 +2798,7 @@ fn translate_sv_per_module_impl(
     options: &AdapterOptions,
     yopts: &YosysOptions,
     surface_net_driving: bool,
-) -> Result<(Vec<PerModuleOutput>, String), AdapterError> {
+) -> Result<PerModuleLift, AdapterError> {
     let yosys = locate_yosys()?;
     let plugin = slang_plugin_arg();
     let tmp = TempDir::new("mununu-yosys-per-module")?;
@@ -2876,6 +2905,27 @@ fn translate_sv_per_module_impl(
         net_driving_output_ports(&connectivity, &directions_per_module)
     } else {
         Vec::new()
+    };
+
+    // mununu#1249 — the top module's own logic, as one more component of the composition: what
+    // feeds each instance input is read from the same snapshot, and when the top holds a cell of
+    // its own, the top is lifted with its instances everted (before the instances: a top whose
+    // logic the composition cannot carry is refused before any instance is lifted).
+    let top_connections = classify_top_connections(&hier_body, top_name.as_deref());
+    let shell = if surface_net_driving {
+        lift_top_shell(
+            &yosys,
+            plugin.as_deref(),
+            tmp.path(),
+            &sources,
+            top_name.as_deref(),
+            &yopts.params,
+            options,
+            &directions_per_module,
+            &top_connections,
+        )?
+    } else {
+        None
     };
 
     // Pass 2 — per-instance emission. yosys writes each instance's BTOR2 under a neutral name
@@ -2998,7 +3048,12 @@ fn translate_sv_per_module_impl(
     }
     outputs.sort_by(|a, b| a.module_name.cmp(&b.module_name));
 
-    Ok((outputs, hier_body))
+    Ok(PerModuleLift {
+        outputs,
+        hier_body,
+        top_connections,
+        shell,
+    })
 }
 
 /// The name of an instance's file inside the staging directory (`instance-3.btor2`): neutral,
@@ -3190,6 +3245,137 @@ fn build_per_instance_script(
         "{read}; hierarchy -check -top {instance_module}; flatten; proc; memory_collect; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
         yosys_path_arg(btor_out)
     )
+}
+
+/// mununu#1249 — the separator between an instance name and a port name in the names the top
+/// shell gives its instances' ports (`u_b__d`): what yosys's `expose -evert -sep` is given, and
+/// the separator the composition already uses for an instance's signals (`<instance>__<signal>`).
+const SHELL_PORT_SEPARATOR: &str = "__";
+
+/// The name the top shell gives a port of one of its instances (`u_b__d`): the everted port in
+/// the shell's BTOR2, and the name of the net the shell and the instance meet on in the
+/// composition when the top's own logic feeds the port.
+pub fn everted_port_name(instance: &str, port: &str) -> String {
+    format!("{instance}{SHELL_PORT_SEPARATOR}{port}")
+}
+
+/// The staged file of the top shell's lift (`instance-shell.btor2`), beside the instances'.
+fn staged_shell_file(extension: &str) -> String {
+    format!("instance-shell.{extension}")
+}
+
+/// mununu#1249 — the top shell's script: the read of the discovery pass, the top as the design
+/// elaborates it, and `expose -evert`, which turns every instance's output ports into inputs of
+/// the top, its input ports into outputs of the top, both named `<instance>__<port>`, and
+/// removes the instance. What remains is the top's own logic — its cells, registers and
+/// constants — between the ports of the top and the ports of its instances; the rest of the
+/// chain is the per-instance one. (Measured 2026-12-09, yosys 0.68+120: the everted ports are
+/// named with the separator, the top's own registers stay states, and the top's own nets are
+/// outputs under their names.)
+fn build_top_shell_script(
+    sources: &[PathBuf],
+    top: &str,
+    btor_out: &Path,
+    params: &[(String, String)],
+) -> String {
+    let read = keep_hierarchy_read(sources, Some(top), params);
+    format!(
+        "{read}; hierarchy -check -top {top}; proc; expose -evert -sep {SHELL_PORT_SEPARATOR} {top}; opt_clean; memory_collect; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
+        yosys_path_arg(btor_out)
+    )
+}
+
+/// mununu#1249 — lift the top shell: the top module's own logic, as one component of the
+/// composition. `None` when the top holds only instances and the wires between them (nothing of
+/// its own to model). A top whose own logic feeds more instance inputs than one component can
+/// carry ([`COMB_SPLIT_CAP`]: each driven input is a surfaced output, and each one doubles the
+/// component's states) is refused before yosys runs, naming the inputs and the flattened lift.
+#[allow(clippy::too_many_arguments)]
+fn lift_top_shell(
+    yosys: &Path,
+    plugin: Option<&str>,
+    staging: &Path,
+    sources: &[PathBuf],
+    top: Option<&str>,
+    params: &[(String, String)],
+    options: &AdapterOptions,
+    directions: &PortDirectionsPerModule,
+    connections: &TopConnections,
+) -> Result<Option<AdapterOutput>, AdapterError> {
+    use super::btor2::bit_blast::COMB_SPLIT_CAP;
+    if !connections.needs_shell() {
+        return Ok(None);
+    }
+    let Some(top) = top else {
+        return Err(AdapterError {
+            kind: AdapterErrorKind::IrConsistencyError,
+            message: crate::adapter::owner::mununu_defect(
+                "adapter/yosys: the top module has logic of its own to compose, and the hierarchy \
+                 snapshot marks no top module to lift it from",
+            ),
+            location: None,
+        });
+    };
+    let driven = connections.driven_everted_ports();
+    if driven.len() > COMB_SPLIT_CAP {
+        let fed: Vec<String> = connections
+            .driven_by_top
+            .iter()
+            .map(|(instance, port)| format!("{instance}.{port}"))
+            .collect();
+        return Err(AdapterError {
+            kind: AdapterErrorKind::UnsupportedConstruct,
+            message: crate::adapter::owner::technique_limit(
+                &format!(
+                    "adapter/yosys: the per-module composition cannot carry the top module's own \
+                     logic here: it feeds {} instance inputs ({}) and the top's component holds \
+                     at most {COMB_SPLIT_CAP}, each one doubling its states",
+                    fed.len(),
+                    fed.join(", ")
+                ),
+                "`multi_module = false` on the source lifts the design flattened, as one module, \
+                 which has no such limit",
+            ),
+            location: None,
+        });
+    }
+    let staged_btor = staged_shell_file("btor2");
+    let script = build_top_shell_script(sources, top, Path::new(&staged_btor), params);
+    run_yosys(
+        yosys,
+        &script,
+        PER_MODULE_YOSYS_TIMEOUT,
+        plugin,
+        &staging.join(staged_shell_file("yosys.log")),
+        staging,
+    )?;
+    let btor_path = staging.join(&staged_btor);
+    let btor = std::fs::read_to_string(&btor_path).map_err(|e| AdapterError {
+        kind: AdapterErrorKind::ParseError,
+        message: format!(
+            "adapter/yosys: the top shell pass for '{top}' produced no BTOR2 at {} ({e})",
+            btor_path.display()
+        ),
+        location: None,
+    })?;
+    let btor_options = AdapterOptions {
+        surface_output_ports: driven,
+        port_directions: directions.get(top).cloned().unwrap_or_default(),
+        ..options.clone()
+    };
+    let mut out =
+        super::btor2::Btor2Adapter::translate(&btor, &btor_options).map_err(|mut e| {
+            e.message = format!(
+                "adapter/yosys: the BTOR2 reader failed on the top shell of '{top}': {}",
+                e.message
+            );
+            e
+        })?;
+    out.source_info = SourceInfo {
+        format: SourceFormat::SystemVerilog,
+        ..out.source_info
+    };
+    Ok(Some(out))
 }
 
 /// The prefix of the name the lift gives each state that stands for an `x` constant of the
@@ -3585,6 +3771,193 @@ fn normalize_net_bits(bits: &[serde_json::Value]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// mununu#1249 — what feeds each input port of each instance of the top, read from the top's
+/// netlist in the hierarchy snapshot. The composition composes the instances; an instance input
+/// fed by anything other than a port of the top or another instance's output — a cell of the
+/// top, a register of the top, a constant, a slice or a concatenation — is fed by the top's own
+/// logic, which the top shell drives ([`build_top_shell_script`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TopConnections {
+    /// `(port, net)`: the top's input ports and the net name the connectivity resolves each to
+    /// (the port's own name unless the net has an alias the table lists first).
+    pub top_inputs: Vec<(String, String)>,
+    /// `(instance, port, net)`: an output port of an instance and the named net it drives.
+    pub instance_outputs: Vec<(String, String, String)>,
+    /// `(instance, port, net)`: the instance reads an input port of the top directly.
+    pub from_top_input: Vec<(String, String, String)>,
+    /// `(instance, port, net)`: the instance reads another instance's output directly.
+    pub from_instance_output: Vec<(String, String, String)>,
+    /// `(instance, port)`: the top's own logic feeds the port; the shell drives it on the net
+    /// [`everted_port_name`] names.
+    pub driven_by_top: Vec<(String, String)>,
+    /// Whether the top has a cell that is not an instance of a module of the snapshot: a gate,
+    /// a register, a memory of its own.
+    pub top_has_cells: bool,
+}
+
+impl TopConnections {
+    /// Whether the composition needs the top shell: the top feeds an instance input from logic
+    /// of its own, or holds a cell of its own that a property may name.
+    ///
+    /// SOUNDNESS: nothing is left out either way. Without a shell the top is instances and
+    /// wires, and every wire is a net two instances (or an instance and a port of the top) meet
+    /// on in the composition; with one, every cell of the top is in the shell, and the everted
+    /// ports the shell does not drive are copies of ports the instances read directly.
+    pub fn needs_shell(&self) -> bool {
+        !self.driven_by_top.is_empty() || self.top_has_cells
+    }
+
+    /// The everted output ports the shell drives, in the order of [`Self::driven_by_top`].
+    pub fn driven_everted_ports(&self) -> Vec<String> {
+        self.driven_by_top
+            .iter()
+            .map(|(instance, port)| everted_port_name(instance, port))
+            .collect()
+    }
+}
+
+/// The top module of a snapshot: `explicit_top`, else the module whose `attributes.top` is set.
+fn top_module_of<'a>(
+    modules: &'a serde_json::Map<String, serde_json::Value>,
+    explicit_top: Option<&str>,
+) -> Option<(String, &'a serde_json::Map<String, serde_json::Value>)> {
+    let auto_top: Option<String> = modules.iter().find_map(|(name, body)| {
+        let is_top = body
+            .get("attributes")
+            .and_then(|a| a.get("top"))
+            .map(|v| v.as_str().is_some_and(|s| s.ends_with('1')))
+            .unwrap_or(false);
+        if is_top { Some(name.clone()) } else { None }
+    });
+    let name = explicit_top.map(str::to_string).or(auto_top)?;
+    let body = modules.get(&name)?.as_object()?;
+    Some((name, body))
+}
+
+/// Net-bits → net-name, from a module's `netnames` table. First writer wins (deterministic
+/// under `preserve_order`) when a net carries several alias names.
+fn named_net_bits(
+    module: &serde_json::Map<String, serde_json::Value>,
+) -> HashMap<Vec<String>, String> {
+    let mut bits_to_net: HashMap<Vec<String>, String> = HashMap::new();
+    if let Some(netnames) = module.get("netnames").and_then(|n| n.as_object()) {
+        for (net_name, info) in netnames {
+            if let Some(bits) = info.get("bits").and_then(|b| b.as_array()) {
+                let key = normalize_net_bits(bits);
+                if !key.is_empty() {
+                    bits_to_net.entry(key).or_insert_with(|| net_name.clone());
+                }
+            }
+        }
+    }
+    bits_to_net
+}
+
+/// mununu#1249 — read what feeds each instance input of the top from the hierarchy snapshot
+/// (the `write_json` of the discovery pass, before `flatten`). Best-effort on a snapshot that is
+/// not one, like [`parse_instance_connections`]: an empty result, which the shell reads as
+/// nothing to lift.
+///
+/// An instance is a cell whose type is a module of the snapshot; every other cell is the top's
+/// own (`$scopeinfo`, a bookkeeping cell of the reader, excepted). A port's direction is the
+/// cell's own `port_directions` entry, else the module's port declaration, else input. An
+/// instance input whose bits are those of an input port of the top reads that port; one whose
+/// bits are those of another instance's output reads that instance; everything else — a cell's
+/// output, a constant (`"0"`, `"1"`, `"x"`), a slice or concatenation of nets — is the top's own
+/// logic, and the shell drives it. Inout ports count as inputs, as the composition reads them.
+pub fn classify_top_connections(hier_json: &str, explicit_top: Option<&str>) -> TopConnections {
+    let mut out = TopConnections::default();
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(hier_json) else {
+        return out;
+    };
+    let Some(modules) = root.get("modules").and_then(|m| m.as_object()) else {
+        return out;
+    };
+    let Some((_, top)) = top_module_of(modules, explicit_top) else {
+        return out;
+    };
+    let bits_to_net = named_net_bits(top);
+
+    let mut top_input_bits: HashMap<Vec<String>, String> = HashMap::new();
+    if let Some(ports) = top.get("ports").and_then(|p| p.as_object()) {
+        for (port, info) in ports {
+            if info.get("direction").and_then(|d| d.as_str()) != Some("input") {
+                continue;
+            }
+            let Some(bits) = info.get("bits").and_then(|b| b.as_array()) else {
+                continue;
+            };
+            let key = normalize_net_bits(bits);
+            let net = bits_to_net
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| port.clone());
+            out.top_inputs.push((port.clone(), net.clone()));
+            top_input_bits.insert(key, net);
+        }
+    }
+
+    let Some(cells) = top.get("cells").and_then(|c| c.as_object()) else {
+        return out;
+    };
+    let mut output_bits: HashMap<Vec<String>, String> = HashMap::new();
+    let mut inputs: Vec<(String, String, Vec<String>)> = Vec::new();
+    for (cell, body) in cells {
+        let cell_type = body.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let Some(module) = modules.get(cell_type).and_then(|m| m.as_object()) else {
+            if cell_type != "$scopeinfo" {
+                out.top_has_cells = true;
+            }
+            continue;
+        };
+        let Some(connections) = body.get("connections").and_then(|c| c.as_object()) else {
+            continue;
+        };
+        for (port, bits_value) in connections {
+            let Some(bits) = bits_value.as_array() else {
+                continue;
+            };
+            let bits = normalize_net_bits(bits);
+            let direction = body
+                .get("port_directions")
+                .and_then(|d| d.get(port))
+                .and_then(|d| d.as_str())
+                .or_else(|| {
+                    module
+                        .get("ports")
+                        .and_then(|p| p.get(port))
+                        .and_then(|p| p.get("direction"))
+                        .and_then(|d| d.as_str())
+                })
+                .unwrap_or("input");
+            if direction == "output" {
+                if let Some(net) = bits_to_net.get(&bits) {
+                    out.instance_outputs
+                        .push((cell.clone(), port.clone(), net.clone()));
+                    output_bits.entry(bits).or_insert_with(|| net.clone());
+                }
+            } else {
+                inputs.push((cell.clone(), port.clone(), bits));
+            }
+        }
+    }
+    for (cell, port, bits) in inputs {
+        if let Some(net) = top_input_bits.get(&bits) {
+            out.from_top_input.push((cell, port, net.clone()));
+        } else if let Some(net) = output_bits.get(&bits) {
+            out.from_instance_output.push((cell, port, net.clone()));
+        } else {
+            out.driven_by_top.push((cell, port));
+        }
+    }
+    out.top_inputs.sort();
+    out.instance_outputs.sort();
+    out.from_top_input.sort();
+    out.from_instance_output.sort();
+    out.driven_by_top.sort();
+    out
 }
 
 /// Parse the yosys `write_json` output and extract any modules with the
@@ -7155,9 +7528,12 @@ endmodule
             ..Default::default()
         };
 
-        let (outputs, connectivity, _directions) =
-            translate_sv_per_module_with_connectivity(&top, &opts, &yopts)
-                .expect("per-module + connectivity");
+        let ConnectedLift {
+            outputs,
+            connectivity,
+            ..
+        } = translate_sv_per_module_with_connectivity(&top, &opts, &yopts)
+            .expect("per-module + connectivity");
 
         // Per-module BTOR2 still produced (one AdapterOutput per type).
         let types: std::collections::BTreeSet<&str> =
@@ -7276,7 +7652,13 @@ endmodule
             Path::new("hier.json"),
             &[],
         );
-        for script in [per_module, flattened] {
+        let shell = build_top_shell_script(
+            &[PathBuf::from("foo.sv")],
+            "top",
+            Path::new("out.btor"),
+            &[],
+        );
+        for script in [per_module, flattened, shell] {
             assert!(!script.contains("setundef -zero"), "{script}");
             assert!(!script.contains("setundef -anyconst"), "{script}");
             let mark = script
@@ -7289,6 +7671,212 @@ endmodule
             let write = script.find("write_btor").expect("the backend");
             assert!(mark < pass && pass < name && name < write, "{script}");
         }
+    }
+
+    // ----- mununu#1249: the top shell (yosys-free) -----------------------
+
+    /// The snapshot yosys 0.68+120 writes for the issue's design (measured 2026-12-09 in
+    /// `mununu-sva`), with one more instance, `u_d`, reading `a` directly, and a `$scopeinfo`
+    /// cell: the top's ports `clk`, `rst`, `go`; a `$logic_not`, an `$and` and the register `o`
+    /// (`$aldff`) of its own; `u_a` reading `go`, `u_b` tied to the constant `0`, `u_c` reading
+    /// `o`.
+    const X1249_TOP_SNAPSHOT: &str = r#"{"modules":{
+        "top":{"attributes":{"top":"00000000000000000000000000000001"},
+          "ports":{"clk":{"direction":"input","bits":[2]},"rst":{"direction":"input","bits":[3]},"go":{"direction":"input","bits":[4]}},
+          "cells":{
+            "$1":{"type":"$logic_not","port_directions":{"A":"input","Y":"output"},"connections":{"A":[3],"Y":[5]}},
+            "$2":{"type":"$and","port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[6],"B":[7],"Y":[8]}},
+            "$driver$o":{"type":"$aldff","port_directions":{"AD":"input","ALOAD":"input","CLK":"input","D":"input","Q":"output"},"connections":{"AD":["1"],"ALOAD":[3],"CLK":[2],"D":[8],"Q":[6]}},
+            "$scope":{"type":"$scopeinfo","connections":{}},
+            "u_a":{"type":"child$top.u_a","port_directions":{"clk":"input","d":"input","q":"output","rst":"input"},"connections":{"clk":[2],"d":[4],"q":[7],"rst":[3]}},
+            "u_b":{"type":"child$top.u_b","port_directions":{"clk":"input","d":"input","q":"output","rst":"input"},"connections":{"clk":[2],"d":["0"],"q":[9],"rst":[3]}},
+            "u_c":{"type":"child$top.u_c","port_directions":{"clk":"input","d":"input","rst":"input"},"connections":{"clk":[2],"d":[6],"rst":[3]}},
+            "u_d":{"type":"child$top.u_d","connections":{"clk":[2],"d":[7],"rst":[3]}}},
+          "netnames":{"a":{"bits":[7]},"b":{"bits":[9]},"clk":{"bits":[2]},"go":{"bits":[4]},"o":{"bits":[6]},"rst":{"bits":[3]}}},
+        "child$top.u_a":{"attributes":{},"ports":{"clk":{"direction":"input","bits":[2]},"rst":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]}},"cells":{}},
+        "child$top.u_b":{"attributes":{},"ports":{"clk":{"direction":"input","bits":[2]},"rst":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]}},"cells":{}},
+        "child$top.u_c":{"attributes":{},"ports":{"clk":{"direction":"input","bits":[2]},"rst":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]}},"cells":{}},
+        "child$top.u_d":{"attributes":{},"ports":{"clk":{"direction":"input","bits":[2]},"rst":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]}},"cells":{}}}}"#;
+
+    /// mununu#1249 — the seam between the top's netlist and the composition: each instance
+    /// input is read from a port of the top, from another instance, or from the top's own logic
+    /// (a cell's output, a register, a constant); the top's own cells are seen; a `$scopeinfo`
+    /// cell is not one of them; and a direction missing from the cell comes from the module.
+    #[test]
+    fn x1249_the_top_netlist_says_what_feeds_each_instance_input() {
+        let s = |x: &str| x.to_string();
+        let top = classify_top_connections(X1249_TOP_SNAPSHOT, Some("top"));
+        assert_eq!(
+            top.top_inputs,
+            vec![
+                (s("clk"), s("clk")),
+                (s("go"), s("go")),
+                (s("rst"), s("rst"))
+            ]
+        );
+        assert_eq!(
+            top.instance_outputs,
+            vec![(s("u_a"), s("q"), s("a")), (s("u_b"), s("q"), s("b"))],
+            "an output left unconnected (`u_c.q`) drives no net"
+        );
+        assert_eq!(
+            top.from_top_input,
+            vec![
+                (s("u_a"), s("clk"), s("clk")),
+                (s("u_a"), s("d"), s("go")),
+                (s("u_a"), s("rst"), s("rst")),
+                (s("u_b"), s("clk"), s("clk")),
+                (s("u_b"), s("rst"), s("rst")),
+                (s("u_c"), s("clk"), s("clk")),
+                (s("u_c"), s("rst"), s("rst")),
+                (s("u_d"), s("clk"), s("clk")),
+                (s("u_d"), s("rst"), s("rst")),
+            ]
+        );
+        assert_eq!(
+            top.from_instance_output,
+            vec![(s("u_d"), s("d"), s("a"))],
+            "the direction of `u_d.d` comes from its module, the cell has none"
+        );
+        // The constant (`u_b.d`) and the register of the top (`u_c.d`, the named net `o`) are
+        // both the top's own: named or not, the shell drives them.
+        assert_eq!(
+            top.driven_by_top,
+            vec![(s("u_b"), s("d")), (s("u_c"), s("d"))]
+        );
+        assert_eq!(top.driven_everted_ports(), vec!["u_b__d", "u_c__d"]);
+        assert!(top.top_has_cells && top.needs_shell());
+        // The auto-top is the marked module.
+        assert_eq!(classify_top_connections(X1249_TOP_SNAPSHOT, None), top);
+
+        // A top of instances and wires alone needs no shell; a `$scopeinfo` cell changes nothing.
+        let wires = r#"{"modules":{
+            "t":{"attributes":{"top":"1"},"ports":{"go":{"direction":"input","bits":[2]}},
+              "cells":{"$s":{"type":"$scopeinfo","connections":{}},
+                       "u_a":{"type":"c$t.u_a","connections":{"d":[2],"q":[3]}},
+                       "u_b":{"type":"c$t.u_b","connections":{"d":[3]}}},
+              "netnames":{"go":{"bits":[2]},"a":{"bits":[3]}}},
+            "c$t.u_a":{"attributes":{},"ports":{"d":{"direction":"input","bits":[2]},"q":{"direction":"output","bits":[3]}},"cells":{}},
+            "c$t.u_b":{"attributes":{},"ports":{"d":{"direction":"input","bits":[2]},"q":{"direction":"output","bits":[3]}},"cells":{}}}}"#;
+        let top = classify_top_connections(wires, None);
+        assert!(!top.top_has_cells && !top.needs_shell(), "{top:?}");
+        assert!(top.driven_by_top.is_empty(), "{top:?}");
+        assert_eq!(top.from_instance_output, vec![(s("u_b"), s("d"), s("a"))]);
+        // Not a netlist: nothing, like the connectivity reader.
+        assert_eq!(
+            classify_top_connections("{", None),
+            TopConnections::default()
+        );
+        assert_eq!(
+            classify_top_connections(r#"{"modules":{}}"#, Some("top")),
+            TopConnections::default()
+        );
+    }
+
+    /// mununu#1249 — the shell's script: the read of the discovery pass, the top, `proc`, and
+    /// `expose -evert` with the composition's separator before the tail every lift shares.
+    #[test]
+    fn x1249_the_shell_script_everts_the_instances_of_the_top() {
+        use std::path::PathBuf;
+        let sources = [PathBuf::from("work.sv")];
+        let params = [("W".to_string(), "4".to_string())];
+        let script =
+            build_top_shell_script(&sources, "top", Path::new("instance-shell.btor2"), &params);
+        let read = keep_hierarchy_read(&sources, Some("top"), &params);
+        assert!(
+            script.starts_with(&format!("{read}; hierarchy -check -top top; proc; ")),
+            "{script}"
+        );
+        let at = |needle: &str| {
+            script
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is in the script: {script}"))
+        };
+        assert!(
+            at("proc; ") < at(&format!("expose -evert -sep {SHELL_PORT_SEPARATOR} top; "))
+                && at("expose -evert") < at("async2sync; ")
+                && at("dffunmap; ") < at(READ_X_AS_FREE)
+                && at(READ_X_AS_FREE) < at("write_btor instance-shell.btor2"),
+            "{script}"
+        );
+        assert!(
+            script.ends_with("write_btor instance-shell.btor2"),
+            "{script}"
+        );
+        assert_eq!(everted_port_name("u_b", "d"), "u_b__d");
+    }
+
+    /// mununu#1249 — a top whose own logic feeds more instance inputs than one component is
+    /// split over is refused before yosys runs (the yosys given here does not exist), naming the
+    /// inputs, the cap and the flattened lift; a top with nothing of its own lifts no shell.
+    #[test]
+    fn x1249_a_top_that_feeds_more_inputs_than_the_cap_is_refused_before_yosys_runs() {
+        use super::super::btor2::bit_blast::COMB_SPLIT_CAP;
+        use std::path::PathBuf;
+        let no_yosys = Path::new("/nonexistent/yosys");
+        let staging = std::env::temp_dir();
+        let sources = [PathBuf::from("work.sv")];
+        let directions = PortDirectionsPerModule::new();
+        let lift = |connections: &TopConnections| {
+            lift_top_shell(
+                no_yosys,
+                None,
+                &staging,
+                &sources,
+                Some("top"),
+                &[],
+                &AdapterOptions::default(),
+                &directions,
+                connections,
+            )
+        };
+        let mut many = TopConnections::default();
+        for i in 0..=COMB_SPLIT_CAP {
+            many.driven_by_top.push((format!("u_{i}"), "d".to_string()));
+        }
+        let err = lift(&many).err().expect("refused");
+        assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
+        for part in [
+            &format!("feeds {} instance inputs", COMB_SPLIT_CAP + 1),
+            "u_0.d",
+            &format!("u_{COMB_SPLIT_CAP}.d"),
+            &format!("at most {COMB_SPLIT_CAP}"),
+            "a limit of the technique",
+            "`multi_module = false`",
+        ] {
+            assert!(err.message.contains(part), "`{part}` in: {}", err.message);
+        }
+        // At the cap, yosys would run: the refusal is not what stops it.
+        many.driven_by_top.pop();
+        let err = lift(&many).err().expect("the yosys given does not exist");
+        assert!(
+            !err.message.contains("a limit of the technique"),
+            "{}",
+            err.message
+        );
+        // Nothing of its own: no shell, no yosys.
+        assert!(
+            lift(&TopConnections::default())
+                .expect("no shell")
+                .is_none()
+        );
+        // Logic of its own and no top to lift it from: a mununu defect, not a run.
+        let mut cells = TopConnections::default();
+        cells.top_has_cells = true;
+        let err = lift_top_shell(
+            no_yosys,
+            None,
+            &staging,
+            &sources,
+            None,
+            &[],
+            &AdapterOptions::default(),
+            &directions,
+            &cells,
+        )
+        .err()
+        .expect("refused");
+        assert!(err.message.contains("a mununu defect"), "{}", err.message);
     }
 
     // ----- Lift-input validation (yosys-free) --------------------------

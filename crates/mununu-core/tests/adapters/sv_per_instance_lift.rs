@@ -615,7 +615,7 @@ fn verdict_rows() -> Vec<(&'static str, String, Vec<Signal>)> {
 
 /// A project with one source and, per signal, the two properties: the signal can rise, and
 /// the signal never rises.
-fn project(source: &str, signals: &[&str]) -> String {
+pub(crate) fn project(source: &str, signals: &[&str]) -> String {
     let mut manifest = format!(
         r#"
 [project]
@@ -654,7 +654,7 @@ over = "Circuit"
 
 /// Per signal, `(can rise, never rises)` as the verify framework answers on the project in
 /// `dir`.
-fn verdicts(manifest: &str, dir: &std::path::Path, signals: usize) -> Vec<(bool, bool)> {
+pub(crate) fn verdicts(manifest: &str, dir: &std::path::Path, signals: usize) -> Vec<(bool, bool)> {
     let config = VerifyConfig::from_toml(manifest).expect("the manifest parses");
     let report =
         verify_project(&config, dir).unwrap_or_else(|err| panic!("no report: {err:?}\n{manifest}"));

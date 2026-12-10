@@ -3817,7 +3817,6 @@ fn enumerate_and_blast(
         }
     }
     // Cap the split factor at 2^COMB_SPLIT_CAP variants per register-state.
-    const COMB_SPLIT_CAP: usize = 8;
     if comb_nids.len() > COMB_SPLIT_CAP {
         warnings.push(AdapterWarning {
             kind: WarningKind::ApproximateTranslation,
@@ -5205,6 +5204,13 @@ fn combinational_signal_nids(
     }
     out
 }
+
+/// The most property-referenced or surfaced combinational signals one model is split over: each
+/// one adds a bit to every register-state's variants (`2^n` of them). Past it the split is
+/// truncated with a warning; the per-module composition refuses to build the top's component
+/// past it instead (mununu#1249), since a truncated driver would feed an instance a value the
+/// top does not give it.
+pub(crate) const COMB_SPLIT_CAP: usize = 8;
 
 /// R-MM-4b — Resolve the BTOR2 value-node NID for each requested OUTPUT
 /// PORT name. An output port carries its name on a `Node::Output` line

@@ -1,10 +1,12 @@
 # Consumer briefing: `multi_module = true` on an `sv-yosys` source is refused until its two defects are fixed (2026-11)
 
-> Source of truth: [`VerifyConfig::validate`](../../crates/mununu-core/src/verify/config.rs#L868) and [`asks_for_per_module_composition`](../../crates/mununu-core/src/verify/config.rs#L703) — surface: CLI+API — `mununu verify`, `mununu verify --print-alphabet`, `POST /api/v1/verify`
+> Source of truth: [`asks_for_per_module_composition`](../../crates/mununu-core/src/verify/config.rs#L682) (the option's reader) and [`dispatch_sv_yosys`](../../crates/mununu-core/src/verify/orchestrator.rs#L1069) (where it now runs) — surface: CLI+API — `mununu verify`, `mununu verify --print-alphabet`, `POST /api/v1/verify`. The refusal this page describes is retired; see the 2026-12 note below.
 
 **Audience:** anyone whose `verify.toml` (or the `config` of a `POST /api/v1/verify` request) has an `sv-yosys` source with `[sources.options] multi_module = true`.
 
 > **Later (2026-11).** The first of the two defects below, mununu#1248, is fixed ([briefing](2026-11-per-instance-lift.md)). The option stays refused for the second, mununu#1249, and the refusal's text now names only that one; the text quoted below is the one this change printed.
+
+> **Later (2026-12).** mununu#1249 is fixed too ([briefing](2026-12-composition-models-the-top.md)): the refusal is retired, `multi_module = true` runs again, and the tests named below under **Tests** were replaced by the ones that briefing names. This page is history.
 
 ## TL;DR
 

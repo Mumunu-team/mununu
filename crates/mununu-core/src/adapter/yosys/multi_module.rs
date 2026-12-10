@@ -23,10 +23,19 @@
 //!   input. The clock-step fallback `step` is kept verbatim — modules with
 //!   no free inputs all step together on the clock.
 //!
+//! - The **top shell** (mununu#1249): the top module's own logic — a gate, a
+//!   register or a constant between the ports of the top and the ports of its
+//!   instances — is one more component, the top lifted with its instances
+//!   everted ([`super::build_top_shell_script`]). An instance input the top's
+//!   own logic feeds meets the shell on a net named after the everted port
+//!   (`u_b__d`, [`super::everted_port_name`]): the instance reads it, the shell
+//!   drives it. The shell's own labels and signals keep the top's names
+//!   ([`ComponentNaming::Top`]), as the flattened lift names them.
+//!
 //! Modality (may/must), structured valuations, and 3-valued predicates are
 //! preserved (the composed property reads them).
 
-use super::YosysOptions;
+use super::{ConnectedLift, YosysOptions, everted_port_name};
 use crate::adapter::{AdapterError, AdapterErrorKind, AdapterOptions};
 use crate::clts::{Clts, CltsResult, DefaultLabelIdx, DefaultStateIdx, LabelId, StateId};
 use crate::composition::{CompositionOptions, CompositionSemantics, compose};
@@ -55,6 +64,41 @@ pub fn prepare_instance_for_composition(
     reader_ports: &HashMap<String, String>,
     driver_ports: &HashMap<String, String>,
     instance: &str,
+) -> CltsResult<Clts<DefaultStateIdx, DefaultLabelIdx>> {
+    prepare_component_for_composition(
+        clts,
+        reader_ports,
+        driver_ports,
+        ComponentNaming::Instance(instance),
+    )
+}
+
+/// How a component's own names — its free labels, its signals' valuations and predicates — are
+/// told apart in the product (mununu#1249).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComponentNaming<'a> {
+    /// An instance: `<instance>__` before each, so two instances of one module do not collide.
+    Instance(&'a str),
+    /// The top shell: the top's own names stay as they are, the way the flattened lift of the
+    /// same design names them (`o`, not `top__o`).
+    Top,
+}
+
+impl ComponentNaming<'_> {
+    fn qualify(self, name: &str) -> String {
+        match self {
+            ComponentNaming::Instance(instance) => format!("{instance}__{name}"),
+            ComponentNaming::Top => name.to_string(),
+        }
+    }
+}
+
+/// [`prepare_instance_for_composition`] for any component — an instance, or the top shell.
+pub fn prepare_component_for_composition(
+    clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+    reader_ports: &HashMap<String, String>,
+    driver_ports: &HashMap<String, String>,
+    naming: ComponentNaming<'_>,
 ) -> CltsResult<Clts<DefaultStateIdx, DefaultLabelIdx>> {
     let mut builder = Clts::builder();
 
@@ -101,7 +145,7 @@ pub fn prepare_instance_for_composition(
                 };
                 let renamed: Vec<String> = payload
                     .iter()
-                    .map(|sym| rewrite_label_symbol(sym, reader_ports, instance))
+                    .map(|sym| rewrite_label_symbol(sym, reader_ports, naming))
                     .collect();
                 let new_label_id = builder
                     .labels()
@@ -152,7 +196,7 @@ pub fn prepare_instance_for_composition(
         {
             let mut qualified: std::collections::BTreeMap<String, String> = valuation
                 .iter()
-                .map(|(k, v)| (format!("{instance}__{k}"), normalize_signal_value(v)))
+                .map(|(k, v)| (naming.qualify(k), normalize_signal_value(v)))
                 .collect();
             for (port, net) in driver_ports {
                 if let Some(v) = valuation.get(port) {
@@ -172,20 +216,20 @@ pub fn prepare_instance_for_composition(
         .collect::<Vec<_>>()
     {
         if let Some(&new_id) = state_mapping.get(&state) {
-            builder.with_3valued_predicate(new_id, format!("{instance}__{predicate}"), verdict);
+            builder.with_3valued_predicate(new_id, naming.qualify(&predicate), verdict);
         }
     }
 
     builder.build()
 }
 
-/// Rewrite one label symbol for [`prepare_instance_for_composition`]:
+/// Rewrite one label symbol for [`prepare_component_for_composition`]:
 /// a reader port's `<port>_<v>` → `<net>_<v>`; the `step` clock label is
-/// kept; anything else is instance-namespaced.
+/// kept; anything else is the component's own ([`ComponentNaming::qualify`]).
 fn rewrite_label_symbol(
     symbol: &str,
     reader_ports: &HashMap<String, String>,
-    instance: &str,
+    naming: ComponentNaming<'_>,
 ) -> String {
     if symbol == STEP_LABEL {
         return STEP_LABEL.to_string();
@@ -193,7 +237,7 @@ fn rewrite_label_symbol(
     if let Some(net_symbol) = relabel_reader_symbol(symbol, reader_ports) {
         return net_symbol;
     }
-    format!("{instance}__{symbol}")
+    naming.qualify(symbol)
 }
 
 /// If `symbol` is `<port>_<suffix>` for some reader `port` (longest match
@@ -264,6 +308,12 @@ pub struct MultiModuleComposition {
     pub composed: Clts<DefaultStateIdx, DefaultLabelIdx>,
     /// Instance names folded into the product, in fold order.
     pub instances: Vec<String>,
+    /// Whether the top module's own logic is in the product, as the top shell (mununu#1249).
+    pub top_shell: bool,
+    /// What the composition did with the top's netlist, for the report: which instance inputs
+    /// the top's own logic drives, which read the design's inputs or another instance directly,
+    /// and any instance left out.
+    pub notes: Vec<String>,
 }
 
 /// R-MM-4d — Compose a multi-module SystemVerilog design into one KMTS.
@@ -287,8 +337,13 @@ pub fn compose_sv_multi_module(
     options: &AdapterOptions,
     yopts: &YosysOptions,
 ) -> Result<MultiModuleComposition, AdapterError> {
-    let (outputs, connectivity, directions) =
-        super::translate_sv_per_module_with_connectivity(content, options, yopts)?;
+    let ConnectedLift {
+        outputs,
+        connectivity,
+        directions,
+        top_connections,
+        shell,
+    } = super::translate_sv_per_module_with_connectivity(content, options, yopts)?;
     if connectivity.is_empty() {
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
@@ -298,6 +353,7 @@ pub fn compose_sv_multi_module(
             location: None,
         });
     }
+    let mut notes: Vec<String> = Vec::new();
 
     // Realise each per-module model's CTXDSL into a Clts once, and find it by the module of
     // every instance it is the elaboration of (mununu#1248: an instance names its own module,
@@ -320,19 +376,83 @@ pub fn compose_sv_multi_module(
         realised.push(clts);
     }
 
-    // Rewrite each instance for composition (relabel readers + driver labels).
+    // mununu#1249 — the instance inputs the top's own logic feeds: each meets the shell on the
+    // net its everted port names, whatever the top's netlist calls it (a register's named net,
+    // an unnamed cell output, a constant).
+    let mut driven_net: HashMap<(&str, &str), String> = HashMap::new();
+    for (instance, port) in &top_connections.driven_by_top {
+        driven_net.insert(
+            (instance.as_str(), port.as_str()),
+            everted_port_name(instance, port),
+        );
+    }
+
     let mut prepared: Vec<(String, Clts<DefaultStateIdx, DefaultLabelIdx>)> = Vec::new();
+
+    // The top shell first: the top's own logic, when it has any.
+    let top_shell = match shell {
+        Some(shell) => {
+            let shell_clts = realize_module_clts(&shell.ctxdsl).map_err(|e| AdapterError {
+                kind: AdapterErrorKind::ParseError,
+                message: format!("adapter/yosys multi-module: realising the top shell failed: {e}"),
+                location: None,
+            })?;
+            // Readers: the top's own inputs keep their names (they meet the instances that read
+            // them directly), and each everted instance output reads the net that instance drives.
+            let mut readers: HashMap<String, String> = HashMap::new();
+            for (port, net) in &top_connections.top_inputs {
+                readers.insert(port.clone(), net.clone());
+            }
+            for (instance, port, net) in &top_connections.instance_outputs {
+                readers.insert(everted_port_name(instance, port), net.clone());
+            }
+            // Drivers: the everted inputs of the instances the top's logic feeds, surfaced by the
+            // shell's lift under the same names.
+            let drivers: HashMap<String, String> = driven_net
+                .values()
+                .map(|net| (net.clone(), net.clone()))
+                .collect();
+            let prepared_shell = prepare_component_for_composition(
+                &shell_clts,
+                &readers,
+                &drivers,
+                ComponentNaming::Top,
+            )
+            .map_err(|e| AdapterError {
+                kind: AdapterErrorKind::ParseError,
+                message: format!("adapter/yosys multi-module: preparing the top shell failed: {e}"),
+                location: None,
+            })?;
+            prepared.push((TOP_SHELL_COMPONENT.to_string(), prepared_shell));
+            true
+        }
+        None => false,
+    };
+    notes.push(top_logic_note(&top_connections, top_shell));
+    if let Some(note) = direct_reads_note(&top_connections) {
+        notes.push(note);
+    }
+
+    // Rewrite each instance for composition (relabel readers + driver labels).
+    let mut instances: Vec<String> = Vec::new();
     for inst in &connectivity {
         let Some(base) = model_of_instance_module
             .get(inst.module_type.as_str())
             .map(|&model| &realised[model])
         else {
-            // SOUNDNESS: an instance with no model (a black box, a module the lift did not
-            // take) is left out of the product, so its outputs are free wherever a lifted
-            // instance reads them: an OVER-approximation, sound for a HOLDS of a universal
-            // property and for nothing else, and nothing in the report says so. Unreachable
-            // from `verify` while `multi_module = true` is refused (mununu#1273, until
-            // mununu#1249); the fix of #1249 reports the instances left out.
+            // SOUNDNESS: an instance with no model (a module the lift did not take) is left out
+            // of the product, so its outputs are free wherever a lifted instance reads them: an
+            // OVER-approximation, sound for a HOLDS of a universal property and for nothing
+            // else. The per-module lift refuses a module with no body before this point
+            // (mununu#1215); should another reason leave an instance without a model, the
+            // report says which (mununu#1249).
+            notes.push(format!(
+                "multi-module: instance `{}` (module `{}`) has no model and is left out of the \
+                 composition: its outputs are free values where an instance reads them, so the \
+                 model has more behaviour than the design (a HOLDS of a safety property \
+                 transfers; nothing else does)",
+                inst.instance, inst.module_type
+            ));
             continue;
         };
         let dirs = directions.get(&inst.module_type);
@@ -349,6 +469,12 @@ pub fn compose_sv_multi_module(
                 }
             }
         }
+        // mununu#1249 — an input the top's own logic feeds reads the shell's net, named or not.
+        for ((instance, port), net) in &driven_net {
+            if *instance == inst.instance {
+                readers.insert((*port).to_string(), net.clone());
+            }
+        }
         let inst_clts = prepare_instance_for_composition(base, &readers, &drivers, &inst.instance)
             .map_err(|e| AdapterError {
                 kind: AdapterErrorKind::ParseError,
@@ -359,8 +485,9 @@ pub fn compose_sv_multi_module(
                 location: None,
             })?;
         prepared.push((inst.instance.clone(), inst_clts));
+        instances.push(inst.instance.clone());
     }
-    if prepared.is_empty() {
+    if instances.is_empty() {
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
             message: "adapter/yosys multi-module: no liftable instances to compose".into(),
@@ -368,25 +495,88 @@ pub fn compose_sv_multi_module(
         });
     }
 
-    // Synchronous fold-compose: each clock step advances every instance;
+    // Synchronous fold-compose: each clock step advances every component;
     // shared nets rendezvous on `<net>_<v>`, free inputs ride in the union.
     let comp_opts = CompositionOptions::new(CompositionSemantics::Synchronous);
     let mut iter = prepared.into_iter();
-    let (first, mut acc) = iter.next().expect("prepared is non-empty");
-    let mut instances = vec![first];
+    let (_, mut acc) = iter.next().expect("prepared is non-empty");
     for (name, next) in iter {
         acc = compose(&acc, &next, &comp_opts).map_err(|e| AdapterError {
             kind: AdapterErrorKind::ParseError,
             message: format!("adapter/yosys multi-module: composing '{name}' failed: {e}"),
             location: None,
         })?;
-        instances.push(name);
     }
 
     Ok(MultiModuleComposition {
         composed: acc,
         instances,
+        top_shell,
+        notes,
     })
+}
+
+/// The name the top shell is composed under (an error names the component it was composing).
+const TOP_SHELL_COMPONENT: &str = "the top module's own logic";
+
+/// `instance.port` for a report.
+fn instance_port(instance: &str, port: &str) -> String {
+    format!("{instance}.{port}")
+}
+
+/// mununu#1249 — the note that says what the model holds of the top module itself.
+fn top_logic_note(top: &super::TopConnections, top_shell: bool) -> String {
+    if !top_shell {
+        return "multi-module: the top module holds only instances and the wires between them; \
+                the model is their composition"
+            .to_string();
+    }
+    let driven: Vec<String> = top
+        .driven_by_top
+        .iter()
+        .map(|(instance, port)| instance_port(instance, port))
+        .collect();
+    if driven.is_empty() {
+        "multi-module: the top module's own logic is in the model as a component of its own; it \
+         feeds no instance input"
+            .to_string()
+    } else {
+        format!(
+            "multi-module: the top module's own logic is in the model as a component of its own; \
+             it drives {}",
+            driven.join(", ")
+        )
+    }
+}
+
+/// mununu#1249 — the note that says which instance inputs read the design's inputs or another
+/// instance directly, without the top's logic between; `None` when there is none to name.
+fn direct_reads_note(top: &super::TopConnections) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if !top.from_top_input.is_empty() {
+        let reads: Vec<String> = top
+            .from_top_input
+            .iter()
+            .map(|(instance, port, net)| format!("{} ({net})", instance_port(instance, port)))
+            .collect();
+        parts.push(format!("from the design's inputs: {}", reads.join(", ")));
+    }
+    if !top.from_instance_output.is_empty() {
+        let reads: Vec<String> = top
+            .from_instance_output
+            .iter()
+            .map(|(instance, port, net)| format!("{} ({net})", instance_port(instance, port)))
+            .collect();
+        parts.push(format!("from another instance: {}", reads.join(", ")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "multi-module: instance inputs read directly — {}",
+            parts.join("; ")
+        ))
+    }
 }
 
 /// Realise one per-module CTXDSL (with inline valuations) into its `Clts`.
@@ -910,5 +1100,156 @@ mod tests {
             has_qualified,
             "instance-qualified valuations survive the round-trip"
         );
+    }
+
+    /// mununu#1249 — a shell for the test: two states, `o = 0` driving `u_b__d = F` and
+    /// `o = 1` driving `u_b__d = T`; `go` takes it from the first to the second; it reads `u_a`'s
+    /// output as the everted input `u_a__q`.
+    fn shell() -> Clts<DefaultStateIdx, DefaultLabelIdx> {
+        let mut b = Clts::builder();
+        let s0 = b.state_with_name("s0".into()).unwrap();
+        let s1 = b.state_with_name("s1".into()).unwrap();
+        b.initial_state_id(s0);
+        let go0 = b.labels().intern(["go_0"]).unwrap();
+        let go1 = b.labels().intern(["go_1"]).unwrap();
+        let a1 = b.labels().intern(["u_a__q_1"]).unwrap();
+        b.transition_ids(s0, &[go0, a1], s0);
+        b.transition_ids(s0, &[go1, a1], s1);
+        b.transition_ids(s1, &[go0, a1], s1);
+        b.transition_ids(s1, &[go1, a1], s1);
+        let val = |o: &str, d: &str| {
+            std::collections::BTreeMap::from([
+                ("o".to_string(), o.to_string()),
+                ("u_b__d".to_string(), d.to_string()),
+            ])
+        };
+        b.with_valuation_for_state(s0, val("0", "F"));
+        b.with_valuation_for_state(s1, val("1", "T"));
+        b.build().unwrap()
+    }
+
+    /// The shell's reader and driver maps for [`shell`].
+    fn shell_maps() -> (HashMap<String, String>, HashMap<String, String>) {
+        let readers = HashMap::from([
+            ("go".to_string(), "go".to_string()),
+            ("u_a__q".to_string(), "a".to_string()),
+        ]);
+        let drivers = HashMap::from([("u_b__d".to_string(), "u_b__d".to_string())]);
+        (readers, drivers)
+    }
+
+    /// mununu#1249 — the shell's own names stay bare (no `top__`), its read of an instance output
+    /// becomes the net's label, the top's input keeps its name, and each state's driven output
+    /// is a label on every step out of it.
+    #[test]
+    fn x1249_the_top_shell_keeps_the_top_s_names_and_drives_the_everted_ports() {
+        let (readers, drivers) = shell_maps();
+        let out =
+            prepare_component_for_composition(&shell(), &readers, &drivers, ComponentNaming::Top)
+                .unwrap();
+        let alpha = alphabet(&out);
+        for label in ["go_0", "go_1", "a_1", "u_b__d_0", "u_b__d_1"] {
+            assert!(alpha.contains(&label.to_string()), "{label} in {alpha:?}");
+        }
+        assert!(
+            alpha
+                .iter()
+                .all(|l| !l.contains("top__") && !l.starts_with("u_a__q")),
+            "{alpha:?}"
+        );
+        let s0 = out.states().next().unwrap();
+        let valuation = out.state_valuation(s0).expect("a valuation");
+        assert_eq!(
+            valuation.get("o").map(String::as_str),
+            Some("0"),
+            "{valuation:?}"
+        );
+        assert_eq!(
+            valuation.get("u_b__d").map(String::as_str),
+            Some("0"),
+            "the driven output, numeric: {valuation:?}"
+        );
+        assert!(
+            !valuation.keys().any(|k| k.starts_with("top__")),
+            "{valuation:?}"
+        );
+        // The same component as an instance carries the prefix.
+        let as_instance =
+            prepare_instance_for_composition(&shell(), &readers, &drivers, "u_t").unwrap();
+        let s0 = as_instance.states().next().unwrap();
+        assert!(
+            as_instance
+                .state_valuation(s0)
+                .unwrap()
+                .contains_key("u_t__o")
+        );
+    }
+
+    /// mununu#1249 — an instance input the top's logic feeds meets the shell on the everted net:
+    /// `u_b` reads `d` as `u_b__d`, so the product takes `u_b` to 1 only after the shell's `o`
+    /// is 1. Three product states, not the four a free `d` would give.
+    #[test]
+    fn x1249_a_shell_driven_input_meets_the_instance_on_the_everted_net() {
+        let (readers, drivers) = shell_maps();
+        let shell =
+            prepare_component_for_composition(&shell(), &readers, &drivers, ComponentNaming::Top)
+                .unwrap();
+        let mut b = Clts::builder();
+        let t0 = b.state_with_name("t0".into()).unwrap();
+        let t1 = b.state_with_name("t1".into()).unwrap();
+        b.initial_state_id(t0);
+        let d0 = b.labels().intern(["d_0"]).unwrap();
+        let d1 = b.labels().intern(["d_1"]).unwrap();
+        // An input of the design is uncontrollable, as the lift marks it; the shell's
+        // driver label on the other side is the controllable one.
+        b.set_label_controllability(d0, LabelControllability::Uncontrollable);
+        b.set_label_controllability(d1, LabelControllability::Uncontrollable);
+        b.transition_ids(t0, &[d0], t0);
+        b.transition_ids(t0, &[d1], t1);
+        b.transition_ids(t1, &[d0], t0);
+        b.transition_ids(t1, &[d1], t1);
+        let u_b = b.build().unwrap();
+        let u_b_readers = HashMap::from([("d".to_string(), "u_b__d".to_string())]);
+        let u_b =
+            prepare_instance_for_composition(&u_b, &u_b_readers, &HashMap::new(), "u_b").unwrap();
+        let product = compose(
+            &shell,
+            &u_b,
+            &CompositionOptions::new(CompositionSemantics::Synchronous),
+        )
+        .unwrap();
+        assert_eq!(product.states().count(), 3, "{:?}", product.alphabet());
+        // The control: an instance `u_x` whose `d` the shell does not feed (its free label is
+        // `u_x__d_<v>`, no net of the shell's), every pair is reachable.
+        let free = prepare_instance_for_composition(
+            &{
+                let mut b = Clts::builder();
+                let t0 = b.state_with_name("t0".into()).unwrap();
+                let t1 = b.state_with_name("t1".into()).unwrap();
+                b.initial_state_id(t0);
+                let d0 = b.labels().intern(["d_0"]).unwrap();
+                let d1 = b.labels().intern(["d_1"]).unwrap();
+                // An input of the design is uncontrollable, as the lift marks it; the shell's
+                // driver label on the other side is the controllable one.
+                b.set_label_controllability(d0, LabelControllability::Uncontrollable);
+                b.set_label_controllability(d1, LabelControllability::Uncontrollable);
+                b.transition_ids(t0, &[d0], t0);
+                b.transition_ids(t0, &[d1], t1);
+                b.transition_ids(t1, &[d0], t0);
+                b.transition_ids(t1, &[d1], t1);
+                b.build().unwrap()
+            },
+            &HashMap::new(),
+            &HashMap::new(),
+            "u_x",
+        )
+        .unwrap();
+        let product = compose(
+            &shell,
+            &free,
+            &CompositionOptions::new(CompositionSemantics::Synchronous),
+        )
+        .unwrap();
+        assert_eq!(product.states().count(), 4);
     }
 }

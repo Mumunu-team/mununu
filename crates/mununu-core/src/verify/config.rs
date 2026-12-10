@@ -161,8 +161,8 @@ pub struct SourceSection {
     /// `"c-codesign"` (firmware C via `codesign::c_extract_llvm`),
     /// `"sv-yosys"` / `"yosys"` (SystemVerilog via sv2v→Yosys→BTOR2 —
     /// the sole SV route since S.2b; `multi_module = true` asks for the
-    /// per-module composition, which is refused until mununu#1249 is
-    /// fixed), `"ctxdsl"` (raw
+    /// per-module composition: each instance as the design elaborates it,
+    /// the top's own logic as the top shell), `"ctxdsl"` (raw
     /// hand-authored automaton), `"xstate"`, `"crewai"` (CrewAI
     /// agentic JSON), `"langgraph"` (LangGraph StateGraph JSON),
     /// `"microcode"` (restricted JSON microcode form — plan Part 5.5),
@@ -424,18 +424,6 @@ pub enum ConfigIssue {
         key: String,
         hint: &'static str,
     },
-    /// `[[sources]]` entry sets an `options` value the tool refuses until a defect behind it is
-    /// fixed: the run would go through, and its verdicts would be about a model that is not
-    /// the design's. `multi_module = true` on an `sv-yosys` source (mununu#1249).
-    SourceOptionRefused {
-        source_id: String,
-        /// The option as the project file writes it, value included.
-        option: &'static str,
-        /// What the run would get wrong, and whose defect it is.
-        why: &'static str,
-        /// What the project file can say instead.
-        instead: &'static str,
-    },
     /// `[[sources]]` entry had `count = 0` — meaningless. Use `count
     /// = 1` (or omit the field) for a single instance, `>= 2` for
     /// parameterised expansion.
@@ -543,15 +531,6 @@ impl fmt::Display for ConfigIssue {
             } => write!(
                 f,
                 "[[sources]] `{source_id}`: options.{key} is no longer supported — {hint}"
-            ),
-            ConfigIssue::SourceOptionRefused {
-                source_id,
-                option,
-                why,
-                instead,
-            } => write!(
-                f,
-                "[[sources]] `{source_id}`: options.{option} is refused — {why}. {instead}"
             ),
             ConfigIssue::SourceCountZero { source_id } => write!(
                 f,
@@ -697,8 +676,8 @@ pub const PLAIN_OPTION_KEYS: &[&str] = &[
 pub(crate) const PER_MODULE_COMPOSITION_ADAPTER: &str = "sv-yosys";
 
 /// Whether a source's `options` ask for the per-module composition: `multi_module` set to the
-/// boolean `true`. The one reader of the option — the validation that refuses it and the
-/// dispatcher that would run it both call this, so the two cannot come to read it differently.
+/// boolean `true`. The dispatcher reads the option through this function and the validation's
+/// test pins what it reads, so the two cannot come to read it differently.
 /// Any other value (absent, `false`, a string) is the flattened lift.
 pub(crate) fn asks_for_per_module_composition(options: &BTreeMap<String, toml::Value>) -> bool {
     options
@@ -706,20 +685,6 @@ pub(crate) fn asks_for_per_module_composition(options: &BTreeMap<String, toml::V
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
 }
-
-/// What a per-module composition would get wrong (mununu#1249), in the words of
-/// [`ConfigIssue::SourceOptionRefused`]. The option was first refused for mununu#1248 as well
-/// (each module lifted at its default parameter values); that one is fixed, and a message
-/// names only what is open.
-const PER_MODULE_COMPOSITION_WHY: &str = "the per-module composition leaves the top module's own \
-     logic out of the model (mununu#1249), so a verdict on that model is not a verdict on the \
-     design; that is a mununu defect, not something to change in the design, and the option \
-     comes back when it is fixed";
-
-/// What the project file can say instead of `multi_module = true`.
-const PER_MODULE_COMPOSITION_INSTEAD: &str = "Remove the key or set `multi_module = false`: the \
-     design is then lifted flattened, as one module, and a property names the signals of that \
-     model instead of `<instance>__<signal>`";
 
 fn path_to_option(p: PathBuf) -> String {
     p.to_string_lossy().into_owned()
@@ -859,20 +824,6 @@ impl VerifyConfig {
                     source_id: source.id.clone(),
                     key: "use_sv2v".to_string(),
                     hint: "the SystemVerilog lift runs yosys-slang's `read_slang` only; remove the key",
-                });
-            }
-            // mununu#1249 — the per-module composition answers on a model that is
-            // not the design's. Refused here, before any file is read or lifted, on every entry
-            // that validates (verify and the alphabet inspection, command line and HTTP).
-            // SOUNDNESS: a refusal gives no verdict; nothing is approximated.
-            if source.adapter == PER_MODULE_COMPOSITION_ADAPTER
-                && asks_for_per_module_composition(&source.options)
-            {
-                issues.push(ConfigIssue::SourceOptionRefused {
-                    source_id: source.id.clone(),
-                    option: "multi_module = true",
-                    why: PER_MODULE_COMPOSITION_WHY,
-                    instead: PER_MODULE_COMPOSITION_INSTEAD,
                 });
             }
             // Memory-abstraction posture: validate kind + fence_semantics
@@ -1196,15 +1147,16 @@ members = ["light", "ghost"]
         VerifyConfig::from_toml(&toml_src).expect("the project parses")
     }
 
-    /// mununu#1249 (and mununu#1248 until its fix) — the per-module composition is refused where
-    /// it would run, and only there. What varies is what the project file says: the adapter, and
-    /// the value of `multi_module`. The dispatcher reads the option with the function the refusal reads it
-    /// with (`asks_for_per_module_composition`), under the adapter the refusal names
-    /// (`PER_MODULE_COMPOSITION_ADAPTER`), so "refused" below is "would have been composed
-    /// per module".
+    /// mununu#1249 — `multi_module = true` on an `sv-yosys` source validates: the per-module
+    /// composition models each instance as the design elaborates it (mununu#1248) and the top
+    /// module's own logic as the top shell, so the option is no longer refused (mununu#1273 held
+    /// it until both were fixed). What varies is what the project file says: the adapter, and
+    /// the value of `multi_module`. The dispatcher reads the option with
+    /// `asks_for_per_module_composition` under `PER_MODULE_COMPOSITION_ADAPTER`, so "composed"
+    /// below is "composed per module", and the validation has nothing to say about it anywhere.
     #[test]
-    fn x1248_the_per_module_composition_is_refused_exactly_where_it_would_run() {
-        // (adapter, the `multi_module` line, refused)
+    fn x1249_the_per_module_composition_validates_and_runs_where_the_file_asks_for_it() {
+        // (adapter, the `multi_module` line, composed per module)
         let cases: &[(&str, Option<&str>, bool)] = &[
             ("sv-yosys", Some("true"), true),
             ("sv-yosys", Some("false"), false),
@@ -1216,51 +1168,24 @@ members = ["light", "ghost"]
             ("ctxdsl", Some("true"), false),
             ("xstate", Some("true"), false),
         ];
-        for (adapter, multi_module, refused) in cases {
+        for (adapter, multi_module, composed) in cases {
             let cfg = one_source_project(adapter, *multi_module);
             assert_eq!(
                 asks_for_per_module_composition(&cfg.sources[0].options)
                     && *adapter == PER_MODULE_COMPOSITION_ADAPTER,
-                *refused,
-                "{adapter} with multi_module {multi_module:?}: what the dispatcher would do"
+                *composed,
+                "{adapter} with multi_module {multi_module:?}: what the dispatcher does"
             );
-            let refusals = cfg
+            let about_the_option: Vec<String> = cfg
                 .validate()
                 .iter()
-                .filter(|i| matches!(i, ConfigIssue::SourceOptionRefused { .. }))
-                .count();
-            assert_eq!(
-                refusals,
-                usize::from(*refused),
-                "{adapter} with multi_module {multi_module:?}"
+                .map(ToString::to_string)
+                .filter(|issue| issue.contains("multi_module"))
+                .collect();
+            assert!(
+                about_the_option.is_empty(),
+                "{adapter} with multi_module {multi_module:?}: {about_the_option:?}"
             );
-        }
-    }
-
-    /// The refusal names the source, the option as the project file writes it, the open issue,
-    /// and a value of the same key the project file can set instead.
-    #[test]
-    fn x1248_the_refusal_names_the_source_the_option_and_a_key_the_file_can_set() {
-        let issues = one_source_project("sv-yosys", Some("true")).validate();
-        assert_eq!(issues.len(), 1, "{issues:?}");
-        let ConfigIssue::SourceOptionRefused {
-            source_id,
-            option,
-            why,
-            instead,
-        } = &issues[0]
-        else {
-            panic!("expected the refusal, got {:?}", issues[0]);
-        };
-        assert_eq!(source_id, "system");
-        assert_eq!(*option, "multi_module = true");
-        assert!(why.contains("mununu#1249"), "{why}");
-        // mununu#1248 is fixed: a refusal that named it would send the reader to a closed issue.
-        assert!(!why.contains("mununu#1248"), "{why}");
-        assert!(instead.contains("multi_module = false"), "{instead}");
-        let shown = issues[0].to_string();
-        for part in ["system", *option, *why, *instead] {
-            assert!(shown.contains(part), "{shown}");
         }
     }
 
