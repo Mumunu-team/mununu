@@ -542,7 +542,9 @@ pub fn compose_sv_multi_module(
         message: format!("adapter/yosys multi-module: pruning the composed model failed: {e}"),
         location: None,
     })?;
-    if let Some(note) = dead_states_removed(removed, &constrained)? {
+    let mut not_enabled = constrained;
+    not_enabled.extend(narrowed_inputs(options));
+    if let Some(note) = dead_states_removed(removed, &not_enabled)? {
         notes.push(note);
     }
 
@@ -676,36 +678,59 @@ fn carry_component_warnings(
     Ok(())
 }
 
+/// mununu#1249 — the second way a component stops being input-enabled: the source's sidecar
+/// narrows an input's domain (`inputs[]`: `Ignored` pins it, `Boolean` and `EnumValues` list its
+/// values), and every instance is lifted with the source's options, so a partner that offers a
+/// value outside the domain finds no step. One entry naming the inputs, or none.
+fn narrowed_inputs(options: &AdapterOptions) -> Vec<String> {
+    use crate::adapter::systemverilog::annotation::SvAnnotation;
+    let Some(json) = &options.sidecar_json else {
+        return Vec::new();
+    };
+    let Ok(annotation) = serde_json::from_str::<SvAnnotation>(json) else {
+        return Vec::new(); // the lift reports a sidecar it cannot read
+    };
+    let names: Vec<String> = annotation
+        .inputs
+        .iter()
+        .map(|input| format!("`{}`", input.name))
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "the sidecar's `inputs[]` entries {} (a narrowed input domain)",
+        names.join(", ")
+    )]
+}
+
 /// mununu#1249 — what the removal of `removed` dead product states means: nothing when none was
-/// removed; a note with the count when every component is input-enabled (no `constraint`); a
-/// refusal when a component holds a `constraint`, because a state the assumption leaves without
-/// a step cannot be told from a variant no partner offers, and removing it would hide a state
-/// the design reaches (a limit of the technique; the flattened lift carries the assumption).
+/// removed; a note with the count when every component is input-enabled; a refusal when one is
+/// not (`not_enabled`: a `constraint` line, a sidecar's narrowed input), because a state an
+/// assumption or an input domain leaves without a step cannot be told from a variant no partner
+/// offers, and removing it would hide a state the design reaches (a limit of the technique; the
+/// flattened lift carries assumptions and domains alike).
 fn dead_states_removed(
     removed: usize,
-    constrained: &[String],
+    not_enabled: &[String],
 ) -> Result<Option<String>, AdapterError> {
     if removed == 0 {
         return Ok(None);
     }
-    if !constrained.is_empty() {
+    if !not_enabled.is_empty() {
         return Err(AdapterError {
             kind: AdapterErrorKind::UnsupportedConstruct,
             message: crate::adapter::owner::technique_limit(
                 &format!(
                     "adapter/yosys multi-module: {removed} state(s) of the composed model have \
-                     no step, and {} hold(s) a `constraint` (an assumption): a state the \
-                     assumption leaves without a step cannot be told from a value a \
+                     no step, and a component is not input-enabled — {}: a state an assumption \
+                     or an input domain leaves without a step cannot be told from a value a \
                      combinational port between components cannot take, so the composition \
                      cannot carry both",
-                    constrained
-                        .iter()
-                        .map(|c| format!("`{c}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    not_enabled.join("; ")
                 ),
                 "`multi_module = false` on the source lifts the design flattened, as one module, \
-                 with its assumptions",
+                 with its assumptions and input domains",
             ),
             location: None,
         });
@@ -1472,12 +1497,35 @@ mod tests {
         assert_eq!(dead_states_removed(0, &["m".to_string()]).unwrap(), None);
         let note = dead_states_removed(3, &[]).unwrap().expect("a note");
         assert!(note.starts_with("multi-module: 3 state(s)"), "{note}");
-        let err = dead_states_removed(1, &["child".to_string()]).expect_err("refused");
+        let err = dead_states_removed(1, &["`child` (a `constraint` line)".to_string()])
+            .expect_err("refused");
         assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
         assert!(
-            err.message.contains("`child`") && err.message.contains("multi_module = false"),
+            err.message.contains("`child` (a `constraint` line)")
+                && err.message.contains("multi_module = false"),
             "{}",
             err.message
+        );
+        // The sidecar's `inputs[]` narrow a domain: one entry naming the inputs; none without.
+        let narrowed = narrowed_inputs(&AdapterOptions {
+            sidecar_json: Some(
+                r#"{"module":"child","inputs":[{"name":"d","abstraction":"boolean"},{"name":"en","abstraction":"ignored"}]}"#
+                    .to_string(),
+            ),
+            ..AdapterOptions::default()
+        });
+        assert_eq!(narrowed.len(), 1, "{narrowed:?}");
+        assert!(
+            narrowed[0].contains("`d`, `en`") && narrowed[0].contains("inputs[]"),
+            "{narrowed:?}"
+        );
+        assert!(narrowed_inputs(&AdapterOptions::default()).is_empty());
+        assert!(
+            narrowed_inputs(&AdapterOptions {
+                sidecar_json: Some(r#"{"module":"child","signals":[{"name":"q"}]}"#.to_string()),
+                ..AdapterOptions::default()
+            })
+            .is_empty()
         );
     }
 

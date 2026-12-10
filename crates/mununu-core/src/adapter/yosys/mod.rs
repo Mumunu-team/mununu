@@ -2735,10 +2735,11 @@ pub struct ConnectedLift {
     /// ([`TopConnections::needs_shell`]), its driven instance inputs surfaced as valuations
     /// under their everted names ([`everted_port_name`]).
     pub shell: Option<AdapterOutput>,
-    /// The components whose BTOR2 holds a `constraint` line (an assumption): the models by name,
-    /// the shell as [`TOP_SHELL_COMPONENT`]. Such a component is not input-enabled — the reader
-    /// drops a step the constraint forbids — which the composition's removal of dead product
-    /// states relies on (mununu#1249). The lift's read ignores assertions, so today none does.
+    /// What makes a component not input-enabled, one entry each: a model (by name) or the shell
+    /// ([`TOP_SHELL_COMPONENT`]) whose BTOR2 holds a `constraint` line (an assumption), which the
+    /// reader drops a step for. The composition's removal of dead product states relies on every
+    /// component being input-enabled (mununu#1249). The lift's read ignores assertions, so today
+    /// no model has one; the sidecar's narrowed inputs are the composition's own check.
     pub constrained: Vec<String>,
 }
 
@@ -3071,7 +3072,7 @@ fn translate_sv_per_module_impl(
         let (first_module, btor) = &staged[first];
         let module_name = group.name;
         if btor2_has_constraint(btor) {
-            constrained.push(module_name.clone());
+            constrained.push(format!("`{module_name}` (a `constraint` line)"));
         }
 
         // A persisted model is written under its final name, with the yosys log of the run
@@ -3601,7 +3602,7 @@ fn lift_top_shell(
         location: None,
     })?;
     if btor2_has_constraint(&btor) {
-        constrained.push(TOP_SHELL_COMPONENT.to_string());
+        constrained.push(format!("`{TOP_SHELL_COMPONENT}` (a `constraint` line)"));
     }
     let btor_options = AdapterOptions {
         surface_output_ports: driven,

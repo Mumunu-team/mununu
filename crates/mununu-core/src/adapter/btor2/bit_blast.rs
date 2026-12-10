@@ -3813,8 +3813,10 @@ fn enumerate_and_blast(
     // values the multi-module driver turns into `net_<v>` rendezvous labels.
     for (nid, name) in output_port_nids(&options.surface_output_ports, file) {
         // mununu#1249 — the split records a combinational signal as zero / non-zero: a surfaced
-        // port wider than one bit is carried as one bit, and whoever reads its value (a property
-        // atom, the composition's driver labels) is told so.
+        // port wider than one bit is carried as one bit. Only the per-module composition
+        // surfaces ports (its driver labels read this value), so the warning says what it
+        // loses; a property atom over such a signal is refused as unbound on every route
+        // (measured 2026-12-10: `y == 2` over a 2-bit `assign y = cnt`).
         if let Some(width) = super::mutate::nid_width(file, nid)
             && width > 1
         {
@@ -3822,7 +3824,7 @@ fn enumerate_and_blast(
                 kind: WarningKind::ApproximateTranslation,
                 message: format!(
                     "surfaced output `{name}` is {width} bits wide and {SURFACED_OUTPUT_ONE_BIT}: \
-                     a value other than 0 reads as 1"
+                     a component that reads it through the composition is given one bit of it"
                 ),
                 location: None,
             });
