@@ -94,12 +94,18 @@ pub enum LiftReader {
     Mutation,
     /// `sv plan`: the routing `sv verify-auto` would follow on the lifted model.
     Plan,
+    /// The design loaded as a model (mununu#1215): `context …` and `synthesize` on a `.sv`
+    /// path, `POST /api/v1/context/import`, `POST /api/v1/translate`, a SystemVerilog source of
+    /// `verify project`. What is computed on it comes later and is the caller's.
+    Model,
+    /// `sv discover`: the registers of the lifted model, for a sidecar skeleton.
+    StateCells,
 }
 
 impl LiftReader {
     /// Every reader, for the tests that enumerate them.
     #[cfg(test)]
-    pub(crate) const ALL: [LiftReader; 9] = [
+    pub(crate) const ALL: [LiftReader; 11] = [
         LiftReader::ResponseLiveness,
         LiftReader::Recoverability,
         LiftReader::FsmEncoding,
@@ -109,6 +115,8 @@ impl LiftReader {
         LiftReader::MutationTargets,
         LiftReader::Mutation,
         LiftReader::Plan,
+        LiftReader::Model,
+        LiftReader::StateCells,
     ];
 
     /// What this reader's result means when some registers start at any value
@@ -140,6 +148,14 @@ impl LiftReader {
             | LiftReader::MutationTargets
             | LiftReader::Mutation
             | LiftReader::Plan => "A result computed on the model is for every such value.",
+            LiftReader::Model => {
+                "The model starts at every such value: a formula that speaks of every run is \
+                 evaluated from each of them, and one that needs some run to exist may be met \
+                 from one of them only."
+            }
+            LiftReader::StateCells => {
+                "The cells listed are the registers of the design whatever value they start at."
+            }
         }
     }
 
@@ -192,6 +208,16 @@ impl LiftReader {
             LiftReader::Plan => {
                 "`sv verify-auto` on the same request reports this note with what such a value \
                  means for each verdict."
+            }
+            LiftReader::Model => {
+                "What is evaluated on this model reads each of them as an input: a result about \
+                 every run of the model is for every value they take, and one that needs some \
+                 run to exist (a formula with a `<…>` modality that holds, the trace of a \
+                 violation) may need one of them at a particular value, which the source allows \
+                 and what is built from it may not give."
+            }
+            LiftReader::StateCells => {
+                "They are not registers of the design, so none of them is among the cells listed."
             }
         }
     }
@@ -262,6 +288,18 @@ impl LiftReader {
                 "The plan routes the properties on this model. `sv verify-auto` on the same \
                  request reports this note with what a free net means for each verdict."
             }
+            LiftReader::Model => {
+                "What is evaluated on this model reads those nets as inputs. A result about \
+                 every run of the model (a formula whose modalities are all `[…]` and that \
+                 holds, a state no run reaches) is one about every run of the design. A result \
+                 that needs some run to exist (a formula with a `<…>` modality that holds, the \
+                 trace of a violation, a state some run reaches) may rest on a value the logic \
+                 left out never produces."
+            }
+            LiftReader::StateCells => {
+                "The cells listed are the registers of the lifted model: a register inside a \
+                 module that was left out is not among them, and a free net is not a register."
+            }
         }
     }
 
@@ -304,11 +342,17 @@ impl LiftReader {
                  of every run says nothing of the runs the model lacks, and one that needs some \
                  run to exist may rest on a free value."
             }
+            LiftReader::Model => {
+                "No result evaluated on this model transfers to the design on its own: one \
+                 about every run of the model says nothing of the runs it lacks, and one that \
+                 needs some run to exist may rest on a free value."
+            }
             LiftReader::Recoverability
             | LiftReader::Lint
             | LiftReader::MutationTargets
             | LiftReader::Mutation
-            | LiftReader::Plan => self.on_a_free_net(),
+            | LiftReader::Plan
+            | LiftReader::StateCells => self.on_a_free_net(),
         }
     }
 }
@@ -383,6 +427,13 @@ pub struct XConstants {
 pub(crate) fn is_x_constant_name(name: &str) -> bool {
     name.strip_prefix(crate::adapter::yosys::X_STATE_PREFIX)
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `name` is how a trace spells a value of an `x` constant: the cell's own name, or
+/// that name with `$next`, which is how the predicate-cube engines name the input they read a
+/// state with no `next` through (`btor2::parser::nextless_states_free`).
+pub(crate) fn is_x_value_name(name: &str) -> bool {
+    is_x_constant_name(name.strip_suffix("$next").unwrap_or(name))
 }
 
 /// The `x` constants in a lifted model, read off the names the lift's script gave them
@@ -770,6 +821,19 @@ pub(crate) fn lift_decision_notes(
     notes
 }
 
+/// mununu#1215 — a lift note as one line of text, for the outputs that carry lines and not
+/// notes: the warnings of a model load (`AdapterOutput::warnings`, which the CLI prints, `POST
+/// /api/v1/translate` returns and `verify project` puts beside the source) and the summary
+/// `sv discover` writes beside its skeleton. Kind, summary, detail, then the operands.
+pub(crate) fn note_line(note: &VerificationNote) -> String {
+    let items = if note.items.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", note.items.join(", "))
+    };
+    format!("{}: {} {}{items}", note.kind, note.summary, note.detail)
+}
+
 /// The lines `sv cdc-lint` adds to its `notes` for the same decisions. The lint reads the
 /// flattened netlist, where a free net has no storage cell behind it: the walk from a storage
 /// cell's data input ends there, so a crossing that runs through one is not seen. Its clock notes
@@ -1105,11 +1169,12 @@ mod tests {
 
     /// The readers whose rule lets a result transfer from a model with free nets. Under a clock
     /// note each of them has another rule, and the other five keep theirs.
-    const TRANSFERRING: [LiftReader; 4] = [
+    const TRANSFERRING: [LiftReader; 5] = [
         LiftReader::ResponseLiveness,
         LiftReader::FsmEncoding,
         LiftReader::FsmLiveness,
         LiftReader::Cegar,
+        LiftReader::Model,
     ];
 
     /// The clock notes of the lift lead the list unchanged, and under any of them a cut note

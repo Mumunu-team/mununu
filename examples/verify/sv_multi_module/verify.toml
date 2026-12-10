@@ -7,8 +7,9 @@
 # `[sources.options] multi_module = true` drives the sv-yosys
 # multi-module entry point: each submodule is elaborated to BTOR2,
 # lifted to a KMTS, its port labels renamed to the connected nets
-# (discovered from the top module's Yosys netlist), and the instances
-# are synchronously composed. The composed automaton is named `Circuit`.
+# (discovered from the top module's Yosys netlist), the top module's own
+# logic is lifted as a component of its own (mununu#1249), and all are
+# synchronously composed. The composed automaton is named `Circuit`.
 #
 # The shared net `valid` (producer drives, consumer reads) rendezvouses
 # across the composition, so the consumer reacts to the producer — the

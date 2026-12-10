@@ -2,6 +2,14 @@
 
 > **Source of truth:** [`crates/mununu-core/src/verify/orchestrator.rs`](../../../crates/mununu-core/src/verify/orchestrator.rs) (`dispatch_sv_yosys`) — surface: CLI+API+UI.
 
+> **History.** From mununu#1273 (2026-11) until the fix of mununu#1249 (2026-12), `mununu verify`
+> and `POST /api/v1/verify` refused a project that sets `multi_module = true`, because the
+> composition left the top module's own logic out of the model. The composition now lifts the
+> top as a component of its own (the top shell) and composes it with the instances; the option
+> runs again, and the report carries two notes on the source saying what the top's logic drives
+> and which instance inputs read the design's ports directly. `transcript.txt` holds what the
+> tool prints for this project.
+
 A producer and a consumer SystemVerilog module composed through the KMTS
 `sv-yosys` multi-module pipeline. A **top module**
 (`producer_consumer_system_top.sv`) structurally instantiates both
@@ -34,8 +42,8 @@ instances. The composed automaton is named `Circuit`.
 | `producer.sv` | RTL for the producer module (3-state FSM driving `valid`). |
 | `consumer.sv` | RTL for the consumer module (3-state FSM reacting to `valid`). |
 | `verify.toml` | Single source with `files = [top, producer, consumer]` + `multi_module = true`. |
-| `validate.sh` | End-to-end reproduction (guards on `yosys`). |
-| `transcript.txt` | Checked-in expected output. |
+| `validate.sh` | Runs `mununu verify` on the project and writes the transcript (guards on `yosys`, which the composition needs). |
+| `transcript.txt` | Checked-in output of the run. |
 
 ## Reproduce
 

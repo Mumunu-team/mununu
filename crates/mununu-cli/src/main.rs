@@ -2029,25 +2029,33 @@ struct ExtractionCheckArgs {
 
 #[derive(Subcommand, Debug)]
 enum SvCommand {
-    /// Emit one BTOR2 per submodule (R.0b — KMTS pipeline frontend).
+    /// Emit one BTOR2 per distinct elaboration of each submodule (R.0b — KMTS pipeline frontend).
     ///
-    /// Runs Yosys with `hierarchy -check` (no `flatten`) and emits one
-    /// BTOR2 per submodule reachable from the top. The per-submodule
-    /// BTOR2 files feed the R.2 KMTS lifter; the top-module netlist
-    /// drives composition (see docs/design/native-sv-abstraction.md
-    /// §3 + §4).
+    /// Reads the design with its module boundaries kept and lifts every
+    /// instance below the top as the design elaborates it: with the
+    /// parameter values of that instance, not the defaults of its module
+    /// type (mununu#1248). Instances whose models are the same share one
+    /// BTOR2. Each model is the instance alone: its inputs are free, and
+    /// what the top ties to a port (a constant, another instance, its own
+    /// logic) is not in it. The files feed the R.2 KMTS lifter; the
+    /// top-module netlist drives composition (see
+    /// docs/design/native-sv-abstraction.md §3 + §4).
     ///
-    /// Output: writes `<output-dir>/<module>.btor2` per submodule.
-    /// Defaults to writing into the same directory as the input file
-    /// when --output-dir is omitted. Also prints the per-submodule
-    /// state-count / property-count summary to stdout.
+    /// Output: writes `<output-dir>/<module>.btor2` when every instance of
+    /// a module type is the same model, and one
+    /// `<output-dir>/<module>$<instance path>.btor2` per distinct model
+    /// when the instances of a type differ (named after the first instance
+    /// of each). Defaults to writing into the same directory as the input
+    /// file when --output-dir is omitted. Also prints, per model, the
+    /// state-count / property-count summary and the instances it is the
+    /// model of.
     ///
-    /// SCOPE: this runs one full Yosys elaboration PER submodule (re-reading
-    /// the whole source set each time) and is built for SMALL multi-module
-    /// fixtures. A large real-RTL design can exhaust time or memory; each
-    /// per-module Yosys call is capped at 60s and fails with an actionable
-    /// error rather than hanging. For a large design, use the whole-design
-    /// path (`sv verify-auto`, or a single `write_btor`).
+    /// SCOPE: this runs one full Yosys elaboration PER INSTANCE below the
+    /// top (re-reading the whole source set each time) and is built for
+    /// SMALL multi-module fixtures. A large real-RTL design can exhaust
+    /// time or memory; each Yosys call is capped at 60s and fails with an
+    /// actionable error rather than hanging. For a large design, use the
+    /// whole-design path (`sv verify-auto`, or a single `write_btor`).
     EmitBtor2PerModule(SvEmitBtor2PerModuleArgs),
     /// Validate a `.mununu.json` sidecar (sidecar-audit C0.2).
     ///
@@ -5809,6 +5817,10 @@ fn run_symbolic_cegar_cli(
     if let Some(p) = sidecar {
         let sidecar_content = std::fs::read_to_string(p)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", p.display()))?;
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &sidecar_content,
+            &p.display().to_string(),
+        )?;
         options.sidecar_json = Some(sidecar_content);
     }
     // R-F5.5b — the symbolic CEGAR loop (WP refinement on ⊥, rebuilding the BDD
@@ -6052,6 +6064,10 @@ fn run_cegar_cli(
     if let Some(sidecar_path) = params.sidecar {
         let sidecar_content = std::fs::read_to_string(sidecar_path)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", sidecar_path.display()))?;
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &sidecar_content,
+            &sidecar_path.display().to_string(),
+        )?;
         adapter_options.sidecar_json = Some(sidecar_content);
         adapter_options.sidecar_path = Some(sidecar_path.to_path_buf());
     }
@@ -6308,6 +6324,12 @@ fn btor2_discover(args: Btor2DiscoverArgs) -> Result<(), String> {
                 sidecar_path.display()
             )
         })?;
+        // mununu#1215 — the merge would write the sidecar back without the removed key and
+        // say nothing; the user is told what the key was and what to do instead.
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &body,
+            &sidecar_path.display().to_string(),
+        )?;
         serde_json::from_str(&body).map_err(|e| {
             format!(
                 "Failed to parse existing sidecar '{}': {e}",
@@ -8051,8 +8073,9 @@ fn sv_discover(args: SvDiscoverArgs) -> Result<(), String> {
         ..Default::default()
     };
 
-    let cells = mununu_core::adapter::yosys::sv_discover_state_cells(&content, &yopts)
+    let discovery = mununu_core::adapter::yosys::sv_discover_state_cells(&content, &yopts)
         .map_err(|e| format!("sv discover: {e}"))?;
+    let cells = discovery.cells;
 
     let module = args.top.clone().unwrap_or_else(|| "TOP_MODULE".to_string());
     let skeleton = build_discover_skeleton(&module, &cells);
@@ -8070,6 +8093,11 @@ fn sv_discover(args: SvDiscoverArgs) -> Result<(), String> {
         multi_bit,
         cells.len() - multi_bit,
     );
+    // mununu#1215 — what the lift decided (a module cut to free outputs, an `x` constant read
+    // as free, a second run of the script): the cells above are those of that model.
+    for line in &discovery.lift_notes {
+        eprintln!("sv discover: {line}");
+    }
     if total_bits > 20 {
         eprintln!(
             "sv discover: raw state width {total_bits} exceeds MAX_STATE_BITS=20 — \
@@ -8192,6 +8220,12 @@ fn sv_emit_btor2_per_module(args: SvEmitBtor2PerModuleArgs) -> Result<(), String
             per_module.output.source_info.state_count,
             per_module.output.source_info.property_count,
         );
+        // mununu#1248 — a model is the elaboration of the instances it lists; a module type
+        // whose instances differ has one model per elaboration.
+        let instances = per_module.instance_paths();
+        if !instances.is_empty() {
+            println!("    instances: {}", instances.join(", "));
+        }
     }
     Ok(())
 }
