@@ -131,6 +131,12 @@ By default a top module and the submodules it instantiates are lifted flattened,
 
 The per-module composition is **refused until mununu#1249 is fixed**. It is asked for with `[sources.options] multi_module = true` (+ optional `top`) on a `verify.toml` source: each instance is lifted to a KMTS, its ports renamed to the connected nets (from the Yosys netlist), and the instances synchronously composed into an automaton named `Circuit`. That composition leaves the top module's own logic out of the model, so its verdicts were not about the design. `mununu verify` (and `--print-alphabet`) and `POST /api/v1/verify` now answer such a project with a validation error that says this, before anything is lifted. Remove the key or set `multi_module = false`.
 
+> Source of truth: [`mununu_core::adapter::yosys::translate_sv_per_module_with_connectivity`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/yosys/mod.rs) — surface: CLI+API (`mununu verify`, `POST /api/v1/verify`).
+
+The composed model has one implicit clock, like the flattened one. Before any module is lifted the clocks of the whole design are scanned, and a design the flattened lift refuses (more than one clock domain, a gated or divided clock, a clock no input drives) is refused in the same words. Each module is then scanned as it is lifted — on its own, with its default parameters — and a module whose clock is not one of its own inputs is refused by name; the message names `multi_module = false`, which lifts the flattened design instead. There is no opt-in to merge clock domains on this path.
+
+Two limits of the composition are open: an instance's parameter overrides are not applied (each module type is lifted once, at its defaults), and logic the top module holds itself is not part of the composed model. On a design with either, use `multi_module = false`.
+
 ---
 
 ## BTOR2 + Yosys (RTL Phase 1)
