@@ -7,7 +7,9 @@
 //! the instances on the nets of the top. What varies is what the top holds besides instances; the
 //! table below enumerates it, and each row compares the composition's verdicts with the flattened
 //! lift of the same design, two properties per signal so an atom neither model can evaluate
-//! cannot pass as agreement.
+//! cannot pass as agreement. Every row checks `u_a__q` can rise where the design lets it: a
+//! product with a dead initial state (a split variant of a combinational output no partner
+//! offers at the start, mununu#1249) fails exactly that.
 //!
 //! Needs a yosys that reads SystemVerilog. The parts that need no tool — the classification of
 //! the top's netlist and the shell's script — are pinned beside the code in `adapter/yosys/mod.rs`
@@ -59,7 +61,7 @@ fn rows() -> Vec<(&'static str, String, Vec<Signal>)> {
             "logic of the top on an instance input, with an input of the design in it",
             // `b` follows `a & go`: it rises when `go` is held for two steps.
             top("  logic b;\n  child u_b(.clk(clk), .rst(rst), .d(a & go), .q(b));\n"),
-            vec![("u_b__q", "b", true)],
+            vec![("u_a__q", "a", true), ("u_b__q", "b", true)],
         ),
         (
             "a register of the top feeding an instance",
@@ -67,24 +69,39 @@ fn rows() -> Vec<(&'static str, String, Vec<Signal>)> {
             top("  logic b, o;\n\
                  \x20 always_ff @(posedge clk or posedge rst) if (rst) o <= 1'b0; else o <= o & a;\n\
                  \x20 child u_b(.clk(clk), .rst(rst), .d(o), .q(b));\n"),
-            vec![("u_b__q", "b", false)],
+            vec![("u_a__q", "a", true), ("u_b__q", "b", false)],
         ),
         (
             "a property over a register of the top itself",
             top("  logic b, o;\n\
                  \x20 always_ff @(posedge clk or posedge rst) if (rst) o <= 1'b0; else o <= o & a;\n\
                  \x20 child u_b(.clk(clk), .rst(rst), .d(o), .q(b));\n"),
-            vec![("o", "o", false)],
+            vec![("u_a__q", "a", true), ("o", "o", false)],
         ),
         (
             "a constant tied to an instance input",
             top("  logic b;\n  child u_b(.clk(clk), .rst(rst), .d(1'b0), .q(b));\n"),
-            vec![("u_b__q", "b", false)],
+            vec![("u_a__q", "a", true), ("u_b__q", "b", false)],
         ),
         (
             "an instance reading another instance's output directly, nothing between",
             top("  logic c;\n  child u_c(.clk(clk), .rst(rst), .d(a), .q(c));\n"),
-            vec![("u_c__q", "c", true)],
+            vec![("u_a__q", "a", true), ("u_c__q", "c", true)],
+        ),
+        (
+            // `u_k` has no register: its output is `a & go` on the same step, so its model is
+            // split into one variant per value, and the variant the partners do not offer at a
+            // step is a dead state of the product unless the composition removes it.
+            "an instance reading another instance's output that is combinational",
+            format!(
+                "module comb(input logic d, input logic en, output logic q);\n\
+                 \x20 assign q = d & en;\n\
+                 endmodule\n{}",
+                top("  logic k, b;\n\
+                     \x20 comb u_k(.d(a), .en(go), .q(k));\n\
+                     \x20 child u_b(.clk(clk), .rst(rst), .d(k), .q(b));\n")
+            ),
+            vec![("u_a__q", "a", true), ("u_b__q", "b", true)],
         ),
         (
             "a deeper hierarchy below an input the top's logic feeds",
@@ -94,7 +111,7 @@ fn rows() -> Vec<(&'static str, String, Vec<Signal>)> {
                  endmodule\n{}",
                 top("  logic b;\n  mid u_m(.clk(clk), .rst(rst), .d(a & b), .q(b));\n")
             ),
-            vec![("u_m__q", "b", false)],
+            vec![("u_a__q", "a", true), ("u_m__q", "b", false)],
         ),
     ]
 }
@@ -151,8 +168,10 @@ fn x1249_the_composition_models_the_top_module_on_every_row() {
             "{what}: the flattened lift, (can rise, never rises) per signal of\n{design}"
         );
         assert_eq!(
-            composed, flattened,
-            "{what}: the composition against the flattened lift of\n{design}"
+            composed,
+            flattened,
+            "{what}: the composition against the flattened lift of\n{design}\ncomposed model:\n{}",
+            std::fs::read_to_string(dir.path().join("composed.ctxdsl")).unwrap_or_default()
         );
 
         // The report says what the top's logic drives: every row but the direct read has the

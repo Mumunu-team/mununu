@@ -8123,7 +8123,7 @@ endmodule
         for i in 0..=COMB_SPLIT_CAP {
             many.driven_by_top.push((format!("u_{i}"), "d".to_string()));
         }
-        let err = lift(&many).err().expect("refused");
+        let err = lift(&many).expect_err("refused");
         assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
         for part in [
             &format!("feeds {} instance inputs", COMB_SPLIT_CAP + 1),
@@ -8137,7 +8137,7 @@ endmodule
         }
         // At the cap, yosys would run: the refusal is not what stops it.
         many.driven_by_top.pop();
-        let err = lift(&many).err().expect("the yosys given does not exist");
+        let err = lift(&many).expect_err("the yosys given does not exist");
         assert!(
             !err.message.contains("a limit of the technique"),
             "{}",
@@ -8150,8 +8150,10 @@ endmodule
                 .is_none()
         );
         // Logic of its own and no top to lift it from: a mununu defect, not a run.
-        let mut cells = TopConnections::default();
-        cells.top_has_cells = true;
+        let cells = TopConnections {
+            top_has_cells: true,
+            ..TopConnections::default()
+        };
         let err = lift_top_shell(
             no_yosys,
             None,
@@ -8163,8 +8165,7 @@ endmodule
             &directions,
             &cells,
         )
-        .err()
-        .expect("refused");
+        .expect_err("refused");
         assert!(err.message.contains("a mununu defect"), "{}", err.message);
     }
 

@@ -190,17 +190,33 @@ pub fn prepare_component_for_composition(
     //    can then reference the shared net directly (`valid == 1`) without
     //    knowing which instance drives it. Precision-only: it adds a queryable
     //    predicate, never changes the transition structure or a verdict.
+    //
+    //    mununu#1249 — the top shell (`ComponentNaming::Top`) keeps its names bare, and its
+    //    everted ports are named exactly as the instances' signals are qualified (`u_a__q`): the
+    //    shell's copy of an instance output it reads is that output as read a step ago, and its
+    //    copy of an instance input it drives is the instance's `u_b__d` under another meaning.
+    //    Either would collide with the instance's own valuation in the product (the merge takes
+    //    the left side, and the shell is composed first), so the shell carries none of them:
+    //    the instance owns its ports' values. The shell keeps the top's own signals and inputs.
+    let owned_by_an_instance = |key: &str| {
+        naming == ComponentNaming::Top
+            && (reader_ports.get(key).is_some_and(|net| net != key)
+                || driver_ports.contains_key(key))
+    };
     for state in clts.states() {
         if let (Some(&new_id), Some(valuation)) =
             (state_mapping.get(&state), clts.state_valuation(state))
         {
             let mut qualified: std::collections::BTreeMap<String, String> = valuation
                 .iter()
+                .filter(|(k, _)| !owned_by_an_instance(k))
                 .map(|(k, v)| (naming.qualify(k), normalize_signal_value(v)))
                 .collect();
-            for (port, net) in driver_ports {
-                if let Some(v) = valuation.get(port) {
-                    qualified.insert(net.clone(), normalize_signal_value(v));
+            if naming != ComponentNaming::Top {
+                for (port, net) in driver_ports {
+                    if let Some(v) = valuation.get(port) {
+                        qualified.insert(net.clone(), normalize_signal_value(v));
+                    }
                 }
             }
             builder.with_valuation_for_state(new_id, qualified);
@@ -215,6 +231,9 @@ pub fn prepare_component_for_composition(
         })
         .collect::<Vec<_>>()
     {
+        if owned_by_an_instance(&predicate) {
+            continue;
+        }
         if let Some(&new_id) = state_mapping.get(&state) {
             builder.with_3valued_predicate(new_id, naming.qualify(&predicate), verdict);
         }
@@ -508,12 +527,110 @@ pub fn compose_sv_multi_module(
         })?;
     }
 
+    // mununu#1249 — a component with a combinational driven output (the shell's `u_b__d`, an
+    // instance's `assign q = …`) is split into one variant per value, each initial variant
+    // marked initial and each step fanning out to every variant of its target; the variant a
+    // step really reaches is the one whose inputs the partners offer on the next step. In the
+    // product the other variants have no step: a dead initial variant fails every property
+    // that needs a step from the start, a dead reachable one holds every `nu` vacuously.
+    let composed = prune_dead_states(&acc).map_err(|e| AdapterError {
+        kind: AdapterErrorKind::ParseError,
+        message: format!("adapter/yosys multi-module: pruning the composed model failed: {e}"),
+        location: None,
+    })?;
+
     Ok(MultiModuleComposition {
-        composed: acc,
+        composed,
         instances,
         top_shell,
         notes,
     })
+}
+
+/// The product without its dead states: a state with no step, and then a state whose every step
+/// leads to one, removed to the fixpoint; a dead initial state is no longer initial. The labels,
+/// variables, valuations and predicates of what remains are copied unchanged.
+///
+/// SOUNDNESS: exact for the components the per-module lift composes. Each is input-enabled (a
+/// BTOR2 model has a next state for every input at every state), so a product state with no
+/// step is never a step the design cannot take; it is a split variant of a combinational output
+/// whose value no partner's output allows at that step ([`COMB_SPLIT_CAP`] in `bit_blast.rs`),
+/// and its consistent sibling is reached by the same transition. Removing it removes no run of
+/// the design and no reachable state of it. A component that is not input-enabled would have a
+/// deadlock hidden here; none of the lift's components is.
+pub fn prune_dead_states(
+    clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+) -> CltsResult<Clts<DefaultStateIdx, DefaultLabelIdx>> {
+    // Alive = has a step to an alive state; iterate from "every state with a step" down.
+    let mut alive: std::collections::HashSet<StateId<DefaultStateIdx>> = clts
+        .states()
+        .filter(|&s| !clts.outgoing(s).is_empty())
+        .collect();
+    loop {
+        let dying: Vec<StateId<DefaultStateIdx>> = alive
+            .iter()
+            .copied()
+            .filter(|&s| !clts.outgoing(s).iter().any(|t| alive.contains(&t.target())))
+            .collect();
+        if dying.is_empty() {
+            break;
+        }
+        for s in dying {
+            alive.remove(&s);
+        }
+    }
+    if alive.len() == clts.states().count() {
+        return Ok(clts.clone());
+    }
+
+    let mut builder = Clts::builder();
+    let mut mapping: HashMap<StateId<DefaultStateIdx>, StateId<DefaultStateIdx>> = HashMap::new();
+    for state in clts.states().filter(|s| alive.contains(s)) {
+        let name = clts.state_name(state).unwrap_or("state").to_owned();
+        if let Some(new_id) = builder.state_with_name(name) {
+            if clts.initial_states().contains(&state) {
+                builder.initial_state_id(new_id);
+            }
+            let vars = clts.state_variables(state);
+            if !vars.is_empty() {
+                builder.with_variables_for_state(new_id, vars.iter().map(|s| s.as_str()));
+            }
+            if let Some(valuation) = clts.state_valuation(state) {
+                builder.with_valuation_for_state(new_id, valuation.clone());
+            }
+            for (predicate, verdict) in clts.state_3valued_predicate_entries(state) {
+                builder.with_3valued_predicate(new_id, predicate.to_string(), verdict);
+            }
+            mapping.insert(state, new_id);
+        }
+    }
+    for (&old, &source) in &mapping {
+        for transition in clts.outgoing(old) {
+            let Some(&target) = mapping.get(&transition.target()) else {
+                continue;
+            };
+            let mut labels: SmallVec<[LabelId<DefaultLabelIdx>; 4]> = SmallVec::new();
+            for &label_id in transition.labels() {
+                let Some(payload) = clts.label_payload(label_id) else {
+                    continue;
+                };
+                let id = builder
+                    .labels()
+                    .intern(payload.iter().map(|s| s.as_str()))?;
+                if let Some(ctrl) = clts.label_controllability(label_id) {
+                    builder.set_label_controllability(id, ctrl);
+                }
+                labels.push(id);
+            }
+            builder.transition_ids_with_modality(
+                source,
+                &labels,
+                target,
+                transition.modality().clone(),
+            );
+        }
+    }
+    builder.build()
 }
 
 /// The name the top shell is composed under (an error names the component it was composing).
@@ -1117,10 +1234,14 @@ mod tests {
         b.transition_ids(s0, &[go1, a1], s1);
         b.transition_ids(s1, &[go0, a1], s1);
         b.transition_ids(s1, &[go1, a1], s1);
+        // The shell's valuation as the lift gives it: its register, its driven output, and
+        // its inputs in the state (the top's `go`, the everted `u_a__q`).
         let val = |o: &str, d: &str| {
             std::collections::BTreeMap::from([
                 ("o".to_string(), o.to_string()),
                 ("u_b__d".to_string(), d.to_string()),
+                ("go".to_string(), "0".to_string()),
+                ("u_a__q".to_string(), "1".to_string()),
             ])
         };
         b.with_valuation_for_state(s0, val("0", "F"));
@@ -1140,7 +1261,10 @@ mod tests {
 
     /// mununu#1249 — the shell's own names stay bare (no `top__`), its read of an instance output
     /// becomes the net's label, the top's input keeps its name, and each state's driven output
-    /// is a label on every step out of it.
+    /// is a label on every step out of it. The shell's valuation keeps the top's own signals
+    /// (`o`, `go`) and drops its copies of the instances' ports (`u_a__q`, `u_b__d`): those are
+    /// the instances' own valuations in the product, and a copy a step behind would take their
+    /// place in the merge.
     #[test]
     fn x1249_the_top_shell_keeps_the_top_s_names_and_drives_the_everted_ports() {
         let (readers, drivers) = shell_maps();
@@ -1165,13 +1289,14 @@ mod tests {
             "{valuation:?}"
         );
         assert_eq!(
-            valuation.get("u_b__d").map(String::as_str),
+            valuation.get("go").map(String::as_str),
             Some("0"),
-            "the driven output, numeric: {valuation:?}"
+            "the top's input, kept: {valuation:?}"
         );
-        assert!(
-            !valuation.keys().any(|k| k.starts_with("top__")),
-            "{valuation:?}"
+        assert_eq!(
+            valuation.keys().collect::<Vec<_>>(),
+            ["go", "o"],
+            "no copy of an instance's port, nothing under `top__`: {valuation:?}"
         );
         // The same component as an instance carries the prefix.
         let as_instance =
@@ -1183,6 +1308,83 @@ mod tests {
                 .unwrap()
                 .contains_key("u_t__o")
         );
+    }
+
+    /// mununu#1249 — a product state with no step is a split variant no partner offers: it is
+    /// removed, with the states whose every step leads to one, and an initial one stops being
+    /// initial; the live states keep their labels, valuations and predicates.
+    #[test]
+    fn x1249_a_dead_variant_of_the_product_is_removed_with_what_only_leads_to_it() {
+        let mut b = Clts::builder();
+        let live0 = b.state_with_name("live0".into()).unwrap();
+        let dead_init = b.state_with_name("dead_init".into()).unwrap();
+        let live1 = b.state_with_name("live1".into()).unwrap();
+        let only_to_dead = b.state_with_name("only_to_dead".into()).unwrap();
+        let dead = b.state_with_name("dead".into()).unwrap();
+        b.initial_state_id(live0);
+        b.initial_state_id(dead_init);
+        let x = b.labels().intern(["x_1"]).unwrap();
+        b.set_label_controllability(x, LabelControllability::Uncontrollable);
+        let y = b.labels().intern(["y_0"]).unwrap();
+        b.transition_ids(live0, &[x], live1);
+        b.transition_ids(live0, &[x], dead);
+        b.transition_ids(live0, &[y], only_to_dead);
+        b.transition_ids(live1, &[x, y], live0);
+        b.transition_ids(only_to_dead, &[y], dead);
+        b.with_valuation_for_state(
+            live1,
+            std::collections::BTreeMap::from([("q".to_string(), "1".to_string())]),
+        );
+        let product = b.build().unwrap();
+
+        let pruned = prune_dead_states(&product).unwrap();
+        let names: Vec<&str> = pruned
+            .states()
+            .filter_map(|s| pruned.state_name(s))
+            .collect();
+        assert_eq!(names, ["live0", "live1"]);
+        assert_eq!(
+            pruned.initial_states().len(),
+            1,
+            "the dead initial state is gone"
+        );
+        assert_eq!(
+            pruned
+                .states()
+                .map(|s| pruned.outgoing(s).len())
+                .sum::<usize>(),
+            2,
+            "the steps into dead states are gone with them"
+        );
+        let l1 = pruned
+            .states()
+            .find(|&s| pruned.state_name(s) == Some("live1"))
+            .unwrap();
+        assert_eq!(
+            pruned.state_valuation(l1).and_then(|v| v.get("q").cloned()),
+            Some("1".to_string())
+        );
+        let l0 = pruned
+            .states()
+            .find(|&s| pruned.state_name(s) == Some("live0"))
+            .unwrap();
+        let xid = pruned
+            .outgoing(l0)
+            .iter()
+            .flat_map(|t| t.labels().iter().copied())
+            .find(|&id| {
+                pruned
+                    .label_payload(id)
+                    .is_some_and(|p| p.first().map(String::as_str) == Some("x_1"))
+            })
+            .expect("x_1 kept");
+        assert_eq!(
+            pruned.label_controllability(xid),
+            Some(LabelControllability::Uncontrollable)
+        );
+        // Nothing dead: the same model comes back.
+        let again = prune_dead_states(&pruned).unwrap();
+        assert_eq!(again.states().count(), 2);
     }
 
     /// mununu#1249 — an instance input the top's logic feeds meets the shell on the everted net:

@@ -40,7 +40,7 @@ endmodule
 | `b_never_rises` = `nu X. ((!(u_b__q == 1)) && ([] X))` | VIOLATED | SATISFIED | SATISFIED (`b`) |
 | `b_can_rise` = `mu X. ((u_b__q == 1) \|\| (<> X))` | SATISFIED | VIOLATED | VIOLATED (`b`) |
 
-The "before" column is the issue's measurement (2026-11-23, `mununu-sva`, the composition before the refusal); the "now" column is `x1249_a_constant_the_top_ties_to_an_instance_input_is_in_the_composed_model`, run in the image on this change (TRANSCRIPT-DATE).
+The "before" column is the issue's measurement (2026-11-23, `mununu-sva`, the composition before the refusal); the "now" column is `x1249_a_constant_the_top_ties_to_an_instance_input_is_in_the_composed_model`, run in the image on this change (2026-12-10, `mununu-sva`, yosys 0.68+120).
 
 ## What the top can hold, and what the model does with it
 
