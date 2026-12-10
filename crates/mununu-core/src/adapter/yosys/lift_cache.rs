@@ -330,14 +330,13 @@ impl LiftCache {
     pub(super) fn store(&self, key: &LiftCacheKey, lift: &CachedLift) -> Result<(), String> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
+        // One staging directory per CALL (mununu#1302): two stores of one key from one process
+        // (two requests lifting the same design at once) were kept apart by the clock's
+        // nanoseconds alone.
         let staging = self.dir.join(format!(
-            ".staging-{}-{}-{nanos}",
+            ".staging-{}-{}",
             key.index(),
-            std::process::id()
+            crate::adapter::per_call_tag()
         ));
         let publish = || -> Result<(), String> {
             std::fs::create_dir_all(&staging)
