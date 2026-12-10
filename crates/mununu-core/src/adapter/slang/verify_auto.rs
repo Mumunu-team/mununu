@@ -18099,6 +18099,11 @@ module uart_tx(); endmodule"#;
     /// instance (OpenTitan's `ASSERT_PRIM_*_ERROR_TRIGGER_ALERT` shape, written through a macro):
     /// `u_a.…u_wptr`'s error does reach `alert_a` (HOLDS); `u_b`'s never reaches `alert_b`
     /// (VIOLATED, with a trace); the `for`-generate pair resolves per iteration (HOLDS ×2).
+    /// `u_rptr` never counts (`inc` tied low), but its `q` has no reset and no initializer, so
+    /// since mununu#1283 it starts at any value: a run that starts at `2'd3` sees `err_o` rise
+    /// at the first clock (its `$past` is 0 there), and `a_rptr_never` is VIOLATED over a free
+    /// start, which the `violated-from-free-start` note on that row says (HOLDS until #1283,
+    /// when every such register started at 0).
     #[test]
     #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
     fn e2e_hierarchical_references_name_their_instance() {
@@ -18141,10 +18146,21 @@ module uart_tx(); endmodule"#;
             b.counterexample.is_some(),
             "a trace for the violated instance"
         );
-        assert!(matches!(
-            rows("a_rptr_never")[0].outcome,
-            VerifyOutcome::Holds
-        ));
+        let rptr = rows("a_rptr_never")[0];
+        assert!(
+            matches!(rptr.outcome, VerifyOutcome::Violated { .. }),
+            "a free start of `u_rptr.q` (mununu#1283): {:?}",
+            rptr.outcome
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.kind == "violated-from-free-start"
+                    && n.property.as_deref() == Some(rptr.name.as_str())),
+            "the row says its VIOLATED may rest on the free start: {:?}",
+            report.notes
+        );
         let ep = rows("ep_alerts");
         assert_eq!(ep.len(), 2);
         assert!(ep.iter().all(|p| matches!(p.outcome, VerifyOutcome::Holds)));

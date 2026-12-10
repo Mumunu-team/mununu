@@ -44,3 +44,13 @@ A lift cache (`MUNUNU_LIFT_CACHE_DIR`) needs no clearing: its key holds the lift
 - An `x` in a declaration initializer (`logic q = 'x;`) was not measured.
 - A counterexample lists the design's inputs and registers at each step, not the value an `x` took.
 - Measured on one small design; how often an `x` reaches the lift on real designs, and what the added inputs cost there, was not measured.
+
+## Addendum 2026-12-09: a dead undef of the lift's own mux trees is not an `x` of the design (mununu#1303)
+
+> Source of truth: [`READ_X_AS_FREE`](../../crates/mununu-core/src/adapter/yosys/mod.rs) — surface: CLI+API (every `sv` verb that lifts, `mununu verify` with an RTL source).
+
+The first shipping of this reading also turned into free cells the undefs yosys's `proc` leaves in the mux trees it builds for `if (!rst) q <= 0; else case (q) … endcase`: the inner mux's else branch is an `x` the outer mux always overrides. A design with no `x` anywhere in its source then carried an `x-read-as-free` note naming the register, one more free cell per such register widened the exact engine's cone (three recorded verdicts went from definite to withheld on the bit cap), and the `mununu_x_*` cells reached fault sweeps and Verilator replays that have no signal for them (#1304, #1305).
+
+- **Now** the pass runs `opt_muxtree` first, which removes the mux branches a select signal makes unreachable and reads no `x` as a don't-care: a dead undef makes no cell and no note; a `'x` the design writes still becomes one free cell per constant, any value at every step.
+- **What you will see:** a design with no `x` in its source carries no `x-read-as-free` note. The lift script's text changed, so every lift-cache entry misses once and is rebuilt.
+- **Docker rebuild:** see the table at the top of this briefing; the same images, rebuilt on the commit that lands this addendum.

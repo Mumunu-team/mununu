@@ -2947,12 +2947,21 @@ pub(crate) const X_STATE_PREFIX: &str = "mununu_x_";
 /// reported as holding. There is no option for a narrower reading; a design that means a value
 /// assigns it, and an environment that pins one says so with an `assume`.
 ///
+/// `opt_muxtree` runs first (mununu#1303): `proc` leaves DEAD undefs in the mux trees it builds
+/// for `if (!rst) q <= 0; else case (q) …` — the inner mux's else branch is an `x` that is
+/// selected only when the outer mux overrides it — and `setundef` would make a free cell and an
+/// `x-read-as-free` note out of an `x` the design cannot observe and never wrote. `opt_muxtree`
+/// removes the branches a select signal makes unreachable and reads no `x` as a don't-care, so a
+/// live `'x` (a `default: q <= 'x`) stays any value. Measured 2026-12-09 in `mununu-sva`: a
+/// sync-reset case with no `x` in the source made 1 free cell, 0 with the pass; the same with
+/// `default: q <= 'x` made 2, 1 with it. (`opt_expr -mux_undef` would fold the live one too.)
+///
 /// The cells already free before the pass (a `--cutpoint`, a black box's outputs) are marked
-/// first, so the `rename` names only the ones the pass adds: [`X_STATE_PREFIX`] and a number.
+/// next, so the `rename` names only the ones the pass adds: [`X_STATE_PREFIX`] and a number.
 /// The names are how the report counts them (`lift_decisions::x_constants`): they are in the
 /// BTOR2 itself, so a lift read from the cache says the same.
-const READ_X_AS_FREE: &str = "setattr -set mununu_free_before_x 1 t:$anyseq; setundef -anyseq; \
-     rename -enumerate -pattern mununu_x_% t:$anyseq a:mununu_free_before_x %d";
+const READ_X_AS_FREE: &str = "opt_muxtree; setattr -set mununu_free_before_x 1 t:$anyseq; \
+     setundef -anyseq; rename -enumerate -pattern mununu_x_% t:$anyseq a:mununu_free_before_x %d";
 
 /// Spawn Yosys with the given script. Captures stdout/stderr — and the `error` lines of the
 /// full log kept at `log` (`-l`; `-q` keeps sv-elab's diagnostics off the console) — into the
@@ -6876,6 +6885,11 @@ endmodule
         for script in [per_module, flattened] {
             assert!(!script.contains("setundef -zero"), "{script}");
             assert!(!script.contains("setundef -anyconst"), "{script}");
+            let dead = script
+                .find("opt_muxtree; setattr -set mununu_free_before_x")
+                .unwrap_or_else(|| {
+                    panic!("the dead mux branches go first (mununu#1303): {script}")
+                });
             let mark = script
                 .find("setattr -set mununu_free_before_x 1 t:$anyseq")
                 .unwrap_or_else(|| panic!("the cells already free are marked: {script}"));
@@ -6884,7 +6898,10 @@ endmodule
                 .find(&format!("rename -enumerate -pattern {X_STATE_PREFIX}%"))
                 .unwrap_or_else(|| panic!("the added cells are named: {script}"));
             let write = script.find("write_btor").expect("the backend");
-            assert!(mark < pass && pass < name && name < write, "{script}");
+            assert!(
+                dead < mark && mark < pass && pass < name && name < write,
+                "{script}"
+            );
         }
     }
 
@@ -7756,6 +7773,41 @@ endmodule
             lifted.as_ref().is_ok_and(|b| !b.is_empty()),
             "the slang front-end should lift the while loop, got {lifted:?}"
         );
+    }
+
+    /// mununu#1303 — the x pass sees only the undefs the design can observe. `proc` leaves a
+    /// dead undef in the mux tree of `if (!rst) q <= 0; else case (q) …` (the inner mux's else
+    /// branch, overridden by the outer mux); the first row has no `x` in its source and gets no
+    /// `mununu_x_*` cell, the second writes `'x` in a `default:` branch and gets exactly one.
+    /// yosys + read_slang gated → the `mununu-sva` image.
+    #[test]
+    #[ignore = "requires the mununu-sva image (yosys + slang); run by the e2e sweep"]
+    fn e2e_x1303_a_dead_undef_of_the_mux_tree_is_not_an_x_constant() {
+        let case = |default_arm: &str| {
+            format!(
+                "module t(input logic clk, input logic rst_n, input logic d, output logic [1:0] st);\n\
+                   always_ff @(posedge clk)\n\
+                     if (!rst_n) st <= 2'd0;\n\
+                     else case (st)\n\
+                       2'd0: st <= d ? 2'd1 : 2'd0;\n\
+                       2'd1: st <= 2'd2;\n\
+                       default: st <= {default_arm};\n\
+                     endcase\n\
+                 endmodule\n"
+            )
+        };
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        for (arm, cells) in [("2'd0", 0usize), ("'x", 1)] {
+            let btor2 = sv_to_btor2(&case(arm), &yopts).expect("the design lifts");
+            let found = btor2.lines().filter(|l| l.contains(X_STATE_PREFIX)).count();
+            assert_eq!(
+                found, cells,
+                "`default: st <= {arm}`: {cells} x cell(s) expected in\n{btor2}"
+            );
+        }
     }
 
     // ----- Hierarchy JSON parser tests (yosys-free) ------------------
