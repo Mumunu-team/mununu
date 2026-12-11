@@ -2898,6 +2898,9 @@ fn e2e_opentitan_ip_edn_full() {
     // from `Error` the FSM never returns to `Idle`. The main FSM's row is refuted by the trap
     // certificate (ledger §3.18, 2026-10-21) with the path into `Error`; until then it was pinned ⊥ —
     // the state's cone is over the exact cap and the cube certified no MUST path into the trap.
+    // Since mununu#1216 that cone holds the design's `x` constants (73 `mununu_x_<n>` cells on
+    // `main` 60f2a33d); the certificate's free-leaf scan took them for lost drivers and withheld
+    // the search until mununu#1303, and the row shipped ⊥ with no `bottom_reason`.
     // Under the slang-only lift each endpoint row's 405-bit cone is over the exact cap: the exact
     // member refuses it at `prepare`, and its fallback, the scalable recoverability engine, refutes
     // the row with no path (mununu#849, measured on the SVA host 2026-11-05). The row names that
