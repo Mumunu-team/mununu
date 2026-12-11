@@ -20817,14 +20817,20 @@ endmodule
     /// lift reads `clk` as a free input, and on the parent the row shipped VIOLATED with no note;
     /// here it is withheld as ⊥ `violation-over-clock-as-data`, naming `clk`, with the may-trace
     /// kept. Controls in the same run, on the data-enabled latch `q`: `Transparent_A` HOLDS;
-    /// `Holds_A` is VIOLATED over a free start (since mununu#1283: `q` has no reset and no
-    /// initializer, so its storage starts at any value, while its `$past` shadow starts at 0 — a
-    /// run that starts at `q = 1` with `en` low violates at the first clock), which the
-    /// `violated-from-free-start` note on that row says (HOLDS until #1283, when every such
-    /// register started at 0); `Frozen_A`, the negative control, VIOLATED. The latch's memory
-    /// itself is kept (`q = en ? d : q`), and the two `mununu_x_*` cells of this lift sit in dead
-    /// branches of the latch's mux (`ite(ite(en, 1, 0), ite(en, d, x), q)`), which `opt_muxtree`
-    /// does not see through (mununu#1303).
+    /// `Holds_A` is VIOLATED, and the violation is the design's, not the model's: `q`'s storage
+    /// has no reset and no initializer, so since mununu#1283 it starts at any value (the
+    /// hardware powers up at one the design never establishes), and `$past(q)` at the first
+    /// clock is the formal convention — the shadow register starts at 0, where simulation has
+    /// `x` — so a run that starts at `q = 1` with `en` low violates at the first clock; the
+    /// `violated-from-free-start` note on that row says so (HOLDS until #1283, when every such
+    /// register started at 0). `Frozen_A`, the negative control, VIOLATED. Verilator status
+    /// (`--emit-testbench --replay`, Verilator 5.051 in `mununu-sva`, 2026-12-11): MATCH on both
+    /// rows, on the one register the trace names (`r`); the latch's storage and the `$past`
+    /// shadows are not RTL registers and are not compared, so the violation itself is
+    /// model-only. The latch's memory is kept in the model (`q = en ? d : q`), and the two
+    /// `mununu_x_*` cells of this lift sit in dead branches of the latch's mux
+    /// (`ite(ite(en, 1, 0), ite(en, d, x), q)`), which `opt_muxtree` does not see through
+    /// (mununu#1315).
     #[test]
     #[ignore = "requires slang + Yosys (use the mununu-sva docker image); run with --ignored"]
     fn e2e_a_latch_enabled_by_the_clock_level_withholds_its_violation() {
