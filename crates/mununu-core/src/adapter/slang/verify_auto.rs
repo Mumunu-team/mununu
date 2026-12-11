@@ -20816,8 +20816,15 @@ endmodule
     /// `posedge clk` flop, so `r` takes last cycle's `d` and `Follows_A` HOLDS on the hardware. The
     /// lift reads `clk` as a free input, and on the parent the row shipped VIOLATED with no note;
     /// here it is withheld as ⊥ `violation-over-clock-as-data`, naming `clk`, with the may-trace
-    /// kept. Control in the same run: a data-enabled latch's rows keep their verdicts (two HOLDS
-    /// and the negative control VIOLATED).
+    /// kept. Controls in the same run, on the data-enabled latch `q`: `Transparent_A` HOLDS;
+    /// `Holds_A` is VIOLATED over a free start (since mununu#1283: `q` has no reset and no
+    /// initializer, so its storage starts at any value, while its `$past` shadow starts at 0 — a
+    /// run that starts at `q = 1` with `en` low violates at the first clock), which the
+    /// `violated-from-free-start` note on that row says (HOLDS until #1283, when every such
+    /// register started at 0); `Frozen_A`, the negative control, VIOLATED. The latch's memory
+    /// itself is kept (`q = en ? d : q`), and the two `mununu_x_*` cells of this lift sit in dead
+    /// branches of the latch's mux (`ite(ite(en, 1, 0), ite(en, d, x), q)`), which `opt_muxtree`
+    /// does not see through (mununu#1303).
     #[test]
     #[ignore = "requires slang + Yosys (use the mununu-sva docker image); run with --ignored"]
     fn e2e_a_latch_enabled_by_the_clock_level_withholds_its_violation() {
@@ -20868,10 +20875,20 @@ endmodule
             "{:?}",
             by("Transparent_A")
         );
+        let holds = by("Holds_A");
         assert!(
-            matches!(by("Holds_A").outcome, VerifyOutcome::Holds),
-            "{:?}",
-            by("Holds_A")
+            matches!(holds.outcome, VerifyOutcome::Violated { .. }),
+            "a free start of the latch's storage (mununu#1283): {:?}",
+            holds.outcome
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.kind == "violated-from-free-start"
+                    && n.property.as_deref() == Some(holds.name.as_str())),
+            "the row says its VIOLATED may rest on the free start: {:?}",
+            report.notes
         );
         assert!(
             matches!(by("Frozen_A").outcome, VerifyOutcome::Violated { .. }),
