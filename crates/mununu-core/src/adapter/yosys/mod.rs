@@ -1473,7 +1473,123 @@ const KEEP_NAMED_NETS: &str = "setattr -set keep 1 w:* w:$* %d";
 /// `x1303_no_lift_script_leaves_a_signal_undriven`: no `No driver`, the same dead undefs removed
 /// (2 → 1 states on the partial case, 3 → 2 on the full case), a user `(* keep *)` the only
 /// `keep` left in the hierarchy JSON.
-const DEAD_MUX_BRANCHES: &str = "select -set mununu_user_keep w:* a:keep %i; setattr -set keep 1 w:* w:$* %d; opt_muxtree; setattr -unset keep w:* @mununu_user_keep %d";
+///
+/// The bracket also merges duplicate compares before the pass (mununu#1315). yosys-slang, not
+/// `proc`, lowers a case arm whose body holds a nested `if` as `arm = $mux(cond', body, x)` on the
+/// `$pmux`'s arm, where `cond'` is a SECOND cell computing the same compare as the arm's select
+/// bit; `opt_muxtree` reasons on signal identity, so it cannot see the guard's select is the
+/// arm's condition, and the guard's `x` survived as one `mununu_x_*` cell per such arm — 209 of
+/// OpenTitan edn's 219, none written by the design, every `unique case (state_q)` of its FSMs
+/// WITH a `default:` and `state_d = state_q` pre-assigned. `opt_merge` on the compare and logic
+/// cell types alone ([`MERGEABLE_COMPARE_CELLS`]), confined to the cells that feed a mux select
+/// ([`MERGE_IN_SELECT_CONES`]), makes the two cells one, and `opt_muxtree` then removes the arm
+/// by its own criterion. Before the merge, the `x` constants in THOSE
+/// cells' inputs become free cells of their own, named like the x reading's (the late
+/// [`READ_X_AS_FREE`] marks them free-before and leaves their names), because `opt_merge` reads
+/// two cells with equal connections as one and `1'x == 1'x`: an unrestricted merge folded eight
+/// undriven `$buf(x)` nets of edn into ONE free value and two registers written `'x` into one —
+/// an under-approximation (the design has every pair of values) — and a type-restricted merge
+/// without the early step still folds two `a & 1'bx` from two source sites. Measured 2026-12-11
+/// in `mununu-sva` (the lift's own script replayed): edn 219 → 12 free cells (6 once the
+/// example's shim drives its hookup nets), csrng 497 → 45 on the engine's own dump,
+/// the small OpenTitan corpus 25 / 15 / 24 / 38 / 98 / 50 / 13 / 77 / 31 → 0 / 1 / 0 / 0 / 0 / 0
+/// / 0 / 0 / 3, every register count unchanged, the hierarchy snapshot's net names and ports
+/// identical. What stays: a `$pmux` whose arms cover the select's values (dead by value
+/// coverage, not by a signal), a written `'x`, the live else of a `unique case` over an enum
+/// with fewer encodings than 2^n, a nested `if` on a variable assigned earlier in the same
+/// block (its guard feeds a SELECT port, outside the mux-tree analysis), an index that can run
+/// past its array, and the assertion shim's undriven nets. `opt_expr -mux_bool` before the pass
+/// dissolves the trees the pass needs (edn 12 → 131) and is not used.
+///
+/// The merge is confined to what `opt_muxtree` reads: the input cones of every `$mux` and
+/// `$pmux` through their `S` port, walked through the compare and logic types alone and
+/// intersected with them ([`MERGE_IN_SELECT_CONES`]). A compare whose result is data — an output
+/// `assign`, a flop's D — is never merged: `opt_merge` rewires the duplicate's output nets onto
+/// the survivor's, so a kept net of one statement becomes an alias of another statement's signal,
+/// and the cone of a property and the slice of its counterexample, which name the lines of every
+/// net on a signal, then list a line the property never reads — `assign grant_a = (state_q ==
+/// LANE_A)` entered the cone of a property over `state_q`
+/// (`e2e_the_slice_of_a_counterexample_names_the_lines_that_decided_it`, `lane_arbiter.sv:60`,
+/// 2026-12-11). Inside the select cones the same aliasing stands and is accepted: a condition two
+/// control statements compute verbatim is one signal, and a public net of the second names its
+/// line beside the first's. Measured 2026-12-11 in `mununu-sva`: the seventeen shapes of the
+/// battery give the confined merge the same counts as the type-wide one; `lane_arbiter`'s three
+/// output compares keep their cells (20 compare and logic cells after the bracket, 16 type-wide,
+/// 28 without the merge).
+const DEAD_MUX_BRANCHES: &str = "select -set mununu_user_keep w:* a:keep %i; setattr -set keep 1 w:* w:$* %d; setattr -set mununu_free_before_x 1 t:$anyseq; setundef -anyseq t:$eq t:$ne t:$logic_not t:$not t:$and t:$or t:$xor t:$xnor t:$reduce_or t:$reduce_and t:$reduce_xor t:$reduce_bool t:$logic_and t:$logic_or t:$lt t:$le t:$gt t:$ge; rename -enumerate -pattern mununu_x_% t:$anyseq a:mununu_free_before_x %d; select -set mununu_cmp t:$eq t:$ne t:$logic_not t:$not t:$and t:$or t:$xor t:$xnor t:$reduce_or t:$reduce_and t:$reduce_xor t:$reduce_bool t:$logic_and t:$logic_or t:$lt t:$le t:$gt t:$ge; select -set mununu_merge t:$mux t:$pmux %u %ci*:+$mux,$pmux[S]:+$eq,$ne,$logic_not,$not,$and,$or,$xor,$xnor,$reduce_or,$reduce_and,$reduce_xor,$reduce_bool,$logic_and,$logic_or,$lt,$le,$gt,$ge @mununu_cmp %i; opt_merge @mununu_merge; opt_muxtree; setattr -unset keep w:* @mununu_user_keep %d";
+
+/// The cell types the bracket merges (mununu#1315): compares and pure logic, whose output is a
+/// function of their inputs alone. Never a `$buf` (yosys-slang drives an undriven or x-assigned
+/// net with `$buf(x)`), a `$mux` / `$pmux` (an `x` arm), a flop (a free start value), a memory or
+/// an `$anyseq` (a free input): two of those with equal connections are two free values.
+pub(crate) const MERGEABLE_COMPARE_CELLS: &str = "t:$eq t:$ne t:$logic_not t:$not t:$and t:$or t:$xor t:$xnor t:$reduce_or t:$reduce_and t:$reduce_xor t:$reduce_bool t:$logic_and t:$logic_or t:$lt t:$le t:$gt t:$ge";
+
+/// Where the bracket merges (mununu#1315): the cells of [`MERGEABLE_COMPARE_CELLS`] in the input
+/// cones of the mux selects — every `$mux` / `$pmux` entered through its `S` port only, the cone
+/// walked through those types and no other (a flop, a `$buf`, an arithmetic cell ends it),
+/// intersected with the set `mununu_cmp` of those cells. The `%u` folds the two type patterns
+/// into one stack entry before `%ci*` (which expands the top entry only; `select` unions what is
+/// left on the stack, so without it the mux cells themselves would be merged — s8 of the
+/// battery, two registers written `'x`, gave 1).
+pub(crate) const MERGE_IN_SELECT_CONES: &str = "select -set mununu_merge t:$mux t:$pmux %u %ci*:+$mux,$pmux[S]:+$eq,$ne,$logic_not,$not,$and,$or,$xor,$xnor,$reduce_or,$reduce_and,$reduce_xor,$reduce_bool,$logic_and,$logic_or,$lt,$le,$gt,$ge @mununu_cmp %i";
+
+/// The bracket frees the `x` constants of exactly the cells it may merge, and merges no other
+/// type (checked when the crate compiles: the early free and the merge set name
+/// [`MERGEABLE_COMPARE_CELLS`] verbatim, and the merge runs on [`MERGE_IN_SELECT_CONES`]'s set).
+const _: () = {
+    const fn contains(hay: &str, needle: &str) -> bool {
+        let (h, n) = (hay.as_bytes(), needle.as_bytes());
+        if n.len() > h.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i + n.len() <= h.len() {
+            let mut k = 0;
+            while k < n.len() && h[i + k] == n[k] {
+                k += 1;
+            }
+            if k == n.len() {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+    const fn with(pass: &str, cells: &str) -> bool {
+        // "<pass> <cells>;" — the selection is the whole argument list of the pass.
+        let (p, c) = (pass.as_bytes(), cells.as_bytes());
+        let h = DEAD_MUX_BRANCHES.as_bytes();
+        let mut i = 0;
+        while i + p.len() + c.len() + 1 < h.len() {
+            let mut k = 0;
+            while k < p.len() && h[i + k] == p[k] {
+                k += 1;
+            }
+            if k == p.len() && h[i + k] == b' ' {
+                let mut m = 0;
+                while m < c.len() && h[i + k + 1 + m] == c[m] {
+                    m += 1;
+                }
+                if m == c.len() && h[i + k + 1 + m] == b';' {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+    assert!(with("setundef -anyseq", MERGEABLE_COMPARE_CELLS));
+    assert!(with("select -set mununu_cmp", MERGEABLE_COMPARE_CELLS));
+    assert!(contains(DEAD_MUX_BRANCHES, MERGE_IN_SELECT_CONES));
+    assert!(contains(
+        DEAD_MUX_BRANCHES,
+        "a:mununu_free_before_x %d; select -set mununu_cmp"
+    ));
+    assert!(contains(
+        DEAD_MUX_BRANCHES,
+        "@mununu_cmp %i; opt_merge @mununu_merge"
+    ));
+};
 
 /// The lift script with [`KEEP_NAMED_NETS`] and `opt_clean` spliced in before `write_btor`,
 /// when `stderr` is the BTOR backend's `Found topological loop` error — `None` for any other
@@ -8032,17 +8148,29 @@ endmodule
                 !READ_X_AS_FREE.contains("opt_muxtree"),
                 "after `dffunmap` the pass leaves registers undriven (mununu#1303)"
             );
+            // The bracket (mununu#1315) marks, frees and names the `x` constants of the cells it
+            // merges with the same three passes, so the x reading's own are the LAST ones.
             let mark = script
-                .find("setattr -set mununu_free_before_x 1 t:$anyseq")
+                .rfind("setattr -set mununu_free_before_x 1 t:$anyseq")
                 .unwrap_or_else(|| panic!("the cells already free are marked: {script}"));
-            let pass = script.find("setundef -anyseq").expect("the pass");
+            let pass = script.rfind("setundef -anyseq").expect("the pass");
             let name = script
-                .find(&format!("rename -enumerate -pattern {X_STATE_PREFIX}%"))
+                .rfind(&format!("rename -enumerate -pattern {X_STATE_PREFIX}%"))
                 .unwrap_or_else(|| panic!("the added cells are named: {script}"));
             let write = script.find("write_btor").expect("the backend");
+            let bracket_end = dead + "proc; ".len() + DEAD_MUX_BRANCHES.len();
             assert!(
-                dead < mark && mark < pass && pass < name && name < write,
+                dead < bracket_end
+                    && bracket_end < mark
+                    && mark < pass
+                    && pass < name
+                    && name < write,
                 "{script}"
+            );
+            assert_eq!(
+                script.matches("setundef -anyseq").count(),
+                2,
+                "the bracket's early pass and the x reading's late one, no other: {script}"
             );
         }
     }
@@ -9927,6 +10055,363 @@ endmodule
             "{DEAD_MUX_BRANCHES}"
         );
         assert_eq!(DEAD_MUX_BRANCHES.matches("opt_muxtree").count(), 1);
+        // mununu#1315 — between the marks and the pass: the `x` constants of the cells the merge
+        // may unify become named free cells first (the ones already free marked and left alone),
+        // then the merge, on the SAME cell types and no other, inside the mux selects' cones and
+        // nowhere else, then the pass.
+        let free_before = at("setattr -set mununu_free_before_x 1 t:$anyseq");
+        let early_x = at(&format!("setundef -anyseq {MERGEABLE_COMPARE_CELLS}"));
+        let early_name = at(&format!(
+            "rename -enumerate -pattern {X_STATE_PREFIX}% t:$anyseq a:mununu_free_before_x %d"
+        ));
+        let cmp = at(&format!("select -set mununu_cmp {MERGEABLE_COMPARE_CELLS}"));
+        let cones = at(MERGE_IN_SELECT_CONES);
+        let merge = at("opt_merge @mununu_merge");
+        assert!(
+            mark < free_before
+                && free_before < early_x
+                && early_x < early_name
+                && early_name < cmp
+                && cmp < cones
+                && cones < merge
+                && merge < pass,
+            "{DEAD_MUX_BRANCHES}"
+        );
+        assert_eq!(DEAD_MUX_BRANCHES.matches("opt_merge").count(), 1);
+        assert_eq!(DEAD_MUX_BRANCHES.matches("setundef").count(), 1);
+        // The walk enters a mux through its select alone, follows exactly the mergeable types,
+        // and the set is their intersection with those types (not the mux cells: two muxes with
+        // equal connections and an `x` arm are two values).
+        let walk_rule = format!(
+            "+{}",
+            MERGEABLE_COMPARE_CELLS
+                .split_whitespace()
+                .map(|t| t.trim_start_matches("t:"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert_eq!(
+            MERGE_IN_SELECT_CONES,
+            format!(
+                "select -set mununu_merge t:$mux t:$pmux %u %ci*:+$mux,$pmux[S]:{walk_rule} \
+                 @mununu_cmp %i"
+            )
+        );
+        for excluded in [
+            "$buf", "$mux", "$pmux", "dff", "$mem", "$anyseq", "$eqx", "$nex",
+        ] {
+            assert!(
+                !MERGEABLE_COMPARE_CELLS.contains(excluded),
+                "`{excluded}` cells are never merged: two with equal connections are two values"
+            );
+        }
+    }
+
+    // ----- mununu#1315: the guard mux of a case arm, and what the merge must leave ----------
+
+    /// A sparse enum (three of four encodings) and the FSM frame every shape below shares.
+    fn x1315_fsm(arms: &str) -> String {
+        format!(
+            "module t(input logic clk, input logic rst_n, input logic go, input logic inst, \
+               input logic [1:0] sel, input logic [3:0] len, output logic out);\n\
+               typedef enum logic [1:0] {{ A = 2'b00, B = 2'b01, C = 2'b11 }} st_e;\n\
+               st_e st_q, st_d; logic err;\n\
+               always_comb begin\n\
+                 st_d = st_q; out = 1'b0; err = 1'b0;\n\
+                 {arms}\n\
+               end\n\
+               always_ff @(posedge clk) if (!rst_n) st_q <= A; else st_q <= st_d;\n\
+             endmodule\n"
+        )
+    }
+
+    /// Every shape the bracket of [`DEAD_MUX_BRANCHES`] was measured on (2026-12-11,
+    /// `mununu-sva`, yosys 0.68+120 and 0.71+230 alike), as `(what, source, free cells)`: the
+    /// count of `mununu_x_*` states the lift leaves. The guard shapes go to 0; everything the
+    /// design means stays. The counts of the variants that were rejected are in the comments: a
+    /// row that moves is the fix changing direction, not a tolerance.
+    fn x1315_shapes() -> Vec<(&'static str, String, usize)> {
+        let ff = |arms: &str| {
+            format!(
+                "module t(input logic clk, input logic rst_n, input logic [1:0] sel, \
+                   output logic [3:0] q);\n\
+                   always_ff @(posedge clk) if (!rst_n) q <= '0; else case (sel) {arms} endcase\n\
+                 endmodule\n"
+            )
+        };
+        vec![
+            // dead by VALUE coverage, not by a signal: out of this fix's scope, stays (1 before too)
+            (
+                "a full 2-bit case with no default",
+                ff("2'd0: q <= 4'd1; 2'd1: q <= 4'd2; 2'd2: q <= 4'd4; 2'd3: q <= 4'd8;"),
+                1,
+            ),
+            // the else arm is LIVE (sel == 3 holds q): no cell, before and after
+            (
+                "a 3-arm case whose else arm holds",
+                ff("2'd0: q <= 4'd1; 2'd1: q <= 4'd2; 2'd2: q <= 4'd4;"),
+                0,
+            ),
+            // a written `'x` stays one free cell (`opt_expr -mux_undef` would fold it)
+            (
+                "a written 'x default",
+                ff("2'd0: q <= 4'd1; 2'd1: q <= 4'd2; default: q <= 'x;"),
+                1,
+            ),
+            // OpenTitan edn's shape: `unique case` WITH default, pre-assigned, a nested if in an
+            // arm — yosys-slang's guard mux re-tests the arm's condition with a second compare
+            // cell and an `x` else arm. 1 on the parent (opt_muxtree alone), 0 with the merge.
+            (
+                "a unique case with default and a nested if in an arm",
+                x1315_fsm(
+                    "unique case (st_q) A: begin if (go) st_d = B; end \
+                     B: begin st_d = C; out = 1'b1; end C: st_d = A; default: st_d = A; endcase",
+                ),
+                0,
+            ),
+            // the same without `unique`: the no-match arm is the pre-assigned hold, the guard
+            // the only `x`. 1 on the parent, 0 with the merge.
+            (
+                "a plain sparse case with no default and a nested if",
+                x1315_fsm(
+                    "case (st_q) A: begin if (go) st_d = B; end \
+                     B: begin st_d = C; out = 1'b1; end C: st_d = A; endcase",
+                ),
+                0,
+            ),
+            // `unique` on a sparse enum with NO default: yosys-slang marks it full_case, so the
+            // no-match arm (encoding 2'b10, live by value) is an `x` that must stay; the guard's
+            // goes. 2 on the parent, 1 with the merge.
+            (
+                "a unique case over a sparse enum with no default",
+                x1315_fsm(
+                    "unique case (st_q) A: begin if (go) st_d = B; end \
+                     B: begin st_d = C; out = 1'b1; end C: st_d = A; endcase",
+                ),
+                1,
+            ),
+            // a nested if on a variable assigned EARLIER in the same block: its guard feeds a
+            // SELECT port, outside the mux-tree analysis, and its dead `x` stays (csrng's
+            // `cmd_err_ack`, 15 cells). 3 on the parent, 1 with the merge; documented residue.
+            (
+                "a nested if on a block-local variable",
+                x1315_fsm(
+                    "unique case (st_q) A: begin if (sel == 2'd1) err = 1'b1; \
+                     if (err) begin out = 1'b1; st_d = C; end end \
+                     B: st_d = C; C: st_d = A; default: st_d = A; endcase",
+                ),
+                1,
+            ),
+            // sibling ifs inside an else-if arm, no block-local read: 7 on the parent, 0 now
+            (
+                "sibling ifs inside an else-if arm",
+                x1315_fsm(
+                    "unique case (st_q) A: begin if (sel == 2'd1) st_d = B; \
+                     else if (sel == 2'd2) begin if (inst) st_d = B; \
+                     if (!inst) begin out = 1'b1; st_d = C; end end end \
+                     B: st_d = C; C: st_d = A; default: st_d = A; endcase",
+                ),
+                0,
+            ),
+            // two registers written `'x` are two free values. An unrestricted `opt_merge` gave 1:
+            // yosys-slang drives each with `$buf(x)`, equal connections, one cell — the
+            // under-approximation the type list exists to prevent.
+            (
+                "two registers written 'x",
+                "module t(input logic clk, input logic [1:0] sel, output logic [3:0] a, \
+                   output logic [3:0] b);\n\
+                   always_ff @(posedge clk) begin\n\
+                     case (sel) 2'd0: a <= 4'd1; default: a <= 'x; endcase\n\
+                     case (sel) 2'd0: b <= 4'd1; default: b <= 'x; endcase\n\
+                   end\n\
+                 endmodule\n"
+                    .to_string(),
+                2,
+            ),
+            // two identical logic cells with an `x` input, from two source sites, are two free
+            // values. The type-restricted merge WITHOUT the early free step gave 1 — why the
+            // bracket frees those cells' `x` constants first.
+            (
+                "two identical `a & 1'bx` from two sites",
+                "module t(input logic [3:0] a, output logic p, output logic q);\n\
+                   assign p = a[0] & 1'bx;\n\
+                   assign q = a[0] & 1'bx;\n\
+                 endmodule\n"
+                    .to_string(),
+                2,
+            ),
+            // a named compare read by an `if` AND an output `assign`, duplicated by the arm's
+            // guard: the guard goes (0, control 1), the design's own cell survives the merge and
+            // the public net keeps its name (`x1315_a_duplicated_compare_outside_every_select_cone_stays_two_cells`
+            // reads the outputs).
+            (
+                "a named compare that is both a select and data",
+                "module t(input logic clk, input logic rst_n, input logic sel, input logic ack, \
+                   output logic out_a, output logic [2:0] cnt_q);\n\
+                   typedef enum logic [1:0] {A = 2'd0, B = 2'd1, C = 2'd2} st_e;\n\
+                   st_e st_q, st_d;\n\
+                   wire is_a = (st_q == A);\n\
+                   assign out_a = is_a;\n\
+                   always_comb begin\n\
+                     st_d = st_q;\n\
+                     unique case (st_q) A: if (sel) st_d = B; B: st_d = C; C: st_d = A; \
+                       default: st_d = A; endcase\n\
+                   end\n\
+                   always_ff @(posedge clk or negedge rst_n) begin\n\
+                     if (!rst_n) begin st_q <= A; cnt_q <= '0; end\n\
+                     else begin st_q <= st_d; \
+                       if (is_a && !ack) cnt_q <= cnt_q + 3'd1; else cnt_q <= '0; end\n\
+                   end\n\
+                 endmodule\n"
+                    .to_string(),
+                0,
+            ),
+            // an `x` freed by the bracket (in a logic cell) and one freed by the x reading (a
+            // written default): three cells, three names, one count
+            (
+                "an x freed before the merge and one freed after",
+                "module t(input logic clk, input logic [1:0] sel, input logic [3:0] a, \
+                   output logic p, output logic q, output logic [3:0] r);\n\
+                   assign p = a[0] & 1'bx;\n\
+                   assign q = a[0] & 1'bx;\n\
+                   always_ff @(posedge clk) case (sel) 2'd0: r <= 4'd1; default: r <= 'x; endcase\n\
+                 endmodule\n"
+                    .to_string(),
+                3,
+            ),
+        ]
+    }
+
+    fn x1315_free_cells(btor2: &str) -> usize {
+        btor2
+            .lines()
+            .filter(|l| l.split_whitespace().nth(1) == Some("state") && l.contains(X_STATE_PREFIX))
+            .count()
+    }
+
+    /// mununu#1315 — the class's enumerating test: every case-arm shape the bracket was measured
+    /// on, lifted by the real script, with the free cells it must leave. The two guard shapes
+    /// (edn's and the plain one) fail on the parent at 1. yosys + read_slang gated → the
+    /// tool-required tier.
+    #[test]
+    fn x1315_every_case_arm_shape_keeps_a_written_x_and_loses_the_guard_x() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        let mut wrong = Vec::new();
+        for (what, source, cells) in x1315_shapes() {
+            let btor2 = sv_to_btor2(&source, &yopts).expect(what);
+            let found = x1315_free_cells(&btor2);
+            if found != cells {
+                wrong.push(format!(
+                    "{what}: {found} free cell(s), {cells} expected\n{btor2}"
+                ));
+            }
+            let names: std::collections::BTreeSet<&str> = btor2
+                .lines()
+                .filter(|l| l.contains(X_STATE_PREFIX))
+                .filter_map(|l| l.split_whitespace().find(|w| w.starts_with(X_STATE_PREFIX)))
+                .collect();
+            assert_eq!(
+                names.len(),
+                found,
+                "{what}: every free cell has a name of its own"
+            );
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+    }
+
+    /// mununu#1315 — the merge is confined to the mux selects' cones: a compare duplicated
+    /// OUTSIDE every select cone (two output `assign`s of the same compare) stays two cells and
+    /// two outputs, where the type-wide merge left one cell and `q` an alias of `p`
+    /// (`connect \q \p` in the dump) — the aliasing that put `lane_arbiter.sv:60` into a cone it
+    /// is not in. And inside a select cone the design's own named compare survives the merge with
+    /// the arm's guard, the public net keeping its name: `out_a` is an output of the model.
+    /// yosys + read_slang gated → the tool-required tier.
+    #[test]
+    fn x1315_a_duplicated_compare_outside_every_select_cone_stays_two_cells() {
+        if !yosys_available() {
+            eprintln!("yosys with read_slang not available; skipping");
+            return;
+        }
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            frontend: SvFrontend::Slang,
+            ..Default::default()
+        };
+        let btor2 = sv_to_btor2(
+            "module t(input logic [3:0] a, output logic p, output logic q);\n\
+               assign p = (a == 4'd1);\n\
+               assign q = (a == 4'd1);\n\
+             endmodule\n",
+            &yopts,
+        )
+        .expect("the lift");
+        let eq_nodes = btor2
+            .lines()
+            .filter(|l| l.split_whitespace().nth(1) == Some("eq"))
+            .count();
+        assert_eq!(
+            eq_nodes, 2,
+            "two compare cells, neither in a select cone:\n{btor2}"
+        );
+        for out in ["p", "q"] {
+            assert!(
+                btor2.lines().any(|l| {
+                    let mut w = l.split_whitespace();
+                    w.nth(1) == Some("output") && w.nth(1) == Some(out)
+                }),
+                "`{out}` is an output of the model:\n{btor2}"
+            );
+        }
+        assert_eq!(x1315_free_cells(&btor2), 0);
+        let (what, source, cells) = x1315_shapes()
+            .into_iter()
+            .find(|(what, _, _)| *what == "a named compare that is both a select and data")
+            .expect("the shape is in the table");
+        let btor2 = sv_to_btor2(&source, &yopts).expect(what);
+        assert_eq!(x1315_free_cells(&btor2), cells, "{what}:\n{btor2}");
+        assert!(
+            btor2.lines().any(|l| {
+                let mut w = l.split_whitespace();
+                w.nth(1) == Some("output") && w.nth(1) == Some("out_a")
+            }),
+            "the public net of the compare that survived the merge is an output of the model:\n{btor2}"
+        );
+    }
+
+    /// mununu#1315 — a cell the bracket frees (an `x` in a logic cell, before the merge) is in
+    /// the same name space and on the same report path as one the x reading frees after
+    /// `dffunmap`: `lift_decisions::x_constants` counts both and names what each reaches.
+    #[test]
+    fn x1315_an_x_freed_before_the_merge_is_counted_like_one_freed_after() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let (what, source, cells) = x1315_shapes()
+            .into_iter()
+            .find(|(what, _, _)| what.starts_with("an x freed before"))
+            .expect("the early-and-late shape");
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        let btor2 = sv_to_btor2(&source, &yopts).expect(what);
+        let x = crate::adapter::lift_decisions::x_constants(&btor2).expect("free cells");
+        assert_eq!((x.count, x.bits), (cells, 1 + 1 + 4), "{what}\n{btor2}");
+        for name in ["p", "q", "r"] {
+            assert!(
+                x.reaches.iter().any(|r| r == name),
+                "{name} is reached by one of them: {:?}\n{btor2}",
+                x.reaches
+            );
+        }
     }
 
     /// mununu#1303 — the pass that drops dead mux branches runs right after `proc`, never after

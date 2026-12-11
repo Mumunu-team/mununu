@@ -556,10 +556,11 @@ pub(crate) fn x_free_note(x: &XConstants, conclusion: &str) -> VerificationNote 
         ),
         detail: format!(
             "The design assigns `x` there (an `'x` in an assignment, a `default:` branch or a \
-             reset value), which leaves the value open: a tool that builds the design may pick \
-             any, and a different one at each use. {reaches} {conclusion} To close a value, \
-             assign it in the RTL; to say the environment keeps a signal at one, add an \
-             `assume` on that signal."
+             reset value), reads an array or a part-select with an index that can run past its \
+             end, or leaves a net undriven, which leaves the value open: a tool that builds the \
+             design may pick any, and a different one at each use. {reaches} {conclusion} To \
+             close a value, assign it in the RTL; to say the environment keeps a signal at one, \
+             add an `assume` on that signal."
         ),
         items: x.reaches.clone(),
         property: None,
