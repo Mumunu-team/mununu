@@ -67,9 +67,16 @@ pub struct DeadFreeCells {
     pub removed_bits: u64,
     /// Cells some kept node observes for some state (`sat`, or an observer with no query).
     pub kept: usize,
-    /// Cells left free undecided: a stop on the resource limit, a cell past the cap, or a design
-    /// the encoder could not take (`abstained` says which).
+    /// Cells left free undecided: `stopped_by_limit + stopped_by_cap + not_encodable`.
     pub stopped: usize,
+    /// Undecided because z3 ran out of the resource limit on the cell's query.
+    pub stopped_by_limit: usize,
+    /// Undecided because the cell came after the cap: no query ran.
+    pub stopped_by_cap: usize,
+    /// Undecided because this check cannot encode the question — the encoder refused the design
+    /// (`abstained` says why), did not declare the cell, or has no term for a kept node in its
+    /// fan-out (an array-valued `next`). A limit of the check, nothing to set.
+    pub not_encodable: usize,
     /// Why no query ran, when the solver half abstained as a whole (the encoder refused the
     /// design); every queued cell is then `stopped`.
     pub abstained: Option<String>,
@@ -127,7 +134,18 @@ pub(crate) fn remove_unobservable(btor2: &str) -> (String, Option<DeadFreeCells>
             match verdict {
                 Verdict::Dead => removed.push((nid, sort, name, width)),
                 Verdict::Observable => tally.kept += 1,
-                Verdict::Undecided => tally.stopped += 1,
+                Verdict::StoppedByLimit => {
+                    tally.stopped += 1;
+                    tally.stopped_by_limit += 1;
+                }
+                Verdict::StoppedByCap => {
+                    tally.stopped += 1;
+                    tally.stopped_by_cap += 1;
+                }
+                Verdict::NotEncodable => {
+                    tally.stopped += 1;
+                    tally.not_encodable += 1;
+                }
             }
         }
     }
@@ -241,12 +259,17 @@ fn limits() -> (Option<u32>, usize) {
 enum Verdict {
     Dead,
     Observable,
-    Undecided,
+    /// z3 ran out of the resource limit.
+    StoppedByLimit,
+    /// Past the cap: no query ran.
+    StoppedByCap,
+    /// The encoder has no term for the question.
+    NotEncodable,
 }
 
 /// One miter per queued cell, in one z3 scope over one encoding of the design. The verdicts
-/// align with `queue`; cells past `cap` are `Undecided`. `Err(why)` when the encoder refused the
-/// design: every verdict is then `Undecided`.
+/// align with `queue`; cells past `cap` are `StoppedByCap`. `Err(why)` when the encoder refused
+/// the design: every verdict is then `NotEncodable`.
 fn query(
     file: &Btor2File,
     queue: &[(Nid, Nid, String, u64, Vec<Nid>)],
@@ -277,7 +300,7 @@ fn query(
                     Err(format!(
                         "the design's BTOR2 is outside what the encoder takes: {e}"
                     )),
-                    vec![Verdict::Undecided; queue.len()],
+                    vec![Verdict::NotEncodable; queue.len()],
                 );
             }
         };
@@ -288,12 +311,12 @@ fn query(
         let mut verdicts = Vec::with_capacity(queue.len());
         for (i, (cell, _, _, width, observers)) in queue.iter().enumerate() {
             if i >= cap {
-                verdicts.push(Verdict::Undecided);
+                verdicts.push(Verdict::StoppedByCap);
                 continue;
             }
             let Some(xa) = view.curr_signal(*cell).cloned() else {
                 // The encoder did not declare the cell: not a question the pass can settle.
-                verdicts.push(Verdict::Undecided);
+                verdicts.push(Verdict::NotEncodable);
                 continue;
             };
             let w = u32::try_from(*width).unwrap_or(u32::MAX);
@@ -307,7 +330,7 @@ fn query(
             if diffs.len() != observers.len() {
                 // A kept node the encoder has no term for: the walk says it depends on the cell,
                 // the encoding cannot ask; the cell stays.
-                verdicts.push(Verdict::Undecided);
+                verdicts.push(Verdict::NotEncodable);
                 continue;
             }
             let solver = z3::Solver::new();
@@ -319,7 +342,7 @@ fn query(
             verdicts.push(match solver.check() {
                 z3::SatResult::Unsat => Verdict::Dead,
                 z3::SatResult::Sat => Verdict::Observable,
-                z3::SatResult::Unknown => Verdict::Undecided,
+                z3::SatResult::Unknown => Verdict::StoppedByLimit,
             });
         }
         (Ok(()), verdicts)
@@ -327,7 +350,9 @@ fn query(
 }
 
 /// The model with each removed cell's `state` line replaced by a `zero` of the same sort at the
-/// same id, the cell's name kept as a comment; every other line verbatim.
+/// same id, preceded by a comment line naming the cell (a `;` line of its own, the form yosys
+/// opens every lift with, so every reader of the lift — the parser, btormc, pono, rIC3's
+/// converter, the Verilator replay — already takes it); every other line verbatim.
 fn rewrite(btor2: &str, removed: &[(Nid, Nid, String, u64)]) -> String {
     let by_nid: HashMap<Nid, (&Nid, &String)> = removed
         .iter()
@@ -342,9 +367,9 @@ fn rewrite(btor2: &str, removed: &[(Nid, Nid, String, u64)]) -> String {
         match nid.and_then(|n| by_nid.get(&n)) {
             Some((sort, name)) => {
                 out.push_str(&format!(
-                    "{} zero {sort} ; {name}: an `x` constant of the design no named net, \
-                     register, output or constraint can observe, for any of its values, in any \
-                     state (mununu#1315)\n",
+                    "; {name}: an `x` constant of the design no named net, register, output or \
+                     constraint can observe, for any of its values, in any state (mununu#1315)\n\
+                     {} zero {sort}\n",
                     nid.unwrap_or_default()
                 ));
             }
@@ -392,35 +417,43 @@ pub(crate) fn note(
              assigns `x` there; the model simply has nothing that reads it. ",
         );
     }
-    if d.stopped > 0 {
+    if d.stopped_by_cap > 0 {
+        detail.push_str(&format!(
+            "{} stopped on `{CAP_ENV}` (constants the check may query, now {}): raise it to \
+             query them; a constant left free is read as it was before this check existed. ",
+            d.stopped_by_cap, d.cap
+        ));
+    }
+    if d.stopped_by_limit > 0 {
+        match d.rlimit {
+            Some(units) => detail.push_str(&format!(
+                "{} stopped on `{RLIMIT_ENV}` (z3 resource units per constant, now {units}; `0` \
+                 = no limit): raise it to settle them; a constant left free is read as it was \
+                 before this check existed. ",
+                d.stopped_by_limit
+            )),
+            None => detail.push_str(&format!(
+                "{} could not be settled by z3 with no resource limit: there is nothing more to \
+                 set; they stay free, which is the reading every `x` constant had before this \
+                 check existed. ",
+                d.stopped_by_limit
+            )),
+        }
+    }
+    if d.not_encodable > 0 {
         match &d.abstained {
             Some(why) => detail.push_str(&format!(
-                "The check could not run on this model ({why}); those constants stay free, \
-                 as every `x` constant did before this check existed. There is nothing to set. "
+                "The check could not run on this model ({why}); those {} constants stay free, as \
+                 every `x` constant did before this check existed. A limit of this check, nothing \
+                 to set. ",
+                d.not_encodable
             )),
-            None => {
-                let at_limits = d.rlimit.is_none() && d.cap >= d.checked;
-                if at_limits {
-                    detail.push_str(
-                        "The check ran with no resource limit and a cap above the number of \
-                         constants and still could not settle them: there is nothing more to \
-                         set; they stay free, which is the reading every `x` constant had before \
-                         this check existed. ",
-                    );
-                } else {
-                    let rl = d
-                        .rlimit
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|| "unbounded".to_string());
-                    detail.push_str(&format!(
-                        "The check stopped on its limits: `{RLIMIT_ENV}` (z3 resource units per \
-                         constant, now {rl}; `0` = no limit) or `{CAP_ENV}` (constants the check \
-                         may query, now {}). Raise the one that stopped it; a constant left free \
-                         is read as it was before this check existed. ",
-                        d.cap
-                    ));
-                }
-            }
+            None => detail.push_str(&format!(
+                "{} are read by a node this check cannot encode (an array-valued value): they \
+                 stay free, as every `x` constant did before this check existed. A limit of this \
+                 check, nothing to set. ",
+                d.not_encodable
+            )),
         }
     }
     detail.push_str(&format!(
@@ -471,17 +504,20 @@ mod tests {
         let (out, d) = tally(m);
         assert_eq!(counts(&d), (1, 1, 0, 0), "{d:?}");
         assert_eq!(d.removed_bits, 4);
+        // The comment names the cell on a line of its own; the node line is a plain `zero`.
         assert!(
             out.lines()
                 .nth(1)
-                .is_some_and(|l| l.starts_with("2 zero 1 ;")),
+                .is_some_and(|l| l.starts_with("; mununu_x_0: "))
+                && out.lines().nth(2) == Some("2 zero 1"),
             "{out}"
         );
         assert!(!out.contains("state 1 mununu_x_0"));
         let file = crate::adapter::btor2::parser::parse(&out).expect("the rewritten model parses");
         assert_eq!(file.lines.len(), 9);
-        // Every other line is verbatim.
-        for (a, b) in m.lines().zip(out.lines()) {
+        // Every other line is verbatim (the comment line is the one insertion).
+        let kept: Vec<&str> = out.lines().filter(|l| !l.starts_with(';')).collect();
+        for (a, b) in m.lines().zip(kept) {
             if !a.starts_with("2 ") {
                 assert_eq!(a, b);
             }
@@ -495,7 +531,8 @@ mod tests {
         let m = "1 sort bitvec 1\n2 state 1 mununu_x_0\n3 input 1 a\n4 and 1 2 3\n5 output 3 y\n";
         let (out, d) = tally(m);
         assert_eq!(counts(&d), (1, 1, 0, 0), "{d:?}");
-        assert!(out.starts_with("1 sort bitvec 1\n2 zero 1 ;"));
+        assert!(out.starts_with("1 sort bitvec 1\n; mununu_x_0: "), "{out}");
+        assert!(out.contains("\n2 zero 1\n"), "{out}");
     }
 
     /// The same cell with a NAME on the net it drives is observable: a property may bind that
@@ -566,7 +603,8 @@ mod tests {
         }
     }
 
-    /// The cap: cells past it are undecided, not removed, and the note names both variables.
+    /// The cap: cells past it are undecided, not removed, and the note names the cap — the
+    /// variable that stopped them — and not the resource limit, which did not.
     #[test]
     fn x1315_a_cell_past_the_cap_stays_free_and_the_note_says_what_to_set() {
         let _cap = crate::adapter::env_var::override_for_test(CAP_ENV, "1");
@@ -575,15 +613,36 @@ mod tests {
                  10 ite 1 8 4 3\n11 add 1 9 10\n12 output 11 y\n";
         let (_, d) = tally(m);
         assert_eq!(counts(&d), (2, 1, 0, 1), "{d:?}");
+        assert_eq!(
+            (d.stopped_by_cap, d.stopped_by_limit, d.not_encodable),
+            (1, 0, 0)
+        );
         let n = note(&d).expect("a note");
         assert_eq!(n.kind, X_NOT_OBSERVABLE);
         assert!(n.summary.contains("1 `x` constant(s)") && n.summary.contains("1 more"));
         assert!(
-            n.detail.contains(RLIMIT_ENV) && n.detail.contains(CAP_ENV),
+            n.detail.contains(CAP_ENV) && !n.detail.contains(RLIMIT_ENV),
             "{}",
             n.detail
         );
         assert!(n.detail.contains("now 1)"), "{}", n.detail);
+        // The other cause, alone: a stop on the resource limit names the limit, not the cap.
+        let limited = DeadFreeCells {
+            checked: 1,
+            stopped: 1,
+            stopped_by_limit: 1,
+            rlimit: Some(7),
+            cap: DEFAULT_CAP,
+            ..DeadFreeCells::default()
+        };
+        let n = note(&limited).expect("a note");
+        assert!(
+            n.detail.contains(RLIMIT_ENV)
+                && n.detail.contains("now 7")
+                && !n.detail.contains(CAP_ENV),
+            "{}",
+            n.detail
+        );
     }
 
     /// With no limit and the cap above the count, an undecided cell says there is nothing to
@@ -594,13 +653,14 @@ mod tests {
             checked: 3,
             kept: 2,
             stopped: 1,
+            stopped_by_limit: 1,
             rlimit: None,
             cap: 1024,
             ..DeadFreeCells::default()
         };
         let n = note(&d).expect("a note");
         assert!(n.detail.contains("nothing more to set"), "{}", n.detail);
-        assert!(!n.detail.contains(RLIMIT_ENV));
+        assert!(!n.detail.contains(RLIMIT_ENV) && !n.detail.contains(CAP_ENV));
         let quiet = DeadFreeCells {
             checked: 2,
             kept: 2,
@@ -610,12 +670,31 @@ mod tests {
         let abstained = DeadFreeCells {
             checked: 1,
             stopped: 1,
+            not_encodable: 1,
             abstained: Some("an operator the encoder does not take".into()),
             ..DeadFreeCells::default()
         };
         let n = note(&abstained).expect("a note");
         assert!(
             n.detail.contains("nothing to set") && n.detail.contains("encoder"),
+            "{}",
+            n.detail
+        );
+        // A kept node the encoder has no term for, with the design otherwise encoded: the same
+        // "limit of the check", no variable named.
+        let unencodable = DeadFreeCells {
+            checked: 1,
+            stopped: 1,
+            not_encodable: 1,
+            rlimit: Some(DEFAULT_RLIMIT),
+            cap: DEFAULT_CAP,
+            ..DeadFreeCells::default()
+        };
+        let n = note(&unencodable).expect("a note");
+        assert!(
+            n.detail.contains("nothing to set")
+                && !n.detail.contains(RLIMIT_ENV)
+                && !n.detail.contains(CAP_ENV),
             "{}",
             n.detail
         );
@@ -763,7 +842,17 @@ mod tests {
                 crate::adapter::btor2::parser::parse(&after).is_ok(),
                 "{what}: the rewritten model parses\n{after}"
             );
-            assert_eq!(btor2.lines().count(), after.lines().count(), "{what}");
+            // One comment line of its own per removed cell; every other line verbatim.
+            assert_eq!(
+                btor2.lines().count() + removed,
+                after.lines().count(),
+                "{what}"
+            );
+            assert_eq!(
+                after.lines().filter(|l| l.starts_with(';')).count(),
+                btor2.lines().filter(|l| l.starts_with(';')).count() + removed,
+                "{what}"
+            );
             if what.starts_with("an undriven named net") {
                 // The reviewer's case: the net keeps its name on a free value, and the pass
                 // changed nothing — a property on `unused_assert_connected` reads a free cell.
