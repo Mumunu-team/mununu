@@ -55,3 +55,11 @@ The first shipping of this reading also turned into free cells the undefs yosys'
 - **What you will see:** a design with no `x` in its source carries no `x-read-as-free` note. The lift script's text changed, so every lift-cache entry misses once and is rebuilt.
 - **Docker rebuild:** see the table at the top of this briefing; the same images, rebuilt on the commit that lands this addendum.
 - **Not covered by the addendum:** a `case` that covers every value of its select and has no `default` still carries one `mununu_x_*` cell per such register and its `x-read-as-free` note (the "no arm matched" branch, dead by value coverage, which `opt_muxtree` cannot see); the reading stays an over-approximation, so no verdict changes, and the cone is one cell wider than the design: mununu#1315.
+
+## Addendum 2026-12-11: an `x` constant in a register's cone does not withhold the trap certificate (mununu#1303)
+
+- **Before** this addendum the trap certificate — the lane that refutes `AG EF good` (`sv verify-recoverability`, `sv verify-auto`'s recoverability rows) by a path into a closed set — was not attempted when the target register's cone held a state with no `next`, and since the reading above an `x` constant is one: on a design whose lift carries them, the row that the certificate used to refute came back ⊥ (OpenTitan edn's `edn_main_sm_recover_idle`: 73 such cells in the cone, every one the lift's own).
+- **Now** the scan leaves an `x` constant out and still withholds the search on a cut point, a black-boxed output or an undriven net. Inside the search the `x` stays a fresh free value at every step: the trap must be closed for every value of every `x`, and the path into it is a run of the design as written.
+- **What you will see:** such a row moves from ⊥ (with a `trap-certificate-withheld` note listing `mununu_x_*` items) to `violated`, `decided_by: trap-certificate`, with its path; the `verdict-over-x` note on the row says how many `x` constants are in its cone. A row withheld over a cut point or a black box is unchanged.
+- **Docker rebuild:** see the table at the top of this briefing; the same images, rebuilt on the commit that lands this addendum.
+- **Not covered by the addendum:** the ⊥ row carried no `bottom_reason` while the note said why (mununu#1319); the phantom cells themselves (mununu#1315).
