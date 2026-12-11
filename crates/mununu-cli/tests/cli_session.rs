@@ -736,12 +736,10 @@ fn reports_a_merge(report: MergeReport, stdout: &str) -> Result<bool, String> {
     };
     match report {
         MergeReport::LiftNotes => match notes_under("lift_notes")? {
+            // The key is absent when the lift has nothing to say; present, it may carry other
+            // notes (a free start, an `x` read as free) beside or instead of the caveat.
             None => Ok(false),
-            // The key is absent when there is nothing to say: present, it holds the caveat.
-            Some(notes) if notes.iter().any(is_the_caveat) => Ok(true),
-            Some(notes) => Err(format!(
-                "`lift_notes` is present without the caveat: {notes:?}"
-            )),
+            Some(notes) => Ok(notes.iter().any(is_the_caveat)),
         },
         MergeReport::Notes => {
             let notes = notes_under("notes")?.ok_or("the report has no `notes`")?;
@@ -982,11 +980,12 @@ fn sv_cegar_lifts_the_design_its_lift_arguments_describe() -> Result<(), Box<dyn
     };
     let file = [by_param.to_str().unwrap()];
 
-    // The parameter's default: one clock domain, nothing for the lift to report.
+    // The parameter's default: one clock domain, so the lift says nothing of its clocks (other
+    // lift notes may be there).
     let plain = report(&cegar(&file, "st == 1", &[])?)?;
     assert!(
-        plain.get("lift_notes").is_none(),
-        "a lift with nothing to say adds no `lift_notes`: {plain}"
+        kinds(&plain).iter().all(|k| !k.starts_with("clock-")),
+        "a one-clock lift says nothing of its clocks: {plain}"
     );
 
     // `--param SPLIT=1` gives the design a second domain: refused without the opt-in.
