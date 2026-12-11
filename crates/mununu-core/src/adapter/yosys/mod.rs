@@ -10326,6 +10326,76 @@ endmodule
         assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
     }
 
+    /// mununu#1315 (R3) — the reproducer: csrng's `cmd_err_ack` shape, a nested `if` on a
+    /// block-local variable inside a `case` arm, lifted and verified through `verify_auto`.
+    /// yosys-slang materialises the variable's value-at-that-point as `ite(arm, 1, x)` whose `x`
+    /// is picked only outside the arm and read only inside it, so no mux pass removes it and
+    /// the parent reports one `x` constant read as free (`x-read-as-free`, 15 of them on
+    /// csrng). After the unobservable-cell pass the report counts none: the cell is left out of
+    /// the model before any engine sees it. Only surfaces the parent has are read here, so
+    /// `make verify-repro` can build this test against it. yosys + read_slang gated → the
+    /// tool-required tier.
+    #[test]
+    fn x1315_the_guard_x_of_a_nested_if_inside_a_case_arm_is_not_read_as_free() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let source = "// @mununu_guarantee (st_o <= 3)\n\
+            module t(input logic clk, input logic rst_n, input logic a, input logic b, \
+            output logic pop, output logic [1:0] st_o);\n\
+            typedef enum logic [1:0] {IDLE, RUN, DONE} st_e; st_e st_q, st_d;\n\
+            logic err;\n\
+            always_comb begin\n  st_d = st_q; pop = 1'b0; err = 1'b0;\n\
+              unique case (st_q)\n    IDLE: if (a) st_d = RUN;\n\
+                RUN: begin\n      if (b) err = 1'b1;\n      if (err) begin pop = 1'b1; \
+            st_d = DONE; end\n    end\n    DONE: st_d = IDLE;\n    default: st_d = IDLE;\n\
+              endcase\nend\n\
+            always_ff @(posedge clk or negedge rst_n) if (!rst_n) st_q <= IDLE; \
+            else st_q <= st_d;\n\
+            assign st_o = st_q;\nendmodule\n";
+        let sources = vec![("t.sv".to_string(), source.to_string())];
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        let report = crate::planner::verify_auto(
+            &sources,
+            &yopts,
+            &crate::adapter::slang::verify_auto::VerifyAutoOptions::default(),
+        )
+        .expect("verify_auto lifts and verifies the shape");
+        let read_as_free = report
+            .diagnostics
+            .x_constants
+            .as_ref()
+            .map_or(0, |x| x.count);
+        let notes: Vec<&str> = report
+            .notes
+            .iter()
+            .filter(|n| n.kind == "x-read-as-free")
+            .map(|n| n.summary.as_str())
+            .collect();
+        assert_eq!(
+            (read_as_free, notes.len()),
+            (0, 0),
+            "the arm's guard `x` is not an `x` constant of the design: {notes:?}"
+        );
+        let probe = report
+            .properties
+            .iter()
+            .find(|p| p.name.contains("ann_guarantee"))
+            .expect("the @mununu_guarantee row is present");
+        assert!(
+            matches!(
+                probe.outcome,
+                crate::adapter::slang::verify_auto::VerifyOutcome::Holds
+            ),
+            "a two-bit register is at most 3: {:?}",
+            probe.outcome
+        );
+    }
+
     /// mununu#1315 — the merge is confined to the mux selects' cones: a compare duplicated
     /// OUTSIDE every select cone (two output `assign`s of the same compare) stays two cells and
     /// two outputs, where the type-wide merge left one cell and `q` an alias of `p`

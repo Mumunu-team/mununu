@@ -183,6 +183,44 @@
       ],
       "type": "object"
     },
+    "DeadFreeCellsView": {
+      "description": "mununu#1315 — the tally of the unobservable-cell pass (`diagnostics.dead_free_cells`).",
+      "properties": {
+        "checked": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "kept": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "removed": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "removed_bits": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "stopped": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "checked",
+        "kept",
+        "removed",
+        "removed_bits",
+        "stopped"
+      ],
+      "type": "object"
+    },
     "EstimateView": {
       "description": "Roadmap J2 — one property's cost estimate.",
       "properties": {
@@ -416,6 +454,17 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "dead_free_cells": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DeadFreeCellsView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "mununu#1315 — the unobservable-cell pass over the lift's free cells: how many it checked, removed (no named net, register, output or constraint can observe them in any state), kept, and left undecided (a limit; the `x-not-observable` note names what to set). Absent when the lift had no free cell."
         },
         "fault_model": {
           "description": "The fault-injection posture this run was under (`faults` / `fault_model`), as one label; `null` without one. A verdict under a posture is a claim about the design WITH an adversary at the listed sites, so the scope ships with it.",

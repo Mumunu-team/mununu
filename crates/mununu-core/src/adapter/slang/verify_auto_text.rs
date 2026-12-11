@@ -520,6 +520,13 @@ pub(super) fn build_notes(
             .as_ref()
             .map(|x| crate::adapter::lift_decisions::x_free_note(x, ON_AN_X_VALUE)),
     );
+    // mununu#1315 — the free cells the pass removed or could not settle (Info): a reader who
+    // sees fewer `x` constants than the design writes learns why, and what to set.
+    notes.extend(
+        d.dead_free_cells
+            .as_ref()
+            .and_then(crate::adapter::btor2::dead_free_cells::note),
+    );
 
     // Config concretization (ScopeCaveat) — H.J.b; present only when the user
     // pinned config inputs to constants.

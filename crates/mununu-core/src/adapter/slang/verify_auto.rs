@@ -567,6 +567,11 @@ pub struct ModelDiagnostics {
     /// mununu#1216 — the `x` constants of the design, which the model reads as free at every
     /// step. `None` when the design has none. The `x-read-as-free` note is built from it.
     pub x_constants: Option<crate::adapter::lift_decisions::XConstants>,
+    /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells: checked,
+    /// removed (replaced by a constant: no kept node can observe them in any state), kept,
+    /// undecided. `None` when the lift had no free cell. The `x-not-observable` note is built
+    /// from it; [`Self::x_constants`] counts the cells that stayed.
+    pub dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
     /// The RTL front end that produced the lift (`SvFrontend::lift_label`): `yosys-slang
     /// (read_slang)` on every product lift (N1, 2026-11-04 — one front end, so the #464/#465
     /// class of two lifts disagreeing on partial writes is gone by construction); `read_verilog
@@ -5772,6 +5777,29 @@ pub(crate) fn prepare_model(
         clock_domains,
         trace_names,
     } = lift_sv(sources, yosys_opts, opts)?;
+    // mununu#1315 — a free cell of the lift no named net, register, output or constraint can
+    // observe, for any of its values in any state, is replaced by a constant before anything
+    // reads the model (the `x` count, the shadow dump, every engine); the tally reaches the
+    // report. Exact: a removal needs the proof over all states.
+    let dead_free_cells = {
+        let started = std::time::Instant::now();
+        let (rewritten, tally) =
+            crate::adapter::btor2::dead_free_cells::remove_unobservable(&btor2);
+        btor2 = rewritten;
+        if let Some(t) = &tally {
+            tracing::info!(
+                target: "mununu::dead_free_cells",
+                checked = t.checked,
+                removed = t.removed,
+                kept = t.kept,
+                stopped = t.stopped,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "unobservable-cell pass"
+            );
+        }
+        tally
+    };
+    report.diagnostics.dead_free_cells = dead_free_cells;
     let mut trace_names = trace_names;
     fill_declarations(&mut trace_names, &declarations);
     report.diagnostics.trace_names = trace_names;
