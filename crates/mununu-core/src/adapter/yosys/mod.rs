@@ -1490,7 +1490,8 @@ const KEEP_NAMED_NETS: &str = "setattr -set keep 1 w:* w:$* %d";
 /// undriven `$buf(x)` nets of edn into ONE free value and two registers written `'x` into one —
 /// an under-approximation (the design has every pair of values) — and a type-restricted merge
 /// without the early step still folds two `a & 1'bx` from two source sites. Measured 2026-12-11
-/// in `mununu-sva` (the lift's own script replayed): edn 219 → 12 free cells, csrng 497 → 50,
+/// in `mununu-sva` (the lift's own script replayed): edn 219 → 12 free cells (6 once the
+/// example's shim drives its hookup nets), csrng 497 → 45 on the engine's own dump,
 /// the small OpenTitan corpus 25 / 15 / 24 / 38 / 98 / 50 / 13 / 77 / 31 → 0 / 1 / 0 / 0 / 0 / 0
 /// / 0 / 0 / 3, every register count unchanged, the hierarchy snapshot's net names and ports
 /// identical. What stays: a `$pmux` whose arms cover the select's values (dead by value
@@ -10191,7 +10192,7 @@ endmodule
             ),
             // a nested if on a variable assigned EARLIER in the same block: its guard feeds a
             // SELECT port, outside the mux-tree analysis, and its dead `x` stays (csrng's
-            // `cmd_fifo_pop`, 18 cells). 3 on the parent, 1 with the merge; documented residue.
+            // `cmd_err_ack`, 15 cells). 3 on the parent, 1 with the merge; documented residue.
             (
                 "a nested if on a block-local variable",
                 x1315_fsm(

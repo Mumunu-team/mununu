@@ -58,13 +58,16 @@ with the named nets kept and `opt_clean` before `write_btor` (2026-10-23; the ke
 
 ## Caveats
 
-- **The sparse-FSM flops' `unused_assert_connected` nets are undriven here, by choice.** Upstream's
+- **The sparse-FSM flops have no `unused_assert_connected` net here, by choice.** Upstream's
   `ASSERT_PRIM_FSM_ERROR_TRIGGER_ALERT` drives each checked FSM flop's hookup net; the shim's copy
   (`source/prim_assert_shim.sv`) stays empty because two of its call sites (the
   `gen_aes_cipher_control_fsm_svas` block below) name a hierarchy inside the black-boxed cipher core,
-  which would not elaborate. The lift reads each such net as a free value and counts it in
-  `x_constants` with the "leaves a net undriven" wording; nothing in the design reads them, so no
-  verdict depends on them. The edn example drives its nets (mununu#1315).
+  which would not elaborate, and the lift override `source/prim_sparse_fsm_flop_lift.sv` declares no
+  such net, so nothing of those flops is undriven and nothing of them reaches `x_constants`. What the
+  report does count under the "leaves a net undriven" wording are the three command stages'
+  `u_prim_fifo_cmd` / `u_prim_fifo_genbits` hookup nets, which no upstream macro drives either
+  (6 of csrng's 45 `x` constants on 2026-12-11); nothing in the design reads them, so no verdict
+  depends on them. The edn example's shim drives the nets its macros cover (mununu#1315).
 - **Three rows are `unsupported` by construction.** `gen_aes_cipher_control_fsm_svas` (csrng.sv:185-191)
   reads `u_aes_cipher_control.u_state_regs.unused_err_o` inside the black-boxed cipher core; there is no
   such hierarchy in the model. They are the only unsupported rows and `e2e_opentitan_ip_csrng_full` pins
