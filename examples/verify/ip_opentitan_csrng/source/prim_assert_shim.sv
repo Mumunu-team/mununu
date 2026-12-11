@@ -52,8 +52,11 @@
   assign HIER_.unused_assert_connected = 1'b1;
 `define ASSERT_PRIM_DOUBLE_LFSR_ERROR_TRIGGER_ALERT(NAME_, HIER_, ALERT_, GATE_ = 0, MAX_CYCLES_ = `_SEC_CM_ALERT_MAX_CYC) \
   assign HIER_.unused_assert_connected = 1'b1;
-`define ASSERT_PRIM_FSM_ERROR_TRIGGER_ALERT(NAME_, HIER_, ALERT_, GATE_ = 0, MAX_CYCLES_ = `_SEC_CM_ALERT_MAX_CYC) \
-  assign HIER_.unused_assert_connected = 1'b1;
+// The sparse-FSM macro stays empty here: two of its call sites (csrng.sv `gen_aes_cipher_control_fsm_svas`)
+// name a hierarchy inside the black-boxed cipher core, which the model does not have, so the assign
+// would not elaborate. The FSM flops' `unused_assert_connected` nets stay undriven and are counted
+// in `x_constants` (the csrng README's caveats).
+`define ASSERT_PRIM_FSM_ERROR_TRIGGER_ALERT(NAME_, HIER_, ALERT_, GATE_ = 0, MAX_CYCLES_ = `_SEC_CM_ALERT_MAX_CYC)
 `define ASSERT_PRIM_ONEHOT_ERROR_TRIGGER_ALERT(NAME_, HIER_, ALERT_, GATE_ = 0, MAX_CYCLES_ = `_SEC_CM_ALERT_MAX_CYC) \
   assign HIER_.unused_assert_connected = 1'b1;
 `define ASSERT_PRIM_REG_WE_ONEHOT_ERROR_TRIGGER_ALERT(NAME_, REG_TOP_HIER_, ALERT_, GATE_ = 0, MAX_CYCLES_ = `_SEC_CM_ALERT_MAX_CYC) \

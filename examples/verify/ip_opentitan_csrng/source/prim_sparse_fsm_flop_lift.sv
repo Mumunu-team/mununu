@@ -49,8 +49,4 @@ module prim_sparse_fsm_flop #(
   // If ASSERT_PRIM_FSM_ERROR_TRIGGER_ALERT is declared, the unused_assert_connected signal will
   // be set to 1 and the below check will pass.
   // If the assertion is not declared however, the statement below will fail.
-
-  // mununu#1315 — the net upstream's sec_cm macro drives (see prim_assert_shim.sv); the lift
-  // override had dropped it, and the macro's assign then had nothing to resolve to.
-  logic unused_assert_connected;
 endmodule
