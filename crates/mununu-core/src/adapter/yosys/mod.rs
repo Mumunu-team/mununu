@@ -1940,8 +1940,12 @@ fn cut_module_types(hier_json: &str, top: Option<&str>) -> Vec<String> {
 /// them at every step — a wrong verdict on every property over those bits, with no message.
 /// The shape in the snapshot: a flop cell named `$driver$<reg>[hi:lo]` (the plugin's name for
 /// the driver of a PARTIAL range of a variable) while `<reg>`'s own net has `x` bits beside the
-/// flop's. A plugin that lifts the register whole names the cell `$driver$<reg>` and leaves no
-/// `x` bit (the 2026-12-10 suite). A wire the design itself drives with a partial `'x`
+/// flop's. The lift writes the snapshot before `opt_clean`, so there the `x` is the input of a
+/// `$buf` cell whose output is the net's bit (`$buf(12'x) -> a_q[7:0], a_q[15:12]`); a snapshot
+/// taken after `opt_clean` has the `x` inlined as a bit of the net. Both are read: a bit is `x`
+/// when it is the constant or when a chain of `$buf` cells carries the constant to it. A plugin
+/// that lifts the register whole names the cell `$driver$<reg>` and leaves no `x` bit (the
+/// 2026-12-10 suite). A wire the design itself drives with a partial `'x`
 /// (`assign w[3:0] = 'x;`) has `x` bits and no `$driver$w[…]` cell, so it is not this shape.
 /// Independent of any version string: a user's own install can pair any yosys with any plugin,
 /// and `YOSYS_MIN_VERSION` reads the yosys banner alone.
@@ -1960,6 +1964,7 @@ pub(crate) fn partial_writes_split_by_the_plugin(hier_json: &str) -> Vec<String>
         ) else {
             continue;
         };
+        let x_bits = bits_a_buf_chain_drives_with_x(cells);
         for (cell_name, cell) in cells {
             let ty = cell.get("type").and_then(|t| t.as_str()).unwrap_or("");
             if !ty.starts_with('$') || !ty.contains("dff") {
@@ -1979,7 +1984,11 @@ pub(crate) fn partial_writes_split_by_the_plugin(hier_json: &str) -> Vec<String>
                 .get(reg)
                 .and_then(|n| n.get("bits"))
                 .and_then(|b| b.as_array())
-                .is_some_and(|bits| bits.iter().any(|b| b.as_str() == Some("x")));
+                .is_some_and(|bits| {
+                    bits.iter().any(|b| {
+                        b.as_str() == Some("x") || b.as_u64().is_some_and(|id| x_bits.contains(&id))
+                    })
+                });
             if has_x_bit {
                 let shown = if modules.len() > 1 {
                     format!("{module}.{reg}")
@@ -1994,6 +2003,41 @@ pub(crate) fn partial_writes_split_by_the_plugin(hier_json: &str) -> Vec<String>
     }
     out.sort();
     out
+}
+
+/// The bit ids a chain of `$buf` cells drives from the `x` constant (mununu#1318): before
+/// `opt_clean` the snapshot carries `x` as a cell input, not as a bit of the net it reaches.
+fn bits_a_buf_chain_drives_with_x(
+    cells: &serde_json::Map<String, serde_json::Value>,
+) -> std::collections::HashSet<u64> {
+    let port = |cell: &serde_json::Value, name: &str| -> Vec<serde_json::Value> {
+        cell.get("connections")
+            .and_then(|c| c.get(name))
+            .and_then(|p| p.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let bufs: Vec<(Vec<serde_json::Value>, Vec<serde_json::Value>)> = cells
+        .values()
+        .filter(|cell| cell.get("type").and_then(|t| t.as_str()) == Some("$buf"))
+        .map(|cell| (port(cell, "A"), port(cell, "Y")))
+        .collect();
+    let mut x_bits = std::collections::HashSet::new();
+    loop {
+        let before = x_bits.len();
+        for (a, y) in &bufs {
+            for (from, to) in a.iter().zip(y) {
+                let is_x = from.as_str() == Some("x")
+                    || from.as_u64().is_some_and(|id| x_bits.contains(&id));
+                if is_x && let Some(id) = to.as_u64() {
+                    x_bits.insert(id);
+                }
+            }
+        }
+        if x_bits.len() == before {
+            return x_bits;
+        }
+    }
 }
 
 /// mununu#1318 — the refusal of a lift whose plugin split a partial write (see
@@ -11071,17 +11115,32 @@ endmodule
         }
     }
 
-    /// mununu#1318 — the shape the 2026-08-24 plugin leaves, read from its own snapshot
-    /// (captured 2026-12-11 in `mununu-sva`, `read_slang; hierarchy; proc; opt_clean; write_json`
-    /// on the issue's design): `a_q` named by the split, `b_q` (written whole) not. The same
-    /// design under the 2026-12-10 plugin names nothing, and a wire the design drives with a
-    /// partial `'x` itself (`assign w[3:0] = 'x`) names nothing on either plugin.
+    /// mununu#1318 — the shape the 2026-08-24 plugin leaves, read from two of its snapshots:
+    /// the lift's own `hier.json` (captured 2026-12-12 in `mununu-sva` under
+    /// `MUNUNU_KEEP_YOSYS_TMP`, written before `opt_clean`: the `x` is a `$buf` input), and one
+    /// after `opt_clean` (captured 2026-12-11, `read_slang; hierarchy; proc; opt_clean;
+    /// write_json` on the issue's design: the `x` inlined in the net): `a_q` named by the split,
+    /// `b_q` (written whole) not. The same design under the 2026-12-10 plugin names nothing, and
+    /// a wire the design drives with a partial `'x` itself (`assign w[3:0] = 'x`) names nothing
+    /// on either plugin. The first chain run of the bump (2026-12-12) read only the inlined
+    /// shape, and the head binary on the 2026-08-24 image refused nothing.
     #[test]
     fn x1318_a_register_split_by_the_plugin_is_named_and_a_whole_one_or_a_partial_x_wire_is_not() {
         let split = partial_writes_split_by_the_plugin(include_str!(
-            "testdata/partsel_write_split_by_plugin_20260824.json"
+            "testdata/partsel_write_split_by_plugin_lift_script_20260824.json"
         ));
-        assert_eq!(split, vec!["a_q".to_string()]);
+        assert_eq!(
+            split,
+            vec!["a_q".to_string()],
+            "the lift's own snapshot, before opt_clean"
+        );
+        assert_eq!(
+            partial_writes_split_by_the_plugin(include_str!(
+                "testdata/partsel_write_split_by_plugin_20260824.json"
+            )),
+            split,
+            "the snapshot after opt_clean"
+        );
         assert!(
             partial_writes_split_by_the_plugin(include_str!(
                 "testdata/partsel_write_whole_20261210.json"

@@ -268,9 +268,13 @@ fn lift(design: &str) -> BTreeMap<String, Model> {
                 .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
             let model = Model {
                 instances: out.instance_paths().iter().map(|p| p.to_string()).collect(),
+                // Without the comments: yosys 0.71 writes each input's and output's source
+                // position after a `;` (`2 input 1 clk ; work.sv:1.61`), and the instance's
+                // text and the reference's differ in column by the override's characters.
                 btor: text
                     .lines()
-                    .filter(|line| !line.starts_with(';'))
+                    .map(|line| line.split(';').next().unwrap_or("").trim_end())
+                    .filter(|line| !line.is_empty())
                     .map(str::to_string)
                     .collect(),
             };
