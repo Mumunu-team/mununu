@@ -1125,11 +1125,11 @@ merged (mununu#1202):
 | what was merged | the lockstep model | HOLDS | VIOLATED |
 |---|---|---|---|
 | several input clocks | a subset of the design's runs | does not transfer | transfers: the domains can tick together |
-| a gated clock | the run where the enable stays high | does not transfer | transfers |
+| a gated clock | the run where the gate stays passing — if its edge is the one the other cells fire on | does not transfer | transfers only under two conditions the reader checks: the gate passes a clock of the list onto the edge the entry names (`on `posedge clk` while the gate passes`: read off the one `$and` / `$or` by the lift, and consistent with that clock's own cells — consistent, never established; nothing is read for a `$mux`, a `$xor`, a divider or a gate whose clock input is not a clock of the list), and the gating can stay passing (never checked) |
 | a divided clock | not a run of the design | does not transfer | does not transfer |
 | a clock tied to a constant; a clock with no driver in the lifted design (undriven, a black box, a cut net, several drivers) | not a run of the design, or not known to be one | does not transfer | does not transfer |
 | both edges of one clock — written directly (`posedge clk` and `negedge clk`) or through an inverted copy (`posedge clk_n` with `clk_n = ~clk`) | not a run of the design: the two edges never tick together | does not transfer | does not transfer |
-| a derived clock whose cells fire on the falling edge of its driver's output (`negedge g` with `g = clk & en`; `posedge gn` with `gn = ~g`) beside another domain, or derived and input domains that do not all fire on the same edge | not a run of the design, or not known to be one: with the enable high the gate's output is a copy of its source, so its falling edge never meets a `posedge` cell of the source | does not transfer | does not transfer |
+| a gate that passes a clock of the list onto the other edge of it than that clock's own cells fire on (`posedge g` with `g = ~clk & en`; `negedge g` with `g = clk & en`; `posedge gn` with `gn = ~g` — each beside `posedge clk`) | not a run of the design: for one `$and` / `$or` cell the output cannot make that edge at the instant the clock makes its listed one, whatever the other inputs do | does not transfer | does not transfer |
 
 A clock net that is a copy of an input through inverters and buffers is that input's clock
 (mununu#1324): the scan keys the domain on the input and on the edge of it the cells fire on,
@@ -1138,11 +1138,22 @@ flipped once per inverter, and the domain entry says how the design wrote it —
 flop on the inverted copy is on `posedge clk`'s domain, a copy through two inverters on the
 input's own edge. A copy of a *derived* clock's output is read the same way, on that output:
 `posedge gn` with `gn = ~g`, `g = clk & en`, is ``g (negedge, 1 cell, derived: driven by `$and`,
-written as `posedge gn`: an inverted copy of `g`)`` — the falling edge of the gate, which with
-the enable high is the falling edge of `clk` and never meets a `posedge clk` cell; under the
-opt-in such a design, or a `negedge` cell on the gate's output itself, lifts with the caveat that
-neither verdict transfers (the derived caveat's "a VIOLATED is then a run of the design" holds
-only when every domain fires on the rising edge of its source). A copy through anything else
+on `negedge clk` while the gate passes, written as `posedge gn`: an inverted copy of `g`)``. The
+middle clause is the gate's **phase**: for a derived clock driven by one `$and` / `$or`, the scan
+reads each input of that cell through inverters and buffers, and for each clock of the list an
+input is a copy of, says which edge of that clock the cells fire on while the gate passes it (the
+cells' edge on the gate's output, flipped once per inverter between the input and the clock).
+Against that clock's own cells the claim is definite: a different edge — `posedge g` with
+`g = ~clk & en`, `negedge g` with `g = clk & en`, `posedge gn` with `gn = ~g`, each beside
+`posedge clk` — is a lockstep the design cannot run (the gate's output cannot make that edge at the
+instant `clk` makes its listed one, whatever the other input does; under Verilator with the gate
+passing none of the three ever fails the issue's assertion while the merged model says VIOLATED),
+and under the opt-in the caveat says neither verdict transfers. The same edge (`g = ~clk & en`
+beside `negedge clk`, which does fail under Verilator; `clk & ~en_n`) is consistent, never
+established — the gate may never pass — so the derived caveat states its two conditions and that
+the lift checked at most the first. The claim stops at one cell: a gate of a gate is related to
+the inner gate's output, never to the clock behind it, and a `$mux`, a `$xor`, a divider or a
+gate whose clock input is not a clock of the list records no phase. A copy through anything else
 (`clk ^ pol`, a mux of clocks, a gate: its own `derived` root on its output; a black box, a cut:
 its own net) is never keyed onto an input's edge: the parity is read only along inverters and
 buffers, never guessed. Both edges of one input are refused by default in their own

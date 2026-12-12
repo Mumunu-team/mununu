@@ -66,6 +66,13 @@
         "net": {
           "type": "string"
         },
+        "passes": {
+          "description": "mununu#1324 — for a derived clock driven by one `$and` / `$or`: for each clock of the list one of the gate's inputs is a copy of, the edge of that clock this domain's cells fire on while the gate passes it (`negedge clk`); the `clock-domains-merged` caveat claims no transfer when it differs from that clock's own listed edge. Absent otherwise.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "posedge": {
           "type": "boolean"
         },

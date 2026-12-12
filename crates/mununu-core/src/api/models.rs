@@ -1919,6 +1919,12 @@ pub struct ClockDomainView {
     /// otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub through: Vec<String>,
+    /// mununu#1324 — for a derived clock driven by one `$and` / `$or`: for each clock of the
+    /// list one of the gate's inputs is a copy of, the edge of that clock this domain's cells
+    /// fire on while the gate passes it (`negedge clk`); the `clock-domains-merged` caveat
+    /// claims no transfer when it differs from that clock's own listed edge. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<String>,
 }
 
 /// One `sv cdc-lint` row: a crossing, a dual-clock memory or a reconvergence point.
@@ -1970,6 +1976,7 @@ impl From<&crate::adapter::cdc_lint::CdcReport> for SvCdcLintResponse {
                     posedge: d.posedge,
                     cells: d.cells,
                     through: d.through.clone(),
+                    passes: d.passes.clone(),
                 })
                 .collect(),
             crossings: r
