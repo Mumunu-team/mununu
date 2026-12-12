@@ -379,9 +379,9 @@ pub(crate) struct LiftDecisions<'a> {
     pub stubs: &'a [String],
     /// The `x` constants of the design, read as free at every step.
     pub x: Option<XConstants>,
-    /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells, when it ran.
-    /// Only `sv verify-auto`'s lift runs it ([`Self::of_report`]); [`Self::x`] counts the cells
-    /// that stayed. The other verbs count the raw lift's cells (mununu#1328).
+    /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells. Every lift
+    /// runs it (`yosys::unobservable_cells_removed`, mununu#1328), so every reader's [`Self::x`]
+    /// counts the cells that stayed and this says why there are fewer than the design writes.
     pub dead_free_cells: Option<&'a DeadFreeCells>,
 }
 
@@ -397,10 +397,10 @@ impl<'a> LiftDecisions<'a> {
             retry: lifted.backend_retry.as_deref(),
             // This lift supplies no stub: a primitive with no definition is a lift error here.
             stubs: &[],
+            // The lift ran the pass before it returned: the count is of the cells that stayed,
+            // the tally says what was removed (mununu#1328).
             x: x_constants(&lifted.btor2),
-            // The pass runs in `sv verify-auto`'s model preparation, not in this lift
-            // (mununu#1328): every cell the lift freed is counted above.
-            dead_free_cells: None,
+            dead_free_cells: lifted.dead_free_cells.as_ref(),
         }
     }
 
@@ -878,6 +878,15 @@ pub(crate) fn cdc_lint_lift_lines(decisions: &LiftDecisions<'_>) -> Vec<String> 
             x.count, x.bits
         ));
     }
+    if let Some(line) = decisions.dead_free_cells.and_then(dead_free_cells::note) {
+        // mununu#1315 — the lint reads the netlist, which the pass does not touch; the line
+        // says why the count above is smaller than the `x`s the design writes.
+        lines.push(format!(
+            "{} The netlist the lint walks is unchanged: the pass rewrites the model of the \
+             gray-step check alone.",
+            line.summary
+        ));
+    }
     if !decisions.params.is_empty() {
         let params: Vec<String> = decisions
             .params
@@ -976,10 +985,9 @@ mod tests {
             }
         }
 
-        /// Whether `sv cdc-lint`'s lift can make this decision: it supplies no flop stub and
-        /// does not run the unobservable-cell pass (mununu#1328).
+        /// Whether `sv cdc-lint`'s lift can make this decision: it supplies no flop stub.
         fn in_the_lint_lift(self) -> bool {
-            !matches!(self, Decision::FlopStub | Decision::UnobservableCell)
+            self != Decision::FlopStub
         }
     }
 

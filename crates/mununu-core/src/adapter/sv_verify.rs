@@ -1146,6 +1146,28 @@ fn node_of(
 mod tests {
     use super::*;
 
+    /// mununu#1328 — a lint that detects a LIFT defect keys on an anonymous `input` (a net the
+    /// lift left undriven), never on the lift's named `mununu_x_*` cells, which are the only lines
+    /// the unobservable-cell pass rewrites. So the pass cannot cost it a finding: the findings on
+    /// a model are the same before and after the rewrite, here with a signal that reaches an
+    /// anonymous input beside a dead free cell the pass removes.
+    #[test]
+    fn x1328_the_undriven_write_lint_reads_the_same_findings_through_the_pass() {
+        let raw = "1 sort bitvec 1\n2 input 1\n3 state 1 mununu_x_0\n4 one 1\n\
+                   5 ite 1 4 2 3 o\n6 output 5 y\n";
+        let (after, tally) = crate::adapter::btor2::dead_free_cells::remove_unobservable(raw);
+        let tally = tally.expect("one free cell");
+        assert_eq!(
+            (tally.removed, tally.kept),
+            (1, 0),
+            "the dead cell is removed"
+        );
+        let before = lint_undriven_partial_writes(raw).expect("the raw model lints");
+        let through = lint_undriven_partial_writes(&after).expect("the rewritten model lints");
+        assert!(!before.is_empty(), "`o` reaches the anonymous input");
+        assert_eq!(before, through, "the pass changes no finding");
+    }
+
     fn lift_of(source: &str) -> SvLift {
         SvLift {
             source: source.to_string(),

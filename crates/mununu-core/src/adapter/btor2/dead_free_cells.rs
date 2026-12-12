@@ -816,16 +816,20 @@ mod tests {
         ];
         let mut wrong = Vec::new();
         for (what, source, cells, (removed, kept)) in shapes {
-            let btor2 = crate::adapter::yosys::sv_to_btor2(source, &yopts).expect(what);
-            let found = free_cells(&btor2);
+            // The lift runs the pass itself (mununu#1328): the cells it made are the states
+            // that stayed plus the ones its tally says it removed.
+            let lifted =
+                crate::adapter::yosys::sv_to_btor2_with_blackboxes(source, &yopts).expect(what);
+            let after = lifted.btor2;
+            let tally = lifted.dead_free_cells.unwrap_or_default();
+            let found = free_cells(&after) + tally.removed;
             if found != cells {
                 wrong.push(format!(
-                    "{what}: {found} free cell(s) after the lift, {cells} expected\n{btor2}"
+                    "{what}: {found} free cell(s) after the lift, {cells} expected\n{after}"
                 ));
                 continue;
             }
-            let (after, tally) = remove_unobservable(&btor2);
-            let tally = tally.unwrap_or_default();
+            let btor2 = &after;
             if (tally.removed, tally.kept, tally.stopped) != (removed, kept, 0) {
                 wrong.push(format!(
                     "{what}: removed {} kept {} stopped {}, ({removed}, {kept}, 0) expected\n{btor2}",
@@ -842,21 +846,28 @@ mod tests {
                 crate::adapter::btor2::parser::parse(&after).is_ok(),
                 "{what}: the rewritten model parses\n{after}"
             );
-            // One comment line of its own per removed cell; every other line verbatim.
+            // One comment line of its own per removed cell, naming it; a `zero` of its sort
+            // in the cell's place (the nid stays).
             assert_eq!(
-                btor2.lines().count() + removed,
-                after.lines().count(),
+                after
+                    .lines()
+                    .filter(|l| l.starts_with("; mununu_x_"))
+                    .count(),
+                removed,
                 "{what}"
             );
-            assert_eq!(
-                after.lines().filter(|l| l.starts_with(';')).count(),
-                btor2.lines().filter(|l| l.starts_with(';')).count() + removed,
-                "{what}"
+            assert!(
+                after
+                    .lines()
+                    .filter(|l| l.split_whitespace().nth(1) == Some("zero"))
+                    .count()
+                    >= removed,
+                "{what}: a `zero` per removed cell"
             );
             if what.starts_with("an undriven named net") {
                 // The reviewer's case: the net keeps its name on a free value, and the pass
                 // changed nothing — a property on `unused_assert_connected` reads a free cell.
-                assert_eq!(after, btor2, "{what}: nothing to rewrite");
+                assert_eq!(tally.removed, 0, "{what}: nothing to rewrite");
                 let named = after.lines().any(|l| {
                     l.contains("unused_assert_connected")
                         && l.split_whitespace().nth(1) == Some("uext")

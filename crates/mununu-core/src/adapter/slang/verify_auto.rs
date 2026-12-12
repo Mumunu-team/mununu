@@ -5144,6 +5144,8 @@ pub(crate) struct PreLift {
     pub clock_domains: Vec<crate::adapter::yosys::ClockDomain>,
     /// How a counterexample names this lift's registers and clocks (display only).
     pub trace_names: crate::trace::TraceNames,
+    /// mununu#1315 — the lift's unobservable-cell tally (`SvLiftResult::dead_free_cells`).
+    pub dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
 }
 
 /// Run the SV → BTOR2 lift (yosys) with the `auto_stub_flops` re-lift. Pure function of
@@ -5310,6 +5312,7 @@ pub(crate) fn lift_sv(
         auto_provided_stubs,
         frontend_used: lift.frontend_used,
         backend_retry: lift.backend_retry,
+        dead_free_cells: lift.dead_free_cells,
         trace_names: crate::trace::TraceNames {
             aliases: crate::adapter::yosys::trace_aliases(&lift.flat_netlist_json),
             clocks: lift.clock_domains.iter().map(|d| d.net.clone()).collect(),
@@ -5776,29 +5779,10 @@ pub(crate) fn prepare_model(
         backend_retry,
         clock_domains,
         trace_names,
+        dead_free_cells,
     } = lift_sv(sources, yosys_opts, opts)?;
-    // mununu#1315 — a free cell of the lift no named net, register, output or constraint can
-    // observe, for any of its values in any state, is replaced by a constant before anything
-    // reads the model (the `x` count, the shadow dump, every engine); the tally reaches the
-    // report. Exact: a removal needs the proof over all states.
-    let dead_free_cells = {
-        let started = std::time::Instant::now();
-        let (rewritten, tally) =
-            crate::adapter::btor2::dead_free_cells::remove_unobservable(&btor2);
-        btor2 = rewritten;
-        if let Some(t) = &tally {
-            tracing::info!(
-                target: "mununu::dead_free_cells",
-                checked = t.checked,
-                removed = t.removed,
-                kept = t.kept,
-                stopped = t.stopped,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "unobservable-cell pass"
-            );
-        }
-        tally
-    };
+    // mununu#1315 — the lift ran the unobservable-cell pass (`yosys::unobservable_cells_removed`,
+    // every `sv` verb's lift does, mununu#1328); its tally reaches the report.
     report.diagnostics.dead_free_cells = dead_free_cells;
     let mut trace_names = trace_names;
     fill_declarations(&mut trace_names, &declarations);
