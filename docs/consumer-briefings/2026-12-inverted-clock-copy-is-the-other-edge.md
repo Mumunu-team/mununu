@@ -3,7 +3,7 @@
 > Source of truth: [`clock_domains_with_hierarchy`](../../crates/mununu-core/src/adapter/yosys/mod.rs), [`both_edges_of_one_input`](../../crates/mununu-core/src/adapter/yosys/mod.rs) and [`clock_bits_behind_inputs`](../../crates/mununu-core/src/adapter/yosys/mod.rs) — surface: CLI+API (`sv verify-auto`, `sv cdc-lint` and the other lifting `sv` verbs; `POST /api/v1/sv/*`)
 
 > Audience: rosf, monono, mununu-ui and anyone reading `sv` verb reports or `sv cdc-lint` rows on designs that write a clock through an inverter or a buffer. A verdict-message and lint-row change on the SystemVerilog lift; no engine change.
-> Status: <pending-status>
+> Status: validated in the shared `mununu-sva` image (2026-12-10 suite) on 33c83f8d: `Image-sweep: 133 passed, 0 failed, 0 CRASHED`; workspace nextest `4261 passed (2 slow), 177 skipped` on the same head.
 
 ## TL;DR
 
@@ -34,7 +34,7 @@
 
 ## The measurement
 
-Everything below is the chain's own output on the shared image (`mununu-sva:latest`, the 2026-12-10 suite), `main` cb5497f0 against this branch's head <pending-head>; thirteen designs through the CLI, by default, under `--merge-clock-domains`, and through `sv cdc-lint`.
+Everything below is the chain's own output on the shared image (`mununu-sva:latest`, the 2026-12-10 suite), `main` cb5497f0 against this branch's head 33c83f8d; fourteen designs through the CLI, by default, under `--merge-clock-domains`, and through `sv cdc-lint`.
 
 | design (one row of the case table) | default, before → after | under the flag, before → after | `cdc-lint` rows, before → after |
 |---|---|---|---|
@@ -48,9 +48,9 @@ Everything below is the chain's own output on the shared image (`mununu-sva:late
 | `buf_copy` | lifts → lifts | — | none → none |
 | `inv_derived` (`posedge gn`, `gn = ~(clk & en)`: the issue's design one gate away) | refused as derived, flag offered → unchanged | VIOLATED, "a VIOLATED does only if every derived clock is a gate" → VIOLATED, **"neither verdict transfers to the design."**; entry ``g (negedge, 1 cell, derived: driven by `$and`, written as `posedge gn`: an inverted copy of `g`)`` (was ``gn (posedge, 1 cell, derived: driven by `$and`)``) | `q → r` → `q → r` (another clock for the lint) |
 | `neg_gate` (`negedge g`, `g = clk & en`) | refused as derived, flag offered → unchanged | VIOLATED, "… only if every derived clock is a gate" → VIOLATED, **neither transfers** | `q → r` → `q → r` |
-| `xor_sig`, `mux_clk`, `icg_latch` (derived clocks on their output's rising edge), `bbox_inv` (black box) | refused, flag offered → unchanged | VIOLATED with the derived / black-box caveat → byte-identical | `q → r` → `q → r` |
+| `xor_sig`, `mux_clk`, `icg_latch` (derived clocks on their output's rising edge), `bbox_inv` (black box) | refused, flag offered → unchanged | VIOLATED with the derived / black-box caveat → the same verdict, entries and summary; only the caveat's detail sentence changed (the derived caveat states its precondition, the black-box one names the new reason and remedy) | `q → r` → `q → r` |
 
-The merged verdicts are the same before and after on every design: the change is in what the report claims of them and in which designs are refused or lifted. The Verilator oracle for the two derived rows (enable held high, 200 random cycles, Verilator 5.055 in the image): `inv_derived` and `neg_gate` never fail the assertion; the `posedge g` control fails at t = 35. Every clock-domain test of the repository, ignored ones included, PASSes on both trees (<pending-clocks> on the head, 129 PASS / 0 FAIL on `main`; the diff is the added `x1324` tests). The Verilator row on the issue's design (the assertion never fails over 200 random cycles; the control fails at t = 35) is the recorded oracle; the tests re-lift the designs and do not simulate them, so their verdicts are model-only.
+The merged verdicts are the same before and after on every design: the change is in what the report claims of them and in which designs are refused or lifted. The Verilator oracle for the two derived rows (enable held high, 200 random cycles, Verilator 5.055 in the image): `inv_derived` and `neg_gate` never fail the assertion; the `posedge g` control fails at t = 35. Every clock-domain test of the repository, ignored ones included, PASSes on both trees (138 PASS, 0 FAIL on the head, 129 PASS / 0 FAIL on `main`; the diff is the added `x1324` tests). The Verilator row on the issue's design (the assertion never fails over 200 random cycles; the control fails at t = 35) is the recorded oracle; the tests re-lift the designs and do not simulate them, so their verdicts are model-only.
 
 ## Provenance
 
