@@ -7138,7 +7138,7 @@ endmodule
     #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
     fn e2e_x1324_every_sv_route_reads_an_inverted_copy_as_the_other_edge_of_its_clock() {
         const ENTRY: &str =
-            "clk_a (negedge, 2 cells, written as `posedge clk_b`: an inverted copy of `clk_a`)";
+            "clk_a (negedge, 1 cell, written as `posedge clk_b`: an inverted copy of `clk_a`)";
         let design = inverted_copy_design();
         let lift = lift_of(&design, false);
         let mut refusals: Vec<(&str, String)> = every_route(&lift)
