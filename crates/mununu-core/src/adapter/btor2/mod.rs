@@ -32,6 +32,7 @@ pub mod bv;
 pub mod cegar;
 pub mod cex_value;
 pub mod concrete_oracle;
+pub mod dead_free_cells;
 pub mod dep_graph;
 pub mod emit;
 pub mod fault;

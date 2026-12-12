@@ -277,6 +277,9 @@ struct SvFlattenArtifacts {
     flat_netlist_json: String,
     /// What the lift cache did for this lift (N0.2): `Off`, `Hit`, `Miss` or `Bypassed(why)`.
     cache: LiftCacheOutcome,
+    /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells
+    /// ([`unobservable_cells_removed`]); `None` when the lift had none.
+    dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
 }
 
 /// Run the flattened Yosys script and return the design's BTOR2 text plus the
@@ -411,7 +414,9 @@ fn run_sv_flatten_btor2_with(
         && let Some(hit) = c.lookup(k)
     {
         tracing::info!(target: "mununu::lift_cache", index = k.index(), "lift cache hit");
-        return artifacts_from_cached(hit, yopts, opt_in);
+        let mut artifacts = artifacts_from_cached(hit, yopts, opt_in)?;
+        unobservable_cells_removed(&mut artifacts);
+        return Ok(artifacts);
     }
     let mut artifacts = run_sv_flatten_btor2_concrete(content, yopts, opt_in)?;
     artifacts.cache = match &key {
@@ -433,7 +438,35 @@ fn run_sv_flatten_btor2_with(
             ),
         }
     }
+    unobservable_cells_removed(&mut artifacts);
     Ok(artifacts)
+}
+
+/// mununu#1315 — a free cell of the lift no named net, register, output or constraint can
+/// observe, for any of its values in any state, is replaced by a constant before any reader
+/// sees the model: every `sv` verb, its `x` count, the shadow dump and every engine read the
+/// same lift (mununu#1328 — before, only `sv verify-auto` ran the pass, and the other verbs
+/// counted the raw lift's cells). Runs on a cache hit too: the cache stores the lift as the
+/// tools made it, so the two variables of the pass (`MUNUNU_DEAD_CELL_RLIMIT`,
+/// `MUNUNU_DEAD_CELL_CAP`) are not part of its key. Exact: a removal needs the proof over all
+/// states, so no verdict moves ([`crate::adapter::btor2::dead_free_cells`]).
+fn unobservable_cells_removed(artifacts: &mut SvFlattenArtifacts) {
+    let started = std::time::Instant::now();
+    let (rewritten, tally) =
+        crate::adapter::btor2::dead_free_cells::remove_unobservable(&artifacts.btor2);
+    if let Some(t) = &tally {
+        tracing::info!(
+            target: "mununu::dead_free_cells",
+            checked = t.checked,
+            removed = t.removed,
+            kept = t.kept,
+            stopped = t.stopped,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "unobservable-cell pass"
+        );
+    }
+    artifacts.btor2 = rewritten;
+    artifacts.dead_free_cells = tally;
 }
 
 /// What this lift does with the cache: `Ok(None)` when the cache is off, `Ok(Some(key))` to
@@ -641,6 +674,7 @@ fn artifacts_from_cached(
         clock_domains,
         flat_netlist_json: hit.flat_netlist_json,
         cache: LiftCacheOutcome::Hit,
+        dead_free_cells: None,
     })
 }
 
@@ -1115,6 +1149,7 @@ fn run_sv_flatten_btor2_concrete(
         clock_domains,
         flat_netlist_json,
         cache: LiftCacheOutcome::Off,
+        dead_free_cells: None,
     })
 }
 
@@ -1959,6 +1994,7 @@ impl SvFlattenArtifacts {
             clock_domains: self.clock_domains,
             flat_netlist_json: self.flat_netlist_json,
             lift_cache: self.cache,
+            dead_free_cells: self.dead_free_cells,
         }
     }
 }
@@ -1985,6 +2021,11 @@ pub struct SvLiftResult {
     /// What the lift cache (`MUNUNU_LIFT_CACHE_DIR`, N0.2) did for this lift: `Off` when unset,
     /// `Hit` (no tool ran), `Miss` (the tools ran, the result is stored) or `Bypassed(why)`.
     pub lift_cache: LiftCacheOutcome,
+    /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells: checked,
+    /// removed (replaced by a constant: no kept node can observe them in any state), kept,
+    /// undecided. `None` when the lift had no free cell. The `x-not-observable` note is built
+    /// from it; the `x` count of the lift counts the cells that stayed.
+    pub dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
 }
 
 /// One clock domain of a flattened design: a clock net and the edge its storage cells fire on.
@@ -10305,11 +10346,17 @@ endmodule
         };
         let mut wrong = Vec::new();
         for (what, source, cells) in x1315_shapes() {
-            let btor2 = sv_to_btor2(&source, &yopts).expect(what);
-            let found = x1315_free_cells(&btor2);
+            // The lift runs the unobservable-cell pass before it returns (mununu#1328), so the
+            // cells the bracket made are the states that stayed plus the tally's removed ones;
+            // a removed cell keeps its name on the comment line the pass leaves.
+            let lifted = sv_to_btor2_with_blackboxes(&source, &yopts).expect(what);
+            let btor2 = lifted.btor2;
+            let removed = lifted.dead_free_cells.as_ref().map_or(0, |d| d.removed);
+            let found = x1315_free_cells(&btor2) + removed;
             if found != cells {
                 wrong.push(format!(
-                    "{what}: {found} free cell(s), {cells} expected\n{btor2}"
+                    "{what}: {found} free cell(s) ({removed} removed by the pass), {cells} \
+                     expected\n{btor2}"
                 ));
             }
             let names: std::collections::BTreeSet<&str> = btor2
@@ -10324,6 +10371,197 @@ endmodule
             );
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+    }
+
+    /// mununu#1328 — the dimension that varies is the verb that lifts SystemVerilog. Every lift
+    /// runs the unobservable-cell pass, so every reader counts the same `x` constants and says
+    /// how many were left out: one fixture with a dead cell (a full case's `default`) and a live
+    /// one (a written `'x` an output reads), through every `LiftReader` and every lift entry
+    /// that returns a model (`sv_to_btor2`, `sv_to_btor2_with_lines`,
+    /// `sv_to_btor2_with_blackboxes`, `sv verify-auto`'s `prepare_model`). The per-module lift
+    /// (`translate_sv_per_module_impl`, `sv emit-btor2-per-module`) runs its own scripts and
+    /// reports no lift decision: not in this table. yosys + read_slang gated.
+    #[test]
+    fn x1328_every_sv_verb_counts_the_same_x_constants_after_the_pass() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let source = "module t(input logic clk, input logic [1:0] s, input logic a, \
+                      output logic [1:0] y, output logic [3:0] z);\n\
+                      always_comb begin case (s) 2'd0: y = 2'd1; 2'd1: y = 2'd2; \
+                      2'd2: y = 2'd3; 2'd3: y = 2'd0; default: y = 2'd0; endcase end\n\
+                      always_comb begin if (a) z = 4'd3; else z = 'x; end\nendmodule\n";
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        let counted = |summary: &str| -> usize {
+            summary
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(usize::MAX)
+        };
+        let count_of = |notes: &[crate::adapter::slang::verify_auto::VerificationNote],
+                        kind: &str|
+         -> Option<usize> {
+            notes
+                .iter()
+                .find(|n| n.kind == kind)
+                .map(|n| counted(&n.summary))
+        };
+        // Every reader of a `SvLift` (the `sv` verbs other than verify-auto).
+        let lift = crate::adapter::sv_verify::SvLift {
+            primary_name: "t.sv".to_string(),
+            source: source.to_string(),
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        for reader in crate::adapter::lift_decisions::LiftReader::ALL {
+            let lifted = lift.lift_with_notes(reader).expect("the lift");
+            assert_eq!(
+                x1315_free_cells(&lifted.result),
+                1,
+                "{reader:?}: one cell stays"
+            );
+            assert_eq!(
+                (
+                    count_of(&lifted.lift_notes, "x-read-as-free"),
+                    count_of(&lifted.lift_notes, "x-not-observable"),
+                ),
+                (Some(1), Some(1)),
+                "{reader:?}: one `x` constant read as free, one left out: {:#?}",
+                lifted.lift_notes
+            );
+        }
+        // The entries that return a model.
+        let plain = sv_to_btor2(source, &yopts).expect("sv_to_btor2");
+        assert_eq!(
+            x1315_free_cells(&plain),
+            1,
+            "sv_to_btor2 returns the rewritten lift"
+        );
+        let (with_lines, lines) = sv_to_btor2_with_lines(
+            source,
+            &yopts,
+            crate::adapter::lift_decisions::LiftReader::Cegar,
+        )
+        .expect("sv_to_btor2_with_lines");
+        assert_eq!(with_lines, plain, "one lift, one text");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("1 `x` constant(s)") && l.contains("read as any"))
+                && lines.iter().any(|l| l.contains("cannot be observed")),
+            "the lines carry both facts: {lines:#?}"
+        );
+        let lifted = sv_to_btor2_with_blackboxes(source, &yopts).expect("with_blackboxes");
+        let tally = lifted.dead_free_cells.expect("the lift had free cells");
+        assert_eq!(
+            (tally.checked, tally.removed, tally.kept, tally.stopped),
+            (2, 1, 1, 0)
+        );
+        assert_eq!(lifted.btor2, plain);
+        // `sv verify-auto`'s model is the same lift, and its report carries the same tally.
+        // One property, or `prepare_model` returns before the lift.
+        let annotated = format!("// @mununu_guarantee (z <= 15)\n{source}");
+        let report = crate::planner::verify_auto(
+            &[("t.sv".to_string(), annotated)],
+            &yopts,
+            &crate::adapter::slang::verify_auto::VerifyAutoOptions::default(),
+        )
+        .expect("verify-auto runs the fixture");
+        assert_eq!(
+            report.diagnostics.x_constants.as_ref().map(|x| x.count),
+            Some(1),
+            "verify-auto counts the cells that stayed"
+        );
+        assert_eq!(
+            report
+                .diagnostics
+                .dead_free_cells
+                .as_ref()
+                .map(|d| (d.removed, d.kept)),
+            Some((1, 1))
+        );
+        // `sv cdc-lint` walks the netlist and says the same in its lines.
+        let cdc = crate::adapter::sv_verify::sv_cdc_lint(&lift).expect("cdc-lint");
+        assert!(
+            cdc.notes.iter().any(|n| n.contains("cannot be observed")),
+            "cdc-lint's lines say what the pass left out: {:#?}",
+            cdc.notes
+        );
+    }
+
+    /// mununu#1315 (R3) — the reproducer: csrng's `cmd_err_ack` shape, a nested `if` on a
+    /// block-local variable inside a `case` arm, lifted and verified through `verify_auto`.
+    /// yosys-slang materialises the variable's value-at-that-point as `ite(arm, 1, x)` whose `x`
+    /// is picked only outside the arm and read only inside it, so no mux pass removes it and
+    /// the parent reports one `x` constant read as free (`x-read-as-free`, 15 of them on
+    /// csrng). After the unobservable-cell pass the report counts none: the cell is left out of
+    /// the model before any engine sees it. Only surfaces the parent has are read here, so
+    /// `make verify-repro` can build this test against it. yosys + read_slang gated → the
+    /// tool-required tier.
+    #[test]
+    fn x1315_the_guard_x_of_a_nested_if_inside_a_case_arm_is_not_read_as_free() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let source = "// @mununu_guarantee (st_o <= 3)\n\
+            module t(input logic clk, input logic rst_n, input logic a, input logic b, \
+            output logic pop, output logic [1:0] st_o);\n\
+            typedef enum logic [1:0] {IDLE, RUN, DONE} st_e; st_e st_q, st_d;\n\
+            logic err;\n\
+            always_comb begin\n  st_d = st_q; pop = 1'b0; err = 1'b0;\n\
+              unique case (st_q)\n    IDLE: if (a) st_d = RUN;\n\
+                RUN: begin\n      if (b) err = 1'b1;\n      if (err) begin pop = 1'b1; \
+            st_d = DONE; end\n    end\n    DONE: st_d = IDLE;\n    default: st_d = IDLE;\n\
+              endcase\nend\n\
+            always_ff @(posedge clk or negedge rst_n) if (!rst_n) st_q <= IDLE; \
+            else st_q <= st_d;\n\
+            assign st_o = st_q;\nendmodule\n";
+        let sources = vec![("t.sv".to_string(), source.to_string())];
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        let report = crate::planner::verify_auto(
+            &sources,
+            &yopts,
+            &crate::adapter::slang::verify_auto::VerifyAutoOptions::default(),
+        )
+        .expect("verify_auto lifts and verifies the shape");
+        let read_as_free = report
+            .diagnostics
+            .x_constants
+            .as_ref()
+            .map_or(0, |x| x.count);
+        let notes: Vec<&str> = report
+            .notes
+            .iter()
+            .filter(|n| n.kind == "x-read-as-free")
+            .map(|n| n.summary.as_str())
+            .collect();
+        assert_eq!(
+            (read_as_free, notes.len()),
+            (0, 0),
+            "the arm's guard `x` is not an `x` constant of the design: {notes:?}"
+        );
+        let probe = report
+            .properties
+            .iter()
+            .find(|p| p.name.contains("ann_guarantee"))
+            .expect("the @mununu_guarantee row is present");
+        assert!(
+            matches!(
+                probe.outcome,
+                crate::adapter::slang::verify_auto::VerifyOutcome::Holds
+            ),
+            "a two-bit register is at most 3: {:?}",
+            probe.outcome
+        );
     }
 
     /// mununu#1315 — the merge is confined to the mux selects' cones: a compare duplicated
@@ -10613,6 +10851,7 @@ endmodule
             clock_domains: Vec::new(),
             flat_netlist_json: String::new(),
             lift_cache: LiftCacheOutcome::Off,
+            dead_free_cells: None,
         };
         let yopts = YosysOptions::default();
         for reader in [LiftReader::Model, LiftReader::StateCells, LiftReader::Cegar] {

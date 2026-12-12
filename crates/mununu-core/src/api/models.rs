@@ -2924,6 +2924,15 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
                 auto_provided_stubs: report.diagnostics.auto_provided_stubs.clone(),
                 frontend: report.diagnostics.frontend.clone(),
                 lift_retry: report.diagnostics.lift_retry.clone(),
+                dead_free_cells: report.diagnostics.dead_free_cells.as_ref().map(|d| {
+                    DeadFreeCellsView {
+                        checked: d.checked,
+                        removed: d.removed,
+                        removed_bits: d.removed_bits,
+                        kept: d.kept,
+                        stopped: d.stopped,
+                    }
+                }),
                 merged_clock_domains: report.diagnostics.merged_clock_domains.clone(),
                 config_values: report.diagnostics.applied_config_values.clone(),
                 cutpoints: report.diagnostics.cutpoint_signals.clone(),
@@ -3187,6 +3196,12 @@ pub struct ModelDiagnosticsView {
     /// design) — the reason, else `None`. The `lift-retry` note carries the same text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lift_retry: Option<String>,
+    /// mununu#1315 — the unobservable-cell pass over the lift's free cells: how many it checked,
+    /// removed (no named net, register, output or constraint can observe them in any state),
+    /// kept, and left undecided (a limit; the `x-not-observable` note names what to set).
+    /// Absent when the lift had no free cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_free_cells: Option<DeadFreeCellsView>,
     /// The clock domains `merge_clock_domains` lifted onto one clock, each
     /// `"<net> (<edge>, <n> cells)"`, a derived clock suffixed `", derived: driven by \`<cell>\`"`;
     /// empty for a design on one root clock. Non-empty means the model ticks every one of them on
@@ -3218,6 +3233,16 @@ pub struct ModelDiagnosticsView {
     /// The registers the adversary may corrupt under the posture. Empty without one.
     #[serde(default)]
     pub fault_sites: Vec<FaultSiteView>,
+}
+
+/// mununu#1315 — the tally of the unobservable-cell pass (`diagnostics.dead_free_cells`).
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DeadFreeCellsView {
+    pub checked: usize,
+    pub removed: usize,
+    pub removed_bits: u64,
+    pub kept: usize,
+    pub stopped: usize,
 }
 
 /// One fault site of the posture (`diagnostics.fault_sites[]`).

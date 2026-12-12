@@ -567,6 +567,11 @@ pub struct ModelDiagnostics {
     /// mununu#1216 — the `x` constants of the design, which the model reads as free at every
     /// step. `None` when the design has none. The `x-read-as-free` note is built from it.
     pub x_constants: Option<crate::adapter::lift_decisions::XConstants>,
+    /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells: checked,
+    /// removed (replaced by a constant: no kept node can observe them in any state), kept,
+    /// undecided. `None` when the lift had no free cell. The `x-not-observable` note is built
+    /// from it; [`Self::x_constants`] counts the cells that stayed.
+    pub dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
     /// The RTL front end that produced the lift (`SvFrontend::lift_label`): `yosys-slang
     /// (read_slang)` on every product lift (N1, 2026-11-04 — one front end, so the #464/#465
     /// class of two lifts disagreeing on partial writes is gone by construction); `read_verilog
@@ -5139,6 +5144,8 @@ pub(crate) struct PreLift {
     pub clock_domains: Vec<crate::adapter::yosys::ClockDomain>,
     /// How a counterexample names this lift's registers and clocks (display only).
     pub trace_names: crate::trace::TraceNames,
+    /// mununu#1315 — the lift's unobservable-cell tally (`SvLiftResult::dead_free_cells`).
+    pub dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
 }
 
 /// Run the SV → BTOR2 lift (yosys) with the `auto_stub_flops` re-lift. Pure function of
@@ -5305,6 +5312,7 @@ pub(crate) fn lift_sv(
         auto_provided_stubs,
         frontend_used: lift.frontend_used,
         backend_retry: lift.backend_retry,
+        dead_free_cells: lift.dead_free_cells,
         trace_names: crate::trace::TraceNames {
             aliases: crate::adapter::yosys::trace_aliases(&lift.flat_netlist_json),
             clocks: lift.clock_domains.iter().map(|d| d.net.clone()).collect(),
@@ -5771,7 +5779,11 @@ pub(crate) fn prepare_model(
         backend_retry,
         clock_domains,
         trace_names,
+        dead_free_cells,
     } = lift_sv(sources, yosys_opts, opts)?;
+    // mununu#1315 — the lift ran the unobservable-cell pass (`yosys::unobservable_cells_removed`,
+    // every `sv` verb's lift does, mununu#1328); its tally reaches the report.
+    report.diagnostics.dead_free_cells = dead_free_cells;
     let mut trace_names = trace_names;
     fill_declarations(&mut trace_names, &declarations);
     report.diagnostics.trace_names = trace_names;
@@ -16360,6 +16372,13 @@ module uart_tx(); endmodule"#;
                     bits: 4,
                     reaches: vec!["u_dec.o".into()],
                 }),
+                dead_free_cells: Some(crate::adapter::btor2::dead_free_cells::DeadFreeCells {
+                    checked: 4,
+                    removed: 3,
+                    removed_bits: 12,
+                    kept: 1,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             ..Default::default()
@@ -16380,9 +16399,10 @@ module uart_tx(); endmodule"#;
                 .map(|n| n.items.clone())
                 .collect()
         };
-        let want: [Vec<String>; 6] = [
+        let want: [Vec<String>; 7] = [
             Vec::new(),
             vec!["u_dec.o".to_string()],
+            Vec::new(),
             vec!["WIDTH=8".to_string()],
             vec!["busy".to_string()],
             vec!["prim_flop".to_string()],
