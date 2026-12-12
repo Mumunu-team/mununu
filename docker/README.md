@@ -48,8 +48,8 @@ image labels. A consumer can therefore assert what it is running in without a
 docker image inspect mununu-sva \
   -f '{{ range $k, $v := .Config.Labels }}{{ $k }}={{ $v }}{{ "\n" }}{{ end }}' \
   | grep '^io.github.mumunu-team'
-# io.github.mumunu-team.oss-cad-suite.tag=2026-08-24
-# io.github.mumunu-team.oss-cad-suite.date=20260824
+# io.github.mumunu-team.oss-cad-suite.tag=2026-12-10
+# io.github.mumunu-team.oss-cad-suite.date=20261210
 # io.github.mumunu-team.yosys.version=0.68
 # io.github.mumunu-team.verilator.version=5.051
 # io.github.mumunu-team.slang.version=11.0

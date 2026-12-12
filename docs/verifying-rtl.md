@@ -2327,12 +2327,12 @@ Three caveats are load-bearing; plan for them.
 > Source of truth: [`locate_yosys`](../crates/mununu-core/src/adapter/yosys/mod.rs#L3750) + [`read_slang_hint`](../crates/mununu-core/src/adapter/yosys/mod.rs#L3863) — surface: (CLI+API+UI)
 
 `sv verify-auto` shells out to **slang** (elaboration + SVA) and **Yosys** with
-yosys-slang's `read_slang` (SV → BTOR2 — built into yosys ≥ 0.67 and the pinned
+yosys-slang's `read_slang` (SV → BTOR2 — built into yosys ≥ 0.71 and the pinned
 image; `MUNUNU_YOSYS_SLANG_PLUGIN` loads a plugin with `-m` on a yosys that lacks
 it). These are **not bundled** — mununu discovers each via a `locate_*` helper (a
 `MUNUNU_<TOOL>_PATH` env var, then `$PATH`) and returns a **structured error** if one
 is missing, rather than crashing. A yosys without `read_slang` (Homebrew's 0.59, say)
-lifts **no** SystemVerilog at all: the error names the fix (yosys ≥ 0.67 or
+lifts **no** SystemVerilog at all: the error names the fix (yosys ≥ 0.71 or
 `MUNUNU_YOSYS_SLANG_PLUGIN`). Run the API on a host that has them installed (the
 pinned `docker/Dockerfile.sva` image is the supported environment). See
 [`external-tools.md`](external-tools.md).
@@ -2357,8 +2357,8 @@ separately by slang and translated by mununu; an *immediate* `assert` inside a p
 is not lifted — without the flag yosys-slang refuses any temporal property as "unsupported SVA
 feature" and has no finer switch, and sv2v dropped immediate assertions too, so no default path
 ever lifted them) and names named registers/ports `instance.signal`, so cutpoints /
-`--pin` / atoms resolve by name. `read_slang` is built into yosys ≥ 0.67 and the pinned
-`mununu-sva` image (oss-cad-suite 2026-08-24, yosys 0.68); set `MUNUNU_YOSYS_SLANG_PLUGIN` to a
+`--pin` / atoms resolve by name. `read_slang` is built into yosys ≥ 0.71 and the pinned
+`mununu-sva` image (oss-cad-suite 2026-12-10, yosys 0.71); set `MUNUNU_YOSYS_SLANG_PLUGIN` to a
 yosys-slang plugin only on a yosys without it (then yosys is started with `-m <plugin>`). A yosys
 with neither lifts no SystemVerilog: the error names the fix. There is no second front end to fall
 back to and no `--frontend` / `lift.frontend` to choose one (removed 2026-11-04 with the

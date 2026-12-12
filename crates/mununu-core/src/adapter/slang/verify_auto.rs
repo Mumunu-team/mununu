@@ -20851,6 +20851,65 @@ endmodule
     /// `mununu_x_*` cells of this lift sit in dead branches of the latch's mux
     /// (`ite(ite(en, 1, 0), ite(en, d, x), q)`), which `opt_muxtree` does not see through
     /// (mununu#1315).
+    /// mununu#1318 — a partial write under an asynchronous reset: the bits the write never
+    /// touches keep their reset value and hold it. On the 2026-08-24 plugin they were a
+    /// `$buf(x)` beside a 4-bit flop, read as a fresh free value at every step since
+    /// mununu#1216: `Held_A` and `Low_A` VIOLATED (the issue's low_held / high_held rows), a
+    /// wrong verdict with no message. On the 2026-12-10 plugin (sv-elab PR #397) `a_q` is one
+    /// register: both HOLD, and `Written_A` stays VIOLATED through the written bits (`val` can
+    /// be any value). Image-gated: the reproducer fails on the old plugin, where the lift is
+    /// refused by name since this change.
+    #[test]
+    #[ignore = "requires slang + Yosys (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1318_a_partial_write_under_an_async_reset_keeps_the_untouched_bits() {
+        const SV: &str = r#"module partsel(input logic clk, input logic rst_n, input logic [3:0] val,
+                output logic [15:0] a_o);
+  logic [15:0] a_q;
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) a_q <= '0; else a_q[11:8] <= val;
+  assign a_o = a_q;
+  Held_A: assert property (@(posedge clk) disable iff (!rst_n) ##1 $stable(a_q[15:12]) && $stable(a_q[7:0]));
+  Low_A: assert property (@(posedge clk) disable iff (!rst_n) a_q[7:0] == 8'h00 && a_q[15:12] == 4'h0);
+  Written_A: assert property (@(posedge clk) disable iff (!rst_n) a_q[11:8] == 4'h0);
+endmodule
+"#;
+        let sources = vec![("partsel.sv".to_string(), SV.to_string())];
+        let yopts = YosysOptions {
+            top: Some("partsel".to_string()),
+            ..Default::default()
+        };
+        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
+            .expect("verify_auto runs on partsel");
+        let by = |label: &str| {
+            &report
+                .properties
+                .iter()
+                .find(|p| p.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("{label}: {:?}", report.properties))
+                .outcome
+        };
+        assert!(
+            matches!(by("Held_A"), VerifyOutcome::Holds),
+            "the untouched bits hold: {:?}",
+            by("Held_A")
+        );
+        assert!(
+            matches!(by("Low_A"), VerifyOutcome::Holds),
+            "the untouched bits keep their reset value: {:?}",
+            by("Low_A")
+        );
+        assert!(
+            matches!(by("Written_A"), VerifyOutcome::Violated { .. }),
+            "the written bits take `val`: {:?}",
+            by("Written_A")
+        );
+        assert!(
+            !report.notes.iter().any(|n| n.kind == "x-read-as-free"),
+            "no `x` is read on a register the plugin lifts whole: {:?}",
+            report.notes.iter().map(|n| &n.kind).collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     #[ignore = "requires slang + Yosys (use the mununu-sva docker image); run with --ignored"]
     fn e2e_a_latch_enabled_by_the_clock_level_withholds_its_violation() {
@@ -23022,10 +23081,15 @@ endmodule
         //   * yosys-slang in oss-cad-suite 2025-12-31 (yosys 0.60+70) split `a_q`'s
         //     unwritten bits into anonymous free inputs → verify-auto REFUSED the
         //     property (Skipped) rather than read havoc bits;
-        //   * yosys-slang in oss-cad-suite 2026-08-24 (yosys 0.68+120) lifts it
-        //     faithfully — no anonymous inputs, `a_q` a plain state cell — so the
-        //     property DECIDES, and the refusal has nothing to refuse (measured
-        //     2026-09-18 when the image moved to that release).
+        //   * yosys-slang in oss-cad-suite 2026-08-24 (yosys 0.68+120) lifts it with
+        //     no anonymous inputs, `a_q` a plain state cell, so the property DECIDES
+        //     and the refusal has nothing to refuse (measured 2026-09-18 when the
+        //     image moved to that release). NOT faithfully, as this comment said
+        //     until 2026-12-11 (mununu#1318): under an asynchronous reset the
+        //     untouched bits were a `$buf(x)` beside a narrow flop, read as 0 by the
+        //     `setundef -zero` of the time;
+        //   * yosys-slang in oss-cad-suite 2026-12-10 (yosys 0.71+230, sv-elab PR
+        //     #397) lifts the register whole, reset value and hold included.
         // What IS ours, on either plugin: never a silent Holds, never a ⊥, and a
         // decided verdict must agree with the faithful read_verilog + sv2v lift.
         // The sv_verify e2e pins the lint side of the same agreement.

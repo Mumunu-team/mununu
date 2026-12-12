@@ -44,7 +44,7 @@ FROM mununu-dev:latest
 #
 # The same tag is pinned by the sibling images that lift or synthesise the same
 # RTL: rosf `docker/Dockerfile.hw` and monono `docker/Dockerfile.dev` (both
-# 2026-08-24 as of 2026-09-18; monono's `tools/versions.lock` is the consumer
+# 2026-08-24 as of 2026-09-18, to follow to 2026-12-10; monono's `tools/versions.lock` is the consumer
 # side of that policy). One release, one compiler, everywhere the design goes.
 #
 # History, so nobody re-derives it: until 2026-09-18 this image did
@@ -54,11 +54,14 @@ FROM mununu-dev:latest
 # the older yosys came from: not a pin, not a decision, a stale sibling. There
 # is no reason to hold at 0.60. One MEASURED consequence of moving (2026-09-18,
 # full e2e sweep in both images): the 2026-08-24 yosys-slang plugin lifts a
-# plain-vector partial write (`q[hi:lo] <= d`) faithfully, where the 2025-12-31
-# one split the unwritten bits into anonymous free inputs — so properties over
-# such registers that verify-auto used to REFUSE on `--frontend slang` now
-# decide, exactly as the sv2v path always did (consumer briefing
-# 2026-09-sva-image-one-suite). And because `hw-verif` was never published, the
+# plain-vector partial write (`q[hi:lo] <= d`) with no anonymous free input,
+# where the 2025-12-31 one split the unwritten bits into them — so properties
+# over such registers that verify-auto used to REFUSE on `--frontend slang`
+# decide (consumer briefing 2026-09-sva-image-one-suite). Not faithfully,
+# though (mununu#1318, 2026-12-11): under an asynchronous reset that plugin
+# left the untouched bits a `$buf(x)` beside a narrow flop, so their reset
+# value and hold were lost; the 2026-12-10 suite (sv-elab PR #397) lifts the
+# register whole, and YOSYS_MIN_VERSION moved to 0.71 with it. And because `hw-verif` was never published, the
 # `COPY --from` made this image unbuildable anywhere but a contributor's
 # machine — every run of the e2e nightly failed before a test executed
 # (.github/workflows/e2e.yml). A public, tag-pinned download fixes both.
@@ -76,12 +79,12 @@ FROM mununu-dev:latest
 #   4. ship a consumer briefing (docs/policies/cross-repo-impact.md, trigger 6)
 #      so rosf / monono can bump their pins to the same tag.
 # ---------------------------------------------------------------------------
-ARG OSS_CAD_SUITE_TAG=2026-08-24
-ARG OSS_CAD_SUITE_DATE=20260824
-ARG YOSYS_VERSION=0.68
-ARG VERILATOR_VERSION=5.051
-ARG SLANG_VERSION=11.0
-ARG OSS_CAD_SUITE_SHA256=9d7f79975ef624e1119fc9690fd9b9839b67026925aff3e2a1192d861b8dbb7c
+ARG OSS_CAD_SUITE_TAG=2026-12-10
+ARG OSS_CAD_SUITE_DATE=20261210
+ARG YOSYS_VERSION=0.71
+ARG VERILATOR_VERSION=5.055
+ARG SLANG_VERSION=12.1
+ARG OSS_CAD_SUITE_SHA256=9ba2ac1be69cb66be67e1c143a982326e37f323737c9288efcc215fab7b09287
 ARG SV2V_VERSION=v0.0.13
 # sv2v's release records no asset digest; this is the sha256 of the zip as downloaded
 # 2026-11-11. A bump of SV2V_VERSION recomputes it.
