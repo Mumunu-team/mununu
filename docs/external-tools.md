@@ -14,7 +14,7 @@ This document is the single canonical place describing each optional tool: what 
 |---|---|---|---|---|
 | [Z3](#z3-required-linked-library) | Everything (linked at build time) | `brew install z3` | `apt install libz3-dev` | `LIBRARY_PATH` |
 | [sv2v](#sv2v--dev-only-differential-oracle) | **dev-only**: the `read_verilog` + sv2v differential oracle of `test_support` builds — never the product lift | `brew install zachjs-sv2v` | Build from [zachjs/sv2v](https://github.com/zachjs/sv2v) | `MUNUNU_SV2V_PATH` (dev-only) |
-| [Yosys](#yosys) | SystemVerilog → BTOR2 lift via yosys-slang's `read_slang` (built into yosys ≥ 0.67; `MUNUNU_YOSYS_SLANG_PLUGIN` loads a plugin on an older yosys) | `brew install yosys` | `apt install yosys` | `MUNUNU_YOSYS_PATH` |
+| [Yosys](#yosys) | SystemVerilog → BTOR2 lift via yosys-slang's `read_slang` (built into yosys ≥ 0.71; `MUNUNU_YOSYS_SLANG_PLUGIN` loads a plugin on an older yosys) | `brew install yosys` | `apt install yosys` | `MUNUNU_YOSYS_PATH` |
 | [SymbiYosys (sby)](#sby--symbiyosys) | Verification oracle on RTL fixtures | Bundled with Yosys via OSS-CAD-Suite | Bundled with Yosys | `MUNUNU_SBY_PATH` |
 | [CVC5](#cvc5) | The interpolation member of the reachability portfolio, and the refinement queries of `btor2 verify --engine ic3` and `--engine cube` | `brew install cvc5` | `apt install cvc5` (Debian 12+ / Ubuntu 24.04+) | `MUNUNU_CVC5_PATH` |
 | [MathSAT 5](#mathsat) | Craig interpolation predicate source (`--predicate-source craig`) | download from its site | download from its site | `MUNUNU_MATHSAT_PATH` |
@@ -104,7 +104,7 @@ Missing-tool behaviour: an oracle test's lift errors with an `UnsupportedConstru
 
 > Source of truth: [`adapter/yosys/mod.rs::locate_yosys`](../crates/mununu-core/src/adapter/yosys/mod.rs#L3750) + [`slang_plugin_arg`](../crates/mununu-core/src/adapter/yosys/mod.rs#L3803) — surface: CLI+API
 
-Yosys is the open-source synthesis suite mununu uses to lower SystemVerilog into BTOR2 — the word-level intermediate representation the KMTS lifter consumes. The RTL front end is yosys-slang's `read_slang` (N1, 2026-11-04: the only one), **built into yosys ≥ 0.67**; on an older yosys set `MUNUNU_YOSYS_SLANG_PLUGIN` to a yosys-slang plugin (loaded with `-m`). A yosys with neither (Homebrew's 0.59, Debian's 0.23) lifts **no** SystemVerilog: the error names the fix.
+Yosys is the open-source synthesis suite mununu uses to lower SystemVerilog into BTOR2 — the word-level intermediate representation the KMTS lifter consumes. The RTL front end is yosys-slang's `read_slang` (N1, 2026-11-04: the only one), **built into yosys ≥ 0.71**; on an older yosys set `MUNUNU_YOSYS_SLANG_PLUGIN` to a yosys-slang plugin (loaded with `-m`). A yosys with neither (Homebrew's 0.59, Debian's 0.23) lifts **no** SystemVerilog: the error names the fix.
 
 Used by:
 - The SystemVerilog → BTOR2 pipeline (`adapter/yosys/`): `read_slang --ignore-assertions` (SVA is extracted separately by slang), `hierarchy`, `flatten`, `write_btor`.
@@ -124,7 +124,7 @@ apt install yosys
 ### Windows (x86_64) — the native SV toolchain, T3
 
 No Homebrew or apt: take the OSS-CAD-Suite **windows-x64** bundle (below; the same tag the
-`mununu-sva` image pins, `2026-08-24`), unzip it, and point mununu at its binaries — the paths
+`mununu-sva` image pins, `2026-12-10`), unzip it, and point mununu at its binaries — the paths
 take backslashes as Windows gives them:
 
 ```powershell
@@ -145,13 +145,13 @@ policy promises, never a hang — that check is part of the same measurement.
 ### OSS-CAD-Suite (cross-platform, includes sby)
 The [OSS-CAD-Suite](https://github.com/YosysHQ/oss-cad-suite-build) ships Yosys + sby + many other YosysHQ tools as a self-contained release tarball. Recommended when you need both Yosys and sby together.
 
-It is also what the `mununu-sva` image (`docker/Dockerfile.sva`) carries — one tag-pinned release (`2026-08-24` → Yosys 0.68, the yosys-slang `slang.so` plugin, slang 11.0, Verilator 5.051, btormc, pono, cvc5), the same tag the sibling rosf and monono images pin, asserted at build time and readable off the image labels (`docker/README.md`). The suite does **not** ship sv2v; the image adds it separately, for the dev-only differential oracle only (`test_support` builds).
+It is also what the `mununu-sva` image (`docker/Dockerfile.sva`) carries — one tag-pinned release (`2026-12-10` → Yosys 0.71, the yosys-slang `slang.so` plugin, slang 12.1, Verilator 5.055, btormc, pono, cvc5), the same tag the sibling rosf and monono images pin, asserted at build time and readable off the image labels (`docker/README.md`). The suite does **not** ship sv2v; the image adds it separately, for the dev-only differential oracle only (`test_support` builds).
 
 ### Discovery
 1. `MUNUNU_YOSYS_PATH` env var (explicit override).
 2. `yosys` on `$PATH`.
 
-Missing-tool behaviour: the SV pipeline errors with an `UnsupportedConstruct` adapter error; a yosys that has no `read_slang` fails the lift with the error tail "this yosys has no `read_slang`: use yosys ≥ 0.67 … or set MUNUNU_YOSYS_SLANG_PLUGIN". Other mununu pipelines (CTXDSL, agentic, microcode) are unaffected.
+Missing-tool behaviour: the SV pipeline errors with an `UnsupportedConstruct` adapter error; a yosys that has no `read_slang` fails the lift with the error tail "this yosys has no `read_slang`: use yosys ≥ 0.71 … or set MUNUNU_YOSYS_SLANG_PLUGIN". Other mununu pipelines (CTXDSL, agentic, microcode) are unaffected.
 
 ---
 

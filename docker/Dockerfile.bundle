@@ -11,12 +11,12 @@
 # e2e suite validates) + the UI's static build at /srv/mununu-ui. No sv2v: that is the dev-only
 # differential oracle, never the product lift.
 ARG RUST_VERSION=1.95
-ARG OSS_CAD_SUITE_TAG=2026-08-24
-ARG OSS_CAD_SUITE_DATE=20260824
+ARG OSS_CAD_SUITE_TAG=2026-12-10
+ARG OSS_CAD_SUITE_DATE=20261210
 # The tarball's sha256, checked before it is unpacked; a bump of TAG / DATE changes it too (the
 # release's asset digest: `gh api repos/YosysHQ/oss-cad-suite-build/releases/tags/<TAG>
 # --jq '.assets[] | select(.name|endswith("<DATE>.tgz") and contains("linux-x64")) | .digest'`).
-ARG OSS_CAD_SUITE_SHA256=9d7f79975ef624e1119fc9690fd9b9839b67026925aff3e2a1192d861b8dbb7c
+ARG OSS_CAD_SUITE_SHA256=9ba2ac1be69cb66be67e1c143a982326e37f323737c9288efcc215fab7b09287
 
 FROM rust:${RUST_VERSION}-slim-trixie AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -22,7 +22,7 @@
 //! - **Never enable Yosys's optional Verific frontend.** It is commercial and
 //!   would taint the binary. The driver passes `-p` and, only when
 //!   `MUNUNU_YOSYS_SLANG_PLUGIN` names one, `-m <plugin>`. The front end is
-//!   yosys-slang's `read_slang` (N1, 2026-11-04) — built into yosys ≥ 0.67 and the
+//!   yosys-slang's `read_slang` (N1, 2026-11-04) — built into yosys ≥ 0.71 and the
 //!   pinned `mununu-sva` image; `read_verilog` after sv2v survives only as the
 //!   dev-only differential oracle of `test_support` builds ([`SvFrontend::Verilog`]).
 //! - **No persistent state in the working tree.** The driver writes only to
@@ -73,7 +73,7 @@ use std::time::Duration;
 const PER_MODULE_YOSYS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The RTL front end of the SV → BTOR2 lift. The product has one: yosys-slang's `read_slang`
-/// (N1, 2026-11-04) — a full SystemVerilog front end, built into yosys ≥ 0.67 and the pinned
+/// (N1, 2026-11-04) — a full SystemVerilog front end, built into yosys ≥ 0.71 and the pinned
 /// `mununu-sva` image (`MUNUNU_YOSYS_SLANG_PLUGIN` names a plugin to load on a yosys without
 /// it). `Verilog` — yosys `read_verilog` after sv2v — is the dev-only differential oracle of
 /// `test_support` builds (two lifts of one source, the verdicts compared); the CLI and the API
@@ -415,10 +415,21 @@ fn run_sv_flatten_btor2_with(
     {
         tracing::info!(target: "mununu::lift_cache", index = k.index(), "lift cache hit");
         let mut artifacts = artifacts_from_cached(hit, yopts, opt_in)?;
+        // mununu#1318 — a stored lift is checked like a fresh one: the entry was written by
+        // whatever plugin ran then.
+        refuse_partial_writes_split_by_the_plugin(&partial_writes_split_by_the_plugin(
+            &artifacts.hier_json,
+        ))?;
         unobservable_cells_removed(&mut artifacts);
         return Ok(artifacts);
     }
     let mut artifacts = run_sv_flatten_btor2_concrete(content, yopts, opt_in)?;
+    // mununu#1318 — before the model reaches any verb: a plugin that split a register on a
+    // partial write left bits with no reset value and no hold, and the x reading would make a
+    // free value of them with nothing in the report to say so.
+    refuse_partial_writes_split_by_the_plugin(&partial_writes_split_by_the_plugin(
+        &artifacts.hier_json,
+    ))?;
     artifacts.cache = match &key {
         Ok(None) => LiftCacheOutcome::Off,
         Ok(Some(_)) => LiftCacheOutcome::Miss,
@@ -827,7 +838,7 @@ fn plan_lift(content: &str, yopts: &YosysOptions, dir: &Path) -> Result<LiftPlan
     }
     let sources: Vec<PathBuf> = staged.iter().map(|(p, _)| p.clone()).collect();
 
-    // The front end (N1): yosys-slang's `read_slang`, built into yosys ≥ 0.67 and the pinned
+    // The front end (N1): yosys-slang's `read_slang`, built into yosys ≥ 0.71 and the pinned
     // image; `MUNUNU_YOSYS_SLANG_PLUGIN` names a plugin to load on a yosys without it. The
     // `read_verilog` + sv2v path is the dev-only oracle of `test_support` builds — a product
     // build refuses it here, with the reason, never with a silent swap.
@@ -1919,6 +1930,95 @@ fn cut_module_types(hier_json: &str, top: Option<&str>) -> Vec<String> {
 ///
 /// SOUNDNESS: the alternative is a model in which every output of those modules is free and
 /// nothing says so; whoever reads a result on it takes an over-approximation for the design.
+/// mununu#1318 — the registers a yosys-slang plugin split on a partial write under an
+/// asynchronous reset, by name, read from the hierarchy snapshot right after `read_slang`.
+///
+/// The plugin of oss-cad-suite 2026-08-24 (sv-elab before its PR #397, merged 2026-10-18)
+/// lowered `if (!rst_n) q <= '0; else q[11:8] <= val;` as a 4-bit flop named `$driver$q[11:8]`
+/// and drove the twelve bits the else branch never writes with `$buf(x)`: their reset value
+/// and their hold were gone, and the x reading (mununu#1216) then made a fresh free value of
+/// them at every step — a wrong verdict on every property over those bits, with no message.
+/// The shape in the snapshot: a flop cell named `$driver$<reg>[hi:lo]` (the plugin's name for
+/// the driver of a PARTIAL range of a variable) while `<reg>`'s own net has `x` bits beside the
+/// flop's. A plugin that lifts the register whole names the cell `$driver$<reg>` and leaves no
+/// `x` bit (the 2026-12-10 suite). A wire the design itself drives with a partial `'x`
+/// (`assign w[3:0] = 'x;`) has `x` bits and no `$driver$w[…]` cell, so it is not this shape.
+/// Independent of any version string: a user's own install can pair any yosys with any plugin,
+/// and `YOSYS_MIN_VERSION` reads the yosys banner alone.
+pub(crate) fn partial_writes_split_by_the_plugin(hier_json: &str) -> Vec<String> {
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(hier_json) else {
+        return Vec::new();
+    };
+    let Some(modules) = doc.get("modules").and_then(|m| m.as_object()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (module, body) in modules {
+        let (Some(cells), Some(nets)) = (
+            body.get("cells").and_then(|c| c.as_object()),
+            body.get("netnames").and_then(|n| n.as_object()),
+        ) else {
+            continue;
+        };
+        for (cell_name, cell) in cells {
+            let ty = cell.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if !ty.starts_with('$') || !ty.contains("dff") {
+                continue;
+            }
+            // `$driver$<reg>[hi:lo]` — a flop for part of a variable.
+            let Some(rest) = cell_name.strip_prefix("$driver$") else {
+                continue;
+            };
+            let Some((reg, range)) = rest.rsplit_once('[') else {
+                continue;
+            };
+            if !range.ends_with(']') || !range.contains(':') {
+                continue;
+            }
+            let has_x_bit = nets
+                .get(reg)
+                .and_then(|n| n.get("bits"))
+                .and_then(|b| b.as_array())
+                .is_some_and(|bits| bits.iter().any(|b| b.as_str() == Some("x")));
+            if has_x_bit {
+                let shown = if modules.len() > 1 {
+                    format!("{module}.{reg}")
+                } else {
+                    reg.to_string()
+                };
+                if !out.contains(&shown) {
+                    out.push(shown);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// mununu#1318 — the refusal of a lift whose plugin split a partial write (see
+/// [`partial_writes_split_by_the_plugin`]): the model would hold a free value where the design
+/// holds its reset value, on every verb, with nothing in the report to say so.
+fn refuse_partial_writes_split_by_the_plugin(split: &[String]) -> Result<(), AdapterError> {
+    if split.is_empty() {
+        return Ok(());
+    }
+    Err(AdapterError {
+        kind: AdapterErrorKind::UnsupportedConstruct,
+        message: format!(
+            "adapter/yosys: this yosys-slang plugin split a register on a partial write under an \
+             asynchronous reset ({}): the bits the write leaves untouched lost their reset value \
+             and their hold, and the model would read them as any value at every step. Use the \
+             yosys-slang of oss-cad-suite 2026-12-10 or newer (the `mununu-sva` image carries \
+             it; the plugin fixed this in sv-elab PR #397), or assign the whole register before \
+             the partial write (`q <= q;` at the top of the else branch) so every bit has a \
+             driver",
+            split.join(", ")
+        ),
+        location: None,
+    })
+}
+
 fn refuse_cut_modules_unreported(what: &str, cut: &[String]) -> Result<(), AdapterError> {
     if cut.is_empty() {
         return Ok(());
@@ -3090,6 +3190,9 @@ fn translate_sv_per_module_impl(
         ),
         location: None,
     })?;
+    // mununu#1318 — the per-module lift reads the plugin's snapshot before any instance is
+    // lifted: a register split on a partial write is refused here, by name.
+    refuse_partial_writes_split_by_the_plugin(&partial_writes_split_by_the_plugin(&hier_body))?;
     // mununu#1198 — a snapshot that is not a netlist is reported as that. Left to the readers
     // below it would be "no non-blackbox modules", which blames the design for what the
     // snapshot lacks.
@@ -4649,7 +4752,7 @@ fn parse_yosys_src(src: &str) -> (Option<String>, Option<u32>) {
 /// (mununu#1121, U2.5 — two messages twenty lines apart used to name two different minimums).
 /// An older yosys lifts only with `MUNUNU_YOSYS_SLANG_PLUGIN`; `docs/external-tools.md` §Yosys
 /// is the prose copy, and the policy test `one_yosys_minimum_version_1121` holds them equal.
-pub const YOSYS_MIN_VERSION: &str = "0.67";
+pub const YOSYS_MIN_VERSION: &str = "0.71";
 
 fn locate_yosys() -> Result<PathBuf, AdapterError> {
     if let Some(path) = crate::adapter::env_var::read("MUNUNU_YOSYS_PATH") {
@@ -4697,7 +4800,7 @@ fn locate_sv2v() -> Result<PathBuf, AdapterError> {
 
 /// The yosys `-m` argument loading a yosys-slang plugin, when `MUNUNU_YOSYS_SLANG_PLUGIN`
 /// names one (a path to `slang.so`, or a bare name yosys resolves from its plugin dir); `None`
-/// otherwise — `read_slang` is built into yosys ≥ 0.67 and the pinned `mununu-sva` image, and
+/// otherwise — `read_slang` is built into yosys ≥ 0.71 and the pinned `mununu-sva` image, and
 /// loading the plugin beside the built-in reader would register the command twice.
 ///
 /// `read_slang` is a full SystemVerilog front end. mununu uses it for the **RTL lift only**
@@ -7627,7 +7730,7 @@ endmodule
         );
     }
 
-    /// The lift's tool on this host: a yosys whose `read_slang` is built in (yosys ≥ 0.67, the
+    /// The lift's tool on this host: a yosys whose `read_slang` is built in (yosys ≥ 0.71, the
     /// pinned image) or loadable from `MUNUNU_YOSYS_SLANG_PLUGIN`. A yosys without it (a brew
     /// 0.59) SKIPS the lift tests here rather than failing them; the image runs them.
     fn yosys_available() -> bool {
@@ -8629,11 +8732,11 @@ endmodule
             "{unknown}"
         );
         let missing = read_slang_hint("ERROR: No such command: read_slang");
-        assert!(missing.contains("yosys ≥ 0.67"), "{missing}");
+        assert!(missing.contains("yosys ≥ 0.71"), "{missing}");
         let both =
             read_slang_hint("No such command: read_slang\nx.sv:1:1: error: unknown module 'y'");
         assert!(
-            both.contains("yosys ≥ 0.67") && both.contains("(* blackbox *)"),
+            both.contains("yosys ≥ 0.71") && both.contains("(* blackbox *)"),
             "{both}"
         );
     }
@@ -10656,8 +10759,9 @@ endmodule
     /// `dffunmap`: there it left a 16-bit register written in part and its neighbour written in
     /// full undriven (measured 2026-12-10 in `mununu-sva`: 3 states → 1, yosys "No driver for
     /// signal \\b_q"), and the x reading made free inputs of them. The lift of the two registers
-    /// carries three states: both registers and the free cell of the unwritten bits, and only
-    /// that one cell is named by the reading. yosys + read_slang gated → the tool-required tier.
+    /// carries both, whole (mununu#1318: on the 2026-08-24 plugin it carried a third state, the
+    /// free cell of `a_q`'s unwritten bits — the plugin's defect, fixed in the 2026-12-10 suite).
+    /// yosys + read_slang gated → the tool-required tier.
     #[test]
     fn x1303_a_partially_written_register_keeps_its_state_cells_through_the_x_reading() {
         if !yosys_available() {
@@ -10668,20 +10772,30 @@ endmodule
             top: Some("partsel".to_string()),
             ..Default::default()
         };
-        let btor2 = sv_to_btor2(X1303_PARTSEL, &yopts).expect("the design lifts");
+        let lifted = sv_to_btor2_with_blackboxes(X1303_PARTSEL, &yopts).expect("the design lifts");
+        let btor2 = &lifted.btor2;
         let states: Vec<&str> = btor2
             .lines()
             .filter(|l| l.split_whitespace().nth(1) == Some("state"))
             .collect();
+        // mununu#1318 — on the plugin of oss-cad-suite 2026-12-10 (sv-elab PR #397) `a_q` is one
+        // whole register: its unwritten bits hold their reset value, and the x reading has no
+        // cell to add. The 2026-08-24 plugin split it into a 4-bit flop and twelve `x` bits (3
+        // states here, one of them the reading's); that plugin is below YOSYS_MIN_VERSION now,
+        // and `partial_writes_split_by_the_plugin` refuses its lift by the register's name.
+        // The count is version-independent: a cell the unobservable-cell pass removed (mununu#1315)
+        // is a `zero` in the text and counted from the tally, so a plugin that split the register
+        // fails this assertion whether or not the pass could prove its cell unobservable.
+        let removed = lifted.dead_free_cells.as_ref().map_or(0, |t| t.removed);
         assert_eq!(
             states.len(),
-            3,
-            "both registers and the free cell of `a_q`'s unwritten bits are states:\n{btor2}"
+            2,
+            "the two registers, whole, and no free cell:\n{btor2}"
         );
         assert_eq!(
-            states.iter().filter(|l| l.contains(X_STATE_PREFIX)).count(),
-            1,
-            "exactly one state is the x reading's:\n{btor2}"
+            states.iter().filter(|l| l.contains(X_STATE_PREFIX)).count() + removed,
+            0,
+            "the x reading adds nothing to a register the plugin lifts whole (kept + removed):\n{btor2}"
         );
     }
 
@@ -10955,6 +11069,38 @@ endmodule
         ] {
             assert!(err.message.contains(needed), "{needed}: {}", err.message);
         }
+    }
+
+    /// mununu#1318 — the shape the 2026-08-24 plugin leaves, read from its own snapshot
+    /// (captured 2026-12-11 in `mununu-sva`, `read_slang; hierarchy; proc; opt_clean; write_json`
+    /// on the issue's design): `a_q` named by the split, `b_q` (written whole) not. The same
+    /// design under the 2026-12-10 plugin names nothing, and a wire the design drives with a
+    /// partial `'x` itself (`assign w[3:0] = 'x`) names nothing on either plugin.
+    #[test]
+    fn x1318_a_register_split_by_the_plugin_is_named_and_a_whole_one_or_a_partial_x_wire_is_not() {
+        let split = partial_writes_split_by_the_plugin(include_str!(
+            "testdata/partsel_write_split_by_plugin_20260824.json"
+        ));
+        assert_eq!(split, vec!["a_q".to_string()]);
+        assert!(
+            partial_writes_split_by_the_plugin(include_str!(
+                "testdata/partsel_write_whole_20261210.json"
+            ))
+            .is_empty()
+        );
+        assert!(
+            partial_writes_split_by_the_plugin(include_str!(
+                "testdata/xwire_partial_x_assign_20260824.json"
+            ))
+            .is_empty()
+        );
+        assert!(partial_writes_split_by_the_plugin("not json").is_empty());
+        let err = refuse_partial_writes_split_by_the_plugin(&split).expect_err("refused");
+        assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
+        for needle in ["a_q", "2026-12-10", "q <= q;", "sv-elab PR #397"] {
+            assert!(err.message.contains(needle), "{}", err.message);
+        }
+        assert!(refuse_partial_writes_split_by_the_plugin(&[]).is_ok());
     }
 
     // ----- Hierarchy JSON parser tests (yosys-free) ------------------

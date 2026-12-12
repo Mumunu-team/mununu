@@ -425,7 +425,7 @@ See [Adapter Formats](Adapter-Formats.md) for supported formats and limitations.
 > sidecar by hand or seed it via `btor2 discover`.
 
 > **N1 note (2026-11-04).** The lift is slang-only: yosys-slang's `read_slang`
-> (built into yosys ≥ 0.67 and the `mununu-sva` image; `MUNUNU_YOSYS_SLANG_PLUGIN`
+> (built into yosys ≥ 0.71 and the `mununu-sva` image; `MUNUNU_YOSYS_SLANG_PLUGIN`
 > loads a plugin on an older yosys). `mununu sv preprocess`, the `--frontend`
 > flag on the `sv` verbs and `--preprocessor sv2v` on the `context` verbs were
 > **removed**; sv2v survives only as a dev-only differential oracle of
