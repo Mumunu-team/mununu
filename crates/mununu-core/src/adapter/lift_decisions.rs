@@ -23,6 +23,7 @@
 //! [`cdc_lint_lift_lines`] is its peer for `sv cdc-lint`, whose notes are plain lines. The table
 //! test `x1189_every_reader_reports_every_lift_decision` enumerates decision × reader.
 
+use crate::adapter::btor2::dead_free_cells::{self, DeadFreeCells};
 use crate::adapter::slang::verify_auto::{
     AutoVerifyReport, CLOCK_ROOT_NOTE_KINDS, NoteLevel, VerificationNote, clock_notes_of_report,
     lift_clock_notes,
@@ -60,9 +61,10 @@ pub(crate) const FREE_START_NAMES_LISTED: usize = 32;
 
 /// The kinds of the lift's decisions, in the order a report lists them.
 #[cfg(test)]
-pub(crate) const LIFT_DECISION_KINDS: [&str; 6] = [
+pub(crate) const LIFT_DECISION_KINDS: [&str; 7] = [
     LIFT_RETRY,
     X_READ_AS_FREE,
+    dead_free_cells::X_NOT_OBSERVABLE,
     PARAMETER_OVERRIDE,
     CONTROL_SLICE,
     FLOP_STUB,
@@ -377,6 +379,10 @@ pub(crate) struct LiftDecisions<'a> {
     pub stubs: &'a [String],
     /// The `x` constants of the design, read as free at every step.
     pub x: Option<XConstants>,
+    /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells, when it ran.
+    /// Only `sv verify-auto`'s lift runs it ([`Self::of_report`]); [`Self::x`] counts the cells
+    /// that stayed. The other verbs count the raw lift's cells (mununu#1328).
+    pub dead_free_cells: Option<&'a DeadFreeCells>,
 }
 
 impl<'a> LiftDecisions<'a> {
@@ -392,6 +398,9 @@ impl<'a> LiftDecisions<'a> {
             // This lift supplies no stub: a primitive with no definition is a lift error here.
             stubs: &[],
             x: x_constants(&lifted.btor2),
+            // The pass runs in `sv verify-auto`'s model preparation, not in this lift
+            // (mununu#1328): every cell the lift freed is counted above.
+            dead_free_cells: None,
         }
     }
 
@@ -406,6 +415,7 @@ impl<'a> LiftDecisions<'a> {
             retry: report.diagnostics.lift_retry.as_deref(),
             stubs: &report.diagnostics.auto_provided_stubs,
             x: report.diagnostics.x_constants.clone(),
+            dead_free_cells: report.diagnostics.dead_free_cells.as_ref(),
         }
     }
 }
@@ -766,6 +776,9 @@ pub(crate) fn lift_decision_notes(
             .as_ref()
             .map(|x| x_free_note(x, reader.on_an_x_value())),
     );
+    // mununu#1315 — why the count above is smaller than the `x`s the design writes, and what
+    // to set when a cell stayed undecided. The pass's fact, so one wording for every reader.
+    notes.extend(decisions.dead_free_cells.and_then(dead_free_cells::note));
     if !decisions.params.is_empty() {
         notes.push(parameter_override_note(decisions.params));
     }
@@ -907,15 +920,17 @@ mod tests {
     enum Decision {
         Retry,
         XConstant,
+        UnobservableCell,
         Parameter,
         CutPoint,
         FlopStub,
         CutModule,
     }
 
-    const DECISIONS: [Decision; 6] = [
+    const DECISIONS: [Decision; 7] = [
         Decision::Retry,
         Decision::XConstant,
+        Decision::UnobservableCell,
         Decision::Parameter,
         Decision::CutPoint,
         Decision::FlopStub,
@@ -927,6 +942,7 @@ mod tests {
             match self {
                 Decision::Retry => LIFT_RETRY,
                 Decision::XConstant => X_READ_AS_FREE,
+                Decision::UnobservableCell => dead_free_cells::X_NOT_OBSERVABLE,
                 Decision::Parameter => PARAMETER_OVERRIDE,
                 Decision::CutPoint => CONTROL_SLICE,
                 Decision::FlopStub => FLOP_STUB,
@@ -938,7 +954,9 @@ mod tests {
         /// narrows the scope; the retry and the stub change nothing the design reads.
         fn level(self) -> NoteLevel {
             match self {
-                Decision::Retry | Decision::FlopStub => NoteLevel::Info,
+                Decision::Retry | Decision::FlopStub | Decision::UnobservableCell => {
+                    NoteLevel::Info
+                }
                 // The source leaves the value open: every verdict is one about the source.
                 Decision::Parameter | Decision::XConstant => NoteLevel::ScopeCaveat,
                 // mununu#1219 — both cuts leave nets free: one level for both.
@@ -949,7 +967,7 @@ mod tests {
         /// The operands the note lists (the retry has none: its reason is the summary).
         fn items(self) -> Vec<String> {
             match self {
-                Decision::Retry => Vec::new(),
+                Decision::Retry | Decision::UnobservableCell => Vec::new(),
                 Decision::XConstant => names(&["u_fsm.state_d"]),
                 Decision::Parameter => names(&["top.DEPTH=4"]),
                 Decision::CutPoint => names(&["u_dp.sum"]),
@@ -958,9 +976,10 @@ mod tests {
             }
         }
 
-        /// Whether `sv cdc-lint`'s lift can make this decision: it supplies no flop stub.
+        /// Whether `sv cdc-lint`'s lift can make this decision: it supplies no flop stub and
+        /// does not run the unobservable-cell pass (mununu#1328).
         fn in_the_lint_lift(self) -> bool {
-            self != Decision::FlopStub
+            !matches!(self, Decision::FlopStub | Decision::UnobservableCell)
         }
     }
 
@@ -971,6 +990,7 @@ mod tests {
         retry: Option<String>,
         stubs: Vec<String>,
         x: Option<XConstants>,
+        dead: Option<DeadFreeCells>,
     }
 
     impl Fixture {
@@ -982,6 +1002,7 @@ mod tests {
                 retry: None,
                 stubs: Vec::new(),
                 x: None,
+                dead: None,
             }
         }
 
@@ -994,6 +1015,15 @@ mod tests {
                         count: 2,
                         bits: 5,
                         reaches: names(&["u_fsm.state_d"]),
+                    })
+                }
+                Decision::UnobservableCell => {
+                    f.dead = Some(DeadFreeCells {
+                        checked: 3,
+                        removed: 2,
+                        removed_bits: 9,
+                        kept: 1,
+                        ..Default::default()
                     })
                 }
                 Decision::Parameter => f.params = vec![("top.DEPTH".into(), "4".into())],
@@ -1014,6 +1044,7 @@ mod tests {
                 f.stubs.extend(one.stubs);
                 f.retry = f.retry.or(one.retry);
                 f.x = f.x.or(one.x);
+                f.dead = f.dead.or(one.dead);
             }
             f
         }
@@ -1027,6 +1058,7 @@ mod tests {
                 retry: self.retry.as_deref(),
                 stubs: &self.stubs,
                 x: self.x.clone(),
+                dead_free_cells: self.dead.as_ref(),
             }
         }
     }
@@ -1098,7 +1130,12 @@ mod tests {
                 "{decision:?}: every reader has its own wording"
             );
         }
-        for decision in [Decision::Parameter, Decision::Retry, Decision::FlopStub] {
+        for decision in [
+            Decision::Parameter,
+            Decision::Retry,
+            Decision::FlopStub,
+            Decision::UnobservableCell,
+        ] {
             let fixture = Fixture::only(decision);
             let distinct: std::collections::BTreeSet<String> = LiftReader::ALL
                 .into_iter()
@@ -1302,6 +1339,13 @@ mod tests {
             count: 1,
             bits: 4,
             reaches: names(&["u_dec.o"]),
+        });
+        report.diagnostics.dead_free_cells = Some(DeadFreeCells {
+            checked: 4,
+            removed: 3,
+            removed_bits: 12,
+            kept: 1,
+            ..Default::default()
         });
         let yopts = YosysOptions {
             cutpoint_signals: names(&["u_dp.sum"]),

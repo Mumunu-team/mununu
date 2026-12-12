@@ -16388,6 +16388,13 @@ module uart_tx(); endmodule"#;
                     bits: 4,
                     reaches: vec!["u_dec.o".into()],
                 }),
+                dead_free_cells: Some(crate::adapter::btor2::dead_free_cells::DeadFreeCells {
+                    checked: 4,
+                    removed: 3,
+                    removed_bits: 12,
+                    kept: 1,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             ..Default::default()
@@ -16408,9 +16415,10 @@ module uart_tx(); endmodule"#;
                 .map(|n| n.items.clone())
                 .collect()
         };
-        let want: [Vec<String>; 6] = [
+        let want: [Vec<String>; 7] = [
             Vec::new(),
             vec!["u_dec.o".to_string()],
+            Vec::new(),
             vec!["WIDTH=8".to_string()],
             vec!["busy".to_string()],
             vec!["prim_flop".to_string()],
