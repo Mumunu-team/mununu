@@ -403,7 +403,11 @@ impl MergedClockShape {
                  black box, a cut net, several drivers), or both edges of one clock, which \
                  never tick together. The lockstep model then has runs the design does not \
                  have, so a VIOLATED may be one of those, and it lacks runs the design has, so \
-                 a HOLDS says nothing of them."
+                 a HOLDS says nothing of them. For a clock with no driver in the model, lift \
+                 the body that drives it; for a constant clock, drive it; for both edges of \
+                 one clock there is no flag of this verb that helps — a limit of the technique \
+                 (one step cannot carry two edges that never coincide) — so verify the cells \
+                 of each edge as a design of their own."
             }
         }
     }

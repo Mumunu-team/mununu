@@ -7114,6 +7114,146 @@ endmodule
         }
     }
 
+    /// mununu#1324 — the two-clock design with `clk_b` an inverted copy of `clk_a`: both edges of
+    /// one input, through a copy.
+    fn inverted_copy_design() -> String {
+        TWO_CLOCKS
+            .replace(
+                "input logic clk_a, input logic clk_b,",
+                "input logic clk_a,",
+            )
+            .replace("  logic seen;\n", "  wire clk_b = ~clk_a;\n  logic seen;\n")
+    }
+
+    /// mununu#1324 — the change of meaning swept through every reader of the clock domains, on
+    /// the real lift: a flop on an inverted copy of the input is the input's other edge. By
+    /// default every route refuses the design as both edges of `clk_a`, in words that offer no
+    /// flag; `sv/cdc-lint`, which never refuses, lists the copy under the input with how it was
+    /// written and reports no crossing between the two flops. Under `merge_clock_domains` every
+    /// route's first lift note is the caveat that neither verdict transfers, with the copy's
+    /// entry among its items; `sv/verify-auto`'s own `notes` say the same. Before this change
+    /// the routes refused "2 clock domains" offering the flag, lifted under it with "a VIOLATED
+    /// is a run where they tick together", and the lint reported one crossing.
+    #[test]
+    #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1324_every_sv_route_reads_an_inverted_copy_as_the_other_edge_of_its_clock() {
+        const ENTRY: &str =
+            "clk_a (negedge, 2 cells, written as `posedge clk_b`: an inverted copy of `clk_a`)";
+        let design = inverted_copy_design();
+        let lift = lift_of(&design, false);
+        let mut refusals: Vec<(&str, String)> = every_route(&lift)
+            .into_iter()
+            .map(|(route, answer)| {
+                (
+                    route,
+                    answer.err().unwrap_or_else(|| {
+                        panic!("{route}: lifted both edges of `clk_a` by default")
+                    }),
+                )
+            })
+            .collect();
+        let auto = body(sv_verify_auto_handler_impl(request(&lift, json!({}))))
+            .expect_err("sv/verify-auto: lifted both edges of `clk_a` by default");
+        refusals.push(("sv/verify-auto", auto));
+        for (route, refusal) in &refusals {
+            assert!(
+                refusal.contains("both edges of `clk_a`")
+                    && refusal.contains(ENTRY)
+                    && refusal.contains("a limit of the technique")
+                    && !refusal.contains("--merge-clock-domains"),
+                "{route}: {refusal}"
+            );
+        }
+        let cdc = |merge: bool| -> Value {
+            let cdc_request: SvCdcLintRequest = request(&lift_of(&design, merge), json!({}));
+            sv_lift_of(&cdc_request.lift)
+                .map_err(refusal_text)
+                .and_then(|lift| crate::adapter::sv_verify::sv_cdc_lint(&lift))
+                .map(|report| {
+                    serde_json::to_value(SvCdcLintResponse::from(&report))
+                        .expect("a lint serialises")
+                })
+                .unwrap_or_else(|refusal| panic!("sv/cdc-lint: {refusal}"))
+        };
+        for merge in [false, true] {
+            let report = cdc(merge);
+            let domains: Vec<(String, bool, Vec<String>)> = report["domains"]
+                .as_array()
+                .expect("domains")
+                .iter()
+                .map(|d| {
+                    (
+                        d["net"].as_str().unwrap_or("").to_string(),
+                        d["posedge"].as_bool().unwrap_or(true),
+                        d["through"]
+                            .as_array()
+                            .map(|t| {
+                                t.iter()
+                                    .filter_map(|x| x.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                domains,
+                vec![
+                    (
+                        "clk_a".to_string(),
+                        false,
+                        vec!["posedge clk_b".to_string()]
+                    ),
+                    ("clk_a".to_string(), true, vec![])
+                ],
+                "sv/cdc-lint (merge {merge}): {report:#}"
+            );
+            assert_eq!(
+                report["crossings"].as_array().map(Vec::len),
+                Some(0),
+                "sv/cdc-lint (merge {merge}): a path to the other edge of the same clock is not a crossing: {report:#}"
+            );
+        }
+
+        let merged = lift_of(&design, true);
+        let mut notes: Vec<(&str, Value)> = every_response(&merged)
+            .into_iter()
+            .map(|(route, response)| (route, response["lift_notes"][0].clone()))
+            .collect();
+        let auto = body(sv_verify_auto_handler_impl(request(&merged, json!({}))))
+            .unwrap_or_else(|refusal| panic!("sv/verify-auto: {refusal}"));
+        let caveat = auto["notes"]
+            .as_array()
+            .and_then(|n| {
+                n.iter()
+                    .find(|n| n["kind"] == "clock-domains-merged")
+                    .cloned()
+            })
+            .unwrap_or_else(|| panic!("sv/verify-auto: no caveat in {auto:#}"));
+        notes.push(("sv/verify-auto", caveat));
+        for (route, note) in &notes {
+            assert_eq!(note["kind"], "clock-domains-merged", "{route}: {note:#}");
+            assert_eq!(note["level"], "soundness-caveat", "{route}: {note:#}");
+            let summary = note["summary"].as_str().unwrap_or("");
+            assert!(
+                summary.ends_with("neither verdict transfers to the design."),
+                "{route}: {summary}"
+            );
+            assert!(
+                note["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|i| i.as_str() == Some(ENTRY))),
+                "{route}: {note:#}"
+            );
+            let detail = note["detail"].as_str().unwrap_or("");
+            assert!(
+                detail.contains("both edges of one clock")
+                    && detail.contains("no flag of this verb"),
+                "{route}: {detail}"
+            );
+        }
+    }
+
     /// The reader each row of [`every_route`] hands its lift: the seam from the verb to the rule
     /// its cut notes state (mununu#1189). A row added to the table without a reader here fails
     /// the tests that walk it.

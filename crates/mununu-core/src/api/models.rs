@@ -1912,6 +1912,11 @@ pub struct ClockDomainView {
     pub net: String,
     pub posedge: bool,
     pub cells: usize,
+    /// mununu#1324 — for an input clock: the design's clock nets its cells are written on when
+    /// they are a copy of the input through inverters and buffers (`posedge clk_n` with
+    /// `clk_n = ~clk` is `clk`'s falling edge), each as `posedge clk_n`; absent otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<String>,
 }
 
 /// One `sv cdc-lint` row: a crossing, a dual-clock memory or a reconvergence point.
@@ -1962,6 +1967,7 @@ impl From<&crate::adapter::cdc_lint::CdcReport> for SvCdcLintResponse {
                     net: d.net.clone(),
                     posedge: d.posedge,
                     cells: d.cells,
+                    through: d.through.clone(),
                 })
                 .collect(),
             crossings: r

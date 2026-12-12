@@ -1128,7 +1128,30 @@ merged (mununu#1202):
 | a gated clock | the run where the enable stays high | does not transfer | transfers |
 | a divided clock | not a run of the design | does not transfer | does not transfer |
 | a clock tied to a constant; a clock with no driver in the lifted design (undriven, a black box, a cut net, several drivers) | not a run of the design, or not known to be one | does not transfer | does not transfer |
-| both edges of one clock | not a run of the design: the two edges never tick together | does not transfer | does not transfer |
+| both edges of one clock — written directly (`posedge clk` and `negedge clk`) or through an inverted copy (`posedge clk_n` with `clk_n = ~clk`) | not a run of the design: the two edges never tick together | does not transfer | does not transfer |
+
+A clock net that is a copy of an input through inverters and buffers is that input's clock
+(mununu#1324): the scan keys the domain on the input and on the edge of it the cells fire on,
+flipped once per inverter, and the domain entry says how the design wrote it —
+``clk (negedge, 1 cell, written as `posedge clk_n`: an inverted copy of `clk`)``. A `negedge`
+flop on the inverted copy is on `posedge clk`'s domain, a copy through two inverters on the
+input's own edge, and a copy through anything else (`clk ^ pol`, a mux of clocks, a gate, a
+black box) keeps its own net and its `derived` or black-box root: the parity is read only along
+inverters and buffers, never guessed. Both edges of one input are refused by default in their own
+words, and the refusal offers no flag — a limit of the technique (mununu#1256): one global step
+cannot carry two edges that never fall at the same instant:
+
+```text
+adapter/yosys: the design clocks storage cells on both edges of `clk` (clk (posedge, 1 cell); clk (negedge, 1 cell, written as `posedge clk_n`: an inverted copy of `clk`)); the model has one implicit clock that steps once per edge, and the two edges of one clock never fall at the same instant, so no model on one step carries both — a limit of the technique, which no flag of this verb changes (mununu#1256). Verify the cells of each edge as a design of their own, or move the cells of one edge onto the other. Clock domains: …
+```
+
+Under `--merge-clock-domains` such a design lifts with the caveat that neither verdict transfers
+(the last row above), and the caveat's detail says the same: there is no flag that helps, verify
+the cells of each edge as a design of their own. `sv cdc-lint` reads a copy the same way: a path
+from a flop on `posedge clk_a` to one on `posedge clk_an` is a same-clock path, not a crossing,
+and a crossing into a flop on another input beside it stays a crossing. Before 2026-12-12 the
+copy was an independent input clock: the merged model's VIOLATED was claimed to be a run of the
+design, and the lint reported a crossing between the two.
 
 The caveat's summary and detail say which case the run is in. The lift does not tell a gated
 clock from a divided one (both are `derived`), so for a derived clock the caveat says a VIOLATED
