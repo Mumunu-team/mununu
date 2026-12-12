@@ -3,7 +3,7 @@
 > Source of truth: [`clock_domains_with_hierarchy`](../../crates/mununu-core/src/adapter/yosys/mod.rs), [`both_edges_of_one_input`](../../crates/mununu-core/src/adapter/yosys/mod.rs) and [`clock_bits_behind_inputs`](../../crates/mununu-core/src/adapter/yosys/mod.rs) — surface: CLI+API (`sv verify-auto`, `sv cdc-lint` and the other lifting `sv` verbs; `POST /api/v1/sv/*`)
 
 > Audience: rosf, monono, mununu-ui and anyone reading `sv` verb reports or `sv cdc-lint` rows on designs that write a clock through an inverter or a buffer. A verdict-message and lint-row change on the SystemVerilog lift; no engine change.
-> Status: <pending — validated in the shared `mununu-sva` image (2026-12-10 suite) on the branch's head; the sweep line is in the pull request>
+> Status: validated in the shared `mununu-sva` image (2026-12-10 suite) on 309e15db: `Image-sweep: 133 passed, 0 failed, 0 CRASHED`; workspace nextest `4260 passed, 177 skipped` (3b8e1509, the commit before the one-literal test fix).
 
 ## TL;DR
 
@@ -34,7 +34,21 @@
 
 ## The measurement
 
-<pending — the before/after on the issue's design and every variant, the cdc-lint before/after, the sweep and nextest lines; filled from the pull request>
+Everything below is the chain's own output on the shared image (`mununu-sva:latest`, the 2026-12-10 suite), `main` cb5497f0 against this branch's head 309e15db; thirteen designs through the CLI, by default, under `--merge-clock-domains`, and through `sv cdc-lint`.
+
+| design (one row of the case table) | default, before → after | under the flag, before → after | `cdc-lint` rows, before → after |
+|---|---|---|---|
+| `inv_edge` (the issue's: `posedge clk_n`, `clk_n = ~clk`) | refused "2 clock domains", flag offered → refused as **both edges of `clk`**, no flag | VIOLATED, "a VIOLATED is a run where they tick together" → VIOLATED, "neither verdict transfers to the design." | `q → r` → none |
+| `port_inv` (the inverter behind a module port) | same as `inv_edge` | same | `q → r` → none |
+| `xor_const` (`clk ^ 1'b1`) | same | same | `q → r` → none |
+| `mixed_edges` (both polarities across four flops) | four domains, flag offered → both edges, no flag | HOLDS, neither transfers → HOLDS, neither transfers | two rows → none |
+| `true_crossing` (a real `clk_b` crossing beside an inverted copy of `clk_a`) | three domains, flag offered → both edges of `clk_a`, no flag | VIOLATED, "tick together" → VIOLATED, neither transfers | `qa → qb`, `qa → qn` → **`qa → qb` only** |
+| `double_inv` (two inverters) | two domains, refused → **one domain, lifts** (HOLDS) | — | `q → r` → none |
+| `neg_on_inv` (`negedge` flop on the inverted copy) | two domains, refused → **one domain, lifts** (HOLDS) | — | `q → r` → none |
+| `buf_copy` | lifts → lifts | — | none → none |
+| `xor_sig`, `mux_clk`, `icg_latch`, `inv_derived` (derived clocks), `bbox_inv` (black box) | refused, flag offered → unchanged | VIOLATED with the derived / black-box caveat → byte-identical | `q → r` → `q → r` |
+
+The merged verdicts are the same before and after on every design: the change is in what the report claims of them and in which designs are refused or lifted. Every clock-domain test of the repository, ignored ones included, PASSes on both trees (137 PASS, 0 FAIL on the head, 129 PASS / 0 FAIL on `main`; the diff is the added `x1324` tests). The Verilator row on the issue's design (the assertion never fails over 200 random cycles; the control fails at t = 35) is the recorded oracle; the tests re-lift the designs and do not simulate them, so their verdicts are model-only.
 
 ## Provenance
 
