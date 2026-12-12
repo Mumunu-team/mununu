@@ -1912,9 +1912,11 @@ pub struct ClockDomainView {
     pub net: String,
     pub posedge: bool,
     pub cells: usize,
-    /// mununu#1324 — for an input clock: the design's clock nets its cells are written on when
-    /// they are a copy of the input through inverters and buffers (`posedge clk_n` with
-    /// `clk_n = ~clk` is `clk`'s falling edge), each as `posedge clk_n`; absent otherwise.
+    /// mununu#1324 — for an input clock, or a derived one: the design's clock nets its cells
+    /// are written on when they are a copy of the source net (the input; the derived driver's
+    /// output) through inverters and buffers (`posedge clk_n` with `clk_n = ~clk` is `clk`'s
+    /// falling edge; `posedge gn` with `gn = ~g` is `g`'s), each as `posedge clk_n`; absent
+    /// otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub through: Vec<String>,
 }

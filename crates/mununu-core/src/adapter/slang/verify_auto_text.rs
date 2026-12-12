@@ -336,13 +336,18 @@ pub(crate) enum MergedClockShape {
     /// runs of the design. A VIOLATED transfers.
     IndependentInputs,
     /// A derived clock (gated, divided or muxed; the lift does not tell which) and nothing
-    /// worse. A gate with its enable high ticks every step, so a VIOLATED transfers for a
-    /// gate; a divided clock cannot tick every step, and then it does not.
+    /// worse, every domain on the rising edge of its source. A gate with its enable high ticks
+    /// every step, so a VIOLATED transfers for a gate; a divided clock cannot tick every step,
+    /// and then it does not.
     Derived,
     /// A shape under which lockstep is not a run of the design, or is not known to be one: a
     /// clock tied to a constant, a clock with no driver in the lifted design (undriven, a
-    /// black box, a cut net, several drivers), or both edges of one net, which never tick
-    /// together. Neither verdict transfers.
+    /// black box, a cut net, several drivers), both edges of one net, which never tick
+    /// together, or — mununu#1324 — a derived clock whose cells fire on the falling edge of its
+    /// driver's output beside another domain (with its enable high a gate's output is a copy
+    /// of its source, so that edge is the source's falling one and never coincides with a
+    /// `posedge` cell of the source), or domains that do not all fire on the same edge beside
+    /// a derived clock. Neither verdict transfers.
     NotARunOfTheDesign,
 }
 
@@ -370,7 +375,24 @@ impl MergedClockShape {
         let both_edges_of_one_net = edges
             .iter()
             .any(|(net, pos)| edges.iter().any(|(n, p)| n == net && p != pos));
-        if both_edges_of_one_net || merged.iter().any(|d| NO_RUN.iter().any(|m| d.contains(m))) {
+        // mununu#1324 — the scan keys a derived domain on its driver's output and the edge of
+        // it the cells fire on (an inverter between them flips it), so a `negedge` derived
+        // entry is a domain on the falling edge of a gate's output: an inverted copy of the
+        // source when the enable is high. Beside any other domain, lockstep is not a run of
+        // the design (`inv_derived`, `neg_gate`: the assertion never fails under Verilator,
+        // the merged model says VIOLATED); the same when the domains do not all fire on one
+        // edge. A lone derived domain is in lockstep with itself whatever its edge.
+        let derived_on_falling_edge = merged.len() > 1
+            && merged
+                .iter()
+                .any(|d| d.contains(", derived") && net_and_edge(d).is_some_and(|(_, pos)| !pos));
+        let derived_on_mixed_edges = merged.iter().any(|d| d.contains(", derived"))
+            && edges.iter().any(|(_, pos)| *pos != edges[0].1);
+        if both_edges_of_one_net
+            || derived_on_falling_edge
+            || derived_on_mixed_edges
+            || merged.iter().any(|d| NO_RUN.iter().any(|m| d.contains(m)))
+        {
             MergedClockShape::NotARunOfTheDesign
         } else if merged.iter().any(|d| d.contains(", derived")) {
             MergedClockShape::Derived
@@ -391,23 +413,32 @@ impl MergedClockShape {
             MergedClockShape::Derived => {
                 "A HOLDS does not transfer to the design. A domain marked `derived` (a gated, \
                  divided or muxed clock) ticks here on every step. For a gated clock that is \
-                 the run where the enable stays high, and a VIOLATED is then a run of the \
-                 design. A divided clock cannot tick on every step: with one among them the \
-                 model is not a run of the design and a VIOLATED does not transfer either. The \
-                 lift does not tell the two apart; read the driver named in the list."
+                 the run where the enable stays high — every domain in the list fires on the \
+                 rising edge of its source, so with the enable high they tick together — and a \
+                 VIOLATED is then a run of the design. A divided clock cannot tick on every \
+                 step: with one among them the model is not a run of the design and a VIOLATED \
+                 does not transfer either. The lift does not tell the two apart; read the \
+                 driver named in the list."
             }
             MergedClockShape::NotARunOfTheDesign => {
                 "NEITHER verdict transfers to the design. The list holds a clock the design \
                  never ticks on every step, or one whose source is not in the model: a clock \
                  tied to a constant, a clock with no driver the model can follow (undriven, a \
-                 black box, a cut net, several drivers), or both edges of one clock, which \
-                 never tick together. The lockstep model then has runs the design does not \
-                 have, so a VIOLATED may be one of those, and it lacks runs the design has, so \
-                 a HOLDS says nothing of them. For a clock with no driver in the model, lift \
-                 the body that drives it; for a constant clock, drive it; for both edges of \
-                 one clock there is no flag of this verb that helps — a limit of the technique \
-                 (one step cannot carry two edges that never coincide) — so verify the cells \
-                 of each edge as a design of their own."
+                 black box, a cut net, several drivers), both edges of one clock, which never \
+                 tick together, or a derived clock whose cells fire on the falling edge of its \
+                 driver's output (`negedge` in the list: a `negedge` cell on a gate's output, or \
+                 a `posedge` cell on an inverted copy of it) beside another clock — with the \
+                 enable high that edge is the source's falling one, which never coincides with \
+                 its rising one — or domains that do not all fire on the same edge. The \
+                 lockstep model then has runs the design does not have, so a VIOLATED may be \
+                 one of those, and it lacks runs the design has, so a HOLDS says nothing of \
+                 them. For a clock with no driver in the model, lift the body that drives it; \
+                 for a constant clock, drive it; for both edges of one clock, or a gated clock \
+                 on its falling edge, there is no flag of this verb that helps — a limit of the \
+                 technique (one step cannot carry two edges that never coincide) — so verify \
+                 the cells of each edge as a design of their own, or move the cells of one edge \
+                 onto the other with the gating as a clock enable (`if (en) q <= d;` on the \
+                 root clock)."
             }
         }
     }

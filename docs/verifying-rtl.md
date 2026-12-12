@@ -1129,15 +1129,23 @@ merged (mununu#1202):
 | a divided clock | not a run of the design | does not transfer | does not transfer |
 | a clock tied to a constant; a clock with no driver in the lifted design (undriven, a black box, a cut net, several drivers) | not a run of the design, or not known to be one | does not transfer | does not transfer |
 | both edges of one clock — written directly (`posedge clk` and `negedge clk`) or through an inverted copy (`posedge clk_n` with `clk_n = ~clk`) | not a run of the design: the two edges never tick together | does not transfer | does not transfer |
+| a derived clock whose cells fire on the falling edge of its driver's output (`negedge g` with `g = clk & en`; `posedge gn` with `gn = ~g`) beside another domain, or derived and input domains that do not all fire on the same edge | not a run of the design, or not known to be one: with the enable high the gate's output is a copy of its source, so its falling edge never meets a `posedge` cell of the source | does not transfer | does not transfer |
 
 A clock net that is a copy of an input through inverters and buffers is that input's clock
 (mununu#1324): the scan keys the domain on the input and on the edge of it the cells fire on,
 flipped once per inverter, and the domain entry says how the design wrote it —
 ``clk (negedge, 1 cell, written as `posedge clk_n`: an inverted copy of `clk`)``. A `negedge`
 flop on the inverted copy is on `posedge clk`'s domain, a copy through two inverters on the
-input's own edge, and a copy through anything else (`clk ^ pol`, a mux of clocks, a gate, a
-black box) keeps its own net and its `derived` or black-box root: the parity is read only along
-inverters and buffers, never guessed. Both edges of one input are refused by default in their own
+input's own edge. A copy of a *derived* clock's output is read the same way, on that output:
+`posedge gn` with `gn = ~g`, `g = clk & en`, is ``g (negedge, 1 cell, derived: driven by `$and`,
+written as `posedge gn`: an inverted copy of `g`)`` — the falling edge of the gate, which with
+the enable high is the falling edge of `clk` and never meets a `posedge clk` cell; under the
+opt-in such a design, or a `negedge` cell on the gate's output itself, lifts with the caveat that
+neither verdict transfers (the derived caveat's "a VIOLATED is then a run of the design" holds
+only when every domain fires on the rising edge of its source). A copy through anything else
+(`clk ^ pol`, a mux of clocks, a gate: its own `derived` root on its output; a black box, a cut:
+its own net) is never keyed onto an input's edge: the parity is read only along inverters and
+buffers, never guessed. Both edges of one input are refused by default in their own
 words, and the refusal offers no flag — a limit of the technique (mununu#1256): one global step
 cannot carry two edges that never fall at the same instant:
 
