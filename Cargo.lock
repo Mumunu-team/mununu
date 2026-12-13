@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "mununu-cli"
-version = "0.5.11"
+version = "0.5.12"
 dependencies = [
  "assert_cmd",
  "bitvec",
@@ -1240,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "mununu-core"
-version = "0.5.11"
+version = "0.5.12"
 dependencies = [
  "axum",
  "base64",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "mununu-extract"
-version = "0.5.11"
+version = "0.5.12"
 dependencies = [
  "clap",
  "mununu-core",
