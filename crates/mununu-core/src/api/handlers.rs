@@ -7478,6 +7478,128 @@ endmodule
         );
     }
 
+    /// mununu#1332 — on the real lift: a cube run (`engine: symbolic`) under
+    /// `merge_clock_domains` with a property the cube cannot seed (a relational atom over an
+    /// input is unseedable, `seed_from_formula`; an atom-less formula would be folded to a
+    /// constant before any engine, mununu#722) and the exact engine rescues. The
+    /// `exact-skip-rescue` note, which joins `notes` after the rebuild, ends by naming the
+    /// `clock-domains-merged` caveat, as `coverage-summary` and `abstraction-posture` do; with a
+    /// cut point in the same request each names both caveats; on one clock none carries a
+    /// pointer; no other note ever does. Before this change the rescue note said "a definite
+    /// verdict transfers to the RTL" beside the caveat.
+    #[test]
+    #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1332_a_rescued_property_under_merged_clocks_defers_to_the_caveats() {
+        use crate::adapter::slang::verify_auto_text::{
+            TRANSFER_CLAIM_DEFERRED, TRANSFER_CLAIMING_NOTES,
+        };
+        let design = TWO_CLOCKS
+            .replace(
+                "input logic req,",
+                "input logic req, input logic [1:0] mode,",
+            )
+            .replace(
+                "endmodule",
+                "  a_mode_tautology: assert property (@(posedge clk_a) (mode > 2'd1) |-> (mode >= 2'd2));\nendmodule",
+            );
+        assert_ne!(
+            design, TWO_CLOCKS,
+            "the design gained the input and the property"
+        );
+        let one_clock = design
+            .replace(
+                "input logic clk_a, input logic clk_b,",
+                "input logic clk_a,",
+            )
+            .replace("posedge clk_b", "posedge clk_a");
+        struct Case<'a> {
+            case: &'a str,
+            source: &'a str,
+            merge: bool,
+            cuts: Vec<&'a str>,
+            /// How every claiming note ends; `None` when no note may carry a pointer.
+            tail: Option<&'a str>,
+        }
+        let cases = [
+            Case {
+                case: "merged",
+                source: &design,
+                merge: true,
+                cuts: Vec::new(),
+                tail: Some("`clock-domains-merged` caveat of this report."),
+            },
+            Case {
+                case: "merged, one net cut",
+                source: &design,
+                merge: true,
+                cuts: vec!["gnt"],
+                tail: Some("`clock-domains-merged` and `control-slice` caveats of this report."),
+            },
+            Case {
+                case: "one clock",
+                source: &one_clock,
+                merge: false,
+                cuts: Vec::new(),
+                tail: None,
+            },
+        ];
+        for Case {
+            case,
+            source,
+            merge,
+            cuts,
+            tail,
+        } in cases
+        {
+            let mut lift = lift_of(source, merge);
+            if !cuts.is_empty() {
+                lift["cutpoints"] = json!(cuts);
+            }
+            let auto = body(sv_verify_auto_handler_impl(request(
+                &lift,
+                json!({"engine": "symbolic"}),
+            )))
+            .unwrap_or_else(|refusal| panic!("{case}: {refusal}"));
+            let notes = auto["notes"].as_array().expect("notes");
+            let rescue = notes
+                .iter()
+                .find(|n| n["kind"] == "exact-skip-rescue")
+                .unwrap_or_else(|| panic!("{case}: the exact engine rescued nothing: {auto:#}"));
+            // The note names the row by its name; the row is the labelled tautology, HOLDS.
+            let rescued = auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["label"] == "a_mode_tautology")
+                .unwrap_or_else(|| panic!("{case}: no `a_mode_tautology` row: {auto:#}"));
+            assert_eq!(rescued["outcome"], "holds", "{case}: {rescued:#}");
+            let name = rescued["name"].as_str().expect("name");
+            assert!(
+                rescue["summary"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(name) && s.contains("HOLDS")),
+                "{case}: {rescue:#}"
+            );
+            for n in notes {
+                let kind = n["kind"].as_str().unwrap_or("");
+                let detail = n["detail"].as_str().unwrap_or("");
+                let claims = TRANSFER_CLAIMING_NOTES.contains(&kind);
+                match tail {
+                    Some(tail) => assert_eq!(
+                        detail.matches(TRANSFER_CLAIM_DEFERRED).count() == 1
+                            && detail.ends_with(tail),
+                        claims,
+                        "{case} / {kind}: {detail}"
+                    ),
+                    None => assert!(
+                        !detail.contains(TRANSFER_CLAIM_DEFERRED),
+                        "{case} / {kind}: {detail}"
+                    ),
+                }
+            }
+        }
+    }
+
     /// The refusal the opt-in answers is unchanged on every route of the table: without the
     /// opt-in each refuses the two-clock design, counting the domains and naming the flag its
     /// own request takes (`lift.merge_clock_domains`).

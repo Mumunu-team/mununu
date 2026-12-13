@@ -17,7 +17,7 @@
   | a clock tied to a constant, a clock with no driver in the lifted design, or both edges of one clock | does not transfer | does not transfer |
 
   The `summary` ends with the case; the `detail` explains it. `kind`, `level` and `items` of this note are unchanged.
-- **Under merged clocks**, the `coverage-summary` and `abstraction-posture` notes of `sv verify-auto` now end by pointing at the caveat. They said "a definite verdict transfers to the RTL" beside it.
+- **Under merged clocks**, the `coverage-summary` and `abstraction-posture` notes of `sv verify-auto` now end by pointing at the caveat. They said "a definite verdict transfers to the RTL" beside it. Superseded in part by [the 2026-12 briefing on transfer claims](2026-12-transfer-claims-defer-to-the-caveats.md): the pointer now names every soundness caveat and is on five notes.
 - The help of `--merge-clock-domains` and the description of `lift.merge_clock_domains` say the same.
 
 ## Per consumer

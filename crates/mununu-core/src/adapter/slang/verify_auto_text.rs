@@ -163,16 +163,12 @@ pub(super) fn coverage_summary_note(report: &AutoVerifyReport) -> VerificationNo
             report.properties.len(),
             report.unsupported.len(),
         ),
-        detail: format!(
-            "A definite verdict transfers to the RTL (see abstraction-posture); ⊥ means the \
-             abstraction is too coarse to decide — an honest 'don't know', not a violation.{}",
-            // mununu#1202 — under merged clocks the caveat beside this note says otherwise.
-            if report.diagnostics.merged_clock_domains.is_empty() {
-                ""
-            } else {
-                UNDER_MERGED_CLOCKS
-            }
-        ),
+        // mununu#1202, mununu#1332 — under a soundness caveat the sentence is about the lifted
+        // model; `defer_transfer_claims_to_the_caveats` appends the pointer wherever this note
+        // is (re)built, so it is not written here.
+        detail: "A definite verdict transfers to the RTL (see abstraction-posture); ⊥ means the \
+                 abstraction is too coarse to decide — an honest 'don't know', not a violation."
+            .into(),
         items: Vec::new(),
         property: None,
     }
@@ -546,10 +542,63 @@ pub(crate) const CUT_HOLDS_TRANSFERS: &str = "Because freeing a net only ADDS tr
     SAFETY / universal property a definite HOLDS transfers to the concrete RTL (safety + \
     over-approx = sound).";
 
-/// What `coverage-summary` and `abstraction-posture` add under merged clocks (mununu#1202).
-pub(super) const UNDER_MERGED_CLOCKS: &str = " With the clock domains of this lift merged, \
-     that is a statement about the lockstep model: what a verdict says of the design is in the \
-     `clock-domains-merged` caveat.";
+/// The notes of `sv verify-auto` whose text says what a definite verdict, or a counterexample,
+/// is worth for the design: "a definite verdict transfers to the RTL", "a definite HOLDS or
+/// VIOLATED transfers to the concrete RTL", "it is a run of the design as written". Each is true
+/// of the lifted model. Under a soundness caveat (a merged clock, a cut point, a black-boxed
+/// module, a dropped assume, a contradiction between engines) the model is not the design, and
+/// [`defer_transfer_claims_to_the_caveats`] ends each with a pointer at the caveats. A new note
+/// that carries such a sentence is added here; `x1332_every_transfer_sentence_is_in_a_note_that_defers_to_the_caveats`
+/// reads the source and fails on one that is not (mununu#1202, mununu#1332).
+pub(crate) const TRANSFER_CLAIMING_NOTES: &[&str] = &[
+    "coverage-summary",
+    "abstraction-posture",
+    "exact-skip-rescue",
+    "violated-from-free-start",
+    "verdict-over-x",
+];
+
+/// How the pointer starts; [`defer_transfer_claims_to_the_caveats`] strips an earlier one at it
+/// before writing the current one, so a note re-built or re-pointed carries exactly one.
+pub(crate) const TRANSFER_CLAIM_DEFERRED: &str =
+    " That is a statement about the lifted model: what a verdict says of the design is in the ";
+
+/// mununu#1202, mununu#1332 — every note of [`TRANSFER_CLAIMING_NOTES`] in `notes` ends by
+/// naming the notes at [`NoteLevel::SoundnessCaveat`] beside it, in their order, and carries no
+/// pointer when there is none. Pure over the list; idempotent, and a later call with more
+/// caveats replaces the pointer. Called as the last step of every path that assembles the notes
+/// of a report: [`build_notes`], the coverage and posture refreshes of a merged report, the end
+/// of the portfolio merge and of the single-engine run — the rescue notes, the dropped-assume
+/// caveat and the portfolio alarm join the list after `build_notes`, which is why #1202's
+/// pointer, written inside it, never reached the `exact-skip-rescue` note.
+pub(crate) fn defer_transfer_claims_to_the_caveats(notes: &mut [VerificationNote]) {
+    let mut caveats: Vec<&str> = Vec::new();
+    for n in notes.iter() {
+        if n.level == NoteLevel::SoundnessCaveat && !caveats.contains(&n.kind.as_str()) {
+            caveats.push(n.kind.as_str());
+        }
+    }
+    let pointer = match caveats.as_slice() {
+        [] => String::new(),
+        [one] => format!("{TRANSFER_CLAIM_DEFERRED}`{one}` caveat of this report."),
+        [init @ .., last] => {
+            let named: Vec<String> = init.iter().map(|k| format!("`{k}`")).collect();
+            format!(
+                "{TRANSFER_CLAIM_DEFERRED}{} and `{last}` caveats of this report.",
+                named.join(", ")
+            )
+        }
+    };
+    for note in notes
+        .iter_mut()
+        .filter(|n| TRANSFER_CLAIMING_NOTES.contains(&n.kind.as_str()))
+    {
+        if let Some(at) = note.detail.find(TRANSFER_CLAIM_DEFERRED) {
+            note.detail.truncate(at);
+        }
+        note.detail.push_str(&pointer);
+    }
+}
 
 /// What `sv verify-auto` may conclude over the `x` constants of a design (the detail of its
 /// `x-read-as-free` note; the other verbs have `LiftReader::on_an_x_value`).
@@ -843,15 +892,10 @@ pub(super) fn build_notes(
     };
     notes.extend(kept);
 
-    // mununu#1202 — `abstraction-posture` says a definite verdict transfers to the RTL
-    // (`coverage-summary` too; it adds the same sentence itself, since it is rebuilt later).
-    // Under merged clocks that is a statement about the lockstep model, and the caveat beside
-    // it says the opposite for the design: point at it.
-    if !d.merged_clock_domains.is_empty() {
-        for note in notes.iter_mut().filter(|n| n.kind == "abstraction-posture") {
-            note.detail.push_str(UNDER_MERGED_CLOCKS);
-        }
-    }
+    // mununu#1202, mununu#1332 — the notes that say what a verdict is worth defer to the
+    // soundness caveats beside them (the merged clocks, a cut point, a black box, …). The
+    // single-engine run and the portfolio merge call this again once the late notes are in.
+    defer_transfer_claims_to_the_caveats(&mut notes);
     notes
 }
 

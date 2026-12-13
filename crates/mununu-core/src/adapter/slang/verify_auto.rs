@@ -71,12 +71,13 @@ use crate::mu_calculus::{Formula, Node};
 // their path here for the planner and the lift.
 use super::verify_auto_text::{
     IMMEDIATE_ASSUME_REASON, annotation_note, bottom_reason_note, build_notes,
-    coverage_summary_note, dropped_immediate_notes, escalation_stopped_note, exact_abandoned_note,
-    exact_skip_rescue_note, fair_cycle_rescue_note, isolated_engine_died_note,
-    isolated_engine_stopped_note, liveness_rescue_note, reachability_rescue_note,
-    recoverability_bot_reason_note, recoverability_rescue_note, rescue_note, strong_reading_notes,
-    trap_certificate_search_note, trap_certificate_withheld_note, two_state_fold_notes,
-    unseedable_skip_reason, witness_miss_note,
+    coverage_summary_note, defer_transfer_claims_to_the_caveats, dropped_immediate_notes,
+    escalation_stopped_note, exact_abandoned_note, exact_skip_rescue_note, fair_cycle_rescue_note,
+    isolated_engine_died_note, isolated_engine_stopped_note, liveness_rescue_note,
+    reachability_rescue_note, recoverability_bot_reason_note, recoverability_rescue_note,
+    rescue_note, strong_reading_notes, trap_certificate_search_note,
+    trap_certificate_withheld_note, two_state_fold_notes, unseedable_skip_reason,
+    witness_miss_note,
 };
 pub(crate) use super::verify_auto_text::{
     clock_root_notes, lift_clock_notes, merged_clock_domains_note, row_not_run_reason,
@@ -1547,6 +1548,8 @@ fn refresh_coverage_summary(report: &mut AutoVerifyReport) {
     } else {
         report.notes.push(fresh);
     }
+    // mununu#1332 — the rebuilt summary defers to the caveats the report carries by now.
+    defer_transfer_claims_to_the_caveats(&mut report.notes);
 }
 
 /// mununu#548 — the merged portfolio report inherits the BASE engine's `abstraction-posture`
@@ -2675,6 +2678,8 @@ fn refresh_abstraction_posture(report: &mut AutoVerifyReport, engines_ran: &[Str
         engines_ran.join(", ")
     );
     slot.items = engines_ran.iter().map(|e| format!("ran:{e}")).collect();
+    // mununu#1332 — the rewrite replaced the detail, and with it the pointer at the caveats.
+    defer_transfer_claims_to_the_caveats(&mut report.notes);
 }
 
 /// The kinds [`clock_root_notes`] emits: one per way a clock can be without a driver the model
@@ -4913,6 +4918,9 @@ pub fn merge_portfolio_reports(
             property: None,
         });
     }
+    // mununu#1332 — last: the alarm above is a soundness caveat the notes that claim a transfer
+    // point at.
+    defer_transfer_claims_to_the_caveats(&mut merged.notes);
     Ok(merged)
 }
 
@@ -8161,6 +8169,9 @@ pub(crate) fn verify_auto_impl(
     }
     report.notes.extend(rescue_notes);
     report.notes.extend(exact_skip_notes);
+    // mununu#1332 — last: `exact-skip-rescue` and `dropped-immediate-assume` joined after
+    // `build_notes`, and the former says a definite verdict transfers to the RTL.
+    defer_transfer_claims_to_the_caveats(&mut report.notes);
     // J4c — the lift this call paid (the single-engine path); the portfolio path sets its own.
     if lift_ms.is_some() {
         report.lift_ms = lift_ms;
@@ -16043,6 +16054,446 @@ module uart_tx(); endmodule"#;
                 .find(|n| n.kind == "coverage-summary")
                 .expect("summary");
             assert_eq!(cov.detail.contains("`clock-domains-merged` caveat"), merged);
+        }
+    }
+
+    /// mununu#1332 — the reproducer: a cube run under `--merge-clock-domains` whose atom-less
+    /// property the exact engine rescued. The `exact-skip-rescue` note joins `notes` after
+    /// `build_notes` in the run and is a note the rebuild keeps; either way, before this change it
+    /// kept the words "a definite verdict transfers to the RTL" beside the caveat that says it does
+    /// not. Here the note is given to the rebuild as a kept note; the run's own order is
+    /// `e2e_x1332_a_rescued_property_under_merged_clocks_defers_to_the_caveats`.
+    #[test]
+    fn x1332_the_exact_skip_rescue_note_defers_to_the_merged_clock_caveat() {
+        use crate::adapter::slang::verify_auto_text::TRANSFER_CLAIM_DEFERRED;
+        for merged in [true, false] {
+            let mut report = AutoVerifyReport::default();
+            if merged {
+                report.diagnostics.merged_clock_domains = vec![
+                    "clk_a (posedge, 1 cell)".to_string(),
+                    "clk_b (posedge, 1 cell)".to_string(),
+                ];
+            }
+            report
+                .notes
+                .push(exact_skip_rescue_note("no_deadlock", "HOLDS"));
+            let notes = build_notes(&report, "none", &[], &[], &[], &[], &NotePosture::Cube);
+            let rescue = notes
+                .iter()
+                .find(|n| n.kind == "exact-skip-rescue")
+                .expect("the rebuild keeps the rescue note");
+            assert!(
+                rescue
+                    .detail
+                    .contains("a definite verdict transfers to the RTL"),
+                "{}",
+                rescue.detail
+            );
+            assert_eq!(
+                rescue.detail.contains(TRANSFER_CLAIM_DEFERRED),
+                merged,
+                "merged {merged}: {}",
+                rescue.detail
+            );
+            assert_eq!(
+                rescue.detail.contains("`clock-domains-merged` caveat"),
+                merged,
+                "merged {merged}: {}",
+                rescue.detail
+            );
+        }
+    }
+
+    /// mununu#1332 — the class: every note that says what a verdict is worth
+    /// (`TRANSFER_CLAIMING_NOTES`) × every soundness caveat `sv verify-auto` can carry, each
+    /// produced the way the run produces it: through the diagnostics (the merged clocks, the
+    /// black-boxed modules), through an argument of `build_notes` (a cut point), or as a note a
+    /// pass pushed (the four clock-root notes, a dropped immediate assume, the two portfolio
+    /// alarms). Under each, every claiming note ends with exactly one pointer naming the caveat;
+    /// no other note carries one; with no caveat none does; two caveats are named together; the
+    /// pass is idempotent; the coverage and posture refreshes of a merged report keep the pointer;
+    /// a caveat that joins later replaces it.
+    #[test]
+    fn x1332_every_transfer_claiming_note_defers_to_every_caveat_of_the_report() {
+        use crate::adapter::slang::verify_auto_text::{
+            TRANSFER_CLAIM_DEFERRED, TRANSFER_CLAIMING_NOTES, defer_transfer_claims_to_the_caveats,
+        };
+        fn note(kind: &str, level: NoteLevel) -> VerificationNote {
+            VerificationNote {
+                kind: kind.to_string(),
+                level,
+                summary: format!("{kind}: a note"),
+                detail: "It is a run of the design as written.".to_string(),
+                items: Vec::new(),
+                property: None,
+            }
+        }
+        // The notes of the list a pass pushes (the rebuild keeps them); the other two the
+        // rebuild makes itself.
+        let kept_claims = |report: &mut AutoVerifyReport| {
+            report
+                .notes
+                .push(exact_skip_rescue_note("no_deadlock", "HOLDS"));
+            report
+                .notes
+                .push(note("violated-from-free-start", NoteLevel::ScopeCaveat));
+            report
+                .notes
+                .push(note("verdict-over-x", NoteLevel::ScopeCaveat));
+        };
+        type Seed = fn(&mut AutoVerifyReport);
+        let mut caveats: Vec<(&str, Seed, Vec<String>)> = vec![
+            (
+                "clock-domains-merged",
+                |r| {
+                    r.diagnostics.merged_clock_domains = vec![
+                        "clk (negedge, 1 cell)".to_string(),
+                        "clk (posedge, 1 cell)".to_string(),
+                    ]
+                },
+                Vec::new(),
+            ),
+            ("control-slice", |_| {}, vec!["gnt".to_string()]),
+            (
+                "blackbox-cut",
+                |r| r.diagnostics.blackboxed_modules = vec!["prim_ram".to_string()],
+                Vec::new(),
+            ),
+            (
+                "dropped-immediate-assume",
+                |r| {
+                    r.notes
+                        .push(note("dropped-immediate-assume", NoteLevel::SoundnessCaveat))
+                },
+                Vec::new(),
+            ),
+            (
+                "portfolio-soundness-alarm",
+                |r| {
+                    r.notes.push(note(
+                        "portfolio-soundness-alarm",
+                        NoteLevel::SoundnessCaveat,
+                    ))
+                },
+                Vec::new(),
+            ),
+            (
+                "portfolio-rescue-contradiction",
+                |r| {
+                    r.notes.push(note(
+                        "portfolio-rescue-contradiction",
+                        NoteLevel::SoundnessCaveat,
+                    ))
+                },
+                Vec::new(),
+            ),
+        ];
+        for kind in CLOCK_ROOT_NOTE_KINDS {
+            let seed: Seed = match *kind {
+                "clock-rooted-at-black-box" => |r| {
+                    r.notes.push(note(
+                        "clock-rooted-at-black-box",
+                        NoteLevel::SoundnessCaveat,
+                    ))
+                },
+                "clock-undriven" => |r| {
+                    r.notes
+                        .push(note("clock-undriven", NoteLevel::SoundnessCaveat))
+                },
+                "clock-constant" => |r| {
+                    r.notes
+                        .push(note("clock-constant", NoteLevel::SoundnessCaveat))
+                },
+                "clock-multi-driven" => |r| {
+                    r.notes
+                        .push(note("clock-multi-driven", NoteLevel::SoundnessCaveat))
+                },
+                other => panic!("a clock-root kind this test does not seed: {other}"),
+            };
+            caveats.push((kind, seed, Vec::new()));
+        }
+        let pointers = |n: &VerificationNote| n.detail.matches(TRANSFER_CLAIM_DEFERRED).count();
+        for (caveat, seed, cuts) in &caveats {
+            let mut report = AutoVerifyReport::default();
+            seed(&mut report);
+            kept_claims(&mut report);
+            let notes = build_notes(&report, "none", &[], &[], &[], cuts, &NotePosture::Exact);
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.kind == *caveat && n.level == NoteLevel::SoundnessCaveat),
+                "{caveat}: the seed did not produce the caveat: {:?}",
+                notes.iter().map(|n| &n.kind).collect::<Vec<_>>()
+            );
+            for claiming in TRANSFER_CLAIMING_NOTES {
+                let n = notes
+                    .iter()
+                    .find(|n| n.kind == *claiming)
+                    .unwrap_or_else(|| panic!("{caveat}: no `{claiming}` note"));
+                assert_eq!(pointers(n), 1, "{caveat} / {claiming}: {}", n.detail);
+                assert!(
+                    n.detail
+                        .ends_with(&format!("`{caveat}` caveat of this report.")),
+                    "{caveat} / {claiming}: {}",
+                    n.detail
+                );
+            }
+            for n in notes
+                .iter()
+                .filter(|n| !TRANSFER_CLAIMING_NOTES.contains(&n.kind.as_str()))
+            {
+                assert_eq!(pointers(n), 0, "{caveat} / {}: {}", n.kind, n.detail);
+            }
+        }
+        // No caveat: no pointer anywhere.
+        let mut report = AutoVerifyReport::default();
+        kept_claims(&mut report);
+        let notes = build_notes(&report, "none", &[], &[], &[], &[], &NotePosture::Cube);
+        for n in &notes {
+            assert_eq!(pointers(n), 0, "{}: {}", n.kind, n.detail);
+        }
+        // Two caveats, named together in the order of the notes; the pass is idempotent.
+        let mut report = AutoVerifyReport::default();
+        (caveats[0].1)(&mut report);
+        kept_claims(&mut report);
+        let mut notes = build_notes(
+            &report,
+            "none",
+            &[],
+            &[],
+            &[],
+            &["gnt".to_string()],
+            &NotePosture::Exact,
+        );
+        defer_transfer_claims_to_the_caveats(&mut notes);
+        for claiming in TRANSFER_CLAIMING_NOTES {
+            let n = notes.iter().find(|n| n.kind == *claiming).expect(claiming);
+            assert_eq!(pointers(n), 1, "{claiming}: {}", n.detail);
+            assert!(
+                n.detail.ends_with(
+                    "`clock-domains-merged` and `control-slice` caveats of this report."
+                ),
+                "{claiming}: {}",
+                n.detail
+            );
+        }
+        // The refreshes of a merged report rebuild two of the notes and keep the pointer; a
+        // caveat that joins later replaces it.
+        report.notes = notes;
+        refresh_coverage_summary(&mut report);
+        refresh_abstraction_posture(
+            &mut report,
+            &["exact-symbolic".to_string(), "symbolic".to_string()],
+        );
+        for claiming in ["coverage-summary", "abstraction-posture"] {
+            let n = report
+                .notes
+                .iter()
+                .find(|n| n.kind == claiming)
+                .expect(claiming);
+            assert_eq!(pointers(n), 1, "{claiming} after its refresh: {}", n.detail);
+            assert!(
+                n.detail.contains("`control-slice` caveats"),
+                "{claiming} after its refresh: {}",
+                n.detail
+            );
+        }
+        report
+            .notes
+            .push(note("dropped-immediate-assume", NoteLevel::SoundnessCaveat));
+        defer_transfer_claims_to_the_caveats(&mut report.notes);
+        for claiming in TRANSFER_CLAIMING_NOTES {
+            let n = report
+                .notes
+                .iter()
+                .find(|n| n.kind == *claiming)
+                .expect(claiming);
+            assert_eq!(pointers(n), 1, "{claiming}: {}", n.detail);
+            assert!(
+                n.detail.ends_with(
+                    "`clock-domains-merged`, `control-slice` and `dropped-immediate-assume` \
+                     caveats of this report."
+                ),
+                "{claiming}: {}",
+                n.detail
+            );
+        }
+    }
+
+    /// mununu#1332 — `TRANSFER_CLAIMING_NOTES` is complete against the source: every sentence in
+    /// this file and in `verify_auto_text.rs` that says a verdict or a counterexample is the
+    /// design's ("transfers to the RTL", "is a run of the design", "a definite verdict is sound")
+    /// belongs to a note of the list, or is a soundness caveat's own sentence (the caveat says
+    /// what transfers under it). A new note written with such a sentence and not listed fails
+    /// here, not in a reader's hands. Test code is skipped: a sentence under `#[test]` is an
+    /// expectation, not the report's.
+    #[test]
+    fn x1332_every_transfer_sentence_is_in_a_note_that_defers_to_the_caveats() {
+        use crate::adapter::slang::verify_auto_text::TRANSFER_CLAIMING_NOTES;
+        let sentence = regex::Regex::new(
+            r"transfers? to the (concrete )?RTL|is a run of the design|verdict is sound|is sound under",
+        )
+        .expect("regex");
+        let kind_literal = regex::Regex::new(r#"kind: "([a-z-]+)""#).expect("regex");
+        let kind_const = regex::Regex::new(r"kind: (?:[\w:]+::)?([A-Z_]+)\.(?:into|to_string)\(\)")
+            .expect("regex");
+        let kind_eq = regex::Regex::new(r#"\.kind == "([a-z-]+)""#).expect("regex");
+        let const_kind = regex::Regex::new(r#"const KIND: &str = "([a-z-]+)""#).expect("regex");
+        let fn_line = regex::Regex::new(r"^(\s*)(pub(\([a-z]+\))? )?fn ").expect("regex");
+        let let_line = regex::Regex::new(r"^\s*let (mut )?\w+(: [^=]+)? = ").expect("regex");
+        let caveat_consts = [
+            ("CLOCK_DOMAINS_MERGED", "clock-domains-merged"),
+            ("CONTROL_SLICE", "control-slice"),
+            ("BLACKBOX_CUT", "blackbox-cut"),
+        ];
+        let mut caveat_kinds = vec![
+            "clock-domains-merged",
+            "control-slice",
+            "blackbox-cut",
+            "dropped-immediate-assume",
+            "portfolio-soundness-alarm",
+            "portfolio-rescue-contradiction",
+        ];
+        caveat_kinds.extend_from_slice(CLOCK_ROOT_NOTE_KINDS);
+        let sources = [
+            ("verify_auto.rs", include_str!("verify_auto.rs")),
+            ("verify_auto_text.rs", include_str!("verify_auto_text.rs")),
+        ];
+        let mut listed_seen: Vec<&str> = Vec::new();
+        let mut strays: Vec<String> = Vec::new();
+        for (file, text) in sources {
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                if line.trim_start().starts_with("//") || !sentence.is_match(line) {
+                    continue;
+                }
+                // The owner of the sentence: the note literal, constant or `impl` it sits in,
+                // reached by walking up; an enclosing `#[test]` function makes it test code.
+                // Test code first: the enclosing functions, walking up to the one at column 0;
+                // a `#[test]` above any of them makes the sentence an expectation, not the
+                // report's.
+                let in_test = {
+                    let mut found = false;
+                    for j in (0..i).rev() {
+                        let Some(f) = fn_line.captures(lines[j]) else {
+                            continue;
+                        };
+                        if lines[..j]
+                            .iter()
+                            .rev()
+                            .take(12)
+                            .any(|a| a.contains("#[test]"))
+                        {
+                            found = true;
+                            break;
+                        }
+                        if f[1].is_empty() {
+                            break;
+                        }
+                    }
+                    found
+                };
+                if in_test {
+                    continue;
+                }
+                let mut owner: Option<String> = None;
+                let mut j = i;
+                while j > 0 {
+                    j -= 1;
+                    let l = lines[j];
+                    // A sentence built into a `let` binding may belong to the note pushed below
+                    // it (the control-slice conclusion): its kind is then the next one down.
+                    if let_line.is_match(l)
+                        && let Some(k) = lines[i..]
+                            .iter()
+                            .take_while(|l| !fn_line.is_match(l))
+                            .find_map(|l| {
+                                kind_literal
+                                    .captures(l)
+                                    .map(|c| c[1].to_string())
+                                    .or_else(|| {
+                                        kind_const.captures(l).map(|c| {
+                                            caveat_consts
+                                                .iter()
+                                                .find(|(n, _)| *n == &c[1])
+                                                .map(|(_, k)| k.to_string())
+                                                .unwrap_or_else(|| c[1].to_string())
+                                        })
+                                    })
+                            })
+                    {
+                        owner = Some(k);
+                        break;
+                    }
+                    if let Some(c) = kind_literal.captures(l) {
+                        owner = Some(c[1].to_string());
+                        break;
+                    }
+                    if let Some(c) = kind_const.captures(l) {
+                        let name = c[1].to_string();
+                        owner = Some(if name == "KIND" {
+                            lines[..j]
+                                .iter()
+                                .rev()
+                                .find_map(|l| const_kind.captures(l).map(|c| c[1].to_string()))
+                                .unwrap_or(name)
+                        } else {
+                            caveat_consts
+                                .iter()
+                                .find(|(n, _)| *n == name)
+                                .map(|(_, k)| k.to_string())
+                                .unwrap_or(name)
+                        });
+                        break;
+                    }
+                    if let Some(c) = kind_eq.captures(l) {
+                        owner = Some(c[1].to_string());
+                        break;
+                    }
+                    if l.contains("impl MergedClockShape") {
+                        owner = Some("clock-domains-merged".to_string());
+                        break;
+                    }
+                    if l.contains("const CUT_HOLDS_TRANSFERS") {
+                        owner = Some("control-slice".to_string());
+                        break;
+                    }
+                    // A method or a nested function: keep walking to its `impl` or owner; a
+                    // function at column 0 is the item itself.
+                    if fn_line.captures(l).is_some_and(|f| f[1].is_empty()) {
+                        break;
+                    }
+                }
+                match owner.as_deref() {
+                    Some(k) if TRANSFER_CLAIMING_NOTES.contains(&k) => {
+                        if !listed_seen.contains(&k) {
+                            listed_seen.push(
+                                TRANSFER_CLAIMING_NOTES
+                                    .iter()
+                                    .copied()
+                                    .find(|x| *x == k)
+                                    .expect("listed"),
+                            );
+                        }
+                    }
+                    Some(k) if caveat_kinds.contains(&k) => {}
+                    other => {
+                        strays.push(format!("{file}:{}: {:?} — {}", i + 1, other, line.trim()))
+                    }
+                }
+            }
+        }
+        assert!(
+            strays.is_empty(),
+            "a sentence that says a verdict is the design's, in a note that does not defer to \
+             the caveats (add its kind to TRANSFER_CLAIMING_NOTES, or make it a caveat):\n{}",
+            strays.join("\n")
+        );
+        for k in TRANSFER_CLAIMING_NOTES {
+            assert!(
+                listed_seen.contains(k),
+                "`{k}` is listed but no sentence of its note was found: the list is stale"
+            );
         }
     }
 
