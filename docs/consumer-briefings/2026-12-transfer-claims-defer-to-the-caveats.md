@@ -48,7 +48,7 @@ The verdict rows, the caveats' own text, and every note's `kind`, `level`, `item
 - **Fixes:** #1332 (found while checking PR #1272 against `main` after #1331, 2026-12-13).
 - **Class:** `transfer-claim-beside-a-caveat` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1332_the_exact_skip_rescue_note_defers_to_the_merged_clock_caveat` (the reproducer), `x1332_every_transfer_claiming_note_defers_to_every_caveat_of_the_report` (the five notes × the nine caveats, the refreshes, a caveat that joins late), `x1332_every_transfer_sentence_is_in_a_note_that_defers_to_the_caveats` (reads the source: every such sentence is in a listed note or is a caveat's own), `e2e_x1332_a_rescued_property_under_merged_clocks_defers_to_the_caveats` (the real lift, `engine: symbolic`, in the `mununu-sva` image).
-- **Measured:** <pending-measured>
+- **Measured:** in the shared `mununu-sva` image (2026-12-10 suite) on 44fb0ac5: the e2e and the nine tests beside it 10 passed, 0 failed; workspace nextest `4265 tests run: 4265 passed (2 slow), 178 skipped`. No sweep: the diff is message text and tests, no verdict changes.
 
 ## Not covered here
 
