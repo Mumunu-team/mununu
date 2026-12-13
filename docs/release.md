@@ -68,3 +68,25 @@ before a tag.
 2. `git tag vX.Y.Z && git push origin vX.Y.Z` — the tag push is the publishing act.
 3. Watch the run; a red lane means no release (the `release` job needs every build), and the
    failing archive's OS is the finding.
+
+## Recorded waivers
+
+> Concept: a gate of step 0 that a release passed red by the maintainer's decision, with what was waived and why.
+
+**0.5.12 (2026-12-13) — the `Repro:` trailer gate.** The policy gates ran on `v0.5.11..main`
+(292 commits, `main` at `d5490ea7`). Every gate was green but one: seven fix commits carry no
+valid `Repro:` trailer. The maintainer waived the gate for this release, because a trailer is
+part of a commit message and `main`'s history is not rewritten. The waiver covers these commits
+and no later one:
+
+| commit | PR | what is missing |
+|---|---|---|
+| `850cd68f` | #1011 | no `Repro:` trailer; closes #974 |
+| `4a547a36` | #973 | `Repro: none — containment only` on a commit that closes #947, which containment may not do |
+| `b0e8a0b0` | #932 | no `Repro:` trailer (bundle image) |
+| `814825ec` | #927 | no `Repro:` trailer (dependency bump) |
+| `3df9f296` | #1173 | no `Repro:` trailer; a sibling commit of the same PR has one |
+| `38d644e7` | #1105 | no `Repro:` trailer; a sibling commit of the same PR has one |
+| `e47f1562` | #1104 | no `Repro:` trailer; a sibling commit of the same PR has one |
+
+Not checked for the waiver: whether a test on `main` fails without the fixes of #974 and #947.
