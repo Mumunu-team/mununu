@@ -11,8 +11,8 @@ has — smoke-tests each pair on its own OS, and publishes the five archives on 
 |---|---|---|
 | `x86_64-unknown-linux-gnu.tar.gz` | `ubuntu-latest` | `libz3.so.4` from the runner's apt package, loaded through `$ORIGIN` (patchelf) |
 | `aarch64-unknown-linux-gnu.tar.gz` | `ubuntu-24.04-arm` | same |
-| `x86_64-apple-darwin.tar.gz` | `macos-15-intel` | `libz3.<v>.dylib` from the runner's Homebrew, loaded through `@executable_path` (install_name_tool, ad-hoc re-signed) |
-| `aarch64-apple-darwin.tar.gz` | `macos-latest` | same |
+| `x86_64-apple-darwin.tar.gz` | `macos-15-intel` | `libz3.dylib` from the official Z3 release zip, loaded through `@executable_path` (install_name_tool, ad-hoc re-signed) |
+| `aarch64-apple-darwin.tar.gz` | `macos-latest` | `libz3.<v>.dylib` from the runner's Homebrew, loaded the same way |
 | `x86_64-pc-windows-msvc.zip` | `windows-latest` | `libz3.dll` from the official Z3 release zip |
 
 Each archive carries `mununu`, `mununu-extract`, the Z3 shared library beside them (MIT,
