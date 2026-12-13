@@ -2029,25 +2029,33 @@ struct ExtractionCheckArgs {
 
 #[derive(Subcommand, Debug)]
 enum SvCommand {
-    /// Emit one BTOR2 per submodule (R.0b — KMTS pipeline frontend).
+    /// Emit one BTOR2 per distinct elaboration of each submodule (R.0b — KMTS pipeline frontend).
     ///
-    /// Runs Yosys with `hierarchy -check` (no `flatten`) and emits one
-    /// BTOR2 per submodule reachable from the top. The per-submodule
-    /// BTOR2 files feed the R.2 KMTS lifter; the top-module netlist
-    /// drives composition (see docs/design/native-sv-abstraction.md
-    /// §3 + §4).
+    /// Reads the design with its module boundaries kept and lifts every
+    /// instance below the top as the design elaborates it: with the
+    /// parameter values of that instance, not the defaults of its module
+    /// type (mununu#1248). Instances whose models are the same share one
+    /// BTOR2. Each model is the instance alone: its inputs are free, and
+    /// what the top ties to a port (a constant, another instance, its own
+    /// logic) is not in it. The files feed the R.2 KMTS lifter; the
+    /// top-module netlist drives composition (see
+    /// docs/design/native-sv-abstraction.md §3 + §4).
     ///
-    /// Output: writes `<output-dir>/<module>.btor2` per submodule.
-    /// Defaults to writing into the same directory as the input file
-    /// when --output-dir is omitted. Also prints the per-submodule
-    /// state-count / property-count summary to stdout.
+    /// Output: writes `<output-dir>/<module>.btor2` when every instance of
+    /// a module type is the same model, and one
+    /// `<output-dir>/<module>$<instance path>.btor2` per distinct model
+    /// when the instances of a type differ (named after the first instance
+    /// of each). Defaults to writing into the same directory as the input
+    /// file when --output-dir is omitted. Also prints, per model, the
+    /// state-count / property-count summary and the instances it is the
+    /// model of.
     ///
-    /// SCOPE: this runs one full Yosys elaboration PER submodule (re-reading
-    /// the whole source set each time) and is built for SMALL multi-module
-    /// fixtures. A large real-RTL design can exhaust time or memory; each
-    /// per-module Yosys call is capped at 60s and fails with an actionable
-    /// error rather than hanging. For a large design, use the whole-design
-    /// path (`sv verify-auto`, or a single `write_btor`).
+    /// SCOPE: this runs one full Yosys elaboration PER INSTANCE below the
+    /// top (re-reading the whole source set each time) and is built for
+    /// SMALL multi-module fixtures. A large real-RTL design can exhaust
+    /// time or memory; each Yosys call is capped at 60s and fails with an
+    /// actionable error rather than hanging. For a large design, use the
+    /// whole-design path (`sv verify-auto`, or a single `write_btor`).
     EmitBtor2PerModule(SvEmitBtor2PerModuleArgs),
     /// Validate a `.mununu.json` sidecar (sidecar-audit C0.2).
     ///
@@ -2217,21 +2225,6 @@ struct SvEmitBtor2PerModuleArgs {
     /// to the directory of the primary input.
     #[arg(long = "output-dir", value_name = "DIR")]
     output_dir: Option<PathBuf>,
-    /// Use Yosys's `setundef -anyseq` instead of the default
-    /// `setundef -zero`. Preserves CWE-1245-class semantics at the
-    /// cost of introducing `$anyseq` state cells.
-    #[arg(long = "setundef-anyseq")]
-    setundef_anyseq: bool,
-    /// R-Y1 (§Phase 8) — Use Yosys's `setundef -anyconst` instead of
-    /// the default `setundef -zero`. Adds one nondeterministic
-    /// **constant input** per undef bit (NOT per-cycle state cells).
-    /// Preserves CWE-1245-class bug-bearing semantics at zero extra
-    /// state-cell cost — the intermediate between `-zero` (masks
-    /// bugs) and `-anyseq` (state-space explosion). When both
-    /// `--setundef-anyseq` and `--setundef-anyconst` are passed,
-    /// `--setundef-anyseq` wins (strictly more permissive).
-    #[arg(long = "setundef-anyconst")]
-    setundef_anyconst: bool,
 }
 
 /// cegar-extraction Stage 2 — `mununu sv cegar`. SV-direct CEGAR in one
@@ -2243,15 +2236,6 @@ struct SvEmitBtor2PerModuleArgs {
 struct SvCegarArgs {
     #[command(flatten)]
     lift: SvLiftArgs,
-    /// Use Yosys's `setundef -anyseq` instead of the default
-    /// `setundef -zero` (per-cycle havoc on undefined nets).
-    #[arg(long = "setundef-anyseq")]
-    setundef_anyseq: bool,
-    /// Use Yosys's `setundef -anyconst` (one nondeterministic constant
-    /// input per undef bit — the Caliptra CWE-1245 power-up policy).
-    /// `--setundef-anyseq` wins when both are set.
-    #[arg(long = "setundef-anyconst")]
-    setundef_anyconst: bool,
 
     // --- CEGAR flags (identical to `btor2 cegar`) ---
     /// μ-calculus formula evaluated over the lifted KMTS.
@@ -2568,8 +2552,11 @@ struct SvLiftArgs {
     #[arg(long = "top", value_name = "NAME")]
     top: Option<String>,
     /// Lift a multi-clock design onto the model's one implicit clock instead of refusing it.
-    /// An UNDER-approximation: the domains only ever tick together, so a crossing defect cannot
-    /// occur and a HOLDS does not transfer. Every verb's report says so: the
+    /// Every clock of the model then ticks on every step, so a HOLDS does not transfer to the
+    /// design. A VIOLATED transfers only when the merged clocks can tick together: several input
+    /// clocks, or a gated clock. With a divided clock, a clock tied to a constant, a clock with
+    /// no driver in the lifted design, or both edges of one clock, neither verdict transfers.
+    /// Every verb's report says which it is: the
     /// `clock-domains-merged` soundness caveat, in `notes` on `sv verify-auto` and in
     /// `lift_notes` on the other verbs. Also lets through a design clocked only by a derived
     /// (gated, divided, muxed) clock, which then ticks on every step, and a clock with no
@@ -3779,6 +3766,11 @@ fn btor2_check_fsm(args: Btor2CheckFsmArgs) -> Result<(), String> {
             mununu_core::adapter::fsm_scan::fsm_liveness_scan(&content, args.max_width, &terminal)?;
         summary["liveness"] = liveness_json(&inv);
     }
+    // mununu#1285 — the registers the scan's model starts at any value.
+    attach_lift_notes(
+        &mut summary,
+        &mununu_core::adapter::fsm_scan::start_value_notes(&content, args.liveness),
+    )?;
     print_json_summary(&summary)?;
 
     // Exit code: the worst verdict across the checked registers.
@@ -3966,13 +3958,23 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         .map(|s| parse_extra_predicate(s))
         .collect::<Result<Vec<_>, _>>()?;
     let config_specs = parse_config_value_specs(&args.partition)?;
+    let original = content;
     let (content, applied_pins) =
-        mununu_core::adapter::recoverability::apply_pins(&content, &sorted_pins(&args.pin)?)?;
+        mununu_core::adapter::recoverability::apply_pins(&original, &sorted_pins(&args.pin)?)?;
 
     let mut summary = serde_json::json!({
         "file": args.file.display().to_string(),
         "property": recoverability_property_str(&args.target),
     });
+    // mununu#1285 — the registers the decided model starts at any value.
+    attach_lift_notes(
+        &mut summary,
+        &mununu_core::adapter::recoverability::start_value_notes(
+            &original,
+            &content,
+            &applied_pins,
+        ),
+    )?;
     if !applied_pins.is_empty() {
         summary["pins"] = serde_json::json!(applied_pins);
     }
@@ -4752,7 +4754,6 @@ fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
         ));
     }
 
-    let (setundef_anyseq, setundef_anyconst) = (args.setundef_anyseq, args.setundef_anyconst);
     let primary_source_path = args.lift.file.as_ref().map(|p| p.display().to_string());
     // SV → single flattened BTOR2 (the predicate-cube lift wants one transition system, not the
     // per-module split), through the carrier of every lifting `sv` verb: the route's own call.
@@ -4762,8 +4763,6 @@ fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
     } = read_sv_lift(&args.lift)?
         .lift_with_notes_under(LiftReader::Cegar, |yopts| {
             mununu_core::adapter::yosys::YosysOptions {
-                setundef_anyseq,
-                setundef_anyconst,
                 primary_source_path,
                 ..yopts
             }
@@ -5818,6 +5817,10 @@ fn run_symbolic_cegar_cli(
     if let Some(p) = sidecar {
         let sidecar_content = std::fs::read_to_string(p)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", p.display()))?;
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &sidecar_content,
+            &p.display().to_string(),
+        )?;
         options.sidecar_json = Some(sidecar_content);
     }
     // R-F5.5b — the symbolic CEGAR loop (WP refinement on ⊥, rebuilding the BDD
@@ -6061,6 +6064,10 @@ fn run_cegar_cli(
     if let Some(sidecar_path) = params.sidecar {
         let sidecar_content = std::fs::read_to_string(sidecar_path)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", sidecar_path.display()))?;
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &sidecar_content,
+            &sidecar_path.display().to_string(),
+        )?;
         adapter_options.sidecar_json = Some(sidecar_content);
         adapter_options.sidecar_path = Some(sidecar_path.to_path_buf());
     }
@@ -6317,6 +6324,12 @@ fn btor2_discover(args: Btor2DiscoverArgs) -> Result<(), String> {
                 sidecar_path.display()
             )
         })?;
+        // mununu#1215 — the merge would write the sidecar back without the removed key and
+        // say nothing; the user is told what the key was and what to do instead.
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &body,
+            &sidecar_path.display().to_string(),
+        )?;
         serde_json::from_str(&body).map_err(|e| {
             format!(
                 "Failed to parse existing sidecar '{}': {e}",
@@ -8060,8 +8073,9 @@ fn sv_discover(args: SvDiscoverArgs) -> Result<(), String> {
         ..Default::default()
     };
 
-    let cells = mununu_core::adapter::yosys::sv_discover_state_cells(&content, &yopts)
+    let discovery = mununu_core::adapter::yosys::sv_discover_state_cells(&content, &yopts)
         .map_err(|e| format!("sv discover: {e}"))?;
+    let cells = discovery.cells;
 
     let module = args.top.clone().unwrap_or_else(|| "TOP_MODULE".to_string());
     let skeleton = build_discover_skeleton(&module, &cells);
@@ -8079,6 +8093,11 @@ fn sv_discover(args: SvDiscoverArgs) -> Result<(), String> {
         multi_bit,
         cells.len() - multi_bit,
     );
+    // mununu#1215 — what the lift decided (a module cut to free outputs, an `x` constant read
+    // as free, a second run of the script): the cells above are those of that model.
+    for line in &discovery.lift_notes {
+        eprintln!("sv discover: {line}");
+    }
     if total_bits > 20 {
         eprintln!(
             "sv discover: raw state width {total_bits} exceeds MAX_STATE_BITS=20 — \
@@ -8174,8 +8193,6 @@ fn sv_emit_btor2_per_module(args: SvEmitBtor2PerModuleArgs) -> Result<(), String
         additional_sources: additional.into_iter().collect(),
         primary_source_path: Some(args.file.display().to_string()),
         frontend: mununu_core::adapter::yosys::SvFrontend::Slang,
-        setundef_anyseq: args.setundef_anyseq,
-        setundef_anyconst: args.setundef_anyconst,
         per_module_btor: true,
         per_module_output_dir: Some(output_dir.clone()),
         ..Default::default()
@@ -8203,6 +8220,12 @@ fn sv_emit_btor2_per_module(args: SvEmitBtor2PerModuleArgs) -> Result<(), String
             per_module.output.source_info.state_count,
             per_module.output.source_info.property_count,
         );
+        // mununu#1248 — a model is the elaboration of the instances it lists; a module type
+        // whose instances differ has one model per elaboration.
+        let instances = per_module.instance_paths();
+        if !instances.is_empty() {
+            println!("    instances: {}", instances.join(", "));
+        }
     }
     Ok(())
 }

@@ -6,6 +6,9 @@
 //
 // Property of interest: the buffer never overflows (count < 3).
 //
+// `multi_module = true` composes the per-instance models with the top's own logic
+//   (mununu#1249); `multi_module = false` lifts the design flattened, as one module.
+//
 // Usage (sv-yosys multi-module path; requires yosys + sv2v):
 //   A verify.toml source lists this top module + its submodules and sets
 //   [sources.options] multi_module = true (+ optional top). The driver

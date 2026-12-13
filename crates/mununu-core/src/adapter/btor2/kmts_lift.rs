@@ -518,6 +518,48 @@ fn reachable_lift_roots(
     roots
 }
 
+/// mununu#1292 — the start values the lift's 64-bit pins cannot carry: a constant past 64 bits
+/// (`wide`, asserted in full by the cycle-0 query) and an `init` that is not a constant
+/// (`not_constant`, which no query can assert, so a cube read beside one is kept on doubt).
+///
+/// SOUNDNESS: a cell with an `init` is not free at cycle 0. Left out of the pins it WAS free
+/// in the initial-cube product and in the cycle-0 query, which admits initial cubes the design
+/// never occupies: sound for `holds`, and a `violated` read at one is not a violation.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StartBeyondPins {
+    pub(crate) wide: std::collections::BTreeMap<String, num_bigint::BigUint>,
+    pub(crate) not_constant: std::collections::BTreeSet<String>,
+}
+
+impl StartBeyondPins {
+    /// The model's own `init` lines, read in full.
+    pub(crate) fn of(file: &crate::adapter::btor2::ast::Btor2File) -> Self {
+        let mut out = Self::default();
+        for (name, value) in crate::adapter::btor2::concrete_oracle::init_values_full(file) {
+            match value {
+                Some(v) if u64::try_from(&v).is_err() => {
+                    out.wide.insert(name, v);
+                }
+                Some(_) => {}
+                None => {
+                    out.not_constant.insert(name);
+                }
+            }
+        }
+        out
+    }
+
+    /// No pin: the caller's own values replace the design's `init` lines (a sidecar's
+    /// parameter concretization), or the model has no such cell.
+    pub(crate) fn none() -> Self {
+        Self::default()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.wide.is_empty() && self.not_constant.is_empty()
+    }
+}
+
 /// The cubes whose every bit agrees with `truth` (`None` admits both polarities), ascending.
 /// Bounded by the cube space (`2^|P|`, which the lift enumerates anyway) — never a product over
 /// concrete free bits.
@@ -550,6 +592,7 @@ fn reset_truth_per_bit(
         crate::adapter::btor2::concrete_oracle::init_valuation(file)
             .into_iter()
             .collect();
+    let beyond = StartBeyondPins::of(file);
     predicates
         .iter()
         .map(|spec| match compound_exprs.get(&spec.name) {
@@ -573,6 +616,12 @@ fn reset_truth_per_bit(
                 }
                 None => match init.get(&spec.register) {
                     Some(v) => Some(*v == u128::from(spec.value)),
+                    // mununu#1292 — a start value past 128 bits is still one value, and it
+                    // equals no 64-bit literal: compared in full, never left "both admissible".
+                    None if beyond.wide.contains_key(&spec.register) => beyond
+                        .wide
+                        .get(&spec.register)
+                        .map(|v| *v == num_bigint::BigUint::from(spec.value)),
                     // mununu#637 — a dimension over a COMBINATIONAL signal (kept by
                     // `resolve_predicate_registers`) has no `init` line of its own; its reset
                     // truth is the signal observed at the init valuation when every leaf of its
@@ -667,14 +716,18 @@ fn initial_cube_indices(
     config_values: &std::collections::HashMap<String, Vec<u64>>,
     file: &crate::adapter::btor2::ast::Btor2File,
 ) -> InitialCubes {
-    let (cubes, pins) = if config_values.is_empty() {
+    let (cubes, pins, beyond) = if config_values.is_empty() {
         let truth = reset_truth_per_bit(predicates, compound_exprs, config_values, file);
         let init: std::collections::HashMap<String, Vec<u64>> =
             crate::adapter::btor2::concrete_oracle::init_valuation(file)
                 .into_iter()
                 .filter_map(|(name, v)| u64::try_from(v).ok().map(|v| (name, vec![v])))
                 .collect();
-        (cubes_consistent_with(&truth, predicates.len()), init)
+        (
+            cubes_consistent_with(&truth, predicates.len()),
+            init,
+            StartBeyondPins::of(file),
+        )
     } else {
         (
             crate::adapter::btor2::r_s8_encoder::hyper_must_initial_cubes(
@@ -682,9 +735,10 @@ fn initial_cube_indices(
                 config_values,
             ),
             config_values.clone(),
+            StartBeyondPins::none(),
         )
     };
-    let cubes = cycle_zero_feasible_cubes(file, predicates, compound_exprs, cubes, &pins);
+    let cubes = cycle_zero_feasible_cubes(file, predicates, compound_exprs, cubes, &pins, &beyond);
     if cubes.cubes.is_empty() {
         InitialCubes {
             cubes: vec![0],
@@ -939,13 +993,32 @@ pub(crate) fn cycle_zero_feasible_cubes(
     >,
     candidates: Vec<usize>,
     pins: &std::collections::HashMap<String, Vec<u64>>,
+    beyond: &StartBeyondPins,
 ) -> InitialCubes {
     use crate::adapter::btor2::smt_must_edge::{
         build_register_nid_map_with_inputs, smt_cube_feasible_at_cycle_zero,
     };
-    if candidates.is_empty() || !cube_dimensions_are_coupled(file, predicates, compound_exprs) {
+    // An exact product needs no query — unless a start value is outside `pins`: the product
+    // was then built with that cell free, and only the query can drop the cubes its real
+    // value leaves empty (mununu#1292).
+    if candidates.is_empty()
+        || (beyond.is_empty() && !cube_dimensions_are_coupled(file, predicates, compound_exprs))
+    {
         return InitialCubes::established(candidates);
     }
+    // A start value that is not a constant cannot be asserted: every cube kept below is kept
+    // beside a cell the query left free.
+    let not_constant_doubt = (!beyond.not_constant.is_empty()).then(|| {
+        InitialCubeDoubt::DesignNotEncoded(format!(
+            "the start value of {} is not a constant",
+            beyond
+                .not_constant
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    });
     let cfg = z3::Config::new();
     let kept = z3::with_z3_config(&cfg, || -> InitialCubes {
         let view = match encode_design_for_lift(file) {
@@ -1001,7 +1074,10 @@ pub(crate) fn cycle_zero_feasible_cubes(
                     cube as u64,
                     &preds,
                     &nid_map,
-                    pins,
+                    crate::adapter::btor2::smt_must_edge::CycleZeroPins {
+                        narrow: pins,
+                        wide: &beyond.wide,
+                    },
                     &array_inits,
                     crate::adapter::run_budget::clamp_query_ms(5_000),
                 ) {
@@ -1013,7 +1089,7 @@ pub(crate) fn cycle_zero_feasible_cubes(
                             .clone()
                             .unwrap_or(InitialCubeDoubt::QueryInconclusive),
                     ),
-                    z3::SatResult::Sat => memory_doubt.clone(),
+                    z3::SatResult::Sat => memory_doubt.clone().or(not_constant_doubt.clone()),
                 }
             };
             kept.cubes.push(cube);
@@ -4437,8 +4513,14 @@ mod tests {
         ];
         let compounds = std::collections::HashMap::new();
         let pins = std::collections::HashMap::new();
-        let unbounded =
-            cycle_zero_feasible_cubes(&file, &preds, &compounds, vec![0, 1, 2, 3], &pins);
+        let unbounded = cycle_zero_feasible_cubes(
+            &file,
+            &preds,
+            &compounds,
+            vec![0, 1, 2, 3],
+            &pins,
+            &StartBeyondPins::none(),
+        );
         assert!(
             !unbounded.cubes.contains(&3),
             "unbounded: the contradictory cube is dropped, got {unbounded:?}"
@@ -4450,7 +4532,14 @@ mod tests {
         let t0 = std::time::Instant::now();
         let starved = {
             let _g = enter(&Budget::with_ms(0));
-            cycle_zero_feasible_cubes(&file, &preds, &compounds, vec![0, 1, 2, 3], &pins)
+            cycle_zero_feasible_cubes(
+                &file,
+                &preds,
+                &compounds,
+                vec![0, 1, 2, 3],
+                &pins,
+                &StartBeyondPins::none(),
+            )
         };
         assert!(
             t0.elapsed() < std::time::Duration::from_secs(5),
@@ -4508,7 +4597,14 @@ mod tests {
         let compounds = std::collections::HashMap::new();
         let pins = std::collections::HashMap::new();
         // Only the contradictory cube as a candidate: it proves empty, and the product is kept.
-        let all_empty = cycle_zero_feasible_cubes(&file, &preds, &compounds, vec![3], &pins);
+        let all_empty = cycle_zero_feasible_cubes(
+            &file,
+            &preds,
+            &compounds,
+            vec![3],
+            &pins,
+            &StartBeyondPins::none(),
+        );
         assert_eq!(all_empty.cubes, vec![3]);
         assert_eq!(
             all_empty.doubtful,
@@ -4516,12 +4612,26 @@ mod tests {
         );
         assert!(all_empty.warning().is_some());
         // Established: `q == 0 ∧ q != 1` is the reset state.
-        let sat = cycle_zero_feasible_cubes(&file, &preds, &compounds, vec![1], &pins);
+        let sat = cycle_zero_feasible_cubes(
+            &file,
+            &preds,
+            &compounds,
+            vec![1],
+            &pins,
+            &StartBeyondPins::none(),
+        );
         assert_eq!(sat, InitialCubes::established(vec![1]));
         assert!(sat.warning().is_none());
         // Inconclusive: every query runs out of resource at once.
         let _rl = crate::adapter::env_var::override_for_test("MUNUNU_CUBE_SMT_RLIMIT", "1");
-        let inconclusive = cycle_zero_feasible_cubes(&file, &preds, &compounds, vec![1, 3], &pins);
+        let inconclusive = cycle_zero_feasible_cubes(
+            &file,
+            &preds,
+            &compounds,
+            vec![1, 3],
+            &pins,
+            &StartBeyondPins::none(),
+        );
         assert_eq!(inconclusive.cubes, vec![1, 3], "an Unknown keeps the cube");
         assert_eq!(
             inconclusive.doubtful,
@@ -5908,6 +6018,101 @@ mod tests {
 4 state 2 v\n5 init 2 4 3\n6 state 1 ptr\n7 init 1 6 3\n8 read 1 4 6\n9 output 8 out_valid\n\
 10 state 1 fresh\n11 init 1 10 3\n12 next 2 4 4\n13 next 1 6 6\n14 next 1 10 10\n";
 
+    /// mununu#1292 — the lift's initial cubes when a start value is outside its 64-bit pins.
+    /// What varies: how wide the value is (past 64 bits, past 128) and what reads it (a simple
+    /// atom, a compound), plus an `init` that is not a constant. In every row the initial cubes
+    /// are the ones the model's start state inhabits; the cell used to be free (or read as 0).
+    #[test]
+    fn x1292_initial_cubes_follow_a_start_value_the_64_bit_pins_cannot_carry() {
+        use crate::adapter::btor2::predicate_expr::PredicateExpr;
+        let hex = |top_bit: u32| format!("1{}", "0".repeat(top_bit as usize / 4));
+        let simple = |value: u64| PredicateSpec {
+            name: "p".into(),
+            register: "q".into(),
+            value,
+        };
+        let none = std::collections::HashMap::new();
+        /// A row: label, width, the start values of `q` and `r` in hex, compound?, the cubes.
+        type Case = (&'static str, u32, String, String, bool, Vec<usize>);
+        // (label, width, start value of q in hex, start value of r in hex, compound?, cubes)
+        // The simple atom is `q == 0`; the compound is `q == r`.
+        let cases: [Case; 6] = [
+            ("100 bits, atom", 100, hex(96), hex(96), false, vec![0]),
+            ("200 bits, atom", 200, hex(196), hex(196), false, vec![0]),
+            (
+                "100 bits, compound, equal",
+                100,
+                hex(96),
+                hex(96),
+                true,
+                vec![1],
+            ),
+            (
+                "100 bits, compound, unequal",
+                100,
+                hex(96),
+                hex(92),
+                true,
+                vec![0],
+            ),
+            (
+                "200 bits, compound, equal",
+                200,
+                hex(196),
+                hex(196),
+                true,
+                vec![1],
+            ),
+            (
+                "200 bits, compound, unequal",
+                200,
+                hex(196),
+                hex(192),
+                true,
+                vec![0],
+            ),
+        ];
+        for (label, width, q0, r0, compound, want) in cases {
+            let btor2 = format!(
+                "1 sort bitvec {width}\n2 state 1 q\n3 consth 1 {q0}\n4 init 1 2 3\n\
+                 5 state 1 r\n6 consth 1 {r0}\n7 init 1 5 6\n8 next 1 2 2\n9 next 1 5 5\n"
+            );
+            let file = crate::adapter::btor2::parser::parse(&btor2).expect("parses");
+            let (preds, exprs) = if compound {
+                let mut exprs = std::collections::HashMap::new();
+                exprs.insert("p".to_string(), PredicateExpr::eq_reg("q", "r"));
+                (vec![simple(0)], exprs)
+            } else {
+                (vec![simple(0)], none.clone())
+            };
+            let initial = initial_cube_indices(&preds, &exprs, &HashMap::new(), &file);
+            assert_eq!(initial.cubes, want, "{label}");
+            assert!(
+                initial.doubtful.is_empty(),
+                "{label}: established, not kept on doubt"
+            );
+        }
+        // An `init` that is not a constant (`r` starts at `q`'s value): the query cannot assert
+        // it, so the cube it keeps is kept on doubt, and a `violated` read there is withheld.
+        let btor2 = "1 sort bitvec 8\n2 state 1 q\n3 zero 1\n4 init 1 2 3\n5 state 1 r\n\
+                     6 init 1 5 2\n7 next 1 2 2\n8 next 1 5 5\n";
+        let file = crate::adapter::btor2::parser::parse(btor2).expect("parses");
+        let preds = vec![PredicateSpec {
+            name: "p".into(),
+            register: "r".into(),
+            value: 0,
+        }];
+        let initial = initial_cube_indices(&preds, &none, &HashMap::new(), &file);
+        assert_eq!(initial.cubes, vec![0, 1]);
+        for cube in [0, 1] {
+            assert!(
+                matches!(initial.doubt_of(cube), Some(InitialCubeDoubt::DesignNotEncoded(why)) if why.contains('r')),
+                "cube {cube} is kept on doubt, naming the cell: {:?}",
+                initial.doubt_of(cube)
+            );
+        }
+    }
+
     /// mununu#1106 item 6 — REPRODUCER: a memory `init` the lift produced malformed (here a
     /// 2-bit value for a 1-bit-element memory, a `WidthMismatch`) is a lift defect, and the doubt
     /// says so: "please report", not "supply an init the encoder takes" (nothing the source
@@ -6040,15 +6245,22 @@ mod tests {
         let preds = output_xor_predicates();
         let none = std::collections::HashMap::new();
         let all: Vec<usize> = (0..8).collect();
-        let consistent =
-            cycle_zero_feasible_cubes(&file, &preds, &none, all.clone(), &HashMap::new());
+        let consistent = cycle_zero_feasible_cubes(
+            &file,
+            &preds,
+            &none,
+            all.clone(),
+            &HashMap::new(),
+            &StartBeyondPins::none(),
+        );
         assert_eq!(
             consistent,
             InitialCubes::established(vec![0b000, 0b011, 0b101, 0b110]),
             "exactly the cells with out = a ^ b, each proved inhabited"
         );
         let pins = HashMap::from([("b_q".to_string(), vec![0u64])]);
-        let at_reset = cycle_zero_feasible_cubes(&file, &preds, &none, all, &pins);
+        let at_reset =
+            cycle_zero_feasible_cubes(&file, &preds, &none, all, &pins, &StartBeyondPins::none());
         assert_eq!(
             at_reset,
             InitialCubes::established(vec![0b000, 0b011]),

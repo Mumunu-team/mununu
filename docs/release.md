@@ -53,7 +53,13 @@ before a tag.
 
 > Source of truth: [`release.yml`](../.github/workflows/release.yml#L17) (the `v*` tag trigger) — surface: CLI+API
 
-0. Run the review pass's policy gates on `main` since the last tag (the `review-orchestrator`
+0. No issue labelled `soundness` is open: `gh issue list --label soundness --state open` prints
+   nothing. The version is not bumped before that (2026-12-09). An issue of that label is closed
+   by a fix, after which the verb still takes the issue's input and gives no wrong verdict on
+   it; a change that only refuses the input does not close it. An issue that is found not to
+   be a soundness defect loses the label in a comment that gives the measurement.
+
+   Then run the review pass's policy gates on `main` since the last tag (the `review-orchestrator`
    agent under `.claude/agents/`, tier A): a consumer briefing for every surface change, the
    API-schema drift settled, the private-name and absolute-path scans clean, a `Repro:` trailer
    on every fix. A red gate is a finding to fix before the tag, not a formality to note.

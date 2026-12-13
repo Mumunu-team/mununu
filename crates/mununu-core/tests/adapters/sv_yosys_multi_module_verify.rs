@@ -1,56 +1,88 @@
-//! R-MM-5b — end-to-end verify of an SV multi-module design through the
-//! KMTS (`sv-yosys`) route's multi-module composition branch.
+//! `multi_module = true` on an `sv-yosys` source, through the verify framework.
 //!
-//! Drives `verify_project` on `producer_consumer_top` (producer ⊗
-//! bounded_buffer ⊗ consumer) with `adapter = "sv-yosys"` and the source
-//! option `multi_module = true`. The orchestrator routes to
-//! `compose_sv_multi_module` → `clts_to_ctxdsl`, the composed CTXDSL
-//! re-enters the standard parse→realise→evaluate pipeline, and a property
-//! atom over an instance-qualified signal (`u_consumer__state == k`) binds
-//! to the actual value (R-MM-5b-i made the composed valuations all-numeric).
+//! The option asks for the per-module composition: each instance lifted as the design
+//! elaborates it (mununu#1248, `sv_per_instance_lift.rs`), the top module's own logic as a
+//! component of its own (mununu#1249, `sv_composition_top_logic.rs`), composed on the nets of
+//! the top. The project validation refused the option from mununu#1273 until both were fixed;
+//! this file held the refusal's tests then, and now runs the option's example project end to
+//! end and reads its verdicts and its notes. The composition itself keeps its tests in
+//! `adapter/yosys/multi_module.rs`.
 //!
-//! Gated on `yosys` being on PATH; skips cleanly otherwise (mirrors the
-//! per-module-BTOR2 integration tests).
+//! Both tests need a yosys that reads SystemVerilog.
 
 use mununu_core::verify::config::VerifyConfig;
 use mununu_core::verify::verify_project;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-fn yosys_available() -> bool {
-    crate::support::slang_lift_available()
+/// The example project of the option: a top that instantiates a producer and a consumer and
+/// wires the producer's `valid` to the consumer's.
+fn example_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/verify/sv_multi_module")
 }
 
-fn examples_sv_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/systemverilog")
+/// The example project as checked in, with `multi_module = true`: the consumer reacts to the
+/// producer through the shared net, and the report says what the composition did with the top.
+#[test]
+fn x1249_the_example_project_composes_per_module_and_its_consumer_reacts() {
+    if !crate::support::slang_lift_available() {
+        eprintln!("skip: no yosys that reads SystemVerilog");
+        return;
+    }
+    let dir = example_dir();
+    let manifest = std::fs::read_to_string(dir.join("verify.toml")).expect("the example manifest");
+    let config = VerifyConfig::from_toml(&manifest).expect("the manifest parses");
+    assert!(config.validate().is_empty(), "{:?}", config.validate());
+    let report = verify_project(&config, &dir).expect("the composition runs");
+    let verdict = |name: &str| {
+        report
+            .property_verdicts
+            .iter()
+            .find(|v| v.name == name)
+            .unwrap_or_else(|| panic!("no verdict for `{name}`"))
+    };
+    assert!(
+        verdict("system_alive").satisfied(),
+        "the product is non-empty"
+    );
+    assert!(
+        verdict("consumer_reacts").satisfied(),
+        "the consumer gets to BUSY through the shared net"
+    );
+    // mununu#1249 — the source's notes say what the model holds of the top module: this top
+    // holds only the two instances and the wire between them.
+    let source = report
+        .sources
+        .iter()
+        .find(|s| s.id == "system")
+        .expect("the source is in the report");
+    assert!(
+        source
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("multi-module: the top module")),
+        "the report says what the composition did with the top: {:?}",
+        source.warnings
+    );
 }
 
-/// The verify manifest exercising the sv-yosys multi-module branch. The
-/// consumer FSM cycles state 0→1→2; states 1 and 2 are reachable, value 5
-/// never occurs. Three properties together prove the instance-qualified
-/// atom `u_consumer__state == k` binds to actual values (not a vacuous
-/// all-true / all-false fallthrough):
-/// - `consumer_state2_here` (bare atom) — holds on a STRICT non-empty
-///   subset (the states where the consumer is in state 2).
-/// - `consumer_busy_reachable` — reachability holds (state 2 is reachable).
-/// - `consumer_state5_unreachable` — reachability of an absent value is
-///   empty.
-const MANIFEST: &str = r#"
+/// The example project with the option off. The consumer's state is 0, 1 or 2; in the flattened
+/// model it is `u_consumer_state`, where the composition calls it `u_consumer__state`.
+const FLATTENED_EXAMPLE: &str = r#"
 [project]
-name = "MMSys"
+name = "SvMultiModuleFlattened"
 
 [[sources]]
 id = "system"
 adapter = "sv-yosys"
 files = [
-    "multi_producer_consumer_top.sv",
-    "multi_producer.sv",
-    "multi_consumer.sv",
-    "bounded_buffer.sv",
+    "producer_consumer_system_top.sv",
+    "producer.sv",
+    "consumer.sv",
 ]
 
 [sources.options]
-multi_module = true
-top = "producer_consumer_top"
+multi_module = false
+top = "producer_consumer_system_top"
 
 [alphabet]
 strategy = "direct"
@@ -58,82 +90,56 @@ strategy = "direct"
 [composition]
 semantics = "synchronous"
 members = ["system"]
-name = "MMSystem"
+name = "ProducerConsumerSystem"
 
 [[properties]]
-name = "consumer_state2_here"
-formula = "u_consumer__state == 2"
+name = "consumer_busy_here"
+formula = "u_consumer_state == 1"
 over = "Circuit"
 
 [[properties]]
 name = "consumer_busy_reachable"
-formula = "mu X. ((u_consumer__state == 2) || (<> X))"
+formula = "mu X. ((u_consumer_state == 1) || (<> X))"
 over = "Circuit"
 
 [[properties]]
-name = "consumer_state5_unreachable"
-formula = "mu X. ((u_consumer__state == 5) || (<> X))"
+name = "consumer_state3_reachable"
+formula = "mu X. ((u_consumer_state == 3) || (<> X))"
 over = "Circuit"
 "#;
 
+/// The control: with `multi_module = false` the example project is lifted flattened and its
+/// properties get verdicts. The three together show the atom reads the consumer's state and is
+/// not a constant: it holds at some states and not at others, a value the consumer takes is
+/// reachable, and a value it never takes is not.
 #[test]
-fn sv_yosys_multi_module_verify_resolves_qualified_atoms() {
-    if !yosys_available() {
-        eprintln!("skip: yosys not installed");
+fn x1249_the_flattened_lift_of_the_example_gives_its_verdicts() {
+    if !crate::support::slang_lift_available() {
+        eprintln!("skip: no yosys that reads SystemVerilog");
         return;
     }
-    let dir = examples_sv_dir();
-    // Skip if the fixtures are not present (some checkouts trim examples).
-    if !dir.join("multi_producer_consumer_top.sv").exists() {
-        eprintln!("skip: multi-module fixtures not found at {}", dir.display());
-        return;
-    }
-
-    let config = VerifyConfig::from_toml(MANIFEST).expect("parse verify manifest");
-    let report = verify_project(&config, &dir).expect("verify_project");
-
+    let config = VerifyConfig::from_toml(FLATTENED_EXAMPLE).expect("the manifest parses");
+    let report = verify_project(&config, &example_dir()).expect("the flattened lift runs");
     let verdict = |name: &str| {
         report
             .property_verdicts
             .iter()
             .find(|v| v.name == name)
-            .unwrap_or_else(|| panic!("missing verdict for '{name}'"))
+            .unwrap_or_else(|| panic!("no verdict for `{name}`"))
     };
-
-    // Bare atom — binds to a STRICT non-empty subset of states (those where
-    // the consumer is in state 2). This is the direct proof the qualified
-    // numeric atom resolves per-state through the composed pipeline: an
-    // empty-bitset fallthrough would give 0, an all-true fallthrough would
-    // give total_states.
-    let here = verdict("consumer_state2_here");
+    let here = verdict("consumer_busy_here");
     assert!(
         here.satisfying_states > 0 && here.satisfying_states < here.total_states,
-        "u_consumer__state == 2 binds to a strict non-empty subset; got {}/{}",
+        "the atom holds at some states and not at all: {}/{}",
         here.satisfying_states,
         here.total_states
     );
-
-    // Reachability holds (state 2 is reachable from the initial state).
-    let reachable = verdict("consumer_busy_reachable");
     assert!(
-        reachable.satisfied(),
-        "u_consumer__state == 2 is reachable; satisfying {}/{} states, initial {:?}",
-        reachable.satisfying_states,
-        reachable.total_states,
-        reachable.initial_satisfying
+        verdict("consumer_busy_reachable").satisfied(),
+        "the consumer gets to state 1"
     );
-
-    // Reachability of an absent value is empty — the contrast with the
-    // `== 2` cases confirms the bind is value-sensitive, not a constant.
-    let unreachable = verdict("consumer_state5_unreachable");
     assert!(
-        !unreachable.satisfied(),
-        "u_consumer__state == 5 never holds (value unreachable); satisfying {}/{} states",
-        unreachable.satisfying_states,
-        unreachable.total_states
-    );
-    assert_eq!(
-        unreachable.satisfying_states, 0,
-        "no state has u_consumer__state == 5"
+        !verdict("consumer_state3_reachable").satisfied(),
+        "the consumer has no state 3"
     );
 }

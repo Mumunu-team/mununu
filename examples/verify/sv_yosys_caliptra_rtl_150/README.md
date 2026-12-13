@@ -90,7 +90,7 @@ criterion is **not yet achieved**. The trade-off measured:
 | Yosys `setundef` pass | State bits | Predicate-image finds `boot_fsm_ns ∈` | Verdict |
 |---|---|---|---|
 | `-zero` (default) | 19 → 4 096 states | **{0, 1, 2, 3, 4} only** | 1/1 initial satisfies — CWE-1245 silently masked |
-| `-anyseq` (opt-in via `MUNUNU_YOSYS_SETUNDEF_ANYSEQ=1`) | **56 — over MAX_STATE_BITS=20 cap** | **{0, 1, 2, 3, 4, 5, 6, 7}** (bug encodings surface) | Cannot translate (bit-blaster refuses) |
+| `-anyseq` (then an opt-in, `MUNUNU_YOSYS_SETUNDEF_ANYSEQ=1`; the lift's only reading since 0.5.12, mununu#1216, and the variable is gone) | **56 — over MAX_STATE_BITS=20 cap** | **{0, 1, 2, 3, 4, 5, 6, 7}** (bug encodings surface) | Cannot translate (bit-blaster refuses) |
 
 So the algorithm works in isolation (Step 4.4's `mununu btor2 discover`
 on the `-anyseq`-emitted BTOR2 surfaces the violating encodings), but

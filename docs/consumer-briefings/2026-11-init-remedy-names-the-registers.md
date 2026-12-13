@@ -1,6 +1,8 @@
 # Consumer briefing: the init-less-register abstentions name the registers and a remedy the verb has (2026-11)
 
-> Source of truth: [`BottomReason::UnestablishedInitialState`](../../crates/mununu-core/src/adapter/slang/verify_auto.rs) and [`BottomReason::UnestablishedInitialCubes`](../../crates/mununu-core/src/adapter/slang/verify_auto.rs) (`one_line`) — surface: CLI+API — the `bottom_reason.detail` of `mununu sv verify-auto` / `POST /api/v1/sv/verify-auto` for the kinds `unestablished-initial-state` and `unestablished-initial-cubes`
+> Source of truth: [`BottomReason::UnestablishedInitialCubes`](../../crates/mununu-core/src/adapter/slang/verify_auto.rs) (`one_line`) — surface: CLI+API — the `bottom_reason.detail` of `mununu sv verify-auto` / `POST /api/v1/sv/verify-auto` for the kinds `unestablished-initial-state` and `unestablished-initial-cubes`
+
+> Superseded in part (2026-12): the kind `unestablished-initial-state` is no longer produced; see [the free-start-values briefing](2026-12-free-start-values-reported-not-withheld.md).
 
 **Audience:** anyone who reads the text of a withheld or undecided row over a register with no established cycle-0 value.
 

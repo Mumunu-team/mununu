@@ -23,10 +23,20 @@
 //!   input. The clock-step fallback `step` is kept verbatim — modules with
 //!   no free inputs all step together on the clock.
 //!
+//! - The **top shell** (mununu#1249): the top module's own logic — a gate, a
+//!   register or a constant between the ports of the top and the ports of its
+//!   instances — is one more component, the top lifted with its instances
+//!   everted ([`super::build_top_shell_script`]). An instance input the top's
+//!   own logic feeds meets the shell on a net named after the everted port
+//!   (`u_b__d`, [`super::everted_port_name`]): the instance reads it, the shell
+//!   drives it. The shell's own labels and signals keep the top's names
+//!   ([`ComponentNaming::Top`]), as the flattened lift names them.
+//!
 //! Modality (may/must), structured valuations, and 3-valued predicates are
 //! preserved (the composed property reads them).
 
-use super::YosysOptions;
+use super::{ConnectedLift, TOP_SHELL_COMPONENT, YosysOptions, everted_port_name};
+use crate::adapter::btor2::bit_blast::{COMB_SPLIT_TRUNCATED, SURFACED_OUTPUT_ONE_BIT};
 use crate::adapter::{AdapterError, AdapterErrorKind, AdapterOptions};
 use crate::clts::{Clts, CltsResult, DefaultLabelIdx, DefaultStateIdx, LabelId, StateId};
 use crate::composition::{CompositionOptions, CompositionSemantics, compose};
@@ -55,6 +65,41 @@ pub fn prepare_instance_for_composition(
     reader_ports: &HashMap<String, String>,
     driver_ports: &HashMap<String, String>,
     instance: &str,
+) -> CltsResult<Clts<DefaultStateIdx, DefaultLabelIdx>> {
+    prepare_component_for_composition(
+        clts,
+        reader_ports,
+        driver_ports,
+        ComponentNaming::Instance(instance),
+    )
+}
+
+/// How a component's own names — its free labels, its signals' valuations and predicates — are
+/// told apart in the product (mununu#1249).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComponentNaming<'a> {
+    /// An instance: `<instance>__` before each, so two instances of one module do not collide.
+    Instance(&'a str),
+    /// The top shell: the top's own names stay as they are, the way the flattened lift of the
+    /// same design names them (`o`, not `top__o`).
+    Top,
+}
+
+impl ComponentNaming<'_> {
+    fn qualify(self, name: &str) -> String {
+        match self {
+            ComponentNaming::Instance(instance) => format!("{instance}__{name}"),
+            ComponentNaming::Top => name.to_string(),
+        }
+    }
+}
+
+/// [`prepare_instance_for_composition`] for any component — an instance, or the top shell.
+pub fn prepare_component_for_composition(
+    clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+    reader_ports: &HashMap<String, String>,
+    driver_ports: &HashMap<String, String>,
+    naming: ComponentNaming<'_>,
 ) -> CltsResult<Clts<DefaultStateIdx, DefaultLabelIdx>> {
     let mut builder = Clts::builder();
 
@@ -101,7 +146,7 @@ pub fn prepare_instance_for_composition(
                 };
                 let renamed: Vec<String> = payload
                     .iter()
-                    .map(|sym| rewrite_label_symbol(sym, reader_ports, instance))
+                    .map(|sym| rewrite_label_symbol(sym, reader_ports, naming))
                     .collect();
                 let new_label_id = builder
                     .labels()
@@ -146,17 +191,33 @@ pub fn prepare_instance_for_composition(
     //    can then reference the shared net directly (`valid == 1`) without
     //    knowing which instance drives it. Precision-only: it adds a queryable
     //    predicate, never changes the transition structure or a verdict.
+    //
+    //    mununu#1249 — the top shell (`ComponentNaming::Top`) keeps its names bare, and its
+    //    everted ports are named exactly as the instances' signals are qualified (`u_a__q`): the
+    //    shell's copy of an instance output it reads is that output as read a step ago, and its
+    //    copy of an instance input it drives is the instance's `u_b__d` under another meaning.
+    //    Either would collide with the instance's own valuation in the product (the merge takes
+    //    the left side, and the shell is composed first), so the shell carries none of them:
+    //    the instance owns its ports' values. The shell keeps the top's own signals and inputs.
+    let owned_by_an_instance = |key: &str| {
+        naming == ComponentNaming::Top
+            && (reader_ports.get(key).is_some_and(|net| net != key)
+                || driver_ports.contains_key(key))
+    };
     for state in clts.states() {
         if let (Some(&new_id), Some(valuation)) =
             (state_mapping.get(&state), clts.state_valuation(state))
         {
             let mut qualified: std::collections::BTreeMap<String, String> = valuation
                 .iter()
-                .map(|(k, v)| (format!("{instance}__{k}"), normalize_signal_value(v)))
+                .filter(|(k, _)| !owned_by_an_instance(k))
+                .map(|(k, v)| (naming.qualify(k), normalize_signal_value(v)))
                 .collect();
-            for (port, net) in driver_ports {
-                if let Some(v) = valuation.get(port) {
-                    qualified.insert(net.clone(), normalize_signal_value(v));
+            if naming != ComponentNaming::Top {
+                for (port, net) in driver_ports {
+                    if let Some(v) = valuation.get(port) {
+                        qualified.insert(net.clone(), normalize_signal_value(v));
+                    }
                 }
             }
             builder.with_valuation_for_state(new_id, qualified);
@@ -171,21 +232,24 @@ pub fn prepare_instance_for_composition(
         })
         .collect::<Vec<_>>()
     {
+        if owned_by_an_instance(&predicate) {
+            continue;
+        }
         if let Some(&new_id) = state_mapping.get(&state) {
-            builder.with_3valued_predicate(new_id, format!("{instance}__{predicate}"), verdict);
+            builder.with_3valued_predicate(new_id, naming.qualify(&predicate), verdict);
         }
     }
 
     builder.build()
 }
 
-/// Rewrite one label symbol for [`prepare_instance_for_composition`]:
+/// Rewrite one label symbol for [`prepare_component_for_composition`]:
 /// a reader port's `<port>_<v>` → `<net>_<v>`; the `step` clock label is
-/// kept; anything else is instance-namespaced.
+/// kept; anything else is the component's own ([`ComponentNaming::qualify`]).
 fn rewrite_label_symbol(
     symbol: &str,
     reader_ports: &HashMap<String, String>,
-    instance: &str,
+    naming: ComponentNaming<'_>,
 ) -> String {
     if symbol == STEP_LABEL {
         return STEP_LABEL.to_string();
@@ -193,7 +257,7 @@ fn rewrite_label_symbol(
     if let Some(net_symbol) = relabel_reader_symbol(symbol, reader_ports) {
         return net_symbol;
     }
-    format!("{instance}__{symbol}")
+    naming.qualify(symbol)
 }
 
 /// If `symbol` is `<port>_<suffix>` for some reader `port` (longest match
@@ -264,6 +328,12 @@ pub struct MultiModuleComposition {
     pub composed: Clts<DefaultStateIdx, DefaultLabelIdx>,
     /// Instance names folded into the product, in fold order.
     pub instances: Vec<String>,
+    /// Whether the top module's own logic is in the product, as the top shell (mununu#1249).
+    pub top_shell: bool,
+    /// What the composition did with the top's netlist, for the report: which instance inputs
+    /// the top's own logic drives, which read the design's inputs or another instance directly,
+    /// and any instance left out.
+    pub notes: Vec<String>,
 }
 
 /// R-MM-4d — Compose a multi-module SystemVerilog design into one KMTS.
@@ -271,8 +341,10 @@ pub struct MultiModuleComposition {
 /// Pipeline: yosys per-module BTOR2 with net-driving outputs surfaced +
 /// top-netlist connectivity + port directions
 /// ([`super::translate_sv_per_module_with_connectivity`]) → realise each
-/// module *type*'s CTXDSL into a `Clts` (inline valuations carry the
-/// surfaced output values) → rewrite each *instance* for composition
+/// per-module model's CTXDSL into a `Clts` (inline valuations carry the
+/// surfaced output values; mununu#1248 — a model is the elaboration of the
+/// instances it lists, so two instances of one type that differ are two
+/// models) → rewrite each *instance* for composition
 /// ([`prepare_instance_for_composition`], classifying each connected port as
 /// a reader input or driver output by direction) → synchronously
 /// fold-compose the instances ([`crate::composition::compose`]). The result
@@ -285,8 +357,14 @@ pub fn compose_sv_multi_module(
     options: &AdapterOptions,
     yopts: &YosysOptions,
 ) -> Result<MultiModuleComposition, AdapterError> {
-    let (outputs, connectivity, directions) =
-        super::translate_sv_per_module_with_connectivity(content, options, yopts)?;
+    let ConnectedLift {
+        outputs,
+        connectivity,
+        directions,
+        top_connections,
+        shell,
+        constrained,
+    } = super::translate_sv_per_module_with_connectivity(content, options, yopts)?;
     if connectivity.is_empty() {
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
@@ -296,10 +374,16 @@ pub fn compose_sv_multi_module(
             location: None,
         });
     }
+    let mut notes: Vec<String> = Vec::new();
 
-    // Realise each module type's CTXDSL into a Clts once (cache by type).
-    let mut clts_by_type: HashMap<String, Clts<DefaultStateIdx, DefaultLabelIdx>> = HashMap::new();
+    // Realise each per-module model's CTXDSL into a Clts once, and find it by the module of
+    // every instance it is the elaboration of (mununu#1248: an instance names its own module,
+    // not its type, so an instance is never given the model of a differently elaborated one).
+    let mut realised: Vec<Clts<DefaultStateIdx, DefaultLabelIdx>> =
+        Vec::with_capacity(outputs.len());
+    let mut model_of_instance_module: HashMap<&str, usize> = HashMap::new();
     for out in &outputs {
+        carry_component_warnings(&out.module_name, &out.output.warnings, &mut notes)?;
         let clts = realize_module_clts(&out.output.ctxdsl).map_err(|e| AdapterError {
             kind: AdapterErrorKind::ParseError,
             message: format!(
@@ -308,14 +392,91 @@ pub fn compose_sv_multi_module(
             ),
             location: None,
         })?;
-        clts_by_type.insert(out.module_name.clone(), clts);
+        for instance_module in &out.instance_modules {
+            model_of_instance_module.insert(instance_module.as_str(), realised.len());
+        }
+        realised.push(clts);
+    }
+
+    // mununu#1249 — the instance inputs the top's own logic feeds: each meets the shell on the
+    // net its everted port names, whatever the top's netlist calls it (a register's named net,
+    // an unnamed cell output, a constant).
+    let mut driven_net: HashMap<(&str, &str), String> = HashMap::new();
+    for (instance, port) in &top_connections.driven_by_top {
+        driven_net.insert(
+            (instance.as_str(), port.as_str()),
+            everted_port_name(instance, port),
+        );
+    }
+
+    let mut prepared: Vec<(String, Clts<DefaultStateIdx, DefaultLabelIdx>)> = Vec::new();
+
+    // The top shell first: the top's own logic, when it has any.
+    let top_shell = match shell {
+        Some(shell) => {
+            carry_component_warnings(TOP_SHELL_COMPONENT, &shell.warnings, &mut notes)?;
+            let shell_clts = realize_module_clts(&shell.ctxdsl).map_err(|e| AdapterError {
+                kind: AdapterErrorKind::ParseError,
+                message: format!("adapter/yosys multi-module: realising the top shell failed: {e}"),
+                location: None,
+            })?;
+            // Readers: the top's own inputs keep their names (they meet the instances that read
+            // them directly), and each everted instance output reads the net that instance drives.
+            let mut readers: HashMap<String, String> = HashMap::new();
+            for (port, net) in &top_connections.top_inputs {
+                readers.insert(port.clone(), net.clone());
+            }
+            for (instance, port, net) in &top_connections.instance_outputs {
+                readers.insert(everted_port_name(instance, port), net.clone());
+            }
+            // Drivers: the everted inputs of the instances the top's logic feeds, surfaced by the
+            // shell's lift under the same names.
+            let drivers: HashMap<String, String> = driven_net
+                .values()
+                .map(|net| (net.clone(), net.clone()))
+                .collect();
+            let prepared_shell = prepare_component_for_composition(
+                &shell_clts,
+                &readers,
+                &drivers,
+                ComponentNaming::Top,
+            )
+            .map_err(|e| AdapterError {
+                kind: AdapterErrorKind::ParseError,
+                message: format!("adapter/yosys multi-module: preparing the top shell failed: {e}"),
+                location: None,
+            })?;
+            prepared.push((TOP_SHELL_COMPONENT.to_string(), prepared_shell));
+            true
+        }
+        None => false,
+    };
+    notes.push(top_logic_note(&top_connections, top_shell));
+    if let Some(note) = direct_reads_note(&top_connections) {
+        notes.push(note);
     }
 
     // Rewrite each instance for composition (relabel readers + driver labels).
-    let mut prepared: Vec<(String, Clts<DefaultStateIdx, DefaultLabelIdx>)> = Vec::new();
+    let mut instances: Vec<String> = Vec::new();
     for inst in &connectivity {
-        let Some(base) = clts_by_type.get(&inst.module_type) else {
-            continue; // type not lifted (black-box / unsupported) — skip
+        let Some(base) = model_of_instance_module
+            .get(inst.module_type.as_str())
+            .map(|&model| &realised[model])
+        else {
+            // SOUNDNESS: an instance with no model (a module the lift did not take) is left out
+            // of the product, so its outputs are free wherever a lifted instance reads them: an
+            // OVER-approximation, sound for a HOLDS of a universal property and for nothing
+            // else. The per-module lift refuses a module with no body before this point
+            // (mununu#1215); should another reason leave an instance without a model, the
+            // report says which (mununu#1249).
+            notes.push(format!(
+                "multi-module: instance `{}` (module `{}`) has no model and is left out of the \
+                 composition: its outputs are free values where an instance reads them, so the \
+                 model has more behaviour than the design (a HOLDS of a safety property \
+                 transfers; nothing else does)",
+                inst.instance, inst.module_type
+            ));
+            continue;
         };
         let dirs = directions.get(&inst.module_type);
         let mut readers: HashMap<String, String> = HashMap::new();
@@ -331,6 +492,12 @@ pub fn compose_sv_multi_module(
                 }
             }
         }
+        // mununu#1249 — an input the top's own logic feeds reads the shell's net, named or not.
+        for ((instance, port), net) in &driven_net {
+            if *instance == inst.instance {
+                readers.insert((*port).to_string(), net.clone());
+            }
+        }
         let inst_clts = prepare_instance_for_composition(base, &readers, &drivers, &inst.instance)
             .map_err(|e| AdapterError {
                 kind: AdapterErrorKind::ParseError,
@@ -341,8 +508,9 @@ pub fn compose_sv_multi_module(
                 location: None,
             })?;
         prepared.push((inst.instance.clone(), inst_clts));
+        instances.push(inst.instance.clone());
     }
-    if prepared.is_empty() {
+    if instances.is_empty() {
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
             message: "adapter/yosys multi-module: no liftable instances to compose".into(),
@@ -350,25 +518,287 @@ pub fn compose_sv_multi_module(
         });
     }
 
-    // Synchronous fold-compose: each clock step advances every instance;
+    // Synchronous fold-compose: each clock step advances every component;
     // shared nets rendezvous on `<net>_<v>`, free inputs ride in the union.
     let comp_opts = CompositionOptions::new(CompositionSemantics::Synchronous);
     let mut iter = prepared.into_iter();
-    let (first, mut acc) = iter.next().expect("prepared is non-empty");
-    let mut instances = vec![first];
+    let (_, mut acc) = iter.next().expect("prepared is non-empty");
     for (name, next) in iter {
         acc = compose(&acc, &next, &comp_opts).map_err(|e| AdapterError {
             kind: AdapterErrorKind::ParseError,
             message: format!("adapter/yosys multi-module: composing '{name}' failed: {e}"),
             location: None,
         })?;
-        instances.push(name);
+    }
+
+    // mununu#1249 — a component with a combinational driven output (the shell's `u_b__d`, an
+    // instance's `assign q = …`) is split into one variant per value, each initial variant
+    // marked initial and each step fanning out to every variant of its target; the variant a
+    // step really reaches is the one whose inputs the partners offer on the next step. In the
+    // product the other variants have no step: a dead initial variant fails every property
+    // that needs a step from the start, a dead reachable one holds every `nu` vacuously.
+    let (composed, removed) = prune_dead_states(&acc).map_err(|e| AdapterError {
+        kind: AdapterErrorKind::ParseError,
+        message: format!("adapter/yosys multi-module: pruning the composed model failed: {e}"),
+        location: None,
+    })?;
+    let mut not_enabled = constrained;
+    not_enabled.extend(narrowed_inputs(options));
+    if let Some(note) = dead_states_removed(removed, &not_enabled)? {
+        notes.push(note);
     }
 
     Ok(MultiModuleComposition {
-        composed: acc,
+        composed,
         instances,
+        top_shell,
+        notes,
     })
+}
+
+/// The product without its dead states: a state with no step, and then a state whose every step
+/// leads to one, removed to the fixpoint; a dead initial state is no longer initial. The labels,
+/// variables, valuations and predicates of what remains are copied unchanged.
+///
+/// SOUNDNESS: exact for the components the per-module lift composes. Each is input-enabled (a
+/// BTOR2 model has a next state for every input at every state), so a product state with no
+/// step is never a step the design cannot take; it is a split variant of a combinational output
+/// whose value no partner's output allows at that step ([`COMB_SPLIT_CAP`] in `bit_blast.rs`),
+/// and its consistent sibling is reached by the same transition. Removing it removes no run of
+/// the design and no reachable state of it. A component that is not input-enabled would have a
+/// deadlock hidden here; none of the lift's components is.
+pub fn prune_dead_states(
+    clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+) -> CltsResult<(Clts<DefaultStateIdx, DefaultLabelIdx>, usize)> {
+    // Alive = has a step to an alive state; iterate from "every state with a step" down.
+    let mut alive: std::collections::HashSet<StateId<DefaultStateIdx>> = clts
+        .states()
+        .filter(|&s| !clts.outgoing(s).is_empty())
+        .collect();
+    loop {
+        let dying: Vec<StateId<DefaultStateIdx>> = alive
+            .iter()
+            .copied()
+            .filter(|&s| !clts.outgoing(s).iter().any(|t| alive.contains(&t.target())))
+            .collect();
+        if dying.is_empty() {
+            break;
+        }
+        for s in dying {
+            alive.remove(&s);
+        }
+    }
+    let total = clts.states().count();
+    if alive.len() == total {
+        return Ok((clts.clone(), 0));
+    }
+    let removed = total - alive.len();
+
+    let mut builder = Clts::builder();
+    let mut mapping: HashMap<StateId<DefaultStateIdx>, StateId<DefaultStateIdx>> = HashMap::new();
+    for state in clts.states().filter(|s| alive.contains(s)) {
+        let name = clts.state_name(state).unwrap_or("state").to_owned();
+        if let Some(new_id) = builder.state_with_name(name) {
+            if clts.initial_states().contains(&state) {
+                builder.initial_state_id(new_id);
+            }
+            let vars = clts.state_variables(state);
+            if !vars.is_empty() {
+                builder.with_variables_for_state(new_id, vars.iter().map(|s| s.as_str()));
+            }
+            if let Some(valuation) = clts.state_valuation(state) {
+                builder.with_valuation_for_state(new_id, valuation.clone());
+            }
+            for (predicate, verdict) in clts.state_3valued_predicate_entries(state) {
+                builder.with_3valued_predicate(new_id, predicate.to_string(), verdict);
+            }
+            mapping.insert(state, new_id);
+        }
+    }
+    for (&old, &source) in &mapping {
+        for transition in clts.outgoing(old) {
+            let Some(&target) = mapping.get(&transition.target()) else {
+                continue;
+            };
+            let mut labels: SmallVec<[LabelId<DefaultLabelIdx>; 4]> = SmallVec::new();
+            for &label_id in transition.labels() {
+                let Some(payload) = clts.label_payload(label_id) else {
+                    continue;
+                };
+                let id = builder
+                    .labels()
+                    .intern(payload.iter().map(|s| s.as_str()))?;
+                if let Some(ctrl) = clts.label_controllability(label_id) {
+                    builder.set_label_controllability(id, ctrl);
+                }
+                labels.push(id);
+            }
+            builder.transition_ids_with_modality(
+                source,
+                &labels,
+                target,
+                transition.modality().clone(),
+            );
+        }
+    }
+    Ok((builder.build()?, removed))
+}
+
+/// mununu#1249 — a component's own warnings reach the report as notes naming the component; two
+/// of them are refusals here, because the composition cannot carry what they describe: a
+/// surfaced port wider than one bit, split on zero / non-zero ([`SURFACED_OUTPUT_ONE_BIT`]), whose
+/// driver labels would carry one bit of the port, and a split cut at [`COMB_SPLIT_TRUNCATED`],
+/// which leaves a driven port free (the defect of the issue, again). Both are a limit of the
+/// technique with the flattened lift as the fix.
+fn carry_component_warnings(
+    component: &str,
+    warnings: &[crate::adapter::AdapterWarning],
+    notes: &mut Vec<String>,
+) -> Result<(), AdapterError> {
+    for warning in warnings {
+        if warning.message.contains(SURFACED_OUTPUT_ONE_BIT)
+            || warning.message.contains(COMB_SPLIT_TRUNCATED)
+        {
+            return Err(AdapterError {
+                kind: AdapterErrorKind::UnsupportedConstruct,
+                message: crate::adapter::owner::technique_limit(
+                    &format!(
+                        "adapter/yosys multi-module: the composition cannot carry `{component}` \
+                         as lifted: {}",
+                        warning.message
+                    ),
+                    "`multi_module = false` on the source lifts the design flattened, as one \
+                     module, which carries every port at its width",
+                ),
+                location: None,
+            });
+        }
+        notes.push(format!("multi-module: `{component}`: {}", warning.message));
+    }
+    Ok(())
+}
+
+/// mununu#1249 — the second way a component stops being input-enabled: the source's sidecar
+/// narrows an input's domain (`inputs[]`: `Ignored` pins it, `Boolean` and `EnumValues` list its
+/// values), and every instance is lifted with the source's options, so a partner that offers a
+/// value outside the domain finds no step. One entry naming the inputs, or none.
+fn narrowed_inputs(options: &AdapterOptions) -> Vec<String> {
+    use crate::adapter::systemverilog::annotation::SvAnnotation;
+    let Some(json) = &options.sidecar_json else {
+        return Vec::new();
+    };
+    let Ok(annotation) = serde_json::from_str::<SvAnnotation>(json) else {
+        return Vec::new(); // the lift reports a sidecar it cannot read
+    };
+    let names: Vec<String> = annotation
+        .inputs
+        .iter()
+        .map(|input| format!("`{}`", input.name))
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "the sidecar's `inputs[]` entries {} (a narrowed input domain)",
+        names.join(", ")
+    )]
+}
+
+/// mununu#1249 — what the removal of `removed` dead product states means: nothing when none was
+/// removed; a note with the count when every component is input-enabled; a refusal when one is
+/// not (`not_enabled`: a `constraint` line, a sidecar's narrowed input), because a state an
+/// assumption or an input domain leaves without a step cannot be told from a variant no partner
+/// offers, and removing it would hide a state the design reaches (a limit of the technique; the
+/// flattened lift carries assumptions and domains alike).
+fn dead_states_removed(
+    removed: usize,
+    not_enabled: &[String],
+) -> Result<Option<String>, AdapterError> {
+    if removed == 0 {
+        return Ok(None);
+    }
+    if !not_enabled.is_empty() {
+        return Err(AdapterError {
+            kind: AdapterErrorKind::UnsupportedConstruct,
+            message: crate::adapter::owner::technique_limit(
+                &format!(
+                    "adapter/yosys multi-module: {removed} state(s) of the composed model have \
+                     no step, and a component is not input-enabled — {}: a state an assumption \
+                     or an input domain leaves without a step cannot be told from a value a \
+                     combinational port between components cannot take, so the composition \
+                     cannot carry both",
+                    not_enabled.join("; ")
+                ),
+                "`multi_module = false` on the source lifts the design flattened, as one module, \
+                 with its assumptions and input domains",
+            ),
+            location: None,
+        });
+    }
+    Ok(Some(format!(
+        "multi-module: {removed} state(s) of the composed model with no step were removed: \
+         values a combinational port between components cannot take at that step"
+    )))
+}
+
+/// `instance.port` for a report.
+fn instance_port(instance: &str, port: &str) -> String {
+    format!("{instance}.{port}")
+}
+
+/// mununu#1249 — the note that says what the model holds of the top module itself.
+fn top_logic_note(top: &super::TopConnections, top_shell: bool) -> String {
+    if !top_shell {
+        return "multi-module: the top module holds only instances and the wires between them; \
+                the model is their composition"
+            .to_string();
+    }
+    let driven: Vec<String> = top
+        .driven_by_top
+        .iter()
+        .map(|(instance, port)| instance_port(instance, port))
+        .collect();
+    if driven.is_empty() {
+        "multi-module: the top module's own logic is in the model as a component of its own; it \
+         feeds no instance input"
+            .to_string()
+    } else {
+        format!(
+            "multi-module: the top module's own logic is in the model as a component of its own; \
+             it drives {}",
+            driven.join(", ")
+        )
+    }
+}
+
+/// mununu#1249 — the note that says which instance inputs read the design's inputs or another
+/// instance directly, without the top's logic between; `None` when there is none to name.
+fn direct_reads_note(top: &super::TopConnections) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if !top.from_top_input.is_empty() {
+        let reads: Vec<String> = top
+            .from_top_input
+            .iter()
+            .map(|(instance, port, net)| format!("{} ({net})", instance_port(instance, port)))
+            .collect();
+        parts.push(format!("from the design's inputs: {}", reads.join(", ")));
+    }
+    if !top.from_instance_output.is_empty() {
+        let reads: Vec<String> = top
+            .from_instance_output
+            .iter()
+            .map(|(instance, port, net)| format!("{} ({net})", instance_port(instance, port)))
+            .collect();
+        parts.push(format!("from another instance: {}", reads.join(", ")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "multi-module: instance inputs read directly — {}",
+            parts.join("; ")
+        ))
+    }
 }
 
 /// Realise one per-module CTXDSL (with inline valuations) into its `Clts`.
@@ -892,5 +1322,311 @@ mod tests {
             has_qualified,
             "instance-qualified valuations survive the round-trip"
         );
+    }
+
+    /// mununu#1249 — a shell for the test: two states, `o = 0` driving `u_b__d = F` and
+    /// `o = 1` driving `u_b__d = T`; `go` takes it from the first to the second; it reads `u_a`'s
+    /// output as the everted input `u_a__q`.
+    fn shell() -> Clts<DefaultStateIdx, DefaultLabelIdx> {
+        let mut b = Clts::builder();
+        let s0 = b.state_with_name("s0".into()).unwrap();
+        let s1 = b.state_with_name("s1".into()).unwrap();
+        b.initial_state_id(s0);
+        let go0 = b.labels().intern(["go_0"]).unwrap();
+        let go1 = b.labels().intern(["go_1"]).unwrap();
+        let a1 = b.labels().intern(["u_a__q_1"]).unwrap();
+        b.transition_ids(s0, &[go0, a1], s0);
+        b.transition_ids(s0, &[go1, a1], s1);
+        b.transition_ids(s1, &[go0, a1], s1);
+        b.transition_ids(s1, &[go1, a1], s1);
+        // The shell's valuation as the lift gives it: its register, its driven output, and
+        // its inputs in the state (the top's `go`, the everted `u_a__q`).
+        let val = |o: &str, d: &str| {
+            std::collections::BTreeMap::from([
+                ("o".to_string(), o.to_string()),
+                ("u_b__d".to_string(), d.to_string()),
+                ("go".to_string(), "0".to_string()),
+                ("u_a__q".to_string(), "1".to_string()),
+            ])
+        };
+        b.with_valuation_for_state(s0, val("0", "F"));
+        b.with_valuation_for_state(s1, val("1", "T"));
+        b.build().unwrap()
+    }
+
+    /// The shell's reader and driver maps for [`shell`].
+    fn shell_maps() -> (HashMap<String, String>, HashMap<String, String>) {
+        let readers = HashMap::from([
+            ("go".to_string(), "go".to_string()),
+            ("u_a__q".to_string(), "a".to_string()),
+        ]);
+        let drivers = HashMap::from([("u_b__d".to_string(), "u_b__d".to_string())]);
+        (readers, drivers)
+    }
+
+    /// mununu#1249 — the shell's own names stay bare (no `top__`), its read of an instance output
+    /// becomes the net's label, the top's input keeps its name, and each state's driven output
+    /// is a label on every step out of it. The shell's valuation keeps the top's own signals
+    /// (`o`, `go`) and drops its copies of the instances' ports (`u_a__q`, `u_b__d`): those are
+    /// the instances' own valuations in the product, and a copy a step behind would take their
+    /// place in the merge.
+    #[test]
+    fn x1249_the_top_shell_keeps_the_top_s_names_and_drives_the_everted_ports() {
+        let (readers, drivers) = shell_maps();
+        let out =
+            prepare_component_for_composition(&shell(), &readers, &drivers, ComponentNaming::Top)
+                .unwrap();
+        let alpha = alphabet(&out);
+        for label in ["go_0", "go_1", "a_1", "u_b__d_0", "u_b__d_1"] {
+            assert!(alpha.contains(&label.to_string()), "{label} in {alpha:?}");
+        }
+        assert!(
+            alpha
+                .iter()
+                .all(|l| !l.contains("top__") && !l.starts_with("u_a__q")),
+            "{alpha:?}"
+        );
+        let s0 = out.states().next().unwrap();
+        let valuation = out.state_valuation(s0).expect("a valuation");
+        assert_eq!(
+            valuation.get("o").map(String::as_str),
+            Some("0"),
+            "{valuation:?}"
+        );
+        assert_eq!(
+            valuation.get("go").map(String::as_str),
+            Some("0"),
+            "the top's input, kept: {valuation:?}"
+        );
+        assert_eq!(
+            valuation.keys().collect::<Vec<_>>(),
+            ["go", "o"],
+            "no copy of an instance's port, nothing under `top__`: {valuation:?}"
+        );
+        // The same component as an instance carries the prefix.
+        let as_instance =
+            prepare_instance_for_composition(&shell(), &readers, &drivers, "u_t").unwrap();
+        let s0 = as_instance.states().next().unwrap();
+        assert!(
+            as_instance
+                .state_valuation(s0)
+                .unwrap()
+                .contains_key("u_t__o")
+        );
+    }
+
+    /// mununu#1249 — a product state with no step is a split variant no partner offers: it is
+    /// removed, with the states whose every step leads to one, and an initial one stops being
+    /// initial; the live states keep their labels, valuations and predicates.
+    #[test]
+    fn x1249_a_dead_variant_of_the_product_is_removed_with_what_only_leads_to_it() {
+        let mut b = Clts::builder();
+        let live0 = b.state_with_name("live0".into()).unwrap();
+        let dead_init = b.state_with_name("dead_init".into()).unwrap();
+        let live1 = b.state_with_name("live1".into()).unwrap();
+        let only_to_dead = b.state_with_name("only_to_dead".into()).unwrap();
+        let dead = b.state_with_name("dead".into()).unwrap();
+        b.initial_state_id(live0);
+        b.initial_state_id(dead_init);
+        let x = b.labels().intern(["x_1"]).unwrap();
+        b.set_label_controllability(x, LabelControllability::Uncontrollable);
+        let y = b.labels().intern(["y_0"]).unwrap();
+        b.transition_ids(live0, &[x], live1);
+        b.transition_ids(live0, &[x], dead);
+        b.transition_ids(live0, &[y], only_to_dead);
+        b.transition_ids(live1, &[x, y], live0);
+        b.transition_ids(only_to_dead, &[y], dead);
+        b.with_valuation_for_state(
+            live1,
+            std::collections::BTreeMap::from([("q".to_string(), "1".to_string())]),
+        );
+        let product = b.build().unwrap();
+
+        let (pruned, removed) = prune_dead_states(&product).unwrap();
+        assert_eq!(removed, 3);
+        let names: Vec<&str> = pruned
+            .states()
+            .filter_map(|s| pruned.state_name(s))
+            .collect();
+        assert_eq!(names, ["live0", "live1"]);
+        assert_eq!(
+            pruned.initial_states().len(),
+            1,
+            "the dead initial state is gone"
+        );
+        assert_eq!(
+            pruned
+                .states()
+                .map(|s| pruned.outgoing(s).len())
+                .sum::<usize>(),
+            2,
+            "the steps into dead states are gone with them"
+        );
+        let l1 = pruned
+            .states()
+            .find(|&s| pruned.state_name(s) == Some("live1"))
+            .unwrap();
+        assert_eq!(
+            pruned.state_valuation(l1).and_then(|v| v.get("q").cloned()),
+            Some("1".to_string())
+        );
+        let l0 = pruned
+            .states()
+            .find(|&s| pruned.state_name(s) == Some("live0"))
+            .unwrap();
+        let xid = pruned
+            .outgoing(l0)
+            .iter()
+            .flat_map(|t| t.labels().iter().copied())
+            .find(|&id| {
+                pruned
+                    .label_payload(id)
+                    .is_some_and(|p| p.first().map(String::as_str) == Some("x_1"))
+            })
+            .expect("x_1 kept");
+        assert_eq!(
+            pruned.label_controllability(xid),
+            Some(LabelControllability::Uncontrollable)
+        );
+        // Nothing dead: the same model comes back.
+        let (again, removed) = prune_dead_states(&pruned).unwrap();
+        assert_eq!((again.states().count(), removed), (2, 0));
+
+        // What the removal means: nothing to say for none; a note with the count; a refusal
+        // naming the constrained component, with the flattened lift as the fix.
+        assert_eq!(dead_states_removed(0, &["m".to_string()]).unwrap(), None);
+        let note = dead_states_removed(3, &[]).unwrap().expect("a note");
+        assert!(note.starts_with("multi-module: 3 state(s)"), "{note}");
+        let err = dead_states_removed(1, &["`child` (a `constraint` line)".to_string()])
+            .expect_err("refused");
+        assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
+        assert!(
+            err.message.contains("`child` (a `constraint` line)")
+                && err.message.contains("multi_module = false"),
+            "{}",
+            err.message
+        );
+        // The sidecar's `inputs[]` narrow a domain: one entry naming the inputs; none without.
+        let narrowed = narrowed_inputs(&AdapterOptions {
+            sidecar_json: Some(
+                r#"{"module":"child","inputs":[{"name":"d","abstraction":"boolean"},{"name":"en","abstraction":"ignored"}]}"#
+                    .to_string(),
+            ),
+            ..AdapterOptions::default()
+        });
+        assert_eq!(narrowed.len(), 1, "{narrowed:?}");
+        assert!(
+            narrowed[0].contains("`d`, `en`") && narrowed[0].contains("inputs[]"),
+            "{narrowed:?}"
+        );
+        assert!(narrowed_inputs(&AdapterOptions::default()).is_empty());
+        assert!(
+            narrowed_inputs(&AdapterOptions {
+                sidecar_json: Some(r#"{"module":"child","signals":[{"name":"q"}]}"#.to_string()),
+                ..AdapterOptions::default()
+            })
+            .is_empty()
+        );
+    }
+
+    /// mununu#1249 — a component's warnings reach the notes under its name; the two the
+    /// composition cannot carry — a surfaced port wider than one bit, a split cut at the cap —
+    /// are refusals naming the component and the flattened lift.
+    #[test]
+    fn x1249_a_component_s_warnings_are_notes_and_two_of_them_refusals() {
+        use crate::adapter::{AdapterWarning, WarningKind};
+        let warn = |message: &str| AdapterWarning {
+            kind: WarningKind::ApproximateTranslation,
+            message: message.to_string(),
+            location: None,
+        };
+        let mut notes = Vec::new();
+        carry_component_warnings("child", &[warn("1 x constant read as free")], &mut notes)
+            .unwrap();
+        assert_eq!(notes, ["multi-module: `child`: 1 x constant read as free"]);
+        for refused in [
+            format!("surfaced output `cnt` is 2 bits wide and {SURFACED_OUTPUT_ONE_BIT}"),
+            format!("9 property-referenced combinational signals {COMB_SPLIT_TRUNCATED} (8)"),
+        ] {
+            let err = carry_component_warnings(TOP_SHELL_COMPONENT, &[warn(&refused)], &mut notes)
+                .expect_err("refused");
+            assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
+            assert!(
+                err.message.contains(TOP_SHELL_COMPONENT)
+                    && err.message.contains(&refused)
+                    && err.message.contains("multi_module = false"),
+                "{}",
+                err.message
+            );
+        }
+        assert_eq!(notes.len(), 1, "a refusal adds no note");
+    }
+
+    /// mununu#1249 — an instance input the top's logic feeds meets the shell on the everted net:
+    /// `u_b` reads `d` as `u_b__d`, so the product takes `u_b` to 1 only after the shell's `o`
+    /// is 1. Three product states, not the four a free `d` would give.
+    #[test]
+    fn x1249_a_shell_driven_input_meets_the_instance_on_the_everted_net() {
+        let (readers, drivers) = shell_maps();
+        let shell =
+            prepare_component_for_composition(&shell(), &readers, &drivers, ComponentNaming::Top)
+                .unwrap();
+        let mut b = Clts::builder();
+        let t0 = b.state_with_name("t0".into()).unwrap();
+        let t1 = b.state_with_name("t1".into()).unwrap();
+        b.initial_state_id(t0);
+        let d0 = b.labels().intern(["d_0"]).unwrap();
+        let d1 = b.labels().intern(["d_1"]).unwrap();
+        // An input of the design is uncontrollable, as the lift marks it; the shell's
+        // driver label on the other side is the controllable one.
+        b.set_label_controllability(d0, LabelControllability::Uncontrollable);
+        b.set_label_controllability(d1, LabelControllability::Uncontrollable);
+        b.transition_ids(t0, &[d0], t0);
+        b.transition_ids(t0, &[d1], t1);
+        b.transition_ids(t1, &[d0], t0);
+        b.transition_ids(t1, &[d1], t1);
+        let u_b = b.build().unwrap();
+        let u_b_readers = HashMap::from([("d".to_string(), "u_b__d".to_string())]);
+        let u_b =
+            prepare_instance_for_composition(&u_b, &u_b_readers, &HashMap::new(), "u_b").unwrap();
+        let product = compose(
+            &shell,
+            &u_b,
+            &CompositionOptions::new(CompositionSemantics::Synchronous),
+        )
+        .unwrap();
+        assert_eq!(product.states().count(), 3, "{:?}", product.alphabet());
+        // The control: an instance `u_x` whose `d` the shell does not feed (its free label is
+        // `u_x__d_<v>`, no net of the shell's), every pair is reachable.
+        let free = prepare_instance_for_composition(
+            &{
+                let mut b = Clts::builder();
+                let t0 = b.state_with_name("t0".into()).unwrap();
+                let t1 = b.state_with_name("t1".into()).unwrap();
+                b.initial_state_id(t0);
+                let d0 = b.labels().intern(["d_0"]).unwrap();
+                let d1 = b.labels().intern(["d_1"]).unwrap();
+                // An input of the design is uncontrollable, as the lift marks it; the shell's
+                // driver label on the other side is the controllable one.
+                b.set_label_controllability(d0, LabelControllability::Uncontrollable);
+                b.set_label_controllability(d1, LabelControllability::Uncontrollable);
+                b.transition_ids(t0, &[d0], t0);
+                b.transition_ids(t0, &[d1], t1);
+                b.transition_ids(t1, &[d0], t0);
+                b.transition_ids(t1, &[d1], t1);
+                b.build().unwrap()
+            },
+            &HashMap::new(),
+            &HashMap::new(),
+            "u_x",
+        )
+        .unwrap();
+        let product = compose(
+            &shell,
+            &free,
+            &CompositionOptions::new(CompositionSemantics::Synchronous),
+        )
+        .unwrap();
+        assert_eq!(product.states().count(), 4);
     }
 }

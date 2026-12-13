@@ -32,9 +32,19 @@ fn blank_test_modules(src: &str, keep_lines: bool) -> String {
             rest = after_attr;
             continue;
         };
-        let header = &item_start[..brace_rel];
-        if !header.trim_start().starts_with("mod ") && !header.trim_start().starts_with("pub mod ")
-        {
+        let header = item_start[..brace_rel].trim_start();
+        // `mod t {`, `pub mod t {`, `pub(crate) mod t {`, `pub(super) mod t {`: a visibility
+        // before `mod` is still a module (mununu#1324: a `pub(crate) mod x1324_tests` whose
+        // fixtures a sibling module's tests read was scanned as product code).
+        let header = header
+            .strip_prefix("pub")
+            .map(|h| match h.strip_prefix('(') {
+                Some(h) => h.split_once(')').map_or(h, |(_, rest)| rest),
+                None => h,
+            })
+            .unwrap_or(header)
+            .trim_start();
+        if !header.starts_with("mod ") {
             out.push_str("#[cfg(test)]");
             rest = after_attr;
             continue;

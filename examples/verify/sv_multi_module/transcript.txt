@@ -7,8 +7,17 @@
 # across the synchronous composition (composed automaton = Circuit).
 
 === mununu verify (human-readable) ===
+mununu: evaluation: 29 day(s) left of 30 without a licence file (docs/licensing.md)
+WARN [mununu#592] label `valid_0` is controllable in `right` but `left` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `right` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label.
+WARN [mununu#592] label `valid_1` is controllable in `right` but `left` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `right` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label.
+INFO multi-module: the top module holds only instances and the wires between them; the model is their composition source_id="system"
+INFO multi-module: instance inputs read directly — from the design's inputs: u_consumer.clk (clk), u_consumer.rst (rst), u_producer.clk (clk), u_producer.enable (enable), u_producer.rst (rst); from another instance: u_consumer.valid (valid) source_id="system"
 verify report — project `SvMultiModule`:
   composition: synchronous ProducerConsumerSystem { members = [Circuit] }
+  sources:
     - system (adapter = sv-yosys, automaton = Circuit)
+      warning: multi-module: the top module holds only instances and the wires between them; the model is their composition
+      warning: multi-module: instance inputs read directly — from the design's inputs: u_consumer.clk (clk), u_consumer.rst (rst), u_producer.clk (clk), u_producer.enable (enable), u_producer.rst (rst); from another instance: u_consumer.valid (valid)
+  properties (2):
     system_alive: SATISFIED (4/4 states, 1/1 initial) [inline, over = Circuit]
     consumer_reacts: SATISFIED (4/4 states, 1/1 initial) [inline, over = Circuit]

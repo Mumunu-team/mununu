@@ -1608,6 +1608,26 @@ pub(crate) fn subprocess_failure_reason(stderr: &str, stdout: &str) -> String {
     }
 }
 
+/// mununu#1302 — the part of a scratch name that keeps two calls apart: the process id, the
+/// clock at the process's first call, and a process-wide count, `<pid>-<start>-<n>`. A server
+/// answers every request from one process, so a name built from the process id and the
+/// request's own data (a row index, a property's name, a cache key) is the same for two requests
+/// at once, and they share the path. The start component is for two processes with one process
+/// id: two containers on one mounted cache or staging directory each count from 0 at a small
+/// pid. A new scratch directory or file takes this in its name; never the process id alone.
+pub(crate) fn per_call_tag() -> String {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static START: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let start = START.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    });
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{start:x}-{call}", std::process::id())
+}
+
 /// The directory mununu creates its per-call working directories under (the lift's staging
 /// directory, a Verilator build): `MUNUNU_LIFT_STAGING_ROOT` when set, else the system temp
 /// directory — absolute either way, since the tools run inside the directories made here and

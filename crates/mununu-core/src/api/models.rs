@@ -1453,7 +1453,8 @@ pub struct Btor2VerifyRecoverabilityResponse {
     /// `parameter-override` for the parameters set; `flop-stub` for a flop primitive the lift
     /// supplied a model for; `lift-retry` when the lift ran its script twice. Each says what it
     /// means for this result. Empty — and omitted — when the lift made none of these decisions, and
-    /// on the `btor2` routes, which lift nothing.
+    /// on the `btor2` routes, which lift nothing. One kind is not about the lift and can appear
+    /// on both: `free-start-values`, the registers the model starts at any value (mununu#1285).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_notes: Vec<VerificationNoteView>,
 }
@@ -1527,7 +1528,8 @@ pub struct Btor2CheckFsmResponse {
     /// `parameter-override` for the parameters set; `flop-stub` for a flop primitive the lift
     /// supplied a model for; `lift-retry` when the lift ran its script twice. Each says what it
     /// means for this result. Empty — and omitted — when the lift made none of these decisions, and
-    /// on the `btor2` routes, which lift nothing.
+    /// on the `btor2` routes, which lift nothing. One kind is not about the lift and can appear
+    /// on both: `free-start-values`, the registers the model starts at any value (mununu#1285).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_notes: Vec<VerificationNoteView>,
 }
@@ -1844,7 +1846,10 @@ pub struct SvLiftRequest {
     #[serde(default)]
     pub cutpoints: Vec<String>,
     /// Lift a multi-clock design onto the model's one implicit clock instead of refusing it.
-    /// An UNDER-approximation: the domains only ever tick together, so a HOLDS does not transfer.
+    /// Every clock of the model then ticks on every step, so a HOLDS does not transfer to the
+    /// design. A VIOLATED transfers only when the merged clocks can tick together: several input
+    /// clocks, or a gated clock. With a divided clock, a clock tied to a constant, a clock with
+    /// no driver in the lifted design, or both edges of one clock, neither verdict transfers.
     /// Also lets through a design clocked only by a derived (gated, divided, muxed) clock, which
     /// then ticks on every step, and a clock with no driver in the lifted design (a black box, a
     /// cut net, a constant, undriven). Every route reports what was merged: `sv/verify-auto` in
@@ -1907,6 +1912,19 @@ pub struct ClockDomainView {
     pub net: String,
     pub posedge: bool,
     pub cells: usize,
+    /// mununu#1324 — for an input clock, or a derived one: the design's clock nets its cells
+    /// are written on when they are a copy of the source net (the input; the derived driver's
+    /// output) through inverters and buffers (`posedge clk_n` with `clk_n = ~clk` is `clk`'s
+    /// falling edge; `posedge gn` with `gn = ~g` is `g`'s), each as `posedge clk_n`; absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<String>,
+    /// mununu#1324 — for a derived clock driven by one `$and` / `$or`: for each clock of the
+    /// list one of the gate's inputs is a copy of, the edge of that clock this domain's cells
+    /// fire on while the gate passes it (`negedge clk`); the `clock-domains-merged` caveat
+    /// claims no transfer when it differs from that clock's own listed edge. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<String>,
 }
 
 /// One `sv cdc-lint` row: a crossing, a dual-clock memory or a reconvergence point.
@@ -1957,6 +1975,8 @@ impl From<&crate::adapter::cdc_lint::CdcReport> for SvCdcLintResponse {
                     net: d.net.clone(),
                     posedge: d.posedge,
                     cells: d.cells,
+                    through: d.through.clone(),
+                    passes: d.passes.clone(),
                 })
                 .collect(),
             crossings: r
@@ -2145,15 +2165,6 @@ pub struct SvMutateResponse {
 pub struct SvCegarRequest {
     /// The SV design and how to lift it (the CLI's shared lift flags).
     pub lift: SvLiftRequest,
-    /// Yosys `setundef -anyseq` (per-cycle havoc on undefined nets).
-    /// Mirrors the CLI `--setundef-anyseq`.
-    #[serde(default)]
-    pub setundef_anyseq: bool,
-    /// Yosys `setundef -anyconst` (one nondeterministic constant input
-    /// per undefined bit — the Caliptra CWE-1245 power-up policy).
-    /// Mirrors the CLI `--setundef-anyconst`.
-    #[serde(default)]
-    pub setundef_anyconst: bool,
 
     // --- CEGAR parameters (identical to Btor2CegarRequest) ---
     /// μ-calculus formula evaluated over the lifted KMTS.
@@ -2872,8 +2883,7 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
                                 .and_then(|b| b.knob())
                                 .map(str::to_string),
                             registers: match r {
-                                BottomReason::UnestablishedInitialState { registers, .. }
-                                | BottomReason::UnestablishedInitialCubes { registers, .. } => {
+                                BottomReason::UnestablishedInitialCubes { registers, .. } => {
                                     Some(registers.len())
                                 }
                                 _ => None,
@@ -2929,6 +2939,15 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
                 auto_provided_stubs: report.diagnostics.auto_provided_stubs.clone(),
                 frontend: report.diagnostics.frontend.clone(),
                 lift_retry: report.diagnostics.lift_retry.clone(),
+                dead_free_cells: report.diagnostics.dead_free_cells.as_ref().map(|d| {
+                    DeadFreeCellsView {
+                        checked: d.checked,
+                        removed: d.removed,
+                        removed_bits: d.removed_bits,
+                        kept: d.kept,
+                        stopped: d.stopped,
+                    }
+                }),
                 merged_clock_domains: report.diagnostics.merged_clock_domains.clone(),
                 config_values: report.diagnostics.applied_config_values.clone(),
                 cutpoints: report.diagnostics.cutpoint_signals.clone(),
@@ -3192,10 +3211,17 @@ pub struct ModelDiagnosticsView {
     /// design) — the reason, else `None`. The `lift-retry` note carries the same text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lift_retry: Option<String>,
+    /// mununu#1315 — the unobservable-cell pass over the lift's free cells: how many it checked,
+    /// removed (no named net, register, output or constraint can observe them in any state),
+    /// kept, and left undecided (a limit; the `x-not-observable` note names what to set).
+    /// Absent when the lift had no free cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_free_cells: Option<DeadFreeCellsView>,
     /// The clock domains `merge_clock_domains` lifted onto one clock, each
     /// `"<net> (<edge>, <n> cells)"`, a derived clock suffixed `", derived: driven by \`<cell>\`"`;
-    /// empty for a design on one root clock. Non-empty means every verdict assumes the domains
-    /// tick together, and a derived one on every step (the `clock-domains-merged` note).
+    /// empty for a design on one root clock. Non-empty means the model ticks every one of them on
+    /// every step; what a verdict is then worth depends on what was merged and is in the
+    /// `clock-domains-merged` note (for some shapes neither verdict transfers).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// mununu#1148, mununu#1180 — a domain whose root the model ticks every step without a
     /// driver it can read ends with ", rooted at black box `<cell>`", ", rooted at a cut net
@@ -3222,6 +3248,16 @@ pub struct ModelDiagnosticsView {
     /// The registers the adversary may corrupt under the posture. Empty without one.
     #[serde(default)]
     pub fault_sites: Vec<FaultSiteView>,
+}
+
+/// mununu#1315 — the tally of the unobservable-cell pass (`diagnostics.dead_free_cells`).
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DeadFreeCellsView {
+    pub checked: usize,
+    pub removed: usize,
+    pub removed_bits: u64,
+    pub kept: usize,
+    pub stopped: usize,
 }
 
 /// One fault site of the posture (`diagnostics.fault_sites[]`).
@@ -3264,7 +3300,6 @@ pub struct BottomReasonView {
     /// | `engine-contradiction` | 🔴 **SOUNDNESS ALARM.** Two engines returned OPPOSITE definite verdicts; one is unsound. **Retrying is actively wrong.** Escalate, do not re-run |
     /// | `report-self-contradiction` | 🔴 **SOUNDNESS ALARM (mununu#579).** Two properties of the SAME model came back with definite verdicts that cannot both be right — one engine disagreeing with itself across properties, where `engine-contradiction` compares engines on one property. **Both** are withheld, deliberately: a contradiction says one verdict is broken, not which. **Retrying is actively wrong**, and so is believing whichever looks more plausible. Escalate |
     /// | `engine-crashed` | the engine process died. Not an abstention; report it |
-    /// | `unestablished-initial-state` | 🔴 **the withheld VIOLATED.** The property's cone touches `registers` register(s) with no established cycle-0 value. A free start set over-approximates reachability, which licenses a definite `HOLDS` but never a definite `VIOLATED` — so the violation is withheld. **Retrying cannot help.** Since mununu#578 recoverable reset values are established automatically, so a register still free here has none to recover: it holds through reset, no reset reaches it, or it is a `--cutpoint` / blackboxed output (free at every cycle by construction). `detail` names the registers: give them a reset value in the RTL and keep reset-gating on (`sv verify-auto` cannot take an initial value today — a mununu limitation), or drop the cutpoint |
     /// | `violation-over-free-leaves` | 🔴 **the withheld VIOLATED, again (mununu#750).** The violation was found through an undriven net — an unconnected wire or the output of a module missing from the source set, free at every cycle — so its trace (kept in `counterexample`) is a MAY-trace: the real driver may never produce those values. `detail` names the nets. **Retrying cannot help**; vendor the missing module or provide the driver. A deliberate cut — a `--cutpoint` or a `(* blackbox *)` stub — is not counted (mununu#578) |
     /// | `violation-over-clock-as-data` | 🔴 **a withheld VIOLATED (mununu#1030).** The property's cone reads a clock net as DATA — a latch enabled by a clock level, or other logic on the clock — which the model treats as a free input, not as the clock the flops fire on; the trace (kept in `counterexample`) is a MAY-trace that may need a clock value between edges the hardware never shows. `detail` names the clocks. **Retrying cannot help**; a `holds` over the same model transfers |
     /// | `existential-holds-over-free-leaves` | **a withheld existential HOLDS (mununu#1126).** A cover / `EF` row was reached on a model that reads undriven nets, free at every cycle, so the run that reaches the target may be one the real driver never produces; the HOLDS is withheld (no trace: a cover carries none). `detail` names the nets. **Retrying cannot help**; vendor the missing module or provide the driver |
@@ -3317,7 +3352,7 @@ pub struct BottomReasonView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_knob: Option<String>,
     /// mununu#577 — how many registers in THIS property's cone have no established cycle-0 value,
-    /// for `unestablished-initial-state` and `unestablished-initial-cubes` only.
+    /// for `unestablished-initial-cubes` only.
     ///
     /// Per-property, from the property's own cone — not a whole-design count — so it is the number
     /// that sizes the remedy. It is a field for the same reason `budget` is: the count is otherwise
@@ -4276,7 +4311,7 @@ mod bottom_reason_view_tests {
         );
     }
 
-    /// mununu#577 — the withheld-VIOLATED reason must cross the API boundary with its COUNT as a
+    /// mununu#577 — a reason that counts registers crosses the API boundary with its COUNT as a
     /// field, not only inside `detail`'s prose.
     ///
     /// The count is per-property (each property's own cone), so a gate sizing the remedy reads it
@@ -4284,11 +4319,12 @@ mod bottom_reason_view_tests {
     /// into prose and forced a consumer to grep for it — which is the defect mununu#553 was filed
     /// against, and it would arrive here through the very field added to fix it.
     #[test]
-    fn the_withheld_violated_carries_its_register_count_as_a_field() {
+    fn the_unread_initial_cubes_reason_carries_its_register_count_as_a_field() {
         let report = AutoVerifyReport {
-            properties: vec![bottom_prop(Some(BottomReason::UnestablishedInitialState {
+            properties: vec![bottom_prop(Some(BottomReason::UnestablishedInitialCubes {
+                free_dimensions: 40,
+                cap: 16,
                 registers: (0..6).map(|i| format!("r{i}_q")).collect(),
-                gated_resets: vec!["rst_n".into()],
             }))],
             ..Default::default()
         };
@@ -4297,26 +4333,15 @@ mod bottom_reason_view_tests {
         let r = view.properties[0]
             .bottom_reason
             .as_ref()
-            .expect("a withheld VIOLATED must carry its reason across the API boundary");
+            .expect("the reason must cross the API boundary");
 
-        assert_eq!(
-            r.kind, "unestablished-initial-state",
-            "the tag is what a gate branches on"
-        );
+        assert_eq!(r.kind, "unestablished-initial-cubes");
         assert_eq!(
             r.registers,
             Some(6),
             "the register count must be a FIELD — a consumer must not have to parse `detail`"
         );
-        assert_eq!(
-            r.determinism, "reproducible",
-            "this is a property of the model, not of the host: re-running will not change it"
-        );
-        assert!(
-            r.budget.is_none() && r.budget_knob.is_none(),
-            "no engine budget fired — raising one cannot help, and claiming a knob would send a \
-             gate into a retry loop: {r:?}"
-        );
+        assert_eq!(r.determinism, "reproducible");
     }
 
     /// `decided_by` must vary PER PROPERTY within a single report.
