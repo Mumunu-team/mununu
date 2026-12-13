@@ -1425,6 +1425,8 @@ mod tests {
             posedge,
             cells: 2,
             root,
+            through: Vec::new(),
+            passes: Vec::new(),
         };
         let describe = |domains: &[ClockDomain]| -> Vec<String> {
             domains

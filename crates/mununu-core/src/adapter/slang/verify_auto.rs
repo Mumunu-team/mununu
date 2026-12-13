@@ -24338,6 +24338,8 @@ mod clock_root_note_tests {
             posedge: true,
             cells: 3,
             root,
+            through: Vec::new(),
+            passes: Vec::new(),
         }
     }
 

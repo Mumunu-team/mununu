@@ -1326,6 +1326,28 @@ pub(crate) fn refuse_merged_clock_domains(
         // caller holds the domains ([`SvLiftResult::clock_domains`]) and reports them.
         return Ok(());
     }
+    // mununu#1324 / mununu#1256 — both edges of one input clock, written directly (`posedge clk`
+    // and `negedge clk`) or through an inverted copy (`posedge clk_n` with `clk_n = ~clk`, keyed
+    // on `clk`'s falling edge by the scan). The two edges never fall at the same instant, so no
+    // model on one global step carries both: the flag is not offered — under it the lift
+    // carries the `clock-domains-merged` caveat that neither verdict transfers.
+    if let Some((net, rising, falling)) = both_edges_of_one_input(domains) {
+        return Err(AdapterError {
+            kind: AdapterErrorKind::UnsupportedConstruct,
+            message: format!(
+                "adapter/yosys: the design clocks storage cells on both edges of `{net}` \
+                 ({}; {}); the model has one implicit clock that steps once per edge, and the \
+                 two edges of one clock never fall at the same instant, so no model on one \
+                 step carries both — a limit of the technique, which no flag of this verb \
+                 changes (mununu#1256). Verify the cells of each edge as a design of their own, \
+                 or move the cells of one edge onto the other. Clock domains: {}",
+                describe_clock_domains(std::slice::from_ref(rising)),
+                describe_clock_domains(std::slice::from_ref(falling)),
+                describe_clock_domains(domains),
+            ),
+            location: None,
+        });
+    }
     // Roadmap B2 — one domain on a DERIVED clock: the census of 2026-11-11 found gated, divided
     // and muxed clocks on 19 corpus designs. The multi-clock test below never fires on a design
     // whose every flop sits on `gclk = clk & en`, and the lift used to tick `gclk` on every step,
@@ -1394,6 +1416,24 @@ pub(crate) fn refuse_merged_clock_domains(
         });
     }
     Ok(())
+}
+
+/// mununu#1324 — the first input clock (by net) that has cells on both its edges among
+/// `domains`: the net and its rising and falling domains. The scan keys a copy of an input
+/// through inverters and buffers on the input and the edge of it, so `posedge clk_n` with
+/// `clk_n = ~clk` is `clk`'s falling edge here.
+pub(crate) fn both_edges_of_one_input(
+    domains: &[ClockDomain],
+) -> Option<(&str, &ClockDomain, &ClockDomain)> {
+    domains
+        .iter()
+        .filter(|d| d.root == ClockRoot::Input && d.posedge)
+        .find_map(|rising| {
+            domains
+                .iter()
+                .find(|d| d.root == ClockRoot::Input && !d.posedge && d.net == rising.net)
+                .map(|falling| (rising.net.as_str(), rising, falling))
+        })
 }
 
 /// mununu#1148 / mununu#1180 — what a free-source clock root is, and what the user can do about
@@ -2186,6 +2226,29 @@ pub struct ClockDomain {
     /// and, under the opt-in, a note in the verb's report name the root (mununu#1181: every
     /// verb that takes the opt-in).
     pub root: ClockRoot,
+    /// mununu#1324 — for an [`ClockRoot::Input`] or [`ClockRoot::Derived`] root: the clock
+    /// nets of the design on which the cells of this domain are written when that net is not
+    /// the root's own net (the input; the derived driver's output), or not its edge — a copy
+    /// through inverters and buffers, each as `posedge clk_n`, sorted. `posedge clk_n` with
+    /// `clk_n = ~clk` is the falling edge of `clk`: the scan keys the domain on the source and
+    /// the edge of it (`net` = `clk`, `posedge` = `false`), and this list says how the design
+    /// wrote it. Empty for a cell clocked by the source net directly and for every free-source
+    /// root (a black box, a cut, no driver: its cells keep the net they are written on; such a
+    /// root claims no transfer whatever the edge).
+    pub through: Vec<String>,
+    /// mununu#1324 — for a [`ClockRoot::Derived`] root whose driver is one [`CLOCK_GATES`]
+    /// cell: for each clock of the list one of the gate's inputs is a copy of (through inverters
+    /// and buffers; a bit of a wide gate is paired with the same bit of its inputs), the edge of
+    /// that clock the cells of this domain fire on while the gate passes it, as `negedge clk`
+    /// (this domain's edge on the gate's output, flipped once per inverter between the input
+    /// and the clock), sorted. The caveat's reader (`MergedClockShape`) compares it with the
+    /// clock's own listed edge: a different edge is a lockstep that is not a run of the design
+    /// (`g = ~clk & en` with `posedge g` beside `posedge clk`; `negedge g` with `g = clk & en`;
+    /// `posedge gn` with `gn = ~g`), the same edge is consistent, never established (the gate
+    /// may never pass). An input that is a copy of a net no listed domain is on (the enable, a
+    /// latch output) is not recorded. Empty for every other root and driver (`$mux`, `$xor`, a
+    /// divider flop: the edge of the output is not that of an input).
+    pub passes: Vec<String>,
 }
 
 /// mununu#1148 — what drives a clock net, after the walk through inverters and buffers
@@ -2276,6 +2339,31 @@ impl ClockDomain {
 
 /// `clk_a (posedge, 3 cells), clk_b (posedge, 1 cell)`.
 pub fn describe_clock_domains(domains: &[ClockDomain]) -> String {
+    // mununu#1324 — how the design wrote a copy of the source net: `, written as `posedge
+    // clk_n`: an inverted copy of `clk``; nothing for a cell on the source net itself.
+    let written_as = |d: &ClockDomain| -> String {
+        if d.through.is_empty() {
+            return String::new();
+        }
+        let edge = if d.posedge { "posedge" } else { "negedge" };
+        let inverted = d.through.iter().filter(|t| !t.starts_with(edge)).count();
+        let what = if inverted == d.through.len() {
+            "an inverted copy"
+        } else if inverted == 0 {
+            "a copy"
+        } else {
+            "copies"
+        };
+        format!(
+            ", written as {}: {what} of `{}`",
+            d.through
+                .iter()
+                .map(|t| format!("`{t}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            d.net
+        )
+    };
     domains
         .iter()
         .map(|d| {
@@ -2286,9 +2374,29 @@ pub fn describe_clock_domains(domains: &[ClockDomain]) -> String {
                 d.cells,
                 if d.cells == 1 { "" } else { "s" },
                 match &d.root {
-                    ClockRoot::Input => String::new(),
+                    ClockRoot::Input => written_as(d),
                     ClockRoot::Undriven => ", undriven".to_string(),
-                    ClockRoot::Derived(t) => format!(", derived: driven by `{t}`"),
+                    // mununu#1324 — a gated clock names the edge of each listed clock its
+                    // cells fire on while the gate passes it, and how the design wrote a copy
+                    // of its output: `g (negedge, 1 cell, derived: driven by `$and`, on
+                    // `negedge clk` while the gate passes, written as `posedge gn`: an
+                    // inverted copy of `g`)`.
+                    ClockRoot::Derived(t) => format!(
+                        ", derived: driven by `{t}`{}{}",
+                        if d.passes.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                ", on {} while the gate passes",
+                                d.passes
+                                    .iter()
+                                    .map(|p| format!("`{p}`"))
+                                    .collect::<Vec<_>>()
+                                    .join(" and ")
+                            )
+                        },
+                        written_as(d)
+                    ),
                     ClockRoot::Constant { value, register } =>
                         format!(", tied to constant {value}: never ticks; clocks `{register}`"),
                     ClockRoot::BlackBox(t) => format!(", rooted at black box `{t}`"),
@@ -2589,6 +2697,19 @@ pub fn clock_domains_with_hierarchy(
     };
     let mut count: std::collections::BTreeMap<(String, bool), usize> = Default::default();
     let mut roots: std::collections::BTreeMap<(String, bool), ClockRoot> = Default::default();
+    // mununu#1324 — per input-rooted domain, the design's clock nets its cells are written on
+    // when they are a copy of the input (through inverters and buffers), as `posedge clk_n`.
+    let mut through: std::collections::BTreeMap<
+        (String, bool),
+        std::collections::BTreeSet<String>,
+    > = Default::default();
+    // mununu#1324 — per gate-driven domain, (clock net, edge of it the cells fire on while the
+    // gate passes that clock) for every input of the gate that is a copy of a net; filtered to
+    // the nets the list has a domain on once the list is known.
+    let mut phases: std::collections::BTreeMap<
+        (String, bool),
+        std::collections::BTreeSet<(String, bool)>,
+    > = Default::default();
     for body in modules.values() {
         let names = net_names(body);
         let drivers = clock_drivers(body, &declared);
@@ -2603,11 +2724,86 @@ pub fn clock_domains_with_hierarchy(
                 (None, Some(value)) => format!("1'b{value}"),
                 (None, None) => return,
             };
-            let key = (net, edge);
+            // mununu#1324 — a cell clocked by a copy of a top-level input (a chain of inverters
+            // and buffers, nothing else: `ClockDrivers::root_of` ends at the input only then)
+            // is keyed on the input and on the edge of the input it fires on — flipped once
+            // per inverter on the way. `posedge clk_n` with `clk_n = ~clk` is `negedge clk`.
+            // A cell clocked by such a copy of a DERIVED clock's output is keyed the same way,
+            // on the driver's output net and on the edge of it: `posedge gn` with `gn = ~g`,
+            // `g = clk & en`, is `negedge g` — with the enable high, the falling edge of `clk`,
+            // never its rising one — and the merged-shape reader
+            // (`MergedClockShape::of`) claims no transfer for a derived domain on its driver's
+            // falling edge beside another domain, or for domains on different edges.
+            //
+            // SOUNDNESS: an inverter's output has an edge exactly when its input has the other
+            // one, a buffer's exactly when its input has the same one, so a cell on such a copy
+            // is a cell on the input's edge: the model's one step is the same step for both.
+            // Holds for one inverter, two inverters, a buffered copy, a `negedge` cell on an
+            // inverted copy, the copy through a module port after `flatten`, and `clk ^ 1'b1`
+            // (which yosys folds into `$not`), and for an inverted gated clock (`inv_derived`:
+            // `g (negedge, …, derived, written as `posedge gn`)`) and a `negedge` cell on a gate's
+            // output (`neg_gate`) — pinned by
+            // `x1324_a_copy_of_an_input_through_inverters_is_keyed_on_the_input_and_its_edge`
+            // on the netlists the lift's script wrote, and by
+            // `x1324_a_derived_clock_on_the_falling_edge_of_its_driver_claims_no_transfer` for
+            // what the caveat then says: the edge is compared with the clock's own cells
+            // through the gate's PHASE (`passes`, read off the one gate: `CLOCK_GATES`), so
+            // `posedge g` with `g = ~clk & en` is the same case with the inverter before the
+            // gate (Verilator with the gate passing, 200 random cycles: `inv_derived`,
+            // `neg_gate` and `pre_inv_gate` never fail the assertion beside `posedge clk`;
+            // `pre_inv_neg_q`, the same gate beside `negedge clk`, fails at t = 40 and keeps
+            // the conditional caveat). It is NOT claimed for anything else: a `$xor` with a
+            // signal, a `$mux` or a gate end
+            // the walk as the derived root whose output the cell is keyed on, a black box or a
+            // cut as their own root with the cell on its own net and edge (such a root claims no
+            // transfer whatever the edge), and no edge of an input is inferred — pinned by
+            // `x1324_parity_is_established_only_along_inverters_and_buffers`.
+            // The same walk serves `sv cdc-lint` (`clock_bits_behind_inputs`), so the lint and
+            // the lift agree on what is one clock.
+            let name_of = |id: i64| {
+                names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("net#{id}"))
+            };
+            let (key, written_as) = match bit.as_i64().map(|id| drivers.root_of(id)) {
+                Some(ClockWalk {
+                    root: root @ (ClockRoot::Input | ClockRoot::Derived(_)),
+                    end,
+                    inverted,
+                }) => {
+                    let source = name_of(end);
+                    let source_edge = edge != inverted;
+                    let copy = (source != net || source_edge != edge)
+                        .then(|| format!("{} {net}", if edge { "posedge" } else { "negedge" }));
+                    // mununu#1324 — behind one `$and` / `$or` (`CLOCK_GATES`): each input that
+                    // is a copy of a net, with the edge of that net this cell fires on while
+                    // the gate passes it — this cell's edge on the gate's output, flipped once
+                    // per inverter between the input and the net. SOUNDNESS: see `CLOCK_GATES`;
+                    // the walk from an input stops where `root_of` stops, so a gate of a gate
+                    // is related to the inner gate's output, never through it.
+                    if matches!(&root, ClockRoot::Derived(t) if CLOCK_GATES.contains(&t.as_str())) {
+                        for input in drivers.gate_inputs.get(&end).into_iter().flatten() {
+                            let walk = drivers.root_of(*input);
+                            if matches!(walk.root, ClockRoot::Input | ClockRoot::Derived(_)) {
+                                phases
+                                    .entry((source.clone(), source_edge))
+                                    .or_default()
+                                    .insert((name_of(walk.end), source_edge != walk.inverted));
+                            }
+                        }
+                    }
+                    ((source, source_edge), copy)
+                }
+                _ => ((net, edge), None),
+            };
             *count.entry(key.clone()).or_default() += 1;
+            if let Some(copy) = written_as {
+                through.entry(key.clone()).or_default().insert(copy);
+            }
             match (bit.as_i64(), bit.as_str()) {
                 (Some(id), _) => {
-                    roots.entry(key).or_insert_with(|| drivers.root_of(id));
+                    roots.entry(key).or_insert_with(|| drivers.root_of(id).root);
                 }
                 (None, Some(value)) => {
                     // The storage cell named is the first by name, whatever the cell order.
@@ -2681,16 +2877,43 @@ pub fn clock_domains_with_hierarchy(
             fires_on(bit, edge, &register);
         }
     }
+    // mununu#1324 — a phase is kept only on a net the list has a domain on: against that
+    // domain's own cells the claim is checkable (`CLOCK_GATES`); against the enable, a latch
+    // output or a clock no cell is on there is nothing to compare it with.
+    let listed: std::collections::BTreeSet<&str> = count.keys().map(|k| k.0.as_str()).collect();
+    let passes: std::collections::BTreeMap<(String, bool), Vec<String>> = phases
+        .iter()
+        .map(|(key, phases)| {
+            (
+                key.clone(),
+                phases
+                    .iter()
+                    .filter(|(net, _)| listed.contains(net.as_str()))
+                    .map(|(net, posedge)| {
+                        format!("{} {net}", if *posedge { "posedge" } else { "negedge" })
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
     Ok(count
-        .into_iter()
+        .iter()
         .map(|((net, posedge), cells)| ClockDomain {
             root: roots
-                .get(&(net.clone(), posedge))
+                .get(&(net.clone(), *posedge))
                 .cloned()
                 .unwrap_or(ClockRoot::Undriven),
-            net,
-            posedge,
-            cells,
+            through: through
+                .remove(&(net.clone(), *posedge))
+                .map(|t| t.into_iter().collect())
+                .unwrap_or_default(),
+            passes: passes
+                .get(&(net.clone(), *posedge))
+                .cloned()
+                .unwrap_or_default(),
+            net: net.clone(),
+            posedge: *posedge,
+            cells: *cells,
         })
         .collect())
 }
@@ -2736,6 +2959,10 @@ struct ClockDrivers {
     candidate: HashMap<i64, std::collections::BTreeSet<String>>,
     /// The module's top-level input (and `inout`) bits: a clock the design receives.
     inputs: std::collections::HashSet<i64>,
+    /// mununu#1324 — output bit of a [`CLOCK_GATES`] cell → the input bits of the same index on
+    /// its `A` and `B` ports (a wide gate pairs bit `i` of `Y` with bit `i` of each input, as
+    /// the pass-through cells do; one bit's clock is never paired with another's).
+    gate_inputs: HashMap<i64, Vec<i64>>,
 }
 
 /// Single-input cells whose output ticks exactly when their input does: an inverted or buffered
@@ -2743,12 +2970,50 @@ struct ClockDrivers {
 /// polarity, not from the net).
 const CLOCK_PASS_THROUGH: &[&str] = &["$not", "$buf", "$pos", "$_NOT_", "$_BUF_"];
 
+/// mununu#1324 — the members of [`CLOCK_PASS_THROUGH`] that invert: each one on the way from
+/// a clock net to its root swaps which edge of the root the net's cells fire on. The others
+/// (`$buf`, `$pos`, `$_BUF_`) keep it. Nothing else establishes a parity: a `$xor` with a
+/// signal, a `$mux`, a gate end the walk as [`ClockRoot::Derived`].
+const CLOCK_INVERTERS: &[&str] = &["$not", "$_NOT_"];
+
+/// mununu#1324 — the two-input gates whose output can make an edge only at an instant one of
+/// their inputs makes the same edge (`$and`: the output after an edge is at most each input
+/// after it; `$or`: the output before an edge is at least each input before it). For a flop
+/// clocked by such a gate's output, the walk ([`ClockDrivers::root_of`]) stops at the gate
+/// (the domain is `derived`), and [`clock_domains_with_hierarchy`] then reads each INPUT of that
+/// one cell through inverters and buffers: an input that is a copy of a listed clock says on
+/// which edge of that clock the flop fires while the gate passes it ([`ClockDomain::passes`]).
+///
+/// SOUNDNESS: the claim is made for ONE cell and stops there. If an input is a copy of a
+/// listed clock with the wrong parity for the edge the cells fire on, the output cannot make
+/// that edge at the instant the clock makes its listed one, whatever the other inputs do at
+/// that instant — one such input is enough (`clk & ~clk2` with all three listed is no
+/// transfer). It does not extend through a second gate: a term of the inner gate can rise at
+/// the same instant, so a gate of a gate is related only to the inner gate's output net (where
+/// the walk ends), never to the clock behind it. An inverting gate (`$_NAND_`, `$_NOR_`) would
+/// need the output's own inversion folded in; the lift's script emits `$and` / `$or` with a
+/// `$not` (which the walk reads), so none is listed here and a flop behind one keeps the
+/// conditional caveat. `$xor` with a signal, `$mux`, a divider flop: the output's edge is not an
+/// input's, nothing is recorded.
+const CLOCK_GATES: &[&str] = &["$and", "$or", "$_AND_", "$_OR_"];
+
+/// mununu#1324 — where [`ClockDrivers::root_of`] ended: the root, the bit it stopped at (the
+/// input's bit for [`ClockRoot::Input`]) and whether an odd number of inverters lies between the
+/// clock net and that bit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClockWalk {
+    pub(crate) root: ClockRoot,
+    pub(crate) end: i64,
+    pub(crate) inverted: bool,
+}
+
 fn clock_drivers(
     body: &serde_json::Value,
     declared: &HashMap<String, HashMap<String, String>>,
 ) -> ClockDrivers {
     let mut driver: HashMap<i64, Vec<(String, Option<i64>)>> = HashMap::new();
     let mut candidate: HashMap<i64, std::collections::BTreeSet<String>> = HashMap::new();
+    let mut gate_inputs: HashMap<i64, Vec<i64>> = HashMap::new();
     let inputs: std::collections::HashSet<i64> = body
         .get("ports")
         .and_then(|p| p.as_object())
@@ -2773,6 +3038,7 @@ fn clock_drivers(
             driver,
             candidate,
             inputs,
+            gate_inputs,
         };
     };
     for cell in cells.values() {
@@ -2782,6 +3048,28 @@ fn clock_drivers(
         };
         let dirs = cell.get("port_directions").and_then(|d| d.as_object());
         let input_a = conns.get("A").and_then(|a| a.as_array());
+        if CLOCK_GATES.contains(&ty) {
+            let input_b = conns.get("B").and_then(|b| b.as_array());
+            for (i, y) in conns
+                .get("Y")
+                .and_then(|y| y.as_array())
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let Some(out) = y.as_i64() else { continue };
+                let same_bit = |port: Option<&Vec<serde_json::Value>>| {
+                    port.and_then(|p| p.get(i)).and_then(|b| b.as_i64())
+                };
+                gate_inputs.insert(
+                    out,
+                    [same_bit(input_a), same_bit(input_b)]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                );
+            }
+        }
         for (port, bits) in conns {
             // The direction of this port, from the cell itself, else — a black box of unknown
             // type (a deleted `(* mununu_missing_module *)` stub) — from the module the
@@ -2826,6 +3114,7 @@ fn clock_drivers(
         driver,
         candidate,
         inputs,
+        gate_inputs,
     }
 }
 
@@ -2850,8 +3139,20 @@ impl ClockDrivers {
     /// `Cut`). Not measured against the missing module's real direction: a stub whose `inout`
     /// does drive a top-level clock input lifts by default as an input clock, and no report
     /// names the stub. Pinned by `x1180_an_input_wins_over_a_port_of_unknown_direction`.
-    fn root_of(&self, bit: i64) -> ClockRoot {
+    ///
+    /// mununu#1324 — the walk also says where it ended and whether an odd number of inverters
+    /// lies on the way: the parity is established only along a chain of [`CLOCK_PASS_THROUGH`]
+    /// cells, which is the only way the walk reaches an input, so a flop on `posedge clk_n`
+    /// with `clk_n = ~clk` is keyed on the falling edge of `clk` and a flop behind anything
+    /// else is not keyed onto an input's edge at all.
+    fn root_of(&self, bit: i64) -> ClockWalk {
         let mut at = bit;
+        let mut inverted = false;
+        let ended = |root: ClockRoot, end: i64, inverted: bool| ClockWalk {
+            root,
+            end,
+            inverted,
+        };
         // A pass-through chain longer than the design has cells is a combinational loop; the
         // bound keeps the walk finite and reports the loop's cell as the driver.
         for _ in 0..=self.driver.len() {
@@ -2860,35 +3161,82 @@ impl ClockDrivers {
                 [] => {
                     // SOUNDNESS: the input is tested before the candidate ports, and the
                     // single-driver arms below never read them — the precedence stated above.
-                    return if self.inputs.contains(&at) {
+                    let root = if self.inputs.contains(&at) {
                         ClockRoot::Input
                     } else if let Some(types) = self.candidate.get(&at) {
                         ClockRoot::BlackBoxPort(types.iter().cloned().collect())
                     } else {
                         ClockRoot::Undriven
                     };
+                    return ended(root, at, inverted);
                 }
-                [(ty, Some(next))] if CLOCK_PASS_THROUGH.contains(&ty.as_str()) => at = *next,
-                [(ty, _)] if ty == "$anyseq" => return ClockRoot::Cut,
-                [(ty, _)] if ty.starts_with('$') => return ClockRoot::Derived(ty.clone()),
-                [(ty, _)] => return ClockRoot::BlackBox(ty.clone()),
+                [(ty, Some(next))] if CLOCK_PASS_THROUGH.contains(&ty.as_str()) => {
+                    inverted ^= CLOCK_INVERTERS.contains(&ty.as_str());
+                    at = *next;
+                }
+                [(ty, _)] if ty == "$anyseq" => return ended(ClockRoot::Cut, at, inverted),
+                [(ty, _)] if ty.starts_with('$') => {
+                    return ended(ClockRoot::Derived(ty.clone()), at, inverted);
+                }
+                [(ty, _)] => return ended(ClockRoot::BlackBox(ty.clone()), at, inverted),
                 // mununu#1180 — several cell outputs on one bit. Two cut black boxes on one
                 // net are two `$anyseq` cells (measured): still a cut net. Anything else is
                 // named with every driver, sorted, so the answer does not follow the cell
                 // order of the netlist.
-                many if many.iter().all(|(ty, _)| ty == "$anyseq") => return ClockRoot::Cut,
+                many if many.iter().all(|(ty, _)| ty == "$anyseq") => {
+                    return ended(ClockRoot::Cut, at, inverted);
+                }
                 many => {
                     let types: std::collections::BTreeSet<String> =
                         many.iter().map(|(ty, _)| ty.clone()).collect();
-                    return ClockRoot::MultiDriven(types.into_iter().collect());
+                    return ended(
+                        ClockRoot::MultiDriven(types.into_iter().collect()),
+                        at,
+                        inverted,
+                    );
                 }
             }
         }
-        match self.driver.get(&at).and_then(|d| d.first()) {
+        let root = match self.driver.get(&at).and_then(|d| d.first()) {
             Some((ty, _)) => ClockRoot::Derived(ty.clone()),
             None => ClockRoot::Undriven,
+        };
+        ended(root, at, inverted)
+    }
+}
+
+/// mununu#1324 — for `sv cdc-lint`: the clock bits of `body`'s storage cells that are a copy of
+/// a top-level input through inverters and buffers, each mapped to the input's bit. The lint
+/// treats both edges of one net as one clock, so the parity is not returned: a flop on
+/// `posedge clk_n` with `clk_n = ~clk` is on `clk`'s clock, and its paths from a flop on
+/// `posedge clk` are same-clock paths, not crossings. A bit the walk cannot take to an input
+/// (a `$xor`, a `$mux`, a gate, a black box, a cut) is not in the map and keeps its own class.
+pub(crate) fn clock_bits_behind_inputs(body: &serde_json::Value) -> HashMap<i64, i64> {
+    let drivers = clock_drivers(body, &HashMap::new());
+    let mut out = HashMap::new();
+    let Some(cells) = body.get("cells").and_then(|c| c.as_object()) else {
+        return out;
+    };
+    for cell in cells.values() {
+        let Some(conns) = cell.get("connections") else {
+            continue;
+        };
+        for pin in ["CLK", "RD_CLK", "WR_CLK"] {
+            for bit in conns
+                .get(pin)
+                .and_then(|b| b.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|b| b.as_i64())
+            {
+                let walk = drivers.root_of(bit);
+                if walk.root == ClockRoot::Input && walk.end != bit {
+                    out.insert(bit, walk.end);
+                }
+            }
         }
     }
+    out
 }
 
 /// Scan the pre-flatten hierarchy JSON for cells whose `type` references a
@@ -5665,24 +6013,32 @@ mod tests {
                         value: "0".into(),
                         register: "k".into(),
                     },
+                    through: Vec::new(),
+                    passes: Vec::new(),
                 },
                 ClockDomain {
                     net: "clk_a".into(),
                     posedge: false,
                     cells: 1,
                     root: ClockRoot::Input,
+                    through: Vec::new(),
+                    passes: Vec::new(),
                 },
                 ClockDomain {
                     net: "clk_a".into(),
                     posedge: true,
                     cells: 2,
                     root: ClockRoot::Input,
+                    through: Vec::new(),
+                    passes: Vec::new(),
                 },
                 ClockDomain {
                     net: "clk_b".into(),
                     posedge: true,
                     cells: 1,
                     root: ClockRoot::Input,
+                    through: Vec::new(),
+                    passes: Vec::new(),
                 },
             ]
         );
@@ -6580,7 +6936,9 @@ endmodule
     /// Roadmap B2 at the seam: a clock traced through an inverter or a buffer to a top input is
     /// a root; a gated (`$and`), divided (a flop's `Q`) or buffered-gated clock is derived; a
     /// black-box instance's output (a PLL) is a root. The ports' directions come from
-    /// `port_directions`, as yosys writes them.
+    /// `port_directions`, as yosys writes them. Since mununu#1324 the buffered-gated clock is
+    /// keyed on the gate's output (`gclk`, the net the buffer copies) with the written net in
+    /// `through`, as a copy of an input is; before, on the written net `gclk_b`.
     #[test]
     fn clock_domains_marks_a_gated_or_divided_clock_as_derived() {
         let json = r#"{"modules": {"top": {
@@ -6625,7 +6983,7 @@ endmodule
                 ("clk".to_string(), None),
                 ("clk_n".to_string(), None),
                 ("div".to_string(), Some("$dff".to_string())),
-                ("gclk_b".to_string(), Some("$and".to_string())),
+                ("gclk".to_string(), Some("$and".to_string())),
                 ("pll_out".to_string(), None),
             ]
         );
@@ -6787,6 +7145,8 @@ endmodule
             posedge: true,
             cells: 1,
             root,
+            through: Vec::new(),
+            passes: Vec::new(),
         };
         let roots = [
             ClockRoot::Input,
@@ -7000,7 +7360,17 @@ endmodule
             let expected = match &d.root {
                 ClockRoot::Input => format!("{} (posedge, {cells})", d.net),
                 ClockRoot::Undriven => format!("{} (posedge, {cells}, undriven)", d.net),
+                // mununu#1324 — the gate `clk & en` passes the listed `clk` onto its rising
+                // edge; the divider's output edge is no input's.
+                ClockRoot::Derived(t) if t == "$and" => {
+                    assert_eq!(d.passes, vec!["posedge clk".to_string()], "{}", d.net);
+                    format!(
+                        "{} (posedge, {cells}, derived: driven by `{t}`, on `posedge clk` while the gate passes)",
+                        d.net
+                    )
+                }
                 ClockRoot::Derived(t) => {
+                    assert!(d.passes.is_empty(), "{}", d.net);
                     format!("{} (posedge, {cells}, derived: driven by `{t}`)", d.net)
                 }
                 ClockRoot::BlackBox(t) => {
@@ -7408,6 +7778,8 @@ endmodule
                 posedge: true,
                 cells: 1,
                 root: root.clone(),
+                through: Vec::new(),
+                passes: Vec::new(),
             }];
             assert!(domains[0].is_free_source(), "{root:?}");
             assert_eq!(domains[0].derived_from(), None, "{root:?}");
@@ -7614,6 +7986,8 @@ endmodule
             posedge: true,
             cells: 2,
             root: ClockRoot::Derived("$and".into()),
+            through: Vec::new(),
+            passes: Vec::new(),
         }];
         let Err(e) =
             refuse_merged_clock_domains(&gated, &YosysOptions::default(), MergeOptIn::Offered)
@@ -9303,6 +9677,8 @@ endmodule
             posedge: true,
             cells: 1,
             root: ClockRoot::Input,
+            through: Vec::new(),
+            passes: Vec::new(),
         }];
         for usage in [PerModuleUse::Standalone, PerModuleUse::Composed] {
             for domains in [&one_input[..], &[][..]] {
@@ -9318,6 +9694,8 @@ endmodule
             posedge: true,
             cells: 1,
             root: ClockRoot::Derived("$and".into()),
+            through: Vec::new(),
+            passes: Vec::new(),
         });
         assert!(
             refuse_module_clocks("m", "top.u_m", &mixed, &yopts, PerModuleUse::Composed).is_err()
@@ -12202,5 +12580,856 @@ mod lift_cache_tests {
             "the lift under MUNUNU_KEEP_YOSYS_TMP ran the tools and kept its directory"
         );
         assert_eq!(lift().cache, LiftCacheOutcome::Hit);
+    }
+}
+
+/// mununu#1324 — the clock-domain scan on the netlists the lift's own script wrote (captured
+/// 2026-12-12 in `mununu-sva` 2026-12-10 with `MUNUNU_KEEP_YOSYS_TMP`, `clocks.json` after
+/// `flatten` + `opt_clean`; `src` attributes dropped) for every shape of what can lie between a
+/// flop's clock pin and the net it is written on.
+#[cfg(test)]
+pub(crate) mod x1324_tests {
+    use super::*;
+
+    pub(crate) const X1324_BBOX_INV_CLOCKS: &str = r#"{"modules":{"bbox_inv":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[7],"D":[4],"Q":[5]}},"u":{"hide_name":0,"type":"clkbuf","parameters":{},"attributes":{"hdlname":"u"},"connections":{"a":[6],"y":[7]}}},"netnames":{"cb":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"cb","keep":"00000000000000000000000000000001"}},"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk_n":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"clk_n","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_BBOX_INV_HIER: &str = r#"{"modules":{"bbox_inv":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$1":{"hide_name":1,"type":"$buf","parameters":{"WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[6],"Y":[7]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[4],"Q":[5]}},"u":{"hide_name":0,"type":"clkbuf","parameters":{},"attributes":{"hdlname":"u"},"port_directions":{"a":"input","y":"output"},"connections":{"a":[7],"y":[8]}}},"netnames":{"$0y":{"hide_name":1,"bits":[6],"attributes":{}},"cb":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"cb"}},"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk"}},"clk_n":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"clk_n"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0"}}}},"clkbuf":{"attributes":{"mununu_missing_module":"1","blackbox":"00000000000000000000000000000001"},"ports":{"a":{"direction":"input","bits":[2]},"y":{"direction":"output","bits":[3]}},"cells":{},"netnames":{"a":{"hide_name":0,"bits":[2],"attributes":{}},"y":{"hide_name":0,"bits":[3],"attributes":{}}}}}}"#;
+    pub(crate) const X1324_BUF_COPY_CLOCKS: &str = r#"{"modules":{"buf_copy":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk2":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk2","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_DOUBLE_INV_CLOCKS: &str = r#"{"modules":{"double_inv":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$2":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[6],"Y":[7]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[7],"D":[4],"Q":[5]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk_n":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"clk_n","keep":"00000000000000000000000000000001"}},"clk_nn":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"clk_nn","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_ICG_LATCH_CLOCKS: &str = r#"{"modules":{"icg_latch":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"en":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$5":{"hide_name":1,"type":"$dlatch","parameters":{"EN_POLARITY":"00000000000000000000000000000000","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"D":"input","EN":"input","Q":"output"},"connections":{"D":[7],"EN":[2],"Q":[8]}},"$6":{"hide_name":1,"type":"$and","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[2],"B":[8],"Y":[9]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[9],"D":[5],"Q":[6]}},"$procmux$3":{"hide_name":1,"type":"$mux","parameters":{"WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","B":"input","S":"input","Y":"output"},"connections":{"A":[3],"B":["x"],"S":[2],"Y":[7]}}},"netnames":{"$4":{"hide_name":1,"bits":[7],"attributes":{}},"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"en":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"en","keep":"00000000000000000000000000000001"}},"en_l":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"en_l","keep":"00000000000000000000000000000001"}},"gclk":{"hide_name":0,"bits":[9],"attributes":{"hdlname":"gclk","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_INV_DERIVED_CLOCKS: &str = r#"{"modules":{"inv_derived":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"en":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$0":{"hide_name":1,"type":"$and","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[2],"B":[3],"Y":[7]}},"$2":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[7],"Y":[8]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[5],"Q":[6]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"en":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"en","keep":"00000000000000000000000000000001"}},"g":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"g","keep":"00000000000000000000000000000001"}},"gn":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"gn","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_INV_EDGE_CLOCKS: &str = r#"{"modules":{"inv_edge":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[6],"D":[4],"Q":[5]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk_n":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"clk_n","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_MIXED_EDGES_CLOCKS: &str = r#"{"modules":{"mixed_edges":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q1":{"direction":"output","bits":[4]},"q2":{"direction":"output","bits":[5]},"q3":{"direction":"output","bits":[6]},"q4":{"direction":"output","bits":[7]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[8]}},"$driver$q1":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$q2":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000000","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$q3":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[4],"Q":[6]}},"$driver$q4":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000000","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[4],"Q":[7]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk_n":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"clk_n","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q1":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q1","init":"0","keep":"00000000000000000000000000000001"}},"q2":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q2","init":"0","keep":"00000000000000000000000000000001"}},"q3":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"q3","init":"0","keep":"00000000000000000000000000000001"}},"q4":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"q4","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_MUX_CLK_CLOCKS: &str = r#"{"modules":{"mux_clk":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk_a":{"direction":"input","bits":[2]},"clk_b":{"direction":"input","bits":[3]},"sel":{"direction":"input","bits":[4]},"d":{"direction":"input","bits":[5]},"q":{"direction":"output","bits":[6]},"r":{"direction":"output","bits":[7]}},"cells":{"$0":{"hide_name":1,"type":"$mux","parameters":{"WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","B":"input","S":"input","Y":"output"},"connections":{"A":[3],"B":[2],"S":[4],"Y":[8]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[5],"Q":[6]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[6],"Q":[7]}}},"netnames":{"clk_a":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk_a","keep":"00000000000000000000000000000001"}},"clk_b":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"clk_b","keep":"00000000000000000000000000000001"}},"cm":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"cm","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}},"sel":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"sel","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_NEG_GATE_CLOCKS: &str = r#"{"modules":{"neg_gate":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"en":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$0":{"hide_name":1,"type":"$and","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[2],"B":[3],"Y":[7]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000000","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[7],"D":[5],"Q":[6]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"en":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"en","keep":"00000000000000000000000000000001"}},"g":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"g","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_INV_ENABLE_CLOCKS: &str = r#"{"creator":"Yosys 0.71+230 (git sha1 f144d5186, Release, Clang /usr/bin/clang++ 21.1.8)","modules":{"inv_enable":{"attributes":{"top":"00000000000000000000000000000001","src":"work.sv:1.8"},"ports":{"clk":{"direction":"input","bits":[2]},"en_n":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:2.18-2.23"},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[3],"Y":[7]}},"$1":{"hide_name":1,"type":"$and","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:2.12-2.23"},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[2],"B":[7],"Y":[8]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:4.3"},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:5.3"},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[5],"Q":[6]}}},"netnames":{"$0y":{"hide_name":1,"bits":[7],"attributes":{}},"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001","src":"work.sv:1.25"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001","src":"work.sv:1.48"}},"en_n":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"en_n","keep":"00000000000000000000000000000001","src":"work.sv:1.36"}},"g":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"g","keep":"00000000000000000000000000000001","src":"work.sv:2.8"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001","src":"work.sv:1.62"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001","src":"work.sv:1.76"}}}}}}"#;
+    pub(crate) const X1324_PRE_INV_GATE_CLOCKS: &str = r#"{"creator":"Yosys 0.71+230 (git sha1 f144d5186, Release, Clang /usr/bin/clang++ 21.1.8)","modules":{"pre_inv_gate":{"attributes":{"top":"00000000000000000000000000000001","src":"work.sv:1.8"},"ports":{"clk":{"direction":"input","bits":[2]},"en":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:2.12-2.16"},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[7]}},"$1":{"hide_name":1,"type":"$and","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:2.12-2.21"},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[7],"B":[3],"Y":[8]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:4.3"},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:5.3"},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[5],"Q":[6]}}},"netnames":{"$0y":{"hide_name":1,"bits":[7],"attributes":{}},"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001","src":"work.sv:1.27"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001","src":"work.sv:1.48"}},"en":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"en","keep":"00000000000000000000000000000001","src":"work.sv:1.38"}},"g":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"g","keep":"00000000000000000000000000000001","src":"work.sv:2.8"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001","src":"work.sv:1.62"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001","src":"work.sv:1.76"}}}}}}"#;
+    pub(crate) const X1324_PRE_INV_NEG_Q_CLOCKS: &str = r#"{"creator":"Yosys 0.71+230 (git sha1 f144d5186, Release, Clang /usr/bin/clang++ 21.1.8)","modules":{"pre_inv_neg_q":{"attributes":{"top":"00000000000000000000000000000001","src":"work.sv:1.8"},"ports":{"clk":{"direction":"input","bits":[2]},"en":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:2.12-2.16"},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[7]}},"$1":{"hide_name":1,"type":"$and","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:2.12-2.21"},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[7],"B":[3],"Y":[8]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000000","WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:4.3"},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:5.3"},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[5],"Q":[6]}}},"netnames":{"$0y":{"hide_name":1,"bits":[7],"attributes":{}},"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001","src":"work.sv:1.28"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001","src":"work.sv:1.49"}},"en":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"en","keep":"00000000000000000000000000000001","src":"work.sv:1.39"}},"g":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"g","keep":"00000000000000000000000000000001","src":"work.sv:2.8"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001","src":"work.sv:1.63"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001","src":"work.sv:1.77"}}}}}}"#;
+    pub(crate) const X1324_NEG_ON_INV_CLOCKS: &str = r#"{"modules":{"neg_on_inv":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000000","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[6],"D":[4],"Q":[5]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk_n":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"clk_n","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_PORT_INV_CLOCKS: &str = r#"{"modules":{"port_inv":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$u.q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[6],"D":[4],"Q":[5]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk_n":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"clk_n","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","keep":"00000000000000000000000000000001"}},"u.c":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"u c","keep":"00000000000000000000000000000001"}},"u.d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"u d","keep":"00000000000000000000000000000001"}},"u.q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"u q","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_TRUE_CROSSING_CLOCKS: &str = r#"{"modules":{"true_crossing":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk_a":{"direction":"input","bits":[2]},"clk_b":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"qa":{"direction":"output","bits":[5]},"qb":{"direction":"output","bits":[6]},"qn":{"direction":"output","bits":[7]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[8]}},"$driver$qa":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$qb":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[3],"D":[5],"Q":[6]}},"$driver$qn":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[5],"Q":[7]}}},"netnames":{"clk_a":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk_a","keep":"00000000000000000000000000000001"}},"clk_an":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"clk_an","keep":"00000000000000000000000000000001"}},"clk_b":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"clk_b","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"qa":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"qa","init":"0","keep":"00000000000000000000000000000001"}},"qb":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"qb","init":"0","keep":"00000000000000000000000000000001"}},"qn":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"qn","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_XOR_CONST_CLOCKS: &str = r#"{"modules":{"xor_const":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$auto$opt_expr.cc:631:replace_const_cells$1":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[6],"D":[4],"Q":[5]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"cx":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"cx","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_XOR_SIG_CLOCKS: &str = r#"{"modules":{"xor_sig":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"pol":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$0":{"hide_name":1,"type":"$xor","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[2],"B":[3],"Y":[7]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[7],"D":[5],"Q":[6]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"cx":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"cx","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"pol":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"pol","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+
+    /// (case, flat netlist, hierarchy snapshot or none).
+    fn captures() -> Vec<(&'static str, &'static str, &'static str)> {
+        vec![
+            ("bbox_inv", X1324_BBOX_INV_CLOCKS, X1324_BBOX_INV_HIER),
+            ("buf_copy", X1324_BUF_COPY_CLOCKS, ""),
+            ("double_inv", X1324_DOUBLE_INV_CLOCKS, ""),
+            ("icg_latch", X1324_ICG_LATCH_CLOCKS, ""),
+            ("inv_derived", X1324_INV_DERIVED_CLOCKS, ""),
+            ("inv_edge", X1324_INV_EDGE_CLOCKS, ""),
+            ("inv_enable", X1324_INV_ENABLE_CLOCKS, ""),
+            ("mixed_edges", X1324_MIXED_EDGES_CLOCKS, ""),
+            ("mux_clk", X1324_MUX_CLK_CLOCKS, ""),
+            ("neg_gate", X1324_NEG_GATE_CLOCKS, ""),
+            ("neg_on_inv", X1324_NEG_ON_INV_CLOCKS, ""),
+            ("port_inv", X1324_PORT_INV_CLOCKS, ""),
+            ("pre_inv_gate", X1324_PRE_INV_GATE_CLOCKS, ""),
+            ("pre_inv_neg_q", X1324_PRE_INV_NEG_Q_CLOCKS, ""),
+            ("true_crossing", X1324_TRUE_CROSSING_CLOCKS, ""),
+            ("xor_const", X1324_XOR_CONST_CLOCKS, ""),
+            ("xor_sig", X1324_XOR_SIG_CLOCKS, ""),
+        ]
+    }
+
+    fn scan(flat: &str, hier: &str) -> Vec<ClockDomain> {
+        clock_domains_with_hierarchy(flat, hier).expect("a netlist")
+    }
+
+    /// Every capture with the domains the scan gives it:
+    /// `(net, posedge, cells, root, through, passes)`. A copy of an input through inverters and
+    /// buffers is keyed on the input and the edge of it; a copy through anything else keeps its
+    /// own net and root; a gate names the edge of each listed clock its cells fire on while it
+    /// passes that clock.
+    type Domain = (
+        &'static str,
+        bool,
+        usize,
+        ClockRoot,
+        Vec<&'static str>,
+        Vec<&'static str>,
+    );
+
+    fn expected() -> Vec<(&'static str, Vec<Domain>)> {
+        use ClockRoot::*;
+        let and = || Derived("$and".into());
+        vec![
+            (
+                "bbox_inv",
+                vec![
+                    ("cb", true, 1, BlackBox("clkbuf".into()), vec![], vec![]),
+                    ("clk", true, 1, Input, vec![], vec![]),
+                ],
+            ),
+            ("buf_copy", vec![("clk", true, 2, Input, vec![], vec![])]),
+            (
+                "double_inv",
+                vec![("clk", true, 2, Input, vec!["posedge clk_nn"], vec![])],
+            ),
+            // `gclk = clk & en_l`, `en_l` a latch output: the gate passes `clk` onto its rising
+            // edge; the latch output is no listed clock, nothing is said of it.
+            (
+                "icg_latch",
+                vec![
+                    ("clk", true, 1, Input, vec![], vec![]),
+                    ("gclk", true, 1, and(), vec![], vec!["posedge clk"]),
+                ],
+            ),
+            // `posedge gn`, `gn = ~(clk & en)`: the gate's falling edge, which is `clk`'s.
+            (
+                "inv_derived",
+                vec![
+                    ("clk", true, 1, Input, vec![], vec![]),
+                    (
+                        "g",
+                        false,
+                        1,
+                        and(),
+                        vec!["posedge gn"],
+                        vec!["negedge clk"],
+                    ),
+                ],
+            ),
+            (
+                "inv_edge",
+                vec![
+                    ("clk", false, 1, Input, vec!["posedge clk_n"], vec![]),
+                    ("clk", true, 1, Input, vec![], vec![]),
+                ],
+            ),
+            // `g = clk & ~en_n`: the inverter is on the enable, the clock passes uninverted.
+            (
+                "inv_enable",
+                vec![
+                    ("clk", true, 1, Input, vec![], vec![]),
+                    ("g", true, 1, and(), vec![], vec!["posedge clk"]),
+                ],
+            ),
+            (
+                "mixed_edges",
+                vec![
+                    ("clk", false, 2, Input, vec!["posedge clk_n"], vec![]),
+                    ("clk", true, 2, Input, vec!["negedge clk_n"], vec![]),
+                ],
+            ),
+            (
+                "mux_clk",
+                vec![
+                    ("clk_a", true, 1, Input, vec![], vec![]),
+                    ("cm", true, 1, Derived("$mux".into()), vec![], vec![]),
+                ],
+            ),
+            // `negedge g`, `g = clk & en`: the gate's falling edge is `clk`'s.
+            (
+                "neg_gate",
+                vec![
+                    ("clk", true, 1, Input, vec![], vec![]),
+                    ("g", false, 1, and(), vec![], vec!["negedge clk"]),
+                ],
+            ),
+            (
+                "neg_on_inv",
+                vec![("clk", true, 2, Input, vec!["negedge clk_n"], vec![])],
+            ),
+            (
+                "port_inv",
+                vec![
+                    ("clk", false, 1, Input, vec!["posedge clk_n"], vec![]),
+                    ("clk", true, 1, Input, vec![], vec![]),
+                ],
+            ),
+            // `posedge g`, `g = ~clk & en`: the gate's rising edge is `clk`'s falling one.
+            (
+                "pre_inv_gate",
+                vec![
+                    ("clk", true, 1, Input, vec![], vec![]),
+                    ("g", true, 1, and(), vec![], vec!["negedge clk"]),
+                ],
+            ),
+            // The same gate beside a `negedge clk` cell: the same edge.
+            (
+                "pre_inv_neg_q",
+                vec![
+                    ("clk", false, 1, Input, vec![], vec![]),
+                    ("g", true, 1, and(), vec![], vec!["negedge clk"]),
+                ],
+            ),
+            (
+                "true_crossing",
+                vec![
+                    ("clk_a", false, 1, Input, vec!["posedge clk_an"], vec![]),
+                    ("clk_a", true, 1, Input, vec![], vec![]),
+                    ("clk_b", true, 1, Input, vec![], vec![]),
+                ],
+            ),
+            (
+                "xor_const",
+                vec![
+                    ("clk", false, 1, Input, vec!["posedge cx"], vec![]),
+                    ("clk", true, 1, Input, vec![], vec![]),
+                ],
+            ),
+            (
+                "xor_sig",
+                vec![
+                    ("clk", true, 1, Input, vec![], vec![]),
+                    ("cx", true, 1, Derived("$xor".into()), vec![], vec![]),
+                ],
+            ),
+        ]
+    }
+
+    /// mununu#1324 — what lies between a flop's clock pin and the net it is written on, one
+    /// capture per shape: the input itself; a buffered copy (folded by `opt_clean`); one
+    /// inverter (`posedge clk_n` = `negedge clk`, directly, through a module port after
+    /// `flatten`, and as `clk ^ 1'b1`, which yosys folds into `$not`); two inverters (the same
+    /// edge: one domain); a `negedge` flop on the inverted copy (the same edge as `posedge
+    /// clk`: one domain); both polarities across four flops (two domains, each with its copy);
+    /// a `$xor` with a signal (parity unknown: `derived`, its own net); a `$mux` of two clocks
+    /// and a latch-based clock gate (`derived`, on the rising edge of the driver's output); an
+    /// inverted gated clock and a `negedge` cell on a gate's output (`derived`, keyed on the
+    /// driver's output and its FALLING edge — the inverter is read the same way as for an
+    /// input); a gate with the inverter before it (`~clk & en`), beside a `posedge` and beside
+    /// a `negedge` cell of `clk`, and a gate with the inverter on its enable (`clk & ~en_n`):
+    /// each names the edge of `clk` its cells fire on while the gate passes; a black-box
+    /// boundary (`rooted at black box`). The reproducer of the issue is the `inv_edge` row: on
+    /// `main` its second domain was `clk_n (posedge, 1 cell)`, an independent input clock.
+    #[test]
+    fn x1324_a_copy_of_an_input_through_inverters_is_keyed_on_the_input_and_its_edge() {
+        let captures = captures();
+        let expected = expected();
+        assert_eq!(
+            captures.iter().map(|c| c.0).collect::<Vec<_>>(),
+            expected.iter().map(|e| e.0).collect::<Vec<_>>(),
+            "one expectation per capture"
+        );
+        for ((name, flat, hier), (_, want)) in captures.into_iter().zip(expected) {
+            type Got = (String, bool, usize, ClockRoot, Vec<String>, Vec<String>);
+            let got: Vec<Got> = scan(flat, hier)
+                .into_iter()
+                .map(|d| (d.net, d.posedge, d.cells, d.root, d.through, d.passes))
+                .collect();
+            let want: Vec<Got> = want
+                .into_iter()
+                .map(|(n, p, c, r, t, g)| {
+                    (
+                        n.to_string(),
+                        p,
+                        c,
+                        r,
+                        t.into_iter().map(String::from).collect(),
+                        g.into_iter().map(String::from).collect(),
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    /// mununu#1324 — the parity of a clock copy is a proof obligation: it is established only
+    /// along a chain of inverters and buffers, every pass-through cell is one or the other, and
+    /// a domain behind any other cell is never keyed onto an input's edge: behind a `$`-cell it
+    /// is keyed on that cell's output and the edge of it (`derived`, the parity of the chain
+    /// between them folded the same way); behind a black box or a cut it keeps its own net and
+    /// root with nothing in `through`.
+    #[test]
+    fn x1324_parity_is_established_only_along_inverters_and_buffers() {
+        const BUFFERS: &[&str] = &["$buf", "$pos", "$_BUF_"];
+        for ty in CLOCK_PASS_THROUGH {
+            assert!(
+                CLOCK_INVERTERS.contains(ty) != BUFFERS.contains(ty),
+                "{ty}: an inverter or a buffer, not both and not neither"
+            );
+        }
+        for ty in CLOCK_INVERTERS.iter().chain(BUFFERS) {
+            assert!(CLOCK_PASS_THROUGH.contains(ty), "{ty} is a pass-through");
+        }
+        for (name, flat, hier) in captures() {
+            for d in scan(flat, hier) {
+                if !matches!(d.root, ClockRoot::Input | ClockRoot::Derived(_)) {
+                    assert!(
+                        d.through.is_empty(),
+                        "{name}: {} is keyed on its own net",
+                        d.net
+                    );
+                }
+                // An edge on a listed clock is read off one `$and` / `$or` only.
+                if !matches!(&d.root, ClockRoot::Derived(t) if CLOCK_GATES.contains(&t.as_str())) {
+                    assert!(d.passes.is_empty(), "{name}: {} passes nothing", d.net);
+                }
+            }
+        }
+        // The walk itself: one inverter flips, two restore, a buffer keeps.
+        let drivers = clock_drivers(
+            &serde_json::json!({
+                "ports": {"clk": {"direction": "input", "bits": [2]}},
+                "cells": {
+                    "n1": {"type": "$not", "port_directions": {"A": "input", "Y": "output"}, "connections": {"A": [2], "Y": [3]}},
+                    "n2": {"type": "$not", "port_directions": {"A": "input", "Y": "output"}, "connections": {"A": [3], "Y": [4]}},
+                    "b1": {"type": "$buf", "port_directions": {"A": "input", "Y": "output"}, "connections": {"A": [4], "Y": [5]}},
+                    "x1": {"type": "$xor", "port_directions": {"A": "input", "B": "input", "Y": "output"}, "connections": {"A": [2], "B": [6], "Y": [7]}}
+                }
+            }),
+            &HashMap::new(),
+        );
+        let walk = |bit| {
+            let w = drivers.root_of(bit);
+            (w.root, w.end, w.inverted)
+        };
+        assert_eq!(walk(2), (ClockRoot::Input, 2, false));
+        assert_eq!(walk(3), (ClockRoot::Input, 2, true));
+        assert_eq!(walk(4), (ClockRoot::Input, 2, false));
+        assert_eq!(walk(5), (ClockRoot::Input, 2, false));
+        assert_eq!(walk(7), (ClockRoot::Derived("$xor".into()), 7, false));
+        // Behind a `$`-cell the parity is the chain's between the cell and the pin: an
+        // inverted copy of the `$xor` output ends at the `$xor`, inverted.
+        let drivers = clock_drivers(
+            &serde_json::json!({
+                "ports": {"clk": {"direction": "input", "bits": [2]}},
+                "cells": {
+                    "x1": {"type": "$xor", "port_directions": {"A": "input", "B": "input", "Y": "output"}, "connections": {"A": [2], "B": [6], "Y": [7]}},
+                    "n1": {"type": "$not", "port_directions": {"A": "input", "Y": "output"}, "connections": {"A": [7], "Y": [8]}}
+                }
+            }),
+            &HashMap::new(),
+        );
+        let w = drivers.root_of(8);
+        assert_eq!(
+            (w.root, w.end, w.inverted),
+            (ClockRoot::Derived("$xor".into()), 7, true)
+        );
+    }
+
+    /// mununu#1324 / mununu#1256 — both edges of one input clock, written directly or through
+    /// an inverted copy: refused without the flag in words that offer no flag (a limit of the
+    /// technique); under the flag the lift goes through with the caveat that neither verdict
+    /// transfers. A copy on the same edge is one domain and lifts by default. Every other
+    /// refused shape still offers the flag.
+    #[test]
+    fn x1324_both_edges_of_one_input_are_refused_without_offering_the_flag() {
+        use crate::adapter::slang::verify_auto_text::{
+            MergedClockShape, merged_clock_domains_note,
+        };
+        let refuse = |domains: &[ClockDomain]| {
+            refuse_merged_clock_domains(domains, &YosysOptions::default(), MergeOptIn::Offered)
+                .err()
+                .map(|e| e.message)
+        };
+        let merged = YosysOptions {
+            merge_clock_domains: true,
+            ..Default::default()
+        };
+        let both_edges = [
+            "inv_edge",
+            "port_inv",
+            "xor_const",
+            "mixed_edges",
+            "true_crossing",
+        ];
+        let one_domain = ["buf_copy", "double_inv", "neg_on_inv"];
+        for (name, flat, hier) in captures() {
+            let domains = scan(flat, hier);
+            let message = refuse(&domains);
+            if both_edges.contains(&name) {
+                let message = message.unwrap_or_else(|| panic!("{name}: refused by default"));
+                let input = domains[0].net.clone();
+                for needle in [
+                    format!("both edges of `{input}`"),
+                    "a limit of the technique".to_string(),
+                    "no flag of this verb changes".to_string(),
+                    "Verify the cells of each edge as a design of their own".to_string(),
+                ] {
+                    assert!(message.contains(&needle), "{name}: {needle}: {message}");
+                }
+                assert!(
+                    !message.contains("--merge-clock-domains"),
+                    "{name}: {message}"
+                );
+                assert!(
+                    refuse_merged_clock_domains(&domains, &merged, MergeOptIn::Offered).is_ok()
+                );
+                let described: Vec<String> = domains
+                    .iter()
+                    .map(|d| describe_clock_domains(std::slice::from_ref(d)))
+                    .collect();
+                assert_eq!(
+                    MergedClockShape::of(&described),
+                    MergedClockShape::NotARunOfTheDesign,
+                    "{name}"
+                );
+                let note = merged_clock_domains_note(&described).expect("a merge");
+                assert!(
+                    note.summary.contains("neither verdict transfers"),
+                    "{name}: {}",
+                    note.summary
+                );
+                assert!(
+                    note.detail.contains("both edges of one clock"),
+                    "{name}: {}",
+                    note.detail
+                );
+                assert!(
+                    note.detail.contains("no flag of this verb"),
+                    "{name}: {}",
+                    note.detail
+                );
+            } else if one_domain.contains(&name) {
+                assert_eq!(message, None, "{name}: one domain lifts by default");
+                assert_eq!(domains.len(), 1, "{name}");
+            } else {
+                let message = message.unwrap_or_else(|| panic!("{name}: refused by default"));
+                assert!(
+                    message.contains("--merge-clock-domains"),
+                    "{name}: the flag is offered: {message}"
+                );
+            }
+        }
+        // Written directly: `posedge clk` and `negedge clk`, no copy.
+        let direct = vec![
+            ClockDomain {
+                net: "clk".into(),
+                posedge: false,
+                cells: 1,
+                root: ClockRoot::Input,
+                through: Vec::new(),
+                passes: Vec::new(),
+            },
+            ClockDomain {
+                net: "clk".into(),
+                posedge: true,
+                cells: 1,
+                root: ClockRoot::Input,
+                through: Vec::new(),
+                passes: Vec::new(),
+            },
+        ];
+        let message = refuse(&direct).expect("refused");
+        assert!(
+            message.contains("both edges of `clk`") && !message.contains("--merge-clock-domains"),
+            "{message}"
+        );
+        assert!(both_edges_of_one_input(&direct).is_some());
+        assert!(both_edges_of_one_input(&direct[1..]).is_none());
+    }
+
+    /// mununu#1324 — how a copy is described: the input and its edge first, then how the design
+    /// wrote it.
+    #[test]
+    fn x1324_a_copy_is_described_by_the_input_and_how_the_design_wrote_it() {
+        let (_, flat, hier) = captures()
+            .into_iter()
+            .find(|c| c.0 == "inv_edge")
+            .expect("inv_edge");
+        assert_eq!(
+            describe_clock_domains(&scan(flat, hier)),
+            "clk (negedge, 1 cell, written as `posedge clk_n`: an inverted copy of `clk`), clk (posedge, 1 cell)"
+        );
+        let (_, flat, hier) = captures()
+            .into_iter()
+            .find(|c| c.0 == "double_inv")
+            .expect("double_inv");
+        assert_eq!(
+            describe_clock_domains(&scan(flat, hier)),
+            "clk (posedge, 2 cells, written as `posedge clk_nn`: a copy of `clk`)"
+        );
+        let (_, flat, hier) = captures()
+            .into_iter()
+            .find(|c| c.0 == "inv_derived")
+            .expect("inv_derived");
+        assert_eq!(
+            describe_clock_domains(&scan(flat, hier)),
+            "clk (posedge, 1 cell), g (negedge, 1 cell, derived: driven by `$and`, on `negedge clk` while the gate passes, written as `posedge gn`: an inverted copy of `g`)"
+        );
+    }
+
+    /// mununu#1324 — what varies is the edge of a listed clock a gate's cells fire on while
+    /// the gate passes that clock, read off ONE `$and` / `$or` cell (`CLOCK_GATES`) and
+    /// compared with that clock's own listed edge. Verilator, 200 random cycles, the gate
+    /// passing: `inv_derived` (`posedge gn`, `gn = ~(clk & en)`), `neg_gate` (`negedge g`,
+    /// `g = clk & en`) and `pre_inv_gate` (`posedge g`, `g = ~clk & en`) never fail the issue's
+    /// assertion beside `posedge clk` while the merged model says VIOLATED, so their shape is
+    /// `NotARunOfTheDesign`; `pre_inv_neg_q` (the same gate beside `negedge clk`) fails at
+    /// t = 40 and `inv_enable` (`clk & ~en_n`, enable low) at t = 35 — runs of the design, the
+    /// conditional derived caveat. Also enumerated: `clk & ~clk2` with all three listed (no
+    /// transfer: one input is enough), a gate whose clock input is not a clock of the list
+    /// (nothing recorded, conditional), the `$mux`, the latch-based gate and the `$xor`
+    /// (conditional), both edges of a listed clock or of the gate's output beside a gate (no
+    /// transfer, as before), a lone derived domain (conditional). Two rules of the previous
+    /// head are retired here: "derived and input domains on different edges claim no
+    /// transfer" — `pre_inv_neg_q` measured it false — and "a `negedge` derived entry beside
+    /// another domain claims no transfer" — for a gate it is this check; for a `$mux` of two
+    /// clocks it was an over-claim (a `negedge` cell on the mux output ticks with `posedge
+    /// clk_a` when the mux selects `clk_b`: argued, not measured); the rows "two gates on both
+    /// edges" and "negedge mux beside an input" are conditional now. Before 33c83f8d:
+    /// `gn (posedge, 1 cell, derived: driven by `$and`)` and "a VIOLATED is then a run of the
+    /// design" for all five gates.
+    #[test]
+    fn x1324_a_derived_clock_on_the_falling_edge_of_its_driver_claims_no_transfer() {
+        use crate::adapter::slang::verify_auto_text::{
+            MergedClockShape as Shape, merged_clock_domains_note,
+        };
+        let described = |domains: &[ClockDomain]| -> Vec<String> {
+            domains
+                .iter()
+                .map(|d| describe_clock_domains(std::slice::from_ref(d)))
+                .collect()
+        };
+        let check = |name: &str, domains: &[ClockDomain], want: Shape| {
+            let described = described(domains);
+            assert_eq!(Shape::of(&described), want, "{name}: {described:?}");
+            let note = merged_clock_domains_note(&described).expect("a merge");
+            assert_eq!(
+                note.summary.contains("neither verdict transfers"),
+                want == Shape::NotARunOfTheDesign,
+                "{name}: {}",
+                note.summary
+            );
+            assert_eq!(
+                note.detail.contains("only under two conditions"),
+                want == Shape::Derived,
+                "{name}: {}",
+                note.detail
+            );
+            if want == Shape::NotARunOfTheDesign {
+                assert!(
+                    note.detail.contains("onto the other edge of it")
+                        && note.detail.contains("with the gating as a clock enable"),
+                    "{name}: {}",
+                    note.detail
+                );
+            }
+        };
+        // (capture, the gate's `passes`, the shape beside the capture's other domain)
+        let gates = [
+            ("inv_derived", "negedge clk", Shape::NotARunOfTheDesign),
+            ("neg_gate", "negedge clk", Shape::NotARunOfTheDesign),
+            ("pre_inv_gate", "negedge clk", Shape::NotARunOfTheDesign),
+            ("pre_inv_neg_q", "negedge clk", Shape::Derived),
+            ("inv_enable", "posedge clk", Shape::Derived),
+            ("icg_latch", "posedge clk", Shape::Derived),
+        ];
+        let no_edge_read = ["mux_clk", "xor_sig"];
+        for (name, flat, hier) in captures() {
+            let domains = scan(flat, hier);
+            if let Some((_, passes, want)) = gates.iter().find(|(n, _, _)| *n == name) {
+                let gate = domains
+                    .iter()
+                    .find(|d| d.derived_from().is_some())
+                    .unwrap_or_else(|| panic!("{name}: a derived domain"));
+                assert_eq!(gate.passes, vec![passes.to_string()], "{name}");
+                check(name, &domains, *want);
+                // Refused by default as derived, the flag offered: the lift under it carries
+                // the caveat checked above.
+                let message = refuse_merged_clock_domains(
+                    &domains,
+                    &YosysOptions::default(),
+                    MergeOptIn::Offered,
+                )
+                .err()
+                .map(|e| e.message)
+                .unwrap_or_else(|| panic!("{name}: refused by default"));
+                assert!(
+                    message.contains("derived from logic")
+                        && message.contains("--merge-clock-domains"),
+                    "{name}: {message}"
+                );
+            } else if no_edge_read.contains(&name) {
+                assert!(domains.iter().all(|d| d.passes.is_empty()), "{name}");
+                check(name, &domains, Shape::Derived);
+            }
+        }
+        let domain =
+            |net: &str, posedge: bool, root: ClockRoot, through: &[&str], passes: &[&str]| {
+                ClockDomain {
+                    net: net.into(),
+                    posedge,
+                    cells: 1,
+                    root,
+                    through: through.iter().map(|t| t.to_string()).collect(),
+                    passes: passes.iter().map(|p| p.to_string()).collect(),
+                }
+            };
+        let gate = || ClockRoot::Derived("$and".into());
+        let input = |net: &str, posedge: bool| domain(net, posedge, ClockRoot::Input, &[], &[]);
+        // `g = clk & ~clk2`, all three listed on `posedge`: one input on the wrong edge is
+        // enough.
+        check(
+            "and of clk and ~clk2",
+            &[
+                input("clk", true),
+                input("clk2", true),
+                domain("g", true, gate(), &[], &["negedge clk2", "posedge clk"]),
+            ],
+            Shape::NotARunOfTheDesign,
+        );
+        // A gate whose clock input is not a clock of the list: nothing read, conditional.
+        check(
+            "gate of an unlisted clock",
+            &[input("clk", true), domain("g", true, gate(), &[], &[])],
+            Shape::Derived,
+        );
+        // A `negedge` cell on the inverted copy of the gate's output: the gate's rising edge,
+        // `clk`'s rising edge.
+        check(
+            "negedge on the inverted gate",
+            &[
+                input("clk", true),
+                domain("g", true, gate(), &["negedge gn"], &["posedge clk"]),
+            ],
+            Shape::Derived,
+        );
+        // A gate passing `clk` onto its rising edge beside a `negedge clk` cell: the other
+        // edge (the mirror of `pre_inv_neg_q`).
+        check(
+            "gate beside a negedge input cell",
+            &[
+                input("clk", false),
+                domain("g", true, gate(), &[], &["posedge clk"]),
+            ],
+            Shape::NotARunOfTheDesign,
+        );
+        // Retired rule: a derived domain beside an input cell on the other edge, with no edge
+        // read (a `$mux`), is conditional — a `negedge` cell on `mux(clk_a, clk_b)` ticks with
+        // `posedge clk_a` when the mux selects `clk_b`.
+        check(
+            "negedge mux beside an input",
+            &[
+                input("clk_a", true),
+                domain("m", false, ClockRoot::Derived("$mux".into()), &[], &[]),
+            ],
+            Shape::Derived,
+        );
+        // Retired rule: two gates on both edges of their own outputs, no clock of the list
+        // among their inputs — conditional (their edges may coincide: one enable rises as the
+        // other falls while the clock is high).
+        check(
+            "two gates on both edges",
+            &[
+                domain("g1", true, gate(), &[], &[]),
+                domain("g2", false, gate(), &[], &[]),
+            ],
+            Shape::Derived,
+        );
+        // Both edges of a listed clock beside a gate: no transfer, as before.
+        check(
+            "both edges of the clock beside a gate",
+            &[
+                input("clk", false),
+                input("clk", true),
+                domain("g", true, gate(), &[], &["posedge clk"]),
+            ],
+            Shape::NotARunOfTheDesign,
+        );
+        // Both edges of the gate's own output: no transfer, as before.
+        check(
+            "both edges of the gate",
+            &[
+                input("clk", true),
+                domain("g", false, gate(), &[], &["negedge clk"]),
+                domain("g", true, gate(), &[], &["posedge clk"]),
+            ],
+            Shape::NotARunOfTheDesign,
+        );
+        // A lone derived domain is in lockstep with itself on either edge.
+        check(
+            "lone gate, falling",
+            &[domain("g", false, gate(), &[], &[])],
+            Shape::Derived,
+        );
+        check(
+            "lone gate, rising",
+            &[domain("g", true, gate(), &[], &[])],
+            Shape::Derived,
+        );
+        // Two independent inputs on different edges can tick together: not a derived shape,
+        // unchanged.
+        check(
+            "two inputs on different edges",
+            &[input("clk_a", true), input("clk_b", false)],
+            Shape::IndependentInputs,
+        );
+    }
+
+    /// mununu#1324 — no caveat over a list with a derived entry affirms a transfer: the
+    /// derived caveat states its two conditions and that the lift checked at most the first,
+    /// the no-transfer caveat denies both, and the divider sentence stands in the derived one.
+    /// Over every capture with a derived domain and every synthetic list of the test above.
+    #[test]
+    fn x1324_no_caveat_with_a_derived_entry_affirms_a_transfer() {
+        use crate::adapter::slang::verify_auto_text::merged_clock_domains_note;
+        const AFFIRMS: &[&str] = &[
+            "is then a run of the design",
+            "VIOLATED transfers",
+            "is a run of the design in which",
+            "tick together — and",
+        ];
+        let described = |domains: &[ClockDomain]| -> Vec<String> {
+            domains
+                .iter()
+                .map(|d| describe_clock_domains(std::slice::from_ref(d)))
+                .collect()
+        };
+        let mut lists: Vec<(String, Vec<String>)> = captures()
+            .into_iter()
+            .map(|(name, flat, hier)| (name.to_string(), scan(flat, hier)))
+            .filter(|(_, d)| d.iter().any(|d| d.derived_from().is_some()))
+            .map(|(name, d)| (name, described(&d)))
+            .collect();
+        for (name, passes) in [
+            ("gate on the same edge", vec!["posedge clk"]),
+            ("gate on the other edge", vec!["negedge clk"]),
+            ("gate of an unlisted clock", vec![]),
+        ] {
+            let mut gate = ClockDomain {
+                net: "g".into(),
+                posedge: true,
+                cells: 1,
+                root: ClockRoot::Derived("$and".into()),
+                through: Vec::new(),
+                passes: passes.into_iter().map(String::from).collect(),
+            };
+            let clk = ClockDomain {
+                net: "clk".into(),
+                posedge: true,
+                cells: 1,
+                root: ClockRoot::Input,
+                through: Vec::new(),
+                passes: Vec::new(),
+            };
+            lists.push((name.into(), described(&[clk, gate.clone()])));
+            gate.root = ClockRoot::Derived("$dff".into());
+            gate.passes.clear();
+            lists.push((
+                format!("{name}, a divider"),
+                described(std::slice::from_ref(&gate)),
+            ));
+        }
+        assert!(lists.len() >= 10, "{}", lists.len());
+        for (name, merged) in lists {
+            let note = merged_clock_domains_note(&merged).expect("a merge");
+            for text in [&note.summary, &note.detail] {
+                for phrase in AFFIRMS {
+                    assert!(!text.contains(phrase), "{name}: {phrase:?} in {text}");
+                }
+            }
+            if !note.summary.contains("neither verdict transfers") {
+                assert!(
+                    note.detail.contains("only under two conditions")
+                        && note.detail.contains("which the lift never checks")
+                        && note
+                            .detail
+                            .contains("A divided clock cannot tick on every step"),
+                    "{name}: {}",
+                    note.detail
+                );
+            }
+        }
+    }
+
+    /// The designs of the captures above that the issue and its variants are made of.
+    pub(crate) const X1324_INV_EDGE_SV: &str = "\
+module inv_edge(input clk, input d, output reg q, output reg r);
+  wire clk_n = ~clk;
+  initial q = 1'b0; initial r = 1'b0;
+  always @(posedge clk) q <= d;
+  always @(posedge clk_n) r <= q;
+  a_follow: assert property (@(posedge clk) r == q);
+endmodule
+";
+    pub(crate) const X1324_NEG_ON_INV_SV: &str = "\
+module neg_on_inv(input clk, input d, output reg q, output reg r);
+  wire clk_n = ~clk;
+  initial q = 1'b0; initial r = 1'b0;
+  always @(posedge clk) q <= d;
+  always @(negedge clk_n) r <= q;
+endmodule
+";
+    pub(crate) const X1324_TRUE_CROSSING_SV: &str = "\
+module true_crossing(input clk_a, input clk_b, input d, output reg qa, output reg qb, output reg qn);
+  wire clk_an = ~clk_a;
+  initial qa = 0; initial qb = 0; initial qn = 0;
+  always @(posedge clk_a) qa <= d;
+  always @(posedge clk_b) qb <= qa;
+  always @(posedge clk_an) qn <= qa;
+endmodule
+";
+    pub(crate) const X1324_INV_DERIVED_SV: &str = "\
+module inv_derived(input clk, input en, input d, output reg q, output reg r);
+  wire g = clk & en; wire gn = ~g;
+  initial q = 1'b0; initial r = 1'b0;
+  always @(posedge clk) q <= d;
+  always @(posedge gn) r <= q;
+  a_x: assert property (@(posedge clk) r == q);
+endmodule
+";
+
+    /// mununu#1324 — the real lift on the issue's design and two variants: the inverted copy
+    /// is both edges of `clk` (refused by default naming them, offering no flag; lifted under
+    /// the flag with the domains the captures show), a `negedge` flop on the copy is one domain
+    /// and lifts by default, and a true two-clock design beside an inverted copy is refused for
+    /// the copy's edges first. The verdict on `inv_edge` under Verilator is on the issue
+    /// (the assertion holds; model-only here: the lift is what is measured).
+    #[test]
+    #[ignore = "requires slang + Yosys (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1324_an_inverted_copy_of_a_clock_is_the_other_edge_of_that_clock() {
+        let opts = |top: &str, merge: bool| YosysOptions {
+            top: Some(top.to_string()),
+            merge_clock_domains: merge,
+            ..Default::default()
+        };
+        let err = sv_to_btor2_with_blackboxes(X1324_INV_EDGE_SV, &opts("inv_edge", false))
+            .err()
+            .expect("both edges of `clk` are refused by default");
+        assert!(
+            err.message.contains("both edges of `clk`")
+                && err
+                    .message
+                    .contains("written as `posedge clk_n`: an inverted copy of `clk`")
+                && err.message.contains("a limit of the technique")
+                && !err.message.contains("--merge-clock-domains"),
+            "{}",
+            err.message
+        );
+        let merged = sv_to_btor2_with_blackboxes(X1324_INV_EDGE_SV, &opts("inv_edge", true))
+            .expect("the flag lifts it");
+        assert_eq!(
+            describe_clock_domains(&merged.clock_domains),
+            "clk (negedge, 1 cell, written as `posedge clk_n`: an inverted copy of `clk`), clk (posedge, 1 cell)"
+        );
+        let one = sv_to_btor2_with_blackboxes(X1324_NEG_ON_INV_SV, &opts("neg_on_inv", false))
+            .expect("the same edge through an inverted copy is one domain");
+        assert_eq!(
+            describe_clock_domains(&one.clock_domains),
+            "clk (posedge, 2 cells, written as `negedge clk_n`: an inverted copy of `clk`)"
+        );
+        let err =
+            sv_to_btor2_with_blackboxes(X1324_TRUE_CROSSING_SV, &opts("true_crossing", false))
+                .err()
+                .expect("refused");
+        assert!(
+            err.message.contains("both edges of `clk_a`")
+                && !err.message.contains("--merge-clock-domains"),
+            "{}",
+            err.message
+        );
+        // The inverted gated clock: keyed on the gate's output and its falling edge, and the
+        // caveat under the flag claims no transfer (before: `gn (posedge, 1 cell, derived …)`
+        // and "a VIOLATED is then a run of the design").
+        let merged = sv_to_btor2_with_blackboxes(X1324_INV_DERIVED_SV, &opts("inv_derived", true))
+            .expect("the flag lifts it");
+        assert_eq!(
+            describe_clock_domains(&merged.clock_domains),
+            "clk (posedge, 1 cell), g (negedge, 1 cell, derived: driven by `$and`, on `negedge clk` while the gate passes, written as `posedge gn`: an inverted copy of `g`)"
+        );
+        let note = crate::adapter::slang::verify_auto_text::lift_clock_notes(&merged.clock_domains)
+            .into_iter()
+            .next()
+            .expect("the caveat");
+        assert!(
+            note.summary.contains("neither verdict transfers"),
+            "{}",
+            note.summary
+        );
     }
 }

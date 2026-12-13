@@ -527,7 +527,7 @@ const MERGED_KIND: &str = "clock-domains-merged";
 const CAVEAT_LEVEL: &str = "soundness-caveat";
 
 /// Where a command's output carries what the lift merged.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum MergeReport {
     /// JSON: the `lift_notes` array, absent when the lift has nothing to say.
     LiftNotes,
@@ -867,6 +867,107 @@ fn every_sv_verb_under_merge_clock_domains_prints_the_merged_domains() -> Result
                     "{} on {file}: expected a merge reported = {merged}, got {found:?}",
                     row.name
                 ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} runs:\n{}",
+        wrong.len(),
+        2 * MERGE_ROWS.len(),
+        wrong.join("\n")
+    );
+    Ok(())
+}
+
+/// mununu#1324 — the two-clock design with `clk_b` an inverted copy of `clk_a`: both edges of
+/// one input, through a copy. `seen` fires on the rising edge, `st` on the falling one.
+fn inverted_copy_design() -> String {
+    TWO_CLOCKS
+        .replace(
+            "input logic clk_a, input logic clk_b,",
+            "input logic clk_a,",
+        )
+        .replace("  logic seen;\n", "  wire clk_b = ~clk_a;\n  logic seen;\n")
+}
+
+/// mununu#1324 — over the binary, one row per `sv` verb and mode (the table above, so
+/// `sv verify-liveness` and `sv cegar` are called as verbs): a flop on an inverted copy of the
+/// input is the input's other edge. Without `--merge-clock-domains` every verb but `cdc-lint`
+/// refuses the design as both edges of `clk_a`, in words that offer no flag; `cdc-lint` never
+/// refuses and lists the copy under the input. With the flag every verb reports the merge, and
+/// what it prints says neither verdict transfers. Before this change the verbs refused "2 clock
+/// domains" offering the flag, and under it said a VIOLATED was a run where they tick together.
+#[test]
+fn every_sv_verb_reads_an_inverted_copy_as_the_other_edge_of_its_clock()
+-> Result<(), Box<dyn Error>> {
+    if !slang_lift_available() {
+        eprintln!("skipped: yosys with read_slang is not available on this host");
+        return Ok(());
+    }
+    let temp = tempdir()?;
+    let path = temp.path().join("inv.sv");
+    fs::write(&path, inverted_copy_design())?;
+    let mut wrong = Vec::new();
+    for row in MERGE_ROWS {
+        for merge in [false, true] {
+            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+            cmd.current_dir(temp.path())
+                .args([
+                    "sv",
+                    row.verb,
+                    path.to_str().unwrap(),
+                    "--top",
+                    "top",
+                    "--quiet",
+                ])
+                .args(row.args);
+            if merge {
+                cmd.arg("--merge-clock-domains");
+            }
+            let output = cmd.output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let verdict: Result<(), String> = if !merge && row.verb != "cdc-lint" {
+                if output.status.success() {
+                    Err("lifted both edges of `clk_a` by default".to_string())
+                } else if !stderr.contains("both edges of `clk_a`")
+                    || !stderr.contains("written as `posedge clk_b`: an inverted copy of `clk_a`")
+                    || !stderr.contains("a limit of the technique")
+                {
+                    Err(format!(
+                        "the refusal does not name both edges of `clk_a`: {stderr}"
+                    ))
+                } else if stderr.contains("--merge-clock-domains") {
+                    Err(format!("the refusal offers the flag: {stderr}"))
+                } else {
+                    Ok(())
+                }
+            } else if !output.status.success() {
+                Err(format!("exit {:?}: {stderr}", output.status.code()))
+            } else {
+                match reports_a_merge(row.report, &stdout) {
+                    Ok(true) if row.report == MergeReport::Domains => {
+                        if stdout.contains("\"through\"") && stdout.contains("posedge clk_b") {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "the lint's domains do not carry the copy: {stdout}"
+                            ))
+                        }
+                    }
+                    Ok(true) if stdout.contains("neither verdict transfers to the design") => {
+                        Ok(())
+                    }
+                    Ok(true) => Err(format!(
+                        "the merge is reported without saying neither verdict transfers: {stdout}"
+                    )),
+                    Ok(false) => Err(format!("no merge reported: {stdout}")),
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err(why) = verdict {
+                wrong.push(format!("{} (merge {merge}): {why}", row.name));
             }
         }
     }

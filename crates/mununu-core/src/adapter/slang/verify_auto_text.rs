@@ -336,13 +336,23 @@ pub(crate) enum MergedClockShape {
     /// runs of the design. A VIOLATED transfers.
     IndependentInputs,
     /// A derived clock (gated, divided or muxed; the lift does not tell which) and nothing
-    /// worse. A gate with its enable high ticks every step, so a VIOLATED transfers for a
-    /// gate; a divided clock cannot tick every step, and then it does not.
+    /// worse. A VIOLATED is a run of the design only under two conditions the reader checks:
+    /// the driver passes a clock of the list onto the edge the entry names (mununu#1324: for
+    /// one `$and` / `$or` the lift read it off the netlist — `on `posedge clk` while the gate
+    /// passes` — and found it consistent with that clock's own cells; consistent, never
+    /// established; for a `$mux`, a `$xor`, a divider or a gate whose clock input is not a
+    /// clock of the list it read nothing), and the gating can stay passing (never checked). A
+    /// divided clock cannot tick every step, so with one among them a VIOLATED does not
+    /// transfer.
     Derived,
     /// A shape under which lockstep is not a run of the design, or is not known to be one: a
     /// clock tied to a constant, a clock with no driver in the lifted design (undriven, a
-    /// black box, a cut net, several drivers), or both edges of one net, which never tick
-    /// together. Neither verdict transfers.
+    /// black box, a cut net, several drivers), both edges of one net, which never tick
+    /// together, or — mununu#1324 — a gate whose cells fire, while it passes a clock of the
+    /// list, on the other edge of that clock than its own cells do (`on `negedge clk` while the
+    /// gate passes` beside `clk (posedge, …)`): for one `$and` / `$or` cell the output cannot
+    /// make that edge at the instant the clock makes its listed one, whatever the other inputs
+    /// do. Neither verdict transfers.
     NotARunOfTheDesign,
 }
 
@@ -370,7 +380,44 @@ impl MergedClockShape {
         let both_edges_of_one_net = edges
             .iter()
             .any(|(net, pos)| edges.iter().any(|(n, p)| n == net && p != pos));
-        if both_edges_of_one_net || merged.iter().any(|d| NO_RUN.iter().any(|m| d.contains(m))) {
+        // mununu#1324 — a derived entry names, for each listed clock one input of its gate is
+        // a copy of, the edge of that clock its cells fire on while the gate passes it (`on
+        // `negedge clk` while the gate passes`; `ClockDomain::passes`, read off ONE `$and` /
+        // `$or` cell — `CLOCK_GATES` in `adapter/yosys/mod.rs` has the argument). Against that
+        // clock's own listed edge the claim is definite: a different edge is a lockstep the
+        // design cannot run (`pre_inv_gate`, `inv_derived`, `neg_gate`: the assertion never
+        // fails under Verilator with the gate passing, the merged model says VIOLATED); the
+        // same edge is consistent, not established, and keeps the conditional caveat. Two
+        // rules of the previous head are retired here: "derived and input domains on different
+        // edges claim no transfer" — `pre_inv_neg_q` (`negedge clk` beside `~clk & en`) fails
+        // under Verilator at t = 40, so it IS a run of the design — and "a `negedge` derived
+        // entry beside another domain claims no transfer": for a gate it is this check; for a
+        // `$mux` of two clocks it was an over-claim (a `negedge` cell on the mux output ticks
+        // with `posedge clk_a` when the mux selects `clk_b` — argued, not measured). A lone
+        // derived domain is in lockstep with itself whatever its edge.
+        let passes_of = |d: &str| -> Vec<(String, bool)> {
+            let Some((_, rest)) = d.split_once(", on `") else {
+                return Vec::new();
+            };
+            let Some((list, _)) = rest.split_once(" while the gate passes") else {
+                return Vec::new();
+            };
+            list.split(" and ")
+                .filter_map(|p| {
+                    let (edge, net) = p.trim_matches('`').split_once(' ')?;
+                    Some((net.to_string(), edge == "posedge"))
+                })
+                .collect()
+        };
+        let gate_on_the_other_edge = merged.iter().filter(|d| d.contains(", derived")).any(|d| {
+            passes_of(d)
+                .iter()
+                .any(|(net, pos)| edges.iter().any(|(n, p)| n == net && p != pos))
+        });
+        if both_edges_of_one_net
+            || gate_on_the_other_edge
+            || merged.iter().any(|d| NO_RUN.iter().any(|m| d.contains(m)))
+        {
             MergedClockShape::NotARunOfTheDesign
         } else if merged.iter().any(|d| d.contains(", derived")) {
             MergedClockShape::Derived
@@ -390,20 +437,38 @@ impl MergedClockShape {
             }
             MergedClockShape::Derived => {
                 "A HOLDS does not transfer to the design. A domain marked `derived` (a gated, \
-                 divided or muxed clock) ticks here on every step. For a gated clock that is \
-                 the run where the enable stays high, and a VIOLATED is then a run of the \
-                 design. A divided clock cannot tick on every step: with one among them the \
-                 model is not a run of the design and a VIOLATED does not transfer either. The \
-                 lift does not tell the two apart; read the driver named in the list."
+                 divided or muxed clock) ticks here on every step. A VIOLATED is a run of the \
+                 design only under two conditions, which the reader checks: the driver passes \
+                 a clock of the list onto the edge the entry names — where the entry says `on \
+                 `posedge clk` while the gate passes`, the lift read that edge off the one \
+                 `$and` / `$or` cell and found it consistent with the cells of `clk`; \
+                 consistent, not established — and the gating can stay passing (an enable held \
+                 high), which the lift never checks. Where the entry says nothing of an edge — \
+                 a `$mux`, a `$xor`, a divider, a gate whose clock input is not a clock of the \
+                 list — the lift checked neither. A divided clock cannot tick on every step: \
+                 with one among them the model is not a run of the design and a VIOLATED does \
+                 not transfer either. The lift does not tell a gate from a divider; read the \
+                 driver named in the list."
             }
             MergedClockShape::NotARunOfTheDesign => {
                 "NEITHER verdict transfers to the design. The list holds a clock the design \
                  never ticks on every step, or one whose source is not in the model: a clock \
                  tied to a constant, a clock with no driver the model can follow (undriven, a \
-                 black box, a cut net, several drivers), or both edges of one clock, which \
-                 never tick together. The lockstep model then has runs the design does not \
-                 have, so a VIOLATED may be one of those, and it lacks runs the design has, so \
-                 a HOLDS says nothing of them."
+                 black box, a cut net, several drivers), both edges of one clock, which never \
+                 tick together, or a gate that passes a clock of the list onto the other edge \
+                 of it than that clock's own cells fire on (`on `negedge clk` while the gate \
+                 passes` beside `clk (posedge, …)`: `posedge g` with `g = ~clk & en`, `negedge \
+                 g` with `g = clk & en`, `posedge gn` with `gn = ~g`) — for one `$and` / `$or` \
+                 cell the output cannot make that edge at the instant the clock makes its \
+                 listed one, whatever the other inputs do. The lockstep model then has runs the \
+                 design does not have, so a VIOLATED may be one of those, and it lacks runs the \
+                 design has, so a HOLDS says nothing of them. For a clock with no driver in the \
+                 model, lift the body that drives it; for a constant clock, drive it; for both \
+                 edges of one clock, or a gate on the other edge of its clock, there is no flag \
+                 of this verb that helps — a limit of the technique (one step cannot carry two \
+                 edges that never coincide) — so verify the cells of each edge as a design of \
+                 their own, or move the cells of one edge onto the other with the gating as a \
+                 clock enable (`if (en) q <= d;` on the root clock)."
             }
         }
     }
@@ -415,7 +480,9 @@ impl MergedClockShape {
                 "a HOLDS does not transfer; a VIOLATED is a run where they tick together"
             }
             MergedClockShape::Derived => {
-                "a HOLDS does not transfer; a VIOLATED does only if every derived clock is a gate"
+                "a HOLDS does not transfer; a VIOLATED does only if every derived clock is a gate \
+                 that passes its clock onto the listed edge and can stay passing, which the lift \
+                 does not check"
             }
             MergedClockShape::NotARunOfTheDesign => "neither verdict transfers to the design",
         }
