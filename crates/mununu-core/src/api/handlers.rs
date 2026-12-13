@@ -7479,20 +7479,33 @@ endmodule
     }
 
     /// mununu#1332 — on the real lift: a cube run (`engine: symbolic`) under
-    /// `merge_clock_domains` with an atom-less guarantee the cube cannot seed and the exact
-    /// engine rescues. The `exact-skip-rescue` note, which joins `notes` after the rebuild, ends
-    /// by naming the `clock-domains-merged` caveat, as `coverage-summary` and
-    /// `abstraction-posture` do; with a cut point in the same request each names both caveats;
-    /// on one clock none carries a pointer; no other note ever does. Before this change the
-    /// rescue note said "a definite verdict transfers to the RTL" beside the caveat.
+    /// `merge_clock_domains` with a property the cube cannot seed (a relational atom over an
+    /// input is unseedable, `seed_from_formula`; an atom-less formula would be folded to a
+    /// constant before any engine, mununu#722) and the exact engine rescues. The
+    /// `exact-skip-rescue` note, which joins `notes` after the rebuild, ends by naming the
+    /// `clock-domains-merged` caveat, as `coverage-summary` and `abstraction-posture` do; with a
+    /// cut point in the same request each names both caveats; on one clock none carries a
+    /// pointer; no other note ever does. Before this change the rescue note said "a definite
+    /// verdict transfers to the RTL" beside the caveat.
     #[test]
     #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
     fn e2e_x1332_a_rescued_property_under_merged_clocks_defers_to_the_caveats() {
         use crate::adapter::slang::verify_auto_text::{
             TRANSFER_CLAIM_DEFERRED, TRANSFER_CLAIMING_NOTES,
         };
-        let design =
-            format!("// @mununu_guarantee(no_deadlock) nu X.(<> true && [] X)\n{TWO_CLOCKS}");
+        let design = TWO_CLOCKS
+            .replace(
+                "input logic req,",
+                "input logic req, input logic [1:0] mode,",
+            )
+            .replace(
+                "endmodule",
+                "  a_mode_tautology: assert property (@(posedge clk_a) (mode > 2'd1) |-> (mode >= 2'd2));\nendmodule",
+            );
+        assert_ne!(
+            design, TWO_CLOCKS,
+            "the design gained the input and the property"
+        );
         let one_clock = design
             .replace(
                 "input logic clk_a, input logic clk_b,",
@@ -7552,10 +7565,19 @@ endmodule
                 .iter()
                 .find(|n| n["kind"] == "exact-skip-rescue")
                 .unwrap_or_else(|| panic!("{case}: the exact engine rescued nothing: {auto:#}"));
+            // The note names the row by its name; the row is the labelled tautology, HOLDS.
+            let rescued = auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["label"] == "a_mode_tautology")
+                .unwrap_or_else(|| panic!("{case}: no `a_mode_tautology` row: {auto:#}"));
+            assert_eq!(rescued["outcome"], "holds", "{case}: {rescued:#}");
+            let name = rescued["name"].as_str().expect("name");
             assert!(
                 rescue["summary"]
                     .as_str()
-                    .is_some_and(|s| s.contains("no_deadlock") && s.contains("HOLDS")),
+                    .is_some_and(|s| s.contains(name) && s.contains("HOLDS")),
                 "{case}: {rescue:#}"
             );
             for n in notes {
