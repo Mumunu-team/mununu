@@ -1202,6 +1202,15 @@ The report then holds, beside the verb's own fields (the `detail` is cut here):
 Until 2026-11-22 only `sv verify-auto` and `sv cdc-lint` reported the merge: the other verbs took
 the flag, lifted the lockstep model and returned a verdict with nothing about it (mununu#1181).
 
+Five notes of `sv verify-auto` say what a definite verdict or a counterexample is worth for the
+design — `coverage-summary`, `abstraction-posture`, `exact-skip-rescue`, `violated-from-free-start`
+and `verdict-over-x`. Each is a statement about the lifted model, so whenever the report carries a
+soundness caveat (this one, a clock-root note, `control-slice`, `blackbox-cut`,
+`dropped-immediate-assume`, a portfolio alarm) each of them ends with *That is a statement about
+the lifted model: what a verdict says of the design is in the `clock-domains-merged` caveat of
+this report.*, naming every caveat present (mununu#1202, mununu#1332). Without a caveat the
+sentence stands alone.
+
 The domains are counted on the snapshot, so a snapshot that is not a netlist is not a design with
 no clock. The lift fails, naming the file and what is wrong with it (truncated, not JSON, no
 module), and says it is a mununu defect: the lift's own script wrote the file. Under
