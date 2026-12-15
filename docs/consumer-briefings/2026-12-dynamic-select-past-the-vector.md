@@ -42,8 +42,8 @@
 - **Fixes:** #1326 (found while measuring #1315's residue, 2026-12-11). **Open:** #1338, the unpacked-array (memory) row of the class.
 - **Class:** `dynamic-select-past-the-vector` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1326_a_dynamic_select_past_its_vector_reads_as_free_on_every_frontend` (the reproducer and the enumeration: five shapes × two front ends, the free-cell count and width; the per-module lift), `x1326_the_x_reading_maps_shiftx_before_setundef_and_the_plan_stages_the_techmap`, `e2e_x1326_a_read_past_the_vector_is_a_free_value_not_zero` (the exact engine on the real lift).
-- **Measured:** <measurements>
-- **Image-sweep:** <sweep>
+- **Measured:** mununu-sva (oss-cad-suite 2026-12-10, yosys 0.71+230, slang 12.1.0), head edd8b1de: the three x1326 tests 3 passed, 0 failed; the reproducer spliced onto the parent e057ca67 fails there (`the bits past the end are 0 free cell(s), not 1`). Corpus: edn lifts with no `$shiftx`; csrng has one narrowing read (448 → 32 bits, now one free cell) and one write placement (excluded); none of the 107 single-file example designs has one.
+- **Image-sweep:** 135 passed, 0 failed, 0 CRASHED — head edd8b1de (`make e2e` in mununu-sva with `main` = e057ca67 merged, 2026-12-15).
 
 ## Not covered here
 
