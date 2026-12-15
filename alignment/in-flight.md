@@ -9,7 +9,7 @@ One line per item: what — branch — files — capability — state — ruling
 | Machine | Deep breath |
 | --- | --- |
 | `laptop` (this one) | confirmed by the maintainer in this session, 2026-12-15. Five other sessions on this machine received the relay; each replied "nothing in flight" on this repository and "not yet confirmed by my user" |
-| `box` | relayed 2026-12-15, received, not confirmed by its user. Its session reports nothing in flight |
+| `box` | relayed 2026-12-15 and, as its session reported the same day, confirmed by its user there. Since then it works only on the wrong-result fixes listed below |
 | the Linux laptop (baseline machine) | not reached: no session of it was listed. Not confirmed |
 
 ## Still in flight
@@ -22,7 +22,7 @@ One line per item: what — branch — files — capability — state — ruling
 - Pages — `gh-pages` (worktree `../.worktrees/mununu-gh-pages`) — none uncommitted — none (the published site) — clean and pushed; listed because the worktree exists.
 - Local branches not merged into `main`, not ruled on — `diag/overflow-abstention-reason`, `docs/claude-md-business-governance`, `exp/opentitan-sva-census`, `feat/portfolio-skip-decided-733`, `feat/slang-only-lift`, `fix/543-to-next-oom-guard`, `fix/579-converge-init-convention`, `fix/recoverability-showcase-soundness`, `perf/bcdd-complement-edges`, `policy/cross-host-review-and-fix-the-class`, `wip/completion-flag-rescue` — state per branch not examined — paused.
 - Remote branches not merged into `main`, not ruled on — `diag/overflow-abstention-reason` (its pull request #644 closed), `feat/response-kliveness` (no pull request), `pr/1218` (no pull request) — paused. The first list counted 110 remote branches; all but nine were stale local records of branches the remote had already deleted.
-- On `box`, as its session reported, not verified from here — seven stale worktrees: two clean ones for the branches above (`mununu-1202`, `mununu-1257`), one clean detached tree whose build directory needs a container to delete (`mununu-v0511`), and four detached parent-check trees each holding an uncommitted reproducer splice (`mununu-1202-parent`, `mununu-1221-parent`, `mununu-1257-parent`, `mununu-1248-parent`) — ruling: the box clears its worktrees. Not done: that session waits for its own user.
+- On `box`, as its session reported, not verified from here — seven stale worktrees: two clean ones for the branches above (`mununu-1202`, `mununu-1257`), one clean detached tree whose build directory needs a container to delete (`mununu-v0511`), and four detached parent-check trees each holding an uncommitted reproducer splice (`mununu-1202-parent`, `mununu-1221-parent`, `mununu-1257-parent`, `mununu-1248-parent`) — ruling: the box clears its worktrees. As its session reported: the three clean ones are removed; the four with a reproducer splice are left.
 - Sibling private repository — `main` — about 60 modified or untracked paths, among them the benchmark ledger, the lever-fit catalogue, business and course documents, and today's records of what was removed here — outside this repository — uncommitted.
 
 ## Removed on the maintainer's ruling, 2026-12-15
@@ -41,9 +41,17 @@ One line per item: what — branch — files — capability — state — ruling
 - GitHub Actions schedules (the nightly `e2e.yml`, `tracker-audit.yml`) run on their own and are not stopped by this list.
 - Reported by another session on this machine, not verified here: the `Review gate` workflow has failed at start-up on every pull-request event since 2026-12-13. A question for the maintainer; CI configuration is not changed by alignment work.
 
+## Wrong-result fixes under way (not frozen), as of 2026-12-15 evening
+
+- `default disable iff` not read, and a `disable iff` taken for a reset and pinned — `fix/default-disable-iff-1281` (worktree `../.worktrees/mununu-1281` on `laptop`) — `adapter/slang/translate.rs`, `extract.rs`, `verify_auto.rs`, `verify_auto_text.rs`, the CLI's report line, `api/models.rs` and its schema, three documents — `sv verify-auto` — pull request #1337 open at `052ddcbb`, for #1281 and #1339; waits for the image sweep and the cross-review from `box`.
+- Out-of-range dynamic select reads zero — `fix/dynamic-select-past-the-vector-1326` (on `box`) — the shared lift script in `adapter/yosys/mod.rs`, a class entry, a briefing, three tests — every `sv` verb's lift — pull request #1340 open at `33858fac`, for #1326; reviewed from `laptop`: changes requested.
+- #1338 — no branch; `box` is to take it once its user confirms there.
+
 ## Open issues
 
-55 open. 53 carry `alignment-hold`: the 44 that had it, and 9 the maintainer had labelled on 2026-12-15 after reading them (#1278, #1307, #1308, #1311, #1317, #1319, #1320, #1323, #1333). Two are classed as wrong results by the maintainer and carry `soundness`, so they are not frozen:
+57 open on 2026-12-15 evening. 53 carry `alignment-hold`: the 44 that had it, and 9 the maintainer had labelled on 2026-12-15 after reading them (#1278, #1307, #1308, #1311, #1317, #1319, #1320, #1323, #1333). Four carry `soundness` and are not frozen; the maintainer ruled that all four are closed before the inventory starts:
 
-- #1281 — `sv verify-auto`: a wrong-polarity `disable iff` gives opposite verdicts in its default and inline forms. Rechecked on the released 0.5.12: unchanged.
-- #1326 — the `read_verilog` differential oracle reads an out-of-range packed-array element as zero where the product lift reads a free value.
+- #1281 — `sv verify-auto`: a wrong-polarity `disable iff` gives opposite verdicts in its default and inline forms. Rechecked on the released 0.5.12: unchanged. Fix in #1337.
+- #1326 — a dynamic select past the end of its vector reads zero where the language gives `x`. Fix in #1340.
+- #1338 — filed 2026-12-15 from `box` while enumerating the cases of #1326: an unpacked-array read or write past the array's end is ordinary storage in the model.
+- #1339 — filed 2026-12-15 from the cross-review of #1337: a `disable iff` over one signal that is no reset is pinned for the whole run. Reproduced on the released 0.5.12. Fix in #1337.
