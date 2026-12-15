@@ -1,4 +1,5 @@
 <!-- last reviewed: 2026-10-14 -->
+Read ALIGNMENT.md and BINDINGS.md before anything else.
 
 # CLAUDE.md — Project Instructions for Claude Code
 
@@ -68,6 +69,8 @@ Full text and history: [`docs/policies/ci-and-hooks.md`](docs/policies/ci-and-ho
 ## Git Identity
 
 All commits use `Mariano Cerrutti <vscorza@gmail.com>` — pass `--author="Mariano Cerrutti <vscorza@gmail.com>"`. Never the machine's hostname-based email.
+
+**Trailers** (2026-11-24). A commit an agent helped write ends with `Assisted-by: <agent and version>` (for example `Assisted-by: Claude Fable 5.2`), not `Co-Authored-By:`. A commit of alignment output (files under `alignment/`) also carries `Tutor: Mariano Cerrutti` on the line before it. The agent never signs a commit; the maintainer signs.
 
 ## Surface Parity
 
