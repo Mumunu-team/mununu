@@ -1942,6 +1942,16 @@ mununu --quiet sv verify-auto design.sv --json \
 To close a value, assign it in the RTL. To say the environment keeps a signal at one, add an
 `assume` on that signal.
 
+**A read that can run past its vector is an `x` too** (mununu#1326). `vec[idx*8 +: 8]` with an
+`idx` that reaches past the last word, or `mem[idx]` on a packed array of 13 words with a 4-bit
+`idx`: the language says the bits past the end are `x`, and the lift reads them as above — one
+free cell per such read, counted by `x-read-as-free` and named on the rows whose verdict needs it
+by `verdict-over-x`. Until 0.5.12 a part-select past the end read as **zero** on every verb (the
+BTOR2 backend's fill for a shift), so a property over those bits could hold for an implementation
+the source does not pick; a packed-array element read under yosys-slang already read as `x`. To
+make the read definite, guard it in the RTL (`idx < 13 ? vec[idx*8 +: 8] : '0`) or add an
+`assume` that keeps the index in range.
+
 **What changed in 0.5.12.** Every lift read an `x` as 0 and no report said so: a property that
 fails for another value came back `HOLDS`. `sv cegar` and `sv emit-btor2-per-module` had
 `--setundef-anyseq` / `--setundef-anyconst` (API `setundef_anyseq`, `setundef_anyconst` on
