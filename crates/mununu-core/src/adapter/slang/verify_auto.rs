@@ -554,10 +554,12 @@ pub struct ModelDiagnostics {
     /// "stop-silent-cut" half: the cut is no longer invisible. The fix is to
     /// provide the missing module source(s).
     pub blackboxed_modules: Vec<String>,
-    /// Reset inputs that were pinned inactive at the model level so the body is
-    /// verified only while not in reset (the `disable iff` guards were dropped
-    /// from the formulas). Empty when reset-gating is off or no `disable iff`
-    /// reset was recognized. Each entry is `"<signal>=<inactive_value>"`.
+    /// Reset inputs that were pinned at the model level, as `"<signal>=<value>"`
+    /// (the `disable iff` guards were dropped from the formulas): each at the value
+    /// its `disable iff` leaves the properties enabled at — out of reset, unless the
+    /// [`DISABLE_IFF_HOLDS_RESET`] note names the pin (mununu#1281) — or, with no
+    /// `disable iff`, at the value at which the design's reset is inactive. Empty
+    /// when reset-gating is off or no reset was recognized.
     pub gated_resets: Vec<String>,
     /// Flop-primitive modules that were cut (instantiated with no body) and for
     /// which verify-auto auto-injected a behavioral stub so the register
@@ -669,6 +671,10 @@ pub enum NoteLevel {
     /// properties over it are SKIPPED, not verified).
     SoundnessCaveat,
 }
+
+/// mununu#1281 — the `kind` of the note for a `disable iff` whose enabled value is the design's
+/// reset-ACTIVE value: its `items` are the pins (`name=value`) that hold the design in reset.
+pub const DISABLE_IFF_HOLDS_RESET: &str = "disable-iff-holds-reset";
 
 /// A human-facing note explaining one abstraction / scoping decision the
 /// verify-auto pipeline made, so a verdict's SCOPE and CAVEATS are explicit
@@ -18885,11 +18891,23 @@ module uart_tx(); endmodule"#;
                 let caveat = report
                     .notes
                     .iter()
-                    .find(|n| n.kind == "disable-iff-holds-reset");
+                    .find(|n| n.kind == DISABLE_IFF_HOLDS_RESET);
                 assert_eq!(caveat.is_some(), held, "{at}: {:?}", report.notes);
                 if let Some(caveat) = caveat {
                     assert_eq!(caveat.items, vec![pinned.to_string()], "{at}");
                 }
+                // The notes that say a verdict transfers to the RTL defer to the caveat.
+                let summary = report
+                    .notes
+                    .iter()
+                    .find(|n| n.kind == "coverage-summary")
+                    .expect("the coverage summary");
+                assert_eq!(
+                    summary.detail.contains(DISABLE_IFF_HOLDS_RESET),
+                    held,
+                    "{at}: {}",
+                    summary.detail
+                );
             }
         }
     }
@@ -25003,8 +25021,8 @@ mod clock_root_note_tests {
         // The issue: `disable iff (rst_ni)` on an active-low reset pins `rst_ni = 0`.
         let note = disable_holds_reset_note(&[pin("rst_ni", 0)], &[pin("rst_ni", 1)])
             .expect("the design is held in reset");
-        assert_eq!(note.kind, "disable-iff-holds-reset");
-        assert_eq!(note.level, NoteLevel::ScopeCaveat);
+        assert_eq!(note.kind, DISABLE_IFF_HOLDS_RESET);
+        assert_eq!(note.level, NoteLevel::SoundnessCaveat);
         assert_eq!(note.items, vec!["rst_ni=0".to_string()]);
         assert!(note.summary.contains("rst_ni=0"), "{}", note.summary);
         assert!(

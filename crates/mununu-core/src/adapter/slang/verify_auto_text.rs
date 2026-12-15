@@ -210,7 +210,7 @@ pub(super) fn witness_miss_note(
 pub(crate) fn held_in_reset(notes: &[VerificationNote]) -> &[String] {
     notes
         .iter()
-        .find(|n| n.kind == "disable-iff-holds-reset")
+        .find(|n| n.kind == super::verify_auto::DISABLE_IFF_HOLDS_RESET)
         .map_or(&[], |n| n.items.as_slice())
 }
 
@@ -223,8 +223,11 @@ pub(crate) fn held_in_reset(notes: &[VerificationNote]) -> &[String] {
 /// written, on a design that never leaves reset. That is the reading the standard gives the
 /// property (it is disabled at every other value), so the verdicts stand for it; what the
 /// author almost always meant is the opposite polarity, and nothing else in the report says
-/// so. A scope caveat: the verdict is right for the property as written and says nothing
-/// about the running design. Pure over the two lists: the seam `sv verify-auto` consumes.
+/// so. SOUNDNESS: the verdicts are exact for the property as written, on the model held in
+/// reset; they say nothing about the running design, which is what a reader takes a HOLDS to
+/// be about — a soundness caveat, so the notes that say a verdict transfers to the RTL defer
+/// to it (`defer_transfer_claims_to_the_caveats`). Pure over the two lists: the seam
+/// `sv verify-auto` consumes.
 pub(crate) fn disable_holds_reset_note(
     disable_pins: &[(String, u64)],
     design_resets: &[(String, u64)],
@@ -242,8 +245,8 @@ pub(crate) fn disable_holds_reset_note(
         return None;
     }
     Some(VerificationNote {
-        kind: "disable-iff-holds-reset".into(),
-        level: NoteLevel::ScopeCaveat,
+        kind: super::verify_auto::DISABLE_IFF_HOLDS_RESET.into(),
+        level: NoteLevel::SoundnessCaveat,
         summary: format!(
             "the properties' `disable iff` leaves them enabled only while the design is in \
              reset ({})",

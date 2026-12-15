@@ -5353,7 +5353,7 @@ fn render_verify_auto_text(
         let held = report
             .notes
             .iter()
-            .find(|n| n.kind == "disable-iff-holds-reset")
+            .find(|n| n.kind == mununu_core::adapter::slang::verify_auto::DISABLE_IFF_HOLDS_RESET)
             .map(|n| n.items.join(", "));
         match held {
             None => println!(

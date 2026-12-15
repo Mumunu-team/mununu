@@ -3194,9 +3194,12 @@ pub struct ModelDiagnosticsView {
     /// Modules instantiated without a body, cut to free inputs (registers they
     /// drive are not modeled as state). Empty for a self-contained design.
     pub blackboxed_modules: Vec<String>,
-    /// Reset inputs pinned inactive at the model level (`"<signal>=<value>"`),
-    /// with their `disable iff` guards dropped from the formulas. Empty when
-    /// reset-gating is off or no `disable iff` reset was recognized.
+    /// Reset inputs pinned at the model level (`"<signal>=<value>"`), with their
+    /// `disable iff` guards dropped from the formulas: each at the value its
+    /// `disable iff` leaves the properties enabled at, or, with no `disable iff`,
+    /// at the value at which the design's reset is inactive. A pin the
+    /// `disable-iff-holds-reset` note names is at the reset's ACTIVE value.
+    /// Empty when reset-gating is off or no reset was recognized.
     pub gated_resets: Vec<String>,
     /// Cut flop-primitive modules for which a behavioral stub was auto-injected
     /// so the register survives the lift (e.g. `prim_sparse_fsm_flop`).

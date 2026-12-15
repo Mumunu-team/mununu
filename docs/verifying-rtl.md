@@ -2493,8 +2493,7 @@ works when you want the intermediate BTOR2.)
 
 ### 3. Coverage is a fragment, and verdicts are honest
 
-> Source of truth: [`property_body_as`](../crates/mununu-core/src/adapter/slang/translate.rs#L2382) + [`bool_expr`](../crates/mununu-core/src/adapter/slang/translate.rs#L3197
-3306) (the translator `sv verify-auto` runs; the executable table `the_shipped_fragment_truth_table` in the same file has one row per supported and per rejected form, against the real slang 11.0.448 shapes in `adapter/slang/testdata/sva_fragment_forms.{sv,ast.json}`) — surface: (CLI+API)
+> Source of truth: [`property_body_as`](../crates/mununu-core/src/adapter/slang/translate.rs#L2382) + [`bool_expr`](../crates/mununu-core/src/adapter/slang/translate.rs#L3197) (the translator `sv verify-auto` runs; the executable table `the_shipped_fragment_truth_table` in the same file has one row per supported and per rejected form, against the real slang 11.0.448 shapes in `adapter/slang/testdata/sva_fragment_forms.{sv,ast.json}`) — surface: (CLI+API)
 
 The SVA translator supports a defined fragment; assertions outside it come back in the `unsupported`
 list **with a reason**, never dropped. Since 2026-10-14 the fragment is an executable table in the
@@ -2627,8 +2626,8 @@ checked with no disable at all, so the default and the inline form of one condit
 opposite verdicts. The two forms are now one property. A `disable iff (c)` property is checked
 only while `c` is false; when that is the value at which the design's own reset is active (a
 wrong-polarity condition such as `disable iff (rst_ni)` on an active-low reset), the verdicts are
-for the design held in reset and the report carries a **`disable-iff-holds-reset`** scope caveat
-naming the pinned value. A `cover` under a disable that reset gating does not drop is read as
+for the design held in reset and the report carries a **`disable-iff-holds-reset`** soundness
+caveat naming the pinned value: a HOLDS there says nothing about the design once it runs. A `cover` under a disable that reset gating does not drop is read as
 "some run reaches the body while not disabled" (`!c && body`); it was read as "reaches the
 disable or the body", reached wherever the disable was.
 

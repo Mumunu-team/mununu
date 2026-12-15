@@ -2425,16 +2425,23 @@ fn property_body_as(
             // `assert` gets `(D || B)`. The universal guard on a cover (`EF (D || B)`) was
             // reached wherever the disable was. A body that cannot be guarded so is refused:
             // a first-cycle guard alone would count a hit disabled mid-way.
+            // SOUNDNESS: for a one-cycle body the guard is exact. For a longer one each block
+            // sees the disable at its own cycle and at the start, not at the cycles between
+            // (as for an assert, mununu#705): the cover may count a hit the standard disables
+            // mid-way — an over-approximation of "reached", the same bound the assert's guard
+            // has. Tests: `x1281_a_kept_disable_excuses_an_assert_and_withholds_a_cover`,
+            // `x1281_a_cover_of_a_sequence_under_a_kept_disable_guards_every_cycle`.
             if cover {
                 let reached = cover_body(&inner)?;
+                // The guard's own reasons speak of the formula, not of the SystemVerilog.
                 return super::assume_guarantee::guard_with_disable(&reached, &cond, true).map_err(
-                    |why| {
-                        format!(
-                            "a `cover` under this `disable iff` is not supported: the disable \
-                             cannot be applied to each cycle of the cover ({why}); this is a \
-                             mununu limitation. Cover the part that matters on its own, or put \
-                             the condition into the covered sequence (`!(<disable>) && …`)."
-                        )
+                    |_| {
+                        "a `cover` of this sequence under a `disable iff` is not supported: the \
+                         disable cannot be applied to each cycle of the sequence (a mununu \
+                         limitation). Cover the part that matters on its own, or write the \
+                         condition into the covered sequence (`!(<disable>) && …`) and drop \
+                         the `disable iff`."
+                            .to_string()
                     },
                 );
             }
@@ -6190,6 +6197,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// mununu#1281 — a multi-cycle cover under a kept disable: every block of the cover's own
+    /// body (`<>` steps) is guarded `!D && B`, and the result is a body `cover_body` leaves as
+    /// it is, so `translate_one` reading it again changes nothing.
+    #[test]
+    fn x1281_a_cover_of_a_sequence_under_a_kept_disable_guards_every_cycle() {
+        // a ##1 b ##2 c, as `property_body_as` writes it for an assert.
+        let reached = cover_body("(a && [] (b && [] [] c))").expect("a chain");
+        assert_eq!(reached, "(a && <> (b && <> <> c))");
+        let guarded =
+            crate::adapter::slang::assume_guarantee::guard_with_disable(&reached, "d", true)
+                .expect("an existential body takes the guard");
+        assert_eq!(
+            guarded,
+            "(((!(d)) && a) && <> (((!(d)) && b) && <> <> ((!(d)) && c)))"
+        );
+        assert_eq!(cover_body(&guarded).expect("already a cover body"), guarded);
+        crate::mu_calculus::parser::parse(&format!("mu X. (({guarded}) || <> X)")).expect("parses");
     }
 
     /// mununu#1281 — a `disable iff` anywhere in the property is the property's own: the one a
