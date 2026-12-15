@@ -2493,7 +2493,8 @@ works when you want the intermediate BTOR2.)
 
 ### 3. Coverage is a fragment, and verdicts are honest
 
-> Source of truth: [`property_body`](../crates/mununu-core/src/adapter/slang/translate.rs#L2226) + [`bool_expr`](../crates/mununu-core/src/adapter/slang/translate.rs#L3021) (the translator `sv verify-auto` runs; the executable table `the_shipped_fragment_truth_table` in the same file has one row per supported and per rejected form, against the real slang 11.0.448 shapes in `adapter/slang/testdata/sva_fragment_forms.{sv,ast.json}`) — surface: (CLI+API)
+> Source of truth: [`property_body_as`](../crates/mununu-core/src/adapter/slang/translate.rs#L2382) + [`bool_expr`](../crates/mununu-core/src/adapter/slang/translate.rs#L3197
+3306) (the translator `sv verify-auto` runs; the executable table `the_shipped_fragment_truth_table` in the same file has one row per supported and per rejected form, against the real slang 11.0.448 shapes in `adapter/slang/testdata/sva_fragment_forms.{sv,ast.json}`) — surface: (CLI+API)
 
 The SVA translator supports a defined fragment; assertions outside it come back in the `unsupported`
 list **with a reason**, never dropped. Since 2026-10-14 the fragment is an executable table in the
@@ -2510,6 +2511,7 @@ repo, so the lists below cannot drift from the code without a red test.
 | `sig[hi:lo]` slices, reductions `\|x` `&x`, `reg OP reg`, `reg == $past(reg) + k` | minted slice signals; relational / addend atoms | #565, XL.1c, H.D/H.G |
 | enum members, `parameter` / `localparam` references | the elaborated integer | XL.6b, #632 |
 | `disable iff (r)` | the reset is recognised and pinned inactive (or the body gated) | XL.1c |
+| `default disable iff (r);` | the same, for every concurrent assertion of the declaring scope and of the generate blocks nested in it that has no `disable iff` of its own (IEEE 1800-2017 §16.15); a nested scope's own default replaces it, and it does not reach into an instantiated module | mununu#1281 |
 | constant bit-select `sig[k]` (packed vector, typedef or packed struct) | the 1-bit slice, bare in boolean position; `$rose` / `$fell` / `$stable` / `$changed` over a bit or a slice | 2026-10-15 |
 | `$isunknown(x)` | `false` — the model is 2-state; the property carries a **`two-state-fold`** note | 2026-10-15 |
 | `e throughout S` (`S` bounded) | `S` with `e` at every cycle of its match, gap cycles and the match end included | 2026-10-15 |
@@ -2617,6 +2619,18 @@ evaluator on every valuation of random expressions; the minted IR of real slang 
 `e2e_minted_expressions_agree_with_yosys_elaboration` has the dev-only `read_verilog` + sv2v oracle (`test_support` builds) elaborate random expressions
 into `assign r = E` while the assertion `r == E` is lowered by the compiler: every translated
 assertion must HOLD.
+
+**A `default disable iff` is read, and a disable that keeps the design in reset is said**
+(fixed 2026-12-15, mununu#1281). slang reports `default disable iff (c);` as a declaration of its
+scope, not inside the assertions it governs, and nothing read it: every assertion under one was
+checked with no disable at all, so the default and the inline form of one condition could give
+opposite verdicts. The two forms are now one property. A `disable iff (c)` property is checked
+only while `c` is false; when that is the value at which the design's own reset is active (a
+wrong-polarity condition such as `disable iff (rst_ni)` on an active-low reset), the verdicts are
+for the design held in reset and the report carries a **`disable-iff-holds-reset`** scope caveat
+naming the pinned value. A `cover` under a disable that reset gating does not drop is read as
+"some run reaches the body while not disabled" (`!c && body`); it was read as "reaches the
+disable or the body", reached wherever the disable was.
 
 **A kept `disable iff` voids the attempt at any of its cycles** (fixed 2026-10-15, mununu#705). A
 `disable iff (D)` reset gating does not drop (a compound condition, OpenTitan's `!rst_ni ||

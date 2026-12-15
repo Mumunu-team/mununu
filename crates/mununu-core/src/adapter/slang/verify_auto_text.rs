@@ -205,6 +205,62 @@ pub(super) fn witness_miss_note(
     }
 }
 
+/// mununu#1281 — the pins (`name=value`) the `disable-iff-holds-reset` caveat of a report
+/// names: the resets a `disable iff` holds active. Empty without the caveat.
+pub(crate) fn held_in_reset(notes: &[VerificationNote]) -> &[String] {
+    notes
+        .iter()
+        .find(|n| n.kind == "disable-iff-holds-reset")
+        .map_or(&[], |n| n.items.as_slice())
+}
+
+/// mununu#1281 — the note for a `disable iff` that keeps the design IN reset.
+///
+/// `disable_pins` are the values the properties' `disable iff` conditions leave enabled (what
+/// reset-gating pins); `design_resets` are the design's own reset inputs with the value at
+/// which each is INACTIVE, read from the reset muxes of the lifted model. A signal pinned to
+/// the other value is a reset held active for the whole run: the properties are checked, as
+/// written, on a design that never leaves reset. That is the reading the standard gives the
+/// property (it is disabled at every other value), so the verdicts stand for it; what the
+/// author almost always meant is the opposite polarity, and nothing else in the report says
+/// so. A scope caveat: the verdict is right for the property as written and says nothing
+/// about the running design. Pure over the two lists: the seam `sv verify-auto` consumes.
+pub(crate) fn disable_holds_reset_note(
+    disable_pins: &[(String, u64)],
+    design_resets: &[(String, u64)],
+) -> Option<VerificationNote> {
+    let held: Vec<String> = disable_pins
+        .iter()
+        .filter(|(name, value)| {
+            design_resets
+                .iter()
+                .any(|(reset, inactive)| reset == name && inactive != value)
+        })
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    if held.is_empty() {
+        return None;
+    }
+    Some(VerificationNote {
+        kind: "disable-iff-holds-reset".into(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "the properties' `disable iff` leaves them enabled only while the design is in \
+             reset ({})",
+            held.join(", ")
+        ),
+        detail: "A `disable iff (c)` property is checked only while `c` is false, and here \
+                 that is the value at which the design's own reset is active. The verdicts \
+                 are for the properties as written, on a design held in reset: a HOLDS says \
+                 nothing about the design once it runs, and a cover that needs it to run is \
+                 unreachable. If the condition's polarity is a mistake, invert it in the \
+                 `disable iff` (or in the `default disable iff`) and run again."
+            .into(),
+        items: held,
+        property: None,
+    })
+}
+
 /// mununu#1148 — one note per clock domain whose root the model ticks every step without a
 /// driver it can read. SOUNDNESS: right for an independent source (a PLL behind a black box or
 /// a cut); for a black-boxed or stubbed clock gate or divider, a net nothing drives, a clock
@@ -823,14 +879,38 @@ pub(super) fn build_notes(
 
     // Reset gating (Info).
     if !d.gated_resets.is_empty() {
+        // mununu#1281 — a pin the `disable-iff-holds-reset` caveat names is at the reset's
+        // ACTIVE value; this note does not call it inactive beside that caveat.
+        let held = held_in_reset(&report.notes);
+        let (summary, detail) = if held.is_empty() {
+            (
+                format!("{} reset(s) pinned inactive.", d.gated_resets.len()),
+                "The `disable iff (!rst)` guards were dropped and the reset input pinned to \
+                 its inactive value, so the body is verified only while out of reset (the \
+                 standard formal reset discipline)."
+                    .to_string(),
+            )
+        } else {
+            (
+                format!(
+                    "{} reset(s) pinned, {} at the value that holds the design in reset.",
+                    d.gated_resets.len(),
+                    held.len()
+                ),
+                format!(
+                    "The `disable iff` guards were dropped and each reset input pinned to the \
+                     value at which its properties are enabled. For {} that is the value at \
+                     which the design's reset is active: the `disable-iff-holds-reset` caveat \
+                     of this report says what the verdicts are then worth.",
+                    held.join(", ")
+                ),
+            )
+        };
         notes.push(VerificationNote {
             kind: "reset-gating".into(),
             level: NoteLevel::Info,
-            summary: format!("{} reset(s) pinned inactive.", d.gated_resets.len()),
-            detail: "The `disable iff (!rst)` guards were dropped and the reset input pinned to \
-                     its inactive value, so the body is verified only while out of reset (the \
-                     standard formal reset discipline)."
-                .into(),
+            summary,
+            detail,
             items: d.gated_resets.clone(),
             property: None,
         });

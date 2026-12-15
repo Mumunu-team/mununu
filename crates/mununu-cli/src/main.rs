@@ -5348,10 +5348,24 @@ fn render_verify_auto_text(
         );
     }
     if !report.diagnostics.gated_resets.is_empty() {
-        println!(
-            "  reset-gated (pinned inactive): {}",
-            report.diagnostics.gated_resets.join(", ")
-        );
+        // mununu#1281 — a pin the `disable-iff-holds-reset` caveat names holds the design IN
+        // reset; the line does not call it inactive.
+        let held = report
+            .notes
+            .iter()
+            .find(|n| n.kind == "disable-iff-holds-reset")
+            .map(|n| n.items.join(", "));
+        match held {
+            None => println!(
+                "  reset-gated (pinned inactive): {}",
+                report.diagnostics.gated_resets.join(", ")
+            ),
+            Some(held) => println!(
+                "  reset-gated: {} (held ACTIVE by the disable iff: {held} — see the \
+                 disable-iff-holds-reset note)",
+                report.diagnostics.gated_resets.join(", ")
+            ),
+        }
     }
     for p in &report.properties {
         println!(

@@ -71,11 +71,11 @@ use crate::mu_calculus::{Formula, Node};
 // their path here for the planner and the lift.
 use super::verify_auto_text::{
     IMMEDIATE_ASSUME_REASON, annotation_note, bottom_reason_note, build_notes,
-    coverage_summary_note, defer_transfer_claims_to_the_caveats, dropped_immediate_notes,
-    escalation_stopped_note, exact_abandoned_note, exact_skip_rescue_note, fair_cycle_rescue_note,
-    isolated_engine_died_note, isolated_engine_stopped_note, liveness_rescue_note,
-    reachability_rescue_note, recoverability_bot_reason_note, recoverability_rescue_note,
-    rescue_note, strong_reading_notes, trap_certificate_search_note,
+    coverage_summary_note, defer_transfer_claims_to_the_caveats, disable_holds_reset_note,
+    dropped_immediate_notes, escalation_stopped_note, exact_abandoned_note, exact_skip_rescue_note,
+    fair_cycle_rescue_note, isolated_engine_died_note, isolated_engine_stopped_note,
+    liveness_rescue_note, reachability_rescue_note, recoverability_bot_reason_note,
+    recoverability_rescue_note, rescue_note, strong_reading_notes, trap_certificate_search_note,
     trap_certificate_withheld_note, two_state_fold_notes, unseedable_skip_reason,
     witness_miss_note,
 };
@@ -5824,6 +5824,14 @@ pub(crate) fn prepare_model(
             }
         }
         reset_pins = resolved;
+        // mununu#1281 — a `disable iff` whose enabled value is the design's reset-ACTIVE value
+        // holds the design in reset for the whole run; the report says so. The rebuild keeps
+        // the note (a kind it does not regenerate).
+        let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
+        let design_resets = crate::adapter::fsm_scan::detect_resets(&file, &symbols);
+        report
+            .notes
+            .extend(disable_holds_reset_note(&reset_pins, &design_resets));
     }
 
     // Structural reset auto-pin: when gating is on but no `disable iff` guard was recognized, detect
@@ -18794,6 +18802,98 @@ module uart_tx(); endmodule"#;
         ));
     }
 
+    /// mununu#1281 — the issue's design on the real lift. A checker bound into a toggling flop
+    /// with an active-low reset, its disable written once as `default disable iff` and once
+    /// inline. The two forms are one property and give one verdict, for the wrong-polarity
+    /// condition of the issue (`rst_ni`: enabled only in reset, so `!q_o` HOLDS, the cover of
+    /// `q_o` is unreachable, and the report says the design is held in reset) and for the right
+    /// one (`!rst_ni`: the flop toggles, `!q_o` is VIOLATED and the cover reached). On the parent
+    /// the default form of the wrong-polarity checker gave VIOLATED and a reached cover: the
+    /// default was never read.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1281_the_default_and_the_inline_disable_give_one_verdict() {
+        const DUT: &str = "module t (input logic clk_i, input logic rst_ni, input logic en_i,\n\
+                           output logic q_o);\n\
+                             always_ff @(posedge clk_i or negedge rst_ni)\n\
+                               if (!rst_ni) q_o <= 1'b0; else if (en_i) q_o <= !q_o;\n\
+                           endmodule\n";
+        let checker = |condition: &str, default_form: bool| {
+            let ports = "module t_chk (input logic clk_i, input logic rst_ni, input logic en_i,\n\
+                         input logic q_o);\n";
+            let body = if default_form {
+                format!(
+                    "  default clocking @(posedge clk_i); endclocking\n\
+                     \x20 default disable iff ({condition});\n\
+                     \x20 a_low:  assert property (!q_o);\n\
+                     \x20 c_high: cover property (q_o);\n"
+                )
+            } else {
+                format!(
+                    "  a_low:  assert property (@(posedge clk_i) disable iff ({condition}) !q_o);\n\
+                     \x20 c_high: cover property (@(posedge clk_i) disable iff ({condition}) q_o);\n"
+                )
+            };
+            format!("{ports}{body}endmodule\nbind t t_chk i_chk (.*);\n")
+        };
+        let run = |condition: &str, default_form: bool| {
+            let sources = vec![
+                ("t.sv".to_string(), DUT.to_string()),
+                ("chk.sv".to_string(), checker(condition, default_form)),
+            ];
+            let yopts = YosysOptions {
+                top: Some("t".to_string()),
+                ..Default::default()
+            };
+            let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
+                .expect("verify_auto runs");
+            for p in &report.properties {
+                eprintln!(
+                    "  `{condition}` default={default_form} {:?}: {:?}",
+                    p.label, p.outcome
+                );
+            }
+            report
+        };
+        let holds = |report: &AutoVerifyReport, label: &str| {
+            let p = report
+                .properties
+                .iter()
+                .find(|p| p.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("no `{label}`"));
+            match &p.outcome {
+                VerifyOutcome::Holds => true,
+                VerifyOutcome::Violated { .. } => false,
+                other => panic!("`{label}` is not decided: {other:?}"),
+            }
+        };
+        // (condition, pinned, a_low HOLDS, c_high reached, the design is held in reset)
+        for (condition, pinned, a_low, c_high, held) in [
+            ("rst_ni", "rst_ni=0", true, false, true),
+            ("!rst_ni", "rst_ni=1", false, true, false),
+        ] {
+            for default_form in [true, false] {
+                let report = run(condition, default_form);
+                let at = format!("`disable iff ({condition})`, default form = {default_form}");
+                assert_eq!(
+                    report.diagnostics.gated_resets,
+                    vec![pinned.to_string()],
+                    "{at}"
+                );
+                assert_eq!(holds(&report, "a_low"), a_low, "a_low, {at}");
+                assert_eq!(holds(&report, "c_high"), c_high, "c_high, {at}");
+                let caveat = report
+                    .notes
+                    .iter()
+                    .find(|n| n.kind == "disable-iff-holds-reset");
+                assert_eq!(caveat.is_some(), held, "{at}: {:?}", report.notes);
+                if let Some(caveat) = caveat {
+                    assert_eq!(caveat.items, vec![pinned.to_string()], "{at}");
+                }
+            }
+        }
+    }
+
     /// mununu#1001 / mununu#988 — the issue's design end to end: an immediate `assume` the lift
     /// drops, an immediate `assert`, and a concurrent property false only where the assume would
     /// have excluded. The run cannot apply the assume, so the row is VIOLATED — and the report
@@ -24892,6 +24992,39 @@ mod clock_root_note_tests {
         assert_eq!(from_auto.summary, shared[0].summary);
         assert_eq!(from_auto.detail, shared[0].detail);
         assert_eq!(from_auto.items, shared[0].items);
+    }
+
+    /// mununu#1281 — a `disable iff` whose enabled value is the design's reset-ACTIVE value gets
+    /// the note; one that leaves the design out of reset, a condition over a signal that is no
+    /// reset of the design, and a design with no reset do not.
+    #[test]
+    fn x1281_a_disable_that_holds_the_design_in_reset_is_noted() {
+        let pin = |name: &str, value: u64| (name.to_string(), value);
+        // The issue: `disable iff (rst_ni)` on an active-low reset pins `rst_ni = 0`.
+        let note = disable_holds_reset_note(&[pin("rst_ni", 0)], &[pin("rst_ni", 1)])
+            .expect("the design is held in reset");
+        assert_eq!(note.kind, "disable-iff-holds-reset");
+        assert_eq!(note.level, NoteLevel::ScopeCaveat);
+        assert_eq!(note.items, vec!["rst_ni=0".to_string()]);
+        assert!(note.summary.contains("rst_ni=0"), "{}", note.summary);
+        assert!(
+            note.detail.contains("default disable iff"),
+            "{}",
+            note.detail
+        );
+        // Active-high, the same mistake.
+        assert!(disable_holds_reset_note(&[pin("rst", 1)], &[pin("rst", 0)]).is_some());
+        // The usual, right polarity; a non-reset condition; no reset in the design.
+        assert!(disable_holds_reset_note(&[pin("rst_ni", 1)], &[pin("rst_ni", 1)]).is_none());
+        assert!(disable_holds_reset_note(&[pin("flush_i", 0)], &[pin("rst_ni", 1)]).is_none());
+        assert!(disable_holds_reset_note(&[pin("rst_ni", 0)], &[]).is_none());
+        // Only the held one is named.
+        let note = disable_holds_reset_note(
+            &[pin("rst_ni", 0), pin("flush_i", 0)],
+            &[pin("rst_ni", 1), pin("clr", 0)],
+        )
+        .expect("one is held");
+        assert_eq!(note.items, vec!["rst_ni=0".to_string()]);
     }
 
     /// One note per free-source root, none for an input or a derived clock; the kind, the

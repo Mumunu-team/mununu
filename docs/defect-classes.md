@@ -267,7 +267,7 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 
 ### `cover-body-path-quantifier`
 
-**What varies:** the shape of the body [`property_body`](../crates/mununu-core/src/adapter/slang/translate.rs) writes for a `cover`. The body is written for an `assert`, where every step is `[]` ("every next state"). A cover asks for one run, so each step must be `<>`, and the swap is exact only where "some run" can be pushed into the body (`cover_body`).
+**What varies:** the shape of the body [`property_body_as`](../crates/mununu-core/src/adapter/slang/translate.rs) writes for a `cover`. The body is written for an `assert`, where every step is `[]` ("every next state"). A cover asks for one run, so each step must be `<>`, and the swap is exact only where "some run" can be pushed into the body (`cover_body`).
 
 | Case | Behaviour | Landed |
 |---|---|---|
@@ -282,6 +282,29 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 | the "target UNREACHABLE … never reaches `<atom>`" line of an unreachable multi-cycle cover | names the first atom, not the sequence: open | — |
 
 **Enumerating test:** `every_cover_body_shape_is_read_over_one_run_or_refused` (`adapter/slang/translate.rs`); `x1279_a_cover_of_a_sequence_steps_to_some_next_state` pins the issue's cover through `translate_one`.
+
+### `disable-iff-reading`
+
+**What varies:** where a concurrent assertion's disable condition is written, what kind of assertion it governs, and whether reset gating drops it. slang folds a `default disable iff` into none of the assertions it governs: it is a member of the declaring scope (`defaultDisable`), written after that scope's assertions, read by [`scope_default_disable`](../crates/mununu-core/src/adapter/slang/translate.rs) and applied by `under_default_disable` as the node an inline `disable iff` produces. [`property_body_as`](../crates/mununu-core/src/adapter/slang/translate.rs) then either records the reset for gating (a single 1-bit signal, possibly negated or `!= 0`-wrapped) or keeps the condition as a guard.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| inline `disable iff`, single-signal condition, reset gating on | the guard is dropped and the signal pinned to the value that leaves the property enabled | XL.1c |
+| inline `disable iff`, compound condition (or gating off), `assert` / `assume` | kept as a guard on every boolean block, `(D \|\| B)` | mununu#705, mununu#708 |
+| inline `disable iff ((0) !== '0)`, a constant | no guard; a constantly true one is refused | 2026-10 |
+| `default disable iff` of the scope, an `assert` / `assume` / `cover` with no disable of its own | governed by the default, exactly as the inline form (was: checked with no disable at all, so the default and the inline form of one condition gave opposite verdicts) | mununu#1281 |
+| the same, in a generate block or a generate-loop iteration nested in the declaring scope | inherits the default | mununu#1281 |
+| a nested scope with a `default disable iff` of its own | its own replaces the outer one | mununu#1281 |
+| an assertion with its own `disable iff`, written inline or in the named property it instantiates | its own; the default is not applied | mununu#1281 |
+| an assertion in a module instantiated under the declaring scope | not governed: a default does not reach into an instance | mununu#1281 |
+| a `cover` under a kept disable (compound condition, or gating off), either form | `(!D && B)` on the cover's own body: a disabled attempt is no hit (was the assert's `(D \|\| B)`: reached wherever the disable was) | mununu#1281 |
+| a `cover` whose body the existential guard cannot take | refused with the reason | mununu#1281 |
+| the enabled value of a single-signal disable is the design's reset-ACTIVE value (wrong polarity) | verdicts stand for the property as written; the report carries the `disable-iff-holds-reset` scope caveat (was: silent, and the pin was called "inactive") | mununu#1281 |
+| the `reset-gating` note and the `reset-gated (pinned inactive)` line call the pinned value "inactive" when the caveat above is present | open: the caveat beside them says otherwise | — |
+| `default clocking`: the clock a default gives an assertion | not read: one model step is one edge of the design's clock, and a second clock is refused by the lift unless merged. Not examined in this class: open | — |
+| a `default disable iff` in a checker, an interface or a program | not examined: open | — |
+
+**Enumerating test:** `x1281_a_default_disable_iff_governs_the_assertions_of_its_scope_and_no_other` (`adapter/slang/translate.rs`: the eight placements); `x1281_the_default_and_the_inline_form_of_a_disable_translate_alike` (the two forms, two polarities, gating on and off); `x1281_a_kept_disable_excuses_an_assert_and_withholds_a_cover` (the three kinds × the two forms × gating); `x1281_a_disable_that_holds_the_design_in_reset_is_noted` (the caveat). `e2e_x1281_the_default_and_the_inline_disable_give_one_verdict` runs the issue's reproducer on the real lift.
 
 ### `member-stop-reason`
 

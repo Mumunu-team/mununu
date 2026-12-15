@@ -454,6 +454,7 @@ pub(crate) fn assertion_sites(
             scope: None,
             rel: String::new(),
             genvars: Vec::new(),
+            default_disable: None,
         },
         &bodies,
         &mut scopes,
@@ -493,6 +494,7 @@ pub(crate) fn immediate_assertion_sites(root: &Value) -> Vec<ImmediateAssertionS
             scope: None,
             rel: String::new(),
             genvars: Vec::new(),
+            default_disable: None,
         },
         &bodies,
         &mut scopes,
@@ -540,6 +542,7 @@ pub fn translate_ast_json_with_source(
             scope: None,
             rel: String::new(),
             genvars: Vec::new(),
+            default_disable: None,
         },
         &bodies,
         &mut scopes,
@@ -592,6 +595,7 @@ pub fn translate_ast_json_with_source(
             node,
             scope,
             genvars,
+            default_disable,
         } = found;
         // An assertion inside a sub-instance names its instance (`u_rx.u_dec.prim_diff_decode_sva_12`):
         // a module instantiated twice yields the same label twice, one per instance.
@@ -637,6 +641,8 @@ pub fn translate_ast_json_with_source(
                     continue;
                 }
             };
+        // mununu#1281 — the scope's `default disable iff`, unless the property has its own.
+        let spec = under_default_disable(spec, *default_disable);
         let spec = super::assertion_rewrite::rewrite_unpacked_port_selects(&spec, &unpacked_ports);
         // Rewrite enum-member references to integer literals before translating.
         let spec = resolve_enum_refs(&spec, &enum_values);
@@ -839,6 +845,8 @@ struct FoundAssertion<'a> {
     /// The genvars of the `for`-generate iterations enclosing it, by name, innermost last — what
     /// a hierarchical path written inside the loop (`gen_ep_blk[i].u_ack_sm`) means by `i`.
     genvars: Vec<(String, i64)>,
+    /// mununu#1281 — the `default disable iff` condition in force where it sits.
+    default_disable: Option<&'a Value>,
 }
 
 /// One instance occurrence: where its body's declarations live in the flattened design.
@@ -898,7 +906,7 @@ impl Hierarchy {
 }
 
 /// The walk's position: what [`collect_assertions`] carries down the AST.
-struct Walk<'s> {
+struct Walk<'s, 'a> {
     enclosing: &'s str,
     label: Option<&'s str>,
     /// The instance occurrence being walked.
@@ -907,6 +915,56 @@ struct Walk<'s> {
     rel: String,
     /// The enclosing `for`-generate iterations' genvars, by name.
     genvars: Vec<(String, i64)>,
+    /// mununu#1281 — the condition of the `default disable iff` in force here: the nearest
+    /// enclosing scope's own (see [`scope_default_disable`]).
+    default_disable: Option<&'a Value>,
+}
+
+/// mununu#1281 — the condition of the `default disable iff` a scope declares, if it declares one.
+///
+/// slang does not fold the default into the assertions it governs: it serialises it as one
+/// member of the declaring scope (`{"kind": "defaultDisable", "expr": <condition>}`), written
+/// AFTER the assertions of that scope, so the scope's members are read before its assertions
+/// are collected. IEEE 1800-2017 §16.15: the default governs every concurrent assertion of the
+/// scope and of the scopes nested in it (generate blocks) that has no `disable iff` of its own;
+/// a nested scope's own default replaces it; it does not reach into an instantiated module.
+fn scope_default_disable(scope: &serde_json::Map<String, Value>) -> Option<&Value> {
+    scope
+        .get("members")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|m| {
+            m.get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("defaultDisable"))
+        })?
+        .get("expr")
+}
+
+/// mununu#1281 — `spec` under the scope's `default disable iff (<condition>)`: the same node an
+/// inline `disable iff` produces, so every later pass (naming, reset recognition, guarding)
+/// treats the two forms as one. A property that carries a `disable iff` of its own — written in
+/// the assertion or in the named property it instantiates, hence read after the instances are
+/// inlined — keeps it and ignores the default (§16.15).
+fn under_default_disable(spec: Value, default_disable: Option<&Value>) -> Value {
+    fn has_disable(n: &Value) -> bool {
+        match n {
+            Value::Object(m) => {
+                m.get("kind").and_then(Value::as_str) == Some("DisableIff")
+                    || m.values().any(has_disable)
+            }
+            Value::Array(a) => a.iter().any(has_disable),
+            _ => false,
+        }
+    }
+    match default_disable {
+        Some(condition) if !has_disable(&spec) => serde_json::json!({
+            "kind": "DisableIff",
+            "condition": condition,
+            "expr": spec,
+        }),
+        _ => spec,
+    }
 }
 
 /// An instance's input-port connections: the port's name → the connected expression (an
@@ -1012,7 +1070,7 @@ fn genvar_value(block: &serde_json::Map<String, Value>, var: &str) -> Option<i64
 /// branch the elaboration did not take) is skipped — its assertions are not part of the design.
 fn collect_assertions<'a>(
     node: &'a Value,
-    at: &Walk<'_>,
+    at: &Walk<'_, 'a>,
     bodies: &std::collections::HashMap<u64, &'a Value>,
     scopes: &mut Hierarchy,
     out: &mut Vec<FoundAssertion<'a>>,
@@ -1027,6 +1085,7 @@ fn collect_assertions<'a>(
                     node,
                     scope: at.scope.clone(),
                     genvars: at.genvars.clone(),
+                    default_disable: at.default_disable,
                 }),
                 // mununu#988 / mununu#1001 — recorded, not translated: see `ImmediateAssertionSite`.
                 // An unknown `assertionKind` is recorded as an `assert` — the reading that says a
@@ -1112,6 +1171,9 @@ fn collect_assertions<'a>(
                             scope: Some(scope),
                             rel: String::new(),
                             genvars: at.genvars.clone(),
+                            // A default does not reach into an instantiated module: the
+                            // body's own, read when the body is walked, or none.
+                            default_disable: None,
                         },
                         bodies,
                         scopes,
@@ -1164,6 +1226,7 @@ fn collect_assertions<'a>(
                             scope: at.scope.clone(),
                             rel: format!("{}{seg}.", at.rel),
                             genvars,
+                            default_disable: scope_default_disable(block).or(at.default_disable),
                         };
                         for v in block.values() {
                             collect_assertions(v, &inner, bodies, scopes, out);
@@ -1234,6 +1297,7 @@ fn collect_assertions<'a>(
                 scope: at.scope.clone(),
                 rel,
                 genvars: at.genvars.clone(),
+                default_disable: scope_default_disable(map).or(at.default_disable),
             };
             for v in map.values() {
                 collect_assertions(v, &inner, bodies, scopes, out);
@@ -2130,7 +2194,7 @@ fn translate_one(
                 .to_string(),
         );
     }
-    let body = property_body(spec, opts, reset_signals)?;
+    let body = property_body_as(spec, opts, reset_signals, kind == SvaKind::Cover)?;
     let formula = match kind {
         SvaKind::Assert | SvaKind::Assume => format!("nu X. (({body}) && [] X)"),
         SvaKind::Cover => format!("mu X. (({}) || <> X)", cover_body(&body)?),
@@ -2303,15 +2367,28 @@ fn extract_reset_signal(cond: &Value) -> Option<ResetSignal> {
 
 /// Translate an `AssertionExpr` into the per-step propositional body (the part
 /// inside `nu X. (BODY && []X)` / `mu X. (BODY || <>X)`).
+#[cfg(test)]
 fn property_body(
     spec: &Value,
     opts: &TranslateOptions,
     reset_signals: &mut Vec<ResetSignal>,
 ) -> Result<String, String> {
+    property_body_as(spec, opts, reset_signals, false)
+}
+
+/// [`property_body`] for a property of a known kind. `cover` says the body will be read over
+/// SOME run (`mu X. (BODY || <> X)`, after [`cover_body`]): the one place the kind matters here
+/// is a kept `disable iff`, which excuses an `assert` and withholds a `cover`.
+fn property_body_as(
+    spec: &Value,
+    opts: &TranslateOptions,
+    reset_signals: &mut Vec<ResetSignal>,
+    cover: bool,
+) -> Result<String, String> {
     let k = spec.get("kind").and_then(Value::as_str).unwrap_or("?");
     match k {
         // `@(posedge clk) P` — one CLTS step is one clock edge; strip the clock.
-        "Clocking" => property_body(child(spec, "expr")?, opts, reset_signals),
+        "Clocking" => property_body_as(child(spec, "expr")?, opts, reset_signals, cover),
         // `disable iff (r) P` — vacuously true while disabled: `(r || body)`.
         // When `gate_reset` and the condition is a recognizable single-signal
         // reset, drop the guard (consumer pins the reset inactive at the model
@@ -2330,9 +2407,9 @@ fn property_body(
                             .into(),
                     );
                 }
-                return property_body(child(spec, "expr")?, opts, reset_signals);
+                return property_body_as(child(spec, "expr")?, opts, reset_signals, cover);
             }
-            let inner = property_body(child(spec, "expr")?, opts, reset_signals)?;
+            let inner = property_body_as(child(spec, "expr")?, opts, reset_signals, cover)?;
             if let Some(rs) = extract_reset_signal(cond_node) {
                 if !reset_signals.contains(&rs) {
                     reset_signals.push(rs);
@@ -2342,6 +2419,25 @@ fn property_body(
                 }
             }
             let cond = bool_expr(cond_node)?;
+            // mununu#1281 — a disabled attempt of a `cover` is no hit: the cover asks for a
+            // run on which the body is seen and the disable is false at each cycle the body
+            // looks at — `(!D && B)` on the body as the cover reads it (`<>` steps), where an
+            // `assert` gets `(D || B)`. The universal guard on a cover (`EF (D || B)`) was
+            // reached wherever the disable was. A body that cannot be guarded so is refused:
+            // a first-cycle guard alone would count a hit disabled mid-way.
+            if cover {
+                let reached = cover_body(&inner)?;
+                return super::assume_guarantee::guard_with_disable(&reached, &cond, true).map_err(
+                    |why| {
+                        format!(
+                            "a `cover` under this `disable iff` is not supported: the disable \
+                             cannot be applied to each cycle of the cover ({why}); this is a \
+                             mununu limitation. Cover the part that matters on its own, or put \
+                             the condition into the covered sequence (`!(<disable>) && …`)."
+                        )
+                    },
+                );
+            }
             // mununu#705 — the disable guards every boolean block at the cycle it is evaluated,
             // not only the attempt's first (`assume_guarantee::guard_with_disable`). A body this
             // cannot guard keeps the first-cycle form: stronger than SVA, never weaker.
@@ -2357,8 +2453,8 @@ fn property_body(
         // `P1 and P2` in property position (IEEE 1800 16.12.8): both hold at the start — the
         // conjunction. (`expand_local_vars` chains its per-member implications with it.)
         "Binary" if spec.get("op").and_then(Value::as_str) == Some("And") => {
-            let l = property_body(child(spec, "left")?, opts, reset_signals)?;
-            let r = property_body(child(spec, "right")?, opts, reset_signals)?;
+            let l = property_body_as(child(spec, "left")?, opts, reset_signals, cover)?;
+            let r = property_body_as(child(spec, "right")?, opts, reset_signals, cover)?;
             Ok(format!("({l} && {r})"))
         }
         "Binary" => {
@@ -5822,6 +5918,293 @@ mod tests {
             }],
             "active-low reset recorded with inactive value 1"
         );
+    }
+
+    /// A labelled concurrent assertion as slang serialises it: a procedural block whose `Block`
+    /// carries the label, around the `ConcurrentAssertion`.
+    fn labelled(label: &str, kind: &str, spec: Value) -> Value {
+        serde_json::json!({
+            "kind": "ProceduralBlock", "procedureKind": "Always",
+            "body": {"kind": "Block", "blockKind": "Sequential", "block": format!("900 {label}"),
+                     "body": {"kind": "ConcurrentAssertion", "assertionKind": kind,
+                              "propertySpec": spec}}
+        })
+    }
+
+    fn named(addr: u64, name: &str) -> Value {
+        serde_json::json!({"kind": "NamedValue", "type": "logic", "symbol": format!("{addr} {name}")})
+    }
+
+    /// `!q_o`, as a property with no clocking and no disable of its own.
+    fn not_q() -> Value {
+        serde_json::json!({"kind": "Simple", "expr":
+            {"kind": "UnaryOp", "type": "logic", "op": "LogicalNot", "operand": named(4, "q_o")}})
+    }
+
+    /// The member slang writes for `default disable iff (<condition>);` (slang 11.0, read off
+    /// the dump of the mununu#1281 reproducer: lower-case `kind`, the condition under `expr`).
+    fn default_disable(condition: Value) -> Value {
+        serde_json::json!({"kind": "defaultDisable", "expr": condition})
+    }
+
+    fn not_rst() -> Value {
+        serde_json::json!({"kind": "UnaryOp", "type": "logic", "op": "LogicalNot",
+                           "operand": named(2, "rst_ni")})
+    }
+
+    fn formula_of<'r>(report: &'r TranslationReport, label: &str) -> &'r str {
+        report
+            .translated
+            .iter()
+            .find(|t| t.label.as_deref() == Some(label))
+            .map(|t| t.formula.as_str())
+            .unwrap_or_else(|| {
+                panic!(
+                    "`{label}` did not translate: {:?} / {:?}",
+                    report.translated, report.unsupported
+                )
+            })
+    }
+
+    /// mununu#1281 — a scope's `default disable iff` governs every concurrent assertion the
+    /// standard says it governs (IEEE 1800-2017 §16.15), and no other. What varies is WHERE the
+    /// assertion sits relative to the default and whether it has a disable of its own; the
+    /// rows below are those cases. slang writes the default as a member of the declaring scope,
+    /// after the scope's assertions, and folds it into none of them; before the fix nothing
+    /// read it and every row here was checked with no disable at all.
+    #[test]
+    fn x1281_a_default_disable_iff_governs_the_assertions_of_its_scope_and_no_other() {
+        let own_flush = serde_json::json!({"kind": "DisableIff", "condition": named(3, "flush_i"),
+                                           "expr": not_q()});
+        let doc = serde_json::json!({"design": {"kind": "Instance", "name": "t", "body": {
+        "kind": "InstanceBody", "name": "t", "addr": 1,
+        "members": [
+            {"kind": "Variable", "name": "rst_ni", "addr": 2, "type": "logic"},
+            {"kind": "Variable", "name": "flush_i", "addr": 3, "type": "logic"},
+            {"kind": "Variable", "name": "q_o", "addr": 4, "type": "logic"},
+            labelled("a_def", "Assert", not_q()),
+            labelled("m_def", "Assume", not_q()),
+            labelled("c_def", "Cover", not_q()),
+            labelled("a_own", "Assert", own_flush),
+            {"kind": "GenerateBlock", "name": "g", "members": [
+                labelled("a_gen", "Assert", not_q()),
+                {"kind": "GenerateBlock", "name": "h", "members": [
+                    labelled("a_gen_own_default", "Assert", not_q()),
+                    default_disable(named(3, "flush_i")),
+                ]},
+            ]},
+            {"kind": "GenerateBlockArray", "name": "arr", "loopVariable": "50 i", "members": [
+                {"kind": "GenerateBlock", "name": "", "members": [
+                    {"kind": "Parameter", "name": "i", "type": "int", "value": "0"},
+                    labelled("a_arr", "Assert", not_q()),
+                ]},
+            ]},
+            {"kind": "GenerateBlock", "name": "dead", "isUninstantiated": true, "members": [
+                default_disable(named(3, "flush_i")),
+            ]},
+            {"kind": "Instance", "name": "u_leaf", "body": {
+                "kind": "InstanceBody", "name": "leaf", "addr": 60,
+                "members": [
+                    {"kind": "Variable", "name": "q_o", "addr": 61, "type": "logic"},
+                    labelled("a_leaf", "Assert", serde_json::json!({"kind": "Simple", "expr":
+                        {"kind": "UnaryOp", "type": "logic", "op": "LogicalNot",
+                         "operand": named(61, "q_o")}})),
+                ]}},
+            // After the assertions it governs, as slang writes it.
+            default_disable(not_rst()),
+        ]}}});
+        // No reset-gating: the disable stays in the formula as a guard, so each row shows
+        // which condition, if any, it was translated under.
+        let report = translate_ast_json(&doc.to_string()).expect("valid");
+
+        // (label, the default it is under, why)
+        let rows: [(&str, Option<&str>, &str); 8] = [
+            ("a_def", Some("rst_ni"), "an assert of the declaring scope"),
+            ("m_def", Some("rst_ni"), "an assume of the declaring scope"),
+            ("c_def", Some("rst_ni"), "a cover of the declaring scope"),
+            (
+                "a_own",
+                Some("flush_i"),
+                "its own `disable iff` replaces the default",
+            ),
+            (
+                "a_gen",
+                Some("rst_ni"),
+                "a nested generate block inherits the default",
+            ),
+            (
+                "a_gen_own_default",
+                Some("flush_i"),
+                "a nested scope's own default replaces it",
+            ),
+            (
+                "a_arr",
+                Some("rst_ni"),
+                "an iteration of a generate loop inherits the default",
+            ),
+            (
+                "a_leaf",
+                None,
+                "a default does not reach into an instantiated module",
+            ),
+        ];
+        for (label, under, why) in rows {
+            let formula = formula_of(&report, label);
+            for condition in ["rst_ni", "flush_i"] {
+                assert_eq!(
+                    formula.contains(condition),
+                    under == Some(condition),
+                    "`{label}` ({why}): {formula}"
+                );
+            }
+        }
+        assert_eq!(
+            report.translated.len(),
+            rows.len(),
+            "{:?}",
+            report.unsupported
+        );
+    }
+
+    /// mununu#1281 — the default form and the inline form of one disable condition are one
+    /// property: the same formula, and the same reset recorded for reset-gating. The issue's
+    /// reproducer got opposite verdicts from the two.
+    #[test]
+    fn x1281_the_default_and_the_inline_form_of_a_disable_translate_alike() {
+        let doc = |members: Vec<Value>| {
+            serde_json::json!({"design": {"kind": "Instance", "name": "t", "body": {
+                "kind": "InstanceBody", "name": "t", "addr": 1, "members": members}}})
+            .to_string()
+        };
+        let decls = || {
+            vec![
+                serde_json::json!({"kind": "Variable", "name": "rst_ni", "addr": 2, "type": "logic"}),
+                serde_json::json!({"kind": "Variable", "name": "q_o", "addr": 4, "type": "logic"}),
+            ]
+        };
+        // The issue's wrong-polarity condition, `rst_ni` on an active-low reset, and the usual one.
+        for condition in [named(2, "rst_ni"), not_rst()] {
+            let mut default_form = decls();
+            default_form.push(labelled("a_low", "Assert", not_q()));
+            default_form.push(labelled("c_high", "Cover", not_q()));
+            default_form.push(default_disable(condition.clone()));
+            let inline = |kind: &str, label: &str| {
+                labelled(
+                    label,
+                    kind,
+                    serde_json::json!({"kind": "DisableIff",
+                    "condition": condition.clone(), "expr": not_q()}),
+                )
+            };
+            let mut inline_form = decls();
+            inline_form.push(inline("Assert", "a_low"));
+            inline_form.push(inline("Cover", "c_high"));
+
+            for gate_reset in [false, true] {
+                let opts = TranslateOptions { gate_reset };
+                let d = translate_ast_json_with_options(&doc(default_form.clone()), &opts)
+                    .expect("valid");
+                let i = translate_ast_json_with_options(&doc(inline_form.clone()), &opts)
+                    .expect("valid");
+                for label in ["a_low", "c_high"] {
+                    assert_eq!(
+                        formula_of(&d, label),
+                        formula_of(&i, label),
+                        "`{label}`, gate_reset = {gate_reset}"
+                    );
+                }
+                assert_eq!(
+                    d.reset_signals, i.reset_signals,
+                    "gate_reset = {gate_reset}"
+                );
+                assert_eq!(d.reset_signals.len(), 1, "the disable names one reset");
+            }
+        }
+    }
+
+    /// mununu#1281 — what a kept `disable iff (D)` means for each kind of assertion. An `assert`
+    /// or `assume` is excused while disabled (`D || B`); a `cover` is withheld (`!D && B`): a
+    /// disabled attempt is no hit. The cover used to get the assert's guard, `EF (D || B)`,
+    /// reached wherever the disable was. The condition here is compound, the shape reset-gating
+    /// never drops, so the guard is kept with gating on as with it off, in both forms.
+    #[test]
+    fn x1281_a_kept_disable_excuses_an_assert_and_withholds_a_cover() {
+        let compound = serde_json::json!({"kind": "BinaryOp", "type": "logic", "op": "LogicalOr",
+            "left": not_rst(), "right": named(3, "flush_i")});
+        let doc = |members: Vec<Value>| {
+            serde_json::json!({"design": {"kind": "Instance", "name": "t", "body": {
+                "kind": "InstanceBody", "name": "t", "addr": 1, "members": members}}})
+            .to_string()
+        };
+        let decls = |mut rest: Vec<Value>| {
+            let mut m = vec![
+                serde_json::json!({"kind": "Variable", "name": "rst_ni", "addr": 2, "type": "logic"}),
+                serde_json::json!({"kind": "Variable", "name": "flush_i", "addr": 3, "type": "logic"}),
+                serde_json::json!({"kind": "Variable", "name": "q_o", "addr": 4, "type": "logic"}),
+            ];
+            m.append(&mut rest);
+            m
+        };
+        let own = |kind: &str, label: &str| {
+            labelled(
+                label,
+                kind,
+                serde_json::json!({"kind": "DisableIff",
+                "condition": compound.clone(), "expr": not_q()}),
+            )
+        };
+        let inline_form = doc(decls(vec![
+            own("Assert", "a"),
+            own("Assume", "m"),
+            own("Cover", "c"),
+        ]));
+        let default_form = doc(decls(vec![
+            labelled("a", "Assert", not_q()),
+            labelled("m", "Assume", not_q()),
+            labelled("c", "Cover", not_q()),
+            default_disable(compound.clone()),
+        ]));
+        const D: &str = "((!(rst_ni)) || flush_i)";
+        for (form, json) in [("inline", &inline_form), ("default", &default_form)] {
+            for gate_reset in [false, true] {
+                let report =
+                    translate_ast_json_with_options(json, &TranslateOptions { gate_reset })
+                        .expect("valid");
+                let at = format!("{form} form, gate_reset = {gate_reset}");
+                for label in ["a", "m"] {
+                    assert_eq!(
+                        formula_of(&report, label),
+                        // `D || !q_o`, in the single-negation shape the guard prints.
+                        format!("nu X. (((!(((!({D})) && q_o)))) && [] X)"),
+                        "`{label}`, {at}"
+                    );
+                }
+                assert_eq!(
+                    formula_of(&report, "c"),
+                    format!("mu X. ((((!({D})) && (!(q_o)))) || <> X)"),
+                    "`c`, {at}"
+                );
+                assert!(
+                    report.reset_signals.is_empty(),
+                    "a compound disable pins nothing: {at}"
+                );
+            }
+        }
+    }
+
+    /// mununu#1281 — a `disable iff` anywhere in the property is the property's own: the one a
+    /// named property carries sits below the instance once it is inlined, and it still
+    /// replaces the default.
+    #[test]
+    fn x1281_a_disable_inside_the_property_keeps_the_default_out() {
+        let own = serde_json::json!({"kind": "Clocking", "expr": {"kind": "DisableIff",
+            "condition": named(3, "flush_i"), "expr": not_q()}});
+        assert_eq!(under_default_disable(own.clone(), Some(&not_rst())), own);
+        assert_eq!(under_default_disable(not_q(), None), not_q());
+        let wrapped = under_default_disable(not_q(), Some(&not_rst()));
+        assert_eq!(wrapped["kind"], "DisableIff");
+        assert_eq!(wrapped["condition"], not_rst());
+        assert_eq!(wrapped["expr"], not_q());
     }
 
     #[test]
