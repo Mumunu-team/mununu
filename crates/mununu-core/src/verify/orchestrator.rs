@@ -830,8 +830,9 @@ pub fn inspect_project(
 ///   (sv2v→Yosys→BTOR2→bit-blast, carrying the MIG-1/MIG-2 soundness
 ///   fixes). The SV adapter has its own per-source sidecar conventions
 ///   (`.mununu.json` next to the `.sv` file). Requires `yosys` on PATH.
-///   Multi-module composition opts in via `multi_module = true`
-///   (+ optional `top`).
+///   `multi_module = true` (+ optional `top`) asks for the per-module
+///   composition: each instance lifted as the design elaborates it, the
+///   top's own logic as a component of its own, composed on the top's nets.
 /// - `"crewai"` — uses [`crate::adapter::crewai::CrewaiAdapter`].
 ///   Per-agent automata + sequential supervisor + asynchronous
 ///   composition. Options currently ignored.
@@ -919,11 +920,15 @@ fn dispatch_adapter(
         // parser path). Runs the sv2v→Yosys-per-module→BTOR2→bit-blast
         // chain (`yosys::translate_sv`), carrying the MIG-1 (Ignored /
         // auto-COI) + MIG-2 (OOB-sink) soundness fixes. Single-module by
-        // default; multi-module composition opts in via the source option
-        // `multi_module = true` (+ optional `top`), driven from the top
-        // netlist. Requires `yosys` on PATH; absence surfaces as an
+        // default. The source option `multi_module = true` (+ optional
+        // `top`) asks for the per-module composition driven from the top
+        // netlist.
+        // Requires `yosys` on PATH; absence surfaces as an
         // `AdapterTranslationFailed` (locate_yosys error), not silently.
-        "sv-yosys" => dispatch_sv_yosys(
+        // `"sv-yosys"`, by the constant the option's reader is keyed on (`multi_module = true`
+        // is read for this adapter alone): the arm that reaches the reader and the reader name
+        // the same adapter.
+        crate::verify::config::PER_MODULE_COMPOSITION_ADAPTER => dispatch_sv_yosys(
             source_id,
             content,
             additional_files,
@@ -1046,11 +1051,12 @@ fn is_sv_adapter(adapter: &str) -> bool {
 /// Yosys additional sources (by basename) so multi-file designs
 /// elaborate. Requires `yosys` on PATH.
 ///
-/// R-MM-5b — multi-module composition route. Opt in with the source
-/// option `multi_module = true` (optional `top = "<module>"`; the top is
-/// auto-detected from the netlist when omitted). The driver lifts each
-/// submodule to a KMTS, renames each instance's ports to the connected
-/// nets, and synchronously fold-composes the instances
+/// R-MM-5b — multi-module composition route, behind the source option
+/// `multi_module = true` (optional `top = "<module>"`; the top is
+/// auto-detected from the netlist when omitted). The driver lifts each instance
+/// of a submodule to a KMTS as the design elaborates it (mununu#1248), lifts
+/// the top module's own logic as the top shell (mununu#1249), renames each
+/// instance's ports to the connected nets, and synchronously fold-composes them
 /// ([`crate::adapter::yosys::multi_module::compose_sv_multi_module`]); the
 /// composed product is serialised back to CTXDSL
 /// ([`crate::adapter::yosys::multi_module::clts_to_ctxdsl`], automaton
@@ -1086,14 +1092,12 @@ fn dispatch_sv_yosys(
     //
     // sidecar-audit F1 (2026-06-17) — the raw sidecar is run through the
     // SHARED widening (`sidecar_widening::widen_sidecar`) — the SAME
-    // R-S5/R-S4/R-S3/R-S7 value widening + R-Y2 init-policy extraction the
+    // R-S5/R-S4/R-S3/R-S7 value widening the
     // CLI `context eval` loader applies — so a `verify.toml` and a
     // `context eval` produce an IDENTICAL abstraction for the same
     // sidecar. Before F1 the verify path consumed the raw sidecar, which
-    // dropped the typedef `UNMATCHED_<n>` widening + per-signal
-    // `init_policy: anyconst` and could yield a coarser, bug-masking
+    // dropped the typedef `UNMATCHED_<n>` widening and could yield a coarser, bug-masking
     // abstraction than the eval route.
-    let mut init_policy_overrides = crate::adapter::yosys::InitPolicyOverrides::new();
     let sidecar_json = match options.get("sidecar").and_then(|v| v.as_str()) {
         Some(rel) => {
             let path = resolve_path(base_dir, Path::new(rel));
@@ -1127,10 +1131,8 @@ fn dispatch_sv_yosys(
             for line in &widened.summary {
                 tracing::info!(source_id, "sv-yosys sidecar widening: {line}");
             }
-            init_policy_overrides = widened.init_policy_overrides;
             // Use the widened sidecar when any value-widening stage fired;
-            // otherwise the raw sidecar (the init-policy overrides ride
-            // YosysOptions, not the sidecar JSON).
+            // otherwise the raw sidecar.
             Some(widened.widened_json.unwrap_or(raw))
         }
         None => None,
@@ -1148,10 +1150,9 @@ fn dispatch_sv_yosys(
         ..AdapterOptions::default()
     };
 
-    let is_multi_module = options
-        .get("multi_module")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    // Read by the one function the project validation reads it with, so the two cannot come to
+    // read it differently.
+    let is_multi_module = crate::verify::config::asks_for_per_module_composition(options);
 
     // IR-track P3.3 — predicate-cube verify path. When the (widened)
     // sidecar declares `predicates`, route a single-module SV source
@@ -1196,7 +1197,6 @@ fn dispatch_sv_yosys(
             top,
             per_module_btor: true,
             additional_sources,
-            init_policy_overrides: init_policy_overrides.clone(),
             ..Default::default()
         };
         let comp =
@@ -1206,6 +1206,12 @@ fn dispatch_sv_yosys(
                     adapter: "sv-yosys".to_string(),
                     message: err.to_string(),
                 })?;
+        // mununu#1249 — what the composition did with the top's netlist (the top's own logic,
+        // the inputs read directly, an instance left out) rides with the source into the report.
+        for note in &comp.notes {
+            tracing::info!(source_id, "{note}");
+        }
+        carried.extend(comp.notes.iter().cloned());
         let ctxdsl = crate::adapter::yosys::multi_module::clts_to_ctxdsl(
             &comp.composed,
             "Circuit",
@@ -1221,7 +1227,6 @@ fn dispatch_sv_yosys(
 
     let yopts = crate::adapter::yosys::YosysOptions {
         additional_sources,
-        init_policy_overrides,
         ..Default::default()
     };
     crate::adapter::yosys::translate_sv(content, &opts, &yopts)
@@ -1287,8 +1292,14 @@ fn dispatch_sv_predicate_cube(
         additional_sources,
         ..Default::default()
     };
-    let btor2 = crate::adapter::yosys::sv_to_btor2(content, &yopts)
-        .map_err(|err| translate_err(format!("SV → BTOR2: {}", err.message)))?;
+    // mununu#1215 — the entry that returns what the lift decided: a module cut to free outputs
+    // and the other decisions go beside the source in the report (`lift_lines` below).
+    let (btor2, lift_lines) = crate::adapter::yosys::sv_to_btor2_with_lines(
+        content,
+        &yopts,
+        crate::adapter::lift_decisions::LiftReader::Cegar,
+    )
+    .map_err(|err| translate_err(format!("SV → BTOR2: {}", err.message)))?;
 
     let predicates: Vec<PredicateSpec> = ann
         .predicates
@@ -1327,7 +1338,11 @@ fn dispatch_sv_predicate_cube(
     }
     // mununu#1106 item 3 — the lift's warnings (a predicate it could not bind, an
     // unestablished initial cube, …) reach the report beside the source, not the log alone.
-    let carried: Vec<String> = result.warnings.iter().map(|w| w.message.clone()).collect();
+    let mut carried: Vec<String> = result.warnings.iter().map(|w| w.message.clone()).collect();
+    for line in lift_lines {
+        tracing::warn!(source_id, "{line}");
+        carried.push(line);
+    }
 
     // Automaton name = the SV module; the verify.toml property `over` must
     // reference it (the same name the module declares).

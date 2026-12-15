@@ -2089,6 +2089,13 @@ fn e2e_p3_verilator_replays_ag_ef_trap_counterexample() {
         observe_registers: vec!["st_o".to_string()],
     };
     let tb = build_trace_replay_tb_cpp(&cfg).expect("render replay testbench");
+    // mununu#1305 — values the trace gives `x` constants of the design are not driven (the
+    // RTL has no such signal). This design's trap needs none of them: the replay below must
+    // reach it whatever the simulator makes of an `x`.
+    let assumed = mununu_core::adapter::verilator::trace_replay_x_values(&cfg);
+    if !assumed.is_empty() {
+        eprintln!("replay: the trace assumed values for {assumed:?}; not driven");
+    }
 
     // 3. Compile the design + testbench under Verilator and run.
     let ver = locate_verilator().expect("verilator present (mununu-sva)");
@@ -2891,6 +2898,9 @@ fn e2e_opentitan_ip_edn_full() {
     // from `Error` the FSM never returns to `Idle`. The main FSM's row is refuted by the trap
     // certificate (ledger §3.18, 2026-10-21) with the path into `Error`; until then it was pinned ⊥ —
     // the state's cone is over the exact cap and the cube certified no MUST path into the trap.
+    // Since mununu#1216 that cone holds the design's `x` constants (73 `mununu_x_<n>` cells on
+    // `main` 60f2a33d); the certificate's free-leaf scan took them for lost drivers and withheld
+    // the search until mununu#1303, and the row shipped ⊥ with no `bottom_reason`.
     // Under the slang-only lift each endpoint row's 405-bit cone is over the exact cap: the exact
     // member refuses it at `prepare`, and its fallback, the scalable recoverability engine, refutes
     // the row with no path (mununu#849, measured on the SVA host 2026-11-05). The row names that
@@ -3428,12 +3438,60 @@ fn e2e_opentitan_ip_edn_sec_cm_posture() {
         "rows off their pins:\n{}",
         drift.join("\n")
     );
+    // How many rows are shown non-vacuous is bounded by how many DECIDE within the wall-clock
+    // budget, which the pins above tolerate per row — so the count is not pinned. Measured
+    // 2026-12-10, each head alone in `mununu-sva`, the same 21 sites (mununu#1317): `main`
+    // 05a57907 7 HOLD / 8 ⊥ → 6 notes; #1314 ab7aab35 (the dead undefs of `proc`'s mux trees
+    // removed, 58 → 38 free cells in the rows' cones) 5 HOLD / 10 ⊥ → 4 notes. A consistent,
+    // model-dependent decide set, not run-to-run variance — 4 on all three heads of #1314, ≥ 6 on
+    // every `main` sweep since #1306: the head's model decides the main FSM row and ack ep1,
+    // which `main`'s does not, and loses the counter row, ack ep3 and the two write-pointer
+    // rows; the two read-pointer rows decided on both. Every deciding chain was non-vacuous on
+    // both heads. The invariant that does not move with the clock: every chain that decides is
+    // shown non-vacuous — one `antecedent-reachable` note, no vacuity finding — the one-hot row
+    // excepted (its documented limit, below), and at least one chain is exercised.
+    let decided: Vec<_> = rows
+        .iter()
+        .copied()
+        .filter(|p| {
+            matches!(p.outcome, VerifyOutcome::Holds)
+                && p.label.as_deref() != Some("FpvSecCmRegWeOnehotCheck_A")
+        })
+        .collect();
+    assert!(!decided.is_empty(), "no chain decided within the budget");
+    for p in &decided {
+        let notes = after
+            .notes
+            .iter()
+            .filter(|n| {
+                n.kind == "antecedent-reachable" && n.property.as_deref() == Some(p.name.as_str())
+            })
+            .count();
+        assert_eq!(
+            notes,
+            1,
+            "{}: a deciding chain is shown non-vacuous once (vacuity={:?})",
+            p.name,
+            p.vacuity.as_ref().map(|v| v.kind.tag())
+        );
+        assert!(
+            p.vacuity.is_none(),
+            "{}: a deciding chain is not vacuous under the posture",
+            p.name
+        );
+    }
+    // The check runs only on rows that hold, so a ⊥ row carries no antecedent note.
     let reachable = after
         .notes
         .iter()
         .filter(|n| n.kind == "antecedent-reachable")
         .count();
-    assert!(reachable >= 6, "{reachable} rows shown non-vacuous");
+    assert_eq!(
+        reachable,
+        decided.len(),
+        "{reachable} rows shown non-vacuous for {} deciding chains",
+        decided.len()
+    );
     // The one-hot row's flag reads the register-write enables, not state: its `cone-fallback`
     // sites cannot raise it, so it stays vacuous — a site-selection limit, recorded, not hidden.
     assert!(

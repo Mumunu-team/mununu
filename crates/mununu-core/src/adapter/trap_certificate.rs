@@ -223,8 +223,12 @@ fn register_domain(file: &Btor2File, nid: Nid) -> BTreeSet<u64> {
 
 /// The free leaves in the sequential cone of `signal`: anonymous inputs (undriven nets) and states
 /// with no `next` (cut points, black-boxed outputs). Rendered `input_<nid>` / the state's symbol.
-/// Named primary inputs are the environment, not a free leaf. `None` when `signal` names nothing in
-/// the file.
+/// Named primary inputs are the environment, not a free leaf; nor is an `x` constant of the design
+/// (a state the lift names `mununu_x_<n>`, mununu#1216): the design leaves its value open, so a
+/// path through it is a run of the design as written, and `sv verify-auto`'s `verdict-over-x` note
+/// names it on the row (mununu#1303: OpenTitan edn's main FSM has 73 of them in its cone, and the
+/// certificate that refuted its `AG EF Idle` row was not attempted). `None` when `signal` names
+/// nothing in the file.
 pub fn free_leaves_in_cone(file: &Btor2File, signal: &str) -> Option<Vec<String>> {
     leaves_in_cone(file, signal, Leaves::UndrivenAndCuts)
 }
@@ -320,7 +324,15 @@ fn leaves_in_cone(file: &Btor2File, signal: &str, kind: Leaves<'_>) -> Option<Ve
             Node::State { symbol, .. } => {
                 match next_of.get(&nid) {
                     Some(v) => stack.push(v.nid()),
-                    None if matches!(kind, Leaves::UndrivenAndCuts) => {
+                    // SOUNDNESS: a cut point or a black-boxed output stands for a driver the model
+                    // lost, so a path through it may be one the design never takes; an `x` constant
+                    // stands for no driver — the design has every value there — so it withholds
+                    // nothing (mununu#1303), and the row's `verdict-over-x` note names it.
+                    None if matches!(kind, Leaves::UndrivenAndCuts)
+                        && !symbol
+                            .as_deref()
+                            .is_some_and(crate::adapter::lift_decisions::is_x_constant_name) =>
+                    {
                         leaves.insert(symbol.clone().unwrap_or_else(|| format!("state_{nid}")));
                     }
                     None => {}
@@ -657,6 +669,41 @@ mod tests {
         // a named primary input is the environment, not a free leaf
         let p = parser::parse(TRAP_FSM).expect("parses");
         assert_eq!(free_leaves_in_cone(&p, "st"), Some(Vec::new()));
+    }
+
+    /// mununu#1303 — an `x` constant of the design (a state the lift names `mununu_x_<n>`, no
+    /// `next`, mununu#1216) in the register's cone is not a free leaf: the search runs and certifies
+    /// the trap through it, as through the named input it replaces. A cut point with any other
+    /// name in the same place still withholds the search (the test above).
+    #[test]
+    fn x1303_an_x_constant_in_the_register_cone_does_not_withhold_the_search() {
+        let with_x = TRAP_FSM.replace("3 input 2 esc", "3 state 2 mununu_x_0");
+        let p = parser::parse(&with_x).expect("parses");
+        assert_eq!(free_leaves_in_cone(&p, "st"), Some(Vec::new()));
+        let cands = trap_candidates(&with_x, &good(0), false, &[]);
+        let s = search_trap(&with_x, &good(0), &cands, false);
+        assert!(s.withheld_by.is_empty(), "{s:?}");
+        let cert = s.certificate.expect("certified through the `x` constant");
+        assert_eq!((cert.signal.as_str(), cert.value), ("st", 3));
+        // the name must be the lift's: a cut point that merely starts with the prefix is a cut
+        let cut = TRAP_FSM.replace("3 input 2 esc", "3 state 2 mununu_x_ray");
+        let p = parser::parse(&cut).expect("parses");
+        assert_eq!(
+            free_leaves_in_cone(&p, "st"),
+            Some(vec!["mununu_x_ray".to_string()])
+        );
+        // Inside the search the `x` constant stays a free choice at every step, never a fixed
+        // value: when leaving 3 needs it at one particular value (`OPEN_TRAP_FSM`: 3 exits to 0
+        // while `esc` is low), 3 is open and no certificate is found.
+        let open_x = OPEN_TRAP_FSM.replace("3 input 2 esc", "3 state 2 mununu_x_0");
+        let cands = trap_candidates(&open_x, &good(0), false, &[]);
+        assert!(cands.iter().any(|c| c.value == 3), "{cands:?}");
+        let s = search_trap(&open_x, &good(0), &cands, false);
+        assert!(s.withheld_by.is_empty() && !s.tried.is_empty(), "{s:?}");
+        assert!(
+            s.certificate.is_none(),
+            "an escape through a value of the `x` constant keeps 3 open: {s:?}"
+        );
     }
 
     #[test]

@@ -228,6 +228,39 @@ pub struct FsmLivenessFinding {
     pub notes: Vec<String>,
 }
 
+/// mununu#1285 — the note a `check-fsm` report owes its reader when some registers of the model
+/// the scans start on have no start value: the model of [`fsm_encoding_scan`] and
+/// [`fsm_liveness_scan`], seeded and pinned the same way. `liveness` says whether the report
+/// carries the liveness inventory too. Empty when every register starts at a value, and when
+/// `btor2` does not parse or seed (the scan reports that).
+pub fn start_value_notes(
+    btor2: &str,
+    liveness: bool,
+) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
+    use crate::adapter::lift_decisions::{LiftReader, free_start_note};
+    let Ok(file) = parser::parse(btor2) else {
+        return Vec::new();
+    };
+    let symbols = parser::collect_symbols(&file);
+    let resets = detect_resets(&file, &symbols);
+    let Ok(seeded) = inject_reset_init(btor2, &resets) else {
+        return Vec::new();
+    };
+    let reader = if liveness {
+        LiftReader::FsmLiveness
+    } else {
+        LiftReader::FsmEncoding
+    };
+    let held: Vec<String> = resets.iter().map(|(n, v)| format!("{n}={v}")).collect();
+    free_start_note(
+        reader,
+        &crate::adapter::btor2::reset_init::free_start_registers(&seeded),
+        &held,
+    )
+    .into_iter()
+    .collect()
+}
+
 /// Liveness inventory of every FSM register [`fsm_encoding_scan`] would check, out of reset with
 /// the resets pinned inactive: which legal encodings are never reached (the reach portfolio, no
 /// bit cap — a dead enum value is a defect or a leftover), which reachable encodings are
@@ -1052,5 +1085,61 @@ mod tests {
             fsm_liveness_scan(LIVENESS_FSM, DEFAULT_FSM_MAX_WIDTH, &[("st".into(), 2)]).unwrap();
         assert!(f[0].absorbing.is_empty());
         assert_eq!(f[0].expected_terminal, vec![2]);
+    }
+    /// A design as yosys lifts it: `c_q` (cell 9) has an asynchronous reset to 3 on `rst_ni`,
+    /// `u_q` (cell 5) toggles under `en_i` and no reset reaches it.
+    const ONE_UNRESET: &str = "\
+1 sort bitvec 1
+2 input 1 en_i
+3 input 1 rst_ni
+4 input 1 clk_i
+5 state 1 u_q
+6 output 5 u_o
+7 sort bitvec 4
+8 const 7 0011
+9 state 7
+10 ite 7 3 9 8
+11 output 10 c_o
+12 uext 7 10 0 c_q
+13 not 1 5
+14 ite 1 2 13 5
+15 next 1 5 14
+16 const 7 0001
+17 add 7 10 16
+18 const 7 1001
+19 ult 1 10 18
+20 and 1 2 19
+21 ite 7 20 17 10
+22 ite 7 3 21 8
+23 next 7 9 22
+";
+
+    /// mununu#1285 — a `check-fsm` report names the registers its model starts at any value:
+    /// the one no reset reaches, not the one the reset sets. The scan's verdict over such a
+    /// register is definite (the design can power up in any encoding); before, the report did
+    /// not say the register was free.
+    #[test]
+    fn x1285_the_fsm_scans_name_the_registers_that_start_at_any_value() {
+        for liveness in [false, true] {
+            let notes = start_value_notes(ONE_UNRESET, liveness);
+            assert_eq!(notes.len(), 1, "{notes:#?}");
+            let note = &notes[0];
+            assert_eq!(note.kind, "free-start-values");
+            assert_eq!(note.items, vec!["u_q".to_string()], "the reset sets `c_q`");
+            assert!(note.summary.contains("rst_ni=1"), "{}", note.summary);
+            assert!(
+                note.detail.contains("illegal encoding") && note.detail.contains("power"),
+                "{}",
+                note.detail
+            );
+            assert_eq!(
+                note.detail.contains("liveness inventory"),
+                liveness,
+                "{}",
+                note.detail
+            );
+        }
+        // Every register initialised: nothing to say.
+        assert!(start_value_notes(LEGAL_FSM, false).is_empty());
     }
 }

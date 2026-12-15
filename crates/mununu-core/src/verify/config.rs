@@ -160,8 +160,9 @@ pub struct SourceSection {
     /// A2.4. Recognised values today (subject to A2 evolution):
     /// `"c-codesign"` (firmware C via `codesign::c_extract_llvm`),
     /// `"sv-yosys"` / `"yosys"` (SystemVerilog via sv2v→Yosys→BTOR2 —
-    /// the sole SV route since S.2b; `multi_module = true` opts into
-    /// top-netlist composition), `"ctxdsl"` (raw
+    /// the sole SV route since S.2b; `multi_module = true` asks for the
+    /// per-module composition: each instance as the design elaborates it,
+    /// the top's own logic as the top shell), `"ctxdsl"` (raw
     /// hand-authored automaton), `"xstate"`, `"crewai"` (CrewAI
     /// agentic JSON), `"langgraph"` (LangGraph StateGraph JSON),
     /// `"microcode"` (restricted JSON microcode form — plan Part 5.5),
@@ -671,6 +672,20 @@ pub const PLAIN_OPTION_KEYS: &[&str] = &[
     "top",
 ];
 
+/// The adapter whose `multi_module` option asks for the per-module composition.
+pub(crate) const PER_MODULE_COMPOSITION_ADAPTER: &str = "sv-yosys";
+
+/// Whether a source's `options` ask for the per-module composition: `multi_module` set to the
+/// boolean `true`. The dispatcher reads the option through this function and the validation's
+/// test pins what it reads, so the two cannot come to read it differently.
+/// Any other value (absent, `false`, a string) is the flattened lift.
+pub(crate) fn asks_for_per_module_composition(options: &BTreeMap<String, toml::Value>) -> bool {
+    options
+        .get("multi_module")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 fn path_to_option(p: PathBuf) -> String {
     p.to_string_lossy().into_owned()
 }
@@ -1089,8 +1104,9 @@ members = ["light", "ghost"]
     /// it": every `.get("<key>")` in the orchestrator's non-test code must be named by exactly one
     /// of [`PATH_OPTION_KEYS`] (confined), [`EXECUTABLE_OPTION_KEYS`] (refused under a root) or
     /// [`PLAIN_OPTION_KEYS`]. A new path-bearing option nobody classified would otherwise be read
-    /// unconfined. The options map does not leave `orchestrator.rs` (no other module takes a
-    /// `BTreeMap<String, toml::Value>`), so that file is the whole read surface.
+    /// unconfined. The options map does not leave `orchestrator.rs` but for one function of this
+    /// file, `asks_for_per_module_composition`, which reads the plain key `multi_module`; so
+    /// that file is the whole read surface of the keys that name a path or an executable.
     #[test]
     fn every_option_key_the_orchestrator_reads_is_classified() {
         let src = include_str!("orchestrator.rs");
@@ -1112,6 +1128,63 @@ members = ["light", "ghost"]
             assert_eq!(
                 n, 1,
                 "option `{key}` is classified {n} times; add it to one list"
+            );
+        }
+    }
+
+    /// A one-source project whose source has `adapter` and, when given, the line `multi_module`
+    /// of `[sources.options]`.
+    fn one_source_project(adapter: &str, multi_module: Option<&str>) -> VerifyConfig {
+        let options = match multi_module {
+            Some(value) => format!("[sources.options]\nmulti_module = {value}\n"),
+            None => String::new(),
+        };
+        let toml_src = format!(
+            "[project]\nname = \"p\"\n\n[[sources]]\nid = \"system\"\nadapter = \"{adapter}\"\n\
+             files = [\"top.sv\"]\n\n{options}\n[composition]\nsemantics = \"synchronous\"\n\
+             members = [\"system\"]\n"
+        );
+        VerifyConfig::from_toml(&toml_src).expect("the project parses")
+    }
+
+    /// mununu#1249 — `multi_module = true` on an `sv-yosys` source validates: the per-module
+    /// composition models each instance as the design elaborates it (mununu#1248) and the top
+    /// module's own logic as the top shell, so the option is no longer refused (mununu#1273 held
+    /// it until both were fixed). What varies is what the project file says: the adapter, and
+    /// the value of `multi_module`. The dispatcher reads the option with
+    /// `asks_for_per_module_composition` under `PER_MODULE_COMPOSITION_ADAPTER`, so "composed"
+    /// below is "composed per module", and the validation has nothing to say about it anywhere.
+    #[test]
+    fn x1249_the_per_module_composition_validates_and_runs_where_the_file_asks_for_it() {
+        // (adapter, the `multi_module` line, composed per module)
+        let cases: &[(&str, Option<&str>, bool)] = &[
+            ("sv-yosys", Some("true"), true),
+            ("sv-yosys", Some("false"), false),
+            ("sv-yosys", None, false),
+            // Not a boolean: the option's reader takes it as unset, and the flattened lift runs.
+            ("sv-yosys", Some("\"true\""), false),
+            ("sv-yosys", Some("1"), false),
+            // An adapter that never reads the key composes nothing per module.
+            ("ctxdsl", Some("true"), false),
+            ("xstate", Some("true"), false),
+        ];
+        for (adapter, multi_module, composed) in cases {
+            let cfg = one_source_project(adapter, *multi_module);
+            assert_eq!(
+                asks_for_per_module_composition(&cfg.sources[0].options)
+                    && *adapter == PER_MODULE_COMPOSITION_ADAPTER,
+                *composed,
+                "{adapter} with multi_module {multi_module:?}: what the dispatcher does"
+            );
+            let about_the_option: Vec<String> = cfg
+                .validate()
+                .iter()
+                .map(ToString::to_string)
+                .filter(|issue| issue.contains("multi_module"))
+                .collect();
+            assert!(
+                about_the_option.is_empty(),
+                "{adapter} with multi_module {multi_module:?}: {about_the_option:?}"
             );
         }
     }

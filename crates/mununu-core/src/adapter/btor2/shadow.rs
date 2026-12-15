@@ -200,10 +200,9 @@ pub fn augment_with_past_shadows(
                 // since mununu#498) and the reachability portfolio both leave it
                 // FREE, per BTOR2's nondeterministic-init semantics — opposite
                 // soundness postures on cycle 0, audited for mununu#579. That is
-                // exactly the verdict DISAGREEMENT `reset_init::inject_zero_init`
-                // exists to close — and it cannot close this one, because it runs
-                // on the pre-augmentation BTOR2, before this appends the shadow. A
-                // free shadow would escape the mitigation by construction.
+                // exactly the verdict DISAGREEMENT a zero-init pass over the lifted
+                // BTOR2 once closed (retired by mununu#1283) — and it could not close
+                // this one, because it ran before this appends the shadow.
                 //
                 // What is given up is bounded, and observable in only one shape.
                 // The lift puts a `|=>` consequent under a `[]`, so it is evaluated
@@ -922,9 +921,8 @@ mod tests {
         // A state cell's shadow mirrors the source's init. An input has none, and
         // leaving the shadow init-less is NOT the safe default here: the cube and
         // exact engines read an init-less cell as 0 while the reach portfolio
-        // leaves it free, which is the verdict disagreement `inject_zero_init`
-        // exists to prevent — and that pass runs before this one, so it cannot
-        // cover a shadow appended afterwards. Pinning here is what keeps the
+        // leaves it free, a verdict disagreement no pass over the lifted BTOR2 can
+        // prevent, because the shadow is appended afterwards. Pinning here is what keeps the
         // engines deciding the same model.
         let out = augment_with_past_shadows(INPUT_SOURCE, &[("din", 1)]).expect("augment");
         let file = parser::parse(&out).expect("parse");

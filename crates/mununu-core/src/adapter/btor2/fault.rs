@@ -1086,6 +1086,37 @@ pub fn cells_compared_by(file: &Btor2File, atom: &str) -> Vec<(Nid, String, u32)
     out.sort_by(|a, b| a.1.cmp(&b.1));
     out
 }
+
+/// mununu#1304 — split the cells a selection found into the registers (a state with a `next`)
+/// and the free cells (a state with none: a cut point, the output of a module with no body, an
+/// `x` constant of the design, which the lift names `mununu_x_<n>`), by name.
+///
+/// SOUNDNESS: a free cell takes every value at every step already, so a corruption of it adds
+/// no run to the model: leaving it out of the fault sites loses nothing. [`inject_faults`]
+/// refuses one a user names with `--fault` (the user asked for something that is not a
+/// register); a selection that found one by walking a cone leaves it out and says so, or the
+/// refusal would end the run with every real site unmeasured.
+pub fn split_free_cells(
+    file: &Btor2File,
+    cells: Vec<(Nid, String, u32)>,
+) -> (Vec<(Nid, String, u32)>, Vec<String>) {
+    let driven: std::collections::HashSet<Nid> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::Next { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    let (registers, free): (Vec<_>, Vec<_>) = cells
+        .into_iter()
+        .partition(|(nid, _, _)| driven.contains(nid));
+    (
+        registers,
+        free.into_iter().map(|(_, name, _)| name).collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -1514,6 +1545,40 @@ mod tests {
         .expect("parses");
         assert!(mint_undefined_state_flag(&mut file, "u.unused_err_o").is_some());
         no_forward(&super::super::emit::emit_btor2(&file));
+    }
+
+    /// mununu#1304 — what each kind of cell in a flag's cone becomes for the fault selection:
+    /// a register is a site; a cut point and an `x` constant (states with no `next`) are free
+    /// and left out by name; an input is never a cell. `inject_faults` still refuses a free
+    /// cell a user names.
+    #[test]
+    fn x1304_a_free_cell_in_a_flags_cone_is_left_out_of_the_fault_sites() {
+        // `flag = (reg != cut) | (x == reg) | in`, with `reg` a register, `cut` a named state
+        // with no `next`, `mununu_x_0` an `x` constant, `in` an input.
+        const MODEL: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 zero 2\n4 input 1 in\n\
+                             5 state 2 reg\n6 init 2 5 3\n7 next 2 5 5\n8 state 2 cut\n\
+                             9 state 2 mununu_x_0\n10 neq 1 5 8\n11 eq 1 9 5\n12 or 1 10 11\n\
+                             13 or 1 12 4\n14 uext 1 13 0 flag\n";
+        let file = parser::parse(MODEL).expect("parses");
+        let cells = cells_compared_by(&file, "flag");
+        let names: Vec<&str> = cells.iter().map(|c| c.1.as_str()).collect();
+        assert_eq!(names, ["cut", "mununu_x_0", "reg"], "the cone's cells");
+        let (registers, free) = split_free_cells(&file, cells);
+        let registers: Vec<&str> = registers.iter().map(|c| c.1.as_str()).collect();
+        assert_eq!(registers, ["reg"]);
+        assert_eq!(free, ["cut", "mununu_x_0"]);
+        // A user who names one is still told it is not a register.
+        for name in ["cut", "mununu_x_0"] {
+            let spec = FaultSpec {
+                sites: vec![FaultSite {
+                    register: name.to_string(),
+                }],
+                bound: FaultBound::AtMost(1),
+                warmup: 0,
+            };
+            let err = inject_faults(&file, &spec).expect_err("a free cell is no fault site");
+            assert!(err.contains("has no `next`"), "{name}: {err}");
+        }
     }
 
     #[test]

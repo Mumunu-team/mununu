@@ -12,9 +12,8 @@
     {
       "name": "boot_fsm_ns",
       "abstraction": "discover",
-      "init_policy": "anyconst",
       "type_name": "boot_fsm_state_e",
-      "note": "R-S5 + R-Y2 (§Phase 9 §9.1 + §Phase 8): `type_name: boot_fsm_state_e` triggers auto-widening from the SV typedef in soc_ifc_pkg.sv — emits the 5 named variants (BOOT_IDLE..BOOT_DONE) plus 3 synthetic `UNMATCHED_5/6/7` variants for the encodings the type's 3-bit width admits but the case statement doesn't enumerate. Per-signal anyconst init makes the bug-bearing encodings reachable from initialisation. Auto-reproduces the manual Path 1 widening without sidecar editing."
+      "note": "R-S5 (§Phase 9 §9.1): `type_name: boot_fsm_state_e` triggers auto-widening from the SV typedef in soc_ifc_pkg.sv — emits the 5 named variants (BOOT_IDLE..BOOT_DONE) plus 3 synthetic `UNMATCHED_5/6/7` variants for the encodings the type's 3-bit width admits but the case statement doesn't enumerate. A register the design gives no start value starts at any value, which makes the bug-bearing encodings reachable from initialisation (the sidecar `init_policy` key that used to ask for this is removed, mununu#1215). Auto-reproduces the manual Path 1 widening without sidecar editing."
     }
   ],
   "inputs": [

@@ -572,6 +572,16 @@ fn context_import_handler_impl(
     // by the slot-3 close cadence checkpoint at
     // .claude/reviews/slot-3-close-cadence-2026-06-12.md
     // (R-S2b.6 + R-S6.6 unreachable from API before this wire-in).
+    if let Some(sidecar) = request.sidecar.as_deref() {
+        crate::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            sidecar,
+            "the request's `sidecar`",
+        )
+        .map_err(|message| ApiError::BadRequest {
+            message,
+            details: None,
+        })?;
+    }
     let options = AdapterOptions {
         sidecar_json: request.sidecar.clone(),
         sv_source_path: request
@@ -1442,7 +1452,15 @@ fn btor2_verify_recoverability_handler_impl(
         };
 
     Ok(Json(Btor2VerifyRecoverabilityResponse {
-        lift_notes: Vec::new(),
+        // A BTOR2 request has no lift; the one note it can owe is about the model's start
+        // values (mununu#1285).
+        lift_notes: crate::api::models::lift_note_views(
+            &crate::adapter::recoverability::start_value_notes(
+                &request.content,
+                &content,
+                &applied_pins,
+            ),
+        ),
         outcome: verdict.as_str().to_string(),
         property: recoverability_property_str(&request.target),
         pins: applied_pins,
@@ -1518,7 +1536,11 @@ fn btor2_check_fsm_handler_impl(
     };
 
     Ok(Json(Btor2CheckFsmResponse {
-        lift_notes: Vec::new(),
+        // A BTOR2 request has no lift; the one note it can owe is about the model's start
+        // values (mununu#1285).
+        lift_notes: crate::api::models::lift_note_views(
+            &crate::adapter::fsm_scan::start_value_notes(&request.content, request.liveness),
+        ),
         fsm_registers_checked: findings.iter().filter(|f| f.is_checked()).count(),
         illegal_encodings_found,
         registers,
@@ -2240,11 +2262,7 @@ fn sv_cegar_handler_impl(request: SvCegarRequest) -> ApiResult<Json<Btor2CegarRe
         result: btor2,
     } = sv_lift_of(&request.lift)?
         .lift_with_notes_under(crate::adapter::sv_verify::LiftReader::Cegar, |yopts| {
-            YosysOptions {
-                setundef_anyseq: request.setundef_anyseq,
-                setundef_anyconst: request.setundef_anyconst,
-                ..yopts
-            }
+            YosysOptions { ..yopts }
         })
         .map_err(|message| ApiError::BadRequest {
             message,
@@ -2478,13 +2496,12 @@ fn attach_testbenches(
             // uses (`MUNUNU_LIFT_STAGING_ROOT`, else the system temporary directory); a root
             // whose path has whitespace is refused there with the variable to set
             // (mununu#1176) and reaches the row as `replay: unavailable — …`.
-            let dir = crate::adapter::verilator::scratch_root().map(|root| {
-                root.join(format!(
-                    "mununu-replay-{}-{idx}-{}",
-                    std::process::id(),
-                    p.name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-                ))
-            });
+            // One directory per CALL (mununu#1302): the row index and the property's name are
+            // the same for two requests replaying the same row at once, and a name built from
+            // them and the process id alone was one directory for both — one request's build
+            // read the other's sources, or lost its files to the other's clean-up.
+            let dir = crate::adapter::verilator::scratch_root()
+                .map(|root| root.join(replay_scratch_name(idx, &p.name)));
             let at: Result<&std::path::Path, String> = dir.as_deref().map_err(Clone::clone);
             let staged: Result<&std::path::Path, String> = at.and_then(|dir| {
                 std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -4614,6 +4631,50 @@ fn codesign_emit_chaotic_stub_handler_impl(
     Ok(Json(CodesignEmitChaoticStubResponse { ctxdsl, warnings }))
 }
 
+/// mununu#1302 — the name of the scratch directory one replay of one row builds in: the row's
+/// index and the property's name for whoever reads the directory listing, and
+/// [`crate::adapter::per_call_tag`] so that two requests replaying the same row at once each
+/// get their own.
+fn replay_scratch_name(idx: usize, property: &str) -> String {
+    format!(
+        "mununu-replay-{}-{idx}-{}",
+        crate::adapter::per_call_tag(),
+        property.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+    )
+}
+
+#[cfg(test)]
+mod replay_scratch_tests {
+    use super::replay_scratch_name;
+
+    /// mununu#1302 — two replays of the same row index and property name, as two concurrent
+    /// requests over the same design make them, build in two directories; the name still says
+    /// which row and property it is, and holds nothing a path cannot.
+    #[test]
+    fn x1302_two_replays_of_the_same_row_and_name_get_two_directories() {
+        let names: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| replay_scratch_name(3, "a.b/never grant")))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("no panic"))
+                .collect()
+        });
+        let distinct: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(distinct.len(), names.len(), "{names:?}");
+        for name in &names {
+            assert!(name.starts_with("mununu-replay-"), "{name}");
+            assert!(name.ends_with("-3-a_b_never_grant"), "{name}");
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "{name}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod contract_handler_tests {
     use super::*;
@@ -5454,8 +5515,6 @@ members = ["x"]
                 source: "module m(input logic clk); endmodule\n".to_string(),
                 ..Default::default()
             },
-            setundef_anyseq: false,
-            setundef_anyconst: false,
             formula: "nu X. < true > X".to_string(),
             predicates: vec![],
             controllable: vec![],
@@ -5500,8 +5559,6 @@ endmodule
                 source: sv.to_string(),
                 ..Default::default()
             },
-            setundef_anyseq: false,
-            setundef_anyconst: false,
             formula: "nu X. < true > X".to_string(),
             predicates: vec![PredicateSpecRequest {
                 name: "burst_zero".to_string(),
@@ -7007,7 +7064,8 @@ endmodule
     /// it transfers from; every route says so with the `clock-domains-merged` soundness caveat
     /// in `lift_notes`. Fails on the parent, where no row carried it: the routes lifted through
     /// entries that drop the clock domains. The same routes on the design with one clock carry
-    /// no `lift_notes` key at all.
+    /// no `clock-*` note (other notes, such as the registers that start at any value, are not
+    /// about clocks and may be there).
     #[test]
     #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
     fn e2e_x1181_every_sv_route_reports_the_merged_clock_domains() {
@@ -7033,14 +7091,166 @@ endmodule
             "input logic clk_a, input logic clk_a,",
             "input logic clk_a,",
         );
+        // Since mununu#1283 / #1285 a route's `lift_notes` may carry notes that are not about
+        // clocks (the registers that start at any value, the `x` constants read as free); the
+        // one-clock design says nothing about its CLOCKS, which is every kind named `clock-*`.
         for merge in [false, true] {
             for (route, response) in every_response(&lift_of(&one_clock, merge)) {
+                let clock_notes: Vec<&Value> = response["lift_notes"]
+                    .as_array()
+                    .map(|notes| {
+                        notes
+                            .iter()
+                            .filter(|n| n["kind"].as_str().is_some_and(|k| k.starts_with("clock-")))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 assert!(
-                    response.get("lift_notes").is_none(),
+                    clock_notes.is_empty(),
                     "{route} (merge_clock_domains: {merge}): a design on one input clock has \
-                     nothing to say about its clocks: {response:#}"
+                     nothing to say about its clocks: {clock_notes:#?}"
                 );
             }
+        }
+    }
+
+    /// mununu#1324 — the two-clock design with `clk_b` an inverted copy of `clk_a`: both edges of
+    /// one input, through a copy.
+    fn inverted_copy_design() -> String {
+        TWO_CLOCKS
+            .replace(
+                "input logic clk_a, input logic clk_b,",
+                "input logic clk_a,",
+            )
+            .replace("  logic seen;\n", "  wire clk_b = ~clk_a;\n  logic seen;\n")
+    }
+
+    /// mununu#1324 — the change of meaning swept through every reader of the clock domains, on
+    /// the real lift: a flop on an inverted copy of the input is the input's other edge. By
+    /// default every route refuses the design as both edges of `clk_a`, in words that offer no
+    /// flag; `sv/cdc-lint`, which never refuses, lists the copy under the input with how it was
+    /// written and reports no crossing between the two flops. Under `merge_clock_domains` every
+    /// route's first lift note is the caveat that neither verdict transfers, with the copy's
+    /// entry among its items; `sv/verify-auto`'s own `notes` say the same. Before this change
+    /// the routes refused "2 clock domains" offering the flag, lifted under it with "a VIOLATED
+    /// is a run where they tick together", and the lint reported one crossing.
+    #[test]
+    #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1324_every_sv_route_reads_an_inverted_copy_as_the_other_edge_of_its_clock() {
+        const ENTRY: &str =
+            "clk_a (negedge, 1 cell, written as `posedge clk_b`: an inverted copy of `clk_a`)";
+        let design = inverted_copy_design();
+        let lift = lift_of(&design, false);
+        let mut refusals: Vec<(&str, String)> = every_route(&lift)
+            .into_iter()
+            .map(|(route, answer)| {
+                (
+                    route,
+                    answer.err().unwrap_or_else(|| {
+                        panic!("{route}: lifted both edges of `clk_a` by default")
+                    }),
+                )
+            })
+            .collect();
+        let auto = body(sv_verify_auto_handler_impl(request(&lift, json!({}))))
+            .expect_err("sv/verify-auto: lifted both edges of `clk_a` by default");
+        refusals.push(("sv/verify-auto", auto));
+        for (route, refusal) in &refusals {
+            assert!(
+                refusal.contains("both edges of `clk_a`")
+                    && refusal.contains(ENTRY)
+                    && refusal.contains("a limit of the technique")
+                    && !refusal.contains("--merge-clock-domains"),
+                "{route}: {refusal}"
+            );
+        }
+        let cdc = |merge: bool| -> Value {
+            let cdc_request: SvCdcLintRequest = request(&lift_of(&design, merge), json!({}));
+            sv_lift_of(&cdc_request.lift)
+                .map_err(refusal_text)
+                .and_then(|lift| crate::adapter::sv_verify::sv_cdc_lint(&lift))
+                .map(|report| {
+                    serde_json::to_value(SvCdcLintResponse::from(&report))
+                        .expect("a lint serialises")
+                })
+                .unwrap_or_else(|refusal| panic!("sv/cdc-lint: {refusal}"))
+        };
+        for merge in [false, true] {
+            let report = cdc(merge);
+            let domains: Vec<(String, bool, Vec<String>)> = report["domains"]
+                .as_array()
+                .expect("domains")
+                .iter()
+                .map(|d| {
+                    (
+                        d["net"].as_str().unwrap_or("").to_string(),
+                        d["posedge"].as_bool().unwrap_or(true),
+                        d["through"]
+                            .as_array()
+                            .map(|t| {
+                                t.iter()
+                                    .filter_map(|x| x.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                domains,
+                vec![
+                    (
+                        "clk_a".to_string(),
+                        false,
+                        vec!["posedge clk_b".to_string()]
+                    ),
+                    ("clk_a".to_string(), true, vec![])
+                ],
+                "sv/cdc-lint (merge {merge}): {report:#}"
+            );
+            assert_eq!(
+                report["crossings"].as_array().map(Vec::len),
+                Some(0),
+                "sv/cdc-lint (merge {merge}): a path to the other edge of the same clock is not a crossing: {report:#}"
+            );
+        }
+
+        let merged = lift_of(&design, true);
+        let mut notes: Vec<(&str, Value)> = every_response(&merged)
+            .into_iter()
+            .map(|(route, response)| (route, response["lift_notes"][0].clone()))
+            .collect();
+        let auto = body(sv_verify_auto_handler_impl(request(&merged, json!({}))))
+            .unwrap_or_else(|refusal| panic!("sv/verify-auto: {refusal}"));
+        let caveat = auto["notes"]
+            .as_array()
+            .and_then(|n| {
+                n.iter()
+                    .find(|n| n["kind"] == "clock-domains-merged")
+                    .cloned()
+            })
+            .unwrap_or_else(|| panic!("sv/verify-auto: no caveat in {auto:#}"));
+        notes.push(("sv/verify-auto", caveat));
+        for (route, note) in &notes {
+            assert_eq!(note["kind"], "clock-domains-merged", "{route}: {note:#}");
+            assert_eq!(note["level"], "soundness-caveat", "{route}: {note:#}");
+            let summary = note["summary"].as_str().unwrap_or("");
+            assert!(
+                summary.ends_with("neither verdict transfers to the design."),
+                "{route}: {summary}"
+            );
+            assert!(
+                note["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|i| i.as_str() == Some(ENTRY))),
+                "{route}: {note:#}"
+            );
+            let detail = note["detail"].as_str().unwrap_or("");
+            assert!(
+                detail.contains("both edges of one clock")
+                    && detail.contains("no flag of this verb"),
+                "{route}: {detail}"
+            );
         }
     }
 
@@ -7125,7 +7335,7 @@ endmodule
         });
         let want = [
             (PARAMETER_OVERRIDE, "scope-caveat", "LIMIT=2"),
-            (CONTROL_SLICE, "scope-caveat", "busy"),
+            (CONTROL_SLICE, "soundness-caveat", "busy"),
             (BLACKBOX_CUT, "soundness-caveat", "vendor_cell"),
         ];
         // The decisions a note list does not report, as `(kind, why)`.
@@ -7177,8 +7387,16 @@ endmodule
                 reached.push(reader);
             }
         }
+        // The two readers that are not behind an `sv/` route write lines, not `lift_notes`:
+        // the model load (`POST /translate`, the CLI loader, `verify project`) and `sv discover`
+        // (CLI). `x1215_every_lift_entry_reports_a_cut_module_or_refuses_it` walks those.
+        let lines_only = [LiftReader::Model, LiftReader::StateCells];
         for reader in LiftReader::ALL {
-            assert!(reached.contains(&reader), "no route reads as {reader:?}");
+            assert_eq!(
+                reached.contains(&reader),
+                !lines_only.contains(&reader),
+                "{reader:?}: every reader is behind a route here or writes lines elsewhere"
+            );
         }
 
         // `sv/cdc-lint` has no blocking body of its own: these are its three steps. Its notes
@@ -7258,6 +7476,128 @@ endmodule
                 && detail.contains(&format!("note `{CLOCK_DOMAINS_MERGED}`")),
             "sv/verify-auto: the claim is made under a merge: {detail}"
         );
+    }
+
+    /// mununu#1332 — on the real lift: a cube run (`engine: symbolic`) under
+    /// `merge_clock_domains` with a property the cube cannot seed (a relational atom over an
+    /// input is unseedable, `seed_from_formula`; an atom-less formula would be folded to a
+    /// constant before any engine, mununu#722) and the exact engine rescues. The
+    /// `exact-skip-rescue` note, which joins `notes` after the rebuild, ends by naming the
+    /// `clock-domains-merged` caveat, as `coverage-summary` and `abstraction-posture` do; with a
+    /// cut point in the same request each names both caveats; on one clock none carries a
+    /// pointer; no other note ever does. Before this change the rescue note said "a definite
+    /// verdict transfers to the RTL" beside the caveat.
+    #[test]
+    #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1332_a_rescued_property_under_merged_clocks_defers_to_the_caveats() {
+        use crate::adapter::slang::verify_auto_text::{
+            TRANSFER_CLAIM_DEFERRED, TRANSFER_CLAIMING_NOTES,
+        };
+        let design = TWO_CLOCKS
+            .replace(
+                "input logic req,",
+                "input logic req, input logic [1:0] mode,",
+            )
+            .replace(
+                "endmodule",
+                "  a_mode_tautology: assert property (@(posedge clk_a) (mode > 2'd1) |-> (mode >= 2'd2));\nendmodule",
+            );
+        assert_ne!(
+            design, TWO_CLOCKS,
+            "the design gained the input and the property"
+        );
+        let one_clock = design
+            .replace(
+                "input logic clk_a, input logic clk_b,",
+                "input logic clk_a,",
+            )
+            .replace("posedge clk_b", "posedge clk_a");
+        struct Case<'a> {
+            case: &'a str,
+            source: &'a str,
+            merge: bool,
+            cuts: Vec<&'a str>,
+            /// How every claiming note ends; `None` when no note may carry a pointer.
+            tail: Option<&'a str>,
+        }
+        let cases = [
+            Case {
+                case: "merged",
+                source: &design,
+                merge: true,
+                cuts: Vec::new(),
+                tail: Some("`clock-domains-merged` caveat of this report."),
+            },
+            Case {
+                case: "merged, one net cut",
+                source: &design,
+                merge: true,
+                cuts: vec!["gnt"],
+                tail: Some("`clock-domains-merged` and `control-slice` caveats of this report."),
+            },
+            Case {
+                case: "one clock",
+                source: &one_clock,
+                merge: false,
+                cuts: Vec::new(),
+                tail: None,
+            },
+        ];
+        for Case {
+            case,
+            source,
+            merge,
+            cuts,
+            tail,
+        } in cases
+        {
+            let mut lift = lift_of(source, merge);
+            if !cuts.is_empty() {
+                lift["cutpoints"] = json!(cuts);
+            }
+            let auto = body(sv_verify_auto_handler_impl(request(
+                &lift,
+                json!({"engine": "symbolic"}),
+            )))
+            .unwrap_or_else(|refusal| panic!("{case}: {refusal}"));
+            let notes = auto["notes"].as_array().expect("notes");
+            let rescue = notes
+                .iter()
+                .find(|n| n["kind"] == "exact-skip-rescue")
+                .unwrap_or_else(|| panic!("{case}: the exact engine rescued nothing: {auto:#}"));
+            // The note names the row by its name; the row is the labelled tautology, HOLDS.
+            let rescued = auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["label"] == "a_mode_tautology")
+                .unwrap_or_else(|| panic!("{case}: no `a_mode_tautology` row: {auto:#}"));
+            assert_eq!(rescued["outcome"], "holds", "{case}: {rescued:#}");
+            let name = rescued["name"].as_str().expect("name");
+            assert!(
+                rescue["summary"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(name) && s.contains("HOLDS")),
+                "{case}: {rescue:#}"
+            );
+            for n in notes {
+                let kind = n["kind"].as_str().unwrap_or("");
+                let detail = n["detail"].as_str().unwrap_or("");
+                let claims = TRANSFER_CLAIMING_NOTES.contains(&kind);
+                match tail {
+                    Some(tail) => assert_eq!(
+                        detail.matches(TRANSFER_CLAIM_DEFERRED).count() == 1
+                            && detail.ends_with(tail),
+                        claims,
+                        "{case} / {kind}: {detail}"
+                    ),
+                    None => assert!(
+                        !detail.contains(TRANSFER_CLAIM_DEFERRED),
+                        "{case} / {kind}: {detail}"
+                    ),
+                }
+            }
+        }
     }
 
     /// The refusal the opt-in answers is unchanged on every route of the table: without the
