@@ -23,7 +23,7 @@
 //! | `(a ##[m:n] b) \|-> c`, `a[*m:n] \|-> c`, `a[*2] ##1 b \|-> c` | the consequent at EVERY match end, as a conjunction over the alternatives in NNF (`antecedent_implies`); ≤ 64 alternatives, ≤ 64 cycles | 2026-10-15 |
 //! | `cover property (b)` | `mu X. (b \|\| <> X)` (EF b), plus the recoverability lens `nu Y. ((mu X. …) && [] Y)` | XL.2 |
 //! | `cover property (a ##1 b)`, a cover of any bounded chain, delay range or implication | the body with every step read as `<>`, some next state: `mu X. ((a && <> b) \|\| <> X)` (`cover_body`) | mununu#1279 |
-//! | `disable iff (r) P` | gate the body `(r \|\| body)`, or drop it and record the reset when `gate_reset` | XL.1c |
+//! | `disable iff (r) P` | guard the body at every cycle (`(r \|\| body)`; a cover `(!r && body)`); a single-signal `r` is recorded | XL.1c |
 //! | `$stable(x)` / `$changed(x)` | `(x == x__past)` / `(x != x__past)` | XL.3 |
 //! | `$rose(x)` / `$fell(x)` (1-bit) | `(x && !x__past)` / `(!x && x__past)` | XL.3 |
 //! | `$past(x[, k])`, any k ≥ 1 | the shadow atom `x__past` / `x__pastk` (a value, used inside a comparison) | XL.3, k-deep later |
@@ -266,16 +266,16 @@ pub struct SliceSignal {
     pub lsb: u32,
 }
 
-/// A reset signal recognized in a `disable iff (...)` guard: the input to pin
-/// to verify the running (post-reset) design.
+/// A `disable iff (...)` condition that is one 1-bit signal (possibly negated). Whether the
+/// signal is a reset of the design is not known here, and it is never pinned on this record
+/// (mununu#1339).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResetSignal {
-    /// The reset input signal name (matches the lifted BTOR2 input).
+    /// The signal's name (matches the lifted BTOR2 input when it is one).
     pub signal: String,
-    /// The value that makes the disable condition FALSE — i.e. reset *inactive*
-    /// (the design running). `1` for active-low (`disable iff (!rst_n)`); `0`
-    /// for active-high (`disable iff (rst)`). Pin the input here so the body is
-    /// verified only while not in reset, matching `disable iff` semantics.
+    /// The value that makes the disable condition FALSE, at which the property is enabled:
+    /// `1` for `disable iff (!rst_n)`, `0` for `disable iff (rst)`. For a correctly written
+    /// reset disable this is the reset's inactive value.
     pub inactive_value: u64,
 }
 
@@ -291,10 +291,11 @@ pub struct TranslationReport {
     /// mununu#565: bit-slices the translated formulas reference as atoms (deduped). The BTOR2
     /// augmentation mints a named `slice` node per entry; empty means no slice was used.
     pub required_slices: Vec<SliceSignal>,
-    /// Reset signals recognized in `disable iff` guards (deduped). Always
-    /// recorded; whether the guard is dropped from the formula is controlled by
-    /// [`TranslateOptions::gate_reset`]. The verify-auto path pins these inputs
-    /// inactive at the model level.
+    /// The single-signal `disable iff` conditions of the properties (deduped): the signal
+    /// and the value at which the property is ENABLED. A record of what the properties say,
+    /// never the source of a pin (mununu#1339): the guard stays in the formula, and
+    /// `sv verify-auto` reads this only to say when a pinned reset leaves a property
+    /// disabled at every cycle.
     pub reset_signals: Vec<ResetSignal>,
     /// mununu#897 — every instance occurrence in the elaborated design as `(module, prefix)`:
     /// the body's definition name and the hierarchical prefix its registers carry after the
@@ -399,20 +400,6 @@ pub struct TranslationCaveat {
     pub construct: String,
 }
 
-/// Options controlling translation.
-#[derive(Debug, Clone, Default)]
-pub struct TranslateOptions {
-    /// When `true`, a recognizable `disable iff (reset)` guard is **dropped**
-    /// from the property body — the consumer is expected to pin the reset input
-    /// inactive at the model level instead (the general form of V.7-c's
-    /// `connect -set rst_ni 1'b1`). Dropping the guard removes the otherwise
-    /// unbindable reset-input atom, so the body becomes a pure state-cell
-    /// property. When `false` (default), the guard is kept as
-    /// `(reset_cond || body)`. Either way, detected resets are recorded in
-    /// [`TranslationReport::reset_signals`].
-    pub gate_reset: bool,
-}
-
 impl TranslationReport {
     /// Total concurrent assertions seen (translated + unsupported).
     pub fn total(&self) -> usize {
@@ -422,16 +409,7 @@ impl TranslationReport {
 
 /// Translate every concurrent assertion in a slang `--ast-json` document.
 pub fn translate_ast_json(json: &str) -> Result<TranslationReport, AdapterError> {
-    translate_ast_json_with_options(json, &TranslateOptions::default())
-}
-
-/// Translate every concurrent assertion, honoring [`TranslateOptions`] (e.g.
-/// `gate_reset` to drop `disable iff` guards for model-level reset pinning).
-pub fn translate_ast_json_with_options(
-    json: &str,
-    opts: &TranslateOptions,
-) -> Result<TranslationReport, AdapterError> {
-    translate_ast_json_with_source(json, None, opts)
+    translate_ast_json_with_source(json, None)
 }
 
 /// Where each concurrent assertion is written (2026-10-30): its report name — the
@@ -503,14 +481,13 @@ pub(crate) fn immediate_assertion_sites(root: &Value) -> Vec<ImmediateAssertionS
     scopes.immediates
 }
 
-/// [`translate_ast_json_with_options`] with the PREPROCESSED source the JSON was dumped from
+/// [`translate_ast_json`] with the PREPROCESSED source the JSON was dumped from
 /// (`--ast-json-source-info` spans index into it) — what a hierarchical reference into a module
 /// instantiated more than once is read from (mununu#722, [`scope_refs`]). `None` keeps every
 /// other behaviour and refuses such a reference with the reason.
 pub fn translate_ast_json_with_source(
     json: &str,
     source: Option<&str>,
-    opts: &TranslateOptions,
 ) -> Result<TranslationReport, AdapterError> {
     let source_lines: Option<Vec<&str>> = source.map(|s| s.lines().collect());
     // slang emits deeply-nested ASTs on some designs (e.g. `wishbone_high_performance_z80`),
@@ -673,7 +650,7 @@ pub fn translate_ast_json_with_source(
             m.exprs.clear();
             m.shadows.clear();
         });
-        match translate_one(spec, kind, opts, &mut report.reset_signals) {
+        match translate_one(spec, kind, &mut report.reset_signals) {
             Ok(formula) => {
                 // Phase 2: the expressions (and their `$past` shadows) this formula reads.
                 let (exprs, shadows) = MINT.with(|m| {
@@ -2183,7 +2160,6 @@ fn collect_shadow_signals(node: &Value, out: &mut Vec<ShadowSignal>) {
 fn translate_one(
     spec: &Value,
     kind: SvaKind,
-    opts: &TranslateOptions,
     reset_signals: &mut Vec<ResetSignal>,
 ) -> Result<String, String> {
     if kind == SvaKind::Cover && uses_eventuality(spec) {
@@ -2194,7 +2170,7 @@ fn translate_one(
                 .to_string(),
         );
     }
-    let body = property_body_as(spec, opts, reset_signals, kind == SvaKind::Cover)?;
+    let body = property_body_as(spec, reset_signals, kind == SvaKind::Cover)?;
     let formula = match kind {
         SvaKind::Assert | SvaKind::Assume => format!("nu X. (({body}) && [] X)"),
         SvaKind::Cover => format!("mu X. (({}) || <> X)", cover_body(&body)?),
@@ -2306,10 +2282,10 @@ fn recoverability_companion_formula(ef_formula: &str) -> Result<String, String> 
 }
 
 /// Recognize a `disable iff` condition that is a single (possibly negated,
-/// possibly `!= 0`-wrapped) reset signal, and return the signal + the value
-/// that makes the condition FALSE (reset inactive). Returns `None` for complex
-/// conditions — those are left as a kept guard rather than gated, so we never
-/// silently mis-pin a multi-signal disable condition.
+/// possibly `!= 0`-wrapped) 1-bit signal, and return the signal + the value
+/// that makes the condition FALSE (the property enabled). Returns `None` for a
+/// compound condition. The shape says nothing about whether the signal is a
+/// reset of the design; nothing is pinned on it (mununu#1339).
 ///
 /// Recognized shapes (the dominant SVA idioms):
 /// - `rst` (1-bit `NamedValue`) → active-high; inactive value `0`.
@@ -2368,12 +2344,8 @@ fn extract_reset_signal(cond: &Value) -> Option<ResetSignal> {
 /// Translate an `AssertionExpr` into the per-step propositional body (the part
 /// inside `nu X. (BODY && []X)` / `mu X. (BODY || <>X)`).
 #[cfg(test)]
-fn property_body(
-    spec: &Value,
-    opts: &TranslateOptions,
-    reset_signals: &mut Vec<ResetSignal>,
-) -> Result<String, String> {
-    property_body_as(spec, opts, reset_signals, false)
+fn property_body(spec: &Value, reset_signals: &mut Vec<ResetSignal>) -> Result<String, String> {
+    property_body_as(spec, reset_signals, false)
 }
 
 /// [`property_body`] for a property of a known kind. `cover` says the body will be read over
@@ -2381,19 +2353,18 @@ fn property_body(
 /// is a kept `disable iff`, which excuses an `assert` and withholds a `cover`.
 fn property_body_as(
     spec: &Value,
-    opts: &TranslateOptions,
     reset_signals: &mut Vec<ResetSignal>,
     cover: bool,
 ) -> Result<String, String> {
     let k = spec.get("kind").and_then(Value::as_str).unwrap_or("?");
     match k {
         // `@(posedge clk) P` — one CLTS step is one clock edge; strip the clock.
-        "Clocking" => property_body_as(child(spec, "expr")?, opts, reset_signals, cover),
-        // `disable iff (r) P` — vacuously true while disabled: `(r || body)`.
-        // When `gate_reset` and the condition is a recognizable single-signal
-        // reset, drop the guard (consumer pins the reset inactive at the model
-        // level) and record the reset signal. Detected resets are recorded
-        // regardless of gating.
+        "Clocking" => property_body_as(child(spec, "expr")?, reset_signals, cover),
+        // `disable iff (r) P` — vacuously true while disabled: `(r || body)`. The guard is
+        // ALWAYS kept (mununu#1339): a single-signal condition used to be taken for a reset,
+        // dropped from the formula and pinned for the whole run, which removed every run on
+        // which a signal that is no reset (`flush_i`) rises — a HOLDS on fewer runs than the
+        // property asks about. The signal is still recorded, for the report only.
         "DisableIff" => {
             let cond_node = child(spec, "condition")?;
             // `disable iff ((0) !== '0)` — OpenTitan's `ASSERT(name, prop, clk, 0)`: a constant
@@ -2407,16 +2378,13 @@ fn property_body_as(
                             .into(),
                     );
                 }
-                return property_body_as(child(spec, "expr")?, opts, reset_signals, cover);
+                return property_body_as(child(spec, "expr")?, reset_signals, cover);
             }
-            let inner = property_body_as(child(spec, "expr")?, opts, reset_signals, cover)?;
-            if let Some(rs) = extract_reset_signal(cond_node) {
-                if !reset_signals.contains(&rs) {
-                    reset_signals.push(rs);
-                }
-                if opts.gate_reset {
-                    return Ok(inner);
-                }
+            let inner = property_body_as(child(spec, "expr")?, reset_signals, cover)?;
+            if let Some(rs) = extract_reset_signal(cond_node)
+                && !reset_signals.contains(&rs)
+            {
+                reset_signals.push(rs);
             }
             let cond = bool_expr(cond_node)?;
             // mununu#1281 — a disabled attempt of a `cover` is no hit: the cover asks for a
@@ -2460,8 +2428,8 @@ fn property_body_as(
         // `P1 and P2` in property position (IEEE 1800 16.12.8): both hold at the start — the
         // conjunction. (`expand_local_vars` chains its per-member implications with it.)
         "Binary" if spec.get("op").and_then(Value::as_str) == Some("And") => {
-            let l = property_body_as(child(spec, "left")?, opts, reset_signals, cover)?;
-            let r = property_body_as(child(spec, "right")?, opts, reset_signals, cover)?;
+            let l = property_body_as(child(spec, "left")?, reset_signals, cover)?;
+            let r = property_body_as(child(spec, "right")?, reset_signals, cover)?;
             Ok(format!("({l} && {r})"))
         }
         "Binary" => {
@@ -4812,13 +4780,7 @@ mod tests {
             "left":  {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "1 a"}},
             "right": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 b"}}
         });
-        let f = translate_one(
-            &spec,
-            SvaKind::Assert,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect("translates");
+        let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
         assert_eq!(f, "nu X. (((!(a) || b)) && [] X)");
         crate::mu_calculus::parser::parse(&f).expect("parses");
     }
@@ -4832,13 +4794,7 @@ mod tests {
             "left":  {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "1 a"}},
             "right": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 b"}}
         });
-        let f = translate_one(
-            &spec,
-            SvaKind::Assert,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect("translates");
+        let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
         assert!(f.contains("[] b"), "|=> must put b under a next ([]): {f}");
         crate::mu_calculus::parser::parse(&f).expect("parses");
     }
@@ -4857,13 +4813,7 @@ mod tests {
                  "min": 2, "max": 2}
             ]}
         });
-        let f = translate_one(
-            &spec,
-            SvaKind::Assert,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect("translates");
+        let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
         assert!(f.contains("(!(a) || [] [] b)"), "##2 → two boxes: {f}");
         crate::mu_calculus::parser::parse(&f).expect("parses");
     }
@@ -4880,13 +4830,7 @@ mod tests {
                  "min": 1, "max": 3}
             ]}
         });
-        let f = translate_one(
-            &spec,
-            SvaKind::Assert,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect("translates");
+        let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
         assert!(
             f.contains("[] [] (b || [] (b || [] b))"),
             "range [1:3] under |=>: {f}"
@@ -4907,23 +4851,11 @@ mod tests {
             {"sequence": {"kind": "Simple", "expr": q}, "min": 0, "max": 0},
             {"sequence": {"kind": "Simple", "expr": not_q}, "min": 1, "max": 1}
         ]});
-        let f = translate_one(
-            &spec,
-            SvaKind::Cover,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect("translates");
+        let f = translate_one(&spec, SvaKind::Cover, &mut Vec::new()).expect("translates");
         assert!(!f.contains("[]"), "a cover has no universal step: {f}");
         assert!(f.contains("<> (!"), "the step is to some next state: {f}");
         // The same sequence under `assert` keeps the universal step.
-        let a = translate_one(
-            &spec,
-            SvaKind::Assert,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect("translates");
+        let a = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
         assert!(a.contains("[] (!"), "{a}");
     }
 
@@ -4995,13 +4927,7 @@ mod tests {
                 {"sequence": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "4 d"}}, "min":2, "max":2}
             ]}
         });
-        let f = translate_one(
-            &spec,
-            SvaKind::Assert,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect("translates");
+        let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
         assert!(
             f.contains("(b && [] (c && [] [] d))"),
             "multi-element chain: {f}"
@@ -5019,13 +4945,7 @@ mod tests {
             "right": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 c"},
                       "repetition": {"kind": "Consecutive", "min": 3, "max": 3}}
         });
-        let f = translate_one(
-            &spec,
-            SvaKind::Assert,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect("translates");
+        let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
         assert!(
             f.contains("(c && [] (c && [] c))"),
             "c[*3] consecutive: {f}"
@@ -5049,16 +4969,14 @@ mod tests {
             "kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 c"},
             "repetition": {"kind": "Consecutive", "min": 0, "max": "$"}
         }));
-        let err = property_body(&unb, &TranslateOptions::default(), &mut Vec::new())
-            .expect_err("unbounded must reject");
+        let err = property_body(&unb, &mut Vec::new()).expect_err("unbounded must reject");
         assert!(err.contains("a mununu limitation"), "got: {err}");
         // Range repetition `c[*1:3]` — Tier-3b.
         let rng = mk(serde_json::json!({
             "kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 c"},
             "repetition": {"kind": "Consecutive", "min": 1, "max": 3}
         }));
-        let err = property_body(&rng, &TranslateOptions::default(), &mut Vec::new())
-            .expect_err("range repetition must reject");
+        let err = property_body(&rng, &mut Vec::new()).expect_err("range repetition must reject");
         assert!(err.contains("a mununu limitation"), "got: {err}");
         // A repetition INSIDE a multi-element chain — length composition, Tier-3b.
         let chain_rep = mk(serde_json::json!({
@@ -5068,7 +4986,7 @@ mod tests {
                 {"sequence": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "3 c"}}, "min":1, "max":1}
             ]
         }));
-        let err = property_body(&chain_rep, &TranslateOptions::default(), &mut Vec::new())
+        let err = property_body(&chain_rep, &mut Vec::new())
             .expect_err("repetition in a chain must reject");
         assert!(err.contains("a mununu limitation"), "got: {err}");
     }
@@ -5085,13 +5003,7 @@ mod tests {
             ]},
             "right": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "3 c"}}
         });
-        let f = translate_one(
-            &spec,
-            SvaKind::Assert,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect("translates");
+        let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
         assert!(
             f.contains("(!(a) || [] (!(b) || c))"),
             "seq antecedent: {f}"
@@ -5108,13 +5020,7 @@ mod tests {
                      "repetition": {"kind": "Consecutive", "min": 3, "max": 3}},
             "right": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 c"}}
         });
-        let f = translate_one(
-            &spec,
-            SvaKind::Assert,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect("translates");
+        let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
         assert!(
             f.contains("(!(a) || [] (!(a) || [] (!(a) || [] c)))"),
             "a[*3] |=> c: {f}"
@@ -5148,7 +5054,7 @@ mod tests {
             vec![ante_el("a", 0, 0, None), ante_el("b", 1, 2, None)],
             "c",
         );
-        let f = property_body(&spec, &TranslateOptions::default(), &mut Vec::new()).unwrap();
+        let f = property_body(&spec, &mut Vec::new()).unwrap();
         assert_eq!(f, "(!(a) || [] ((!(b) || c) && [] (!(b) || c)))");
         crate::mu_calculus::parser::parse(&format!("nu X. ({f} && [] X)")).expect("parses");
     }
@@ -5161,7 +5067,7 @@ mod tests {
             "left": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "1 a"},
                      "repetition": {"kind": "Consecutive", "min": 1, "max": 3}},
             "right": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 c"}}});
-        let f = property_body(&spec, &TranslateOptions::default(), &mut Vec::new()).unwrap();
+        let f = property_body(&spec, &mut Vec::new()).unwrap();
         assert_eq!(f, "(!(a) || (c && [] (!(a) || (c && [] (!(a) || c)))))");
         assert!(
             !f.contains("!([]") && !f.contains("!(<>"),
@@ -5177,7 +5083,7 @@ mod tests {
             vec![ante_el("a", 0, 0, None), ante_el("b", 1, 2, None)],
             "c",
         );
-        let f = property_body(&spec, &TranslateOptions::default(), &mut Vec::new()).unwrap();
+        let f = property_body(&spec, &mut Vec::new()).unwrap();
         assert_eq!(f, "(!(a) || [] ((!(b) || [] c) && [] (!(b) || [] c)))");
     }
 
@@ -5189,7 +5095,7 @@ mod tests {
             vec![ante_el("a", 0, 0, Some((2, 2))), ante_el("b", 1, 1, None)],
             "c",
         );
-        let f = property_body(&spec, &TranslateOptions::default(), &mut Vec::new()).unwrap();
+        let f = property_body(&spec, &mut Vec::new()).unwrap();
         assert_eq!(f, "(!(a) || [] (!(a) || [] (!(b) || c)))");
     }
 
@@ -5199,8 +5105,7 @@ mod tests {
     fn xl5_range_antecedent_product_guard() {
         let reject = |elements: Vec<Value>, needle: &str| {
             let spec = implication("OverlappedImplication", elements, "c");
-            let err = property_body(&spec, &TranslateOptions::default(), &mut Vec::new())
-                .expect_err("must reject");
+            let err = property_body(&spec, &mut Vec::new()).expect_err("must reject");
             assert!(err.contains(needle), "want `{needle}` in: {err}");
         };
         // 9 × 9 = 81 alternatives > 64.
@@ -5214,7 +5119,7 @@ mod tests {
             vec![ante_el("a", 0, 7, None), ante_el("b", 1, 8, None)],
             "c",
         );
-        assert!(property_body(&ok, &TranslateOptions::default(), &mut Vec::new()).is_ok());
+        assert!(property_body(&ok, &mut Vec::new()).is_ok());
         reject(vec![ante_el("a", 0, 0, Some((0, 2)))], "empty");
         let unb = serde_json::json!({"kind": "Binary", "op": "OverlappedImplication",
             "left": {"kind": "SequenceConcat", "elements": [
@@ -5222,7 +5127,7 @@ mod tests {
                 {"sequence": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 b"}},
                  "min": 1, "max": "$"}]},
             "right": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "3 c"}}});
-        let err = property_body(&unb, &TranslateOptions::default(), &mut Vec::new()).unwrap_err();
+        let err = property_body(&unb, &mut Vec::new()).unwrap_err();
         assert!(err.contains("unboundedly"), "{err}");
     }
 
@@ -5277,13 +5182,7 @@ mod tests {
                 "OverlappedImplication"
             };
             let spec = implication(op, elements, names[*cons]);
-            let f = translate_one(
-                &spec,
-                SvaKind::Assert,
-                &TranslateOptions::default(),
-                &mut Vec::new(),
-            )
-            .expect("translates");
+            let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
             let formula = crate::mu_calculus::parser::parse(&f).expect("parses");
             for _ in 0..40 {
                 // Biased toward 1s so antecedents actually match.
@@ -5361,7 +5260,7 @@ mod tests {
                 "left": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "3 c"}},
                 "right": {"kind": "SequenceConcat", "elements": [
                     ante_el("b", 0, 0, None), ante_el("b", 1, 2, None)]}}});
-        let f = property_body(&spec, &TranslateOptions::default(), &mut Vec::new()).unwrap();
+        let f = property_body(&spec, &mut Vec::new()).unwrap();
         assert_eq!(
             f,
             "(!(a) || ((c && b) && (c && [] ((c && b) || (c && [] (c && b))))))"
@@ -5382,23 +5281,13 @@ mod tests {
             serde_json::json!({"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "3 c"}});
         let unb = serde_json::json!({"kind": "SequenceConcat", "elements": [
             {"sequence": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 b"}}, "min": 1, "max": "$"}]});
-        let err = property_body(
-            &thr(c.clone(), unb),
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .unwrap_err();
+        let err = property_body(&thr(c.clone(), unb), &mut Vec::new()).unwrap_err();
         assert!(err.contains("unbounded"), "{err}");
         let rep_e = serde_json::json!({"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "3 c"},
             "repetition": {"kind": "Consecutive", "min": 2, "max": 2}});
         let b =
             serde_json::json!({"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 b"}});
-        let err = property_body(
-            &thr(rep_e, b),
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .unwrap_err();
+        let err = property_body(&thr(rep_e, b), &mut Vec::new()).unwrap_err();
         assert!(err.contains("must be a boolean"), "{err}");
     }
 
@@ -5421,13 +5310,7 @@ mod tests {
                 "right": {"kind": "Simple",
                     "expr": {"kind": "NamedValue", "symbol": "2 b", "type": "logic"},
                     "repetition": {"kind": "GoTo", "min": 1, "max": 1}}}});
-        let f = translate_one(
-            &spec,
-            SvaKind::Assert,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect("translates");
+        let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
         assert_eq!(f, "nu X. (((!(a) || (nu Z. (c && (b || [] Z))))) && [] X)");
         let formula = crate::mu_calculus::parser::parse(&f).expect("parses");
         let mut seed: u32 = 0x1018_2026;
@@ -5504,13 +5387,7 @@ mod tests {
                 "right": {"kind": "Binary", "op": "Throughout",
                     "left": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "3 c", "type": "logic"}},
                     "right": {"kind": "SequenceConcat", "elements": elements}}});
-            let f = translate_one(
-                &spec,
-                SvaKind::Assert,
-                &TranslateOptions::default(),
-                &mut Vec::new(),
-            )
-            .expect("translates");
+            let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
             let formula = crate::mu_calculus::parser::parse(&f).expect("parses");
             for _ in 0..40 {
                 let masks = [rnd(), rnd() | rnd(), rnd() | rnd() | rnd()];
@@ -5652,13 +5529,7 @@ mod tests {
             "expr": {"kind": "UnaryOp", "op": "BitwiseXor",
                      "operand": {"kind": "NamedValue", "symbol": "1 req", "type": "logic[7:0]"}}
         });
-        let err = translate_one(
-            &spec,
-            SvaKind::Assert,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect_err("must reject");
+        let err = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect_err("must reject");
         assert!(err.contains("parity"), "got: {err}");
     }
 
@@ -5673,13 +5544,7 @@ mod tests {
                  "operand": {"kind": "NamedValue", "symbol": "1 gnt_o", "type": "logic[7:0]"}}},
             "right": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 ready_i"}}
         });
-        let f = translate_one(
-            &spec,
-            SvaKind::Assert,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect("translates");
+        let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
         assert!(f.contains("(gnt_o != 0)"), "reduction-or → != 0; got {f}");
         assert!(f.contains("ready_i"));
         crate::mu_calculus::parser::parse(&f).expect("parses");
@@ -5715,8 +5580,7 @@ mod tests {
             },
             "expr": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 a"}}
         });
-        let body = property_body(&spec, &TranslateOptions::default(), &mut Vec::new())
-            .expect("translates");
+        let body = property_body(&spec, &mut Vec::new()).expect("translates");
         assert_eq!(body, "((!(rst_ni)) || a)");
     }
 
@@ -5908,15 +5772,13 @@ mod tests {
                           "operand": {"kind": "NamedValue", "symbol": "1 rst_n"}},
             "expr": {"kind": "Simple", "expr": {"kind": "NamedValue", "symbol": "2 a"}}
         });
-        let body = property_body(&spec, &TranslateOptions::default(), &mut Vec::new())
-            .expect("translates");
+        let body = property_body(&spec, &mut Vec::new()).expect("translates");
         assert_eq!(body, "((!(rst_n)) || a)");
 
-        // With reset-gating the guard is dropped and the reset is recorded.
+        // mununu#1339 — the guard is never dropped; the single-signal condition is recorded.
         let mut resets = Vec::new();
-        let gated = property_body(&spec, &TranslateOptions { gate_reset: true }, &mut resets)
-            .expect("translates");
-        assert_eq!(gated, "a", "gate_reset drops the disable-iff guard");
+        let kept = property_body(&spec, &mut resets).expect("translates");
+        assert_eq!(kept, body, "the disable stays a guard");
         assert_eq!(
             resets,
             vec![ResetSignal {
@@ -6020,8 +5882,8 @@ mod tests {
             // After the assertions it governs, as slang writes it.
             default_disable(not_rst()),
         ]}}});
-        // No reset-gating: the disable stays in the formula as a guard, so each row shows
-        // which condition, if any, it was translated under.
+        // The disable stays in the formula as a guard, so each row shows which condition,
+        // if any, it was translated under.
         let report = translate_ast_json(&doc.to_string()).expect("valid");
 
         // (label, the default it is under, why)
@@ -6074,8 +5936,8 @@ mod tests {
     }
 
     /// mununu#1281 — the default form and the inline form of one disable condition are one
-    /// property: the same formula, and the same reset recorded for reset-gating. The issue's
-    /// reproducer got opposite verdicts from the two.
+    /// property: the same formula, guard included (mununu#1339), and the same signal recorded.
+    /// The issue's reproducer got opposite verdicts from the two.
     #[test]
     fn x1281_the_default_and_the_inline_form_of_a_disable_translate_alike() {
         let doc = |members: Vec<Value>| {
@@ -6107,33 +5969,27 @@ mod tests {
             inline_form.push(inline("Assert", "a_low"));
             inline_form.push(inline("Cover", "c_high"));
 
-            for gate_reset in [false, true] {
-                let opts = TranslateOptions { gate_reset };
-                let d = translate_ast_json_with_options(&doc(default_form.clone()), &opts)
-                    .expect("valid");
-                let i = translate_ast_json_with_options(&doc(inline_form.clone()), &opts)
-                    .expect("valid");
-                for label in ["a_low", "c_high"] {
-                    assert_eq!(
-                        formula_of(&d, label),
-                        formula_of(&i, label),
-                        "`{label}`, gate_reset = {gate_reset}"
-                    );
-                }
-                assert_eq!(
-                    d.reset_signals, i.reset_signals,
-                    "gate_reset = {gate_reset}"
+            let d = translate_ast_json(&doc(default_form.clone())).expect("valid");
+            let i = translate_ast_json(&doc(inline_form.clone())).expect("valid");
+            for label in ["a_low", "c_high"] {
+                assert_eq!(formula_of(&d, label), formula_of(&i, label), "`{label}`");
+                // mununu#1339 — the guard is in the formula: nothing is dropped for a pin.
+                assert!(
+                    formula_of(&d, label).contains("rst_ni"),
+                    "`{label}` keeps its disable: {}",
+                    formula_of(&d, label)
                 );
-                assert_eq!(d.reset_signals.len(), 1, "the disable names one reset");
             }
+            assert_eq!(d.reset_signals, i.reset_signals);
+            assert_eq!(d.reset_signals.len(), 1, "the disable names one signal");
         }
     }
 
     /// mununu#1281 — what a kept `disable iff (D)` means for each kind of assertion. An `assert`
     /// or `assume` is excused while disabled (`D || B`); a `cover` is withheld (`!D && B`): a
     /// disabled attempt is no hit. The cover used to get the assert's guard, `EF (D || B)`,
-    /// reached wherever the disable was. The condition here is compound, the shape reset-gating
-    /// never drops, so the guard is kept with gating on as with it off, in both forms.
+    /// reached wherever the disable was. The condition here is compound; a single-signal
+    /// one is kept the same way since mununu#1339.
     #[test]
     fn x1281_a_kept_disable_excuses_an_assert_and_withholds_a_cover() {
         let compound = serde_json::json!({"kind": "BinaryOp", "type": "logic", "op": "LogicalOr",
@@ -6173,29 +6029,25 @@ mod tests {
         ]));
         const D: &str = "((!(rst_ni)) || flush_i)";
         for (form, json) in [("inline", &inline_form), ("default", &default_form)] {
-            for gate_reset in [false, true] {
-                let report =
-                    translate_ast_json_with_options(json, &TranslateOptions { gate_reset })
-                        .expect("valid");
-                let at = format!("{form} form, gate_reset = {gate_reset}");
-                for label in ["a", "m"] {
-                    assert_eq!(
-                        formula_of(&report, label),
-                        // `D || !q_o`, in the single-negation shape the guard prints.
-                        format!("nu X. (((!(((!({D})) && q_o)))) && [] X)"),
-                        "`{label}`, {at}"
-                    );
-                }
+            let report = translate_ast_json(json).expect("valid");
+            let at = format!("{form} form");
+            for label in ["a", "m"] {
                 assert_eq!(
-                    formula_of(&report, "c"),
-                    format!("mu X. ((((!({D})) && (!(q_o)))) || <> X)"),
-                    "`c`, {at}"
-                );
-                assert!(
-                    report.reset_signals.is_empty(),
-                    "a compound disable pins nothing: {at}"
+                    formula_of(&report, label),
+                    // `D || !q_o`, in the single-negation shape the guard prints.
+                    format!("nu X. (((!(((!({D})) && q_o)))) && [] X)"),
+                    "`{label}`, {at}"
                 );
             }
+            assert_eq!(
+                formula_of(&report, "c"),
+                format!("mu X. ((((!({D})) && (!(q_o)))) || <> X)"),
+                "`c`, {at}"
+            );
+            assert!(
+                report.reset_signals.is_empty(),
+                "a compound disable records no single signal: {at}"
+            );
         }
     }
 
@@ -6332,7 +6184,6 @@ mod tests {
                          "right": {"kind": "IntegerLiteral", "value": "55", "constant": "55"}}
             }),
             SvaKind::Cover,
-            &TranslateOptions::default(),
             &mut Vec::new(),
         )
         .expect("cover translates");
@@ -7557,13 +7408,8 @@ mod tests {
             ),
         ];
         for (what, spec, want) in rows {
-            let f = translate_one(
-                &spec,
-                SvaKind::Assert,
-                &TranslateOptions::default(),
-                &mut Vec::new(),
-            )
-            .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new())
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
             let parsed = crate::mu_calculus::parser::parse(&f).expect("parses");
             assert_eq!(
                 parsed.property_class(),
@@ -7596,13 +7442,8 @@ mod tests {
         let sev =
             serde_json::json!({"kind": "Unary", "op": "SEventually", "expr": simple(sig("b"))});
         assert!(collect_implicit_strong_readings(&sev).is_empty());
-        let err = translate_one(
-            &sev,
-            SvaKind::Cover,
-            &TranslateOptions::default(),
-            &mut Vec::new(),
-        )
-        .expect_err("a cover of an eventuality is refused");
+        let err = translate_one(&sev, SvaKind::Cover, &mut Vec::new())
+            .expect_err("a cover of an eventuality is refused");
         assert!(err.contains("cover"), "{err}");
     }
 
@@ -7712,8 +7553,7 @@ mod tests {
             "expr": {"kind": "Binary", "op": "NonOverlappedImplication",
                      "left": {"kind": "Simple", "expr": sig("a")},
                      "right": {"kind": "Simple", "expr": sig("c")}}});
-        let opts = TranslateOptions { gate_reset: false };
-        let body = property_body(&spec, &opts, &mut Vec::new()).unwrap();
+        let body = property_body(&spec, &mut Vec::new()).unwrap();
         crate::mu_calculus::parser::parse(&body).unwrap();
         assert!(
             body.contains("[] (d || c)"),
@@ -7733,8 +7573,7 @@ mod tests {
                      "left": {"kind": "SequenceConcat", "elements": [
                          {"sequence": {"kind": "Simple", "expr": sig("a")}, "min": 1, "max": 1}]},
                      "right": {"kind": "Simple", "expr": sig("c")}}});
-        let opts = TranslateOptions { gate_reset: false };
-        let body = property_body(&spec, &opts, &mut Vec::new()).unwrap();
+        let body = property_body(&spec, &mut Vec::new()).unwrap();
         let f = crate::mu_calculus::parser::parse(&body).unwrap();
         // The root is `(d || …)`: the attempt is excused when `d` holds where it starts.
         let crate::mu_calculus::Node::Or(l, _) = f.node(f.root()) else {
@@ -7838,8 +7677,7 @@ mod tests {
     fn hierarchy_refs_resolve_from_real_slang_json() {
         let json = include_str!("testdata/sva_hierarchy_refs.ast.json");
         let pp = include_str!("testdata/sva_hierarchy_refs.pp.sv");
-        let report = translate_ast_json_with_source(json, Some(pp), &TranslateOptions::default())
-            .expect("translates");
+        let report = translate_ast_json_with_source(json, Some(pp)).expect("translates");
         let formulas = |label: &str| -> Vec<String> {
             report
                 .translated
@@ -7896,7 +7734,7 @@ mod tests {
         assert_eq!(bool_expr(&lit("1'b1", "1")).unwrap(), "true");
         assert_eq!(bool_expr(&serde_json::json!({"kind": "Conversion", "type": "logic", "operand": lit("3", "3")})).unwrap(), "true");
         let spec = serde_json::json!({"kind": "Simple", "expr": lit("1'b0", "0")});
-        let body = property_body(&spec, &TranslateOptions::default(), &mut Vec::new()).unwrap();
+        let body = property_body(&spec, &mut Vec::new()).unwrap();
         assert_eq!(body, "false");
     }
 
@@ -8375,7 +8213,7 @@ mod tests {
         ];
         let mut failures: Vec<String> = Vec::new();
         for (what, spec, want) in &props {
-            let got = property_body(spec, &TranslateOptions::default(), &mut Vec::new());
+            let got = property_body(spec, &mut Vec::new());
             failures.extend(check(what, got, want));
         }
 

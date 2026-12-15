@@ -2509,7 +2509,7 @@ repo, so the lists below cannot drift from the code without a red test.
 | `$onehot` / `$onehot0` (≤ 32-bit), `x inside {v, [lo:hi], …}` (≤ 64 values) | value-set disjunctions over the comparison fragment | #204, XL.6 |
 | `sig[hi:lo]` slices, reductions `\|x` `&x`, `reg OP reg`, `reg == $past(reg) + k` | minted slice signals; relational / addend atoms | #565, XL.1c, H.D/H.G |
 | enum members, `parameter` / `localparam` references | the elaborated integer | XL.6b, #632 |
-| `disable iff (r)` | the reset is recognised and pinned inactive (or the body gated) | XL.1c |
+| `disable iff (r)` | a guard at every cycle of the attempt: `(r \|\| body)` for an `assert` / `assume`, `(!r && body)` for a `cover`. Never the source of a pin: the run pins the resets the design's registers show, and a disable that reads one shows its value (`true` / `false`) in the reported formula | XL.1c, mununu#1339 |
 | `default disable iff (r);` | the same, for every concurrent assertion of the declaring scope and of the generate blocks nested in it that has no `disable iff` of its own (IEEE 1800-2017 §16.15); a nested scope's own default replaces it, and it does not reach into an instantiated module | mununu#1281 |
 | constant bit-select `sig[k]` (packed vector, typedef or packed struct) | the 1-bit slice, bare in boolean position; `$rose` / `$fell` / `$stable` / `$changed` over a bit or a slice | 2026-10-15 |
 | `$isunknown(x)` | `false` — the model is 2-state; the property carries a **`two-state-fold`** note | 2026-10-15 |
@@ -2619,21 +2619,27 @@ evaluator on every valuation of random expressions; the minted IR of real slang 
 into `assign r = E` while the assertion `r == E` is lowered by the compiler: every translated
 assertion must HOLD.
 
-**A `default disable iff` is read, and a disable that keeps the design in reset is said**
-(fixed 2026-12-15, mununu#1281). slang reports `default disable iff (c);` as a declaration of its
+**A `default disable iff` is read, a `disable iff` is never a pin, and a disable that is true
+for the whole run is said** (fixed 2026-12-15, mununu#1281 and mununu#1339). slang reports `default disable iff (c);` as a declaration of its
 scope, not inside the assertions it governs, and nothing read it: every assertion under one was
 checked with no disable at all, so the default and the inline form of one condition could give
-opposite verdicts. The two forms are now one property. A `disable iff (c)` property is checked
-only while `c` is false; when that is the value at which the design's own reset is active (a
-wrong-polarity condition such as `disable iff (rst_ni)` on an active-low reset), the verdicts are
-for the design held in reset and the report carries a **`disable-iff-holds-reset`** soundness
-caveat naming the pinned value: a HOLDS there says nothing about the design once it runs. A `cover` under a disable that reset gating does not drop is read as
-"some run reaches the body while not disabled" (`!c && body`); it was read as "reaches the
-disable or the body", reached wherever the disable was.
+opposite verdicts. The two forms are now one property. A `disable iff (c)` whose condition is one
+1-bit signal used to be taken for a reset: the guard was dropped from the formula and the signal
+pinned, for the whole run, at the value that enables the property. For a signal that is no reset
+(`disable iff (flush_i)`) that removed every run on which it rises, and a HOLDS was a statement
+about fewer runs than the property asks about. A `disable iff` is now always a guard at every
+cycle, whatever its condition, and reset gating pins only the resets the design itself shows (an
+input with a reset-like name that drives a register's reset). When a disable reads such a reset
+at the pinned value (a wrong-polarity condition such as `disable iff (rst_ni)` on an active-low
+reset) it is true at every cycle of the run: the property is never checked, and the report
+carries a **`disable-iff-never-enabled`** soundness caveat naming the pin; a HOLDS there says
+nothing about the design. A `cover` under a disable is read as "some run reaches the body while
+not disabled" (`!c && body`); it was read as "reaches the disable or the body", reached wherever
+the disable was.
 
 **A kept `disable iff` voids the attempt at any of its cycles** (fixed 2026-10-15, mununu#705). A
-`disable iff (D)` reset gating does not drop (a compound condition, OpenTitan's `!rst_ni ||
-!req_chk_i`) was checked only at the attempt's first cycle, so an attempt disabled mid-way still
+`disable iff (D)` kept as a guard (then only a compound condition such as OpenTitan's `!rst_ni ||
+!req_chk_i`; since mununu#1339, every one) was checked only at the attempt's first cycle, so an attempt disabled mid-way still
 had to complete — a spurious VIOLATED. Each boolean block of the body is now guarded by `D` at the
 cycle it is evaluated: exact for `a |=> c`, never weaker than SVA for longer attempts.
 

@@ -205,61 +205,54 @@ pub(super) fn witness_miss_note(
     }
 }
 
-/// mununu#1281 — the pins (`name=value`) the `disable-iff-holds-reset` caveat of a report
-/// names: the resets a `disable iff` holds active. Empty without the caveat.
-pub(crate) fn held_in_reset(notes: &[VerificationNote]) -> &[String] {
-    notes
-        .iter()
-        .find(|n| n.kind == super::verify_auto::DISABLE_IFF_HOLDS_RESET)
-        .map_or(&[], |n| n.items.as_slice())
-}
-
-/// mununu#1281 — the note for a `disable iff` that keeps the design IN reset.
+/// mununu#1281 / mununu#1339 — the note for a `disable iff` that is true at every cycle of
+/// the run.
 ///
-/// `disable_pins` are the values the properties' `disable iff` conditions leave enabled (what
-/// reset-gating pins); `design_resets` are the design's own reset inputs with the value at
-/// which each is INACTIVE, read from the reset muxes of the lifted model. A signal pinned to
-/// the other value is a reset held active for the whole run: the properties are checked, as
-/// written, on a design that never leaves reset. That is the reading the standard gives the
-/// property (it is disabled at every other value), so the verdicts stand for it; what the
-/// author almost always meant is the opposite polarity, and nothing else in the report says
-/// so. SOUNDNESS: the verdicts are exact for the property as written, on the model held in
-/// reset; they say nothing about the running design, which is what a reader takes a HOLDS to
-/// be about — a soundness caveat, so the notes that say a verdict transfers to the RTL defer
-/// to it (`defer_transfer_claims_to_the_caveats`). Pure over the two lists: the seam
-/// `sv verify-auto` consumes.
-pub(crate) fn disable_holds_reset_note(
-    disable_pins: &[(String, u64)],
-    design_resets: &[(String, u64)],
+/// `disables` are the single-signal `disable iff` conditions of the properties, each with the
+/// value at which its property is ENABLED; `pins` are the reset inputs the run pins, each at
+/// the value at which the design's reset is inactive (read from the reset muxes of the lifted
+/// model, never from a disable). A disable over a pinned reset whose enabled value is the
+/// other one (`disable iff (rst_ni)` on an active-low reset: a wrong polarity) is true for
+/// the whole run: the property is never checked, an assert under it HOLDS with nothing
+/// examined and a cover under it is unreachable. SOUNDNESS: such a HOLDS is no statement
+/// about the design, so the note is a soundness caveat and the notes that say a verdict
+/// transfers to the RTL defer to it (`defer_transfer_claims_to_the_caveats`). Cases: wrong
+/// polarity on either reset polarity (noted), right polarity, a signal that is not pinned, no
+/// pin at all (no note) — `x1339_a_disable_true_under_the_pinned_reset_is_noted`. Pure over
+/// the two lists: the seam `sv verify-auto` consumes.
+pub(crate) fn disable_never_enabled_note(
+    disables: &[(String, u64)],
+    pins: &[(String, u64)],
 ) -> Option<VerificationNote> {
-    let held: Vec<String> = disable_pins
+    let never: Vec<String> = disables
         .iter()
-        .filter(|(name, value)| {
-            design_resets
-                .iter()
-                .any(|(reset, inactive)| reset == name && inactive != value)
+        .filter_map(|(name, enabled_at)| {
+            pins.iter()
+                .find(|(pin, value)| pin == name && value != enabled_at)
+                .map(|(pin, value)| format!("{pin}={value}"))
         })
-        .map(|(name, value)| format!("{name}={value}"))
         .collect();
-    if held.is_empty() {
+    if never.is_empty() {
         return None;
     }
     Some(VerificationNote {
-        kind: super::verify_auto::DISABLE_IFF_HOLDS_RESET.into(),
+        kind: super::verify_auto::DISABLE_IFF_NEVER_ENABLED.into(),
         level: NoteLevel::SoundnessCaveat,
         summary: format!(
-            "the properties' `disable iff` leaves them enabled only while the design is in \
-             reset ({})",
-            held.join(", ")
+            "a `disable iff` is true at every cycle of this run ({}): the properties under it \
+             are never checked",
+            never.join(", ")
         ),
-        detail: "A `disable iff (c)` property is checked only while `c` is false, and here \
-                 that is the value at which the design's own reset is active. The verdicts \
-                 are for the properties as written, on a design held in reset: a HOLDS says \
-                 nothing about the design once it runs, and a cover that needs it to run is \
-                 unreachable. If the condition's polarity is a mistake, invert it in the \
-                 `disable iff` (or in the `default disable iff`) and run again."
+        detail: "The run pins each reset of the design at its inactive value, and a \
+                 `disable iff` over one of them is true exactly at that value. Every property \
+                 under it is disabled for the whole run: an assert HOLDS with nothing \
+                 examined and a cover is unreachable. If the condition's polarity is a \
+                 mistake, invert it in the `disable iff` (or in the `default disable iff`) \
+                 and run again. To check the property while the design is in reset, as \
+                 written, run with reset gating off (`--no-gate-reset`, API `gate_reset: \
+                 false`)."
             .into(),
-        items: held,
+        items: never,
         property: None,
     })
 }
@@ -882,38 +875,20 @@ pub(super) fn build_notes(
 
     // Reset gating (Info).
     if !d.gated_resets.is_empty() {
-        // mununu#1281 — a pin the `disable-iff-holds-reset` caveat names is at the reset's
-        // ACTIVE value; this note does not call it inactive beside that caveat.
-        let held = held_in_reset(&report.notes);
-        let (summary, detail) = if held.is_empty() {
-            (
-                format!("{} reset(s) pinned inactive.", d.gated_resets.len()),
-                "The `disable iff (!rst)` guards were dropped and the reset input pinned to \
-                 its inactive value, so the body is verified only while out of reset (the \
-                 standard formal reset discipline)."
-                    .to_string(),
-            )
-        } else {
-            (
-                format!(
-                    "{} reset(s) pinned, {} at the value that holds the design in reset.",
-                    d.gated_resets.len(),
-                    held.len()
-                ),
-                format!(
-                    "The `disable iff` guards were dropped and each reset input pinned to the \
-                     value at which its properties are enabled. For {} that is the value at \
-                     which the design's reset is active: the `disable-iff-holds-reset` caveat \
-                     of this report says what the verdicts are then worth.",
-                    held.join(", ")
-                ),
-            )
-        };
+        // mununu#1339 — the pins come from the design's reset structure, never from a
+        // `disable iff`; a disable stays in its formula.
         notes.push(VerificationNote {
             kind: "reset-gating".into(),
             level: NoteLevel::Info,
-            summary,
-            detail,
+            summary: format!("{} reset(s) pinned inactive.", d.gated_resets.len()),
+            detail: "Each reset input of the design (an input with a reset-like name that \
+                     drives a register's reset) is pinned to its inactive value, so the design \
+                     is verified while out of reset (the standard formal reset discipline). A \
+                     `disable iff` stays in its property as a guard at every cycle; where it \
+                     reads a pinned reset the formula shows that reset's value (`true` / \
+                     `false`). No signal is pinned because a `disable iff` names it. \
+                     `--no-gate-reset` (API `gate_reset: false`) leaves the resets free."
+                .into(),
             items: d.gated_resets.clone(),
             property: None,
         });
