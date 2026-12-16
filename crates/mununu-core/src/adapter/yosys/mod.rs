@@ -278,8 +278,14 @@ struct SvFlattenArtifacts {
     /// What the lift cache did for this lift (N0.2): `Off`, `Hit`, `Miss` or `Bypassed(why)`.
     cache: LiftCacheOutcome,
     /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells
-    /// ([`unobservable_cells_removed`]); `None` when the lift had none.
+    /// ([`lift_model_passes`]); `None` when the lift had none.
     dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
+    /// mununu#1338 — the lift's `dump t:$mem_v2`, the memories' shapes the range pass reads
+    /// (`memory_range::parse_memory_dump`); empty when the design has none. Cached with the
+    /// lift, since the pass runs on a cache hit too.
+    memory_dump: String,
+    /// mununu#1338 — what the range pass did to the memories ([`lift_model_passes`]).
+    memory_range: Option<crate::adapter::btor2::memory_range::MemoryRangeGuards>,
 }
 
 /// Run the flattened Yosys script and return the design's BTOR2 text plus the
@@ -420,7 +426,7 @@ fn run_sv_flatten_btor2_with(
         refuse_partial_writes_split_by_the_plugin(&partial_writes_split_by_the_plugin(
             &artifacts.hier_json,
         ))?;
-        unobservable_cells_removed(&mut artifacts);
+        lift_model_passes(&mut artifacts);
         return Ok(artifacts);
     }
     let mut artifacts = run_sv_flatten_btor2_concrete(content, yopts, opt_in)?;
@@ -449,7 +455,7 @@ fn run_sv_flatten_btor2_with(
             ),
         }
     }
-    unobservable_cells_removed(&mut artifacts);
+    lift_model_passes(&mut artifacts);
     Ok(artifacts)
 }
 
@@ -461,11 +467,49 @@ fn run_sv_flatten_btor2_with(
 /// tools made it, so the two variables of the pass (`MUNUNU_DEAD_CELL_RLIMIT`,
 /// `MUNUNU_DEAD_CELL_CAP`) are not part of its key. Exact: a removal needs the proof over all
 /// states, so no verdict moves ([`crate::adapter::btor2::dead_free_cells`]).
-fn unobservable_cells_removed(artifacts: &mut SvFlattenArtifacts) {
-    let (rewritten, tally) =
-        unobservable_cells_removed_from(&artifacts.btor2, "the flattened lift");
+fn lift_model_passes(artifacts: &mut SvFlattenArtifacts) {
+    let (rewritten, dead_free_cells, memory_range) = lift_model_passes_from(
+        &artifacts.btor2,
+        &artifacts.memory_dump,
+        "the flattened lift",
+    );
     artifacts.btor2 = rewritten;
-    artifacts.dead_free_cells = tally;
+    artifacts.dead_free_cells = dead_free_cells;
+    artifacts.memory_range = memory_range;
+}
+
+/// The passes over one lifted model, the one place every lift that writes a model runs them —
+/// the flattened lift, each per-instance lift, the top shell of the composition — in the one
+/// order: first the memory range pass (mununu#1338: an access past the end of an unpacked
+/// array is a dropped write or a free read, the read's free value a cell like the x reading's),
+/// then the unobservable-cell pass (mununu#1315), which sees that cell and removes it when
+/// nothing observes it. Returns the model and the two tallies.
+fn lift_model_passes_from(
+    btor2: &str,
+    memory_dump: &str,
+    lift: &str,
+) -> (
+    String,
+    Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
+    Option<crate::adapter::btor2::memory_range::MemoryRangeGuards>,
+) {
+    use crate::adapter::btor2::memory_range;
+    let memories = memory_range::parse_memory_dump(memory_dump);
+    let (guarded, memory_range) = memory_range::guard_accesses_past_the_end(btor2, &memories);
+    if let Some(g) = &memory_range {
+        tracing::info!(
+            target: "mununu::memory_range",
+            lift,
+            memories = g.memories,
+            guarded = g.guarded,
+            reads = g.reads,
+            writes = g.writes,
+            unmatched = g.unmatched.len(),
+            "memory range pass"
+        );
+    }
+    let (rewritten, dead_free_cells) = unobservable_cells_removed_from(&guarded, lift);
+    (rewritten, dead_free_cells, memory_range)
 }
 
 /// The pass over one BTOR2 text, traced; the one place every lift that writes a model runs it —
@@ -705,6 +749,8 @@ fn artifacts_from_cached(
         flat_netlist_json: hit.flat_netlist_json,
         cache: LiftCacheOutcome::Hit,
         dead_free_cells: None,
+        memory_dump: hit.memory_dump,
+        memory_range: None,
     })
 }
 
@@ -717,6 +763,7 @@ fn cached_lift_of(a: &SvFlattenArtifacts) -> CachedLift {
         staged_primary: a.staged_primary.clone(),
         frontend_used: frontend_tag(a.frontend_used).to_string(),
         backend_retry: a.backend_retry.clone(),
+        memory_dump: a.memory_dump.clone(),
     }
 }
 
@@ -1169,6 +1216,8 @@ fn run_sv_flatten_btor2_concrete(
     let (hier_json, flat_netlist_json, clock_domains) =
         scan_lifted_clocks(&plan.hier_json_path, &clock_json_path(&plan.btor_path))?;
     refuse_merged_clock_domains(&clock_domains, yopts, opt_in)?;
+    // mununu#1338 — after the snapshots: a lift with no snapshots is refused as such first.
+    let memory_dump = read_memory_dump(&plan.btor_path)?;
 
     Ok(SvFlattenArtifacts {
         btor2,
@@ -1185,6 +1234,8 @@ fn run_sv_flatten_btor2_concrete(
         flat_netlist_json,
         cache: LiftCacheOutcome::Off,
         dead_free_cells: None,
+        memory_dump,
+        memory_range: None,
     })
 }
 
@@ -2203,6 +2254,7 @@ impl SvFlattenArtifacts {
             flat_netlist_json: self.flat_netlist_json,
             lift_cache: self.cache,
             dead_free_cells: self.dead_free_cells,
+            memory_range: self.memory_range,
         }
     }
 }
@@ -2234,6 +2286,9 @@ pub struct SvLiftResult {
     /// undecided. `None` when the lift had no free cell. The `x-not-observable` note is built
     /// from it; the `x` count of the lift counts the cells that stayed.
     pub dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
+    /// mununu#1338 — what the memory range pass did (`None` when the design has no memory the
+    /// pass had to guard).
+    pub memory_range: Option<crate::adapter::btor2::memory_range::MemoryRangeGuards>,
 }
 
 /// One clock domain of a flattened design: a clock net and the edge its storage cells fire on.
@@ -3765,8 +3820,10 @@ fn translate_sv_per_module_impl(
         })?;
         // mununu#1326 — the same pass the flattened lift runs, on this instance's model, before
         // it is persisted or read.
-        let (btor, _tally) = unobservable_cells_removed_from(
+        let memory_dump = read_memory_dump(&btor_path)?;
+        let (btor, _dead, _memories) = lift_model_passes_from(
             &btor,
+            &memory_dump,
             &format!("the per-module lift of {instance_module}"),
         );
         staged.push((instance_module.clone(), btor));
@@ -4187,9 +4244,10 @@ fn build_per_instance_script(
         // explosion). Unlike `memory`/`memory -nomap`, it runs NO internal `opt_clean`,
         // so it does not drop dead registers (which would change memory-free lifts).
         // No-op when the design has no memories.
-        "{read}; hierarchy -check -top {instance_module}; flatten; proc; {DEAD_MUX_BRANCHES}; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
+        "{read}; hierarchy -check -top {instance_module}; flatten; proc; {DEAD_MUX_BRANCHES}; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; {}; write_btor {}",
         yosys_path_arg(&hier_json),
         clock_snapshot_passes(&clocks_json),
+        memory_dump_command(btor_out),
         yosys_path_arg(btor_out)
     )
 }
@@ -4231,9 +4289,10 @@ fn build_top_shell_script(
     // read back like an instance's.
     let (hier_json, clocks_json) = staged_snapshot_names(btor_out);
     format!(
-        "{read}; hierarchy -check -top {top}; proc; {DEAD_MUX_BRANCHES}; expose -evert -sep {SHELL_PORT_SEPARATOR} {top}; opt_clean; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
+        "{read}; hierarchy -check -top {top}; proc; {DEAD_MUX_BRANCHES}; expose -evert -sep {SHELL_PORT_SEPARATOR} {top}; opt_clean; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; {}; write_btor {}",
         yosys_path_arg(&hier_json),
         clock_snapshot_passes(&clocks_json),
+        memory_dump_command(btor_out),
         yosys_path_arg(btor_out)
     )
 }
@@ -4324,7 +4383,9 @@ fn lift_top_shell(
     // mununu#1326 — the same pass the flattened and the per-instance lifts run, on the top's own
     // model, before the reader takes it: a composition whose top holds a dead free cell would
     // have carried it as input combinations of the shell's bit-blasted model.
-    let (btor, _tally) = unobservable_cells_removed_from(&btor, &format!("the top shell of {top}"));
+    let memory_dump = read_memory_dump(&btor_path)?;
+    let (btor, _dead, _memories) =
+        lift_model_passes_from(&btor, &memory_dump, &format!("the top shell of {top}"));
     if btor2_has_constraint(&btor) {
         constrained.push(format!("`{TOP_SHELL_COMPONENT}` (a `constraint` line)"));
     }
@@ -6027,9 +6088,40 @@ fn build_script(
     );
     // How an `x` constant is read: [`READ_X_AS_FREE`] (mununu#1216).
     format!(
-        "{scan}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor {}",
+        "{scan}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; {}; write_btor {}",
+        memory_dump_command(btor_out),
         yosys_path_arg(btor_out)
     )
+}
+
+/// mununu#1338 — the memories' shapes, dumped beside the model for the range pass: `SIZE`,
+/// `OFFSET` and `ABITS` of every `$mem_v2`, which the BTOR2 does not carry (its array is over
+/// the index's full width). An empty file when the design has none.
+fn memory_dump_command(btor_out: &Path) -> String {
+    format!(
+        "tee -q -o {} dump t:$mem_v2",
+        yosys_path_arg(&memory_dump_path(btor_out))
+    )
+}
+
+/// Where [`memory_dump_command`] writes, next to the model.
+fn memory_dump_path(btor_out: &Path) -> PathBuf {
+    btor_out.with_extension("mems.txt")
+}
+
+/// The dump [`memory_dump_command`] wrote beside `btor_path`. Its absence after a yosys run
+/// that wrote the model is a mununu defect: the memories would go unguarded with nothing said.
+fn read_memory_dump(btor_path: &Path) -> Result<String, AdapterError> {
+    let path = memory_dump_path(btor_path);
+    std::fs::read_to_string(&path).map_err(|e| AdapterError {
+        kind: AdapterErrorKind::ParseError,
+        message: crate::adapter::owner::mununu_defect(&format!(
+            "adapter/yosys: yosys wrote the model but not the memory dump {} ({e}); without it \
+             an unpacked array's accesses past its end would be left as storage",
+            path.display()
+        )),
+        location: None,
+    })
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), AdapterError> {
@@ -6343,6 +6435,7 @@ mod tests {
             staged_primary: String::new(),
             frontend_used: lift_cache::frontend_tag(SvFrontend::Slang).to_string(),
             backend_retry: None,
+            memory_dump: String::new(),
         };
         let merged = YosysOptions {
             merge_clock_domains: true,
@@ -7795,6 +7888,7 @@ endmodule
             staged_primary: String::new(),
             frontend_used: lift_cache::frontend_tag(SvFrontend::Slang).to_string(),
             backend_retry: None,
+            memory_dump: String::new(),
         };
         let reported = YosysOptions {
             merge_clock_domains: true,
@@ -9706,7 +9800,7 @@ endmodule
                  =A:{MISSING_MODULE_ATTR}; cutpoint -blackbox; memory_collect; flatten; design \
                  -save mununu_pre_clocks; {KEEP_NAMED_NETS}; opt_clean; write_json clocks.json; \
                  design -load mununu_pre_clocks; async2sync; chformal -lower; dffunmap; \
-                 {READ_X_AS_FREE}; write_btor design.btor"
+                 {READ_X_AS_FREE}; tee -q -o design.mems.txt dump t:$mem_v2; write_btor design.btor"
             )
         );
         let scan = build_clock_scan_script(
@@ -9726,7 +9820,7 @@ endmodule
         assert_eq!(
             tail,
             format!(
-                "; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; write_btor design.btor"
+                "; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; tee -q -o design.mems.txt dump t:$mem_v2; write_btor design.btor"
             )
         );
 
@@ -9752,6 +9846,7 @@ endmodule
             per_module.ends_with(&format!(
                 "{module_snapshot}{}",
                 tail.replace("design.btor", "instance-0.btor2")
+                    .replace("design.mems.txt", "instance-0.mems.txt")
             )),
             "{per_module}"
         );
@@ -11322,6 +11417,122 @@ end
         }
     }
 
+    /// mununu#1338 — one unpacked array per row, written and read on an index that can name a
+    /// slot past the array (or not: the exact fit is the control): `(what, source, guarded,
+    /// reads, writes, free cells after both passes, cells the unobservable-cell pass removed)`,
+    /// the counts the same on both front ends. The lift's two reads of the array are `rd` and
+    /// `write_btor`'s read-modify-write of the word; the second is masked when the write is
+    /// whole, so its free value is dead and the pass removes it.
+    struct X1338Shape {
+        what: &'static str,
+        src: &'static str,
+        guarded: usize,
+        reads: usize,
+        writes: usize,
+        free: usize,
+        removed: usize,
+    }
+
+    fn x1338_shapes() -> Vec<X1338Shape> {
+        let design = |decl: &str, idx: &str| {
+            format!(
+                "module t(input logic clk, input {idx} idx, input logic we, input logic [7:0] wd, \
+                 output logic [7:0] rd);\n  logic [7:0] mem {decl};\n  always_ff @(posedge clk) \
+                 if (we) mem[idx] <= wd;\n  assign rd = mem[idx];\nendmodule\n"
+            )
+        };
+        let leak = |what: &'static str, decl: &str, idx: &str| X1338Shape {
+            what,
+            src: Box::leak(design(decl, idx).into_boxed_str()),
+            guarded: 1,
+            reads: 2,
+            writes: 1,
+            free: 1,
+            removed: 1,
+        };
+        vec![
+            leak("13 words on a 4-bit index", "[0:12]", "logic [3:0]"),
+            leak("13 words at 3 on a 4-bit index", "[3:15]", "logic [3:0]"),
+            leak("16 words on a 5-bit index", "[0:15]", "logic [4:0]"),
+            leak("13 words on an int index", "[0:12]", "int"),
+            X1338Shape {
+                guarded: 0,
+                reads: 0,
+                writes: 0,
+                free: 0,
+                removed: 0,
+                ..leak(
+                    "16 words on a 4-bit index (the exact fit)",
+                    "[0:15]",
+                    "logic [3:0]",
+                )
+            },
+        ]
+    }
+
+    /// mununu#1338 — the rows of the class on the real lift, both front ends: a memory whose
+    /// index can leave the array has its reads past the end free (one cell of the word's width
+    /// per read, the dead one removed) and its writes past the end dropped; the exact fit is
+    /// untouched and the tally says so. yosys gated → the tool-required tier.
+    #[test]
+    fn x1338_a_memory_access_past_the_array_is_a_free_read_and_a_dropped_write_on_every_frontend() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        for frontend in x1303_frontends() {
+            let label = frontend.lift_label();
+            for shape in x1338_shapes() {
+                let what = shape.what;
+                let yopts = YosysOptions {
+                    top: Some("t".to_string()),
+                    frontend,
+                    ..Default::default()
+                };
+                let lifted = sv_to_btor2_with_blackboxes(shape.src, &yopts)
+                    .unwrap_or_else(|e| panic!("{what} ({label}): {}", e.message));
+                let btor2 = &lifted.btor2;
+                let tally = lifted.memory_range.as_ref().unwrap_or_else(|| {
+                    panic!("{what} ({label}): the lift saw no memory:\n{btor2}")
+                });
+                assert_eq!(
+                    (tally.memories, tally.guarded, tally.reads, tally.writes),
+                    (1, shape.guarded, shape.reads, shape.writes),
+                    "{what} ({label}): (memories, guarded, reads, writes) is not as expected: \
+                     {tally:?}\n{btor2}"
+                );
+                assert!(
+                    tally.unmatched.is_empty(),
+                    "{what} ({label}): a memory the dump named is not in the model: {tally:?}"
+                );
+                let states = x_states(btor2);
+                assert_eq!(
+                    states.len(),
+                    shape.free,
+                    "{what} ({label}): {} free cell(s) stayed, not {}:\n{btor2}",
+                    states.len(),
+                    shape.free
+                );
+                assert!(
+                    states.iter().all(|(_, w)| *w == 8),
+                    "{what} ({label}): a free cell is not a word wide: {states:?}"
+                );
+                let removed = lifted.dead_free_cells.as_ref().map_or(0, |d| d.removed);
+                assert_eq!(
+                    removed, shape.removed,
+                    "{what} ({label}): the unobservable-cell pass removed {removed} cell(s), not {}:\n{btor2}",
+                    shape.removed
+                );
+                let guarded_lines = btor2.matches("mununu#1338").count();
+                assert_eq!(
+                    guarded_lines,
+                    shape.reads + shape.writes,
+                    "{what} ({label}): every guarded access is marked in the model:\n{btor2}"
+                );
+            }
+        }
+    }
+
     /// mununu#1326 — at the yosys level, after the reading: no `$shiftx` is left in any shape (a
     /// widening write placement is a plain `$shift` now, every other cell is read), and a
     /// same-width read whose `Y` drives a `$bwmux`'s `B` is read as `x` — one `$anyseq`, the same
@@ -12368,6 +12579,7 @@ endmodule
             flat_netlist_json: String::new(),
             lift_cache: LiftCacheOutcome::Off,
             dead_free_cells: None,
+            memory_range: None,
         };
         let yopts = YosysOptions::default();
         for reader in [LiftReader::Model, LiftReader::StateCells, LiftReader::Cegar] {

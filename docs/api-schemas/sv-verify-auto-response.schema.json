@@ -422,6 +422,72 @@
       ],
       "type": "object"
     },
+    "MemoryRangeGuardsView": {
+      "description": "mununu#1338 — the tally of the memory range pass (`diagnostics.memory_range`): the unpacked arrays whose index can name a slot past the array, the reads past the end that are now a free value and the writes past the end that are now dropped.",
+      "properties": {
+        "exact": {
+          "description": "Memories whose index cannot leave the array: untouched.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "free_bits": {
+          "description": "Bits of the free values the guarded reads introduced.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "guarded": {
+          "description": "Memories whose index can leave the array: their ports were guarded.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "guarded_names": {
+          "default": [],
+          "description": "The guarded memories by name.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "memories": {
+          "description": "Memories the lift described.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "reads": {
+          "description": "Reads past the end that are now a free value (each counted among the `x` constants).",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unmatched": {
+          "default": [],
+          "description": "Memories the lift described that the model has no array for, left as they are.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "writes": {
+          "description": "Writes past the end that are now dropped.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "exact",
+        "free_bits",
+        "guarded",
+        "memories",
+        "reads",
+        "writes"
+      ],
+      "type": "object"
+    },
     "ModelDiagnosticsView": {
       "description": "Model-level lift diagnostics (mirrors [`crate::adapter::slang::verify_auto::ModelDiagnostics`]).",
       "properties": {
@@ -501,6 +567,17 @@
             "string",
             "null"
           ]
+        },
+        "memory_range": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MemoryRangeGuardsView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "mununu#1338 — what the memory range pass did to the lift's unpacked arrays; absent when the design has no memory."
         },
         "merged_clock_domains": {
           "description": "The clock domains `merge_clock_domains` lifted onto one clock, each `\"<net> (<edge>, <n> cells)\"`, a derived clock suffixed `\", derived: driven by \\`<cell>\\`\"`; empty for a design on one root clock. Non-empty means the model ticks every one of them on every step; what a verdict is then worth depends on what was merged and is in the `clock-domains-merged` note (for some shapes neither verdict transfers). mununu#1148, mununu#1180 — a domain whose root the model ticks every step without a driver it can read ends with \", rooted at black box `<cell>`\", \", rooted at a cut net (…)\", \", on a port of black box `<cell>`, which may drive it\", \", undriven\", \", tied to constant <value>: never ticks; clocks `<register>`\" (its net is the constant, `1'b0`) or \", driven by more than one cell: `<cell>`, `<cell>`\"; a derived one with \", derived: driven by `<cell>`\".",
