@@ -337,8 +337,7 @@ fn verify_auto_dispatch(
     }
 
     // Single-engine path (a user-picked `--engine`): the direct `verify_auto_impl(None)` form —
-    // it checks A.6 (exact + no-reset-gating rejection) at the top, BEFORE any lift, then builds
-    // the model inline and runs the one engine. No cost rationale — the predicted engine is
+    // it builds the model inline and runs the one engine. No cost rationale — the predicted engine is
     // trivially the one the user selected. (Only the portfolio uses the plan/execute pipeline.)
     let mut report = verify_auto_impl(sources, yosys_opts, opts, None)?;
     finish_assumptions(&mut report);

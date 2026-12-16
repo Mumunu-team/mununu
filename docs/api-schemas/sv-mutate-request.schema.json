@@ -124,7 +124,7 @@
     },
     "gate_reset": {
       "default": null,
-      "description": "Reset-gating (pin the reset inactive + inject the post-reset init). Default `true`.",
+      "description": "Deprecated, no effect: a run holds only the resets it declares in `resets`, so there is nothing to switch off. `false` together with a non-empty `resets` is an error.",
       "type": [
         "boolean",
         "null"
@@ -169,7 +169,7 @@
     },
     "resets": {
       "default": [],
-      "description": "The design's resets, declared: each entry `\"signal=low\"` or `\"signal=high\"`, the level at which the reset is active (`\"rst_ni=low\"`). The run starts from the state they leave and holds them inactive; nothing else is taken for a reset. Default empty: the resets are inferred from the design and the report's `resets-inferred` note lists them. An entry that names no input of the design is an error.",
+      "description": "The design's resets, declared: each entry `\"signal=low\"` or `\"signal=high\"`, the level at which the reset is active (`\"rst_ni=low\"`). The run starts from the state they leave and holds them inactive; nothing else is taken for a reset. Default empty: nothing is held and nothing is inferred — every input is free, a reset among them. An entry that names no input of the design is an error.",
       "items": {
         "type": "string"
       },

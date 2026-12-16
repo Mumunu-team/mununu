@@ -2062,7 +2062,7 @@ enumerates it only up to **16**; past that the property abstains with
 `reproducible`; no budget is named because none applies. **Nothing was decided and then withheld** — the start set was never read.
 
 The remedy is the same: establish the value in the RTL — `detail` names the registers; give them a
-reset value and keep reset-gating on (the reset's values are injected as `init`). `--pin` ties a
+reset value and declare that reset with `--reset` (its values are injected as `init`). `--pin` ties a
 primary input, not a register, and `sv verify-auto` cannot take an initial value today — a mununu
 limitation.
 
@@ -2632,11 +2632,13 @@ cycle, whatever its condition, and it selects no reset. The reset follows the pr
 established formal tools: **the user declares it** — `--reset rst_ni=low` (repeatable; API
 `resets: ["rst_ni=low"]`), the level being the one at which the reset is active — and the run
 starts from the state the declared resets leave and holds exactly those inactive. With no
-declaration the run infers the resets from the design (an input with a reset-like name that
-resets a register, one of whose two branches is a constant), holds every one of them, and says
-so in a **`resets-inferred`** scope caveat that lists them and names the declaration. Declare the
-reset when the design has several reset-like inputs and only some are to be held, when its name
-is not reset-like, or when a register's reset value cannot be told from its other value. When a
+declaration **nothing is inferred**, as in those tools: no input is held, whatever it is called,
+so the reset is a free input like any other, and a register the design does not initialise starts
+at any value (the `free-start-values` note lists them and names `--reset`). A property can then
+be VIOLATED from a start state the design never has, or through a reset fired in mid-run; that
+is the answer for the design with no reset set up, and declaring the reset is the set-up. The
+older `--no-gate-reset` (API `gate_reset: false`) has nothing left to switch off: it is accepted
+with no effect, and refused together with `--reset`. When a
 disable is true at the held values (a wrong-polarity condition such as `disable iff (rst_ni)` on
 an active-low reset, alone or inside a compound) it is true at every cycle of the run: the
 property is never checked, and the report carries a **`disable-iff-never-enabled`** soundness
@@ -3035,7 +3037,7 @@ named-signal + structural-cone resolution, never a source line):
   Universal; flips any property that depends on the register progressing.
 - **`drop-reset:<reg>`** — remove a register's reset arm (rewrite its reset mux
   `ite(rst, RESET, d)` to the data branch `d`). Flips a reset-dependent property;
-  needs the reset **free** (`--no-gate-reset`) to have effect.
+  needs the reset **free** (no `--reset` for it) to have effect.
 - **`off-by-one:<reg>[@<const_nid>][:±1]`** — perturb by ±1 the constant a register
   is compared against (`cnt < 8` → `cnt < 9`); the classic boundary fault. The bound
   is found by walking the comparison cone in the register's fanout; when the register

@@ -75,9 +75,9 @@ use super::verify_auto_text::{
     dropped_immediate_notes, escalation_stopped_note, exact_abandoned_note, exact_skip_rescue_note,
     fair_cycle_rescue_note, isolated_engine_died_note, isolated_engine_stopped_note,
     liveness_rescue_note, reachability_rescue_note, recoverability_bot_reason_note,
-    recoverability_rescue_note, rescue_note, resets_inferred_note, strong_reading_notes,
-    trap_certificate_search_note, trap_certificate_withheld_note, two_state_fold_notes,
-    unseedable_skip_reason, witness_miss_note,
+    recoverability_rescue_note, rescue_note, strong_reading_notes, trap_certificate_search_note,
+    trap_certificate_withheld_note, two_state_fold_notes, unseedable_skip_reason,
+    witness_miss_note,
 };
 pub(crate) use super::verify_auto_text::{
     clock_root_notes, lift_clock_notes, merged_clock_domains_note, row_not_run_reason,
@@ -555,10 +555,10 @@ pub struct ModelDiagnostics {
     /// provide the missing module source(s).
     pub blackboxed_modules: Vec<String>,
     /// Reset inputs that were pinned at the model level, as `"<signal>=<value>"`,
-    /// each at the value at which the design's reset is inactive. The pins come from
-    /// the design's reset structure, never from a `disable iff` (mununu#1339), and a
-    /// `disable iff` stays in its formula. Empty when reset-gating is off or the
-    /// design shows no reset.
+    /// each at the value at which the reset is inactive. They are the resets the run
+    /// declared (`--reset`, API `resets`) and no others: nothing is inferred from the
+    /// design and nothing from a `disable iff` (mununu#1339), which stays in its
+    /// formula. Empty when no reset was declared.
     pub gated_resets: Vec<String>,
     /// Flop-primitive modules that were cut (instantiated with no body) and for
     /// which verify-auto auto-injected a behavioral stub so the register
@@ -672,13 +672,9 @@ pub enum NoteLevel {
 }
 
 /// mununu#1281 / mununu#1339 — the `kind` of the note for a `disable iff` that is true at every
-/// cycle of the run (its condition reads a pinned reset at the pinned value): its `items` are
-/// those pins (`name=value`).
+/// cycle of the run (its condition reads a declared reset at the value it is held at): its
+/// `items` are those conditions.
 pub const DISABLE_IFF_NEVER_ENABLED: &str = "disable-iff-never-enabled";
-
-/// mununu#1339 — the `kind` of the note of a run that declared no reset and inferred the ones
-/// it pinned from the design's structure: its `items` are those pins (`name=value`).
-pub const RESETS_INFERRED: &str = "resets-inferred";
 
 /// A human-facing note explaining one abstraction / scoping decision the
 /// verify-auto pipeline made, so a verdict's SCOPE and CAVEATS are explicit
@@ -1415,9 +1411,32 @@ fn must_edge_inference_label(mode: MustEdgeInference) -> &'static str {
     }
 }
 
+/// The reset declarations of a request, as `(signal, inactive value)`: the one reader of
+/// `--reset` / `--no-gate-reset` and of the API's `resets` / `gate_reset`, for `sv verify-auto`
+/// and `sv mutate`. `gating_off` is the older switch (`--no-gate-reset`, `gate_reset: false`)
+/// that left the inferred resets free: nothing is inferred any more (mununu#1339), so alone it
+/// changes nothing, and with a declaration it contradicts it.
+pub fn parse_reset_declarations(
+    entries: &[String],
+    gating_off: bool,
+) -> Result<Vec<(String, u64)>, String> {
+    if gating_off && !entries.is_empty() {
+        return Err(
+            "`--reset` (API `resets`) declares the resets to hold inactive and \
+             `--no-gate-reset` (API `gate_reset: false`) asks for none to be held: the two \
+             contradict each other. Drop `--no-gate-reset`; it is no longer needed, a run \
+             holds only the resets it declares."
+                .to_string(),
+        );
+    }
+    entries
+        .iter()
+        .map(|entry| parse_reset_declaration(entry))
+        .collect()
+}
+
 /// A reset declaration, `SIGNAL=low` or `SIGNAL=high` (the level at which the reset is
-/// ACTIVE; `0` / `1` are accepted for the two), as `(signal, inactive value)`. The one
-/// parser of `--reset` and of the API's `resets`.
+/// ACTIVE), as `(signal, inactive value)`.
 pub fn parse_reset_declaration(entry: &str) -> Result<(String, u64), String> {
     let malformed = || {
         format!(
@@ -1431,8 +1450,8 @@ pub fn parse_reset_declaration(entry: &str) -> Result<(String, u64), String> {
         return Err(malformed());
     }
     let inactive = match level.trim().to_ascii_lowercase().as_str() {
-        "low" | "0" => 1,
-        "high" | "1" => 0,
+        "low" => 1,
+        "high" => 0,
         _ => return Err(malformed()),
     };
     Ok((signal.to_string(), inactive))
@@ -1464,7 +1483,7 @@ fn declared_reset_pins(
             format!("inputs: {}", inputs.join(", "))
         };
         return Err(format!(
-            "--reset: {} is not an input of the design ({shown}). A reset is declared by the \
+            "`--reset` (API `resets`): {} is not an input of the design ({shown}). A reset is declared by the \
              name of the top-level input that carries it.",
             unknown
                 .iter()
@@ -1478,7 +1497,8 @@ fn declared_reset_pins(
         match pins.iter().find(|(n, _)| n == name) {
             Some((_, other)) if other != inactive => {
                 return Err(format!(
-                    "--reset: `{name}` is declared active-low and active-high; keep one."
+                    "`--reset` (API `resets`): `{name}` is declared active-low and active-high; \
+                     keep one."
                 ));
             }
             Some(_) => {}
@@ -2152,7 +2172,7 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
         }
     };
     let reset = if report.diagnostics.gated_resets.is_empty() {
-        "no reset was found or pinned".to_string()
+        "no reset was declared (`--reset SIGNAL=low|high`, API `resets`)".to_string()
     } else {
         format!(
             "the reset pinned inactive ({}) does not give them a value",
@@ -2880,18 +2900,14 @@ pub struct VerifyAutoOptions {
     /// (CLI `--must-edge-inference off`, API `"off"`), is honoured as given. See
     /// [`effective_must_edge_inference`].
     pub must_edge_auto: bool,
-    /// When `true` (default), the design's resets are held inactive for the whole run and
-    /// the start state is the one the reset leaves (`inject_reset_init`): the declared ones
-    /// ([`Self::resets`]) when there are any, otherwise the ones the lifted design shows.
-    /// A `disable iff` is never dropped and never selects a reset (mununu#1339). Set `false`
-    /// to leave every reset free.
-    pub gate_reset: bool,
     /// The resets the user declares, as `(input, inactive value)`: `--reset rst_ni=low` is
     /// `("rst_ni", 1)`. The established setup of formal tools: the user names the reset, the
-    /// tool takes the start state from it and holds it inactive during the proof. When this
-    /// is non-empty exactly these inputs are pinned and nothing is inferred; a name that is
-    /// no primary input of the design is an error. Empty (default): the resets are inferred
-    /// from the design's structure and the report says so (`resets-inferred`).
+    /// tool takes the start state from it (`inject_reset_init`) and holds it inactive during
+    /// the proof. Exactly these inputs are held; a name that is no primary input of the
+    /// design is an error. Empty (default): nothing is held and nothing is inferred — every
+    /// input is free, a reset among them, and a register the design does not initialise
+    /// starts at any value. A `disable iff` is never dropped and never selects a reset
+    /// (mununu#1339).
     pub resets: Vec<(String, u64)>,
     /// When `true` (default), if the first lift cuts a known flop primitive
     /// (instantiated with no body — e.g. OpenTitan's `prim_sparse_fsm_flop`),
@@ -3151,7 +3167,6 @@ impl Default for VerifyAutoOptions {
             max_iterations: 16,
             must_edge_inference: MustEdgeInference::Off,
             must_edge_auto: true,
-            gate_reset: true,
             resets: Vec::new(),
             auto_stub_flops: true,
             config_values: std::collections::HashMap::new(),
@@ -5897,8 +5912,8 @@ pub(crate) fn prepare_model(
         return Ok(Prepared::Empty(Box::new(report)));
     }
 
-    // Reset inputs to pin inactive (reset-gating), read from the lifted design below. Empty
-    // when gating is off or the design shows no reset.
+    // Reset inputs to pin inactive (reset-gating): the declared ones, checked against the
+    // lifted design below. Empty when no reset was declared.
     let mut reset_pins: Vec<(String, u64)> = Vec::new();
 
     // 2. SV → flattened BTOR2 (yosys), + auto-stub re-lift. Surfaces black-boxed modules + stubs.
@@ -5934,59 +5949,43 @@ pub(crate) fn prepare_model(
     report.diagnostics.frontend = Some(frontend_used.lift_label().to_string());
     report.diagnostics.lift_retry = backend_retry;
 
-    // mununu#1339 — reset-gating pins what the DESIGN shows to be a reset (a reset-like name
-    // on a register's reset mux, `fsm_scan::detect_resets`), and nothing because a `disable
-    // iff` names it: a single-signal disable used to be dropped from its formula and its signal
-    // pinned for the whole run, which for a signal that is no reset (`flush_i`) removed every
-    // run on which it rises. The disable now stays a guard in every formula.
-    // SOUNDNESS: the pin itself is the reset discipline the `reset-gating` note states (the
-    // design is verified out of reset); a formula that reads a pinned reset gets the pinned
-    // value in its place, which is exact on the pinned model. Tests:
+    // mununu#1339 — the resets of a run are the ones the user DECLARES (`--reset`, API
+    // `resets`), as the established formal tools take them: the declared inputs are held
+    // inactive and the start state is the one they leave. Nothing is inferred — not from a
+    // reset-like name on a register's mux, and not because a `disable iff` names a signal: a
+    // single-signal disable used to be dropped from its formula and its signal pinned for the
+    // whole run, which for a signal that is no reset (`flush_i`) removed every run on which
+    // it rises. With no declaration every input is free, the reset among them, and a register
+    // the design gives no `init` starts at any value (mununu#1283). The disable stays a guard
+    // in every formula.
+    // SOUNDNESS: holding a declared reset inactive is the discipline the `reset-gating` note
+    // states (the design is verified out of reset — an under-approximation of the runs, said
+    // as a scope); a formula that reads a held reset gets the held value in its place, which
+    // is exact on that model. With no declaration nothing is removed. Tests:
     // `x1339_a_formula_reads_a_pinned_reset_at_its_value`,
-    // `e2e_x1339_a_disable_over_a_signal_that_is_no_reset_is_a_guard_and_not_a_pin`.
-    if !opts.gate_reset && !opts.resets.is_empty() {
-        return Err(AdapterError {
-            kind: AdapterErrorKind::UnsupportedConstruct,
-            location: None,
-            message: "`--reset` declares the resets to hold inactive and `--no-gate-reset` \
-                      leaves every reset free: the two contradict each other. Drop one."
-                .into(),
-        });
-    }
-    if opts.gate_reset
+    // `e2e_x1339_a_disable_over_a_signal_that_is_no_reset_is_a_guard_and_not_a_pin`,
+    // `e2e_x1339_the_declared_resets_and_no_others_are_held_inactive`.
+    if !opts.resets.is_empty()
         && let Ok(file) = crate::adapter::btor2::parser::parse(&btor2)
     {
         let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
         let is_input = |name: &str| {
             crate::adapter::btor2::pin::input_behind(&file, name).as_deref() == Some(name)
         };
-        if opts.resets.is_empty() {
-            // No declaration: the resets are read off the design, and the report says that
-            // they were inferred and how to declare them.
-            reset_pins = crate::adapter::fsm_scan::detect_resets(&file, &symbols);
-            let inferred: Vec<(String, u64)> = reset_pins
-                .iter()
-                .filter(|(name, _)| is_input(name))
-                .cloned()
-                .collect();
-            report.notes.extend(resets_inferred_note(&inferred));
-        } else {
-            let mut inputs: Vec<&str> = symbols
-                .values()
-                .map(String::as_str)
-                .filter(|name| is_input(name))
-                .collect();
-            inputs.sort_unstable();
-            inputs.dedup();
-            reset_pins =
-                declared_reset_pins(&opts.resets, is_input, &inputs).map_err(|message| {
-                    AdapterError {
-                        kind: AdapterErrorKind::UnsupportedConstruct,
-                        location: None,
-                        message,
-                    }
-                })?;
-        }
+        let mut inputs: Vec<&str> = symbols
+            .values()
+            .map(String::as_str)
+            .filter(|name| is_input(name))
+            .collect();
+        inputs.sort_unstable();
+        inputs.dedup();
+        reset_pins = declared_reset_pins(&opts.resets, is_input, &inputs).map_err(|message| {
+            AdapterError {
+                kind: AdapterErrorKind::UnsupportedConstruct,
+                location: None,
+                message,
+            }
+        })?;
         let read: Vec<&str> = extraction
             .translated
             .iter()
@@ -6994,37 +6993,6 @@ pub(crate) fn verify_auto_impl(
     };
     use crate::mu_calculus::Environment;
     use crate::mu_calculus::parser as mu_parser;
-
-    // A.6 (soundness-ledger, 2026-07-05) — reject `--engine exact-symbolic` with
-    // `--no-gate-reset`. The exact full-state engine is built for the reset-GATED
-    // regime: the reset input is pinned inactive and the initial state is the
-    // modeled reset state (`init` = the post-reset value injected by
-    // `inject_reset_init`, or 0). With reset-gating OFF, that injection is a no-op
-    // (no `init` line), so the engine starts from the power-on default 0 — an
-    // illegal sparse encoding the real design never occupies — and it does not
-    // explore the async reset (a runtime `state_q_next = rst_ni ? FSM : ResetValue`
-    // next-mux) as a firing transition. The result is a *spurious VIOLATED*
-    // (idle unreachable) presented with the exact engine's 2-valued *definite*
-    // authority — a confident wrong answer. Modeling a freed reset soundly needs a
-    // universal (havoc) initial state + reset-as-transition semantics the exact
-    // engine does not have; until then reject the combination rather than emit an
-    // unsound verdict. Free-reset reachability is available on the cube engine
-    // (drop `--engine exact-symbolic`), whose over-approximating may-relation
-    // soundly includes the reset edge.
-    if opts.exact_symbolic && !opts.gate_reset {
-        return Err(AdapterError {
-            kind: AdapterErrorKind::UnsupportedConstruct,
-            message: "adapter/slang/verify_auto: `--engine exact-symbolic` is not sound with \
-                      `--no-gate-reset`. The exact engine models the post-reset state space (reset \
-                      pinned inactive, init = the modeled reset state); with reset-gating off it \
-                      starts from the illegal power-on default 0 and does not fire the freed async \
-                      reset as a transition, yielding a spurious (but definite-looking) VIOLATED. \
-                      For free-reset reachability, use the cube engine (drop `--engine \
-                      exact-symbolic`); to use the exact engine, keep reset-gating on."
-                .to_string(),
-            location: None,
-        });
-    }
 
     // The operator-INDEPENDENT prepared model (P-3b common-IR hub): the fully-prepared BTOR2 (slang
     // extract + yosys lift + reset/init/shadow/config-pin) + the properties + diagnostics. Built
@@ -8199,8 +8167,8 @@ pub(crate) fn verify_auto_impl(
     // Lever (b) — exact-symbolic rescue for cube-SKIPPED properties. The predicate cube
     // cannot seed an ATOM-LESS modal formula (no-deadlock `nu X.(<> true && [] X)`, a pure
     // `<>`/`[]` obligation) and reports it Skipped; the full-state exact engine needs no
-    // seeding and decides it. Only fires on a cube run under reset-gating (the exact main
-    // path already ran exact; A.6 requires reset gating). Sound: exact is the differential
+    // seeding and decides it. Only fires on a cube run (the exact main path already ran
+    // exact). Sound: exact is the differential
     // oracle — a Skipped property is upgraded only on a DEFINITE Holds/Violated.
     let mut exact_skip_notes = rescue_skipped_via_exact(&mut report, &btor2, opts);
     // P2.2a — an actionable diagnostic for what remains Skipped (a note, never a verdict change).
@@ -8814,10 +8782,9 @@ pub(crate) fn escalate_bottom_with_slice(
                     // wishbone `ack`/`err` whose cone excludes the datapath), exact+COI
                     // decides the νμ recoverability the cube + smt-hyper-must *abstains*
                     // on — `verify_recoverability` runs exact and falls to the scalable
-                    // cube path only on an over-cap `Err`. Gated on `reset_pinned`: the
-                    // exact engine is sound only under reset-gating (A.6); with a free
-                    // reset use the cube path, whose over-approximating may-relation
-                    // soundly includes the reset edge.
+                    // cube path only on an over-cap `Err`. Gated on `reset_pinned` (a
+                    // declared reset is held): with a free reset the cube path runs, as
+                    // it did before resets were declared (not re-measured for this verb).
                     // mununu#656 follow-up — the exact-first pass runs on the REQUEST's exact
                     // options: `--no-input-state` reaches the rescue too, so the differential
                     // switch switches the whole run, not just the main pass.
@@ -9370,10 +9337,12 @@ fn classify_bottom_reason(prop: &PropertyVerdict, stateless_model: bool) -> Bott
 /// path). This pass gives every still-`Skipped` property one exact attempt and upgrades
 /// it in place on a DEFINITE verdict.
 ///
-/// SOUNDNESS. Runs only under reset-gating (`opts.gate_reset`) — the exact engine's A.6
-/// precondition (with reset freed it is unsound; see [`verify_auto`]). Gated to the cube
-/// path (`!opts.exact_symbolic`); the exact main path already ran exact, so there is
-/// nothing new to rescue there. The exact engine is the differential ORACLE (the 56
+/// SOUNDNESS. Gated to the cube path (`!opts.exact_symbolic`); the exact main path already
+/// ran exact, so there is nothing new to rescue there. A reset the user did not declare is
+/// a free input the exact engine reads like any other, from a start state that is free
+/// where the design gives no `init` (mununu#1283) — the same model the cube engines read
+/// (`e2e_x1339_an_undeclared_reset_is_a_free_input_on_every_engine`).
+/// The exact engine is the differential ORACLE (the 56
 /// `symbolic_bitblast` parity tests), so a definite `Holds`/`Violated` it returns transfers
 /// to the RTL exactly as the main exact branch's does — a Skipped property gaining a
 /// definite verdict is pure precision, never a contradiction. An over-cap / intractable
@@ -9391,9 +9360,8 @@ pub(crate) fn rescue_skipped_via_exact(
     use crate::mu_calculus::parser as mu_parser;
 
     let mut notes = Vec::new();
-    // A.6: the exact engine is sound only under reset-gating. `opts.exact_symbolic`
-    // means the exact main path already ran — nothing to rescue on a cube run here.
-    if !opts.gate_reset || opts.exact_symbolic {
+    // `opts.exact_symbolic` means the exact main path already ran — nothing to rescue here.
+    if opts.exact_symbolic {
         return notes;
     }
     // Plan P3 — the skip rescue is a ⊥ re-plan pass: the ladder with the cap ladder on (a
@@ -11348,7 +11316,7 @@ mod tests {
     // definite verdict by the full-state exact engine. The 2-bit counter increments every
     // cycle (0→1→2→3→0), so every state has a successor ⇒ `nu X.(<> true && [] X)` HOLDS.
     // The cube has no atom to seed (pure modal) so it reports Skipped; the exact rescue
-    // upgrades it. Gated on reset-gating (`opts.gate_reset`, the exact engine's A.6 precond).
+    // upgrades it.
     #[test]
     /// mununu#504 — THE gate hazard, pinned.
     ///
@@ -11513,7 +11481,6 @@ mod tests {
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
-            gate_reset: true,
             exact_symbolic: false,
             ..Default::default()
         };
@@ -11536,9 +11503,6 @@ mod tests {
         );
     }
 
-    // A.6 soundness gate — with reset-gating OFF the exact engine is unsound (it starts from
-    // the illegal power-on default and does not fire the freed reset), so the rescue must NOT
-    // touch the property: it stays Skipped, no note.
     /// mununu#808 follow-up — a VIOLATED liveness row the exact rescue decides without a lasso
     /// (the extraction failed after the verdict) carries a `witness-unavailable` note naming the
     /// `exact-witness` stage and the reason; with the extraction working the lasso ships and no
@@ -11569,7 +11533,6 @@ mod tests {
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
-            gate_reset: true,
             exact_symbolic: false,
             ..Default::default()
         };
@@ -11617,44 +11580,6 @@ mod tests {
                 .contains("injected: the witness extraction failed"),
             "{}",
             note.detail
-        );
-    }
-
-    #[test]
-    fn rescue_skipped_via_exact_respects_reset_gate() {
-        const COUNTER: &str = "1 sort bitvec 2\n2 sort bitvec 1\n3 zero 1\n4 one 1\n\
-                               5 state 1 cnt\n6 init 1 5 3\n7 add 1 5 4\n8 next 1 5 7\n";
-        let mut report = AutoVerifyReport {
-            properties: vec![PropertyVerdict {
-                name: "no_deadlock".to_string(),
-                label: None,
-                kind: crate::adapter::slang::translate::SvaKind::Assert,
-                formula: "nu X.(<> true && [] X)".to_string(),
-                outcome: VerifyOutcome::Skipped {
-                    reason: "no atoms".to_string(),
-                },
-                seeded_predicates: Vec::new(),
-                counterexample: None,
-                bottom_reason: None,
-                decided_by: None,
-                vacuity: None,
-                portfolio: None,
-            }],
-            ..Default::default()
-        };
-        let opts = VerifyAutoOptions {
-            gate_reset: false,
-            ..Default::default()
-        };
-        let notes = rescue_skipped_via_exact(&mut report, COUNTER, &opts);
-        assert!(
-            matches!(report.properties[0].outcome, VerifyOutcome::Skipped { .. }),
-            "with reset-gating off (A.6) the exact rescue must not fire, got {:?}",
-            report.properties[0].outcome
-        );
-        assert!(
-            notes.is_empty(),
-            "no rescue note when the A.6 gate blocks the exact engine"
         );
     }
 
@@ -14141,7 +14066,7 @@ mod tests {
     }
 
     /// mununu#1283 — a design with NO reset has its init-less registers free too, and the note
-    /// says no reset was found. Before, such a register was started at 0 with nothing said.
+    /// says no reset was declared. Before, such a register was started at 0 with nothing said.
     #[test]
     fn x1283_the_free_start_note_says_when_no_reset_was_found() {
         const NO_INIT: &str =
@@ -14158,7 +14083,7 @@ mod tests {
             .find(|n| n.kind == "free-start-values")
             .expect("the free register is reported with or without a reset");
         assert!(
-            model.summary.contains("no reset was found or pinned"),
+            model.summary.contains("no reset was declared"),
             "{}",
             model.summary
         );
@@ -14243,7 +14168,7 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("sidecar"), "{line}");
-        assert!(line.contains("`--no-gate-reset`"), "{line}");
+        assert!(line.contains("`--reset SIGNAL=low|high`"), "{line}");
 
         let many: Vec<String> = (0..30).map(|i| format!("r{i:02}_q")).collect();
         let listed = named_registers(&many);
@@ -15777,34 +15702,6 @@ module uart_tx(); endmodule"#;
         let note = annotation_note(&scan).expect("note present");
         assert_eq!(note.kind, "annotation-properties");
         assert!(matches!(note.level, NoteLevel::ScopeCaveat));
-    }
-
-    /// `@mununu_assume` bodies are recorded for provenance (not verified as a
-    /// guarantee); a source with no `@mununu` property annotations yields no note.
-    #[test]
-    fn a6_exact_symbolic_with_free_reset_is_rejected() {
-        // A.6 (2026-07-05) — `--engine exact-symbolic` + `--no-gate-reset` is an
-        // unsound combination and MUST be rejected before any elaboration. The
-        // reject fires right after the sources check, so it needs no slang (this
-        // is a non-ignored unit test): the exact engine models the post-reset
-        // state space and would emit a definite-looking but spurious VIOLATED on a
-        // freed reset.
-        let err = verify_auto(
-            &src("module m(); endmodule"),
-            &YosysOptions::default(),
-            &VerifyAutoOptions {
-                exact_symbolic: true,
-                gate_reset: false,
-                ..Default::default()
-            },
-        )
-        .expect_err("exact-symbolic + no-gate-reset must be rejected");
-        assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
-        assert!(
-            err.message.contains("`--no-gate-reset`") && err.message.contains("exact-symbolic"),
-            "A.6 reject must name the unsound combination; got: {}",
-            err.message
-        );
     }
 
     #[test]
@@ -18977,8 +18874,8 @@ module uart_tx(); endmodule"#;
     /// condition of the issue (`rst_ni`: true at every cycle of a run out of reset, so `!q_o`
     /// HOLDS with nothing examined, the cover of `q_o` is unreachable, and the report says the
     /// properties are never enabled) and for the right one (`!rst_ni`: the flop toggles, `!q_o`
-    /// is VIOLATED and the cover reached). The reset is pinned inactive from the design's
-    /// structure in all four runs, never from the disable (mununu#1339). On the parent of
+    /// is VIOLATED and the cover reached). The reset is the declared one (`rst_ni`, active low)
+    /// in all four runs, never taken from the disable (mununu#1339). On the parent of
     /// mununu#1281 the default form of the wrong-polarity checker gave VIOLATED and a reached
     /// cover: the default was never read.
     #[test]
@@ -19016,8 +18913,11 @@ module uart_tx(); endmodule"#;
                 top: Some("t".to_string()),
                 ..Default::default()
             };
-            let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-                .expect("verify_auto runs");
+            let opts = VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
+                ..Default::default()
+            };
+            let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
             for p in &report.properties {
                 eprintln!(
                     "  `{condition}` default={default_form} {:?}: {:?}",
@@ -19062,13 +18962,6 @@ module uart_tx(); endmodule"#;
                 if let Some(caveat) = caveat {
                     assert_eq!(caveat.items, vec![condition.to_string()], "{at}");
                 }
-                // No reset was declared: the report says which input it took for one.
-                let inferred = report
-                    .notes
-                    .iter()
-                    .find(|n| n.kind == RESETS_INFERRED)
-                    .unwrap_or_else(|| panic!("{at}: {:?}", report.notes));
-                assert_eq!(inferred.items, vec![pinned.to_string()], "{at}");
                 // The notes that say a verdict transfers to the RTL defer to the caveat.
                 let summary = report
                     .notes
@@ -19089,8 +18982,8 @@ module uart_tx(); endmodule"#;
     /// every cycle, not a pin. `seen_q` is set by a flush and never cleared; `!seen_q` is false
     /// exactly after a flush, at a cycle at which `flush_i` is 0 again. With the single-signal
     /// disable the row was HOLDS: `flush_i` was pinned to 0 for the whole run, so no flush ever
-    /// happened. It is VIOLATED, as with the disable written into the property and as with
-    /// reset gating off, and nothing is pinned.
+    /// happened. It is VIOLATED, as with the disable written into the property, and nothing
+    /// is pinned.
     #[test]
     #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
     fn e2e_x1339_a_disable_over_a_signal_that_is_no_reset_is_a_guard_and_not_a_pin() {
@@ -19108,19 +19001,11 @@ module uart_tx(); endmodule"#;
             top: Some("flush_seen".to_string()),
             ..Default::default()
         };
-        // (the property, reset gating)
-        for (property, gate_reset) in [
-            ("disable iff (flush_i) !seen_q", true),
-            ("disable iff (flush_i) !seen_q", false),
-            ("flush_i || !seen_q", true),
-        ] {
+        for property in ["disable iff (flush_i) !seen_q", "flush_i || !seen_q"] {
             let sources = vec![("flush_seen.sv".to_string(), design(property))];
-            let opts = VerifyAutoOptions {
-                gate_reset,
-                ..Default::default()
-            };
-            let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
-            let at = format!("`{property}`, gate_reset = {gate_reset}");
+            let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
+                .expect("verify_auto runs");
+            let at = format!("`{property}`");
             let row = report
                 .properties
                 .iter()
@@ -19140,12 +19025,87 @@ module uart_tx(); endmodule"#;
         }
     }
 
+    /// mununu#1339 — a reset the run does not declare is an input like any other, on every
+    /// engine. `q` counts up to 3 and stays; only the asynchronous reset takes it back to 0.
+    /// With nothing declared the reset is free: `a_stays` is VIOLATED (through the reset),
+    /// `a_step` HOLDS on every run, and the full-state engine reaches the cover, which needs
+    /// the reset fired from the saturated state — the engine reads the reset as a transition
+    /// and starts `q` at any value (mununu#1283); it used to be refused with a free reset.
+    /// No engine gives the opposite definite verdict. Declared, the reset is held inactive and
+    /// `a_stays` HOLDS.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1339_an_undeclared_reset_is_a_free_input_on_every_engine() {
+        const DESIGN: &str = "module sat (input logic clk_i, input logic rst_ni,
+                              output logic [1:0] q);
+                                always_ff @(posedge clk_i or negedge rst_ni)
+                                  if (!rst_ni) q <= 2'd0;
+                                  else if (q != 2'd3) q <= q + 2'd1;
+                                c_back: cover property (@(posedge clk_i) q == 2'd3 ##1 q == 2'd0);
+                                a_stays: assert property (@(posedge clk_i) q == 2'd3 |=> q == 2'd3);
+                                a_step: assert property (@(posedge clk_i)
+                                  q == 2'd1 |=> (q == 2'd2 || q == 2'd0));
+                              endmodule
+";
+        let sources = vec![("sat.sv".to_string(), DESIGN.to_string())];
+        let yopts = YosysOptions {
+            top: Some("sat".to_string()),
+            ..Default::default()
+        };
+        let run = |exact_symbolic: bool, symbolic_engine: bool, resets: &[(&str, u64)]| {
+            let opts = VerifyAutoOptions {
+                exact_symbolic,
+                symbolic_engine,
+                resets: resets.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+                ..Default::default()
+            };
+            let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
+            let outcome = |label: &str| {
+                report
+                    .properties
+                    .iter()
+                    .find(|p| p.label.as_deref() == Some(label))
+                    .unwrap_or_else(|| panic!("no `{label}`"))
+                    .outcome
+                    .clone()
+            };
+            let rows = (outcome("c_back"), outcome("a_stays"), outcome("a_step"));
+            eprintln!("  exact={exact_symbolic} symbolic={symbolic_engine} {resets:?}: {rows:?}");
+            (report, rows)
+        };
+        // (exact-symbolic, symbolic): the full-state engine, the symbolic cube, the explicit cube.
+        for (exact, symbolic) in [(true, false), (false, true), (false, false)] {
+            let at = format!("exact = {exact}, symbolic = {symbolic}");
+            let (report, (c_back, a_stays, a_step)) = run(exact, symbolic, &[]);
+            assert!(report.diagnostics.gated_resets.is_empty(), "{at}");
+            assert!(
+                matches!(a_stays, VerifyOutcome::Violated { .. }),
+                "{at}: the free reset breaks it: {a_stays:?}"
+            );
+            assert!(matches!(a_step, VerifyOutcome::Holds), "{at}: {a_step:?}");
+            assert!(
+                !matches!(c_back, VerifyOutcome::Violated { .. }),
+                "{at}: the cover is reachable through the reset: {c_back:?}"
+            );
+            if exact {
+                assert!(matches!(c_back, VerifyOutcome::Holds), "{at}: {c_back:?}");
+            }
+        }
+        let (report, (_, a_stays, a_step)) = run(true, false, &[("rst_ni", 1)]);
+        assert_eq!(
+            report.diagnostics.gated_resets,
+            vec!["rst_ni=1".to_string()]
+        );
+        assert!(matches!(a_stays, VerifyOutcome::Holds), "{a_stays:?}");
+        assert!(matches!(a_step, VerifyOutcome::Holds), "{a_step:?}");
+    }
+
     /// mununu#1339 — the reset is what the user declares. A design with two reset-like inputs:
     /// `q` is cleared by `rst_ni` (asynchronous) and by `sw_rst_i` (synchronous), and counts up
     /// to 3 otherwise. `a_hold: q != 0 |=> q != 0` fails only through a software reset.
     /// Declared `rst_ni` alone: `sw_rst_i` is free and the row is VIOLATED, as the property
-    /// says. Declared both: HOLDS. Nothing declared: the run takes what the design shows for a
-    /// reset and says so in the `resets-inferred` caveat, whose items are the pins it made.
+    /// says. Declared both: HOLDS. Nothing declared: nothing is held, whatever the inputs are
+    /// called, and the row is VIOLATED on the free inputs.
     #[test]
     #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
     fn e2e_x1339_the_declared_resets_and_no_others_are_held_inactive() {
@@ -19192,12 +19152,6 @@ module uart_tx(); endmodule"#;
             "the software reset is free: {:?}",
             row.outcome
         );
-        assert!(
-            report.notes.iter().all(|n| n.kind != RESETS_INFERRED),
-            "a declared reset is not an inferred one: {:?}",
-            report.notes
-        );
-
         let (report, row) = run(&[("rst_ni", 1), ("sw_rst_i", 0)]);
         assert_eq!(
             report.diagnostics.gated_resets,
@@ -19209,14 +19163,17 @@ module uart_tx(); endmodule"#;
             row.outcome
         );
 
-        let (report, _) = run(&[]);
-        let inferred = report
-            .notes
-            .iter()
-            .find(|n| n.kind == RESETS_INFERRED)
-            .unwrap_or_else(|| panic!("nothing declared: {:?}", report.notes));
-        assert_eq!(inferred.level, NoteLevel::ScopeCaveat);
-        assert_eq!(inferred.items, report.diagnostics.gated_resets);
+        let (report, row) = run(&[]);
+        assert!(
+            report.diagnostics.gated_resets.is_empty(),
+            "nothing declared, nothing held: {:?}",
+            report.diagnostics.gated_resets
+        );
+        assert!(
+            matches!(row.outcome, VerifyOutcome::Violated { .. }),
+            "both resets are free: {:?}",
+            row.outcome
+        );
 
         // A declaration that names no input is refused with the inputs the design has.
         let err = verify_auto(
@@ -20186,12 +20143,12 @@ module uart_tx(); endmodule"#;
         // assertion `disable iff (!rst_n) state != 3`. Two SOUND paths to a
         // verdict, exercised here:
         //
-        //   * Reset-gating ON (default) — the `disable iff` guard is dropped,
-        //     rst_n is pinned inactive and `inject_reset_init` establishes
+        //   * The reset declared (`resets = [rst_n active low]`) — rst_n is pinned
+        //     inactive, the guard reads the pinned value and `inject_reset_init` establishes
         //     `init state = 0` (the post-reset value), so the body `state != 3`
         //     is a pure state-cell property over an established start → HOLDS.
         //     (`gated_resets = ["rst_n=1"]`.)
-        //   * Reset-gating OFF — the guard is KEPT, so the formula carries the
+        //   * No reset declared (default) — the formula carries the
         //     `!rst_n` vacuity disjunct, and (H.B) rst_n — a primary input — is
         //     admitted as a FREE cube dimension. No reset is applied and the
         //     lift carries no `init` line for `state`, so — since mununu#579
@@ -20228,9 +20185,16 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
 
-        // Reset-gating ON (default): the guard is dropped + rst_n pinned.
-        let gated = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs with reset-gating");
+        // The reset declared: `rst_n` is held inactive and the start state is the one it leaves.
+        let gated = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs with the reset declared");
         assert_eq!(gated.properties.len(), 1);
         assert!(
             matches!(gated.properties[0].outcome, VerifyOutcome::Holds),
@@ -20243,22 +20207,15 @@ module uart_tx(); endmodule"#;
             "active-low reset pinned inactive"
         );
 
-        // Reset-gating OFF: the `!rst_n` atom is a primary input, admitted by
+        // No reset declared: the `!rst_n` atom is a primary input, admitted by
         // H.B as a free cube dimension, and `state` — no `init`, no reset
         // applied — is free at cycle 0. The kept `disable iff` disjunct makes
         // reset cycles vacuous, but a first cycle with `rst_n` high and
         // `state == 3` is admissible → VIOLATED, and not withheld: the
         // mununu#578 downgrade fires only when a reset was PINNED (that pin is
         // what removes a reset path), and nothing was pinned here.
-        let ungated = verify_auto(
-            &sources,
-            &yopts,
-            &VerifyAutoOptions {
-                gate_reset: false,
-                ..Default::default()
-            },
-        )
-        .expect("verify_auto runs without reset-gating");
+        let ungated = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
+            .expect("verify_auto runs with no reset declared");
         assert!(
             matches!(
                 ungated.properties[0].outcome,
@@ -25373,7 +25330,7 @@ mod clock_root_note_tests {
             note.items,
             vec!["rst_ni".to_string(), "(rst_ni || flush_i)".to_string()]
         );
-        for remedy in ["default disable iff", "--no-gate-reset"] {
+        for remedy in ["default disable iff", "drop its `--reset`"] {
             assert!(note.detail.contains(remedy), "{}", note.detail);
         }
         assert!(disable_never_enabled_note(&[]).is_none());
@@ -25386,8 +25343,6 @@ mod clock_root_note_tests {
         for (entry, want) in [
             ("rst_ni=low", ("rst_ni", 1)),
             ("rst=high", ("rst", 0)),
-            ("rst_ni=0", ("rst_ni", 1)),
-            ("rst=1", ("rst", 0)),
             (" clear_b = LOW ", ("clear_b", 1)),
         ] {
             assert_eq!(
@@ -25396,10 +25351,23 @@ mod clock_root_note_tests {
                 "{entry}"
             );
         }
-        for entry in ["rst_ni", "=low", "rst_ni=", "rst_ni=asserted", "rst_ni=2"] {
+        for entry in ["rst_ni", "=low", "rst_ni=", "rst_ni=asserted", "rst_ni=0"] {
             let err = parse_reset_declaration(entry).expect_err(entry);
             assert!(err.contains("SIGNAL=low or SIGNAL=high"), "{err}");
         }
+        // The older switch that left the inferred resets free: nothing to switch off alone,
+        // a contradiction with a declaration.
+        let one = vec!["rst_ni=low".to_string()];
+        assert_eq!(parse_reset_declarations(&[], true), Ok(Vec::new()));
+        assert_eq!(
+            parse_reset_declarations(&one, false),
+            Ok(vec![("rst_ni".to_string(), 1)])
+        );
+        let err = parse_reset_declarations(&one, true).expect_err("contradiction");
+        assert!(
+            err.contains("--no-gate-reset") && err.contains("`gate_reset: false`"),
+            "{err}"
+        );
 
         let inputs = ["clk_i", "flush_i", "rst_ni", "sw_rst_i"];
         let is_input = |name: &str| inputs.contains(&name);
@@ -25431,27 +25399,6 @@ mod clock_root_note_tests {
         let err = declared_reset_pins(&declared(&[("rst_q", 1)]), is_input, &inputs)
             .expect_err("not an input");
         assert!(err.contains("`rst_q`") && err.contains("sw_rst_i"), "{err}");
-    }
-
-    /// mununu#1339 — a run that declared no reset says which inputs it took for one, as a scope
-    /// caveat, and names the declaration that would choose them.
-    #[test]
-    fn x1339_inferred_resets_are_said_and_a_declaration_is_named() {
-        assert!(resets_inferred_note(&[]).is_none());
-        let note = resets_inferred_note(&[("rst_ni".to_string(), 1), ("sw_rst_i".to_string(), 0)])
-            .expect("two inferred");
-        assert_eq!(note.kind, RESETS_INFERRED);
-        assert_eq!(note.level, NoteLevel::ScopeCaveat);
-        assert_eq!(
-            note.items,
-            vec!["rst_ni=1".to_string(), "sw_rst_i=0".to_string()]
-        );
-        for remedy in [
-            "--reset rst_ni=low --reset sw_rst_i=high",
-            "--no-gate-reset",
-        ] {
-            assert!(note.detail.contains(remedy), "{}", note.detail);
-        }
     }
 
     /// mununu#1339 — a formula that reads a pinned reset reads its value: under its own name

@@ -205,52 +205,6 @@ pub(super) fn witness_miss_note(
     }
 }
 
-/// mununu#1339 — the note of a run that declared no reset and pinned the ones it read off the
-/// design. The established practice of formal tools is that the user declares the reset; an
-/// inferred one is a guess about the design's intent (a reset-like name on a register's reset
-/// mux), and with several such inputs every one of them is held inactive, so a run on which
-/// any of them is asserted is not checked. A scope caveat: the verdicts are for the design
-/// with these inputs held. `None` when nothing was inferred. Pure: the seam `sv verify-auto`
-/// consumes; `x1339_inferred_resets_are_said_and_a_declaration_is_named`.
-pub(crate) fn resets_inferred_note(inferred: &[(String, u64)]) -> Option<VerificationNote> {
-    if inferred.is_empty() {
-        return None;
-    }
-    let items: Vec<String> = inferred
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect();
-    let declare: Vec<String> = inferred
-        .iter()
-        .map(|(name, value)| {
-            format!(
-                "--reset {name}={}",
-                if *value == 1 { "low" } else { "high" }
-            )
-        })
-        .collect();
-    Some(VerificationNote {
-        kind: super::verify_auto::RESETS_INFERRED.into(),
-        level: NoteLevel::ScopeCaveat,
-        summary: format!(
-            "no reset was declared: {} input(s) taken for the design's reset and held inactive \
-             ({})",
-            items.len(),
-            items.join(", ")
-        ),
-        detail: format!(
-            "Each is an input with a reset-like name that resets a register. All of them are \
-             held inactive for the whole run, so a run on which any of them is asserted is \
-             not checked, and the start state is the one they leave. To choose the resets \
-             yourself, declare them: `{}` (API `resets`); only the declared ones are then \
-             held. `--no-gate-reset` (API `gate_reset: false`) holds none.",
-            declare.join(" ")
-        ),
-        items,
-        property: None,
-    })
-}
-
 /// mununu#1281 / mununu#1339 — the note for a `disable iff` that is true at every cycle of
 /// the run.
 ///
@@ -276,14 +230,14 @@ pub(crate) fn disable_never_enabled_note(conditions: &[String]) -> Option<Verifi
              under them are never checked",
             conditions.len()
         ),
-        detail: "The run holds each reset of the design at its inactive value, and with those \
+        detail: "The run holds each declared reset at its inactive value, and with those \
                  values the listed conditions are true. Every property under one of them is \
                  disabled for the whole run: an assert HOLDS with nothing examined and a \
                  cover is unreachable. If a condition's polarity is a mistake, invert it in \
                  the `disable iff` (or in the `default disable iff`) and run again. To check \
-                 the property while the design is in reset, as written, run with reset \
-                 gating off (`--no-gate-reset`, API `gate_reset: false`; not available with \
-                 `--engine exact-symbolic`)."
+                 the property while the design is in reset, as written, run without \
+                 declaring that reset (drop its `--reset`, API `resets`): it is then a free \
+                 input."
             .into(),
         items: conditions.to_vec(),
         property: None,
@@ -908,20 +862,20 @@ pub(super) fn build_notes(
 
     // Reset gating (Info).
     if !d.gated_resets.is_empty() {
-        // mununu#1339 — the pins come from the design's reset structure, never from a
+        // mununu#1339 — the pins are the declared resets, never read off the design or a
         // `disable iff`; a disable stays in its formula.
         notes.push(VerificationNote {
             kind: "reset-gating".into(),
             level: NoteLevel::Info,
             summary: format!("{} reset(s) pinned inactive.", d.gated_resets.len()),
-            detail: "Each reset of the design (the declared ones, `--reset`; with none \
-                     declared, the ones the `resets-inferred` note lists) is pinned to its \
-                     inactive value, so the design is verified while out of reset, from the \
-                     state the reset leaves (the standard formal reset discipline). A \
-                     `disable iff` stays in its property as a guard at every cycle; where it \
-                     reads a pinned reset the formula shows that reset's value (`true` / \
-                     `false`). No signal is pinned because a `disable iff` names it. \
-                     `--no-gate-reset` (API `gate_reset: false`) leaves the resets free."
+            detail: "Each declared reset (`--reset`, API `resets`) is pinned to its inactive \
+                     value, so the design is verified while out of reset, from the state \
+                     the reset leaves (the standard formal reset discipline). Only the \
+                     declared resets are held: nothing is inferred from the design, and no \
+                     signal is pinned because a `disable iff` names it. A `disable iff` \
+                     stays in its property as a guard at every cycle; where it reads a \
+                     pinned reset the formula shows that reset's value (`true` / `false`). \
+                     A run that declares no reset leaves every input free."
                 .into(),
             items: d.gated_resets.clone(),
             property: None,
@@ -1109,11 +1063,11 @@ pub(crate) fn row_not_run_reason(
 /// No longer `Copy`: [`Self::EngineDidNotComplete`] carries the engine's verbatim message.
 /// mununu#1121 — the one remedy for an init-less register that exists on `sv verify-auto`
 /// (`docs/policies/failure-paths.md` Rule 5). The verb takes no sidecar and no `init` key; the
-/// value has to come from the RTL, and the values a reset branch gives are the ones reset-gating
-/// recovers (mununu#578) when it is on.
+/// value has to come from the RTL, and the values a reset branch gives are the ones a declared
+/// reset recovers (mununu#578).
 pub(super) const INIT_REMEDY: &str = "To decide this property, give those registers a reset value in the \
-     RTL (a reset branch, or a declaration initializer) and keep reset-gating on — it is on by \
-     default; `--no-gate-reset` (API `gate_reset: false`) turns it off. `sv verify-auto` cannot \
+     RTL (a reset branch, or a declaration initializer) and declare the reset that gives it \
+     (`--reset SIGNAL=low|high`, API `resets`). `sv verify-auto` cannot \
      take an initial value from the command line or the request today: a mununu limitation.";
 
 impl BottomReason {

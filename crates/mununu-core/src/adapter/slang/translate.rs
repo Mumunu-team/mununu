@@ -23,7 +23,7 @@
 //! | `(a ##[m:n] b) \|-> c`, `a[*m:n] \|-> c`, `a[*2] ##1 b \|-> c` | the consequent at EVERY match end, as a conjunction over the alternatives in NNF (`antecedent_implies`); ≤ 64 alternatives, ≤ 64 cycles | 2026-10-15 |
 //! | `cover property (b)` | `mu X. (b \|\| <> X)` (EF b), plus the recoverability lens `nu Y. ((mu X. …) && [] Y)` | XL.2 |
 //! | `cover property (a ##1 b)`, a cover of any bounded chain, delay range or implication | the body with every step read as `<>`, some next state: `mu X. ((a && <> b) \|\| <> X)` (`cover_body`) | mununu#1279 |
-//! | `disable iff (r) P` | guard the body at every cycle (`(r \|\| body)`; a cover `(!r && body)`); a single-signal `r` is recorded | XL.1c |
+//! | `disable iff (r) P` | guard the body at every cycle (`(r \|\| body)`; a cover `(!r && body)`); every `r` is recorded (`disable_conditions`) | XL.1c |
 //! | `$stable(x)` / `$changed(x)` | `(x == x__past)` / `(x != x__past)` | XL.3 |
 //! | `$rose(x)` / `$fell(x)` (1-bit) | `(x && !x__past)` / `(!x && x__past)` | XL.3 |
 //! | `$past(x[, k])`, any k ≥ 1 | the shadow atom `x__past` / `x__pastk` (a value, used inside a comparison) | XL.3, k-deep later |

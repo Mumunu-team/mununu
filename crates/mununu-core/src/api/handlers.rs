@@ -2086,20 +2086,17 @@ fn sorted_pins(entries: &[String]) -> Result<Vec<(String, u64)>, ApiError> {
     Ok(pins)
 }
 
-/// `resets` entries (`"signal=low"` / `"signal=high"`) as `(signal, inactive value)`, shared by
+/// `resets` / `gate_reset` of a request as `(signal, inactive value)`, shared by
 /// `sv/verify-auto` and `sv/mutate`.
-fn parse_resets(entries: &[String]) -> Result<Vec<(String, u64)>, ApiError> {
-    entries
-        .iter()
-        .map(|e| {
-            crate::adapter::slang::verify_auto::parse_reset_declaration(e).map_err(|message| {
-                ApiError::BadRequest {
-                    message,
-                    details: None,
-                }
-            })
+fn parse_resets(
+    entries: &[String],
+    gate_reset: Option<bool>,
+) -> Result<Vec<(String, u64)>, ApiError> {
+    crate::adapter::slang::verify_auto::parse_reset_declarations(entries, gate_reset == Some(false))
+        .map_err(|message| ApiError::BadRequest {
+            message,
+            details: None,
         })
-        .collect()
 }
 
 fn parse_config_values(
@@ -2208,8 +2205,7 @@ fn sv_mutate_handler_impl(request: SvMutateRequest) -> ApiResult<Json<SvMutateRe
         })?,
         must_edge_inference,
         must_edge_auto,
-        gate_reset: request.gate_reset.unwrap_or(true),
-        resets: parse_resets(&request.resets)?,
+        resets: parse_resets(&request.resets, request.gate_reset)?,
         symbolic_engine: engine_symbolic,
         exact_symbolic: engine_exact,
         portfolio: engine_portfolio,
@@ -2616,8 +2612,7 @@ fn sv_verify_auto_inputs(request: &SvVerifyAutoRequest) -> ApiResult<VerifyAutoI
         max_iterations: request.max_iterations.unwrap_or(16),
         must_edge_inference,
         must_edge_auto,
-        gate_reset: request.gate_reset.unwrap_or(true),
-        resets: parse_resets(&request.resets)?,
+        resets: parse_resets(&request.resets, request.gate_reset)?,
         auto_stub_flops: request.auto_stub_flops.unwrap_or(true),
         config_values,
         counter_bounds,

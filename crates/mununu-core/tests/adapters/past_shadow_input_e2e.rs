@@ -245,7 +245,12 @@ fn formula_for(sva: &str) -> String {
         additional_sources: sources[1..].to_vec(),
         ..Default::default()
     };
-    verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
+    // The reset is declared, as a run of this design is set up: `rst_n`, active low.
+    let opts = VerifyAutoOptions {
+        resets: vec![("rst_n".to_string(), 1)],
+        ..Default::default()
+    };
+    verify_auto(&sources, &yopts, &opts)
         .expect("verify_auto setup")
         .properties
         .first()
@@ -259,7 +264,7 @@ fn formula_for(sva: &str) -> String {
 fn e2e_only_a_same_cycle_past_reads_the_invented_history() {
     let atom = "(d0_q == din__past)";
     // mununu#1339 — the `disable iff (!rst_n)` stays in the formula as a guard, with the
-    // pinned reset's value in it (`(!(true))`), so the atom is under `[]` behind that guard.
+    // declared reset's value in it (`(!(true))`), so the atom is under `[]` behind that guard.
     let boxed = format!("[] ((!(true)) || {atom})");
 
     let next = formula_for(SVA);
