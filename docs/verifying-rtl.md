@@ -498,7 +498,7 @@ field:
 mununu sv verify-auto my_module.sv --reset rst_ni=low
 ```
 
-**Declare the reset.** `--reset SIGNAL=low|high` (repeatable; API `resets`) names the design's reset and the level at which it is active, as the set-up of a formal tool does. The run starts from the state it leaves and holds it inactive. Nothing is inferred without it: the reset is then a free input and a register the design does not initialise starts at any value. The examples below that show only another flag leave it out for brevity.
+**Declare the reset.** `--reset SIGNAL=low|high` (repeatable; API `resets`) names the design's reset and the level at which it is active, as the set-up of a formal tool does; a `verify project` source declares it as `resets = ["rst_ni=low"]` in its options. The run starts from the state it leaves and holds it inactive. Nothing is inferred without it: the reset is then a free input and a register the design does not initialise starts at any value. The examples below that show only another flag leave it out for brevity.
 
 > Source of truth: [`parse_reset_declarations`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L1423) — surface: CLI+API
 
@@ -2513,7 +2513,7 @@ repo, so the lists below cannot drift from the code without a red test.
 | `$onehot` / `$onehot0` (≤ 32-bit), `x inside {v, [lo:hi], …}` (≤ 64 values) | value-set disjunctions over the comparison fragment | #204, XL.6 |
 | `sig[hi:lo]` slices, reductions `\|x` `&x`, `reg OP reg`, `reg == $past(reg) + k` | minted slice signals; relational / addend atoms | #565, XL.1c, H.D/H.G |
 | enum members, `parameter` / `localparam` references | the elaborated integer | XL.6b, #632 |
-| `disable iff (r)` | a guard at every cycle of the attempt: `(r \|\| body)` for an `assert` / `assume`, `(!r && body)` for a `cover`. Never the source of a pin: the run holds the declared resets (`--reset`), or with none declared the ones it infers from the design, and a disable that reads one shows its value (`true` / `false`) in the reported formula | XL.1c, mununu#1339 |
+| `disable iff (r)` | a guard at every cycle of the attempt: `(r \|\| body)` for an `assert` / `assume`, `(!r && body)` for a `cover`. Never the source of a pin: the run holds the declared resets (`--reset`) and infers none, and a disable that reads one shows its value (`true` / `false`) in the reported formula | XL.1c, mununu#1339 |
 | `default disable iff (r);` | the same, for every concurrent assertion of the declaring scope and of the generate blocks nested in it that has no `disable iff` of its own (IEEE 1800-2017 §16.15); a nested scope's own default replaces it, and it does not reach into an instantiated module | mununu#1281 |
 | constant bit-select `sig[k]` (packed vector, typedef or packed struct) | the 1-bit slice, bare in boolean position; `$rose` / `$fell` / `$stable` / `$changed` over a bit or a slice | 2026-10-15 |
 | `$isunknown(x)` | `false` — the model is 2-state; the property carries a **`two-state-fold`** note | 2026-10-15 |

@@ -2156,8 +2156,9 @@ pub struct SvMutateResponse {
     /// `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with no body, whose
     /// outputs are free; `control-slice` for the cut points requested; `parameter-override` for the
     /// parameters set; `flop-stub` for a flop primitive the lift supplied a model for; `lift-retry`
-    /// when the lift ran its script twice. Each says what it means for this result. Empty — and
-    /// omitted — when the lift made none of these decisions.
+    /// when the lift ran its script twice. Each says what it means for this result. Also the
+    /// notes about the request itself: `gate-reset-ignored` when the request carried the
+    /// deprecated `gate_reset` (mununu#1339). Empty — and omitted — when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_notes: Vec<VerificationNoteView>,
 }

@@ -7273,6 +7273,37 @@ endmodule
         }
     }
 
+    /// mununu#1339 — `sv/mutate` runs the preparation `sv/verify-auto` runs, so a request that
+    /// still carries the deprecated `gate_reset` is told it has no effect, in `lift_notes`
+    /// (the response's only notes); a request without it is told nothing of the kind. What
+    /// varies is the value sent: absent, `true`, `false`.
+    #[test]
+    #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1339_sv_mutate_says_that_the_gating_switch_is_ignored() {
+        let lift = lift_of(TWO_CLOCKS, true);
+        let run = |gate_reset: Option<bool>| -> bool {
+            let mut rest = json!({ "mutation": "stick:st", "engine": "exact-symbolic" });
+            if let Some(value) = gate_reset {
+                rest["gate_reset"] = json!(value);
+            }
+            let response = body(sv_mutate_handler_impl(request(&lift, rest)))
+                .unwrap_or_else(|refusal| panic!("gate_reset {gate_reset:?}: {refusal}"));
+            response["lift_notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().any(|n| n["kind"] == "gate-reset-ignored"))
+        };
+        assert!(
+            !run(None),
+            "no switch in the request, yet the note is there"
+        );
+        for sent in [true, false] {
+            assert!(
+                run(Some(sent)),
+                "`gate_reset: {sent}` was sent and nothing says it is ignored"
+            );
+        }
+    }
+
     /// The reader each row of [`every_route`] hands its lift: the seam from the verb to the rule
     /// its cut notes state (mununu#1189). A row added to the table without a reader here fails
     /// the tests that walk it.

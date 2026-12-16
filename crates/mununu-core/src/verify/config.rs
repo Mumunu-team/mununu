@@ -413,6 +413,9 @@ pub enum ConfigIssue {
     InvalidSourceId { id: String },
     /// Two `[[sources]]` entries share the same `id`.
     DuplicateSourceId(String),
+    /// mununu#1339 — `[[sources]]` entry's `options.resets` cannot be read as reset
+    /// declarations; `message` says what to write.
+    SourceResetsUnreadable { source_id: String, message: String },
     /// `[[sources]]` entry had an empty `adapter` field.
     EmptyAdapter { source_id: String },
     /// `[[sources]]` entry had an empty `files` list.
@@ -523,6 +526,9 @@ impl fmt::Display for ConfigIssue {
             }
             ConfigIssue::EmptyAdapter { source_id } => {
                 write!(f, "[[sources]] `{source_id}` has empty `adapter`")
+            }
+            ConfigIssue::SourceResetsUnreadable { source_id, message } => {
+                write!(f, "[[sources]] `{source_id}`: {message}")
             }
             ConfigIssue::SourceOptionRemoved {
                 source_id,
@@ -840,6 +846,15 @@ impl VerifyConfig {
             if source.files.is_empty() {
                 issues.push(ConfigIssue::SourceNoFiles {
                     source_id: source.id.clone(),
+                });
+            }
+            // mununu#1339 — a `resets` that cannot be read is refused here, on both surfaces,
+            // with what to write: a run that dropped it would verify with the reset free and
+            // say nothing.
+            if let Err(message) = declared_resets(&source.options) {
+                issues.push(ConfigIssue::SourceResetsUnreadable {
+                    source_id: source.id.clone(),
+                    message,
                 });
             }
             // N1 (2026-11-04) — the lift is slang-only; a key that used to pick the sv2v +
@@ -1177,6 +1192,40 @@ members = ["light", "ghost"]
         }
         let err = declared_resets(&options("resets = [\"rst_ni=asserted\"]")).expect_err("level");
         assert!(err.contains("SIGNAL=low or SIGNAL=high"), "{err}");
+    }
+
+    /// mununu#1339 — a project whose source declares a reset the tool cannot read does not
+    /// validate, and the issue says what to write; a readable declaration and none both do.
+    #[test]
+    fn x1339_an_unreadable_reset_declaration_is_a_validation_issue() {
+        let project = |resets: &str| {
+            VerifyConfig::from_toml(&format!(
+                "[project]\nname = \"p\"\n\n[[sources]]\nid = \"system\"\nadapter = \"sv-yosys\"\n\
+                 files = [\"top.sv\"]\n\n[sources.options]\n{resets}\n\n[composition]\n\
+                 semantics = \"synchronous\"\nmembers = [\"system\"]\n"
+            ))
+            .expect("the project parses")
+        };
+        for readable in ["", "resets = [\"rst_ni=low\"]"] {
+            assert_eq!(project(readable).validate(), Vec::new(), "{readable}");
+        }
+        for unreadable in [
+            "resets = \"rst_ni=low\"",
+            "resets = [1]",
+            "resets = [\"rst_ni=asserted\"]",
+        ] {
+            let issues = project(unreadable).validate();
+            let [ConfigIssue::SourceResetsUnreadable { source_id, message }] = issues.as_slice()
+            else {
+                panic!("{unreadable}: {issues:?}");
+            };
+            assert_eq!(source_id, "system");
+            let shown = issues[0].to_string();
+            assert!(
+                shown.contains("`system`") && shown.contains(message),
+                "{shown}"
+            );
+        }
     }
 
     /// A one-source project whose source has `adapter` and, when given, the line `multi_module`
