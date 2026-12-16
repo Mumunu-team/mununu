@@ -2036,6 +2036,7 @@ fn e2e_p3_verilator_replays_ag_ef_trap_counterexample() {
             ..Default::default()
         },
         &VerifyAutoOptions {
+            resets: vec![("rst_ni".to_string(), 1)],
             exact_symbolic: true,
             config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
             ..Default::default()
@@ -2237,6 +2238,7 @@ fn e2e_sv_mutate_stick_flips_recoverability() {
         ..Default::default()
     };
     let base_opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         exact_symbolic: true,
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         ..Default::default()
@@ -2297,6 +2299,7 @@ fn e2e_sv_mutate_off_by_one_flips_a_threshold_property() {
         ..Default::default()
     };
     let base_opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         exact_symbolic: true,
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         ..Default::default()
@@ -2513,6 +2516,7 @@ endmodule
             ..Default::default()
         },
         &VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             exact_symbolic: true,
             config_values: [("rst_n".to_string(), 1u64)].into_iter().collect(),
             ..Default::default()
@@ -2710,6 +2714,7 @@ fn e2e_opentitan_ip_edn_full() {
         ..Default::default()
     };
     let opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         portfolio: Some(PortfolioMode::Sequential),
         lift_overrides: ip_lift_overrides(&dir),
@@ -3102,6 +3107,7 @@ fn e2e_opentitan_ip_csrng_full() {
         ..Default::default()
     };
     let opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         portfolio: Some(PortfolioMode::Sequential),
         lift_overrides: ip_lift_overrides(&dir),
@@ -3300,6 +3306,7 @@ fn e2e_opentitan_ip_edn_sec_cm_posture() {
             config.insert("alert_rx_i".to_string(), 85);
         }
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_ni".to_string(), 1)],
             config_values: config,
             portfolio: Some(PortfolioMode::Sequential),
             lift_overrides: ip_lift_overrides(&dir),
@@ -3547,6 +3554,7 @@ fn e2e_opentitan_ip_edn_stick_flips_the_error_record() {
         ..Default::default()
     };
     let base_opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         portfolio: Some(PortfolioMode::Sequential),
         lift_overrides: ip_lift_overrides(&dir),

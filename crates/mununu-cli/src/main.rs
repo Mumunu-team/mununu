@@ -2317,7 +2317,8 @@ struct SvVerifyAutoArgs {
     #[arg(long, value_enum, default_value_t = MustEdgeInferenceArg::Auto)]
     must_edge_inference: MustEdgeInferenceArg,
     /// Deprecated, no effect: a run holds only the resets it declares with
-    /// `--reset`, so there is nothing to switch off. An error together with `--reset`.
+    /// `--reset`, so there is nothing to switch off; the report says so
+    /// (`gate-reset-ignored`). An error together with `--reset`.
     #[arg(long = "no-gate-reset", hide = true)]
     no_gate_reset: bool,
     /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
@@ -2760,7 +2761,8 @@ struct SvMutateArgs {
     #[arg(long, value_enum, default_value_t = EngineArg::PortfolioSequential)]
     engine: EngineArg,
     /// Deprecated, no effect: a run holds only the resets it declares with
-    /// `--reset`, so there is nothing to switch off. An error together with `--reset`.
+    /// `--reset`, so there is nothing to switch off; the report says so
+    /// (`gate-reset-ignored`). An error together with `--reset`.
     #[arg(long, hide = true)]
     no_gate_reset: bool,
     /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
@@ -5058,6 +5060,7 @@ fn sv_verify_auto(args: SvVerifyAutoArgs) -> Result<(), String> {
             &args.reset,
             args.no_gate_reset,
         )?,
+        gate_reset_switch_given: args.no_gate_reset,
         auto_stub_flops: !args.no_auto_stub_flops,
         config_values,
         counter_bounds,
@@ -7946,6 +7949,7 @@ fn sv_mutate(args: SvMutateArgs) -> Result<(), String> {
             &args.reset,
             args.no_gate_reset,
         )?,
+        gate_reset_switch_given: args.no_gate_reset,
         symbolic_engine: args.engine == EngineArg::Symbolic,
         exact_symbolic: args.engine == EngineArg::ExactSymbolic,
         portfolio: match args.engine {

@@ -2068,7 +2068,9 @@ pub struct SvMutateRequest {
     #[serde(default)]
     pub engine: Option<String>,
     /// Deprecated, no effect: a run holds only the resets it declares in `resets`, so there
-    /// is nothing to switch off. `false` together with a non-empty `resets` is an error.
+    /// is nothing to switch on or off. When it is sent, with either value, the report
+    /// carries a `gate-reset-ignored` note. `false` together with a non-empty `resets` is
+    /// an error.
     #[serde(default)]
     pub gate_reset: Option<bool>,
     /// The design's resets, declared: each entry `"signal=low"` or `"signal=high"`, the
@@ -2402,7 +2404,9 @@ pub struct SvVerifyAutoRequest {
     #[serde(default)]
     pub must_edge_inference: Option<String>,
     /// Deprecated, no effect: a run holds only the resets it declares in `resets`, so there
-    /// is nothing to switch off. `false` together with a non-empty `resets` is an error.
+    /// is nothing to switch on or off. When it is sent, with either value, the report
+    /// carries a `gate-reset-ignored` note. `false` together with a non-empty `resets` is
+    /// an error.
     #[serde(default)]
     pub gate_reset: Option<bool>,
     /// The design's resets, declared: each entry `"signal=low"` or `"signal=high"`, the

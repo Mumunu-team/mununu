@@ -230,7 +230,7 @@
     },
     "gate_reset": {
       "default": null,
-      "description": "Deprecated, no effect: a run holds only the resets it declares in `resets`, so there is nothing to switch off. `false` together with a non-empty `resets` is an error.",
+      "description": "Deprecated, no effect: a run holds only the resets it declares in `resets`, so there is nothing to switch on or off. When it is sent, with either value, the report carries a `gate-reset-ignored` note. `false` together with a non-empty `resets` is an error.",
       "type": [
         "boolean",
         "null"

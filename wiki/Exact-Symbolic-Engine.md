@@ -35,7 +35,7 @@ The engine is reached through **`sv verify-auto`** only — it decides a propert
 directly over the bit-blasted state, so it needs no sidecar and no predicate seeding:
 
 ```bash
-mununu sv verify-auto design.sv --top my_fsm --engine exact-symbolic
+mununu sv verify-auto design.sv --top my_fsm --reset rst_ni=low --engine exact-symbolic
 ```
 
 ```jsonc
@@ -75,7 +75,7 @@ If two engines ever returned **opposite** definite verdicts, the merged outcome 
 never fires on the corpus). The exact engine's counterexample witness is retained when it decides.
 
 ```bash
-mununu sv verify-auto design.sv --top my_fsm --engine portfolio-sequential
+mununu sv verify-auto design.sv --top my_fsm --reset rst_ni=low --engine portfolio-sequential
 ```
 
 Like `exact-symbolic`, the portfolio is **`sv verify-auto` only**; selecting it on

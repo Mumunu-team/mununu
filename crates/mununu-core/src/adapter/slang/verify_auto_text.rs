@@ -205,6 +205,29 @@ pub(super) fn witness_miss_note(
     }
 }
 
+/// mununu#1339 — the note of a request that carried the older reset-gating switch
+/// (`--no-gate-reset`, API `gate_reset`). The switch chose between holding the resets the tool
+/// inferred and leaving them free; nothing is inferred any more, so it changes nothing, and a
+/// caller that relied on its old default is told that no reset was held on its account.
+pub(crate) fn gate_reset_ignored_note() -> VerificationNote {
+    VerificationNote {
+        kind: super::verify_auto::GATE_RESET_IGNORED.into(),
+        level: NoteLevel::Info,
+        summary: "`--no-gate-reset` / API `gate_reset` has no effect: a run holds only the \
+                  resets it declares"
+            .into(),
+        detail: "The switch used to choose between holding the resets the tool found in the \
+                 design and leaving them free. The tool no longer looks for resets: declare \
+                 each one with `--reset SIGNAL=low|high` (API `resets`), the level being the \
+                 one at which the reset is active, and the run starts from the state it \
+                 leaves and holds it inactive. With no declaration every input is free. Drop \
+                 the switch from the command or the request."
+            .into(),
+        items: Vec::new(),
+        property: None,
+    }
+}
+
 /// mununu#1281 / mununu#1339 — the note for a `disable iff` that is true at every cycle of
 /// the run.
 ///

@@ -331,6 +331,7 @@ pub fn run_fingerprint(
         must_edge_inference,
         must_edge_auto,
         resets,
+        gate_reset_switch_given: _,
         auto_stub_flops,
         config_values,
         counter_bounds,

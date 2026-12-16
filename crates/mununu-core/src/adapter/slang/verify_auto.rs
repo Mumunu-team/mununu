@@ -73,11 +73,11 @@ use super::verify_auto_text::{
     IMMEDIATE_ASSUME_REASON, annotation_note, bottom_reason_note, build_notes,
     coverage_summary_note, defer_transfer_claims_to_the_caveats, disable_never_enabled_note,
     dropped_immediate_notes, escalation_stopped_note, exact_abandoned_note, exact_skip_rescue_note,
-    fair_cycle_rescue_note, isolated_engine_died_note, isolated_engine_stopped_note,
-    liveness_rescue_note, reachability_rescue_note, recoverability_bot_reason_note,
-    recoverability_rescue_note, rescue_note, strong_reading_notes, trap_certificate_search_note,
-    trap_certificate_withheld_note, two_state_fold_notes, unseedable_skip_reason,
-    witness_miss_note,
+    fair_cycle_rescue_note, gate_reset_ignored_note, isolated_engine_died_note,
+    isolated_engine_stopped_note, liveness_rescue_note, reachability_rescue_note,
+    recoverability_bot_reason_note, recoverability_rescue_note, rescue_note, strong_reading_notes,
+    trap_certificate_search_note, trap_certificate_withheld_note, two_state_fold_notes,
+    unseedable_skip_reason, witness_miss_note,
 };
 pub(crate) use super::verify_auto_text::{
     clock_root_notes, lift_clock_notes, merged_clock_domains_note, row_not_run_reason,
@@ -675,6 +675,10 @@ pub enum NoteLevel {
 /// cycle of the run (its condition reads a declared reset at the value it is held at): its
 /// `items` are those conditions.
 pub const DISABLE_IFF_NEVER_ENABLED: &str = "disable-iff-never-enabled";
+
+/// mununu#1339 — the `kind` of the note of a request that carried the older reset-gating
+/// switch, which has no effect.
+pub const GATE_RESET_IGNORED: &str = "gate-reset-ignored";
 
 /// A human-facing note explaining one abstraction / scoping decision the
 /// verify-auto pipeline made, so a verdict's SCOPE and CAVEATS are explicit
@@ -1440,7 +1444,8 @@ pub fn parse_reset_declarations(
 pub fn parse_reset_declaration(entry: &str) -> Result<(String, u64), String> {
     let malformed = || {
         format!(
-            "malformed reset `{entry}`: expected SIGNAL=low or SIGNAL=high, the level at which \
+            "`--reset` (API `resets`): malformed reset `{entry}`: expected SIGNAL=low or \
+             SIGNAL=high, the level at which \
              the reset is active (for example `rst_ni=low`)"
         )
     };
@@ -2909,6 +2914,11 @@ pub struct VerifyAutoOptions {
     /// starts at any value. A `disable iff` is never dropped and never selects a reset
     /// (mununu#1339).
     pub resets: Vec<(String, u64)>,
+    /// The request carried the older reset-gating switch (`--no-gate-reset`, API `gate_reset`
+    /// with either value). It has no effect — a run holds only the resets it declares — and
+    /// the report says so (`gate-reset-ignored`), so that a caller who relied on the old
+    /// default (`gate_reset: true`: the reset found and held) is told nothing was held for it.
+    pub gate_reset_switch_given: bool,
     /// When `true` (default), if the first lift cuts a known flop primitive
     /// (instantiated with no body — e.g. OpenTitan's `prim_sparse_fsm_flop`),
     /// verify-auto injects a behavioral stub for it and re-lifts, so the
@@ -3168,6 +3178,7 @@ impl Default for VerifyAutoOptions {
             must_edge_inference: MustEdgeInference::Off,
             must_edge_auto: true,
             resets: Vec::new(),
+            gate_reset_switch_given: false,
             auto_stub_flops: true,
             config_values: std::collections::HashMap::new(),
             counter_bounds: std::collections::HashMap::new(),
@@ -5777,8 +5788,7 @@ pub(crate) enum Prepared {
 /// P-3b/P-4 — the operator-INDEPENDENT prep: extract the SVA (slang), lift to BTOR2 (yosys),
 /// reset/init/shadow/config-pin. Pure function of `(sources, yosys_opts, opts)` — identical for
 /// every precision-ladder operator — so the planner calls it ONCE. Returns [`Prepared::Empty`] for a
-/// design with no properties, else [`Prepared::Model`]. (The engine-flag-dependent A.6 check is the
-/// caller's — it belongs with the per-operator run, not the shared prep.)
+/// design with no properties, else [`Prepared::Model`].
 pub(crate) fn prepare_model(
     sources: &[(String, String)],
     yosys_opts: &YosysOptions,
@@ -5965,6 +5975,10 @@ pub(crate) fn prepare_model(
     // `x1339_a_formula_reads_a_pinned_reset_at_its_value`,
     // `e2e_x1339_a_disable_over_a_signal_that_is_no_reset_is_a_guard_and_not_a_pin`,
     // `e2e_x1339_the_declared_resets_and_no_others_are_held_inactive`.
+    if opts.gate_reset_switch_given {
+        // The rebuild keeps the note (a kind it does not regenerate).
+        report.notes.push(gate_reset_ignored_note());
+    }
     if !opts.resets.is_empty()
         && let Ok(file) = crate::adapter::btor2::parser::parse(&btor2)
     {
@@ -9340,8 +9354,11 @@ fn classify_bottom_reason(prop: &PropertyVerdict, stateless_model: bool) -> Bott
 /// SOUNDNESS. Gated to the cube path (`!opts.exact_symbolic`); the exact main path already
 /// ran exact, so there is nothing new to rescue there. A reset the user did not declare is
 /// a free input the exact engine reads like any other, from a start state that is free
-/// where the design gives no `init` (mununu#1283) — the same model the cube engines read
-/// (`e2e_x1339_an_undeclared_reset_is_a_free_input_on_every_engine`).
+/// where the design gives no `init` (mununu#1283) — the same model the cube engines read.
+/// Tests: `e2e_x1339_an_undeclared_reset_is_a_free_input_on_every_engine` (the reset fired
+/// as a transition, asynchronous case),
+/// `x1283_a_violated_from_a_free_start_value_stays_violated_and_names_the_registers` (the
+/// free start).
 /// The exact engine is the differential ORACLE (the 56
 /// `symbolic_bitblast` parity tests), so a definite `Holds`/`Violated` it returns transfers
 /// to the RTL exactly as the main exact branch's does — a Skipped property gaining a
@@ -12169,7 +12186,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        // reset_pinned = true → the ③a exact-first routing is enabled (A.6 sound).
+        // reset_pinned = true → the ③a exact-first routing is enabled.
         let notes = escalate_bottom(
             &mut report,
             COUNTER,
@@ -14748,6 +14765,7 @@ mod tests {
                     ..Default::default()
                 },
                 &VerifyAutoOptions {
+                    resets: vec![("rst_n".to_string(), 1)],
                     symbolic_engine,
                     exact_symbolic,
                     portfolio,
@@ -18420,6 +18438,7 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             portfolio: Some(PortfolioMode::Sequential),
             ..Default::default()
         };
@@ -18790,6 +18809,7 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             portfolio: Some(PortfolioMode::Sequential),
             ..Default::default()
         };
@@ -19030,7 +19050,9 @@ module uart_tx(); endmodule"#;
     /// With nothing declared the reset is free: `a_stays` is VIOLATED (through the reset),
     /// `a_step` HOLDS on every run, and the full-state engine reaches the cover, which needs
     /// the reset fired from the saturated state — the engine reads the reset as a transition
-    /// and starts `q` at any value (mununu#1283); it used to be refused with a free reset.
+    /// (the free start of `q` is mununu#1283's, pinned by
+    /// `x1283_a_violated_from_a_free_start_value_stays_violated_and_names_the_registers`: the
+    /// rows here are the same from `q == 0`); it used to be refused with a free reset.
     /// No engine gives the opposite definite verdict. Declared, the reset is held inactive and
     /// `a_stays` HOLDS.
     #[test]
@@ -19286,6 +19308,7 @@ module uart_tx(); endmodule"#;
                 ..Default::default()
             };
             let opts = VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
                 portfolio: Some(PortfolioMode::Sequential),
                 assume_mode: mode,
                 ..Default::default()
@@ -19402,6 +19425,7 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             portfolio: Some(PortfolioMode::Sequential),
             ..Default::default()
         };
@@ -19600,6 +19624,7 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             portfolio: Some(PortfolioMode::Sequential),
             ..Default::default()
         };
@@ -19684,6 +19709,7 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             portfolio: Some(PortfolioMode::Sequential),
             ..Default::default()
         };
@@ -19768,6 +19794,7 @@ module uart_tx(); endmodule"#;
         // default runs the predicate cube + rescues only. Both are measured.
         let run = |portfolio: Option<PortfolioMode>| {
             let opts = VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
                 portfolio,
                 ..Default::default()
             };
@@ -19882,8 +19909,15 @@ module uart_tx(); endmodule"#;
             frontend: crate::adapter::yosys::SvFrontend::Slang,
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs on the liveness design");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs on the liveness design");
         for p in &report.properties {
             eprintln!(
                 "  {} ({:?}): {:?}\n      {}",
@@ -19967,8 +20001,15 @@ module uart_tx(); endmodule"#;
             frontend: crate::adapter::yosys::SvFrontend::Slang,
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs on the bit-select design");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs on the bit-select design");
         for p in &report.properties {
             eprintln!(
                 "  {} ({:?}): {:?}\n      {}",
@@ -20056,8 +20097,15 @@ module uart_tx(); endmodule"#;
             top: Some("slice_dut".to_string()),
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs on a sliced design");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs on a sliced design");
 
         // The headline: nothing is refused for being a slice any more.
         assert!(
@@ -20270,6 +20318,7 @@ module uart_tx(); endmodule"#;
                 &sources,
                 &yopts,
                 &VerifyAutoOptions {
+                    resets: vec![("rst_n".to_string(), 1)],
                     mutation: mutation.map(|m| Mutation::parse(m).expect("parses")),
                     ..Default::default()
                 },
@@ -20361,7 +20410,10 @@ module uart_tx(); endmodule"#;
                 .collect(),
             ..Default::default()
         };
-        let mut opts = VerifyAutoOptions::default();
+        let mut opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
+            ..Default::default()
+        };
         opts.config_values.insert("rst_n".to_string(), 1);
         verify_auto(&sources, &yopts, &opts)
     }
@@ -20494,6 +20546,7 @@ module uart_tx(); endmodule"#;
                 &sources,
                 &yopts,
                 &VerifyAutoOptions {
+                    resets: vec![("rst_n".to_string(), 1)],
                     assume_mode: mode,
                     symbolic_engine,
                     exact_symbolic,
@@ -20674,6 +20727,7 @@ module uart_tx(); endmodule"#;
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
                 symbolic_engine,
                 exact_symbolic,
                 portfolio,
@@ -20808,6 +20862,7 @@ module uart_tx(); endmodule"#;
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
                 symbolic_engine,
                 exact_symbolic,
                 portfolio,
@@ -20913,8 +20968,15 @@ module uart_tx(); endmodule"#;
             frontend: SvFrontend::Slang,
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs on link_ctrl");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs on link_ctrl");
         for p in &report.properties {
             eprintln!(
                 "  [{:?}] {} ({:?}): {:?}",
@@ -21039,6 +21101,7 @@ module uart_tx(); endmodule"#;
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -21100,7 +21163,7 @@ module uart_tx(); endmodule"#;
             "with the flop stubbed, the FSM state register survives; got {}",
             report.diagnostics.state_register_count
         );
-        // Reset-gating fires on the macro's `disable iff (rst_ni)`.
+        // The declared reset is the one held.
         assert_eq!(
             report.diagnostics.gated_resets,
             vec!["rst_ni=1".to_string()]
@@ -21220,6 +21283,7 @@ endmodule
             ..Default::default()
         };
         let vopts = || VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             must_edge_inference: MustEdgeInference::SmtHyperMust,
             exact_symbolic: true,
             config_values: std::collections::HashMap::from([("rst_n".to_string(), 1u64)]),
@@ -21296,6 +21360,7 @@ endmodule
             ..Default::default()
         };
         let vopts = || VerifyAutoOptions {
+            resets: vec![("rst".to_string(), 0)],
             must_edge_inference: MustEdgeInference::SmtHyperMust,
             exact_symbolic: true,
             ..Default::default()
@@ -21409,6 +21474,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst".to_string(), 0)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 exact_symbolic: true,
                 ..Default::default()
@@ -21496,6 +21562,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 config_values,
                 ..Default::default()
@@ -21727,8 +21794,15 @@ endmodule
             top: Some("partsel".to_string()),
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs on partsel");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs on partsel");
         let by = |label: &str| {
             &report
                 .properties
@@ -21779,8 +21853,15 @@ endmodule
             top: Some("latch_clk".to_string()),
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs on latch_clk");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs on latch_clk");
         let by = |label: &str| {
             report
                 .properties
@@ -21870,6 +21951,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -21953,6 +22035,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -22010,6 +22093,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -22090,6 +22174,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -22109,6 +22194,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 counter_bounds,
                 ..Default::default()
@@ -22195,6 +22281,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -22635,7 +22722,14 @@ endmodule
             crate::adapter::partial_json::PARTIAL_JSON_ENV,
             &path,
         );
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default());
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        );
         let report = report.expect("verify_auto runs end-to-end");
 
         let content = std::fs::read_to_string(&path).expect("the breadcrumb was written");
@@ -22702,8 +22796,15 @@ endmodule
             top: Some("fsm".to_string()),
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs end-to-end");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs end-to-end");
         assert_eq!(report.properties.len(), 2, "two assertions verified");
         // Diagnostics: a self-contained FSM lifts to ≥ 1 state register and
         // black-boxes nothing.
@@ -22767,8 +22868,15 @@ endmodule
         // evaluates a model with a synthesised reset `init` and `rst_n` pinned — two different
         // models, and the oracle (correctly) could not conclude `AG state != 3` on the free one.
         // The initializer makes the oracle's model and verify_auto's agree at cycle 0.
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs end-to-end");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs end-to-end");
 
         // The SAME BTOR2 verify_auto evaluates: single module, no `disable iff`
         // ⇒ no flop stubs / shadows / reset pins, so the lift output is the
@@ -22900,6 +23008,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -23395,6 +23504,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -23534,6 +23644,7 @@ endmodule
                 &sources,
                 &yopts,
                 &VerifyAutoOptions {
+                    resets: vec![("rst_ni".to_string(), 1)],
                     must_edge_inference: MustEdgeInference::SmtHyperMust,
                     symbolic_engine: symbolic,
                     ..Default::default()
@@ -23670,6 +23781,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 exact_symbolic: true,
                 ..Default::default()
             },
@@ -23747,6 +23859,7 @@ endmodule
                 ..Default::default()
             },
             &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
                 config_values: cfg,
                 ..Default::default()
             },
@@ -23792,6 +23905,7 @@ endmodule
                     ..Default::default()
                 },
                 &VerifyAutoOptions {
+                    resets: vec![("rst_n".to_string(), 1)],
                     config_values: cfg.clone(),
                     only_rows: only.map(|rows| rows.iter().map(|s| s.to_string()).collect()),
                     // The CLI's and the API's default (`portfolio-sequential`): the ledger runs
@@ -23909,6 +24023,7 @@ endmodule
                 &sources,
                 &yopts,
                 &VerifyAutoOptions {
+                    resets: vec![("rst_n".to_string(), 1)],
                     config_values: cfg.clone(),
                     ..Default::default()
                 },
@@ -24040,6 +24155,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 exact_symbolic: true,
                 ..Default::default()
             },
@@ -24127,6 +24243,7 @@ endmodule
                 &sources,
                 &yopts,
                 &VerifyAutoOptions {
+                    resets: vec![("rst_ni".to_string(), 1)],
                     exact_symbolic: true,
                     config_values,
                     ..Default::default()
@@ -24205,6 +24322,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
                 config_values: std::collections::HashMap::from([("rst_n".to_string(), 1u64)]),
                 portfolio: Some(PortfolioMode::Sequential),
                 ..Default::default()
@@ -24287,6 +24405,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_src_n".to_string(), 1), ("rst_dst_n".to_string(), 1)],
                 config_values: std::collections::HashMap::from([
                     ("rst_src_n".to_string(), 1u64),
                     ("rst_dst_n".to_string(), 1u64),
@@ -24355,6 +24474,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_src_n".to_string(), 1), ("rst_dst_n".to_string(), 1)],
                 config_values: std::collections::HashMap::from([
                     ("rst_src_n".to_string(), 1u64),
                     ("rst_dst_n".to_string(), 1u64),
@@ -25363,6 +25483,13 @@ mod clock_root_note_tests {
             parse_reset_declarations(&one, false),
             Ok(vec![("rst_ni".to_string(), 1)])
         );
+        let ignored = gate_reset_ignored_note();
+        assert_eq!(ignored.kind, GATE_RESET_IGNORED);
+        assert_eq!(ignored.level, NoteLevel::Info);
+        assert!(ignored.summary.contains("no effect"), "{}", ignored.summary);
+        for said in ["--reset SIGNAL=low|high", "`resets`"] {
+            assert!(ignored.detail.contains(said), "{}", ignored.detail);
+        }
         let err = parse_reset_declarations(&one, true).expect_err("contradiction");
         assert!(
             err.contains("--no-gate-reset") && err.contains("`gate_reset: false`"),

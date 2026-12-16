@@ -339,7 +339,7 @@ endmodule
 
 ```bash
 # The guarantee is decided under GF(grant_cpu == 1) automatically:
-mununu sv verify-auto wb_mem_client.sv
+mununu sv verify-auto wb_mem_client.sv --reset rst_ni=low
 ```
 
 ### An annotation inside a submodule follows it into every instance (mununu#897)
@@ -495,8 +495,12 @@ field:
 > Source of truth: [`sv_verify_auto_handler`](../crates/mununu-core/src/api/handlers.rs#L2356) — surface: API
 
 ```bash
-mununu sv verify-auto my_module.sv
+mununu sv verify-auto my_module.sv --reset rst_ni=low
 ```
+
+**Declare the reset.** `--reset SIGNAL=low|high` (repeatable; API `resets`) names the design's reset and the level at which it is active, as the set-up of a formal tool does. The run starts from the state it leaves and holds it inactive. Nothing is inferred without it: the reset is then a free input and a register the design does not initialise starts at any value. The examples below that show only another flag leave it out for brevity.
+
+> Source of truth: [`parse_reset_declarations`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L1423) — surface: CLI+API
 
 ```jsonc
 // POST /api/v1/sv/verify-auto
@@ -562,7 +566,7 @@ rescue; `decided_by` says which.
 **Do not parse the transcript.** `sv verify-auto --json` emits the *same document* the HTTP API returns, described by [`docs/api-schemas/sv-verify-auto-response.schema.json`](api-schemas/sv-verify-auto-response.schema.json) and pinned by a drift test. One shape, both surfaces:
 
 ```bash
-mununu --quiet sv verify-auto design.sv --source design_sva.sv --top design --json
+mununu --quiet sv verify-auto design.sv --source design_sva.sv --top design --reset rst_ni=low --json
 ```
 
 ```jsonc
@@ -980,7 +984,7 @@ A verification gate never wants "did it pass". It wants **"did exactly this happ
 
 ```bash
 # every property holds, nothing unsupported/unknown/skipped, and there are EXACTLY 8 of them
-mununu sv verify-auto dut.sv --source dut_sva.sv --top dut --expect-all-hold --expect-count 8
+mununu sv verify-auto dut.sv --source dut_sva.sv --top dut --reset rst_ni=low --expect-all-hold --expect-count 8
 
 # a contrast twin: these must be VIOLATED, and every other property must still HOLD
 mununu sv verify-auto faulty.sv --source dut_sva.sv --top dut --expect-violated dut_sva_sva_1
@@ -1486,7 +1490,7 @@ cd examples/verify/ip_opentitan_edn/source && sh run.sh --json --source mununu_p
 `run.sh` is `sv verify-auto edn.sv --top edn --source … --lift-override
 prim_assert.sv=prim_assert_shim.sv --lift-override prim_assert_standard_macros.svh=/dev/null
 --lift-override prim_assert_sec_cm.svh=/dev/null --lift-override prim_alert_sender.sv=prim_alert_sender_lift.sv
---lift-override prim_sparse_fsm_flop.sv=prim_sparse_fsm_flop_lift.sv --pin rst_ni=1`: the SVA is
+--lift-override prim_sparse_fsm_flop.sv=prim_sparse_fsm_flop_lift.sv --reset rst_ni=low`: the SVA is
 extracted from the **real** `prim_assert` macros, the lift sees the **generated synthesis shim** (every
 assertion macro of the real set empty, `INC_ASSERT` defined so the assertion-support logic —
 `prim_count`'s `fpv_err_present`, the `ASSERT_FPV_LINEAR_FSM` `<name>_cond` flop — is in the model;
@@ -1586,7 +1590,7 @@ of 2026-10-22). The posture puts the adversary the check was written for into th
 
 ```bash
 # the countermeasures' own sites: for every error → alert chain, the cells its flag compares
-mununu sv verify-auto edn.sv --top edn … --fault-model sec-cm --pin rst_ni=1 --pin alert_rx_i=85
+mununu sv verify-auto edn.sv --top edn … --fault-model sec-cm --reset rst_ni=low --pin alert_rx_i=85
 # the "before" instrument: select the sites, inject nothing, run the antecedent-vacuity check
 mununu sv verify-auto edn.sv --top edn … --fault-model sec-cm:0
 # named sites, one global budget of two injections after a 10-cycle warm-up

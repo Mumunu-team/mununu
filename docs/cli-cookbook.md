@@ -148,7 +148,7 @@ scripts/cdc_formal_sby.sh --top top --mode bmc --depth 20 rtl/top.sv
 
 ```bash
 # every property and its verdict
-mununu --quiet sv verify-auto rtl/mod.sv --source rtl/mod_sva.sv --top mod --json \
+mununu --quiet sv verify-auto rtl/mod.sv --source rtl/mod_sva.sv --top mod --reset rst_ni=low --json \
   | jq -r '.properties[] | "\(.name) \(.outcome)"'
 
 # declare the design's reset (active-low here): the run starts from the state it leaves and
@@ -193,7 +193,7 @@ A gate rarely wants "did it pass" — it wants "did exactly this happen":
 
 ```bash
 # every property holds, nothing unsupported/unknown/skipped, and EXACTLY 8 of them
-mununu sv verify-auto rtl/mod.sv --source rtl/mod_sva.sv --top mod --expect-all-hold --expect-count 8
+mununu sv verify-auto rtl/mod.sv --source rtl/mod_sva.sv --top mod --reset rst_ni=low --expect-all-hold --expect-count 8
 
 # a contrast twin: these must be VIOLATED, every other property must still HOLD
 mununu sv verify-auto rtl/faulty.sv --source rtl/mod_sva.sv --top mod --expect-violated mod_sva_sva_1
