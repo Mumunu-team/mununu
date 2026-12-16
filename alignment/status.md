@@ -6,7 +6,7 @@ Kowloon at `ecf76bf`. One row per step, and per slice and level.
 | --- | --- | --- | --- | --- |
 | Deep breath | called 2026-12-15 on `laptop`; relayed to `box` and reported confirmed there; the Linux laptop not reached | — | — | — |
 | Pre-flight | reported 2026-12-15; open: how a blind session is started | — | — | — |
-| 0. Inventory | not started; held by the maintainer until the four `soundness` issues (#1281, #1326, #1338, #1339) are closed | — | — | — |
+| 0. Inventory | not started; held by the maintainer until the six `soundness` issues (#1281, #1326, #1338, #1339, #1342, #1344) are closed | — | — | — |
 | 1. Pilot: `templates` (a pilot, not an area) | not started | — | — | — |
 | 2. Baseline | not started | — | — | — |
 | 3. Propose classes | not started | — | — | — |

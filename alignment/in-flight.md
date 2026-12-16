@@ -41,17 +41,21 @@ One line per item: what — branch — files — capability — state — ruling
 - GitHub Actions schedules (the nightly `e2e.yml`, `tracker-audit.yml`) run on their own and are not stopped by this list.
 - Reported by another session on this machine, not verified here: the `Review gate` workflow has failed at start-up on every pull-request event since 2026-12-13. A question for the maintainer; CI configuration is not changed by alignment work.
 
-## Wrong-result fixes under way (not frozen), as of 2026-12-15 evening
+## Wrong-result fixes under way (not frozen), as of 2026-12-16
 
-- `default disable iff` not read, and a `disable iff` taken for a reset and pinned — `fix/default-disable-iff-1281` (worktree `../.worktrees/mununu-1281` on `laptop`) — `adapter/slang/translate.rs`, `extract.rs`, `verify_auto.rs`, `verify_auto_text.rs`, the CLI's report line, `api/models.rs` and its schema, three documents — `sv verify-auto` — pull request #1337 open at `052ddcbb`, for #1281 and #1339; waits for the image sweep and the cross-review from `box`.
-- Out-of-range dynamic select reads zero — `fix/dynamic-select-past-the-vector-1326` (on `box`) — the shared lift script in `adapter/yosys/mod.rs`, a class entry, a briefing, three tests — every `sv` verb's lift — pull request #1340 open at `33858fac`, for #1326; reviewed from `laptop`: changes requested.
+- `default disable iff` not read, and a `disable iff` taken for a reset and pinned — `fix/default-disable-iff-1281` (worktree `../.worktrees/mununu-1281` on `laptop`) — `adapter/slang/translate.rs`, `extract.rs`, `verify_auto.rs`, `verify_auto_text.rs`, the CLI's report line, `api/models.rs` and its schema, three documents — `sv verify-auto` — pull request #1337 open at `f8e4edfc`, for #1281 and #1339. It now also makes the reset of a run a declaration (`--reset`), with nothing inferred; a further round is uncommitted in the worktree. Waits for the image sweep and the cross-review from `box`.
+- Out-of-range dynamic select reads zero — `fix/dynamic-select-past-the-vector-1326` (on `box`) — the shared lift script in `adapter/yosys/mod.rs`, a class entry, a briefing, three tests — every `sv` verb's lift — pull request #1340 open at `9949c8a5`, for #1326; reviewed three times from `laptop`, the third with one item left, which `box` is fixing in a further head.
 - #1338 — no branch; `box` is to take it once its user confirms there.
+- #1342 — no branch; from `laptop`, after #1337 merges.
+- #1344 — no branch.
 
 ## Open issues
 
-57 open on 2026-12-15 evening. 53 carry `alignment-hold`: the 44 that had it, and 9 the maintainer had labelled on 2026-12-15 after reading them (#1278, #1307, #1308, #1311, #1317, #1319, #1320, #1323, #1333). Four carry `soundness` and are not frozen; the maintainer ruled that all four are closed before the inventory starts:
+61 open on 2026-12-16: the 57 of 2026-12-15 evening and four filed since (#1341, #1342, #1343, #1344). #1341 and #1343, filed from the reviews of #1337, carry neither `soundness` nor `alignment-hold` yet. 53 carry `alignment-hold`: the 44 that had it, and 9 the maintainer had labelled on 2026-12-15 after reading them (#1278, #1307, #1308, #1311, #1317, #1319, #1320, #1323, #1333). Six carry `soundness` and are not frozen; the maintainer ruled that all of them are closed before the inventory starts (four on 2026-12-15, #1342 and #1344 on 2026-12-16):
 
 - #1281 — `sv verify-auto`: a wrong-polarity `disable iff` gives opposite verdicts in its default and inline forms. Rechecked on the released 0.5.12: unchanged. Fix in #1337.
 - #1326 — a dynamic select past the end of its vector reads zero where the language gives `x`. Fix in #1340.
 - #1338 — filed 2026-12-15 from `box` while enumerating the cases of #1326: an unpacked-array read or write past the array's end is ordinary storage in the model.
 - #1339 — filed 2026-12-15 from the cross-review of #1337: a `disable iff` over one signal that is no reset is pinned for the whole run. Reproduced on the released 0.5.12. Fix in #1337.
+- #1342 — filed 2026-12-16 from the sibling sweep of #1337: `btor2 check-fsm`, the CDC lint, the recoverability verbs and the synthesis posture model still take the reset from the design's structure and have no way to declare one.
+- #1344 — filed 2026-12-16 from `box` after the third review of #1340: one placement shape of an out-of-range select (a second `$bwmux` reading the cell on `B` with a select of its own) is still zero-filled. No front end is shown to produce it.
