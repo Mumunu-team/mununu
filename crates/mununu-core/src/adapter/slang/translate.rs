@@ -266,19 +266,6 @@ pub struct SliceSignal {
     pub lsb: u32,
 }
 
-/// A `disable iff (...)` condition that is one 1-bit signal (possibly negated). Whether the
-/// signal is a reset of the design is not known here, and it is never pinned on this record
-/// (mununu#1339).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResetSignal {
-    /// The signal's name (matches the lifted BTOR2 input when it is one).
-    pub signal: String,
-    /// The value that makes the disable condition FALSE, at which the property is enabled:
-    /// `1` for `disable iff (!rst_n)`, `0` for `disable iff (rst)`. For a correctly written
-    /// reset disable this is the reset's inactive value.
-    pub inactive_value: u64,
-}
-
 /// Result of translating a whole `--ast-json` document.
 #[derive(Debug, Clone, Default)]
 pub struct TranslationReport {
@@ -291,12 +278,11 @@ pub struct TranslationReport {
     /// mununu#565: bit-slices the translated formulas reference as atoms (deduped). The BTOR2
     /// augmentation mints a named `slice` node per entry; empty means no slice was used.
     pub required_slices: Vec<SliceSignal>,
-    /// The single-signal `disable iff` conditions of the properties (deduped): the signal
-    /// and the value at which the property is ENABLED. A record of what the properties say,
-    /// never the source of a pin (mununu#1339): the guard stays in the formula, and
-    /// `sv verify-auto` reads this only to say when a pinned reset leaves a property
-    /// disabled at every cycle.
-    pub reset_signals: Vec<ResetSignal>,
+    /// The `disable iff` conditions of the properties, as the formulas carry them (deduped;
+    /// a constant condition is not listed). A record of what the properties say, never the
+    /// source of a pin (mununu#1339): `sv verify-auto` reads it to say when the pinned
+    /// resets leave a condition true at every cycle.
+    pub disable_conditions: Vec<String>,
     /// mununu#897 — every instance occurrence in the elaborated design as `(module, prefix)`:
     /// the body's definition name and the hierarchical prefix its registers carry after the
     /// flatten (`""` for the top, `"u_rx."`, `"gen_cnts[1].u_ack_sm."`). What lets an annotation
@@ -650,7 +636,7 @@ pub fn translate_ast_json_with_source(
             m.exprs.clear();
             m.shadows.clear();
         });
-        match translate_one(spec, kind, &mut report.reset_signals) {
+        match translate_one(spec, kind, &mut report.disable_conditions) {
             Ok(formula) => {
                 // Phase 2: the expressions (and their `$past` shadows) this formula reads.
                 let (exprs, shadows) = MINT.with(|m| {
@@ -2160,7 +2146,7 @@ fn collect_shadow_signals(node: &Value, out: &mut Vec<ShadowSignal>) {
 fn translate_one(
     spec: &Value,
     kind: SvaKind,
-    reset_signals: &mut Vec<ResetSignal>,
+    disables: &mut Vec<String>,
 ) -> Result<String, String> {
     if kind == SvaKind::Cover && uses_eventuality(spec) {
         return Err(
@@ -2170,7 +2156,7 @@ fn translate_one(
                 .to_string(),
         );
     }
-    let body = property_body_as(spec, reset_signals, kind == SvaKind::Cover)?;
+    let body = property_body_as(spec, disables, kind == SvaKind::Cover)?;
     let formula = match kind {
         SvaKind::Assert | SvaKind::Assume => format!("nu X. (({body}) && [] X)"),
         SvaKind::Cover => format!("mu X. (({}) || <> X)", cover_body(&body)?),
@@ -2281,71 +2267,11 @@ fn recoverability_companion_formula(ef_formula: &str) -> Result<String, String> 
     Ok(companion)
 }
 
-/// Recognize a `disable iff` condition that is a single (possibly negated,
-/// possibly `!= 0`-wrapped) 1-bit signal, and return the signal + the value
-/// that makes the condition FALSE (the property enabled). Returns `None` for a
-/// compound condition. The shape says nothing about whether the signal is a
-/// reset of the design; nothing is pinned on it (mununu#1339).
-///
-/// Recognized shapes (the dominant SVA idioms):
-/// - `rst` (1-bit `NamedValue`) → active-high; inactive value `0`.
-/// - `!rst_n` (`LogicalNot`/`BitwiseNot` of a 1-bit signal) → active-low;
-///   inactive value `1`.
-/// - `(<lhs>) !== '0` (`Inequality`/`CaseInequality` with a `0` RHS — the
-///   OpenTitan ``ASSERT`` macro form) → same polarity as `<lhs>`.
-fn extract_reset_signal(cond: &Value) -> Option<ResetSignal> {
-    let cond = unwrap(cond);
-    let kind = cond.get("kind").and_then(Value::as_str)?;
-    match kind {
-        "NamedValue" => {
-            if signal_width(cond) != 1 {
-                return None;
-            }
-            let name = signal_name(cond).ok()?;
-            Some(ResetSignal {
-                signal: name.to_string(),
-                inactive_value: 0,
-            })
-        }
-        "UnaryOp" => {
-            let op = cond.get("op").and_then(Value::as_str)?;
-            if !matches!(op, "LogicalNot" | "BitwiseNot") {
-                return None;
-            }
-            let operand = unwrap(child(cond, "operand").ok()?);
-            if operand.get("kind").and_then(Value::as_str)? != "NamedValue"
-                || signal_width(operand) != 1
-            {
-                return None;
-            }
-            let name = signal_name(operand).ok()?;
-            Some(ResetSignal {
-                signal: name.to_string(),
-                inactive_value: 1,
-            })
-        }
-        // `(<lhs>) !== '0` — the `!= 0` wrapper preserves the LHS's truth, so
-        // the reset polarity is the LHS's.
-        "BinaryOp" => {
-            let op = cond.get("op").and_then(Value::as_str)?;
-            if !matches!(op, "Inequality" | "CaseInequality") {
-                return None;
-            }
-            let right = unwrap(child(cond, "right").ok()?);
-            if sv_integer(right) != Some(0) {
-                return None;
-            }
-            extract_reset_signal(child(cond, "left").ok()?)
-        }
-        _ => None,
-    }
-}
-
 /// Translate an `AssertionExpr` into the per-step propositional body (the part
 /// inside `nu X. (BODY && []X)` / `mu X. (BODY || <>X)`).
 #[cfg(test)]
-fn property_body(spec: &Value, reset_signals: &mut Vec<ResetSignal>) -> Result<String, String> {
-    property_body_as(spec, reset_signals, false)
+fn property_body(spec: &Value, disables: &mut Vec<String>) -> Result<String, String> {
+    property_body_as(spec, disables, false)
 }
 
 /// [`property_body`] for a property of a known kind. `cover` says the body will be read over
@@ -2353,18 +2279,18 @@ fn property_body(spec: &Value, reset_signals: &mut Vec<ResetSignal>) -> Result<S
 /// is a kept `disable iff`, which excuses an `assert` and withholds a `cover`.
 fn property_body_as(
     spec: &Value,
-    reset_signals: &mut Vec<ResetSignal>,
+    disables: &mut Vec<String>,
     cover: bool,
 ) -> Result<String, String> {
     let k = spec.get("kind").and_then(Value::as_str).unwrap_or("?");
     match k {
         // `@(posedge clk) P` — one CLTS step is one clock edge; strip the clock.
-        "Clocking" => property_body_as(child(spec, "expr")?, reset_signals, cover),
+        "Clocking" => property_body_as(child(spec, "expr")?, disables, cover),
         // `disable iff (r) P` — vacuously true while disabled: `(r || body)`. The guard is
         // ALWAYS kept (mununu#1339): a single-signal condition used to be taken for a reset,
         // dropped from the formula and pinned for the whole run, which removed every run on
         // which a signal that is no reset (`flush_i`) rises — a HOLDS on fewer runs than the
-        // property asks about. The signal is still recorded, for the report only.
+        // property asks about. The condition is recorded, for the report only.
         "DisableIff" => {
             let cond_node = child(spec, "condition")?;
             // `disable iff ((0) !== '0)` — OpenTitan's `ASSERT(name, prop, clk, 0)`: a constant
@@ -2378,40 +2304,42 @@ fn property_body_as(
                             .into(),
                     );
                 }
-                return property_body_as(child(spec, "expr")?, reset_signals, cover);
+                return property_body_as(child(spec, "expr")?, disables, cover);
             }
-            let inner = property_body_as(child(spec, "expr")?, reset_signals, cover)?;
-            if let Some(rs) = extract_reset_signal(cond_node)
-                && !reset_signals.contains(&rs)
-            {
-                reset_signals.push(rs);
-            }
+            let inner = property_body_as(child(spec, "expr")?, disables, cover)?;
             let cond = bool_expr(cond_node)?;
+            if !disables.contains(&cond) {
+                disables.push(cond.clone());
+            }
             // mununu#1281 — a disabled attempt of a `cover` is no hit: the cover asks for a
             // run on which the body is seen and the disable is false at each cycle the body
             // looks at — `(!D && B)` on the body as the cover reads it (`<>` steps), where an
             // `assert` gets `(D || B)`. The universal guard on a cover (`EF (D || B)`) was
             // reached wherever the disable was. A body that cannot be guarded so is refused:
             // a first-cycle guard alone would count a hit disabled mid-way.
-            // SOUNDNESS: for a one-cycle body the guard is exact. For a longer one each block
-            // sees the disable at its own cycle and at the start, not at the cycles between
-            // (as for an assert, mununu#705): the cover may count a hit the standard disables
-            // mid-way — an over-approximation of "reached", the same bound the assert's guard
-            // has. Tests: `x1281_a_kept_disable_excuses_an_assert_and_withholds_a_cover`,
+            // SOUNDNESS: the guard sits on the boolean blocks, so it is exact when every cycle
+            // of the sequence has one (`a`, `a ##1 b ##1 c`). A cycle with no block (the gap of
+            // `b ##2 c`) would go unguarded, and a hit the standard disables there would count:
+            // a `reached` that is not one, the unsound direction for a cover (for an assert the
+            // same gap only makes the check stronger, mununu#705). Such a cover is refused.
+            // Tests: `x1281_a_kept_disable_excuses_an_assert_and_withholds_a_cover`,
             // `x1281_a_cover_of_a_sequence_under_a_kept_disable_guards_every_cycle`.
             if cover {
+                // The reasons speak of the SystemVerilog, not of the formula.
+                let refused = || {
+                    "a `cover` of this sequence under a `disable iff` is not supported: the \
+                     disable cannot be applied to each cycle of the sequence (a mununu \
+                     limitation). Cover the part that matters on its own, or write the \
+                     condition into the covered sequence (`!(<disable>) && …`) and drop \
+                     the `disable iff`."
+                        .to_string()
+                };
                 let reached = cover_body(&inner)?;
-                // The guard's own reasons speak of the formula, not of the SystemVerilog.
-                return super::assume_guarantee::guard_with_disable(&reached, &cond, true).map_err(
-                    |_| {
-                        "a `cover` of this sequence under a `disable iff` is not supported: the \
-                         disable cannot be applied to each cycle of the sequence (a mununu \
-                         limitation). Cover the part that matters on its own, or write the \
-                         condition into the covered sequence (`!(<disable>) && …`) and drop \
-                         the `disable iff`."
-                            .to_string()
-                    },
-                );
+                if reached.contains("<> <>") {
+                    return Err(refused());
+                }
+                return super::assume_guarantee::guard_with_disable(&reached, &cond, true)
+                    .map_err(|_| refused());
             }
             // mununu#705 — the disable guards every boolean block at the cycle it is evaluated,
             // not only the attempt's first (`assume_guarantee::guard_with_disable`). A body this
@@ -2428,8 +2356,8 @@ fn property_body_as(
         // `P1 and P2` in property position (IEEE 1800 16.12.8): both hold at the start — the
         // conjunction. (`expand_local_vars` chains its per-member implications with it.)
         "Binary" if spec.get("op").and_then(Value::as_str) == Some("And") => {
-            let l = property_body_as(child(spec, "left")?, reset_signals, cover)?;
-            let r = property_body_as(child(spec, "right")?, reset_signals, cover)?;
+            let l = property_body_as(child(spec, "left")?, disables, cover)?;
+            let r = property_body_as(child(spec, "right")?, disables, cover)?;
             Ok(format!("({l} && {r})"))
         }
         "Binary" => {
@@ -5775,18 +5703,11 @@ mod tests {
         let body = property_body(&spec, &mut Vec::new()).expect("translates");
         assert_eq!(body, "((!(rst_n)) || a)");
 
-        // mununu#1339 — the guard is never dropped; the single-signal condition is recorded.
-        let mut resets = Vec::new();
-        let kept = property_body(&spec, &mut resets).expect("translates");
+        // mununu#1339 — the guard is never dropped; the condition is recorded as written.
+        let mut disables = Vec::new();
+        let kept = property_body(&spec, &mut disables).expect("translates");
         assert_eq!(kept, body, "the disable stays a guard");
-        assert_eq!(
-            resets,
-            vec![ResetSignal {
-                signal: "rst_n".to_string(),
-                inactive_value: 1,
-            }],
-            "active-low reset recorded with inactive value 1"
-        );
+        assert_eq!(disables, vec!["(!(rst_n))".to_string()]);
     }
 
     /// A labelled concurrent assertion as slang serialises it: a procedural block whose `Block`
@@ -5936,7 +5857,7 @@ mod tests {
     }
 
     /// mununu#1281 — the default form and the inline form of one disable condition are one
-    /// property: the same formula, guard included (mununu#1339), and the same signal recorded.
+    /// property: the same formula, guard included (mununu#1339), and the same condition recorded.
     /// The issue's reproducer got opposite verdicts from the two.
     #[test]
     fn x1281_the_default_and_the_inline_form_of_a_disable_translate_alike() {
@@ -5980,8 +5901,12 @@ mod tests {
                     formula_of(&d, label)
                 );
             }
-            assert_eq!(d.reset_signals, i.reset_signals);
-            assert_eq!(d.reset_signals.len(), 1, "the disable names one signal");
+            assert_eq!(d.disable_conditions, i.disable_conditions);
+            assert_eq!(
+                d.disable_conditions.len(),
+                1,
+                "one condition, recorded once"
+            );
         }
     }
 
@@ -6044,30 +5969,45 @@ mod tests {
                 format!("mu X. ((((!({D})) && (!(q_o)))) || <> X)"),
                 "`c`, {at}"
             );
-            assert!(
-                report.reset_signals.is_empty(),
-                "a compound disable records no single signal: {at}"
+            assert_eq!(
+                report.disable_conditions,
+                vec![D.to_string()],
+                "a compound condition is recorded like any other: {at}"
             );
         }
     }
 
-    /// mununu#1281 — a multi-cycle cover under a kept disable: every block of the cover's own
-    /// body (`<>` steps) is guarded `!D && B`, and the result is a body `cover_body` leaves as
-    /// it is, so `translate_one` reading it again changes nothing.
+    /// mununu#1281 — a multi-cycle cover under a kept disable. When every cycle of the sequence
+    /// has a boolean block (`a ##1 b ##1 c`) each is guarded `!D && B`; a sequence with a cycle
+    /// that has none (the gap of `a ##1 b ##2 c`) would leave that cycle unguarded and count a
+    /// hit the standard disables, so it is refused with what the user can write instead.
     #[test]
     fn x1281_a_cover_of_a_sequence_under_a_kept_disable_guards_every_cycle() {
-        // a ##1 b ##2 c, as `property_body_as` writes it for an assert.
-        let reached = cover_body("(a && [] (b && [] [] c))").expect("a chain");
-        assert_eq!(reached, "(a && <> (b && <> <> c))");
-        let guarded =
-            crate::adapter::slang::assume_guarantee::guard_with_disable(&reached, "d", true)
-                .expect("an existential body takes the guard");
+        let flag = |addr: u64, name: &str| serde_json::json!({"kind": "Simple", "expr": named(addr, name)});
+        let chain = |gap: u64| {
+            serde_json::json!({"kind": "DisableIff", "condition": named(9, "d"), "expr":
+                {"kind": "SequenceConcat", "elements": [
+                    {"sequence": flag(1, "a"), "min": 0, "max": 0},
+                    {"sequence": flag(2, "b"), "min": 1, "max": 1},
+                    {"sequence": flag(3, "c"), "min": gap, "max": gap}]}})
+        };
+        let guarded = property_body_as(&chain(1), &mut Vec::new(), true)
+            .expect("every cycle has a block to guard");
         assert_eq!(
             guarded,
-            "(((!(d)) && a) && <> (((!(d)) && b) && <> <> ((!(d)) && c)))"
+            "(((!(d)) && a) && <> (((!(d)) && b) && <> ((!(d)) && c)))"
         );
         assert_eq!(cover_body(&guarded).expect("already a cover body"), guarded);
         crate::mu_calculus::parser::parse(&format!("mu X. (({guarded}) || <> X)")).expect("parses");
+
+        let refused = property_body_as(&chain(2), &mut Vec::new(), true)
+            .expect_err("the gap cycle cannot be guarded");
+        assert!(
+            refused.contains("a mununu limitation") && refused.contains("drop the `disable iff`"),
+            "{refused}"
+        );
+        // The same sequence as an assert is kept: there the gap only makes the check stronger.
+        property_body_as(&chain(2), &mut Vec::new(), false).expect("an assert takes the guard");
     }
 
     /// mununu#1281 — a `disable iff` anywhere in the property is the property's own: the one a
@@ -6083,52 +6023,6 @@ mod tests {
         assert_eq!(wrapped["kind"], "DisableIff");
         assert_eq!(wrapped["condition"], not_rst());
         assert_eq!(wrapped["expr"], not_q());
-    }
-
-    #[test]
-    fn extract_reset_signal_recognizes_common_idioms() {
-        // active-high `disable iff (rst)` → inactive value 0.
-        let active_high = serde_json::json!({"kind": "NamedValue", "symbol": "1 rst"});
-        assert_eq!(
-            extract_reset_signal(&active_high),
-            Some(ResetSignal {
-                signal: "rst".to_string(),
-                inactive_value: 0
-            })
-        );
-        // active-low `disable iff (!rst_n)` → inactive value 1.
-        let active_low = serde_json::json!({
-            "kind": "UnaryOp", "op": "LogicalNot",
-            "operand": {"kind": "NamedValue", "symbol": "1 rst_n"}
-        });
-        assert_eq!(
-            extract_reset_signal(&active_low),
-            Some(ResetSignal {
-                signal: "rst_n".to_string(),
-                inactive_value: 1
-            })
-        );
-        // OpenTitan macro `(!rst_ni) !== '0` → same polarity as the LHS (1).
-        let macro_form = serde_json::json!({
-            "kind": "BinaryOp", "op": "CaseInequality",
-            "left": {"kind": "UnaryOp", "op": "LogicalNot",
-                     "operand": {"kind": "NamedValue", "symbol": "1 rst_ni", "type": "logic"}},
-            "right": {"kind": "UnbasedUnsizedIntegerLiteral", "value": "1'b0"}
-        });
-        assert_eq!(
-            extract_reset_signal(&macro_form),
-            Some(ResetSignal {
-                signal: "rst_ni".to_string(),
-                inactive_value: 1
-            })
-        );
-        // A multi-signal condition is NOT recognized (left as a kept guard).
-        let complex = serde_json::json!({
-            "kind": "BinaryOp", "op": "LogicalOr",
-            "left": {"kind": "NamedValue", "symbol": "1 rst"},
-            "right": {"kind": "NamedValue", "symbol": "2 clr"}
-        });
-        assert_eq!(extract_reset_signal(&complex), None);
     }
 
     #[test]

@@ -331,6 +331,7 @@ pub fn run_fingerprint(
         must_edge_inference,
         must_edge_auto,
         gate_reset,
+        resets,
         auto_stub_flops,
         config_values,
         counter_bounds,
@@ -361,6 +362,7 @@ pub fn run_fingerprint(
     let _ = writeln!(
         t,
         "iter {max_iterations} must {must_edge_inference:?}/{must_edge_auto} gate {gate_reset} \
+         resets {resets:?} \
          stub {auto_stub_flops} pins {} bounds {} hints {predicate_hints:?} localize {localize} \
          symbolic {symbolic_engine} exact {exact_symbolic} portfolio {portfolio:?} rescue \
          {rescue_bottom_safety}/{rescue_bottom_liveness}/{rescue_bottom_recoverability} defer \

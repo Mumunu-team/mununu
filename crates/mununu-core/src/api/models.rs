@@ -2070,6 +2070,13 @@ pub struct SvMutateRequest {
     /// Reset-gating (pin the reset inactive + inject the post-reset init). Default `true`.
     #[serde(default)]
     pub gate_reset: Option<bool>,
+    /// The design's resets, declared: each entry `"signal=low"` or `"signal=high"`, the
+    /// level at which the reset is active (`"rst_ni=low"`). The run starts from the state
+    /// they leave and holds them inactive; nothing else is taken for a reset. Default
+    /// empty: the resets are inferred from the design and the report's `resets-inferred`
+    /// note lists them. An entry that names no input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
     /// Must-edge inference (`"smt-hyper-must"` gives sound νμ verdicts for a
     /// recoverability property under `drop-reset`). Default (absent or `"auto"`,
     /// mununu#663): per-target must for Liveness/Mixed-class properties, may-only for the
@@ -2393,11 +2400,18 @@ pub struct SvVerifyAutoRequest {
     /// property.
     #[serde(default)]
     pub must_edge_inference: Option<String>,
-    /// Reset-gating: drop recognized `disable iff (reset)` guards and pin the
-    /// reset input inactive at the model level (default `true`). Set `false`
-    /// to keep the guard and leave the reset free.
+    /// Reset-gating: pin the design's reset inputs inactive at the model level
+    /// (default `true`). Set `false` to leave them free. A `disable iff` stays
+    /// a guard in its formula either way.
     #[serde(default)]
     pub gate_reset: Option<bool>,
+    /// The design's resets, declared: each entry `"signal=low"` or `"signal=high"`, the
+    /// level at which the reset is active (`"rst_ni=low"`). The run starts from the state
+    /// they leave and holds them inactive; nothing else is taken for a reset. Default
+    /// empty: the resets are inferred from the design and the report's `resets-inferred`
+    /// note lists them. An entry that names no input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
     /// Auto-inject behavioral stubs for cut flop primitives (e.g. OpenTitan's
     /// `prim_sparse_fsm_flop`) so the register survives the lift (default
     /// `true`). Set `false` to leave cut flops reported as black-boxed.

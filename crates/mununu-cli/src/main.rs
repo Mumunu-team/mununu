@@ -2316,11 +2316,18 @@ struct SvVerifyAutoArgs {
     /// `smt-hyper-must` gives sound νμ verdicts on every property.
     #[arg(long, value_enum, default_value_t = MustEdgeInferenceArg::Auto)]
     must_edge_inference: MustEdgeInferenceArg,
-    /// Disable reset-gating: keep `disable iff (reset)` guards in the formulas
-    /// and leave the reset input free (by default the guard is dropped and the
-    /// reset is pinned inactive so the running design is verified).
+    /// Disable reset-gating: leave the design's reset inputs free (by default
+    /// each is pinned inactive, so the running design is verified). A
+    /// `disable iff` stays a guard in its formula either way.
     #[arg(long = "no-gate-reset")]
     no_gate_reset: bool,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive; nothing else is
+    /// taken for a reset. With no `--reset` the resets are inferred from the design
+    /// and the report says which (`resets-inferred`). Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
     /// Disable auto-injection of behavioral stubs for cut flop primitives
     /// (e.g. OpenTitan's `prim_sparse_fsm_flop`). By default a cut flop is
     /// stubbed so its register survives the lift; pass this to leave it cut.
@@ -2755,6 +2762,13 @@ struct SvMutateArgs {
     /// Disable reset-gating (keep the reset a free input). Default: reset-gated.
     #[arg(long)]
     no_gate_reset: bool,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive; nothing else is
+    /// taken for a reset. With no `--reset` the resets are inferred from the design
+    /// and the report says which (`resets-inferred`). Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
     /// Must-edge inference — `smt-hyper-must` gives sound νμ verdicts (needed for a
     /// recoverability property to flip under `drop-reset`). Default `auto`
     /// (mununu#663): per-target must for Liveness/Mixed-class properties, may-only for the rest.
@@ -4955,6 +4969,17 @@ fn sorted_pins(entries: &[String]) -> Result<Vec<(String, u64)>, String> {
     Ok(pins)
 }
 
+/// `--reset SIGNAL=low|high` entries as `(signal, inactive value)`.
+fn parse_resets(entries: &[String]) -> Result<Vec<(String, u64)>, String> {
+    entries
+        .iter()
+        .map(|e| {
+            mununu_core::adapter::slang::verify_auto::parse_reset_declaration(e)
+                .map_err(|m| format!("--reset: {m}"))
+        })
+        .collect()
+}
+
 fn parse_config_values(
     entries: &[String],
 ) -> Result<std::collections::HashMap<String, u64>, String> {
@@ -5039,6 +5064,7 @@ fn sv_verify_auto(args: SvVerifyAutoArgs) -> Result<(), String> {
         must_edge_inference,
         must_edge_auto,
         gate_reset: !args.no_gate_reset,
+        resets: parse_resets(&args.reset)?,
         auto_stub_flops: !args.no_auto_stub_flops,
         config_values,
         counter_bounds,
@@ -7924,6 +7950,7 @@ fn sv_mutate(args: SvMutateArgs) -> Result<(), String> {
         must_edge_inference,
         must_edge_auto,
         gate_reset: !args.no_gate_reset,
+        resets: parse_resets(&args.reset)?,
         symbolic_engine: args.engine == EngineArg::Symbolic,
         exact_symbolic: args.engine == EngineArg::ExactSymbolic,
         portfolio: match args.engine {

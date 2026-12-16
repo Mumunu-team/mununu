@@ -151,6 +151,11 @@ scripts/cdc_formal_sby.sh --top top --mode bmc --depth 20 rtl/top.sv
 mununu --quiet sv verify-auto rtl/mod.sv --source rtl/mod_sva.sv --top mod --json \
   | jq -r '.properties[] | "\(.name) \(.outcome)"'
 
+# declare the design's reset (active-low here): the run starts from the state it leaves and
+# holds it inactive; without --reset the reset is inferred and the report says which
+mununu --quiet sv verify-auto rtl/mod.sv --top mod --reset rst_ni=low --json \
+  | jq -r '.diagnostics.gated_resets[]'
+
 # anything that did NOT translate, with mununu's own reason
 mununu --quiet sv verify-auto rtl/mod.sv --json | jq -r '.unsupported[] | "\(.name): \(.reason)"'
 

@@ -2493,7 +2493,7 @@ works when you want the intermediate BTOR2.)
 
 ### 3. Coverage is a fragment, and verdicts are honest
 
-> Source of truth: [`property_body_as`](../crates/mununu-core/src/adapter/slang/translate.rs#L2382) + [`bool_expr`](../crates/mununu-core/src/adapter/slang/translate.rs#L3197) (the translator `sv verify-auto` runs; the executable table `the_shipped_fragment_truth_table` in the same file has one row per supported and per rejected form, against the real slang 11.0.448 shapes in `adapter/slang/testdata/sva_fragment_forms.{sv,ast.json}`) — surface: (CLI+API)
+> Source of truth: [`property_body_as`](../crates/mununu-core/src/adapter/slang/translate.rs#L2280) + [`bool_expr`](../crates/mununu-core/src/adapter/slang/translate.rs#L3100) (the translator `sv verify-auto` runs; the executable table `the_shipped_fragment_truth_table` in the same file has one row per supported and per rejected form, against the real slang 11.0.448 shapes in `adapter/slang/testdata/sva_fragment_forms.{sv,ast.json}`) — surface: (CLI+API)
 
 The SVA translator supports a defined fragment; assertions outside it come back in the `unsupported`
 list **with a reason**, never dropped. Since 2026-10-14 the fragment is an executable table in the
@@ -2509,7 +2509,7 @@ repo, so the lists below cannot drift from the code without a red test.
 | `$onehot` / `$onehot0` (≤ 32-bit), `x inside {v, [lo:hi], …}` (≤ 64 values) | value-set disjunctions over the comparison fragment | #204, XL.6 |
 | `sig[hi:lo]` slices, reductions `\|x` `&x`, `reg OP reg`, `reg == $past(reg) + k` | minted slice signals; relational / addend atoms | #565, XL.1c, H.D/H.G |
 | enum members, `parameter` / `localparam` references | the elaborated integer | XL.6b, #632 |
-| `disable iff (r)` | a guard at every cycle of the attempt: `(r \|\| body)` for an `assert` / `assume`, `(!r && body)` for a `cover`. Never the source of a pin: the run pins the resets the design's registers show, and a disable that reads one shows its value (`true` / `false`) in the reported formula | XL.1c, mununu#1339 |
+| `disable iff (r)` | a guard at every cycle of the attempt: `(r \|\| body)` for an `assert` / `assume`, `(!r && body)` for a `cover`. Never the source of a pin: the run holds the declared resets (`--reset`), or with none declared the ones it infers from the design, and a disable that reads one shows its value (`true` / `false`) in the reported formula | XL.1c, mununu#1339 |
 | `default disable iff (r);` | the same, for every concurrent assertion of the declaring scope and of the generate blocks nested in it that has no `disable iff` of its own (IEEE 1800-2017 §16.15); a nested scope's own default replaces it, and it does not reach into an instantiated module | mununu#1281 |
 | constant bit-select `sig[k]` (packed vector, typedef or packed struct) | the 1-bit slice, bare in boolean position; `$rose` / `$fell` / `$stable` / `$changed` over a bit or a slice | 2026-10-15 |
 | `$isunknown(x)` | `false` — the model is 2-state; the property carries a **`two-state-fold`** note | 2026-10-15 |
@@ -2628,14 +2628,22 @@ opposite verdicts. The two forms are now one property. A `disable iff (c)` whose
 pinned, for the whole run, at the value that enables the property. For a signal that is no reset
 (`disable iff (flush_i)`) that removed every run on which it rises, and a HOLDS was a statement
 about fewer runs than the property asks about. A `disable iff` is now always a guard at every
-cycle, whatever its condition, and reset gating pins only the resets the design itself shows (an
-input with a reset-like name that drives a register's reset). When a disable reads such a reset
-at the pinned value (a wrong-polarity condition such as `disable iff (rst_ni)` on an active-low
-reset) it is true at every cycle of the run: the property is never checked, and the report
-carries a **`disable-iff-never-enabled`** soundness caveat naming the pin; a HOLDS there says
-nothing about the design. A `cover` under a disable is read as "some run reaches the body while
+cycle, whatever its condition, and it selects no reset. The reset follows the practice of the
+established formal tools: **the user declares it** — `--reset rst_ni=low` (repeatable; API
+`resets: ["rst_ni=low"]`), the level being the one at which the reset is active — and the run
+starts from the state the declared resets leave and holds exactly those inactive. With no
+declaration the run infers the resets from the design (an input with a reset-like name that
+resets a register, one of whose two branches is a constant), holds every one of them, and says
+so in a **`resets-inferred`** scope caveat that lists them and names the declaration. Declare the
+reset when the design has several reset-like inputs and only some are to be held, when its name
+is not reset-like, or when a register's reset value cannot be told from its other value. When a
+disable is true at the held values (a wrong-polarity condition such as `disable iff (rst_ni)` on
+an active-low reset, alone or inside a compound) it is true at every cycle of the run: the
+property is never checked, and the report carries a **`disable-iff-never-enabled`** soundness
+caveat listing the conditions; a HOLDS there says nothing about the design. A `cover` under a disable is read as "some run reaches the body while
 not disabled" (`!c && body`); it was read as "reaches the disable or the body", reached wherever
-the disable was.
+the disable was. A cover whose sequence has a cycle with nothing to guard (`a ##1 b ##2 c`)
+is refused under a disable: a hit disabled in the gap would count.
 
 **A kept `disable iff` voids the attempt at any of its cycles** (fixed 2026-10-15, mununu#705). A
 `disable iff (D)` kept as a guard (then only a compound condition such as OpenTitan's `!rst_ni ||
@@ -2649,7 +2657,7 @@ nothing at its first cycle (`##1 req |-> …`) has no block there, so the per-bl
 SymbiYosys (abc pdr) proves. Such a body is now also guarded as a whole, `(D || …)`.
 
 **An assertion in a sub-instance reads that instance's signals** (fixed 2026-10-16, mununu#709).
-> Source of truth: [`scope_refs`](../crates/mununu-core/src/adapter/slang/translate.rs#L1264) — surface: (CLI+API)
+> Source of truth: [`scope_refs`](../crates/mununu-core/src/adapter/slang/translate.rs#L1293) — surface: (CLI+API)
 
 Before, it was checked against the TOP-level signal of the same name, or skipped when the top had
 none — a wrong-signal check that could report a false HOLDS (`e2e_a_sub_instance_assertion_reads_its_own_signals`

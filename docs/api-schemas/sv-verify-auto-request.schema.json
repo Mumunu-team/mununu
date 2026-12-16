@@ -230,7 +230,7 @@
     },
     "gate_reset": {
       "default": null,
-      "description": "Reset-gating: drop recognized `disable iff (reset)` guards and pin the reset input inactive at the model level (default `true`). Set `false` to keep the guard and leave the reset free.",
+      "description": "Reset-gating: pin the design's reset inputs inactive at the model level (default `true`). Set `false` to leave them free. A `disable iff` stays a guard in its formula either way.",
       "type": [
         "boolean",
         "null"
@@ -303,6 +303,14 @@
         "boolean",
         "null"
       ]
+    },
+    "resets": {
+      "default": [],
+      "description": "The design's resets, declared: each entry `\"signal=low\"` or `\"signal=high\"`, the level at which the reset is active (`\"rst_ni=low\"`). The run starts from the state they leave and holds them inactive; nothing else is taken for a reset. Default empty: the resets are inferred from the design and the report's `resets-inferred` note lists them. An entry that names no input of the design is an error.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
     },
     "resume_from": {
       "default": null,

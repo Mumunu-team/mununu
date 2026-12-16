@@ -205,54 +205,87 @@ pub(super) fn witness_miss_note(
     }
 }
 
+/// mununu#1339 — the note of a run that declared no reset and pinned the ones it read off the
+/// design. The established practice of formal tools is that the user declares the reset; an
+/// inferred one is a guess about the design's intent (a reset-like name on a register's reset
+/// mux), and with several such inputs every one of them is held inactive, so a run on which
+/// any of them is asserted is not checked. A scope caveat: the verdicts are for the design
+/// with these inputs held. `None` when nothing was inferred. Pure: the seam `sv verify-auto`
+/// consumes; `x1339_inferred_resets_are_said_and_a_declaration_is_named`.
+pub(crate) fn resets_inferred_note(inferred: &[(String, u64)]) -> Option<VerificationNote> {
+    if inferred.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = inferred
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    let declare: Vec<String> = inferred
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "--reset {name}={}",
+                if *value == 1 { "low" } else { "high" }
+            )
+        })
+        .collect();
+    Some(VerificationNote {
+        kind: super::verify_auto::RESETS_INFERRED.into(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "no reset was declared: {} input(s) taken for the design's reset and held inactive \
+             ({})",
+            items.len(),
+            items.join(", ")
+        ),
+        detail: format!(
+            "Each is an input with a reset-like name that resets a register. All of them are \
+             held inactive for the whole run, so a run on which any of them is asserted is \
+             not checked, and the start state is the one they leave. To choose the resets \
+             yourself, declare them: `{}` (API `resets`); only the declared ones are then \
+             held. `--no-gate-reset` (API `gate_reset: false`) holds none.",
+            declare.join(" ")
+        ),
+        items,
+        property: None,
+    })
+}
+
 /// mununu#1281 / mununu#1339 — the note for a `disable iff` that is true at every cycle of
 /// the run.
 ///
-/// `disables` are the single-signal `disable iff` conditions of the properties, each with the
-/// value at which its property is ENABLED; `pins` are the reset inputs the run pins, each at
-/// the value at which the design's reset is inactive (read from the reset muxes of the lifted
-/// model, never from a disable). A disable over a pinned reset whose enabled value is the
-/// other one (`disable iff (rst_ni)` on an active-low reset: a wrong polarity) is true for
-/// the whole run: the property is never checked, an assert under it HOLDS with nothing
-/// examined and a cover under it is unreachable. SOUNDNESS: such a HOLDS is no statement
-/// about the design, so the note is a soundness caveat and the notes that say a verdict
-/// transfers to the RTL defer to it (`defer_transfer_claims_to_the_caveats`). Cases: wrong
-/// polarity on either reset polarity (noted), right polarity, a signal that is not pinned, no
-/// pin at all (no note) — `x1339_a_disable_true_under_the_pinned_reset_is_noted`. Pure over
-/// the two lists: the seam `sv verify-auto` consumes.
-pub(crate) fn disable_never_enabled_note(
-    disables: &[(String, u64)],
-    pins: &[(String, u64)],
-) -> Option<VerificationNote> {
-    let never: Vec<String> = disables
-        .iter()
-        .filter_map(|(name, enabled_at)| {
-            pins.iter()
-                .find(|(pin, value)| pin == name && value != enabled_at)
-                .map(|(pin, value)| format!("{pin}={value}"))
-        })
-        .collect();
-    if never.is_empty() {
+/// `conditions` are the `disable iff` conditions that fold to true once the pinned resets
+/// have their values (`disables_true_under`): a wrong polarity, `disable iff (rst_ni)` on an
+/// active-low reset, alone or in a compound (`rst_ni || flush_i`). The property is never
+/// checked: an assert under it HOLDS with nothing examined and a cover under it is
+/// unreachable. SOUNDNESS: such a HOLDS is no statement about the design, so the note is a
+/// soundness caveat and the notes that say a verdict transfers to the RTL defer to it
+/// (`defer_transfer_claims_to_the_caveats`). Cases: single and compound wrong polarity on
+/// either reset polarity (noted); right polarity, a signal that is not pinned, no pin at all
+/// (no note) — `x1339_a_disable_true_under_the_pinned_reset_is_noted`. Pure: the seam
+/// `sv verify-auto` consumes.
+pub(crate) fn disable_never_enabled_note(conditions: &[String]) -> Option<VerificationNote> {
+    if conditions.is_empty() {
         return None;
     }
     Some(VerificationNote {
         kind: super::verify_auto::DISABLE_IFF_NEVER_ENABLED.into(),
         level: NoteLevel::SoundnessCaveat,
         summary: format!(
-            "a `disable iff` is true at every cycle of this run ({}): the properties under it \
-             are never checked",
-            never.join(", ")
+            "{} `disable iff` condition(s) are true at every cycle of this run: the properties \
+             under them are never checked",
+            conditions.len()
         ),
-        detail: "The run pins each reset of the design at its inactive value, and a \
-                 `disable iff` over one of them is true exactly at that value. Every property \
-                 under it is disabled for the whole run: an assert HOLDS with nothing \
-                 examined and a cover is unreachable. If the condition's polarity is a \
-                 mistake, invert it in the `disable iff` (or in the `default disable iff`) \
-                 and run again. To check the property while the design is in reset, as \
-                 written, run with reset gating off (`--no-gate-reset`, API `gate_reset: \
-                 false`)."
+        detail: "The run holds each reset of the design at its inactive value, and with those \
+                 values the listed conditions are true. Every property under one of them is \
+                 disabled for the whole run: an assert HOLDS with nothing examined and a \
+                 cover is unreachable. If a condition's polarity is a mistake, invert it in \
+                 the `disable iff` (or in the `default disable iff`) and run again. To check \
+                 the property while the design is in reset, as written, run with reset \
+                 gating off (`--no-gate-reset`, API `gate_reset: false`; not available with \
+                 `--engine exact-symbolic`)."
             .into(),
-        items: never,
+        items: conditions.to_vec(),
         property: None,
     })
 }
@@ -881,9 +914,10 @@ pub(super) fn build_notes(
             kind: "reset-gating".into(),
             level: NoteLevel::Info,
             summary: format!("{} reset(s) pinned inactive.", d.gated_resets.len()),
-            detail: "Each reset input of the design (an input with a reset-like name that \
-                     drives a register's reset) is pinned to its inactive value, so the design \
-                     is verified while out of reset (the standard formal reset discipline). A \
+            detail: "Each reset of the design (the declared ones, `--reset`; with none \
+                     declared, the ones the `resets-inferred` note lists) is pinned to its \
+                     inactive value, so the design is verified while out of reset, from the \
+                     state the reset leaves (the standard formal reset discipline). A \
                      `disable iff` stays in its property as a guard at every cycle; where it \
                      reads a pinned reset the formula shows that reset's value (`true` / \
                      `false`). No signal is pinned because a `disable iff` names it. \

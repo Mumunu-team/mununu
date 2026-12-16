@@ -222,7 +222,7 @@ Rust source: [`Trace`](../../crates/mununu-core/src/api/models.rs) + [`CexCellVi
 
 - `state_register_count` — total state register lines in the lifted BTOR2.
 - `blackboxed_modules` — modules instantiated with no body (cut to free inputs). A non-empty list often explains a `skipped` verdict.
-- `gated_resets` — reset inputs the run pinned inactive at model level (`"<signal>=<value>"`), with their `disable iff` guards dropped from the formulas.
+- `gated_resets` — reset inputs the run pinned inactive at model level (`"<signal>=<value>"`). A `disable iff` is never dropped from a formula; where it reads a pinned reset the formula shows the reset's value.
 - `auto_provided_stubs` — cut flop primitives (e.g. `prim_sparse_fsm_flop`) for which a behavioural stub was auto-injected so the register survives the lift.
 
 **`notes`** — provenance / scope / soundness paragraph objects. Each has:

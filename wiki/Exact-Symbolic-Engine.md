@@ -138,7 +138,8 @@ machinery; the exact engine returns the lasso directly.
 
 ## Reset gating (required)
 
-`sv verify-auto` gates the reset by default: the recognized reset input is pinned
+`sv verify-auto` gates the reset by default: the design's reset (declared with `--reset`,
+or inferred from the design when none is declared) is pinned
 inactive and the initial state is the modeled post-reset state, so the verdict answers
 "from its reset state, does the running design …". The exact engine is built for this
 regime. Combining `--engine exact-symbolic` with `--no-gate-reset` is **rejected**

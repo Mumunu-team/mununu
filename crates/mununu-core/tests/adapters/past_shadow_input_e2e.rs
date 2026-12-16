@@ -258,7 +258,9 @@ fn formula_for(sva: &str) -> String {
 #[ignore = "requires the mununu-sva image (slang + yosys); run by the e2e sweep"]
 fn e2e_only_a_same_cycle_past_reads_the_invented_history() {
     let atom = "(d0_q == din__past)";
-    let boxed = format!("[] {atom}");
+    // mununu#1339 — the `disable iff (!rst_n)` stays in the formula as a guard, with the
+    // pinned reset's value in it (`(!(true))`), so the atom is under `[]` behind that guard.
+    let boxed = format!("[] ((!(true)) || {atom})");
 
     let next = formula_for(SVA);
     assert!(
