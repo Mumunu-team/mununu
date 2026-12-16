@@ -684,6 +684,10 @@ struct CorpusDesign {
     /// `@mununu_guarantee <mu-formula>` lines prepended to the PRIMARY source.
     annotations: &'static [&'static str],
     config: &'static [(&'static str, u64)],
+    /// The design's reset, declared as `--reset` declares it: (signal, inactive value). The
+    /// tool infers none (mununu#1339), so an entry whose recorded verdict is a verdict out of
+    /// reset names it here; an empty list leaves the reset a free input.
+    resets: &'static [(&'static str, u64)],
     /// (property-name-substring, recorded verdict) — the monotone ledger.
     ledger: &'static [(&'static str, LedgerVerdict)],
 }
@@ -785,10 +789,12 @@ fn corpus_report(
         ..Default::default()
     };
     let config_values = d.config.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    let resets = d.resets.iter().map(|(k, v)| (k.to_string(), *v)).collect();
     // exact-symbolic (ROBDD, 2-valued, ≤40 bits) vs the two cube engines (abstraction-based,
     // no hard bit cap) vs the multi-engine portfolio — selected by `engine.apply`.
     let mut opts = VerifyAutoOptions {
         config_values,
+        resets,
         // the block's own `prim_assert.sv` stub defines INC_ASSERT; the files that cannot be
         // lifted under it carry a `_lift.sv` variant (see `lift_variants`)
         lift_overrides: lift_variants(&root.join(d.dir).join("source")),
@@ -1105,6 +1111,7 @@ const CORPUS: &[CorpusDesign] = &[
             "nu Y. ((mu X. ((bit_cnt_q == 0) or <> X)) and [] Y)",
         ],
         config: &[("rst_ni", 1)], // gate reset (see edn note) for a meaningful recoverability verdict
+        resets: &[],
         ledger: &[
             // Recorded definite verdicts — must be preserved (a flip = a soundness/precision bug).
             ("(mu Y. ((bit_cnt_q == 0) or [] Y))", LedgerVerdict::False), // AG AF: VIOLATED
@@ -1145,6 +1152,7 @@ const CORPUS: &[CorpusDesign] = &[
         // Verified: free escalate ⇒ VIOLATED (the Error trap, edn_main_sm.sv:179 is terminal);
         // EF(AG Error) confirms a permanently-stuck Error is reachable.
         config: &[("rst_ni", 1)],
+        resets: &[],
         ledger: &[("(state_q == 193)", LedgerVerdict::False)], // VIOLATED (Error/Reject traps)
     },
     // prim_esc_receiver — single-clock 5-state escalation FSM ({Idle,Check,PingResp,EscResp,
@@ -1171,6 +1179,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "prim_esc_receiver",
         annotations: &["nu Y. ((mu X. ((state_q == 0) or <> X)) and [] Y)"], // Idle = 0
         config: &[("rst_ni", 1)], // gate reset (see edn note) — else recovery is reset-trivial
+        resets: &[],
         ledger: &[("(state_q == 0)", LedgerVerdict::True)], // HOLDS via COI (recovers to Idle)
     },
     // aes_ctr_fsm — 3-state AES counter-mode FSM (reg `aes_ctr_cs`; CTR_IDLE/CTR_INCR/
@@ -1188,6 +1197,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "aes_ctr_fsm",
         annotations: &["nu Y. ((mu X. ((aes_ctr_cs == 14) or <> X)) and [] Y)"], // CTR_IDLE = 5'b01110 = 14
         config: &[("rst_ni", 1)], // gate reset (see edn note) — else recovery is reset-trivial
+        resets: &[],
         ledger: &[("(aes_ctr_cs == 14)", LedgerVerdict::False)], // VIOLATED (CTR_ERROR trap)
     },
     // rom_ctrl_fsm — 8-state ROM-integrity FSM (mubi-tagged enum; `Done` = {6'b100000,
@@ -1214,6 +1224,10 @@ const CORPUS: &[CorpusDesign] = &[
         top: "rom_ctrl_fsm",
         annotations: &["nu Y. ((mu X. ((state_q == 518) or <> X)) and [] Y)"], // Done = 518
         config: &[],
+        // `rst_ni` is active-low and asynchronous (`negedge rst_ni`, `if (!rst_ni)`). Undeclared it
+        // is a free input and the environment leaves the Invalid trap by resetting, so the
+        // recovery is reset-trivial; declared, the verdict is the one out of reset.
+        resets: &[("rst_ni", 1)],
         ledger: &[("(state_q == 518)", LedgerVerdict::False)], // VIOLATED via COI (Invalid trap)
     },
     // prim_count — dual-redundant hardened counter (primary `cnt_o`, ResetValue 0).
@@ -1228,6 +1242,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "prim_count",
         annotations: &["nu Y. ((mu X. ((cnt_o == 0) or <> X)) and [] Y)"],
         config: &[("rst_ni", 1)], // gate reset (see edn note) — else recovery is reset-trivial
+        resets: &[],
         ledger: &[("(cnt_o == 0)", LedgerVerdict::True)], // HOLDS (clearable via clr_i)
     },
     // ---- tranche 2 (OpenTitan Apache-2.0, byte-exact upstream at 558921c). All reset-gated
@@ -1251,6 +1266,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "prim_arbiter_ppc",
         annotations: &["nu Y. ((mu X. ((gnt_o == 0) or <> X)) and [] Y)"],
         config: &[("rst_ni", 1)],
+        resets: &[],
         ledger: &[("(gnt_o == 0)", LedgerVerdict::True)],
     },
     // prim_arbiter_tree — round-robin arbiter. AG EF (gnt_o==0) no-grant recoverability
@@ -1262,6 +1278,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "prim_arbiter_tree",
         annotations: &["nu Y. ((mu X. ((gnt_o == 0) or <> X)) and [] Y)"],
         config: &[("rst_ni", 1)],
+        resets: &[],
         ledger: &[("(gnt_o == 0)", LedgerVerdict::True)],
     },
     // prim_packer_fifo — AG EF (depth_o==0): the packer FIFO is always drainable to empty.
@@ -1274,6 +1291,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "prim_packer_fifo",
         annotations: &["nu Y. ((mu X. ((depth_o == 0) or <> X)) and [] Y)"],
         config: &[("rst_ni", 1)],
+        resets: &[],
         ledger: &[("(depth_o == 0)", LedgerVerdict::True)], // HOLDS (always drainable) via Mul/shift support
     },
     // prim_esc_sender — 5-state escalation-sender FSM (Idle=0). AG EF Idle recoverability.
@@ -1292,6 +1310,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "prim_esc_sender",
         annotations: &["nu Y. ((mu X. ((state_q == 0) or <> X)) and [] Y)"], // Idle = 0
         config: &[("rst_ni", 1)],
+        resets: &[],
         ledger: &[("(state_q == 0)", LedgerVerdict::True)], // HOLDS (esc_sender recovers to Idle)
     },
     // prim_alert_sender — 7-state alert-sender FSM (Idle=0), the alert-path sibling of
@@ -1319,6 +1338,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "prim_alert_sender",
         annotations: &["nu Y. ((mu X. ((state_q == 0) or <> X)) and [] Y)"], // Idle = 0
         config: &[("rst_ni", 1)],
+        resets: &[],
         // mununu#651 (2026-10-10) — CORRECTED False → True. The July row read VIOLATED; on the
         // current lift two independent engines decide HOLDS on the same BTOR2 — the exact
         // engine (full-state ROBDD, once the #651 refusal stopped skipping it) and the
@@ -1347,6 +1367,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "usbdev_linkstate",
         annotations: &["nu Y. ((mu X. ((link_state_q == 0) or <> X)) and [] Y)"], // LinkDisconnected = 0
         config: &[("rst_ni", 1)],
+        resets: &[],
         ledger: &[("(link_state_q == 0)", LedgerVerdict::True)], // HOLDS; the cone reads no undriven net
     },
     // aes_cipher_control_fsm — 7-state AES cipher-core FSM (CIPHER_CTRL_IDLE=6'b001001=9).
@@ -1364,6 +1385,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "aes_cipher_control_fsm",
         annotations: &["nu Y. ((mu X. ((aes_cipher_ctrl_cs == 9) or <> X)) and [] Y)"], // CIPHER_CTRL_IDLE = 9
         config: &[("rst_ni", 1)],
+        resets: &[],
         ledger: &[("(aes_cipher_ctrl_cs == 9)", LedgerVerdict::False)], // VIOLATED via COI (cipher error trap)
     },
     // otbn_start_stop_control — OTBN secure-wipe start/stop FSM. Big closure (lc_ctrl/otp/secded)
@@ -1393,6 +1415,7 @@ const CORPUS: &[CorpusDesign] = &[
         // = the secure-wipe FSM always returns to idle.
         annotations: &["nu Y. ((mu X. ((state_q == 1) or <> X)) and [] Y)"],
         config: &[("rst_ni", 1)],
+        resets: &[],
         ledger: &[("(state_q == 1)", LedgerVerdict::False)], // VIOLATED via COI (Locked trap)
     },
     // csrng_main_sm — sparse command FSM (MainSmIdle = 6'b110111 = 55). AG EF Idle
@@ -1416,6 +1439,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "csrng_main_sm",
         annotations: &["nu Y. ((mu X. ((state_q == 55) or <> X)) and [] Y)"], // MainSmIdle = 55
         config: &[("rst_ni", 1)],
+        resets: &[],
         ledger: &[("(state_q == 55)", LedgerVerdict::False)], // VIOLATED (MainSmError trap, inputs free)
     },
     // prim_fifo_sync — synchronous FIFO; AG EF (depth_o==0) drainability = HOLDS. `depth_o` is
@@ -1440,6 +1464,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "prim_fifo_sync",
         annotations: &["nu Y. ((mu X. ((depth_o == 0) or <> X)) and [] Y)"],
         config: &[("rst_ni", 1)],
+        resets: &[],
         ledger: &[("(depth_o == 0)", LedgerVerdict::True)],
     },
     // ibex_controller — the lowRISC ibex RISC-V core's main control FSM (ctrl_fsm_e, 4-bit:
@@ -1467,6 +1492,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "ibex_controller",
         annotations: &["nu Y. ((mu X. ((ctrl_fsm_cs == 5) or <> X)) and [] Y)"], // DECODE = 5
         config: &[("rst_ni", 1)],
+        resets: &[],
         // HOLDS (exact engine) — the core always returns to executing. Non-spurious (reset gated,
         // DECODE=5 is the real execution state). The cube engines honestly ⊥ (sound-may KleeneBot).
         ledger: &[("(ctrl_fsm_cs == 5)", LedgerVerdict::True)],
@@ -1508,6 +1534,7 @@ const CORPUS: &[CorpusDesign] = &[
         top: "keymgr_ctrl",
         annotations: &["nu Y. ((mu X. ((state_q == 865) or <> X)) and [] Y)"], // StCtrlReset = 865
         config: &[("rst_ni", 1)],
+        resets: &[],
         // VIOLATED (exact) — the key manager does NOT return to StCtrlReset: its terminal
         // StCtrlDisabled / StCtrlInvalid hardening states only reset escapes (the same
         // SEC_CM sparse-FSM pattern as csrng/edn — an EXPECTED violation, not a finding).
@@ -2396,6 +2423,7 @@ fn e2e_opentitan_sva_census() {
         lift_overrides.extend(lift_variants(&root.join(d.dir).join("source")));
         let opts = VerifyAutoOptions {
             config_values: d.config.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            resets: d.resets.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             portfolio: Some(PortfolioMode::Sequential),
             lift_overrides,
             ..Default::default()

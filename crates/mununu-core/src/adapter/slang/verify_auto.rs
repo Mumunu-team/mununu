@@ -21444,14 +21444,14 @@ endmodule
 
     #[test]
     #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
-    fn e2e_structural_reset_autopin_makes_box_af_sound() {
-        // Structural async-reset auto-pin, end-to-end. A plain-RTL FSM with NO SVA
-        // `disable iff` — so the reset is recognized ONLY by the structural detector
-        // (from the lifted BTOR2 reset-mux `next(st) = ite(rst, 0, normal)`). Without the
-        // auto-pin the free `rst` input leaves a reset-edge from every state to the reset
-        // state, and `AF st==2` (`mu Y.(st==2 || [] Y)`) is spuriously VIOLATED; with it,
-        // `rst` is pinned inactive and AF decides correctly HOLDS. Also asserts the
-        // detected reset is surfaced in `gated_resets` (same path as a `disable iff` one).
+    fn e2e_a_declared_active_high_synchronous_reset_makes_box_af_sound() {
+        // A declared active-HIGH, synchronous reset, end-to-end, on a plain-RTL FSM with
+        // no SVA and so no `disable iff`: the declaration is all that names the reset.
+        // With `rst` free there is a reset edge from every state to the reset state and
+        // `AF st==2` (`mu Y.(st==2 || [] Y)`) is VIOLATED; declared, `rst` is pinned
+        // inactive, the start state is the one it leaves, and AF HOLDS. Also asserts the
+        // declared reset is surfaced in `gated_resets`. (It was the test of the structural
+        // detection `sv verify-auto` no longer uses, mununu#1339.)
         use crate::adapter::btor2::kmts_lift::MustEdgeInference;
         let src = r#"// @mununu_guarantee mu Y.(st == 2 || [] Y)
 module cyc(input clk, input rst, output reg [1:0] st);

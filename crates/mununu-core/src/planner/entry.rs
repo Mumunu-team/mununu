@@ -45,8 +45,22 @@ pub struct MutateReport {
     /// What the lift decided besides the model (mununu#1181, mununu#1189): clock domains merged
     /// under `--merge-clock-domains`, a clock with a free-source root, a module or a net cut, a
     /// parameter set, a flop primitive stubbed, a retried lift. Both runs verify that lift, so
-    /// every verdict compared here is one on that model.
+    /// every verdict compared here is one on that model. Also the notes about the request
+    /// itself that both runs share ([`request_notes`]): today the older reset-gating switch,
+    /// which has no effect (mununu#1339).
     pub lift_notes: Vec<VerificationNote>,
+}
+
+/// The notes of a `sv verify-auto` report that say something about the REQUEST, not about a
+/// verdict: `sv mutate` makes two runs from one request and carries these into its own report,
+/// which otherwise holds lift notes only. Pure; the seam `mutate_and_compare` consumes
+/// (`x1339_sv_mutate_carries_the_note_of_an_ignored_gating_switch`).
+pub(crate) fn request_notes(notes: &[VerificationNote]) -> Vec<VerificationNote> {
+    notes
+        .iter()
+        .filter(|n| n.kind == crate::adapter::slang::verify_auto::GATE_RESET_IGNORED)
+        .cloned()
+        .collect()
 }
 
 impl MutateReport {
@@ -108,17 +122,19 @@ pub fn mutate_and_compare(
 
     let flipped = properties.iter().filter(|p| p.flipped).count();
     let unflipped = properties.len() - flipped;
+    // The mutation is applied to the lifted model, so the mutant's lift made the same
+    // decisions (clocks, cut modules, cut points, parameters, a retry: mununu#1189).
+    let mut lift_notes = lift_decision_notes(
+        LiftReader::Mutation,
+        LiftDecisions::of_report(&baseline, yosys_opts),
+    );
+    lift_notes.extend(request_notes(&baseline.notes));
     Ok(MutateReport {
         mutation: mutation.as_label(),
         properties,
         flipped,
         unflipped,
-        // The mutation is applied to the lifted model, so the mutant's lift made the same
-        // decisions (clocks, cut modules, cut points, parameters, a retry: mununu#1189).
-        lift_notes: lift_decision_notes(
-            LiftReader::Mutation,
-            LiftDecisions::of_report(&baseline, yosys_opts),
-        ),
+        lift_notes,
     })
 }
 
@@ -342,4 +358,34 @@ fn verify_auto_dispatch(
     let mut report = verify_auto_impl(sources, yosys_opts, opts, None)?;
     finish_assumptions(&mut report);
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::slang::verify_auto::{GATE_RESET_IGNORED, NoteLevel, VerificationNote};
+
+    /// mununu#1339 — `sv mutate` builds its report from lift notes; the note of a request that
+    /// carried the older gating switch lives in the baseline run's notes and is carried over,
+    /// alone: a verdict note of the baseline is not a note of the comparison.
+    #[test]
+    fn x1339_sv_mutate_carries_the_note_of_an_ignored_gating_switch() {
+        let note = |kind: &str| VerificationNote {
+            kind: kind.into(),
+            level: NoteLevel::Info,
+            summary: String::new(),
+            detail: String::new(),
+            items: Vec::new(),
+            property: None,
+        };
+        let baseline = [
+            note("reset-gating"),
+            note(GATE_RESET_IGNORED),
+            note("coverage-summary"),
+        ];
+        let carried = request_notes(&baseline);
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].kind, GATE_RESET_IGNORED);
+        assert!(request_notes(&baseline[..1]).is_empty());
+    }
 }

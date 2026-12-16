@@ -339,7 +339,7 @@ endmodule
 
 ```bash
 # The guarantee is decided under GF(grant_cpu == 1) automatically:
-mununu sv verify-auto wb_mem_client.sv --reset rst_ni=low
+mununu sv verify-auto wb_mem_client.sv
 ```
 
 ### An annotation inside a submodule follows it into every instance (mununu#897)

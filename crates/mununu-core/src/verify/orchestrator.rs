@@ -499,9 +499,25 @@ fn sv_safety_cube_results(
         additional_sources,
         ..Default::default()
     };
+    // mununu#1339 — the source declares its resets (`options.resets`); nothing is inferred.
+    let resets = match super::config::declared_resets(&src.options) {
+        Ok(resets) => resets,
+        Err(message) => {
+            tracing::warn!(source = %src.id, %message, "sv-yosys source: unreadable `resets`");
+            return Vec::new();
+        }
+    };
+    let opts = VerifyAutoOptions {
+        resets,
+        ..Default::default()
+    };
     // slang absent / lift failure / no SVA → Err or empty → skip.
-    let Ok(report) = verify_auto(&sources, &yopts, &VerifyAutoOptions::default()) else {
-        return Vec::new();
+    let report = match verify_auto(&sources, &yopts, &opts) {
+        Ok(report) => report,
+        Err(e) => {
+            tracing::warn!(source = %src.id, message = %e.message, "sv-yosys source: no verdicts");
+            return Vec::new();
+        }
     };
     report
         .properties
@@ -2426,7 +2442,7 @@ safety_cube = true
 id = "fsm"
 adapter = "sv-yosys"
 files = ["onehot_fsm.sv"]
-options = { top = "onehot_fsm" }
+options = { top = "onehot_fsm", resets = ["rst_ni=low"] }
 
 [composition]
 semantics = "asynchronous"
