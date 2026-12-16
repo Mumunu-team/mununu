@@ -4401,10 +4401,16 @@ pub(crate) const X_STATE_PREFIX: &str = "mununu_x_";
 /// `Y` drives a `$bwmux`'s `B` and nothing else: a cell a second reader shares — another cell,
 /// a `$bwmux` reading it on `A` or `S`, an output port — is a read as well, since that reader
 /// sees the bits past the end; the readers are the `Y` nets' output cone one step, not followed
-/// into a `$bwmux`'s `B`. One shape stays a shift: a second `$bwmux` reading the same cell on
-/// its own `B` with another `S` — `select` cannot tell it from the first, no front end measured
-/// makes it, and the yosys-level test pins it as it is: mununu#1344), where a WIDENING cell becomes a plain zero-filling `$shift`
-/// (the fill is exact: the bits outside the window never reach the register) and every other
+/// into a `$bwmux`'s `B`. The select reads who reads `Y`, never `S`: the fill is exact only
+/// when the `$bwmux`'s `S` is the placement's own window, which is how yosys-slang lowers a
+/// part-select write — a zero-filling `$shift` of all-ones by the same amount for an `+:` or
+/// `-:` select and for a non-zero-based vector, a `$demux` of the index for a single bit
+/// (measured on the four write shapes, slang 12.1.0, 2026-12-16). A `$bwmux` on `B` whose `S`
+/// is not that window — alone with a free `S`, or a second `$bwmux` with its own `S` — stays a
+/// shift and reads the bits past the end as 0 where the language says `x`: hand RTLIL only,
+/// both pinned as they are by the yosys-level test: mununu#1344), where a WIDENING cell becomes
+/// a plain zero-filling `$shift` (exact under that premise: the bits outside the window never
+/// reach the register) and every other
 /// cell is left for the second run; then over every `$shiftx` left, with the `x` fill. So a
 /// read that happens to drive a `$bwmux` (a same-width or narrowing cell on its `B`) is read as
 /// `x` like any read, and a same-width placement (a vector of one word) costs one free cell
@@ -4421,21 +4427,28 @@ pub(crate) const X_STATE_PREFIX: &str = "mununu_x_";
 /// same-width read wired to a `$bwmux`'s `B` (an RTLIL fixture) the same one cell as without the
 /// `$bwmux`, the packed-array read the one it had; a widening placement an output port shares
 /// (RTLIL) one cell, a second `$bwmux` reading it on `A`, on `S`, or on `A` and `B` one cell
-/// each, the same placement with the `$bwmux` alone none, a second `$bwmux` on `B` with its own
-/// `S` none (mununu#1344) (2026-12-16); a single-bit `vec[idx]` one 1-bit cell on both front
+/// each, the same placement with the `$bwmux` alone and its `S` the window none (exact), alone
+/// with a free `S` none and a second `$bwmux` on `B` with its own `S` none (the open shape,
+/// mununu#1344) (2026-12-16); a single-bit `vec[idx]` one 1-bit cell on both front
 /// ends; a descending `vec[idx*8+7 -: 8]` and a non-zero-based `logic [111:8] vec` one cell on
 /// the oracle and two under yosys-slang, which pads the vector's missing low bits with an `x`
-/// constant in the read's operand (`{ vec, 8'x }`) that the pass then removes as unobservable;
+/// constant in the read's operand (`{ vec, 7'x }` for the descending select, `{ vec, 8'x }` for
+/// the non-zero-based vector) that the pass then removes as unobservable;
 /// register counts unchanged; csrng's full lift
 /// gains one free cell (its one narrowing `$shiftx`, 448 → 32 bits), edn none.
 ///
 /// SOUNDNESS: the same direction as the `x` reading — every run of every implementation is in
 /// the model (over-approximation) — for the cases of
 /// `x1326_a_dynamic_select_past_its_vector_reads_as_free_on_every_frontend` and of
-/// `x1326_the_x_reading_leaves_no_shiftx_and_reads_one_wired_to_a_bwmux_as_a_read`; the one
-/// cell left as a zero-filling shift is a widening placement whose fill the `$bwmux` masks and
-/// nothing else reads, so no bit of the model depends on it — with the one open shape of
-/// mununu#1344 (a second `$bwmux` on `B` with another `S`) pinned at its current value.
+/// `x1326_the_x_reading_leaves_no_shiftx_and_reads_one_wired_to_a_bwmux_as_a_read`. The one
+/// cell left as a zero-filling shift is a widening placement nothing but a `$bwmux`'s `B`
+/// reads; its fill never reaches a register ONLY under the premise that the `$bwmux`'s `S` is
+/// the placement's own window, which the select does not check and yosys-slang establishes
+/// (the window is a `$shift` of all-ones by the placement's amount, or a `$demux` of its index;
+/// the four write shapes measured above). Outside the premise — a `$bwmux` on `B` whose `S` is
+/// not that window, alone or second — the bits past the end reach a register as 0 where the
+/// language says `x`, with no note: hand RTLIL only, pinned at that value by the yosys-level
+/// test's two rows, open as mununu#1344.
 const READ_X_AS_FREE: &str = "select -set mununu_wp t:$bwmux %ci1:+[B] %ci1:+$shiftx[Y] \
      t:$shiftx %i; select -set mununu_wp_y @mununu_wp %co1:+[Y] @mununu_wp %d; select -set \
      mununu_wp_fan @mununu_wp_y %co1:-$bwmux[B] @mununu_wp_y %d; select -set mununu_wp_port \
@@ -10811,8 +10824,52 @@ end
 ";
 
     /// The control of [`X1326_SHARED_PLACEMENT_RTLIL`]: the same placement, the `$bwmux` its
-    /// only reader — a plain zero-filling shift, no free cell.
+    /// only reader and its `S` the placement's own window (a `$shift` of all-ones by the same
+    /// amount, as yosys-slang lowers a part-select write) — a plain zero-filling shift, no free
+    /// cell, exact.
     const X1326_PLACEMENT_ALONE_RTLIL: &str = "autoidx 10
+module \\t
+  wire width 8 input 1 \\wd
+  wire width 4 input 2 \\idx
+  wire width 16 input 3 \\vec_in
+  wire width 16 output 4 \\y
+  wire width 16 \\placed
+  wire width 16 \\window
+  cell $shiftx \\p
+    parameter \\A_SIGNED 0
+    parameter \\B_SIGNED 1
+    parameter \\A_WIDTH 8
+    parameter \\B_WIDTH 4
+    parameter \\Y_WIDTH 16
+    connect \\A \\wd
+    connect \\B \\idx
+    connect \\Y \\placed
+  end
+  cell $shift \\w
+    parameter \\A_SIGNED 0
+    parameter \\B_SIGNED 1
+    parameter \\A_WIDTH 8
+    parameter \\B_WIDTH 4
+    parameter \\Y_WIDTH 16
+    connect \\A 8'11111111
+    connect \\B \\idx
+    connect \\Y \\window
+  end
+  cell $bwmux \\m
+    parameter \\WIDTH 16
+    connect \\A \\vec_in
+    connect \\B \\placed
+    connect \\S \\window
+    connect \\Y \\y
+  end
+end
+";
+
+    /// mununu#1344 — the one-cell instance of the open shape: the same placement, the `$bwmux`
+    /// its only reader, but `S` a free input and not the placement's window, so a bit of `sel`
+    /// set outside the window reads `placed` past the end of `wd` — `x` in yosys, 0 in the
+    /// model. Pinned at its current value (no free cell); a change here is the fix landing.
+    const X1326_PLACEMENT_FREE_WINDOW_RTLIL: &str = "autoidx 10
 module \\t
   wire width 8 input 1 \\wd
   wire width 4 input 2 \\idx
@@ -11061,7 +11118,8 @@ end
                 widths: [&[1], &[1]],
             },
             // yosys-slang pads the vector's missing low bits with an `x` constant in the read's
-            // operand (`{ vec, 7'x }`): one more free cell, which nothing can observe (the index
+            // operand (`{ vec, 7'x }` here, `{ vec, 8'x }` for the non-zero-based vector): one
+            // more free cell, which nothing can observe (the index
             // never points below the base) and the pass removes; the oracle's sv2v normalises
             // the base and has none.
             X1326Shape {
@@ -11270,9 +11328,10 @@ end
     /// as the control without the `$bwmux` — so the write-placement rule catches only what it
     /// names. A widening placement a second reader shares — an output port, a second `$bwmux` on
     /// `A` or `S`, its own `$bwmux` on `A` and `B` — is read as `x` too; the same placement with
-    /// the `$bwmux` alone is the shift, and so (open, mununu#1344) is one a second `$bwmux` reads
-    /// on its own `B` with another `S`. yosys gated (read_slang for the two SV shapes) → the
-    /// tool-required tier.
+    /// the `$bwmux` alone and its `S` the window is the shift (exact), and so — open,
+    /// mununu#1344, the select never reads `S` — are the one whose lone `$bwmux` has a free `S`
+    /// and the one a second `$bwmux` reads on its own `B` with another `S`. yosys gated
+    /// (read_slang for the two SV shapes) → the tool-required tier.
     #[test]
     fn x1326_the_x_reading_leaves_no_shiftx_and_reads_one_wired_to_a_bwmux_as_a_read() {
         if !yosys_available() {
@@ -11281,7 +11340,7 @@ end
         }
         let yosys = locate_yosys().expect("yosys");
         let plugin = slang_plugin_arg();
-        let cases: [(&str, &str, &str, usize); 10] = [
+        let cases: [(&str, &str, &str, usize); 11] = [
             (
                 "a part-select write with no dynamic read",
                 "work.sv",
@@ -11303,9 +11362,17 @@ end
                 1,
             ),
             (
-                "the same placement with the $bwmux alone",
+                "the same placement with the $bwmux alone, its S the window",
                 "work.il",
                 X1326_PLACEMENT_ALONE_RTLIL,
+                0,
+            ),
+            // mununu#1344 — open: `S` is a free input, not the window, so the bits past the end
+            // reach `y` as 0. Pinned as it is; a change here is the fix landing, or a regression.
+            (
+                "the placement with its $bwmux alone and a free S (open, mununu#1344)",
+                "work.il",
+                X1326_PLACEMENT_FREE_WINDOW_RTLIL,
                 0,
             ),
             (
