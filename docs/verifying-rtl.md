@@ -1951,8 +1951,10 @@ BTOR2 backend's fill for a shift), so a property over those bits could hold for 
 the source does not pick; a packed-array element read under yosys-slang already read as `x`. To
 make the read definite, guard it in the RTL (`idx < 13 ? vec[idx*8 +: 8] : '0`) or add an
 `assume` that keeps the index in range. A select that cannot run past its vector gets the same
-cell and loses it to the unobservable-cell pass (the `x-not-observable` tally), on the flattened
-lift, each per-instance lift and the top module's own component of a composition alike.
+cell and loses it to the unobservable-cell pass, on the flattened lift, each per-instance lift and
+the top module's own component of a composition alike; the `x-not-observable` tally is reported on
+the flattened lift and traced, not reported, on the other two (the per-module verbs return models
+and nothing about the lift, #1181).
 
 **What changed in 0.5.12.** Every lift read an `x` as 0 and no report said so: a property that
 fails for another value came back `HOLDS`. `sv cegar` and `sv emit-btor2-per-module` had
