@@ -45,8 +45,8 @@
 - **Fixes:** #1326 (found while measuring #1315's residue, 2026-12-11). **Open:** #1338, the unpacked-array (memory) row of the class.
 - **Class:** `dynamic-select-past-the-vector` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1326_a_dynamic_select_past_its_vector_reads_as_free_on_every_frontend` (the reproducer and the enumeration: seven shapes × two front ends — the free cells kept, the ones the pass removed, their width — and the per-module lift's persisted model with and without an observable cell), `x1326_the_x_reading_leaves_no_shiftx_and_reads_one_wired_to_a_bwmux_as_a_read` (at the yosys level: no `$shiftx` left in any shape; a same-width read wired to a `$bwmux`'s `B` is read like its control), `x1326_the_x_reading_maps_shiftx_before_setundef_and_the_plan_stages_the_techmap`, `e2e_x1326_a_read_past_the_vector_is_a_free_value_not_zero` (the exact engine on the real lift).
-- **Measured:** <measurements>
-- **Image-sweep:** <sweep>
+- **Measured:** mununu-sva (oss-cad-suite 2026-12-10, yosys 0.71+230, slang 12.1), 2026-12-16: the four `x1326_*` tests 4 passed / 0 failed on 45b3fc5b; the reproducer spliced onto the parent e057ca67 fails (`the bits past the end are 0 free cell(s), not 1`); raw yosys per fixture `[free cells, $shiftx left]`: every read `[1, 0]` on both front ends, the write-only design `[0, 0]`.
+- **Image-sweep:** 135 passed, 0 failed, 0 CRASHED — head 45b3fc5b (2026-12-16).
 
 ## Not covered here
 
