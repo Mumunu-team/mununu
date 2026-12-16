@@ -41,13 +41,13 @@ One line per item: what — branch — files — capability — state — ruling
 - GitHub Actions schedules (the nightly `e2e.yml`, `tracker-audit.yml`) run on their own and are not stopped by this list.
 - Reported by another session on this machine, not verified here: the `Review gate` workflow has failed at start-up on every pull-request event since 2026-12-13. A question for the maintainer; CI configuration is not changed by alignment work.
 
-## Wrong-result fixes under way (not frozen), as of 2026-12-16
+## Wrong-result fixes under way (not frozen), as of 2026-12-16 evening
 
-- `default disable iff` not read, and a `disable iff` taken for a reset and pinned — `fix/default-disable-iff-1281` (worktree `../.worktrees/mununu-1281` on `laptop`) — `adapter/slang/translate.rs`, `extract.rs`, `verify_auto.rs`, `verify_auto_text.rs`, the CLI's report line, `api/models.rs` and its schema, three documents — `sv verify-auto` — pull request #1337 open at `f8e4edfc`, for #1281 and #1339. It now also makes the reset of a run a declaration (`--reset`), with nothing inferred; a further round is uncommitted in the worktree. Waits for the image sweep and the cross-review from `box`.
-- Out-of-range dynamic select reads zero — `fix/dynamic-select-past-the-vector-1326` (on `box`) — the shared lift script in `adapter/yosys/mod.rs`, a class entry, a briefing, three tests — every `sv` verb's lift — pull request #1340 open at `9949c8a5`, for #1326; reviewed three times from `laptop`, the third with one item left, which `box` is fixing in a further head.
-- #1338 — no branch; `box` is to take it once its user confirms there.
+- `default disable iff` not read, and a `disable iff` taken for a reset and pinned — `fix/default-disable-iff-1281` (worktree `../.worktrees/mununu-1281` on `laptop`, clean) — `adapter/slang/translate.rs`, `extract.rs`, `verify_auto.rs`, `verify_auto_text.rs`, `planner/entry.rs`, `verify/config.rs`, `verify/orchestrator.rs`, the CLI, `api/handlers.rs`, `api/models.rs` and two schemas, the corpus table of the differential tests, documents and examples — `sv verify-auto`, `sv mutate`, `verify project` — pull request #1337 open at `fe7439f1`, for #1281 and #1339. The reset of a run is a declaration (`--reset`, `resets`, a project source's `options.resets`), with nothing inferred. Three sweeps from `box` so far (two failed tests, two, then one), each answered in the next head; the sweep of this head is queued on `box`, and its review line follows a sweep with no failure.
+- Out-of-range dynamic select reads zero — `fix/dynamic-select-past-the-vector-1326` (on `box`) — the shared lift script in `adapter/yosys/mod.rs`, a class entry, a briefing, a policy test, four tests — every `sv` verb's lift — pull request #1340 open at `e3959a51`, for #1326; reviewed four times from `laptop`. The fourth review's finding (a soundness comment wider than the code) is closed in this head by reading; the review line waits for this head's sweep and for the description and briefing to carry it.
+- #1338 — as the `box` session reported, assigned to it by its user and implemented on a branch stacked on #1340; not pushed as a pull request, not seen from here.
 - #1342 — no branch; from `laptop`, after #1337 merges.
-- #1344 — no branch.
+- #1344 — as the `box` session reported, assigned to it by its user; measurements under way, no fix chosen. The issue was widened on 2026-12-16 from the fourth review of #1340: one `$bwmux` whose select is not the placement's window is enough.
 
 ## Open issues
 
@@ -58,4 +58,4 @@ One line per item: what — branch — files — capability — state — ruling
 - #1338 — filed 2026-12-15 from `box` while enumerating the cases of #1326: an unpacked-array read or write past the array's end is ordinary storage in the model.
 - #1339 — filed 2026-12-15 from the cross-review of #1337: a `disable iff` over one signal that is no reset is pinned for the whole run. Reproduced on the released 0.5.12. Fix in #1337.
 - #1342 — filed 2026-12-16 from the sibling sweep of #1337: `btor2 check-fsm`, the CDC lint, the recoverability verbs and the synthesis posture model still take the reset from the design's structure and have no way to declare one.
-- #1344 — filed 2026-12-16 from `box` after the third review of #1340: one placement shape of an out-of-range select (a second `$bwmux` reading the cell on `B` with a select of its own) is still zero-filled. No front end is shown to produce it.
+- #1344 — filed 2026-12-16 from `box` after the third review of #1340, widened after the fourth: a write placement read by a `$bwmux` whose select is not the placement's own window is still zero-filled. As measured on `box`, the SystemVerilog front end does not produce it; hand-written netlist text does.
