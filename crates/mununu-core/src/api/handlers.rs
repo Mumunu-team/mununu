@@ -7650,6 +7650,75 @@ endmodule
         }
     }
 
+    /// mununu#1326 — on the real lift and the exact engine: a dynamic part-select that can run
+    /// past its vector (`vec[idx*4 +: 4]` on 13 words, a 4-bit `idx`) reads the bits past the
+    /// end as a free value. The property that says they are zero at `idx == 13` is VIOLATED,
+    /// with a `verdict-over-x` note on its row and an `x-read-as-free` note counting the one
+    /// free cell; the property over an in-range read HOLDS as before. Before this change the
+    /// lift wrote the read with zero fill and the first property HELD: a verdict over an
+    /// implementation the source does not pick.
+    #[test]
+    #[ignore = "requires yosys-slang (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1326_a_read_past_the_vector_is_a_free_value_not_zero() {
+        let design = "\
+module top(input logic clk, input logic [3:0] idx, input logic we, input logic [3:0] wd, output logic [3:0] rd);
+  logic [51:0] vec;
+  always_ff @(posedge clk) if (we) vec[idx*4 +: 4] <= wd;
+  assign rd = vec[idx*4 +: 4];
+  a_zero_past_the_end: assert property (@(posedge clk) (idx == 4'd13 && vec == 52'd0) |-> rd == 4'd0);
+  a_in_range_reads_the_word: assert property (@(posedge clk) (idx == 4'd0 && vec == 52'd0) |-> rd == 4'd0);
+endmodule
+";
+        let auto = body(sv_verify_auto_handler_impl(request(
+            &lift_of(design, false),
+            json!({"engine": "exact-symbolic"}),
+        )))
+        .unwrap_or_else(|refusal| panic!("{refusal}"));
+        let row = |label: &str| -> Value {
+            auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["label"] == label)
+                .unwrap_or_else(|| panic!("no `{label}` row: {auto:#}"))
+                .clone()
+        };
+        let past_the_end = row("a_zero_past_the_end");
+        assert_eq!(
+            past_the_end["outcome"], "violated",
+            "the bits past the end are any value, so they are not always zero: {past_the_end:#}"
+        );
+        let in_range = row("a_in_range_reads_the_word");
+        assert_eq!(
+            in_range["outcome"], "holds",
+            "an in-range read is the word: {in_range:#}"
+        );
+        let notes = auto["notes"].as_array().expect("notes");
+        let x_free = notes
+            .iter()
+            .find(|n| n["kind"] == "x-read-as-free")
+            .unwrap_or_else(|| panic!("no `x-read-as-free` note: {auto:#}"));
+        assert!(
+            x_free["summary"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("1 `x` constant(s) of the design (4 bit(s))")),
+            "{x_free:#}"
+        );
+        let name = past_the_end["name"].as_str().expect("name");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n["kind"] == "verdict-over-x" && n["property"] == name),
+            "the violated row's verdict needs the free value at a particular one: {notes:#?}"
+        );
+        assert!(
+            !notes
+                .iter()
+                .any(|n| n["kind"] == "verdict-over-x" && n["property"] == in_range["name"]),
+            "the in-range row's cone has no free cell: {notes:#?}"
+        );
+    }
+
     /// The refusal the opt-in answers is unchanged on every route of the table: without the
     /// opt-in each refuses the two-clock design, counting the domains and naming the flag its
     /// own request takes (`lift.merge_clock_domains`).
