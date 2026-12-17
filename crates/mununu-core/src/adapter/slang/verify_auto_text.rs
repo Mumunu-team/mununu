@@ -253,14 +253,14 @@ pub(crate) fn disable_never_enabled_note(conditions: &[String]) -> Option<Verifi
              under them are never checked",
             conditions.len()
         ),
-        detail: "The run holds each declared reset at its inactive value, and with those \
-                 values the listed conditions are true. Every property under one of them is \
-                 disabled for the whole run: an assert HOLDS with nothing examined and a \
-                 cover is unreachable. If a condition's polarity is a mistake, invert it in \
-                 the `disable iff` (or in the `default disable iff`) and run again. To check \
-                 the property while the design is in reset, as written, run without \
-                 declaring that reset (drop its `--reset`, API `resets`): it is then a free \
-                 input."
+        detail: "The run holds each declared reset at its inactive value and each pinned input \
+                 at its pin, and with those values the listed conditions are true. Every \
+                 property under one of them is disabled for the whole run: an assert HOLDS \
+                 with nothing examined and a cover is unreachable. If a condition's polarity \
+                 is a mistake, invert it in the `disable iff` (or in the `default disable \
+                 iff`) and run again. To check the property while the signal is active, as \
+                 written, do not hold it: drop its `--reset` (API `resets`) or its `--pin` \
+                 (API `pins`), and it is a free input."
             .into(),
         items: conditions.to_vec(),
         property: None,

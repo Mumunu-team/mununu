@@ -5979,9 +5979,21 @@ pub(crate) fn prepare_model(
         // The rebuild keeps the note (a kind it does not regenerate).
         report.notes.push(gate_reset_ignored_note());
     }
-    if !opts.resets.is_empty()
-        && let Ok(file) = crate::adapter::btor2::parser::parse(&btor2)
-    {
+    // The values the declared resets give the names the formulas read (an alias included),
+    // kept for the one check below of the `disable iff` conditions that can never be enabled.
+    let mut held_reset_values: Vec<(String, u64)> = Vec::new();
+    if !opts.resets.is_empty() {
+        // A model that does not parse cannot be checked against the declaration: say so rather
+        // than run with the declared resets dropped.
+        let file = crate::adapter::btor2::parser::parse(&btor2).map_err(|e| AdapterError {
+            kind: AdapterErrorKind::UnsupportedConstruct,
+            location: None,
+            message: format!(
+                "--reset (API `resets`): the lifted model could not be read to hold the declared \
+                 reset(s), so the run would not be the one asked for. A mununu defect, please \
+                 report it: {e}"
+            ),
+        })?;
         let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
         let is_input = |name: &str| {
             crate::adapter::btor2::pin::input_behind(&file, name).as_deref() == Some(name)
@@ -6011,16 +6023,10 @@ pub(crate) fn prepare_model(
         let values = pinned_values_read_by(&read, &reset_pins, |name| {
             crate::adapter::btor2::pin::input_behind(&file, name)
         });
-        // The rebuild keeps the note (a kind it does not regenerate).
-        report
-            .notes
-            .extend(disable_never_enabled_note(&disables_true_under(
-                &extraction.disable_conditions,
-                &values,
-            )));
         for t in &mut extraction.translated {
             t.formula = substitute_config_in_formula(&t.formula, &values);
         }
+        held_reset_values = values;
     }
 
     // Inject `init` at the post-reset state (a reset-gated async-reset FSM starts in its real reset
@@ -6236,6 +6242,21 @@ pub(crate) fn prepare_model(
         &applied_config_set,
         &reset_pinned_set,
     );
+    // mununu#1339 — one check of the `disable iff` conditions against every value the run
+    // holds: the declared resets and the applied `--pin`s, which the formulas carry in the
+    // same way (a pin is substituted per property below). A condition true under them never
+    // enables its properties, whichever way the input came to be held.
+    // The rebuild keeps the note (a kind it does not regenerate).
+    {
+        let mut held = held_reset_values.clone();
+        held.extend(applied_config_values.iter().cloned());
+        report
+            .notes
+            .extend(disable_never_enabled_note(&disables_true_under(
+                &extraction.disable_conditions,
+                &held,
+            )));
+    }
     if !unusable.is_empty() {
         let mut inputs: Vec<&str> = model_input_names.iter().map(String::as_str).collect();
         inputs.sort_unstable();
@@ -19043,6 +19064,24 @@ module uart_tx(); endmodule"#;
                 report.diagnostics.gated_resets
             );
         }
+        // The same disable with its signal held by `--pin flush_i=1`: the guard is true at every
+        // cycle, the assert HOLDS with nothing examined, and the report says so — a pin reaches
+        // the never-enabled check as a declared reset does.
+        let sources = vec![(
+            "flush_seen.sv".to_string(),
+            design("disable iff (flush_i) !seen_q"),
+        )];
+        let pinned = VerifyAutoOptions {
+            config_values: std::collections::HashMap::from([("flush_i".to_string(), 1u64)]),
+            ..Default::default()
+        };
+        let report = verify_auto(&sources, &yopts, &pinned).expect("verify_auto runs");
+        let note = report
+            .notes
+            .iter()
+            .find(|n| n.kind == DISABLE_IFF_NEVER_ENABLED)
+            .unwrap_or_else(|| panic!("a pinned disable is never enabled and nothing says so"));
+        assert_eq!(note.items, vec!["flush_i".to_string()], "{note:?}");
     }
 
     /// mununu#1339 — a reset the run does not declare is an input like any other, on every
@@ -25441,6 +25480,17 @@ mod clock_root_note_tests {
         );
         // Nothing pinned: nothing is constant.
         assert!(disables_true_under(&conditions, &[]).is_empty());
+        // A `--pin` holds an input just as a declared reset does: `disable iff (flush_i)` with
+        // `flush_i` pinned to 1 is never enabled (the reviewer's case: `--pin rst_ni=1` beside
+        // a wrong-polarity `disable iff (rst_ni)` is the first row above, reached by a pin).
+        assert_eq!(
+            disables_true_under(&conditions, &[("flush_i".to_string(), 1)]),
+            vec![
+                "(rst_ni || flush_i)".to_string(),
+                "flush_i".to_string(),
+                "((!(rst_ni)) || flush_i)".to_string(),
+            ]
+        );
 
         let note = disable_never_enabled_note(&disables_true_under(&conditions, &low_held_at_1))
             .expect("two conditions are true at every cycle");
@@ -25450,7 +25500,7 @@ mod clock_root_note_tests {
             note.items,
             vec!["rst_ni".to_string(), "(rst_ni || flush_i)".to_string()]
         );
-        for remedy in ["default disable iff", "drop its `--reset`"] {
+        for remedy in ["default disable iff", "drop its `--reset`", "`--pin`"] {
             assert!(note.detail.contains(remedy), "{}", note.detail);
         }
         assert!(disable_never_enabled_note(&[]).is_none());
