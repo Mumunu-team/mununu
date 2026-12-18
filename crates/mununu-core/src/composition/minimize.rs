@@ -30,7 +30,8 @@
 //!   in bisimulation semantics." *JACM*, 43(3):555-600.
 
 use crate::clts::{
-    Clts, CltsBuilder, CltsError, CltsResult, DefaultLabelIdx, DefaultStateIdx, LabelId, StateId,
+    Clts, CltsBuilder, CltsError, CltsResult, DefaultLabelIdx, DefaultStateIdx,
+    LabelControllability, LabelId, StateId,
 };
 use bitvec::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -191,6 +192,25 @@ pub fn minimize_bisimulation(
     }
 
     report.transitions_after = new_transition_count;
+
+    // mununu#1350 — carry the alphabet with its classes, a label no step carries included (a
+    // composed product's member label, a declared one): merging states does not shrink it.
+    for (alphabet, class) in [
+        (
+            clts.controllable_alphabet(),
+            LabelControllability::Controllable,
+        ),
+        (
+            clts.uncontrollable_alphabet(),
+            LabelControllability::Uncontrollable,
+        ),
+        (clts.internal_alphabet(), LabelControllability::Internal),
+    ] {
+        for &label_id in alphabet {
+            builder.set_label_controllability(label_id, class);
+            builder.declare_in_alphabet(label_id);
+        }
+    }
 
     let minimized = builder.build()?;
     Ok(Some((minimized, report)))

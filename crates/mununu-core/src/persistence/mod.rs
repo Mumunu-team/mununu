@@ -592,6 +592,10 @@ impl BinarySnapshot {
             let label_id = builder.labels().intern(symbols)?;
             let controllability = class_entry.class.to_controllability();
             builder.set_label_controllability(label_id, controllability);
+            // mununu#1350 / #592 — the table lists the whole alphabet, a label no transition
+            // carries included (a declared label, a composed product's member label); without
+            // the declaration it would not survive the round trip.
+            builder.declare_in_alphabet(label_id);
         }
 
         builder.build().map_err(PersistenceError::from)
@@ -1128,6 +1132,37 @@ mod tests {
         assert_eq!(orig_unctrl, loaded_unctrl);
         assert_eq!(orig_internal, loaded_internal);
 
+        Ok(())
+    }
+
+    /// mununu#1350 — a label in the alphabet that no transition carries (a declared label, a
+    /// composed product's member label) survives a save and a load, with its classification.
+    #[test]
+    fn x1350_round_trip_keeps_an_alphabet_label_no_transition_carries()
+    -> Result<(), PersistenceError> {
+        let mut builder = Clts::builder();
+        builder.state("s0").initial("s0");
+        let tick = builder.labels().intern(["tick"]).unwrap();
+        let idle = builder.labels().intern(["idle"]).unwrap();
+        builder.set_label_controllability(idle, crate::clts::LabelControllability::Uncontrollable);
+        builder.declare_in_alphabet(idle);
+        builder.transition("s0", &[tick], "s0");
+        let clts = builder.build()?;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("clts_declared.bin");
+        save_clts_to_path(&clts, &path)?;
+        let loaded = load_clts_from_path(&path)?;
+        let mut alphabet = loaded.alphabet();
+        alphabet.sort();
+        assert_eq!(alphabet, ["idle", "tick"]);
+        assert!(
+            loaded
+                .uncontrollable_alphabet()
+                .iter()
+                .filter_map(|id| loaded.label_payload(*id))
+                .any(|p| p.iter().any(|s| s == "idle"))
+        );
         Ok(())
     }
 
