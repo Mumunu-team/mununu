@@ -7254,7 +7254,7 @@ endmodule
         }
     }
 
-    /// mununu#1338 — on the real lift and the exact engine: an unpacked array of 13 words on a
+    /// mununu#1338 — on the real lift and the default portfolio: an unpacked array of 13 words on a
     /// 4-bit index. Before, the BTOR2 array had 16 slots and a value written at index 13 was
     /// read back: the property that it is HELD. The language ignores the write and reads `x`
     /// there, so the row is now VIOLATED with a `verdict-over-x` note, the in-range twin HOLDS
@@ -7267,13 +7267,15 @@ module top(input logic clk, input logic [3:0] idx, input logic we, input logic [
   logic [7:0] mem [0:12];
   always_ff @(posedge clk) if (we) mem[idx] <= wd;
   assign rd = mem[idx];
-  a_past_the_end_reads_back: assert property (@(posedge clk) (we && idx == 4'd13 && wd == 8'd5) |=> (idx == 4'd13 |-> rd == 8'd5));
-  a_in_range_reads_back: assert property (@(posedge clk) (we && idx == 4'd3 && wd == 8'd5) |=> (idx == 4'd3 |-> rd == 8'd5));
+  a_past_the_end_reads_back: assert property (@(posedge clk) (we && idx == 4'd13 && wd == 8'd5) |=> (idx != 4'd13 || rd == 8'd5));
+  a_in_range_reads_back: assert property (@(posedge clk) (we && idx == 4'd3 && wd == 8'd5) |=> (idx != 4'd3 || rd == 8'd5));
 endmodule
 ";
         let auto = body(sv_verify_auto_handler_impl(request(
             &lift_of(design, false),
-            json!({"engine": "exact-symbolic"}),
+            // The default portfolio: the model keeps the memory as an array, which the exact
+            // engine refuses ("state has non-bitvec sort", measured 2026-12-17).
+            json!({}),
         )))
         .unwrap_or_else(|refusal| panic!("{refusal}"));
         let row = |label: &str| -> Value {

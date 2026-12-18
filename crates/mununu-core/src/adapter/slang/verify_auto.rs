@@ -16849,6 +16849,7 @@ module uart_tx(); endmodule"#;
                     writes: 1,
                     free_bits: 16,
                     unmatched: Vec::new(),
+                    unread: Vec::new(),
                 }),
                 ..Default::default()
             },

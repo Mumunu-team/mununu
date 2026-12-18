@@ -8,8 +8,8 @@
 
 - **Verdicts can change.** The slots past the end of an unpacked array were **ordinary storage** in every lifted model (a 4-bit index made sixteen slots for thirteen words): a value written at index 13 was stored and read back. The write is now **dropped** and the read there is a **free value, a fresh one at every step** — what SystemVerilog says (the write is ignored, the read is `x`), and how the lift already reads a packed array or a part-select past its end (#1326).
 - A property that held because a value written past the end came back is now VIOLATED (with a `verdict-over-x` note on its row) or, on an engine that refuses a free cell in an atom's cone, withheld with that reason. A property over in-range accesses is unchanged.
-- A new Info note, `memory-past-the-end`, on every reader of the lift: how many memories were guarded, how many reads past the end are free and how many writes past the end are dropped. `x-read-as-free` counts one more cell per guarded read of the word's width (minus the ones nothing observes, which the unobservable-cell pass removes as before: the read-modify-write of a whole-word write is one).
-- `sv verify-auto`'s `diagnostics` gains `memory_range` (`memories`, `guarded`, `exact`, `reads`, `writes`, `free_bits`, `unmatched`); absent when the design has no memory. The API schema is updated.
+- A new Info note, `memory-past-the-end`, on every reader of the lift: how many memories were guarded, how many reads past the end are free and how many writes past the end are dropped. `x-read-as-free` counts one more cell of the word's width per read the design makes past the end. The lift's own read of a word for a write to it (the read-modify-write) is not guarded: it reaches only that write, which is dropped past the end.
+- `sv verify-auto`'s `diagnostics` gains `memory_range` (`memories`, `guarded`, `guarded_names`, `exact`, `reads`, `writes`, `free_bits`, `unmatched`, `unread`); absent when the design has no memory. The API schema is updated.
 - A memory whose index cannot leave the array (`mem [0:15]` on a 4-bit index) is untouched.
 - The lift's script changed (it dumps the memories' shapes beside the model), so every cached lift re-lifts once.
 
@@ -17,10 +17,12 @@
 
 | design | before | now |
 |---|---|---|
-| `logic [7:0] mem [0:12]; always_ff … if (we) mem[idx] <= wd; assign rd = mem[idx];` on a 4-bit `idx`, property "`we && idx == 13 && wd == 5` then next cycle `idx == 13 \|-> rd == 5`" | HOLDS | VIOLATED, `verdict-over-x` on the row; `memory-past-the-end`: 1 memory, 2 reads free, 1 write dropped |
+| `logic [7:0] mem [0:12]; always_ff … if (we) mem[idx] <= wd; assign rd = mem[idx];` on a 4-bit `idx`, property "`we && idx == 13 && wd == 5` then next cycle `idx == 13 \|-> rd == 5`" | HOLDS | VIOLATED, `verdict-over-x` on the row; `memory-past-the-end`: 1 memory, 1 read free, 1 write dropped |
 | the same with `idx == 3` | HOLDS | HOLDS |
 | the same array at an offset (`mem [3:15]`), on a 5-bit index (`mem [0:15]`), or on an `int` index | storage past the end (the `int` index sliced to 4 bits: 16 was slot 0) | the same guard; the range test reads the whole address |
 | `mem [0:15]` on a 4-bit index | exact | exact, untouched (`exact: 1` in the tally) |
+| `mem[ptr[3:0]]` on a wider `ptr` | storage past the end | the guard tests the 4-bit slice the design takes, not the whole `ptr` |
+| an array whose first index is negative (`mem [-4:8]`) | storage past the end | unchanged, and named in the `memory-past-the-end` note (`unread` in the tally, with its reason), which is then a soundness caveat: a HOLDS over that memory need not hold of the design |
 | a per-module lift (`sv emit-btor2-per-module`, `verify project`) or the top shell of a composition with such a memory | storage past the end | the same guard on every model the lift writes |
 
 ## Per consumer
@@ -50,4 +52,5 @@
 
 - A write placement whose `$bwmux` selects outside its window (#1344): hand RTLIL only, pinned, open.
 - A memory the lift describes and the model has no array for: left as it is and said in the note (`unmatched`), a mununu defect to report.
+- An array whose first index is negative (`mem [-4:8]`): left as storage past its end and said in the note (`unread`), a mununu limitation.
 - The lift cache: a cached lift carries the old script in its key, so every design re-lifts once.

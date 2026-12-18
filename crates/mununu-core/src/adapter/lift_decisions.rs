@@ -1401,6 +1401,7 @@ mod tests {
             writes: 1,
             free_bits: 16,
             unmatched: Vec::new(),
+            unread: Vec::new(),
         });
         let yopts = YosysOptions {
             cutpoint_signals: names(&["u_dp.sum"]),

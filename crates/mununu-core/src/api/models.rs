@@ -2958,6 +2958,7 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
                         writes: g.writes,
                         free_bits: g.free_bits,
                         unmatched: g.unmatched.clone(),
+                        unread: g.unread.clone(),
                     }
                 }),
                 merged_clock_domains: report.diagnostics.merged_clock_domains.clone(),
@@ -3299,6 +3300,10 @@ pub struct MemoryRangeGuardsView {
     /// Memories the lift described that the model has no array for, left as they are.
     #[serde(default)]
     pub unmatched: Vec<String>,
+    /// Memories whose shape the lift gives in a form the pass does not read (an array whose
+    /// first index is negative), each with the reason: left as storage past their end.
+    #[serde(default)]
+    pub unread: Vec<String>,
 }
 
 /// One fault site of the posture (`diagnostics.fault_sites[]`).

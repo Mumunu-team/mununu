@@ -52,6 +52,10 @@ pub struct MemoryShape {
     pub abits: u32,
     /// Bits of one word.
     pub width: u32,
+    /// Why the pass cannot read this memory's shape (a negative `OFFSET`, a parameter missing or
+    /// not a number): the memory is then left as it is and named in the note, never guarded on
+    /// a guessed shape — a guessed `SIZE` of 0 would drop every write the design performs.
+    pub unreadable: Option<String>,
 }
 
 impl MemoryShape {
@@ -86,28 +90,42 @@ pub struct MemoryRangeGuards {
     /// Memories the dump named that the model has no array state for: left as they are, and
     /// said (a shape of the lift this pass does not know; a mununu defect to report).
     pub unmatched: Vec<String>,
+    /// Memories whose shape the dump gives in a form the pass does not read (a negative
+    /// `OFFSET`, a parameter that is not a number), each with the reason: left as they are,
+    /// and said.
+    #[serde(default)]
+    pub unread: Vec<String>,
 }
 
 /// The `$mem_v2` cells of a yosys `dump t:$mem_v2`: one shape per `cell … end` block that
 /// carries a `MEMID`. Parameters the block does not name keep yosys's defaults (`OFFSET 0`).
 pub fn parse_memory_dump(dump: &str) -> Vec<MemoryShape> {
+    #[derive(Default)]
+    struct Cell {
+        name: Option<String>,
+        size: Option<Option<u64>>,
+        offset: Option<Option<i64>>,
+        abits: Option<Option<u64>>,
+        width: Option<Option<u64>>,
+    }
     let mut shapes = Vec::new();
-    let mut current: Option<(Option<String>, u64, u64, u32, u32)> = None;
+    let mut current: Option<Cell> = None;
     for raw in dump.lines() {
         let line = raw.trim();
         if line.starts_with("cell ") {
-            current = Some((None, 0, 0, 0, 0));
+            current = Some(Cell::default());
             continue;
         }
         if line == "end" {
-            if let Some((Some(name), size, offset, abits, width)) = current.take() {
-                shapes.push(MemoryShape {
-                    name,
-                    size,
-                    offset,
-                    abits,
-                    width,
-                });
+            if let Some(Cell {
+                name: Some(name),
+                size,
+                offset,
+                abits,
+                width,
+            }) = current.take()
+            {
+                shapes.push(shape_of(name, size, offset, abits, width));
             }
             current = None;
             continue;
@@ -115,7 +133,12 @@ pub fn parse_memory_dump(dump: &str) -> Vec<MemoryShape> {
         let Some(cur) = current.as_mut() else {
             continue;
         };
-        let Some(rest) = line.strip_prefix("parameter \\") else {
+        // `parameter signed \OFFSET …` as well as `parameter \OFFSET …`.
+        let Some(rest) = line
+            .strip_prefix("parameter ")
+            .map(|r| r.strip_prefix("signed ").unwrap_or(r))
+            .and_then(|r| r.strip_prefix('\\'))
+        else {
             continue;
         };
         let mut parts = rest.splitn(2, ' ');
@@ -123,24 +146,97 @@ pub fn parse_memory_dump(dump: &str) -> Vec<MemoryShape> {
             continue;
         };
         match key {
-            "MEMID" => cur.0 = Some(memid_name(value.trim())),
-            "SIZE" => cur.1 = number(value),
-            "OFFSET" => cur.2 = number(value),
-            "ABITS" => cur.3 = number(value) as u32,
-            "WIDTH" => cur.4 = number(value) as u32,
+            "MEMID" => cur.name = Some(memid_name(value.trim())),
+            "SIZE" => cur.size = Some(unsigned(value)),
+            "OFFSET" => cur.offset = Some(signed(value)),
+            "ABITS" => cur.abits = Some(unsigned(value)),
+            "WIDTH" => cur.width = Some(unsigned(value)),
             _ => {}
         }
     }
     shapes
 }
 
-/// A dumped integer parameter: `13`, or a sized constant such as `32'00000000000000000000000000001101`.
-fn number(value: &str) -> u64 {
-    let v = value.trim();
-    if let Some((_, bits)) = v.split_once('\'') {
-        return u64::from_str_radix(bits.trim_start_matches(['s', 'b']), 2).unwrap_or(0);
+/// One dumped cell's shape, or the reason it cannot be read. `OFFSET` absent is yosys's
+/// default 0; every other parameter must be there and be a number.
+fn shape_of(
+    name: String,
+    size: Option<Option<u64>>,
+    offset: Option<Option<i64>>,
+    abits: Option<Option<u64>>,
+    width: Option<Option<u64>>,
+) -> MemoryShape {
+    let mut problems: Vec<String> = Vec::new();
+    let mut need = |what: &str, v: Option<Option<u64>>| -> u64 {
+        match v {
+            Some(Some(n)) => n,
+            Some(None) => {
+                problems.push(format!("its {what} is not a number"));
+                0
+            }
+            None => {
+                problems.push(format!("the dump gives no {what}"));
+                0
+            }
+        }
+    };
+    let size = need("SIZE", size);
+    let abits = need("ABITS", abits);
+    let width = need("WIDTH", width);
+    let offset = match offset {
+        None => 0,
+        Some(Some(o)) if o >= 0 => o as u64,
+        Some(Some(o)) => {
+            problems.push(format!("its first index is negative ({o})"));
+            0
+        }
+        Some(None) => {
+            problems.push("its OFFSET is not a number".to_string());
+            0
+        }
+    };
+    if abits > 64 || width > u64::from(u32::MAX) {
+        problems.push(format!(
+            "its ABITS {abits} or WIDTH {width} is out of the range the pass reads"
+        ));
     }
-    v.parse().unwrap_or(0)
+    MemoryShape {
+        name,
+        size,
+        offset,
+        abits: abits.min(64) as u32,
+        width: width.min(u64::from(u32::MAX)) as u32,
+        unreadable: (!problems.is_empty()).then(|| problems.join(", ")),
+    }
+}
+
+/// A dumped integer parameter read unsigned: `13`, or a sized constant such as
+/// `32'00000000000000000000000000001101`. `None` when it is neither (an `x` bit, text).
+fn unsigned(value: &str) -> Option<u64> {
+    let v = value.trim();
+    match v.split_once('\'') {
+        Some((_, bits)) => u64::from_str_radix(bits.trim_start_matches(['s', 'b']), 2).ok(),
+        None => v.parse().ok(),
+    }
+}
+
+/// `OFFSET`, read as the signed 32-bit integer yosys stores: `32'11111111111111111111111111111100`
+/// is -4 (`mem [-4:8]`), not 4294967292. A plain decimal is read as written.
+fn signed(value: &str) -> Option<i64> {
+    let v = value.trim();
+    match v.split_once('\'') {
+        Some((width, bits)) => {
+            let bits = bits.trim_start_matches(['s', 'b']);
+            let n = u64::from_str_radix(bits, 2).ok()?;
+            let w: u32 = width.trim().parse().ok().filter(|w| (1..=63).contains(w))?;
+            if (n >> (w - 1)) & 1 == 1 {
+                Some(n as i64 - (1i64 << w))
+            } else {
+                Some(n as i64)
+            }
+        }
+        None => v.parse().ok(),
+    }
 }
 
 /// The BTOR2 symbol of a `MEMID`: the dump writes the RTLIL string with its backslashes
@@ -171,6 +267,18 @@ pub(crate) fn guard_accesses_past_the_end(
     // The array state of each memory to guard, by its symbol.
     let mut to_guard: HashMap<Nid, &MemoryShape> = HashMap::new();
     for m in memories {
+        if let Some(why) = &m.unreadable {
+            tally.unread.push(format!("{} ({why})", m.name));
+            continue;
+        }
+        // Two cells of one name are two modules' memories: the dump is of the top alone
+        // (`A:top`), so this is a lift the pass does not know; never guard one by the other's shape.
+        if memories.iter().filter(|o| o.name == m.name).count() > 1 {
+            tally
+                .unread
+                .push(format!("{} (the dump names two memories so)", m.name));
+            continue;
+        }
         if !m.index_can_leave_the_array() {
             tally.exact += 1;
             continue;
@@ -212,6 +320,7 @@ pub(crate) fn guard_accesses_past_the_end(
             }
         }
     }
+    let own_write_reads = reads_seen_only_by_their_own_write(&file, &root, &to_guard);
     let mut rewriter = Rewriter::new(&file);
     let mut out = String::with_capacity(btor2.len() + 512);
     for raw in btor2.lines() {
@@ -227,7 +336,10 @@ pub(crate) fn guard_accesses_past_the_end(
                     args,
                     sort,
                     symbol,
-                } if matches!(op, Op::Read | Op::Write) && args.len() >= 2 => {
+                } if matches!(op, Op::Read | Op::Write)
+                    && args.len() >= 2
+                    && !own_write_reads.contains(&l.nid) =>
+                {
                     let mem = root.get(&args[0].nid()).and_then(|r| to_guard.get(r))?;
                     Some((l.nid, *op, *sort, args.clone(), symbol.clone(), *mem))
                 }
@@ -251,6 +363,97 @@ pub(crate) fn guard_accesses_past_the_end(
         }
     }
     (out, Some(tally))
+}
+
+/// The reads of a guarded memory whose value reaches nothing but the data of a write to the same
+/// memory at the same address: `write_btor`'s read-modify-write of a word (`write(mem, a,
+/// (wd & m) | (read(mem, a) & ~m))`). Past the end that write is dropped by the same range test,
+/// so the read's value there is never seen and it is left as it is; a free value in its place
+/// would be a cell nothing can observe and that the unobservable-cell pass cannot prove so
+/// (measured on yosys-slang, 2026-12-17: the 13-word row kept two free cells).
+///
+/// SOUNDNESS: exact, not an approximation. In range the guarded and the unguarded read are the
+/// same value; past the end every path from the read ends in the data of a write the guard
+/// drops, so no state, output, `bad`, constraint or fairness signal reads it. Any other user —
+/// a node outside a `write`'s data, a write at another address or to another memory — keeps
+/// the guard. Pinned by `x1338_a_read_only_its_own_write_sees_is_not_freed` (the masked
+/// read-modify-write and the read that also reaches an output).
+fn reads_seen_only_by_their_own_write(
+    file: &Btor2File,
+    root: &HashMap<Nid, Nid>,
+    to_guard: &HashMap<Nid, &MemoryShape>,
+) -> std::collections::HashSet<Nid> {
+    use std::collections::HashSet;
+    // Every user of each node: `Some((user, argument position))` for an operator, `None` for a
+    // line that observes the value (`next`, `init`, `output`, `bad`, `constraint`, `fair`,
+    // `justice`).
+    let mut users: HashMap<Nid, Vec<Option<(Nid, usize)>>> = HashMap::new();
+    for l in &file.lines {
+        match &l.node {
+            Node::Op { args, .. } => {
+                for (i, a) in args.iter().enumerate() {
+                    users.entry(a.nid()).or_default().push(Some((l.nid, i)));
+                }
+            }
+            Node::Init { value, .. } | Node::Next { value, .. } => {
+                users.entry(value.nid()).or_default().push(None);
+            }
+            Node::Bad { signal }
+            | Node::Constraint { signal }
+            | Node::Fair { signal }
+            | Node::Output { signal, .. } => {
+                users.entry(signal.nid()).or_default().push(None);
+            }
+            Node::Justice { signals } => {
+                for s in signals {
+                    users.entry(s.nid()).or_default().push(None);
+                }
+            }
+            Node::Sort { .. } | Node::Input { .. } | Node::State { .. } | Node::Const { .. } => {}
+        }
+    }
+    let guarded_root =
+        |array: &Operand| root.get(&array.nid()).filter(|r| to_guard.contains_key(r));
+    let mut found = HashSet::new();
+    for l in &file.lines {
+        let Node::Op {
+            op: Op::Read, args, ..
+        } = &l.node
+        else {
+            continue;
+        };
+        let (Some(array), Some(address)) = (args.first(), args.get(1)) else {
+            continue;
+        };
+        let Some(memory) = guarded_root(array) else {
+            continue;
+        };
+        let mut seen: HashSet<Nid> = HashSet::from([l.nid]);
+        let mut stack = vec![l.nid];
+        let mut only_its_write = true;
+        'walk: while let Some(n) = stack.pop() {
+            for user in users.get(&n).into_iter().flatten() {
+                let Some((u, position)) = *user else {
+                    only_its_write = false;
+                    break 'walk;
+                };
+                let own_write = position == 2
+                    && matches!(
+                        file.lookup(u).map(|w| &w.node),
+                        Some(Node::Op { op: Op::Write, args: w, .. })
+                            if w.first().and_then(&guarded_root) == Some(memory)
+                                && w.get(1) == Some(address)
+                    );
+                if !own_write && seen.insert(u) {
+                    stack.push(u);
+                }
+            }
+        }
+        if only_its_write {
+            found.insert(l.nid);
+        }
+    }
+    found
 }
 
 /// Mints the nodes of the guards: fresh ids past the model's last, one bit-vector sort per
@@ -332,9 +535,12 @@ impl<'a> Rewriter<'a> {
         bv_width(self.file, *sort)
     }
 
-    /// The address the design computes: the operand itself, or the node a `slice … <w-1> 0`
-    /// of it cut down to the array's index width (`write_btor`'s truncation).
-    fn whole_address(&self, address: Operand) -> Nid {
+    /// The address the design computes: the operand itself, or — when the operand is a
+    /// `slice … <w-1> 0` of a node exactly `ABITS` wide — that node (`write_btor`'s truncation
+    /// of the address to the array's index width). A slice of a node of any other width is the
+    /// design's own (`mem[ptr[3:0]]` on a wider `ptr`) and is the address itself: testing the
+    /// whole `ptr` would drop a write the design performs.
+    fn whole_address(&self, address: Operand, abits: u32) -> Nid {
         if address.is_negated() {
             return address.nid();
         }
@@ -350,7 +556,12 @@ impl<'a> Rewriter<'a> {
                     ..
                 },
                 imm,
-            )) if imm.len() == 2 && imm[1] == 0 && args.len() == 1 && !args[0].is_negated() => {
+            )) if imm.len() == 2
+                && imm[1] == 0
+                && args.len() == 1
+                && !args[0].is_negated()
+                && self.width_of(args[0].nid()) == Some(abits) =>
+            {
                 args[0].nid()
             }
             _ => address.nid(),
@@ -366,7 +577,7 @@ impl<'a> Rewriter<'a> {
         address: Operand,
         mem: &MemoryShape,
     ) -> Option<Nid> {
-        let addr = self.whole_address(address);
+        let addr = self.whole_address(address, mem.abits);
         if let Some(&c) = self.conditions.get(&(state, addr)) {
             return Some(c);
         }
@@ -466,7 +677,7 @@ pub(crate) fn note(
     g: &MemoryRangeGuards,
 ) -> Option<crate::adapter::slang::verify_auto::VerificationNote> {
     use crate::adapter::slang::verify_auto::{NoteLevel, VerificationNote};
-    if g.guarded == 0 && g.unmatched.is_empty() {
+    if g.guarded == 0 && g.unmatched.is_empty() && g.unread.is_empty() {
         return None;
     }
     let mut summary = format!(
@@ -480,6 +691,13 @@ pub(crate) fn note(
             g.unmatched.join(", ")
         ));
     }
+    if !g.unread.is_empty() {
+        summary.push_str(&format!(
+            "; {} memory(ies) whose shape the pass cannot read were left as storage past their end: {}",
+            g.unread.len(),
+            g.unread.join(", ")
+        ));
+    }
     let mut detail = String::from(
         "An unpacked array is lifted as a BTOR2 array over the index's full width, so the slots \
          past its last word were ordinary storage: unconstrained at the start, and a write there \
@@ -491,15 +709,27 @@ pub(crate) fn note(
     if !g.unmatched.is_empty() {
         detail.push_str(
             " A memory the lift described but the model has no array for is a shape of the lift \
-             this pass does not know: a mununu defect (please report it with the design).",
+             this pass does not know: its slots past the end stay storage, so a verdict over it \
+             need not hold of the design — a mununu defect (please report it with the design).",
+        );
+    }
+    if !g.unread.is_empty() {
+        detail.push_str(
+            " A memory whose shape the pass cannot read (an array whose first index is negative, \
+             such as `mem [-4:8]`) keeps the old reading, ordinary storage past its end, which can \
+             make a property hold that the design need not satisfy: a mununu limitation, nothing \
+             to change in the design.",
         );
     }
     Some(VerificationNote {
         kind: MEMORY_PAST_THE_END.to_string(),
-        level: if g.unmatched.is_empty() {
+        // A memory left as it is keeps storage past its end — a write there read back, narrower
+        // than the `x` the language gives — so a HOLDS over it need not transfer: a soundness
+        // caveat, which the notes that say a verdict transfers to the RTL defer to (mununu#1332).
+        level: if g.unmatched.is_empty() && g.unread.is_empty() {
             NoteLevel::Info
         } else {
-            NoteLevel::ScopeCaveat
+            NoteLevel::SoundnessCaveat
         },
         summary,
         detail,
@@ -601,6 +831,7 @@ mod tests {
             offset,
             abits,
             width: 8,
+            unreadable: None,
         }
     }
 
@@ -642,47 +873,55 @@ mod tests {
                 guarded: 1,
                 guarded_names: vec!["mem".into()],
                 exact: 0,
-                reads: 2,
+                reads: 1,
                 writes: 1,
-                free_bits: 16,
+                free_bits: 8,
                 unmatched: vec![],
+                unread: vec![],
             }
         );
         let file = parse(&out).unwrap_or_else(|e| panic!("{}\n{out}", e.message));
         let _ = emit_btor2_for_subprocess(&file);
-        // Node 10 (`rd`) and node 18 are reads: each is now an `ite` on a 1-bit range test over
-        // the address, between the original read and a free value.
-        for read in [10, 18] {
-            let Some(Node::Op {
-                op: Op::Ite, args, ..
-            }) = file.lookup(read).map(|l| &l.node)
-            else {
-                panic!("node {read} is not an ite:\n{out}");
-            };
-            let Some(Node::Op {
-                op: Op::Read,
-                args: inner,
-                ..
-            }) = file.lookup(args[1].nid()).map(|l| &l.node)
-            else {
-                panic!("node {read}'s then-branch is not the read:\n{out}");
-            };
-            assert_eq!(
-                inner[1].nid(),
-                6,
-                "the read's address is the design's index"
-            );
-            let Some(Node::State {
-                symbol: Some(name), ..
-            }) = file.lookup(args[2].nid()).map(|l| &l.node)
-            else {
-                panic!("node {read}'s else-branch is not a free state:\n{out}");
-            };
-            assert!(
-                crate::adapter::lift_decisions::is_x_constant_name(name),
-                "{name} is not named like an x cell"
-            );
-        }
+        // Node 10 (`rd`) is now an `ite` on a 1-bit range test over the address, between the
+        // original read and a free value. Node 18, the read-modify-write's read, reaches only the
+        // data of the write at its own address, which the guard drops past the end: it is left.
+        assert!(
+            matches!(
+                file.lookup(18).map(|l| &l.node),
+                Some(Node::Op { op: Op::Read, .. })
+            ),
+            "the read-modify-write's read is left as it is:\n{out}"
+        );
+        let read = 10;
+        let Some(Node::Op {
+            op: Op::Ite, args, ..
+        }) = file.lookup(read).map(|l| &l.node)
+        else {
+            panic!("node {read} is not an ite:\n{out}");
+        };
+        let Some(Node::Op {
+            op: Op::Read,
+            args: inner,
+            ..
+        }) = file.lookup(args[1].nid()).map(|l| &l.node)
+        else {
+            panic!("node {read}'s then-branch is not the read:\n{out}");
+        };
+        assert_eq!(
+            inner[1].nid(),
+            6,
+            "the read's address is the design's index"
+        );
+        let Some(Node::State {
+            symbol: Some(name), ..
+        }) = file.lookup(args[2].nid()).map(|l| &l.node)
+        else {
+            panic!("node {read}'s else-branch is not a free state:\n{out}");
+        };
+        assert!(
+            crate::adapter::lift_decisions::is_x_constant_name(name),
+            "{name} is not named like an x cell"
+        );
         // Node 23 is the write: `ite(in_range, write, mem)`.
         let Some(Node::Op {
             op: Op::Ite, args, ..
@@ -695,7 +934,7 @@ mod tests {
             Some(Node::Op { op: Op::Write, .. })
         ));
         assert_eq!(args[2].nid(), 9, "the else-branch is the array unchanged");
-        // One range test serves the three accesses (one memory, one address).
+        // One range test serves the two accesses (one memory, one address).
         let ult = file
             .lines
             .iter()
@@ -709,16 +948,47 @@ mod tests {
                 .any(|l| matches!(l.node, Node::Op { op: Op::Ugte, .. })),
             "no lower bound for an array at offset 0"
         );
-        // Every line of the original but the three accesses is still there, verbatim.
+        // Every line of the original but the two accesses is still there, verbatim.
         for line in THIRTEEN_WORDS.lines() {
             let nid: Nid = line.split_whitespace().next().unwrap().parse().unwrap();
-            if ![10, 18, 23].contains(&nid) {
+            if ![10, 23].contains(&nid) {
                 assert!(out.contains(&format!("{line}\n")), "lost: {line}");
             }
         }
-        // The x count sees the two free values.
+        // The x count sees the one free value.
         let x = crate::adapter::lift_decisions::x_constants(&out).expect("x constants");
-        assert_eq!((x.count, x.bits), (2, 16));
+        assert_eq!((x.count, x.bits), (1, 8));
+    }
+
+    /// mununu#1338, measured on yosys-slang 2026-12-17 — a read whose value reaches only the
+    /// data of a write to the same memory at the same address (the read-modify-write of a word)
+    /// keeps no guard: past the end that write is dropped, so the read is never seen there. The
+    /// same read with a second user (an output here; a write at another address alike) is seen
+    /// past the end and is guarded.
+    #[test]
+    fn x1338_a_read_only_its_own_write_sees_is_not_freed() {
+        let (out, tally) = guard_accesses_past_the_end(THIRTEEN_WORDS, &[shape(13, 0, 4)]);
+        let tally = tally.expect("a tally");
+        assert_eq!((tally.reads, tally.writes, tally.free_bits), (1, 1, 8));
+        assert!(out.contains("18 read 1 9 6\n"), "{out}");
+
+        let seen = format!("{THIRTEEN_WORDS}27 output 20 peek\n");
+        let (out, tally) = guard_accesses_past_the_end(&seen, &[shape(13, 0, 4)]);
+        let tally = tally.expect("a tally");
+        assert_eq!(
+            (tally.reads, tally.writes, tally.free_bits),
+            (2, 1, 16),
+            "a read an output sees past the end is free:\n{out}"
+        );
+        assert!(!out.contains("18 read 1 9 6\n"), "{out}");
+
+        let elsewhere = THIRTEEN_WORDS.replace("23 write 8 9 6 22", "23 write 8 9 2 22");
+        let (out, tally) = guard_accesses_past_the_end(&elsewhere, &[shape(13, 0, 4)]);
+        let tally = tally.expect("a tally");
+        assert_eq!(
+            tally.reads, 2,
+            "a read that feeds a write at another address is guarded:\n{out}"
+        );
     }
 
     /// An `int` index: the range test is over the whole 32-bit address, not the 4-bit slice, so
@@ -726,7 +996,7 @@ mod tests {
     #[test]
     fn x1338_the_range_test_reads_the_address_before_the_slice() {
         let (out, tally) = guard_accesses_past_the_end(INT_INDEX, &[shape(13, 0, 32)]);
-        assert_eq!(tally.map(|t| (t.reads, t.writes)), Some((2, 1)));
+        assert_eq!(tally.map(|t| (t.reads, t.writes)), Some((1, 1)));
         let file = parse(&out).unwrap_or_else(|e| panic!("{}\n{out}", e.message));
         let ult = file
             .lines
@@ -804,6 +1074,105 @@ mod tests {
         assert_eq!(n.kind, MEMORY_PAST_THE_END);
         assert!(n.summary.contains("fifo.storage"), "{}", n.summary);
         assert!(n.detail.contains("please report"), "{}", n.detail);
+        assert_eq!(
+            n.level,
+            crate::adapter::slang::verify_auto::NoteLevel::SoundnessCaveat,
+            "an unmatched memory keeps storage past its end"
+        );
+    }
+
+    /// mununu#1338 review, B2 — the design's own slice is the address: `mem[ptr[3:0]]` on a
+    /// 32-bit `ptr`, a 4-bit `ABITS`, is tested on the 4-bit slice, never on the whole `ptr`
+    /// (a write at `ptr = 16`, word 0, is the design's and stays). Only a slice of a node exactly
+    /// `ABITS` wide is `write_btor`'s truncation (the `int` index above).
+    #[test]
+    fn x1338_a_slice_the_design_takes_is_the_address_not_a_truncation() {
+        let (out, tally) = guard_accesses_past_the_end(INT_INDEX, &[shape(13, 0, 4)]);
+        assert_eq!(tally.map(|t| (t.reads, t.writes)), Some((1, 1)));
+        let file = parse(&out).unwrap_or_else(|e| panic!("{}\n{out}", e.message));
+        let ult = file
+            .lines
+            .iter()
+            .find(|l| matches!(l.node, Node::Op { op: Op::Ult, .. }))
+            .expect("a range test");
+        let Node::Op { args, .. } = &ult.node else {
+            unreachable!()
+        };
+        assert_eq!(
+            args[0].nid(),
+            11,
+            "the test reads the design's 4-bit slice:\n{out}"
+        );
+    }
+
+    /// mununu#1338 review, B3 — a shape the pass cannot read is never guarded on a guessed one:
+    /// a negative first index (`mem [-4:8]`, `OFFSET` the signed `32'1…100`), a `SIZE` the dump
+    /// does not give, a parameter that is not a number, two memories of one name. Each leaves
+    /// the model as it is and is named in the note with its reason.
+    #[test]
+    fn x1338_a_shape_the_pass_cannot_read_is_named_and_left_alone() {
+        let negative = DUMP.replace(
+            "parameter \\OFFSET 0",
+            "parameter \\OFFSET 32'11111111111111111111111111111100",
+        );
+        let no_size = DUMP.replace("    parameter \\SIZE 13\n", "");
+        let x_size = DUMP.replace("parameter \\SIZE 13", "parameter \\SIZE 32'x");
+        let cases: [(&str, Vec<MemoryShape>, &str); 4] = [
+            (
+                "a negative first index",
+                parse_memory_dump(&negative),
+                "negative (-4)",
+            ),
+            ("no SIZE", parse_memory_dump(&no_size), "no SIZE"),
+            (
+                "a SIZE of x",
+                parse_memory_dump(&x_size),
+                "SIZE is not a number",
+            ),
+            (
+                "two memories of one name",
+                vec![shape(13, 0, 4), shape(16, 0, 4)],
+                "two memories",
+            ),
+        ];
+        for (what, shapes, reason) in cases {
+            let (out, tally) = guard_accesses_past_the_end(THIRTEEN_WORDS, &shapes);
+            assert_eq!(out, THIRTEEN_WORDS, "{what}: the model changed");
+            let tally = tally.expect("a tally");
+            assert_eq!(
+                (tally.guarded, tally.reads, tally.writes),
+                (0, 0, 0),
+                "{what}"
+            );
+            assert!(
+                !tally.unread.is_empty() && tally.unread.iter().all(|u| u.contains(reason)),
+                "{what}: {:?}",
+                tally.unread
+            );
+            let n = note(&tally).expect("a note");
+            assert_eq!(
+                n.level,
+                crate::adapter::slang::verify_auto::NoteLevel::SoundnessCaveat,
+                "{what}: storage past the end is a soundness caveat"
+            );
+            assert!(n.summary.contains("cannot read"), "{what}: {}", n.summary);
+            assert!(
+                n.detail.contains("mununu limitation"),
+                "{what}: {}",
+                n.detail
+            );
+        }
+    }
+
+    /// `OFFSET` is the signed 32-bit integer yosys stores; a plain decimal reads as written.
+    #[test]
+    fn x1338_the_offset_is_read_signed() {
+        assert_eq!(signed("32'11111111111111111111111111111100"), Some(-4));
+        assert_eq!(signed("32'00000000000000000000000000000011"), Some(3));
+        assert_eq!(signed("3"), Some(3));
+        assert_eq!(signed("32'x"), None);
+        assert_eq!(unsigned("32'00000000000000000000000000001101"), Some(13));
+        assert_eq!(unsigned("x"), None);
     }
 
     /// The note says what changed and what a reader does with it.
@@ -813,7 +1182,7 @@ mod tests {
         let n = note(&tally.unwrap()).expect("a note");
         assert_eq!(n.kind, MEMORY_PAST_THE_END);
         assert!(
-            n.summary.contains("2 read(s)") && n.summary.contains("1 write(s)"),
+            n.summary.contains("1 read(s)") && n.summary.contains("1 write(s)"),
             "{}",
             n.summary
         );

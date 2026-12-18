@@ -471,6 +471,14 @@
           },
           "type": "array"
         },
+        "unread": {
+          "default": [],
+          "description": "Memories whose shape the lift gives in a form the pass does not read (an array whose first index is negative), each with the reason: left as storage past their end.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "writes": {
           "description": "Writes past the end that are now dropped.",
           "format": "uint",

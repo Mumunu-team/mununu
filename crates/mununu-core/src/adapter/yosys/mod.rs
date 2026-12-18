@@ -280,7 +280,7 @@ struct SvFlattenArtifacts {
     /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells
     /// ([`lift_model_passes`]); `None` when the lift had none.
     dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
-    /// mununu#1338 — the lift's `dump t:$mem_v2`, the memories' shapes the range pass reads
+    /// mununu#1338 — the lift's `dump A:top t:$mem_v2 %i`, the memories' shapes the range pass reads
     /// (`memory_range::parse_memory_dump`); empty when the design has none. Cached with the
     /// lift, since the pass runs on a cache hit too.
     memory_dump: String,
@@ -6097,9 +6097,15 @@ fn build_script(
 /// mununu#1338 — the memories' shapes, dumped beside the model for the range pass: `SIZE`,
 /// `OFFSET` and `ABITS` of every `$mem_v2`, which the BTOR2 does not carry (its array is over
 /// the index's full width). An empty file when the design has none.
+///
+/// Of the top module alone (`A:top`, the attribute `hierarchy -top` / `-auto-top` sets):
+/// `write_btor` writes the top, and the top shell keeps its instances' modules in the design
+/// (no `flatten`), so a plain `t:$mem_v2` also listed an instance's memory, whose name can be
+/// the top's own (`mem` in both) — the top's array would then be guarded on the instance's
+/// `SIZE`, dropping writes the design performs (measured 2026-12-17, yosys 0.71+230).
 fn memory_dump_command(btor_out: &Path) -> String {
     format!(
-        "tee -q -o {} dump t:$mem_v2",
+        "tee -q -o {} dump A:top t:$mem_v2 %i",
         yosys_path_arg(&memory_dump_path(btor_out))
     )
 }
@@ -9800,7 +9806,7 @@ endmodule
                  =A:{MISSING_MODULE_ATTR}; cutpoint -blackbox; memory_collect; flatten; design \
                  -save mununu_pre_clocks; {KEEP_NAMED_NETS}; opt_clean; write_json clocks.json; \
                  design -load mununu_pre_clocks; async2sync; chformal -lower; dffunmap; \
-                 {READ_X_AS_FREE}; tee -q -o design.mems.txt dump t:$mem_v2; write_btor design.btor"
+                 {READ_X_AS_FREE}; tee -q -o design.mems.txt dump A:top t:$mem_v2 %i; write_btor design.btor"
             )
         );
         let scan = build_clock_scan_script(
@@ -9820,7 +9826,7 @@ endmodule
         assert_eq!(
             tail,
             format!(
-                "; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; tee -q -o design.mems.txt dump t:$mem_v2; write_btor design.btor"
+                "; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; tee -q -o design.mems.txt dump A:top t:$mem_v2 %i; write_btor design.btor"
             )
         );
 
@@ -11419,10 +11425,12 @@ end
 
     /// mununu#1338 — one unpacked array per row, written and read on an index that can name a
     /// slot past the array (or not: the exact fit is the control): `(what, source, guarded,
-    /// reads, writes, free cells after both passes, cells the unobservable-cell pass removed)`,
-    /// the counts the same on both front ends. The lift's two reads of the array are `rd` and
-    /// `write_btor`'s read-modify-write of the word; the second is masked when the write is
-    /// whole, so its free value is dead and the pass removes it.
+    /// reads, writes, free cells after both passes and cells the unobservable-cell pass removed,
+    /// both over the front end's own on the exact fit)`, the counts the same on both front ends. The lift reads the array twice, for `rd` and for
+    /// `write_btor`'s read-modify-write of the word; the second reaches only the data of the
+    /// write at its own address, which the guard drops past the end, so the memory pass leaves
+    /// it (measured 2026-12-17: guarded, it kept a second free cell on yosys-slang that the
+    /// unobservable-cell pass cannot prove dead).
     struct X1338Shape {
         what: &'static str,
         src: &'static str,
@@ -11445,10 +11453,10 @@ end
             what,
             src: Box::leak(design(decl, idx).into_boxed_str()),
             guarded: 1,
-            reads: 2,
+            reads: 1,
             writes: 1,
             free: 1,
-            removed: 1,
+            removed: 0,
         };
         vec![
             leak("13 words on a 4-bit index", "[0:12]", "logic [3:0]"),
@@ -11472,7 +11480,7 @@ end
 
     /// mununu#1338 — the rows of the class on the real lift, both front ends: a memory whose
     /// index can leave the array has its reads past the end free (one cell of the word's width
-    /// per read, the dead one removed) and its writes past the end dropped; the exact fit is
+    /// per read the design makes) and its writes past the end dropped; the exact fit is
     /// untouched and the tally says so. yosys gated → the tool-required tier.
     #[test]
     fn x1338_a_memory_access_past_the_array_is_a_free_read_and_a_dropped_write_on_every_frontend() {
@@ -11482,6 +11490,29 @@ end
         }
         for frontend in x1303_frontends() {
             let label = frontend.lift_label();
+            // The free cells and removals of the front end's own x reading, on the exact fit
+            // (the last row, which the pass leaves alone): read_verilog's `proc` leaves a
+            // disabled write's address and data `x` (two cells nothing observes but the
+            // unobservable-cell pass cannot prove so, measured 2026-12-17); yosys-slang none.
+            // The pass's own cells are counted over them.
+            let (base_free, base_removed) = {
+                let shapes = x1338_shapes();
+                let exact = shapes.last().expect("the exact fit is the last row");
+                let yopts = YosysOptions {
+                    top: Some("t".to_string()),
+                    frontend,
+                    ..Default::default()
+                };
+                let lifted = sv_to_btor2_with_blackboxes(exact.src, &yopts)
+                    .unwrap_or_else(|e| panic!("the exact fit ({label}): {}", e.message));
+                (
+                    x_states(&lifted.btor2).len(),
+                    lifted.dead_free_cells.as_ref().map_or(0, |d| d.removed),
+                )
+            };
+            eprintln!(
+                "{label}: the exact fit keeps {base_free} free cell(s), removes {base_removed}"
+            );
             for shape in x1338_shapes() {
                 let what = shape.what;
                 let yopts = YosysOptions {
@@ -11508,18 +11539,41 @@ end
                 let states = x_states(btor2);
                 assert_eq!(
                     states.len(),
-                    shape.free,
-                    "{what} ({label}): {} free cell(s) stayed, not {}:\n{btor2}",
+                    base_free + shape.free,
+                    "{what} ({label}): {} free cell(s) stayed, not {} over the exact fit's {base_free}:\n{btor2}",
                     states.len(),
                     shape.free
                 );
-                assert!(
-                    states.iter().all(|(_, w)| *w == 8),
-                    "{what} ({label}): a free cell is not a word wide: {states:?}"
-                );
+                // The pass's free cells (the else-branch of each guarded read) are a word wide.
+                let width_of: HashMap<String, usize> = states.iter().cloned().collect();
+                let nid_name: HashMap<&str, &str> = btor2
+                    .lines()
+                    .filter_map(
+                        |l| match l.split_whitespace().collect::<Vec<_>>().as_slice() {
+                            [id, "state", _, name] => Some((*id, *name)),
+                            _ => None,
+                        },
+                    )
+                    .collect();
+                let read_cells: Vec<&str> = btor2
+                    .lines()
+                    .filter(|l| l.contains("mununu#1338: a read"))
+                    .filter_map(|l| l.split_whitespace().nth(5))
+                    .collect();
+                assert_eq!(read_cells.len(), shape.reads, "{what} ({label}):\n{btor2}");
+                for cell in read_cells {
+                    let name = nid_name.get(cell).copied().unwrap_or("");
+                    assert_eq!(
+                        width_of.get(name).copied(),
+                        Some(8),
+                        "{what} ({label}): the free value of a guarded read ({cell} `{name}`) is \
+                         not a free cell a word wide:\n{btor2}"
+                    );
+                }
                 let removed = lifted.dead_free_cells.as_ref().map_or(0, |d| d.removed);
                 assert_eq!(
-                    removed, shape.removed,
+                    removed,
+                    base_removed + shape.removed,
                     "{what} ({label}): the unobservable-cell pass removed {removed} cell(s), not {}:\n{btor2}",
                     shape.removed
                 );
@@ -11531,6 +11585,72 @@ end
                 );
             }
         }
+    }
+
+    /// mununu#1338 review, B1 — the top shell keeps its instances' modules in the design (no
+    /// `flatten`), and an instance's memory can carry the top's own name: here the top's `mem` is
+    /// 16 words on a 4-bit index (exact) and the instance's `mem` 13. The dump is of the top
+    /// alone, so the top's array is read on its own shape — untouched — and never guarded on the
+    /// instance's `SIZE`, which dropped the top's writes at 13..15. yosys gated → the
+    /// tool-required tier.
+    #[test]
+    fn x1338_the_top_shell_reads_its_own_memory_not_an_instances_of_the_same_name() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        const TWO: &str = "\
+module leaf(input logic clk, input logic [3:0] i, input logic we, input logic [7:0] d, output logic [7:0] q);
+  logic [7:0] mem [0:12];
+  always_ff @(posedge clk) if (we) mem[i] <= d;
+  assign q = mem[i];
+endmodule
+module top(input logic clk, input logic [3:0] i, input logic we, input logic [7:0] d, output logic [7:0] q, output logic [7:0] r);
+  logic [7:0] mem [0:15];
+  always_ff @(posedge clk) if (we) mem[i] <= d;
+  assign r = mem[i];
+  leaf u_leaf(.clk, .i, .we, .d, .q);
+endmodule
+";
+        let yosys = locate_yosys().expect("yosys");
+        let tmp = TempDir::new("mununu-x1338-shell").expect("a staging directory");
+        let src = tmp.path().join("two.sv");
+        std::fs::write(&src, TWO).expect("the source is written");
+        // The shell script maps `$shiftx` with the staged helper, as the real lift stages it.
+        write_file(&tmp.path().join(STAGED_SHIFTX_TECHMAP), SHIFTX_X_TECHMAP)
+            .expect("the helper is staged");
+        let staged = staged_shell_file("btor2");
+        let script = build_top_shell_script(&[src], "top", Path::new(&staged), &[]);
+        run_yosys(
+            &yosys,
+            &script,
+            std::time::Duration::from_secs(300),
+            slang_plugin_arg().as_deref(),
+            &tmp.path().join(staged_shell_file("yosys.log")),
+            tmp.path(),
+        )
+        .unwrap_or_else(|e| panic!("the shell lift: {}", e.message));
+        let btor_path = tmp.path().join(&staged);
+        let btor = std::fs::read_to_string(&btor_path).expect("the shell's model");
+        let dump = read_memory_dump(&btor_path).expect("the shell's memory dump");
+        let shapes: Vec<(String, u64)> =
+            crate::adapter::btor2::memory_range::parse_memory_dump(&dump)
+                .into_iter()
+                .map(|m| (m.name, m.size))
+                .collect();
+        assert_eq!(
+            shapes,
+            vec![("mem".to_string(), 16)],
+            "the dump lists the top's memory alone:\n{dump}"
+        );
+        let (out, _dead, tally) = lift_model_passes_from(&btor, &dump, "the top shell of top");
+        let tally = tally.expect("a tally");
+        assert_eq!(
+            (tally.memories, tally.guarded, tally.exact, tally.writes),
+            (1, 0, 1, 0),
+            "the top's exact array is untouched: {tally:?}"
+        );
+        assert!(!out.contains("mununu#1338"), "no access is guarded:\n{out}");
     }
 
     /// mununu#1326 — at the yosys level, after the reading: no `$shiftx` is left in any shape (a
