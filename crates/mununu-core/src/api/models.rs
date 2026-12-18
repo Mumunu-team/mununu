@@ -2067,9 +2067,19 @@ pub struct SvMutateRequest {
     /// Default (unspecified) ⇒ `portfolio-sequential`.
     #[serde(default)]
     pub engine: Option<String>,
-    /// Reset-gating (pin the reset inactive + inject the post-reset init). Default `true`.
+    /// Deprecated, no effect: a run holds only the resets it declares in `resets`, so there
+    /// is nothing to switch on or off. When it is sent, with either value, the report
+    /// carries a `gate-reset-ignored` note. `false` together with a non-empty `resets` is
+    /// an error.
     #[serde(default)]
     pub gate_reset: Option<bool>,
+    /// The design's resets, declared: each entry `"signal=low"` or `"signal=high"`, the
+    /// level at which the reset is active (`"rst_ni=low"`). The run starts from the state
+    /// they leave and holds them inactive; nothing else is taken for a reset. Default
+    /// empty: nothing is held and nothing is inferred — every input is free, a reset among
+    /// them. An entry that names no input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
     /// Must-edge inference (`"smt-hyper-must"` gives sound νμ verdicts for a
     /// recoverability property under `drop-reset`). Default (absent or `"auto"`,
     /// mununu#663): per-target must for Liveness/Mixed-class properties, may-only for the
@@ -2146,8 +2156,9 @@ pub struct SvMutateResponse {
     /// `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with no body, whose
     /// outputs are free; `control-slice` for the cut points requested; `parameter-override` for the
     /// parameters set; `flop-stub` for a flop primitive the lift supplied a model for; `lift-retry`
-    /// when the lift ran its script twice. Each says what it means for this result. Empty — and
-    /// omitted — when the lift made none of these decisions.
+    /// when the lift ran its script twice. Each says what it means for this result. Also the
+    /// notes about the request itself: `gate-reset-ignored` when the request carried the
+    /// deprecated `gate_reset` (mununu#1339). Empty — and omitted — when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_notes: Vec<VerificationNoteView>,
 }
@@ -2393,11 +2404,19 @@ pub struct SvVerifyAutoRequest {
     /// property.
     #[serde(default)]
     pub must_edge_inference: Option<String>,
-    /// Reset-gating: drop recognized `disable iff (reset)` guards and pin the
-    /// reset input inactive at the model level (default `true`). Set `false`
-    /// to keep the guard and leave the reset free.
+    /// Deprecated, no effect: a run holds only the resets it declares in `resets`, so there
+    /// is nothing to switch on or off. When it is sent, with either value, the report
+    /// carries a `gate-reset-ignored` note. `false` together with a non-empty `resets` is
+    /// an error.
     #[serde(default)]
     pub gate_reset: Option<bool>,
+    /// The design's resets, declared: each entry `"signal=low"` or `"signal=high"`, the
+    /// level at which the reset is active (`"rst_ni=low"`). The run starts from the state
+    /// they leave and holds them inactive; nothing else is taken for a reset. Default
+    /// empty: nothing is held and nothing is inferred — every input is free, a reset among
+    /// them. An entry that names no input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
     /// Auto-inject behavioral stubs for cut flop primitives (e.g. OpenTitan's
     /// `prim_sparse_fsm_flop`) so the register survives the lift (default
     /// `true`). Set `false` to leave cut flops reported as black-boxed.
@@ -3207,9 +3226,10 @@ pub struct ModelDiagnosticsView {
     /// Modules instantiated without a body, cut to free inputs (registers they
     /// drive are not modeled as state). Empty for a self-contained design.
     pub blackboxed_modules: Vec<String>,
-    /// Reset inputs pinned inactive at the model level (`"<signal>=<value>"`),
-    /// with their `disable iff` guards dropped from the formulas. Empty when
-    /// reset-gating is off or no `disable iff` reset was recognized.
+    /// Reset inputs pinned at the model level (`"<signal>=<value>"`), each at the
+    /// value at which the reset is inactive: the resets the request declared
+    /// (`resets`) and no others. Nothing is inferred from the design or from a
+    /// `disable iff`, which stays in its formula. Empty when none was declared.
     pub gated_resets: Vec<String>,
     /// Cut flop-primitive modules for which a behavioral stub was auto-injected
     /// so the register survives the lift (e.g. `prim_sparse_fsm_flop`).
@@ -3351,7 +3371,7 @@ pub struct BottomReasonView {
     /// | `existential-holds-over-free-leaves` | **a withheld existential HOLDS (mununu#1126).** A cover / `EF` row was reached on a model that reads undriven nets, free at every cycle, so the run that reaches the target may be one the real driver never produces; the HOLDS is withheld (no trace: a cover carries none). `detail` names the nets. **Retrying cannot help**; vendor the missing module or provide the driver |
     /// | `existential-holds-over-clock-as-data` | **a withheld existential HOLDS (mununu#1126).** A cover / `EF` row was reached on a model that reads a clock net as DATA, so the target may be reachable only with a clock value between edges the hardware never shows. `detail` names the clocks. **Retrying cannot help**; a refutation (unreachable) over the same model transfers |
     /// | `violation-without-fairness` | 🔴 **a withheld VIOLATED (mununu#1073).** A response property was refuted by a member that does not carry the run's `@mununu_assume GF …` fairness, and the fair-cycle route could not decide it under the assumption (an atom its monitor cannot bind, or no verdict in its slice). `detail` names the assumptions. **Retrying cannot help** unless the cause was the slice; write the fairness atom over a register, or use `sv verify-liveness --fairness` |
-    /// | `unestablished-initial-cubes` | **nothing decided (mununu#579).** The property's predicates have `registers` register(s) with no `init` line (plus any free inputs), and the cube path's initial cube set — the product of those free dimensions — is past the 16 it enumerates. An init-less register is free at cycle 0 on every engine; `detail` names them: give them a reset value in the RTL and keep reset-gating on (`sv verify-auto` cannot take an initial value today — a mununu limitation), then re-run. **Retrying cannot help.** |
+    /// | `unestablished-initial-cubes` | **nothing decided (mununu#579).** The property's predicates have `registers` register(s) with no `init` line (plus any free inputs), and the cube path's initial cube set — the product of those free dimensions — is past the 16 it enumerates. An init-less register is free at cycle 0 on every engine; `detail` names them: give them a reset value in the RTL and declare that reset (`--reset`, API `resets`; `sv verify-auto` cannot take an initial value today — a mununu limitation), then re-run. **Retrying cannot help.** |
     /// | `violation-at-unestablished-initial-cubes` | 🔴 **a withheld VIOLATED (mununu#1085).** The cube path read the violation ONLY at initial cube(s) its cycle-0 filter kept without a cycle-0 state proved to inhabit them — the query was inconclusive, the run budget had expired, the design or a memory `init` did not encode, or every candidate proved empty and the product was kept. The design may never occupy such a cube at cycle 0, so the violation is withheld. `detail` names each cube and its doubt; branch on **`determinism`**: `host-dependent` (a clock or `MUNUNU_CUBE_SMT_RLIMIT`) means a re-run with more of it may decide the row, `reproducible` means an encoding gap of the input |
     /// | `safety-shape-not-reducible` | the property's SHAPE is outside the forms the rescue lane decides (`detail` lists them) — a bigger budget **cannot** help; write the assertion in one of those forms. One already in them that still declines is a mununu limitation to report |
     /// | `no-state-model-non-safety` | zero state registers; a modelling issue, not an engine cap |

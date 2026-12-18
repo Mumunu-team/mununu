@@ -93,7 +93,7 @@ docker load -i mununu-bundle-<version>.tar.gz && sha256sum -c mununu-bundle-<ver
 mkdir mununu && cd mununu && cp /path/to/{compose.yaml,mununu.toml} . && cp /path/to/your/mununu.lic . && mkdir work
 docker compose up -d && docker compose exec mununu mununu licence status      # → valid
 open http://localhost:8080                                                     # the UI; /api/v1 beside it
-docker compose exec mununu mununu sv verify-auto /work/design.sv --source /work/design_sva.sv --top design --json
+docker compose exec mununu mununu sv verify-auto /work/design.sv --source /work/design_sva.sv --top design --reset rst_ni=low --json
 ```
 
 The validation image `mununu-sva` ([`docker/Dockerfile.sva`](../docker/Dockerfile.sva); the dev image

@@ -148,8 +148,13 @@ scripts/cdc_formal_sby.sh --top top --mode bmc --depth 20 rtl/top.sv
 
 ```bash
 # every property and its verdict
-mununu --quiet sv verify-auto rtl/mod.sv --source rtl/mod_sva.sv --top mod --json \
+mununu --quiet sv verify-auto rtl/mod.sv --source rtl/mod_sva.sv --top mod --reset rst_ni=low --json \
   | jq -r '.properties[] | "\(.name) \(.outcome)"'
+
+# declare the design's reset (active-low here): the run starts from the state it leaves and
+# holds it inactive; without --reset nothing is held and every input is free, the reset too
+mununu --quiet sv verify-auto rtl/mod.sv --top mod --reset rst_ni=low --json \
+  | jq -r '.diagnostics.gated_resets[]'
 
 # anything that did NOT translate, with mununu's own reason
 mununu --quiet sv verify-auto rtl/mod.sv --json | jq -r '.unsupported[] | "\(.name): \(.reason)"'
@@ -188,7 +193,7 @@ A gate rarely wants "did it pass" — it wants "did exactly this happen":
 
 ```bash
 # every property holds, nothing unsupported/unknown/skipped, and EXACTLY 8 of them
-mununu sv verify-auto rtl/mod.sv --source rtl/mod_sva.sv --top mod --expect-all-hold --expect-count 8
+mununu sv verify-auto rtl/mod.sv --source rtl/mod_sva.sv --top mod --reset rst_ni=low --expect-all-hold --expect-count 8
 
 # a contrast twin: these must be VIOLATED, every other property must still HOLD
 mununu sv verify-auto rtl/faulty.sv --source rtl/mod_sva.sv --top mod --expect-violated mod_sva_sva_1
@@ -214,8 +219,8 @@ mununu sv mutate rtl/counter.sv --list
 # Freeze a register and re-verify — exit 2 if NO property catches the fault (a coverage gap):
 mununu sv mutate rtl/counter.sv --mutation stick:cnt --engine exact-symbolic
 
-# Remove a register's reset arm (needs the reset free for effect):
-mununu sv mutate rtl/fsm.sv --mutation drop-reset:state_q --no-gate-reset --engine exact-symbolic
+# Remove a register's reset arm (needs the reset free for effect: declare no --reset):
+mununu sv mutate rtl/fsm.sv --mutation drop-reset:state_q --engine exact-symbolic
 ```
 
 The mutation catalog is `stick:<reg>` (freeze a register at its reset value), `drop-reset:<reg>` (remove a register's reset arm), `off-by-one:<reg>[@<const_nid>][:±1]` (perturb a comparison bound the register is checked against, e.g. `cnt < 8` → `cnt < 9`), and `invert-cond:<sig>` (invert a named 1-bit guard at every use site). `sv mutate --list` enumerates all four target classes. A mutation caught by no property maps to the `violated` CI verdict (`--fail-on none` makes it advisory); a mutation that names a missing register or does not apply is a hard error, never a silent no-op.
