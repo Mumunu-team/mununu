@@ -1374,8 +1374,9 @@ pub fn start_value_notes(
     .collect();
     // mununu#1342 — with nothing declared nothing is inferred, and the reader is told so whether
     // or not a register starts free: a HOLDS may rest on pulsing a reset the environment drives.
-    // The free-start note says it when a register starts free; this one says it otherwise.
-    if resets.is_empty() && notes.is_empty() {
+    // Unconditional: the free-start note names the registers that start free; this one names
+    // the reset escape, which holds whether or not a register starts free.
+    if resets.is_empty() {
         notes.push(crate::adapter::slang::verify_auto::VerificationNote {
             kind: "no-reset-declared".to_string(),
             level: crate::adapter::slang::verify_auto::NoteLevel::ScopeCaveat,
@@ -1433,7 +1434,8 @@ pub fn apply_pins(
         if probe.is_empty() {
             return Err(format!(
                 "--partition: no input of the model is named `{name}` (a partition axis must \
-                 name a primary input)"
+                 name a primary input); its inputs: {}",
+                crate::adapter::btor2::reset_init::primary_inputs_listed(btor2)
             ));
         }
     }
@@ -1466,8 +1468,10 @@ pub fn apply_pins(
         .collect();
     if !missing.is_empty() {
         return Err(format!(
-            "--pin: no input of the model is named {} (a pin must name a primary input)",
-            missing.join(", ")
+            "--pin: no input of the model is named {} (a pin must name a primary input); its \
+             inputs: {}",
+            missing.join(", "),
+            crate::adapter::btor2::reset_init::primary_inputs_listed(btor2)
         ));
     }
     applied.sort();
@@ -6511,7 +6515,9 @@ mod tests {
 
         let (model, _) = apply_pins(ONE_UNRESET, &[], &[], &[]).expect("nothing declared");
         let notes = start_value_notes(&model, &[]);
-        assert_eq!(notes.len(), 1, "{notes:#?}");
+        // The free-start note, then the reset-escape note (mununu#1342), which is unconditional.
+        assert_eq!(notes.len(), 2, "{notes:#?}");
+        assert_eq!(notes[1].kind, "no-reset-declared");
         assert_eq!(
             notes[0].items,
             vec!["c_q".to_string(), "u_q".to_string()],
@@ -6580,13 +6586,11 @@ mod tests {
         let said = |model: &str, resets: &[(String, u64)]| -> usize {
             start_value_notes(model, resets)
                 .iter()
-                .filter(|n| {
-                    n.kind == "no-reset-declared" || n.summary.contains("no reset was declared")
-                })
+                .filter(|n| n.kind == "no-reset-declared")
                 .count()
         };
         let declared = [("rst_ni".to_string(), 1)];
-        // Exactly one note says it, with or without a register that starts free.
+        // The note is there with or without a register that starts free.
         assert_eq!(said(INITIALISED, &[]), 1);
         assert_eq!(said(ONE_UNRESET, &[]), 1);
         assert_eq!(said(INITIALISED, &declared), 0);

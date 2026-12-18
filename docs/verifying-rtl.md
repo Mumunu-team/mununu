@@ -189,10 +189,14 @@ code are for recovery out of reset. Nothing is inferred (mununu#1342): with no `
 held, and a register the design does not initialise starts at any value. `--pin SIGNAL=VALUE`
 (API `pins`, echoed in `pins`) ties an input to a constant and does nothing else: a pinned reset
 gives no start state, so declare a reset rather than pin it; one signal both declared and pinned is
-an error. A name that is no input of the model is an error. `--partition rst_n=0,1` splits the
-verdict over the values instead, in the `refinement`, and leaves `outcome` the reset-free answer;
-a bare `--refine` partitions over nothing (the reset axis it used to infer is gone: name it with
-`--partition`). Both verbs take all of it: `btor2 verify-recoverability` and `sv
+an error. A name that is no input of the model is an error that lists the inputs. `--partition
+rst_n=0,1` splits the verdict over the values instead, in the `refinement`, and leaves `outcome` the
+reset-free answer; a bare `--refine` partitions over nothing (the reset axis it used to infer is
+gone: name it with `--partition`). A partition axis must be an input the decided model still has
+free: one that is also declared with `--reset` (held) or pinned with `--pin` (tied) is refused, and
+so is one that is no input (the message lists the inputs). With no reset declared, the report's
+`no-reset-declared` note says that every input is free and a `holds` may rest on the environment
+pulsing the reset. Both verbs take all of it: `btor2 verify-recoverability` and `sv
 verify-recoverability`.
 
 **The trap, as a trace.** A `violated` decided by the exact engine carries `trace` (`kind: "lasso"`):

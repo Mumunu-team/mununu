@@ -6168,6 +6168,21 @@ members = ["x"]
             .await
             .expect("runs");
         assert_eq!(declared.outcome, "holds", "{declared:?}");
+        // A partition over the declared reset is refused: the reset is held, nothing is left to
+        // partition over (it used to decide every cell on the same model).
+        let over_reset =
+            serde_json::from_value::<Btor2VerifyRecoverabilityRequest>(serde_json::json!({
+                "content": REC, "target": "q == 0", "resets": ["rst_req=low"],
+                "partitions": ["rst_req=0,1"],
+            }))
+            .expect("a recoverability request");
+        assert!(
+            matches!(
+                btor2_verify_recoverability_handler(Json(over_reset)).await,
+                Err(ApiError::BadRequest { .. })
+            ),
+            "a partition over a declared reset is a bad request"
+        );
 
         // `game` with the clock-and-reset posture: `st' = rst_req ? c : 0`. Free, the environment
         // holds `rst_req` low and the controller never sets `st`.

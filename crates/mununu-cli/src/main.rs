@@ -2828,8 +2828,8 @@ struct SvMutateArgs {
     must_edge_inference: MustEdgeInferenceArg,
     /// mununu#725 — config concretization, `SIGNAL=VALUE` (repeatable), as `sv
     /// verify-auto --pin`: pins a config input to a constant for the
-    /// baseline and the mutant (e.g. `--pin rst_ni=1`). Mirrored on the API
-    /// as `config_values`.
+    /// baseline and the mutant (e.g. `--pin cfg_mode_i=1`). A pin writes no start state: declare
+    /// a reset with `--reset`. Mirrored on the API as `config_values`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
     /// Fault-injection posture: a register the adversary may overwrite (`REG` or `REG:k`;

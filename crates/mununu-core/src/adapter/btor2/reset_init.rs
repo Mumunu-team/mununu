@@ -279,17 +279,44 @@ pub(crate) fn declared_reset_pins(
     file: &Btor2File,
     declared: &[(String, u64)],
 ) -> Result<Vec<(String, u64)>, String> {
-    let symbols = parser::collect_symbols(file);
     let is_input =
         |name: &str| crate::adapter::btor2::pin::input_behind(file, name).as_deref() == Some(name);
-    let mut inputs: Vec<&str> = symbols
+    let inputs = primary_inputs(file);
+    let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+    crate::adapter::slang::verify_auto::declared_reset_pins(declared, is_input, &inputs)
+}
+
+/// The primary inputs of `file` by name, sorted: the names a `--reset`, a `--pin` or a
+/// `--partition` may take, and the candidates a refusal of an unknown one lists.
+pub(crate) fn primary_inputs(file: &Btor2File) -> Vec<String> {
+    let symbols = parser::collect_symbols(file);
+    let mut inputs: Vec<String> = symbols
         .values()
-        .map(String::as_str)
-        .filter(|name| is_input(name))
+        .filter(|name| {
+            crate::adapter::btor2::pin::input_behind(file, name).as_deref() == Some(name.as_str())
+        })
+        .cloned()
         .collect();
     inputs.sort_unstable();
     inputs.dedup();
-    crate::adapter::slang::verify_auto::declared_reset_pins(declared, is_input, &inputs)
+    inputs
+}
+
+/// [`primary_inputs`] of a BTOR2 text, as a list for a message: "`a`, `b`", or "none" when the
+/// text has none or does not parse.
+pub(crate) fn primary_inputs_listed(btor2: &str) -> String {
+    let inputs = parser::parse(btor2)
+        .map(|file| primary_inputs(&file))
+        .unwrap_or_default();
+    if inputs.is_empty() {
+        "none".to_string()
+    } else {
+        inputs
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// mununu#1342 — the model a verb runs with its declared resets held: the post-reset start state
@@ -298,12 +325,20 @@ pub(crate) fn declared_reset_pins(
 /// register the design does not initialise starts at any value — as the established formal tools
 /// have it. A model that does not parse cannot be checked against the declaration and is an
 /// error rather than a run with the declaration dropped.
-// SOUNDNESS: exact for what is declared — the declared reset is tied to its inactive value and
-// the start state is the one it leaves, nothing else changes; with nothing declared the model is
-// unchanged, every input free (an over-approximation of any reset protocol the environment
-// follows: a HOLDS transfers, a VIOLATED may rest on a reset the environment would not drive).
+// SOUNDNESS: exact for what is declared — each declared reset is tied to its inactive value and
+// the start state is the one it leaves; nothing else changes. With nothing declared the model is
+// unchanged: every input free, a reset among them, registers the design does not initialise at
+// any start value. What transfers then depends on the reader:
+// - `check-fsm` (encoding, liveness) and the CDC lint ask universal questions, so a clean answer
+//   (no illegal encoding, no bad gray step) transfers and a finding may rest on a reset the
+//   environment would not drive;
+// - recoverability (`AG EF`) is the reverse: a VIOLATED transfers, and a HOLDS may rest on the
+//   environment pulsing the reset (the `no-reset-declared` / free-start note says so);
+// - the game (`btor2 game --assume-clock-reset`): a `realizable` transfers, and an
+//   `unrealizable` may be the environment holding the design in reset.
 // Pinned by `x1342_an_input_named_like_a_reset_is_free_on_every_reader_until_it_is_declared`
-// (api/handlers.rs) on every reader.
+// (api/handlers.rs: `btor2 check-fsm`, the recoverability verb, the game posture) and the CDC
+// lint's e2e gray-step test with and without the declaration (cdc_lint.rs).
 pub fn hold_declared_resets(btor2: &str, declared: &[(String, u64)]) -> Result<String, String> {
     if declared.is_empty() {
         return Ok(btor2.to_string());
