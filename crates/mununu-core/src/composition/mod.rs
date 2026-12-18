@@ -1295,6 +1295,7 @@ pub fn compose_with_notes(
         on_edges.extend(key.labels.iter().cloned());
     }
     let classes = MemberLabelClasses::of(left, right);
+    let mut uncontrollable_ids = HashSet::new();
     for key in pending_vec {
         let label_id = {
             let labels = builder.labels();
@@ -1304,9 +1305,13 @@ pub fn compose_with_notes(
         // an uncontrollable reading is uncontrollable; a step whose every label a member makes
         // internal stays internal (before, it became controllable, and whether a later fold
         // refused a shared internal action depended on whether this product reached it).
+        // An uncontrollable reading of the label on one step is never overwritten by another
+        // step on the same label (an epsilon member step reads as uncontrollable).
         if key.has_uncontrollable_labels {
             builder.set_label_controllability(label_id, LabelControllability::Uncontrollable);
-        } else if classes.all_internal(key.labels.iter()) {
+            uncontrollable_ids.insert(label_id);
+        } else if !uncontrollable_ids.contains(&label_id) && classes.all_internal(key.labels.iter())
+        {
             builder.set_label_controllability(label_id, LabelControllability::Internal);
         }
         // R.1 — Use modality-aware transition builder. For

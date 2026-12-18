@@ -772,8 +772,7 @@ where
             "[mununu#590] modality guard names label `{label}`, which no transition \
              of the model carries: a `[labels = {{…}}]` over it is vacuously TRUE and \
              a `<labels = {{…}}>` vacuously FALSE. A label set is any-of — check the \
-             spelling, or that the label is on a step the model can take (`--sanity` \
-             lists the labels that never fire)."
+             spelling, or that the label is on a step the model can take."
         );
     }
 }

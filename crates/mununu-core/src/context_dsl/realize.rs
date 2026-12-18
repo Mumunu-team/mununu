@@ -4520,27 +4520,41 @@ context V {
     /// with the fold order. `B` never reaches `go` in the first case under any semantics.
     #[test]
     fn x1350_the_fold_order_does_not_move_a_label_under_any_semantics() {
-        let cases: [(&str, &str, &str, Option<bool>); 3] = [
+        let cases: [(&str, &str, &str); 3] = [
             (
                 "B holds go only on a state B cannot reach",
                 "transition A0 -> A1 on label tick; transition A1 -> A0 on label tick; \
                  transition A0 -> A0 on label x;",
                 "transition B1 -> B1 on label x; transition B1 -> B1 on label go;",
-                Some(false),
             ),
             (
                 "B reaches go on its own, but A blocks the step that leads there",
                 "transition A0 -> A0 on label tick; transition A1 -> A1 on label y;",
                 "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
-                Some(false),
             ),
             (
                 "control: A lets B reach go",
                 "transition A0 -> A1 on label y; transition A1 -> A1 on label tick;",
                 "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
-                None,
             ),
         ];
+        // (semantics, case index) → (whether `go` fires, how many of the 6 namings answer),
+        // measured 2026-12-18. The two namings that do not answer are the mununu#570 refusal of
+        // mununu#1351 (synchronous, superset: A ∥ C collapses `x`/`y` and `go` into one joint
+        // step B cannot match). Under synchronous the control does not fire `go` in any naming
+        // that answers (measured, the same in each).
+        let expected = |semantics: &str, case: usize| -> (bool, usize) {
+            match (semantics, case) {
+                ("synchronous", 0) => (false, 4),
+                ("synchronous", 1) => (false, 6),
+                ("synchronous", _) => (false, 4),
+                ("asynchronous", 2) => (true, 6),
+                ("asynchronous", _) => (false, 6),
+                ("superset", 0) => (false, 4),
+                ("superset", 1) => (false, 6),
+                (_, _) => (true, 4),
+            }
+        };
         let namings: [[&str; 3]; 6] = [
             ["Ka", "Kb", "Kc"],
             ["Ka", "Kc", "Kb"],
@@ -4550,8 +4564,9 @@ context V {
             ["Kc", "Kb", "Ka"],
         ];
         for semantics in ["synchronous", "asynchronous", "superset"] {
-            for (case, a_edges, b_edges, expected) in cases {
-                let mut seen: Option<bool> = None;
+            for (index, (case, a_edges, b_edges)) in cases.into_iter().enumerate() {
+                let (want, want_answered) = expected(semantics, index);
+                let mut answered = 0usize;
                 for [na, nb, nc] in namings {
                     let src = format!(
                         "context R {{ automata {{ \
@@ -4588,17 +4603,13 @@ context V {
                         p.alphabet().iter().any(|l| l == "go"),
                         "{semantics}, {case}: `go` is in the alphabet (A={na} B={nb} C={nc})"
                     );
-                    if let Some(want) = expected {
-                        assert_eq!(go_fires, want, "{semantics}, {case}: A={na} B={nb} C={nc}");
-                    }
-                    match seen {
-                        None => seen = Some(go_fires),
-                        Some(first) => assert_eq!(
-                            go_fires, first,
-                            "{semantics}, {case}: the fold order moved `go` (A={na} B={nb} C={nc})"
-                        ),
-                    }
+                    answered += 1;
+                    assert_eq!(go_fires, want, "{semantics}, {case}: A={na} B={nb} C={nc}");
                 }
+                assert_eq!(
+                    answered, want_answered,
+                    "{semantics}, {case}: the namings that answer (the rest are mununu#1351)"
+                );
             }
         }
     }

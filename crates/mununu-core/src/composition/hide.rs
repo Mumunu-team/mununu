@@ -87,7 +87,10 @@ pub fn hide_labels(
                     LabelControllability::Internal
                 } else {
                     clts.label_controllability(label_id)
-                        .unwrap_or(LabelControllability::Uncontrollable)
+                        // A label with no explicit class is controllable (the builder's
+                        // default, `CltsBuilder::build`); mununu#1350 — it was read here as
+                        // uncontrollable, so `--hide` turned controllable labels uncontrollable.
+                        .unwrap_or(LabelControllability::Controllable)
                 };
 
                 builder.set_label_controllability(new_label_id, controllability);
@@ -213,6 +216,19 @@ mod tests {
         assert_eq!(
             class_of(&hidden, "quiet"),
             Some(LabelControllability::Internal)
+        );
+        // A label left controllable (`tick`, by default) stays controllable: before, the step
+        // loop read a label with no explicit class as uncontrollable, so `--hide` (and
+        // `--minimize`, which copies through `hide_labels`) turned a controllable label
+        // uncontrollable.
+        assert_eq!(
+            class_of(&hidden, "tick"),
+            Some(LabelControllability::Controllable)
+        );
+        let copied = hide_labels(&clts, &HashSet::new()).unwrap();
+        assert_eq!(
+            class_of(&copied, "tick"),
+            Some(LabelControllability::Controllable)
         );
 
         let (minimized, _) =

@@ -23,6 +23,9 @@
   - The dead-vector check of mununu#570 ("compound action(s) … can never fire") reads each fold's two operands, so it can refuse in some fold orders and answer in others. This now includes some orders it passed before.
   - Under `synchronous` and `superset`, two automata with no shared label collapse their labels into a joint step a later member may not match. That refusal predates this fix.
   - Every order that answers gives the same answer; only whether the model is refused moves. `allow_dead_vectors;` turns the refusal into a note.
+- **`--hide` and `--minimize` no longer turn controllable labels uncontrollable.** Both copy the model through `hide_labels`, which read a label with no explicit class as uncontrollable. A formula with a `(ctrl = controllable)` guard, or a synthesis, evaluated after `--hide` or `--minimize` saw fewer controllable steps. It now sees the model's own classes, so such a verdict can change.
+- **A minimised controller keeps its labels' classes.** On the synthesis path, every label of a minimised controller used to read as controllable. A consumer that reads the classes of a minimised controller now sees the real ones.
+- **Another refusal can depend on the names (#1354, open).** A label internal in one member and controllable in two others is refused or accepted depending on which pair the fold meets first.
 - **Also fixed:**
   - a saved model, a `--hide`'d one and a `--minimize`'d one now keep a label no step carries, with its class; a minimised model also keeps its labels' classes, which it dropped before;
   - the mununu#590 warning (a guard naming a label no step carries) still names a label the product holds but never takes.
