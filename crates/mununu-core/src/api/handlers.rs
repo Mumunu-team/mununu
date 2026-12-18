@@ -7273,6 +7273,78 @@ endmodule
         }
     }
 
+    /// mununu#1338 — on the real lift and the default portfolio: an unpacked array of 13 words on a
+    /// 4-bit index. Before, the BTOR2 array had 16 slots and a value written at index 13 was
+    /// read back: the property that it is HELD. The language ignores the write and reads `x`
+    /// there, so the row is now VIOLATED with a `verdict-over-x` note, the in-range twin HOLDS
+    /// as before, and the `memory-past-the-end` note says what the pass did.
+    #[test]
+    #[ignore = "requires yosys-slang (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1338_a_value_written_past_the_array_is_not_read_back() {
+        let design = "\
+module top(input logic clk, input logic [3:0] idx, input logic we, input logic [7:0] wd, output logic [7:0] rd);
+  logic [7:0] mem [0:12];
+  always_ff @(posedge clk) if (we) mem[idx] <= wd;
+  assign rd = mem[idx];
+  a_past_the_end_reads_back: assert property (@(posedge clk) (we && idx == 4'd13 && wd == 8'd5) |=> (idx != 4'd13 || rd == 8'd5));
+  a_in_range_reads_back: assert property (@(posedge clk) (we && idx == 4'd3 && wd == 8'd5) |=> (idx != 4'd3 || rd == 8'd5));
+endmodule
+";
+        let auto = body(sv_verify_auto_handler_impl(request(
+            &lift_of(design, false),
+            // The default portfolio: the model keeps the memory as an array, which the exact
+            // engine refuses ("state has non-bitvec sort", measured 2026-12-17).
+            json!({}),
+        )))
+        .unwrap_or_else(|refusal| panic!("{refusal}"));
+        let row = |label: &str| -> Value {
+            auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["label"] == label)
+                .unwrap_or_else(|| panic!("no `{label}` row: {auto:#}"))
+                .clone()
+        };
+        let past_the_end = row("a_past_the_end_reads_back");
+        assert_eq!(
+            past_the_end["outcome"], "violated",
+            "a write past the end is ignored and the read there is any value: {past_the_end:#}"
+        );
+        let in_range = row("a_in_range_reads_back");
+        assert_eq!(
+            in_range["outcome"], "holds",
+            "a word of the array is read back: {in_range:#}"
+        );
+        let notes = auto["notes"].as_array().expect("notes");
+        let memory = notes
+            .iter()
+            .find(|n| n["kind"] == "memory-past-the-end")
+            .unwrap_or_else(|| panic!("no `memory-past-the-end` note: {auto:#}"));
+        assert!(
+            memory["summary"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("1 memory(ies)") && s.contains("1 write(s)")),
+            "{memory:#}"
+        );
+        assert!(
+            notes.iter().any(|n| n["kind"] == "x-read-as-free"),
+            "the free read is counted among the x constants: {notes:#?}"
+        );
+        let name = past_the_end["name"].as_str().expect("name");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n["kind"] == "verdict-over-x" && n["property"] == name),
+            "the violated row's verdict needs the free value at a particular one: {notes:#?}"
+        );
+        assert_eq!(
+            auto["diagnostics"]["memory_range"]["guarded"], 1,
+            "the tally reaches the response: {:#}",
+            auto["diagnostics"]
+        );
+    }
+
     /// mununu#1339 — `sv/mutate` runs the preparation `sv/verify-auto` runs, so a request that
     /// still carries the deprecated `gate_reset` is told it has no effect, in `lift_notes`
     /// (the response's only notes); a request without it is told nothing of the kind. What
