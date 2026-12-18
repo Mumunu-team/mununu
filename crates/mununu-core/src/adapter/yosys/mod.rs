@@ -11991,7 +11991,7 @@ end
             Some((1, 1))
         );
         // `sv cdc-lint` walks the netlist and says the same in its lines.
-        let cdc = crate::adapter::sv_verify::sv_cdc_lint(&lift).expect("cdc-lint");
+        let cdc = crate::adapter::sv_verify::sv_cdc_lint(&lift, &[]).expect("cdc-lint");
         assert!(
             cdc.notes.iter().any(|n| n.contains("cannot be observed")),
             "cdc-lint's lines say what the pass left out: {:#?}",

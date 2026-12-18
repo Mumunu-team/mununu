@@ -130,6 +130,14 @@
       "description": "Also compute a structured `refinement` alongside the verdict (mirrors the CLI `--refine`). Diagnostic-only — never changes the canonical verdict.",
       "type": "boolean"
     },
+    "resets": {
+      "default": [],
+      "description": "mununu#1342 — the design's resets, declared: each entry `\"signal=low\"` or `\"signal=high\"`, the level at which the reset is active (`\"rst_ni=low\"`). The run starts from the state they leave and holds them inactive. Default empty: nothing is held and nothing is inferred — every input is free, a reset among them, and a register the design does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no input of the design is an error.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "target": {
       "description": "The `good` atom to recover to (`\"REG op VALUE\"`).",
       "type": "string"

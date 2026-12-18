@@ -57,11 +57,11 @@ jobs:
 
 > **Source of truth:** [`fsm_encoding_scan`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/fsm_scan.rs) + `btor2 check-fsm` / `POST /api/v1/btor2/check-fsm` — surface: CLI+API+UI.
 
-Every verb above needs a property or a target atom. **`btor2 check-fsm` needs neither.** It discovers every FSM-like state register, derives each one's set of **legal encodings** from the design itself (the constants its own logic compares it against, plus its reset value), and checks — starting from the real reset state — whether any **illegal encoding** (a value outside that set) is reachable. A reachable illegal encoding (`verdict: violated`) is an unambiguous bug: some input drives the FSM past its enum (an incomplete `case`, a missing `default`, a decoder that emits an out-of-range code).
+Every verb above needs a property or a target atom. **`btor2 check-fsm` needs neither.** It discovers every FSM-like state register, derives each one's set of **legal encodings** from the design itself (the constants its own logic compares it against, plus its start value), and checks — starting from the state the reset you declare leaves (`--reset rst_ni=low`, API `resets`; nothing is inferred, and with no declaration every register the design does not initialise starts at any value) — whether any **illegal encoding** (a value outside that set) is reachable. A reachable illegal encoding (`verdict: violated`) is an unambiguous bug: some input drives the FSM past its enum (an incomplete `case`, a missing `default`, a decoder that emits an out-of-range code).
 
 ```bash
 # SV-direct: lift + auto-scan in one call. Exit 2 on any reachable illegal encoding.
-mununu --quiet sv check-fsm rtl/fsm.sv   # --fail-on / --quiet / exit codes as above
+mununu --quiet sv check-fsm rtl/fsm.sv --reset rst_ni=low   # --fail-on / --quiet / exit codes as above
 
 # Or on a BTOR2 you already have (or lifted with `sv emit-btor2-per-module`):
 mununu --quiet btor2 check-fsm fsm.btor2
@@ -77,10 +77,10 @@ Why this and not recoverability? Because reset makes recoverability tautological
 
 A `holds` register provably stays within its encoding (validated on the real OpenTitan csrng: `state_q`'s 8 sparse encodings auto-derived, no illegal value reachable).
 
-**`--liveness`: the liveness inventory.** With `--liveness` (API `liveness: true`), each scanned register also gets, out of reset with the resets pinned inactive: the legal encodings **no path reaches** (`unreachable` — decided by the reach portfolio, no bit cap; a dead enum value is a defect or a leftover), the reachable encodings it can **never leave** (`absorbing` — `AG(reg == v → EF reg ≠ v)` fails, decided by the exact engine), and whether it always gets back to its reset value (`returns_to_reset`, `AG EF`). An absorbing state is often intended — a `LOCK` or a fatal `ERROR` only reset clears — so it is listed, not judged; `--terminal state_q=4` (API `terminal: ["state_q=4"]`) moves an intended one to `expected_terminal`. The inventory is report-only: the exit code stays the encoding scan's. Scope: single-register FSMs with a recognisable reset (one-hot FSMs split across cells and coupled FSMs are not covered); a raw BTOR2 deadlock is not a question here, since the transition relation is total — "stuck" means absorbing.
+**`--liveness`: the liveness inventory.** With `--liveness` (API `liveness: true`), each scanned register also gets, from the state the declared reset leaves and with it held inactive: the legal encodings **no path reaches** (`unreachable` — decided by the reach portfolio, no bit cap; a dead enum value is a defect or a leftover), the reachable encodings it can **never leave** (`absorbing` — `AG(reg == v → EF reg ≠ v)` fails, decided by the exact engine), and whether it always gets back to its reset value (`returns_to_reset`, `AG EF`; asked only of a register with a start value — the declared reset's or an initializer's — and `skipped` otherwise). An absorbing state is often intended — a `LOCK` or a fatal `ERROR` only reset clears — so it is listed, not judged; `--terminal state_q=4` (API `terminal: ["state_q=4"]`) moves an intended one to `expected_terminal`. The inventory is report-only: the exit code stays the encoding scan's. Scope: single-register FSMs whose reset is declared (one-hot FSMs split across cells and coupled FSMs are not covered); a raw BTOR2 deadlock is not a question here, since the transition relation is total — "stuck" means absorbing.
 
 ```bash
-mununu --quiet sv check-fsm rod.sv --top rod --liveness --terminal state_q=4
+mununu --quiet sv check-fsm rod.sv --top rod --reset rst_ni=low --liveness --terminal state_q=4
 ```
 
 ```jsonc

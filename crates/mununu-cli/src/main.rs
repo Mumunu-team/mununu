@@ -1432,6 +1432,14 @@ struct Btor2VerifyRecoverabilityArgs {
     pin: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// Arguments for `mununu btor2 check-fsm` — the auto FSM-recoverability scan.
@@ -1454,6 +1462,14 @@ struct Btor2CheckFsmArgs {
     terminal: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// The two-player game winning objective (`btor2 game --objective`).
@@ -1491,9 +1507,10 @@ struct Btor2GameArgs {
     discover_assumptions: bool,
     /// Model the CLOCK and RESET as a sound posture instead of adversarial inputs (the raw lifted BTOR2
     /// carries `clk`/`rst` as free inputs, so a two-player game otherwise lets the environment FREEZE THE
-    /// CLOCK or HOLD RESET — spuriously unrealizable for a modeling, not functional, reason). Pins the
-    /// detected reset inactive (+ post-reset init) and the clock to a constant, so the game is the genuine
-    /// functional one. Recommended for real RTL.
+    /// CLOCK or HOLD RESET — spuriously unrealizable for a modeling, not functional, reason). Ties the
+    /// clock to a constant and holds the resets declared with `--reset` inactive (+ post-reset init), so
+    /// the game is the genuine functional one. With no `--reset` no reset is held and nothing is inferred:
+    /// the reset stays the environment's, and the report's `notes` says so. Recommended for real RTL.
     #[arg(long = "assume-clock-reset")]
     assume_clock_reset: bool,
     /// The k-fault adversary as a GAME: the fault inputs of `--fault REG[:k]` (one global budget,
@@ -1510,6 +1527,14 @@ struct Btor2GameArgs {
     fault_warmup: u32,
     #[command(flatten)]
     ci: CiArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -2690,6 +2715,14 @@ struct SvVerifyRecoverabilityArgs {
     ci: CiArgs,
     #[command(flatten)]
     json: JsonArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// Arguments for `mununu sv check-fsm` — SV-direct auto illegal-encoding scan.
@@ -2711,6 +2744,14 @@ struct SvCheckFsmArgs {
     terminal: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// Arguments for `mununu sv lint` — the CI-time partial-write preflight.
@@ -2731,6 +2772,14 @@ struct SvCdcLintArgs {
     ci: CiArgs,
     #[command(flatten)]
     json: JsonArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// Arguments for `mununu sv mutate` — apply a named structural mutation + re-verify.
@@ -3760,6 +3809,12 @@ fn handle_btor2(command: Btor2Command) -> Result<(), String> {
     }
 }
 
+/// mununu#1342 — `--reset` of a verb with no older gating switch (`check-fsm`, `cdc-lint`, the
+/// recoverability verbs, `game`), read by the one reader `sv verify-auto` uses.
+fn declared_resets(entries: &[String]) -> Result<Vec<(String, u64)>, String> {
+    mununu_core::adapter::slang::verify_auto::parse_reset_declarations(entries, false)
+}
+
 /// `mununu btor2 check-fsm` — auto-scan FSM-like state registers for unrecoverable
 /// traps (no user input) and print the per-register recoverability result as JSON.
 /// Exits non-zero on any trap (via `--fail-on`).
@@ -3769,7 +3824,8 @@ fn btor2_check_fsm(args: Btor2CheckFsmArgs) -> Result<(), String> {
 
     let content = std::fs::read_to_string(&args.file)
         .map_err(|e| format!("Failed to read BTOR2 '{}': {e}", args.file.display()))?;
-    let findings = fsm_encoding_scan(&content, args.max_width)?;
+    let resets = declared_resets(&args.reset)?;
+    let findings = fsm_encoding_scan(&content, args.max_width, &resets)?;
 
     let registers: Vec<serde_json::Value> = findings.iter().map(fsm_register_json).collect();
     let mut summary = serde_json::json!({
@@ -3780,14 +3836,18 @@ fn btor2_check_fsm(args: Btor2CheckFsmArgs) -> Result<(), String> {
     });
     if args.liveness {
         let terminal = mununu_core::api::models::parse_terminal_states(&args.terminal)?;
-        let inv =
-            mununu_core::adapter::fsm_scan::fsm_liveness_scan(&content, args.max_width, &terminal)?;
+        let inv = mununu_core::adapter::fsm_scan::fsm_liveness_scan(
+            &content,
+            args.max_width,
+            &terminal,
+            &resets,
+        )?;
         summary["liveness"] = liveness_json(&inv);
     }
     // mununu#1285 — the registers the scan's model starts at any value.
     attach_lift_notes(
         &mut summary,
-        &mununu_core::adapter::fsm_scan::start_value_notes(&content, args.liveness),
+        &mununu_core::adapter::fsm_scan::start_value_notes(&content, args.liveness, &resets),
     )?;
     print_json_summary(&summary)?;
 
@@ -3837,12 +3897,18 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
 
     let raw = std::fs::read_to_string(&args.file)
         .map_err(|e| format!("Failed to read BTOR2 '{}': {e}", args.file.display()))?;
-    // --assume-clock-reset: model clk/rst as a sound posture (not adversarial) before solving the game.
+    // --assume-clock-reset: model the clock and the declared resets as a sound posture (not
+    // adversarial) before solving the game; a declared reset is held either way (mununu#1342).
+    let resets = declared_resets(&args.reset)?;
     let content = if args.assume_clock_reset {
-        game_sound_posture_model(&raw)
+        game_sound_posture_model(&raw, &resets)?
     } else {
-        raw
+        mununu_core::adapter::btor2::reset_init::hold_declared_resets(&raw, &resets)?
     };
+    let posture_notes = mununu_core::adapter::btor2::symbolic_bitblast::game_posture_notes(
+        &resets,
+        args.assume_clock_reset,
+    );
     // `--fault`: inject AFTER the posture (the fault mux outermost on the final `next`; the warm-up
     // counts from the posture's init); the fault inputs join the controllable side.
     let (content, fault_inputs, fault_label) = if args.fault.is_empty() {
@@ -3911,6 +3977,10 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
         summary["fault"] = serde_json::Value::String(label.clone());
         summary["attack_exists"] = serde_json::Value::Bool(realizable);
     }
+    // mununu#1342 — what the posture held (the same `notes` the API carries).
+    if !posture_notes.is_empty() {
+        summary["notes"] = serde_json::json!(posture_notes);
+    }
     if let Some(s) = &strategy {
         summary["strategy"] =
             serde_json::to_value(s).map_err(|e| format!("serialize strategy: {e}"))?;
@@ -3976,9 +4046,12 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         .map(|s| parse_extra_predicate(s))
         .collect::<Result<Vec<_>, _>>()?;
     let config_specs = parse_config_value_specs(&args.partition)?;
-    let original = content;
-    let (content, applied_pins) =
-        mununu_core::adapter::recoverability::apply_pins(&original, &sorted_pins(&args.pin)?)?;
+    let resets = declared_resets(&args.reset)?;
+    let (content, applied_pins) = mununu_core::adapter::recoverability::apply_pins(
+        &content,
+        &resets,
+        &sorted_pins(&args.pin)?,
+    )?;
 
     let mut summary = serde_json::json!({
         "file": args.file.display().to_string(),
@@ -3987,11 +4060,7 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
     // mununu#1285 — the registers the decided model starts at any value.
     attach_lift_notes(
         &mut summary,
-        &mununu_core::adapter::recoverability::start_value_notes(
-            &original,
-            &content,
-            &applied_pins,
-        ),
+        &mununu_core::adapter::recoverability::start_value_notes(&content, &resets),
     )?;
     if !applied_pins.is_empty() {
         summary["pins"] = serde_json::json!(applied_pins);
@@ -7704,6 +7773,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
     // derives the published schema from, so the document a consumer parses and the schema they
     // validate against cannot drift apart.
     let pins = sorted_pins(&args.pin)?;
+    let resets = declared_resets(&args.reset)?;
     let mut report = mununu_core::api::models::SvVerifyRecoverabilityReport {
         file: file.clone(),
         property: recoverability_property_str(&args.target),
@@ -7727,6 +7797,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
                 &config_specs,
                 args.discover_assumptions,
                 &pins,
+                &resets,
             )?;
             report.refinement = Some(
                 serde_json::to_value(&refinement)
@@ -7739,7 +7810,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
             let mununu_core::adapter::sv_verify::Lifted {
                 lift_notes,
                 result: (verdict, attribution, applied),
-            } = sv_verify_recoverability_explained(&lift, &args.target, &extra, &pins)?;
+            } = sv_verify_recoverability_explained(&lift, &args.target, &extra, &pins, &resets)?;
             report.pins = applied;
             report.lift_notes = mununu_core::api::models::lift_note_views(&lift_notes);
             (verdict, Some(attribution))
@@ -7783,6 +7854,7 @@ fn sv_check_fsm(args: SvCheckFsmArgs) -> Result<(), String> {
         &read_sv_lift(&args.lift)?,
         args.max_width,
         terminal.as_deref(),
+        &declared_resets(&args.reset)?,
     )?;
 
     let registers: Vec<serde_json::Value> = findings.iter().map(fsm_register_json).collect();
@@ -7861,7 +7933,10 @@ fn sv_cdc_lint(args: SvCdcLintArgs) -> Result<(), String> {
     let as_json = args.json.json;
     let file = args.lift.primary_display();
     let run = || -> Result<(), String> {
-        let report = mununu_core::adapter::sv_verify::sv_cdc_lint(&read_sv_lift(&args.lift)?)?;
+        let report = mununu_core::adapter::sv_verify::sv_cdc_lint(
+            &read_sv_lift(&args.lift)?,
+            &declared_resets(&args.reset)?,
+        )?;
         let mut view = mununu_core::api::models::SvCdcLintResponse::from(&report);
         view.file = Some(file.clone());
         print_typed_report(&view)?;

@@ -53,9 +53,6 @@ use serde_json::Value;
 use crate::adapter::btor2::ast::Node;
 use crate::adapter::btor2::bad_monitor::emit_ag_gray_step_monitor_by_nid;
 use crate::adapter::btor2::parser;
-use crate::adapter::btor2::pin::pin_inputs_to_constants;
-use crate::adapter::btor2::reset_init::inject_reset_init;
-use crate::adapter::fsm_scan::detect_resets;
 use crate::adapter::reach_portfolio::decide_reach_portfolio;
 use crate::adapter::yosys::{ClockDomain, net_names};
 use crate::verdict::PropertyVerdict;
@@ -197,8 +194,9 @@ pub(crate) const LATCH_NOTE: &str =
 /// it (`domains`: [`SvLiftResult::clock_domains`](crate::adapter::yosys::SvLiftResult) — the
 /// lift's scan has the hierarchy snapshot, where a stub's port directions are, so the roots the
 /// notes name are the ones the lift decided on) and, for the gray-step query, the BTOR2 the same
-/// lift produced (`btor2`, lifted with merged clock domains; `None` skips the query and leaves
-/// multi-bit buses `unknown`).
+/// lift produced (`btor2`, lifted with merged clock domains, with the declared resets already
+/// held — [`crate::adapter::btor2::reset_init::hold_declared_resets`], mununu#1342; `None` skips
+/// the query and leaves multi-bit buses `unknown`).
 pub fn cdc_lint(
     flat_json: &str,
     domains: &[ClockDomain],
@@ -1290,8 +1288,9 @@ fn foreign_cone_source(net: &Netlist, cones: &mut Cones, src: usize) -> Option<u
 /// interleavings. It is exact for the source register when the register's sequential cone (every
 /// flop that can influence it) lies in its own domain: the other domains then cannot affect it,
 /// so how they tick is irrelevant. When the cone reaches another domain the row stays `unknown`.
-/// The reset is pinned inactive after the post-reset state, as `check-fsm` does: a bus is not
-/// expected to be gray across its own reset.
+/// The model is the one the caller passed, with the declared resets held inactive after the
+/// post-reset state, as `check-fsm` does: a bus is not expected to be gray across its own reset.
+/// With no reset declared nothing is held, and the reset is an input like any other (mununu#1342).
 fn gray_step_verdict(
     net: &Netlist,
     cones: &mut Cones,
@@ -1337,13 +1336,7 @@ fn gray_step_verdict(
     }) else {
         return unchecked(format!("found no state named `{name}` in the lifted model"));
     };
-    let symbols = parser::collect_symbols(&file);
-    let resets = detect_resets(&file, &symbols);
-    let Ok(seeded) = inject_reset_init(btor2, &resets) else {
-        return unchecked("could not seed the post-reset state".to_string());
-    };
-    let (pinned, _) = pin_inputs_to_constants(&seeded, &resets);
-    let Ok(monitored) = emit_ag_gray_step_monitor_by_nid(&pinned, nid, sort) else {
+    let Ok(monitored) = emit_ag_gray_step_monitor_by_nid(btor2, nid, sort) else {
         return unchecked("could not build its monitor".to_string());
     };
     let Ok(mfile) = parser::parse(&monitored) else {
@@ -1366,8 +1359,8 @@ fn gray_step_verdict(
 /// The detail of a `violated` gray-step row. mununu#1175 — a two-bit step found on a path the
 /// concrete simulator did not confirm says so after the finding, member by member.
 /// mununu#1285 — the line a report with a gray-step row owes its reader when some registers of
-/// the model the query ran on have no start value: the model [`gray_step_verdict`] builds (the
-/// post-reset state written in, the resets held inactive). `None` when no row asked the query
+/// the model the query ran on have no start value: the model the caller passed, with the
+/// declared resets held. `None` when no row asked the query
 /// or every register starts at a value.
 fn gray_step_start_line(report: &CdcReport, btor2: &str) -> Option<String> {
     if !report
@@ -1377,11 +1370,7 @@ fn gray_step_start_line(report: &CdcReport, btor2: &str) -> Option<String> {
     {
         return None;
     }
-    let file = parser::parse(btor2).ok()?;
-    let symbols = parser::collect_symbols(&file);
-    let resets = detect_resets(&file, &symbols);
-    let seeded = inject_reset_init(btor2, &resets).ok()?;
-    let free = crate::adapter::btor2::reset_init::free_start_registers(&seeded);
+    let free = crate::adapter::btor2::reset_init::free_start_registers(btor2);
     if free.is_empty() {
         return None;
     }
@@ -1397,9 +1386,11 @@ fn gray_step_start_line(report: &CdcReport, btor2: &str) -> Option<String> {
         more => format!("{shown} and {more} more"),
     };
     Some(format!(
-        "{} register(s) start at any value (the design neither initialises nor resets them): \
-         {listed}. The gray-step check of a multi-bit bus is over every such value: a `holds` \
-         is for all of them, and a `violated` may be a step taken from one of them",
+        "{} register(s) start at any value (the design does not initialise them and no \
+         declared reset gives them one): {listed}. The gray-step check of a multi-bit bus is \
+         over every such value: a `holds` is for all of them, and a `violated` may be a step \
+         taken from one of them. To start them from the reset, declare it with `--reset \
+         SIGNAL=low|high` (API `resets`)",
         free.len()
     ))
 }
@@ -1522,15 +1513,18 @@ mod tests {
         use crate::adapter::sv_verify::{SvLift, sv_cdc_lint};
         use crate::adapter::yosys::x1324_tests::{X1324_INV_EDGE_SV, X1324_TRUE_CROSSING_SV};
         let run = |top: &str, src: &str| {
-            sv_cdc_lint(&SvLift {
-                primary_name: format!("{top}.sv"),
-                source: src.to_string(),
-                additional_sources: Vec::new(),
-                top: Some(top.to_string()),
-                include_dirs: Vec::new(),
-                merge_clock_domains: false,
-                ..Default::default()
-            })
+            sv_cdc_lint(
+                &SvLift {
+                    primary_name: format!("{top}.sv"),
+                    source: src.to_string(),
+                    additional_sources: Vec::new(),
+                    top: Some(top.to_string()),
+                    include_dirs: Vec::new(),
+                    merge_clock_domains: false,
+                    ..Default::default()
+                },
+                &[],
+            )
             .expect("the lint runs")
         };
         let r = run("true_crossing", X1324_TRUE_CROSSING_SV);
@@ -1785,18 +1779,23 @@ endmodule
 "
             )
         };
-        let run = |src: String| {
-            sv_cdc_lint(&SvLift {
-                primary_name: "cdc.sv".to_string(),
-                source: src,
-                additional_sources: Vec::new(),
-                top: Some("cdc".to_string()),
-                include_dirs: Vec::new(),
-                merge_clock_domains: false,
-                ..Default::default()
-            })
+        let run_with = |src: String, resets: &[(String, u64)]| {
+            sv_cdc_lint(
+                &SvLift {
+                    primary_name: "cdc.sv".to_string(),
+                    source: src,
+                    additional_sources: Vec::new(),
+                    top: Some("cdc".to_string()),
+                    include_dirs: Vec::new(),
+                    merge_clock_domains: false,
+                    ..Default::default()
+                },
+                resets,
+            )
             .expect("the lint runs")
         };
+        // The design's reset, declared (`--reset rst_n=low`): the query starts from its state.
+        let run = |src: String| run_with(src, &[("rst_n".to_string(), 1)]);
         let row = |r: &CdcReport, kind: CrossingKind| {
             r.crossings
                 .iter()
@@ -1820,6 +1819,20 @@ endmodule
         let bus = row(&gray, CrossingKind::MultiBitBus);
         assert_eq!(bus.outcome, PropertyVerdict::Holds, "{bus:#?}");
         assert_eq!(gray.worst(), PropertyVerdict::Holds, "{gray:#?}");
+
+        // mununu#1342 — with no reset declared nothing is held or inferred: `bus` and `cnt` start
+        // at any value, so the first increment can step `bus` by two bits, and the report says
+        // that the registers start free, with the remedy.
+        let free = run_with(design("(cnt + 2'd1) ^ ((cnt + 2'd1) >> 1)"), &[]);
+        let bus = row(&free, CrossingKind::MultiBitBus);
+        assert_eq!(bus.outcome, PropertyVerdict::Violated, "{bus:#?}");
+        assert!(
+            free.notes
+                .iter()
+                .any(|n| n.contains("start at any value") && n.contains("--reset")),
+            "{:#?}",
+            free.notes
+        );
     }
 
     /// mununu#1148 — the lint through the real lift on a clock the design holds no driver for,
@@ -1851,15 +1864,18 @@ endmodule
             ("declared", declared, "a cut net"),
             ("stub", stub, "black box `prim_clock_gating`"),
         ] {
-            let report = sv_cdc_lint(&SvLift {
-                primary_name: "top.sv".to_string(),
-                source: src,
-                additional_sources: Vec::new(),
-                top: Some("top".to_string()),
-                include_dirs: Vec::new(),
-                merge_clock_domains: false,
-                ..Default::default()
-            })
+            let report = sv_cdc_lint(
+                &SvLift {
+                    primary_name: "top.sv".to_string(),
+                    source: src,
+                    additional_sources: Vec::new(),
+                    top: Some("top".to_string()),
+                    include_dirs: Vec::new(),
+                    merge_clock_domains: false,
+                    ..Default::default()
+                },
+                &[],
+            )
             .unwrap_or_else(|e| panic!("{name}: the lint lifts a black-box clock: {e}"));
             assert!(
                 report.domains.iter().any(|d| d.net == "gclk"),
@@ -1921,15 +1937,18 @@ module top(input logic clk_a, input logic clk_b, input logic rst, input logic re
 endmodule
 ";
         let lint = |name: &str, src: &str| {
-            sv_cdc_lint(&SvLift {
-                primary_name: "top.sv".to_string(),
-                source: src.to_string(),
-                additional_sources: Vec::new(),
-                top: Some("top".to_string()),
-                include_dirs: Vec::new(),
-                merge_clock_domains: false,
-                ..Default::default()
-            })
+            sv_cdc_lint(
+                &SvLift {
+                    primary_name: "top.sv".to_string(),
+                    source: src.to_string(),
+                    additional_sources: Vec::new(),
+                    top: Some("top".to_string()),
+                    include_dirs: Vec::new(),
+                    merge_clock_domains: false,
+                    ..Default::default()
+                },
+                &[],
+            )
             .unwrap_or_else(|e| panic!("{name}: the lint lifts a two-clock design: {e}"))
         };
         let nets = |report: &CdcReport| -> Vec<String> {
@@ -2346,15 +2365,18 @@ endmodule
     fn e2e_x1230_every_memory_case_has_its_row_through_the_real_lift() {
         use crate::adapter::sv_verify::{SvLift, sv_cdc_lint};
         for case in memory_cases() {
-            let report = sv_cdc_lint(&SvLift {
-                primary_name: "work.sv".to_string(),
-                source: case.sv.to_string(),
-                additional_sources: Vec::new(),
-                top: Some("top".to_string()),
-                include_dirs: Vec::new(),
-                merge_clock_domains: false,
-                ..Default::default()
-            })
+            let report = sv_cdc_lint(
+                &SvLift {
+                    primary_name: "work.sv".to_string(),
+                    source: case.sv.to_string(),
+                    additional_sources: Vec::new(),
+                    top: Some("top".to_string()),
+                    include_dirs: Vec::new(),
+                    merge_clock_domains: false,
+                    ..Default::default()
+                },
+                &[],
+            )
             .unwrap_or_else(|e| panic!("{}: {e}", case.name));
             assert_memory_case(&case, &report);
         }
@@ -2378,15 +2400,18 @@ module top(input logic clk_a, input logic clk_b, input logic d, output logic y);
   assign y = q;
 endmodule
 "#;
-        let report = sv_cdc_lint(&SvLift {
-            primary_name: "top.sv".to_string(),
-            source: DESIGN.to_string(),
-            additional_sources: Vec::new(),
-            top: Some("top".to_string()),
-            include_dirs: Vec::new(),
-            merge_clock_domains: false,
-            ..Default::default()
-        })
+        let report = sv_cdc_lint(
+            &SvLift {
+                primary_name: "top.sv".to_string(),
+                source: DESIGN.to_string(),
+                additional_sources: Vec::new(),
+                top: Some("top".to_string()),
+                include_dirs: Vec::new(),
+                merge_clock_domains: false,
+                ..Default::default()
+            },
+            &[],
+        )
         .unwrap();
         assert!(report.crossings.is_empty(), "{report:#?}");
         assert!(
@@ -2442,12 +2467,26 @@ endmodule
             crossings: vec![row(CrossingKind::MultiBitBus)],
             ..Default::default()
         };
-        let line = gray_step_start_line(&bus, ONE_UNRESET).expect("`u_q` starts free");
+        // The caller passes the model with the declared reset held (mununu#1342): `c_q` starts
+        // at its reset value, `u_q`, which no reset reaches, at any.
+        let held = crate::adapter::btor2::reset_init::hold_declared_resets(
+            ONE_UNRESET,
+            &[("rst_ni".to_string(), 1)],
+        )
+        .expect("`rst_ni` is an input");
+        let line = gray_step_start_line(&bus, &held).expect("`u_q` starts free");
         assert!(
             line.starts_with("1 register(s) start at any value"),
             "{line}"
         );
         assert!(line.contains("u_q") && !line.contains("c_q"), "{line}");
+        assert!(line.contains("`--reset SIGNAL=low|high`"), "{line}");
+        // With no reset declared nothing is held or inferred: both start at any value.
+        let line = gray_step_start_line(&bus, ONE_UNRESET).expect("both start free");
+        assert!(
+            line.starts_with("2 register(s) start at any value"),
+            "{line}"
+        );
 
         let no_bus = CdcReport {
             crossings: vec![row(CrossingKind::Synchronized)],

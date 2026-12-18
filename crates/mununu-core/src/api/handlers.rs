@@ -1417,13 +1417,14 @@ fn btor2_verify_recoverability_handler_impl(
             details: None,
         })?;
     let pins = sorted_pins(&request.pins)?;
+    let resets = declared_resets(&request.resets)?;
     let (content, applied_pins) =
-        crate::adapter::recoverability::apply_pins(&request.content, &pins).map_err(|message| {
-            ApiError::BadRequest {
+        crate::adapter::recoverability::apply_pins(&request.content, &resets, &pins).map_err(
+            |message| ApiError::BadRequest {
                 message,
                 details: None,
-            }
-        })?;
+            },
+        )?;
     // `refine`/`config_values`/`discover_assumptions` (refined-verdicts): canonical verdict PLUS a
     // diagnostic-only refinement. Either way the attribution rides along: who decided, and the
     // exact engine's abstention when the cube ladder was what did.
@@ -1455,11 +1456,7 @@ fn btor2_verify_recoverability_handler_impl(
         // A BTOR2 request has no lift; the one note it can owe is about the model's start
         // values (mununu#1285).
         lift_notes: crate::api::models::lift_note_views(
-            &crate::adapter::recoverability::start_value_notes(
-                &request.content,
-                &content,
-                &applied_pins,
-            ),
+            &crate::adapter::recoverability::start_value_notes(&content, &resets),
         ),
         outcome: verdict.as_str().to_string(),
         property: recoverability_property_str(&request.target),
@@ -1495,12 +1492,14 @@ fn btor2_check_fsm_handler_impl(
 ) -> ApiResult<Json<Btor2CheckFsmResponse>> {
     use crate::adapter::fsm_scan::fsm_encoding_scan;
 
-    let findings = fsm_encoding_scan(&request.content, request.max_width).map_err(|message| {
-        ApiError::BadRequest {
-            message,
-            details: None,
-        }
-    })?;
+    let resets = declared_resets(&request.resets)?;
+    let findings =
+        fsm_encoding_scan(&request.content, request.max_width, &resets).map_err(|message| {
+            ApiError::BadRequest {
+                message,
+                details: None,
+            }
+        })?;
 
     let illegal_encodings_found = findings.iter().filter(|f| f.is_finding()).count();
     let registers = findings
@@ -1523,14 +1522,19 @@ fn btor2_check_fsm_handler_impl(
                     details: None,
                 }
             })?;
-        crate::adapter::fsm_scan::fsm_liveness_scan(&request.content, request.max_width, &terminal)
-            .map_err(|message| ApiError::BadRequest {
-                message,
-                details: None,
-            })?
-            .iter()
-            .map(crate::api::models::FsmLivenessView::from)
-            .collect()
+        crate::adapter::fsm_scan::fsm_liveness_scan(
+            &request.content,
+            request.max_width,
+            &terminal,
+            &resets,
+        )
+        .map_err(|message| ApiError::BadRequest {
+            message,
+            details: None,
+        })?
+        .iter()
+        .map(crate::api::models::FsmLivenessView::from)
+        .collect()
     } else {
         Vec::new()
     };
@@ -1539,7 +1543,11 @@ fn btor2_check_fsm_handler_impl(
         // A BTOR2 request has no lift; the one note it can owe is about the model's start
         // values (mununu#1285).
         lift_notes: crate::api::models::lift_note_views(
-            &crate::adapter::fsm_scan::start_value_notes(&request.content, request.liveness),
+            &crate::adapter::fsm_scan::start_value_notes(
+                &request.content,
+                request.liveness,
+                &resets,
+            ),
         ),
         fsm_registers_checked: findings.iter().filter(|f| f.is_checked()).count(),
         illegal_encodings_found,
@@ -1570,12 +1578,23 @@ fn btor2_game_handler_impl(request: Btor2GameRequest) -> ApiResult<Json<Btor2Gam
     };
     use crate::api::models::GameObjective;
 
-    // assume_clock_reset: model clk/rst as a sound posture (not adversarial) before solving.
-    let content = if request.assume_clock_reset {
-        game_sound_posture_model(&request.content)
-    } else {
-        request.content.clone()
+    // assume_clock_reset: model the clock and the declared resets as a sound posture (not
+    // adversarial) before solving; a declared reset is held either way (mununu#1342).
+    let resets = declared_resets(&request.resets)?;
+    let bad_request = |message: String| ApiError::BadRequest {
+        message,
+        details: None,
     };
+    let content = if request.assume_clock_reset {
+        game_sound_posture_model(&request.content, &resets).map_err(bad_request)?
+    } else {
+        crate::adapter::btor2::reset_init::hold_declared_resets(&request.content, &resets)
+            .map_err(bad_request)?
+    };
+    let posture_notes = crate::adapter::btor2::symbolic_bitblast::game_posture_notes(
+        &resets,
+        request.assume_clock_reset,
+    );
     // `faults`: inject after the posture; the fault inputs join the controllable side.
     let (content, fault_inputs, fault_label) = if request.faults.is_empty() {
         (content, Vec::new(), None)
@@ -1678,6 +1697,7 @@ fn btor2_game_handler_impl(request: Btor2GameRequest) -> ApiResult<Json<Btor2Gam
         strategy_error,
         attack_exists: fault_label.as_ref().map(|_| realizable),
         fault: fault_label,
+        notes: posture_notes,
     }))
 }
 
@@ -1835,6 +1855,7 @@ fn sv_verify_recoverability_handler_impl(
         })?;
     let lift = sv_lift_of(&request.lift)?;
     let pins = sorted_pins(&request.pins)?;
+    let resets = declared_resets(&request.resets)?;
     let (lift_notes, verdict, refinement, attribution, applied_pins) =
         if request.refine || !config_specs.is_empty() || request.discover_assumptions {
             let crate::adapter::sv_verify::Lifted {
@@ -1847,6 +1868,7 @@ fn sv_verify_recoverability_handler_impl(
                 &config_specs,
                 request.discover_assumptions,
                 &pins,
+                &resets,
             )
             .map_err(|message| ApiError::BadRequest {
                 message,
@@ -1857,12 +1879,11 @@ fn sv_verify_recoverability_handler_impl(
             let crate::adapter::sv_verify::Lifted {
                 lift_notes,
                 result: (v, a, p),
-            } = sv_verify_recoverability_explained(&lift, &request.target, &extra, &pins).map_err(
-                |message| ApiError::BadRequest {
+            } = sv_verify_recoverability_explained(&lift, &request.target, &extra, &pins, &resets)
+                .map_err(|message| ApiError::BadRequest {
                     message,
                     details: None,
-                },
-            )?;
+                })?;
             (lift_notes, v, None, Some(a), p)
         };
     Ok(Json(Btor2VerifyRecoverabilityResponse {
@@ -1912,7 +1933,13 @@ fn sv_check_fsm_handler_impl(request: SvCheckFsmRequest) -> ApiResult<Json<Btor2
                 registers: findings,
                 liveness,
             },
-    } = sv_check_fsm(&lift, request.max_width, terminal.as_deref()).map_err(bad_request)?;
+    } = sv_check_fsm(
+        &lift,
+        request.max_width,
+        terminal.as_deref(),
+        &declared_resets(&request.resets)?,
+    )
+    .map_err(bad_request)?;
 
     let illegal_encodings_found = findings.iter().filter(|f| f.is_finding()).count();
     let registers = findings
@@ -2012,7 +2039,8 @@ pub async fn sv_cdc_lint_handler(
     blocking(move || {
         use crate::adapter::sv_verify::sv_cdc_lint;
         let lift = sv_lift_of(&request.lift)?;
-        let report = sv_cdc_lint(&lift).map_err(|message| ApiError::BadRequest {
+        let resets = declared_resets(&request.resets)?;
+        let report = sv_cdc_lint(&lift, &resets).map_err(|message| ApiError::BadRequest {
             message,
             details: None,
         })?;
@@ -2099,6 +2127,13 @@ fn parse_resets(
             message,
             details: None,
         })
+}
+
+/// mununu#1342 — the `resets` of a request on a verb with no older gating switch (`check-fsm`,
+/// the CDC lint, the recoverability verbs, the game): the declared resets as `(signal, inactive
+/// value)`, read by the one reader `sv verify-auto` uses.
+fn declared_resets(entries: &[String]) -> Result<Vec<(String, u64)>, ApiError> {
+    parse_resets(entries, None).map(|(resets, _)| resets)
 }
 
 fn parse_config_values(
@@ -6002,6 +6037,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_verify_recoverability_handler_detects_absorbing_trap() {
         let request = Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
             content: LIVENESS_STALLER.to_string(),
             target: "st == 0".to_string(),
             predicates: Vec::new(),
@@ -6026,19 +6062,21 @@ members = ["x"]
         assert!(out.exact_abstention.is_none(), "response: {out:?}");
     }
 
-    /// A pinned reset establishes the post-reset start state. The trap `st == 3` is reachable
+    /// A declared reset establishes the post-reset start state. The trap `st == 3` is reachable
     /// only as an initial state (from reset the design stays at 0), so with the start state free
-    /// a pinned `AG EF (st == 0)` was refuted from a state the design never occupies.
+    /// `AG EF (st == 0)` is refuted from a state the design never occupies. mununu#1342 — a pin
+    /// on the reset is a tie and writes no start state: that refutation is what it gives.
     #[tokio::test]
-    async fn a_pinned_reset_starts_recoverability_from_the_reset_state() {
+    async fn a_declared_reset_starts_recoverability_from_the_reset_state() {
         const TRAP_ONLY_AT_POWER_UP: &str = "1 sort bitvec 1\n2 input 1 rst_n\n3 sort bitvec 2\n\
 4 state 3 st\n5 zero 3\n6 const 3 11\n7 eq 1 4 6\n8 ite 3 7 6 5\n9 ite 3 2 8 5\n10 next 3 4 9\n";
         let request = Btor2VerifyRecoverabilityRequest {
+            resets: vec!["rst_n=low".to_string()],
             content: TRAP_ONLY_AT_POWER_UP.to_string(),
             target: "st == 0".to_string(),
             predicates: Vec::new(),
             refine: false,
-            pins: vec!["rst_n=1".to_string()],
+            pins: Vec::new(),
             partitions: Vec::new(),
             discover_assumptions: false,
         };
@@ -6049,6 +6087,106 @@ members = ["x"]
             out.outcome, "holds",
             "from reset the trap is unreachable: {out:?}"
         );
+        assert!(out.pins.is_empty(), "a declared reset is no pin: {out:?}");
+        let pinned = Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
+            content: TRAP_ONLY_AT_POWER_UP.to_string(),
+            target: "st == 0".to_string(),
+            predicates: Vec::new(),
+            refine: false,
+            pins: vec!["rst_n=1".to_string()],
+            partitions: Vec::new(),
+            discover_assumptions: false,
+        };
+        let Json(out) = btor2_verify_recoverability_handler(Json(pinned))
+            .await
+            .expect("runs");
+        assert_eq!(
+            out.outcome, "violated",
+            "a pin writes no start state: `st` may start in the trap: {out:?}"
+        );
+    }
+
+    /// mununu#1342 — no verb takes an input for a reset unless the request declares it. The
+    /// fixtures read `rst_req`, a functional request input whose mux has the shape the old
+    /// inference took for an active-low reset (`ite(rst_req, …, 0)`): it was held at 1 on
+    /// `check-fsm` and in the game posture, and a `--pin` on it wrote a post-reset start state.
+    /// What varies is the reader; on each the input is now free until declared, and declared it
+    /// is held. The requests are built from JSON, so the test builds against the parent too.
+    #[tokio::test]
+    async fn x1342_an_input_named_like_a_reset_is_free_on_every_reader_until_it_is_declared() {
+        // `check-fsm`: `r2` steps 0 → 1 → 2 → 3 (illegal: `r2 | 1` from 2) whenever `rst_req` is
+        // low, and holds while it is high.
+        const FSM: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_req\n4 input 1 go\n\
+5 state 1 busy\n6 zero 1\n7 init 1 5 6\n8 ite 1 3 4 6\n9 next 1 5 8\n10 state 2 r2\n\
+11 zero 2\n12 init 2 10 11\n13 one 2\n14 constd 2 2\n15 eq 1 10 11\n16 eq 1 10 13\n\
+17 or 2 10 13\n18 ite 2 16 14 17\n19 ite 2 15 13 18\n20 ite 2 3 10 19\n21 next 2 10 20\n";
+        let fsm = |resets: &[&str]| {
+            serde_json::from_value::<Btor2CheckFsmRequest>(serde_json::json!({
+                "content": FSM, "resets": resets,
+            }))
+            .expect("a check-fsm request")
+        };
+        let r2 = |out: &Btor2CheckFsmResponse| {
+            out.registers
+                .iter()
+                .find(|r| r.register == "r2")
+                .map(|r| r.outcome.clone())
+        };
+        let Json(free) = btor2_check_fsm_handler(Json(fsm(&[]))).await.expect("runs");
+        assert_eq!(
+            r2(&free).as_deref(),
+            Some("violated"),
+            "`rst_req` is free: `r2` reaches 3: {free:?}"
+        );
+        let Json(held) = btor2_check_fsm_handler(Json(fsm(&["rst_req=low"])))
+            .await
+            .expect("runs");
+        assert_eq!(
+            r2(&held).as_deref(),
+            Some("holds"),
+            "declared, it is held: {held:?}"
+        );
+
+        // `verify-recoverability`: `q` has no start value and holds while `rst_req` is high. A
+        // pin is a tie: `q` may start at 1 and stay there. Declared, the run starts from the
+        // state the reset leaves, 0.
+        const REC: &str = "1 sort bitvec 1\n2 input 1 rst_req\n3 state 1 q\n4 zero 1\n5 ite 1 2 3 4\n6 next 1 3 5\n";
+        let rec = |pins: &[&str], resets: &[&str]| {
+            serde_json::from_value::<Btor2VerifyRecoverabilityRequest>(serde_json::json!({
+                "content": REC, "target": "q == 0", "pins": pins, "resets": resets,
+            }))
+            .expect("a recoverability request")
+        };
+        let Json(pinned) = btor2_verify_recoverability_handler(Json(rec(&["rst_req=1"], &[])))
+            .await
+            .expect("runs");
+        assert_eq!(
+            pinned.outcome, "violated",
+            "a pin writes no start: {pinned:?}"
+        );
+        let Json(declared) = btor2_verify_recoverability_handler(Json(rec(&[], &["rst_req=low"])))
+            .await
+            .expect("runs");
+        assert_eq!(declared.outcome, "holds", "{declared:?}");
+
+        // `game` with the clock-and-reset posture: `st' = rst_req ? c : 0`. Free, the environment
+        // holds `rst_req` low and the controller never sets `st`.
+        const GAME: &str = "1 sort bitvec 1\n2 input 1 c\n3 input 1 rst_req\n4 state 1 st\n\
+5 zero 1\n6 init 1 4 5\n7 ite 1 3 2 5\n8 next 1 4 7\n";
+        let game = |resets: &[&str]| {
+            serde_json::from_value::<Btor2GameRequest>(serde_json::json!({
+                "content": GAME, "good": "st == 1", "controllable": ["c"],
+                "assume_clock_reset": true, "resets": resets,
+            }))
+            .expect("a game request")
+        };
+        let Json(free) = btor2_game_handler(Json(game(&[]))).await.expect("runs");
+        assert!(!free.realizable, "the environment holds `rst_req` low");
+        let Json(held) = btor2_game_handler(Json(game(&["rst_req=low"])))
+            .await
+            .expect("runs");
+        assert!(held.realizable, "declared, it is the posture's");
     }
 
     /// A trap only the reset clears: with `rst_n` free every state recovers by pulsing it, so
@@ -6060,6 +6198,7 @@ members = ["x"]
         const RESET_ONLY_ESCAPE: &str = "1 sort bitvec 1\n2 input 1 rst_n\n3 input 1 go\n\
 4 state 1 trapped\n5 zero 1\n6 init 1 4 5\n7 or 1 4 3\n8 ite 1 2 7 5\n9 next 1 4 8\n";
         let request = |pins: &[&str]| Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
             content: RESET_ONLY_ESCAPE.to_string(),
             target: "trapped == 0".to_string(),
             predicates: Vec::new(),
@@ -6116,6 +6255,7 @@ members = ["x"]
         const STUCK: &str =
             "1 sort bitvec 1\n2 state 1 flag\n3 zero 1\n4 init 1 2 3\n5 next 1 2 3\n";
         let request = Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
             content: STUCK.to_string(),
             target: "flag == 1".to_string(),
             predicates: Vec::new(),
@@ -6141,6 +6281,7 @@ members = ["x"]
 5 state 1 busy\n6 zero 1\n7 init 1 5 6\n8 const 2 11\n9 eq 1 4 8\n10 not 1 5\n11 and 1 3 10\n\
 12 and 1 5 9\n13 or 1 11 12\n14 next 1 5 13\n";
         let request = Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
             content: MODE_DEP.to_string(),
             target: "busy == 0".to_string(),
             predicates: Vec::new(),
@@ -6168,6 +6309,7 @@ members = ["x"]
 5 state 1 st\n6 zero 1\n7 init 1 5 6\n8 one 1\n9 constd 1 2\n10 eq 2 5 6\n11 eq 2 5 8\n\
 13 ite 1 4 8 6\n14 ite 1 3 6 9\n15 ite 1 11 14 9\n16 ite 1 10 13 15\n17 next 1 5 16\n";
         let request = Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
             content: EN_TRAP.to_string(),
             target: "st == 0".to_string(),
             predicates: Vec::new(),
@@ -6195,6 +6337,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_verify_recoverability_handler_rejects_malformed_target() {
         let request = Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
             content: LIVENESS_STALLER.to_string(),
             target: "definitely not an atom".to_string(),
             predicates: Vec::new(),
@@ -6238,6 +6381,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_check_fsm_handler_reports_the_illegal_encoding() {
         let request = Btor2CheckFsmRequest {
+            resets: Vec::new(),
             content: ILLEGAL_ENCODING_FSM.to_string(),
             max_width: crate::adapter::fsm_scan::DEFAULT_FSM_MAX_WIDTH,
             liveness: false,
@@ -6258,6 +6402,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_check_fsm_handler_rejects_malformed_btor2() {
         let request = Btor2CheckFsmRequest {
+            resets: Vec::new(),
             content: "this is not btor2".to_string(),
             max_width: crate::adapter::fsm_scan::DEFAULT_FSM_MAX_WIDTH,
             liveness: false,
@@ -6288,6 +6433,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_game_handler_assume_clock_reset_removes_reset_artifact() {
         let raw = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_RESET.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6302,7 +6448,8 @@ members = ["x"]
             !out.realizable,
             "reset-adversarial ⇒ spuriously unrealizable"
         );
-        let posture = Btor2GameRequest {
+        let posture = |resets: &[&str]| Btor2GameRequest {
+            resets: resets.iter().map(|r| r.to_string()).collect(),
             content: GAME_RESET.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6312,10 +6459,29 @@ members = ["x"]
             faults: vec![],
             fault_warmup: None,
         };
-        let Json(out) = btor2_game_handler(Json(posture)).await.expect("game runs");
+        let Json(out) = btor2_game_handler(Json(posture(&["rst=high"])))
+            .await
+            .expect("game runs");
         assert!(
             out.realizable,
-            "reset as posture ⇒ the controller wins st'=c"
+            "the declared reset as posture ⇒ the controller wins st'=c"
+        );
+        assert_eq!(
+            out.notes,
+            ["the declared reset(s) are held inactive from the state they leave: rst=0"]
+        );
+        // mununu#1342 — no reset declared: none is held or inferred, `rst` stays the
+        // environment's, and the response says so with the remedy.
+        let Json(out) = btor2_game_handler(Json(posture(&[])))
+            .await
+            .expect("game runs");
+        assert!(!out.realizable, "the environment holds `rst`: {out:?}");
+        assert!(
+            out.notes.len() == 1
+                && out.notes[0].starts_with("no reset was declared")
+                && out.notes[0].contains("`--reset SIGNAL=low|high`"),
+            "{:?}",
+            out.notes
         );
     }
 
@@ -6323,6 +6489,7 @@ members = ["x"]
     async fn btor2_game_handler_realizable_returns_controller_strategy() {
         use crate::adapter::btor2::symbolic_bitblast::TwoPlayerStrategy;
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_CTRL.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6344,6 +6511,7 @@ members = ["x"]
     async fn btor2_game_handler_unrealizable_returns_counterstrategy() {
         use crate::adapter::btor2::symbolic_bitblast::TwoPlayerStrategy;
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_ENVBLK.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6366,6 +6534,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_game_handler_discovers_env_assumption() {
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_ENVBLK.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6396,6 +6565,7 @@ members = ["x"]
     async fn btor2_game_handler_recurrence_realizable_emits_controller_strategy() {
         use crate::adapter::btor2::symbolic_bitblast::TwoPlayerStrategy;
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_CTRL.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6427,6 +6597,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_game_handler_discovers_fairness_assumption() {
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_BUFFER.to_string(),
             good: "count == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6456,6 +6627,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_game_handler_discovers_fairness_conjunction() {
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_TWOGATE.to_string(),
             good: "st == 2".to_string(),
             controllable: vec!["c".to_string()],
@@ -6479,6 +6651,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_game_handler_rejects_unknown_controllable_input() {
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_CTRL.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["nope".to_string()], // not a primary input
@@ -6517,6 +6690,7 @@ members = ["x"]
     #[tokio::test]
     async fn sv_verify_recoverability_handler_rejects_malformed_target_before_lift() {
         let request = SvVerifyRecoverabilityRequest {
+            resets: Vec::new(),
             lift: SvLiftRequest {
                 source: "module m; endmodule".to_string(),
                 ..Default::default()
@@ -7187,7 +7361,7 @@ endmodule
             let cdc_request: SvCdcLintRequest = request(&lift_of(&design, merge), json!({}));
             sv_lift_of(&cdc_request.lift)
                 .map_err(refusal_text)
-                .and_then(|lift| crate::adapter::sv_verify::sv_cdc_lint(&lift))
+                .and_then(|lift| crate::adapter::sv_verify::sv_cdc_lint(&lift, &[]))
                 .map(|report| {
                     serde_json::to_value(SvCdcLintResponse::from(&report))
                         .expect("a lint serialises")
@@ -7454,7 +7628,7 @@ endmodule
         let cdc_request: SvCdcLintRequest = request(&lift, json!({}));
         let cdc = sv_lift_of(&cdc_request.lift)
             .map_err(refusal_text)
-            .and_then(|lift| crate::adapter::sv_verify::sv_cdc_lint(&lift))
+            .and_then(|lift| crate::adapter::sv_verify::sv_cdc_lint(&lift, &[]))
             .map(|report| {
                 serde_json::to_value(SvCdcLintResponse::from(&report)).expect("a lint serialises")
             })

@@ -1411,6 +1411,14 @@ pub struct Btor2VerifyRecoverabilityRequest {
     /// CLI `--discover-assumptions`.
     #[serde(default)]
     pub discover_assumptions: bool,
+    /// mununu#1342 — the design's resets, declared: each entry `"signal=low"` or
+    /// `"signal=high"`, the level at which the reset is active (`"rst_ni=low"`). The run starts
+    /// from the state they leave and holds them inactive. Default empty: nothing is held and
+    /// nothing is inferred — every input is free, a reset among them, and a register the design
+    /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
+    /// input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
 }
 
 /// Response for `POST /api/v1/btor2/verify-recoverability`.
@@ -1477,6 +1485,14 @@ pub struct Btor2CheckFsmRequest {
     /// Intended absorbing states, each `"REG=VALUE"` (`--terminal`).
     #[serde(default)]
     pub terminal: Vec<String>,
+    /// mununu#1342 — the design's resets, declared: each entry `"signal=low"` or
+    /// `"signal=high"`, the level at which the reset is active (`"rst_ni=low"`). The run starts
+    /// from the state they leave and holds them inactive. Default empty: nothing is held and
+    /// nothing is inferred — every input is free, a reset among them, and a register the design
+    /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
+    /// input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
 }
 
 fn default_fsm_max_width() -> u32 {
@@ -1628,10 +1644,12 @@ pub struct Btor2GameRequest {
     /// `--discover-assumptions`.
     #[serde(default)]
     pub discover_assumptions: bool,
-    /// Model the clock and reset as a sound POSTURE instead of adversarial inputs — pin the detected reset
-    /// inactive (+ post-reset init) and the clock to a constant, so the environment cannot spuriously
-    /// FREEZE THE CLOCK or HOLD RESET (a modeling artifact of the raw lift). Recommended for real RTL.
-    /// Mirrors the CLI `--assume-clock-reset`.
+    /// Model the clock and reset as a sound POSTURE instead of adversarial inputs — the clock tied to a
+    /// constant and the DECLARED resets (`resets`) held inactive after the post-reset init, so the
+    /// environment cannot spuriously FREEZE THE CLOCK or HOLD RESET (a modeling artifact of the raw
+    /// lift). With no reset declared none is held and the reset stays the environment's (mununu#1342:
+    /// nothing is inferred), and the response's `notes` says so. Recommended for real RTL. Mirrors the
+    /// CLI `--assume-clock-reset`.
     #[serde(default)]
     pub assume_clock_reset: bool,
     /// The k-fault adversary as a game: these fault sites' inputs (`"REG[:k]"`, one global budget,
@@ -1642,6 +1660,14 @@ pub struct Btor2GameRequest {
     /// Cycles before the first injection may fire (default 10). Mirrors `--fault-warmup`.
     #[serde(default)]
     pub fault_warmup: Option<u32>,
+    /// mununu#1342 — the design's resets, declared: each entry `"signal=low"` or
+    /// `"signal=high"`, the level at which the reset is active (`"rst_ni=low"`). The run starts
+    /// from the state they leave and holds them inactive. Default empty: nothing is held and
+    /// nothing is inferred — every input is free, a reset among them, and a register the design
+    /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
+    /// input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
 }
 
 /// The verdict envelope of a game: the `outcome` of the property the verb decides and a `detail`
@@ -1734,6 +1760,11 @@ pub struct Btor2GameResponse {
     /// With `faults`: `realizable` read as "an attack wins against every environment behaviour".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attack_exists: Option<bool>,
+    /// mununu#1342 — what the posture held, and what it did not: the declared resets held
+    /// inactive, or, with `assume_clock_reset` and no reset declared, that none was held. Empty
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// Request for `POST /api/v1/sv/verify-liveness` — the SV lift fields plus the
@@ -1797,6 +1828,14 @@ pub struct SvVerifyRecoverabilityRequest {
     /// `holds_under` (conditional-only). Mirrors the CLI `--discover-assumptions`.
     #[serde(default)]
     pub discover_assumptions: bool,
+    /// mununu#1342 — the design's resets, declared: each entry `"signal=low"` or
+    /// `"signal=high"`, the level at which the reset is active (`"rst_ni=low"`). The run starts
+    /// from the state they leave and holds them inactive. Default empty: nothing is held and
+    /// nothing is inferred — every input is free, a reset among them, and a register the design
+    /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
+    /// input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
 }
 
 /// Request for `POST /api/v1/sv/check-fsm` — the SV lift fields plus the FSM width
@@ -1815,6 +1854,14 @@ pub struct SvCheckFsmRequest {
     /// Intended absorbing states, each `"REG=VALUE"` (`--terminal`).
     #[serde(default)]
     pub terminal: Vec<String>,
+    /// mununu#1342 — the design's resets, declared: each entry `"signal=low"` or
+    /// `"signal=high"`, the level at which the reset is active (`"rst_ni=low"`). The run starts
+    /// from the state they leave and holds them inactive. Default empty: nothing is held and
+    /// nothing is inferred — every input is free, a reset among them, and a register the design
+    /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
+    /// input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
 }
 
 /// The SV design and how to lift it, shared by every `sv` route: the API peer of the CLI's
@@ -1904,6 +1951,14 @@ pub struct SvLintRequest {
 pub struct SvCdcLintRequest {
     /// The SV design and how to lift it (the CLI's shared lift flags).
     pub lift: SvLiftRequest,
+    /// mununu#1342 — the design's resets, declared: each entry `"signal=low"` or
+    /// `"signal=high"`, the level at which the reset is active (`"rst_ni=low"`). The run starts
+    /// from the state they leave and holds them inactive. Default empty: nothing is held and
+    /// nothing is inferred — every input is free, a reset among them, and a register the design
+    /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
+    /// input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
 }
 
 /// One clock domain: a clock net, its edge and how many storage cells fire on it.
