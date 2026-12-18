@@ -877,8 +877,11 @@ pub fn compose_with_notes(
 
     // Coverage Status: Covered by test `composition_with_empty_initial_states`
     if left_initials.is_empty() || right_initials.is_empty() {
-        // If either side has no initial states, return an empty CLTS.
-        return Ok((Clts::builder().build()?, notes));
+        // If either side has no initial states, return an empty CLTS — which still carries
+        // the members' alphabet (mununu#1350), so a later fold synchronises on it.
+        let mut empty = Clts::builder();
+        declare_member_alphabet(&mut empty, left, right, &BTreeSet::new())?;
+        return Ok((empty.build()?, notes));
     }
 
     let arena = ProductStateArena::default();
@@ -1281,6 +1284,10 @@ pub fn compose_with_notes(
             ))
     });
 
+    let mut on_edges: BTreeSet<String> = BTreeSet::new();
+    for key in &pending_vec {
+        on_edges.extend(key.labels.iter().cloned());
+    }
     for key in pending_vec {
         let label_id = {
             let labels = builder.labels();
@@ -1297,8 +1304,55 @@ pub fn compose_with_notes(
         // through composition per §6.5's per-axis-conjunction merge.
         builder.transition_ids_with_modality(key.source, &[label_id], key.target, key.modality);
     }
+    declare_member_alphabet(&mut builder, left, right, &on_edges)?;
 
     Ok((builder.build()?, notes))
+}
+
+/// mununu#1350 — the product's alphabet is the UNION of its members' alphabets, not the labels
+/// of the edges the reachability search happened to build. A label a member carries but the
+/// product never reaches (an unreachable member state, a state the partner blocks, a vector
+/// piece whose joint step is unreachable) is still the product's: when a later member is folded
+/// in, it must synchronise on that label — and so be blocked — rather than fire it as a free
+/// interleaving step. Without this, a three-member fold could fire a label no run of the members
+/// allows, and the verdict depended on the fold order.
+///
+/// Each label not already on an edge (`on_edges`) is declared as a one-symbol label with the
+/// members' classification: internal if either member makes it internal, uncontrollable if
+/// either makes it uncontrollable (the reading `composed_has_uncontrollable_labels` gives a
+/// shared step), controllable otherwise.
+fn declare_member_alphabet(
+    builder: &mut crate::clts::CltsBuilder<DefaultStateIdx, DefaultLabelIdx>,
+    left: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+    right: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+    on_edges: &BTreeSet<String>,
+) -> CltsResult<()> {
+    let mut internal = HashSet::new();
+    let mut uncontrollable = HashSet::new();
+    for member in [left, right] {
+        internal.extend(ControllabilityChecker::collect_label_names(
+            member,
+            member.internal_alphabet(),
+        ));
+        uncontrollable.extend(ControllabilityChecker::collect_label_names(
+            member,
+            member.uncontrollable_alphabet(),
+        ));
+    }
+    let union: BTreeSet<String> = collect_alphabet(left)
+        .into_iter()
+        .chain(collect_alphabet(right))
+        .collect();
+    for symbol in union.difference(on_edges) {
+        let label_id = builder.labels().intern(std::iter::once(symbol.as_str()))?;
+        builder.declare_in_alphabet(label_id);
+        if internal.contains(symbol) {
+            builder.set_label_controllability(label_id, LabelControllability::Internal);
+        } else if uncontrollable.contains(symbol) {
+            builder.set_label_controllability(label_id, LabelControllability::Uncontrollable);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1558,6 +1612,62 @@ mod tests {
             collected
         };
         assert_eq!(vars, vec!["x".to_string(), "y".to_string()]);
+        Ok(())
+    }
+
+    /// mununu#1350, the seam: the product's alphabet is the members' union, with each label's
+    /// classification, whether or not the product reaches a step on it — and on the empty
+    /// product a side with no initial state gives too.
+    #[test]
+    fn x1350_the_product_carries_the_members_alphabet_with_its_classification() -> TestResult {
+        let mut left_builder = Clts::builder();
+        left_builder.state("s0");
+        left_builder.initial("s0");
+        left_builder.state("s1");
+        let s0 = left_builder.state_id_or_insert("s0").unwrap();
+        let s1 = left_builder.state_id_or_insert("s1").unwrap();
+        let tick = left_builder.labels().intern(["tick"])?;
+        let env = left_builder.labels().intern(["env"])?;
+        let hidden = left_builder.labels().intern(["hidden"])?;
+        left_builder.set_label_controllability(env, LabelControllability::Uncontrollable);
+        left_builder.set_label_controllability(hidden, LabelControllability::Internal);
+        left_builder.transition_ids(s0, &[tick], s0);
+        // s1 is unreachable: `env`, `hidden` and `go` never fire in the product.
+        left_builder.transition_ids(s1, &[env], s1);
+        left_builder.transition_ids(s1, &[hidden], s1);
+        let go = left_builder.labels().intern(["go"])?;
+        left_builder.transition_ids(s1, &[go], s1);
+        let left = left_builder.build()?;
+
+        let mut right_builder = Clts::builder();
+        right_builder.state("t0");
+        right_builder.initial("t0");
+        let t0 = right_builder.state_id_or_insert("t0").unwrap();
+        let other = right_builder.labels().intern(["other"])?;
+        right_builder.transition_ids(t0, &[other], t0);
+        let right = right_builder.build()?;
+
+        let options = CompositionOptions::new(CompositionSemantics::Asynchronous);
+        let composed = compose(&left, &right, &options)?;
+        let mut alphabet = composed.alphabet();
+        alphabet.sort();
+        assert_eq!(alphabet, ["env", "go", "hidden", "other", "tick"]);
+        let names = |set| ControllabilityChecker::collect_label_names(&composed, set);
+        assert!(names(composed.uncontrollable_alphabet()).contains("env"));
+        assert!(names(composed.internal_alphabet()).contains("hidden"));
+        assert!(names(composed.controllable_alphabet()).contains("go"));
+
+        // A side with no initial state: the product is empty, its alphabet is still the union.
+        let mut empty_builder = Clts::builder();
+        empty_builder.state("u0");
+        let u0 = empty_builder.state_id_or_insert("u0").unwrap();
+        let lone = empty_builder.labels().intern(["lone"])?;
+        empty_builder.transition_ids(u0, &[lone], u0);
+        let no_initial = empty_builder.build()?;
+        let empty = compose(&right, &no_initial, &options)?;
+        let mut alphabet = empty.alphabet();
+        alphabet.sort();
+        assert_eq!(alphabet, ["lone", "other"]);
         Ok(())
     }
 

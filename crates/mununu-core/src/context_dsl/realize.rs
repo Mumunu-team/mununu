@@ -4409,6 +4409,111 @@ context V {
         );
     }
 
+    /// mununu#1350 — the product of a pairwise fold carries its members' whole alphabet, so a
+    /// label one member holds but the intermediate product never reaches still synchronises a
+    /// member folded in later. `B` carries `go` only where it can never take it; `C` offers `go`
+    /// everywhere. Under synchronisation on shared labels `go` never fires in `P`, whatever the
+    /// fold order. The fold is read from the members' names and their listing, so every role is
+    /// tried under every name and every listing (6 × 6). The cases are the ways `B` can hold
+    /// `go` without the product reaching it; the control is a `B` that reaches it.
+    #[test]
+    fn x1350_a_label_no_intermediate_product_reaches_still_blocks_a_later_member() {
+        // (case, A's transitions, B's transitions, whether `go` fires in P)
+        let cases: [(&str, &str, &str, bool); 4] = [
+            (
+                "B holds go only on a state B cannot reach",
+                "transition A0 -> A1 on label tick; transition A1 -> A0 on label tick; \
+                 transition A0 -> A0 on label x;",
+                "transition B1 -> B1 on label x; transition B1 -> B1 on label go;",
+                false,
+            ),
+            (
+                "B reaches go on its own, but A blocks the step that leads there",
+                "transition A0 -> A0 on label tick; transition A1 -> A1 on label y;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+                false,
+            ),
+            (
+                "B holds go only inside a vector A blocks",
+                "transition A0 -> A0 on label tick; transition A1 -> A1 on label y;",
+                "transition B0 -> B1 on {label go, label y}; transition B1 -> B1 on label go;",
+                false,
+            ),
+            (
+                "control: A lets B reach go",
+                "transition A0 -> A1 on label y; transition A1 -> A1 on label tick;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+                true,
+            ),
+        ];
+        let perms: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let names = ["Ka", "Kb", "Kc"];
+        for (case, a_edges, b_edges, fires) in cases {
+            for naming in perms {
+                // naming[role] = which name the role (A, B, C) takes.
+                let (na, nb, nc) = (names[naming[0]], names[naming[1]], names[naming[2]]);
+                for (listing, opt) in perms
+                    .iter()
+                    .flat_map(|l| ["", "allow_dead_vectors;"].map(move |o| (*l, o)))
+                {
+                    let roles = [na, nb, nc];
+                    let members = listing.map(|i| roles[i]).join(", ");
+                    let src = format!(
+                        "context R {{ automata {{ \
+                         automaton {na} {{ controllable {{ }} \
+                           states {{ state A0 initial; state A1; }} transitions {{ {a_edges} }} }} \
+                         automaton {nb} {{ controllable {{ }} \
+                           states {{ state B0 initial; state B1; }} transitions {{ {b_edges} }} }} \
+                         automaton {nc} {{ controllable {{ }} \
+                           states {{ state C0 initial; }} \
+                           transitions {{ transition C0 -> C0 on label go; }} }} \
+                         }} composition {{ asynchronous P {{ members [{members}]; {opt} }} }} }}"
+                    );
+                    let doc = parse(&src).expect("parses");
+                    let realized = match realize(&doc, &[]) {
+                        Ok(realized) => realized,
+                        // The vector `{go, y}` can never fire (A never offers `y`): where the
+                        // fold shows it, mununu#570 refuses the model unless it opts in. A
+                        // refusal is not a run that fires `go`; the opt-in run is checked below.
+                        Err(err) if opt.is_empty() && err.to_string().contains("mununu#570") => {
+                            // Measured 2026-12-18: 12 of 36, the two namings that fold A with C
+                            // first (the names decide the order, the listing does not). Before
+                            // the fix those two fired `go`. That the refusal follows the fold
+                            // order is the class's open row.
+                            assert!(case.contains("vector"), "{case}: {err}");
+                            continue;
+                        }
+                        Err(err) => panic!("{case} [{members}] {opt}: {err}"),
+                    };
+                    let p = realized.context.clts("P").expect("the product");
+                    let go_fires = p.states().any(|s| {
+                        p.outgoing(s).iter().any(|t| {
+                            t.labels()
+                                .iter()
+                                .filter_map(|id| p.label_payload(*id))
+                                .any(|l| l.iter().any(|sym| sym == "go"))
+                        })
+                    });
+                    assert_eq!(
+                        go_fires, fires,
+                        "{case}: names A={na} B={nb} C={nc}, members [{members}]"
+                    );
+                    assert!(
+                        p.alphabet().iter().any(|l| l == "go"),
+                        "{case}: `go` is in the product's alphabet ([{members}])"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn realize_merges_sidecar_formulas() {
         let base = parse(
