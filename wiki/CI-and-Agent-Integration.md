@@ -47,7 +47,7 @@ jobs:
       # Verify the module's own assertions; fail on any violation, allow ⊥.
       - name: assertion gate
         run: |
-          mununu --quiet sv verify-auto rtl/fsm.sv --json \
+          mununu --quiet sv verify-auto rtl/fsm.sv --reset rst_ni=low --json \
             | tee verify-auto.json
 ```
 

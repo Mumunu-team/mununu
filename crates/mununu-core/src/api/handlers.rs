@@ -2086,6 +2086,21 @@ fn sorted_pins(entries: &[String]) -> Result<Vec<(String, u64)>, ApiError> {
     Ok(pins)
 }
 
+/// `resets` / `gate_reset` of a request, shared by `sv/verify-auto` and `sv/mutate`: the
+/// declared resets as `(signal, inactive value)`, and whether the request carried the older
+/// gating switch at all (either value: it has no effect, and the report says so).
+fn parse_resets(
+    entries: &[String],
+    gate_reset: Option<bool>,
+) -> Result<(Vec<(String, u64)>, bool), ApiError> {
+    crate::adapter::slang::verify_auto::parse_reset_declarations(entries, gate_reset == Some(false))
+        .map(|resets| (resets, gate_reset.is_some()))
+        .map_err(|message| ApiError::BadRequest {
+            message,
+            details: None,
+        })
+}
+
 fn parse_config_values(
     entries: &[String],
 ) -> Result<std::collections::HashMap<String, u64>, ApiError> {
@@ -2180,6 +2195,7 @@ fn sv_mutate_handler_impl(request: SvMutateRequest) -> ApiResult<Json<SvMutateRe
         engine_selection(request.engine.as_deref());
     // mununu#663 — absent / `"auto"` resolves the policy per property, as on `sv/verify-auto`.
     let must_edge_auto = matches!(request.must_edge_inference.as_deref(), None | Some("auto"));
+    let (resets, gate_reset_switch_given) = parse_resets(&request.resets, request.gate_reset)?;
     let base_opts = VerifyAutoOptions {
         faults: crate::adapter::btor2::fault::FaultPosture::parse(
             &request.faults,
@@ -2192,7 +2208,8 @@ fn sv_mutate_handler_impl(request: SvMutateRequest) -> ApiResult<Json<SvMutateRe
         })?,
         must_edge_inference,
         must_edge_auto,
-        gate_reset: request.gate_reset.unwrap_or(true),
+        resets,
+        gate_reset_switch_given,
         symbolic_engine: engine_symbolic,
         exact_symbolic: engine_exact,
         portfolio: engine_portfolio,
@@ -2595,11 +2612,13 @@ fn sv_verify_auto_inputs(request: &SvVerifyAutoRequest) -> ApiResult<VerifyAutoI
             }
         })?,
     };
+    let (resets, gate_reset_switch_given) = parse_resets(&request.resets, request.gate_reset)?;
     let opts = VerifyAutoOptions {
         max_iterations: request.max_iterations.unwrap_or(16),
         must_edge_inference,
         must_edge_auto,
-        gate_reset: request.gate_reset.unwrap_or(true),
+        resets,
+        gate_reset_switch_given,
         auto_stub_flops: request.auto_stub_flops.unwrap_or(true),
         config_values,
         counter_bounds,
@@ -7254,6 +7273,37 @@ endmodule
         }
     }
 
+    /// mununu#1339 — `sv/mutate` runs the preparation `sv/verify-auto` runs, so a request that
+    /// still carries the deprecated `gate_reset` is told it has no effect, in `lift_notes`
+    /// (the response's only notes); a request without it is told nothing of the kind. What
+    /// varies is the value sent: absent, `true`, `false`.
+    #[test]
+    #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1339_sv_mutate_says_that_the_gating_switch_is_ignored() {
+        let lift = lift_of(TWO_CLOCKS, true);
+        let run = |gate_reset: Option<bool>| -> bool {
+            let mut rest = json!({ "mutation": "stick:st", "engine": "exact-symbolic" });
+            if let Some(value) = gate_reset {
+                rest["gate_reset"] = json!(value);
+            }
+            let response = body(sv_mutate_handler_impl(request(&lift, rest)))
+                .unwrap_or_else(|refusal| panic!("gate_reset {gate_reset:?}: {refusal}"));
+            response["lift_notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().any(|n| n["kind"] == "gate-reset-ignored"))
+        };
+        assert!(
+            !run(None),
+            "no switch in the request, yet the note is there"
+        );
+        for sent in [true, false] {
+            assert!(
+                run(Some(sent)),
+                "`gate_reset: {sent}` was sent and nothing says it is ignored"
+            );
+        }
+    }
+
     /// The reader each row of [`every_route`] hands its lift: the seam from the verb to the rule
     /// its cut notes state (mununu#1189). A row added to the table without a reader here fails
     /// the tests that walk it.
@@ -7697,5 +7747,31 @@ endmodule
                 "{route}: {refusal}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod reset_request_tests {
+    use super::*;
+
+    /// mununu#1339 — the older gating switch on a request, every value: absent it is not
+    /// noted; `true` (the old default, "find the reset and hold it") and `false` are noted;
+    /// `false` beside a declaration is refused.
+    #[test]
+    fn x1339_a_request_with_the_gating_switch_is_marked_for_the_note() {
+        let declared = vec!["rst_ni=low".to_string()];
+        let pins = vec![("rst_ni".to_string(), 1)];
+        for (gate_reset, given) in [(None, false), (Some(true), true)] {
+            let (resets, switch) = parse_resets(&declared, gate_reset).expect("accepted");
+            assert_eq!((resets, switch), (pins.clone(), given), "{gate_reset:?}");
+            let (resets, switch) = parse_resets(&[], gate_reset).expect("accepted");
+            assert_eq!((resets, switch), (Vec::new(), given), "{gate_reset:?}");
+        }
+        let (resets, switch) = parse_resets(&[], Some(false)).expect("accepted");
+        assert_eq!((resets, switch), (Vec::new(), true));
+        assert!(matches!(
+            parse_resets(&declared, Some(false)),
+            Err(ApiError::BadRequest { .. })
+        ));
     }
 }

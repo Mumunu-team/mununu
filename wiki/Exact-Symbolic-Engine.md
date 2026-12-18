@@ -35,7 +35,7 @@ The engine is reached through **`sv verify-auto`** only — it decides a propert
 directly over the bit-blasted state, so it needs no sidecar and no predicate seeding:
 
 ```bash
-mununu sv verify-auto design.sv --top my_fsm --engine exact-symbolic
+mununu sv verify-auto design.sv --top my_fsm --reset rst_ni=low --engine exact-symbolic
 ```
 
 ```jsonc
@@ -75,7 +75,7 @@ If two engines ever returned **opposite** definite verdicts, the merged outcome 
 never fires on the corpus). The exact engine's counterexample witness is retained when it decides.
 
 ```bash
-mununu sv verify-auto design.sv --top my_fsm --engine portfolio-sequential
+mununu sv verify-auto design.sv --top my_fsm --reset rst_ni=low --engine portfolio-sequential
 ```
 
 Like `exact-symbolic`, the portfolio is **`sv verify-auto` only**; selecting it on
@@ -136,17 +136,15 @@ machinery; the exact engine returns the lasso directly.
 > counter) and `AG (bit_cnt_q < 12)` (a bounded-counter safety invariant). See
 > [`e2e_d1_uart_tx_exact_liveness_verdict`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/btor2/symbolic_bitblast.rs).
 
-## Reset gating (required)
+## The reset is declared
 
-`sv verify-auto` gates the reset by default: the recognized reset input is pinned
-inactive and the initial state is the modeled post-reset state, so the verdict answers
-"from its reset state, does the running design …". The exact engine is built for this
-regime. Combining `--engine exact-symbolic` with `--no-gate-reset` is **rejected**
-up front: with the reset freed the model starts from an unmodeled power-up state and
-the async reset is not explored as a firing transition, which would produce a
-spurious — but definite-looking — verdict. For free-reset reachability use the cube
-engine (drop `--engine exact-symbolic`), whose over-approximating may-relation soundly
-includes the reset edge.
+`sv verify-auto` holds the resets the run declares (`--reset rst_ni=low`, API `resets`):
+each is pinned inactive and the initial state is the modeled post-reset state, so the
+verdict answers "from its reset state, does the running design …". Nothing is inferred:
+with no `--reset` the reset is a free input, which the exact engine reads like any other
+(it can fire at any cycle), and a register the design does not initialise starts at any
+value. The engine used to be refused with a free reset (`--no-gate-reset`), from the time
+it started such a register at 0; it starts free now, and the refusal is gone.
 
 ## Soundness and limits
 

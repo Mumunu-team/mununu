@@ -495,8 +495,12 @@ field:
 > Source of truth: [`sv_verify_auto_handler`](../crates/mununu-core/src/api/handlers.rs#L2356) — surface: API
 
 ```bash
-mununu sv verify-auto my_module.sv
+mununu sv verify-auto my_module.sv --reset rst_ni=low
 ```
+
+**Declare the reset.** `--reset SIGNAL=low|high` (repeatable; API `resets`) names the design's reset and the level at which it is active, as the set-up of a formal tool does; a `verify project` source declares it as `resets = ["rst_ni=low"]` in its options. The run starts from the state it leaves and holds it inactive. Nothing is inferred without it: the reset is then a free input and a register the design does not initialise starts at any value. The examples below that show only another flag leave it out for brevity.
+
+> Source of truth: [`parse_reset_declarations`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L1423) — surface: CLI+API
 
 ```jsonc
 // POST /api/v1/sv/verify-auto
@@ -562,7 +566,7 @@ rescue; `decided_by` says which.
 **Do not parse the transcript.** `sv verify-auto --json` emits the *same document* the HTTP API returns, described by [`docs/api-schemas/sv-verify-auto-response.schema.json`](api-schemas/sv-verify-auto-response.schema.json) and pinned by a drift test. One shape, both surfaces:
 
 ```bash
-mununu --quiet sv verify-auto design.sv --source design_sva.sv --top design --json
+mununu --quiet sv verify-auto design.sv --source design_sva.sv --top design --reset rst_ni=low --json
 ```
 
 ```jsonc
@@ -980,7 +984,7 @@ A verification gate never wants "did it pass". It wants **"did exactly this happ
 
 ```bash
 # every property holds, nothing unsupported/unknown/skipped, and there are EXACTLY 8 of them
-mununu sv verify-auto dut.sv --source dut_sva.sv --top dut --expect-all-hold --expect-count 8
+mununu sv verify-auto dut.sv --source dut_sva.sv --top dut --reset rst_ni=low --expect-all-hold --expect-count 8
 
 # a contrast twin: these must be VIOLATED, and every other property must still HOLD
 mununu sv verify-auto faulty.sv --source dut_sva.sv --top dut --expect-violated dut_sva_sva_1
@@ -1486,7 +1490,7 @@ cd examples/verify/ip_opentitan_edn/source && sh run.sh --json --source mununu_p
 `run.sh` is `sv verify-auto edn.sv --top edn --source … --lift-override
 prim_assert.sv=prim_assert_shim.sv --lift-override prim_assert_standard_macros.svh=/dev/null
 --lift-override prim_assert_sec_cm.svh=/dev/null --lift-override prim_alert_sender.sv=prim_alert_sender_lift.sv
---lift-override prim_sparse_fsm_flop.sv=prim_sparse_fsm_flop_lift.sv --pin rst_ni=1`: the SVA is
+--lift-override prim_sparse_fsm_flop.sv=prim_sparse_fsm_flop_lift.sv --reset rst_ni=low`: the SVA is
 extracted from the **real** `prim_assert` macros, the lift sees the **generated synthesis shim** (every
 assertion macro of the real set empty, `INC_ASSERT` defined so the assertion-support logic —
 `prim_count`'s `fpv_err_present`, the `ASSERT_FPV_LINEAR_FSM` `<name>_cond` flop — is in the model;
@@ -1586,7 +1590,7 @@ of 2026-10-22). The posture puts the adversary the check was written for into th
 
 ```bash
 # the countermeasures' own sites: for every error → alert chain, the cells its flag compares
-mununu sv verify-auto edn.sv --top edn … --fault-model sec-cm --pin rst_ni=1 --pin alert_rx_i=85
+mununu sv verify-auto edn.sv --top edn … --fault-model sec-cm --reset rst_ni=low --pin alert_rx_i=85
 # the "before" instrument: select the sites, inject nothing, run the antecedent-vacuity check
 mununu sv verify-auto edn.sv --top edn … --fault-model sec-cm:0
 # named sites, one global budget of two injections after a 10-cycle warm-up
@@ -2076,7 +2080,7 @@ enumerates it only up to **16**; past that the property abstains with
 `reproducible`; no budget is named because none applies. **Nothing was decided and then withheld** — the start set was never read.
 
 The remedy is the same: establish the value in the RTL — `detail` names the registers; give them a
-reset value and keep reset-gating on (the reset's values are injected as `init`). `--pin` ties a
+reset value and declare that reset with `--reset` (its values are injected as `init`). `--pin` ties a
 primary input, not a register, and `sv verify-auto` cannot take an initial value today — a mununu
 limitation.
 
@@ -2507,7 +2511,7 @@ works when you want the intermediate BTOR2.)
 
 ### 3. Coverage is a fragment, and verdicts are honest
 
-> Source of truth: [`property_body`](../crates/mununu-core/src/adapter/slang/translate.rs#L2226) + [`bool_expr`](../crates/mununu-core/src/adapter/slang/translate.rs#L3021) (the translator `sv verify-auto` runs; the executable table `the_shipped_fragment_truth_table` in the same file has one row per supported and per rejected form, against the real slang 11.0.448 shapes in `adapter/slang/testdata/sva_fragment_forms.{sv,ast.json}`) — surface: (CLI+API)
+> Source of truth: [`property_body_as`](../crates/mununu-core/src/adapter/slang/translate.rs#L2280) + [`bool_expr`](../crates/mununu-core/src/adapter/slang/translate.rs#L3100) (the translator `sv verify-auto` runs; the executable table `the_shipped_fragment_truth_table` in the same file has one row per supported and per rejected form, against the real slang 11.0.448 shapes in `adapter/slang/testdata/sva_fragment_forms.{sv,ast.json}`) — surface: (CLI+API)
 
 The SVA translator supports a defined fragment; assertions outside it come back in the `unsupported`
 list **with a reason**, never dropped. Since 2026-10-14 the fragment is an executable table in the
@@ -2523,7 +2527,8 @@ repo, so the lists below cannot drift from the code without a red test.
 | `$onehot` / `$onehot0` (≤ 32-bit), `x inside {v, [lo:hi], …}` (≤ 64 values) | value-set disjunctions over the comparison fragment | #204, XL.6 |
 | `sig[hi:lo]` slices, reductions `\|x` `&x`, `reg OP reg`, `reg == $past(reg) + k` | minted slice signals; relational / addend atoms | #565, XL.1c, H.D/H.G |
 | enum members, `parameter` / `localparam` references | the elaborated integer | XL.6b, #632 |
-| `disable iff (r)` | the reset is recognised and pinned inactive (or the body gated) | XL.1c |
+| `disable iff (r)` | a guard at every cycle of the attempt: `(r \|\| body)` for an `assert` / `assume`, `(!r && body)` for a `cover`. Never the source of a pin: the run holds the declared resets (`--reset`) and infers none, and a disable that reads one shows its value (`true` / `false`) in the reported formula | XL.1c, mununu#1339 |
+| `default disable iff (r);` | the same, for every concurrent assertion of the declaring scope and of the generate blocks nested in it that has no `disable iff` of its own (IEEE 1800-2017 §16.15); a nested scope's own default replaces it, and it does not reach into an instantiated module | mununu#1281 |
 | constant bit-select `sig[k]` (packed vector, typedef or packed struct) | the 1-bit slice, bare in boolean position; `$rose` / `$fell` / `$stable` / `$changed` over a bit or a slice | 2026-10-15 |
 | `$isunknown(x)` | `false` — the model is 2-state; the property carries a **`two-state-fold`** note | 2026-10-15 |
 | `e throughout S` (`S` bounded) | `S` with `e` at every cycle of its match, gap cycles and the match end included | 2026-10-15 |
@@ -2632,9 +2637,37 @@ evaluator on every valuation of random expressions; the minted IR of real slang 
 into `assign r = E` while the assertion `r == E` is lowered by the compiler: every translated
 assertion must HOLD.
 
+**A `default disable iff` is read, a `disable iff` is never a pin, and a disable that is true
+for the whole run is said** (fixed 2026-12-15, mununu#1281 and mununu#1339). slang reports `default disable iff (c);` as a declaration of its
+scope, not inside the assertions it governs, and nothing read it: every assertion under one was
+checked with no disable at all, so the default and the inline form of one condition could give
+opposite verdicts. The two forms are now one property. A `disable iff (c)` whose condition is one
+1-bit signal used to be taken for a reset: the guard was dropped from the formula and the signal
+pinned, for the whole run, at the value that enables the property. For a signal that is no reset
+(`disable iff (flush_i)`) that removed every run on which it rises, and a HOLDS was a statement
+about fewer runs than the property asks about. A `disable iff` is now always a guard at every
+cycle, whatever its condition, and it selects no reset. The reset follows the practice of the
+established formal tools: **the user declares it** — `--reset rst_ni=low` (repeatable; API
+`resets: ["rst_ni=low"]`), the level being the one at which the reset is active — and the run
+starts from the state the declared resets leave and holds exactly those inactive. With no
+declaration **nothing is inferred**, as in those tools: no input is held, whatever it is called,
+so the reset is a free input like any other, and a register the design does not initialise starts
+at any value (the `free-start-values` note lists them and names `--reset`). A property can then
+be VIOLATED from a start state the design never has, or through a reset fired in mid-run; that
+is the answer for the design with no reset set up, and declaring the reset is the set-up. The
+older `--no-gate-reset` (API `gate_reset: false`) has nothing left to switch off: it is accepted
+with no effect, and refused together with `--reset`. When a
+disable is true at the held values (a wrong-polarity condition such as `disable iff (rst_ni)` on
+an active-low reset, alone or inside a compound) it is true at every cycle of the run: the
+property is never checked, and the report carries a **`disable-iff-never-enabled`** soundness
+caveat listing the conditions; a HOLDS there says nothing about the design. A `cover` under a disable is read as "some run reaches the body while
+not disabled" (`!c && body`); it was read as "reaches the disable or the body", reached wherever
+the disable was. A cover whose sequence has a cycle with nothing to guard (`a ##1 b ##2 c`)
+is refused under a disable: a hit disabled in the gap would count.
+
 **A kept `disable iff` voids the attempt at any of its cycles** (fixed 2026-10-15, mununu#705). A
-`disable iff (D)` reset gating does not drop (a compound condition, OpenTitan's `!rst_ni ||
-!req_chk_i`) was checked only at the attempt's first cycle, so an attempt disabled mid-way still
+`disable iff (D)` kept as a guard (then only a compound condition such as OpenTitan's `!rst_ni ||
+!req_chk_i`; since mununu#1339, every one) was checked only at the attempt's first cycle, so an attempt disabled mid-way still
 had to complete — a spurious VIOLATED. Each boolean block of the body is now guarded by `D` at the
 cycle it is evaluated: exact for `a |=> c`, never weaker than SVA for longer attempts.
 
@@ -2644,7 +2677,7 @@ nothing at its first cycle (`##1 req |-> …`) has no block there, so the per-bl
 SymbiYosys (abc pdr) proves. Such a body is now also guarded as a whole, `(D || …)`.
 
 **An assertion in a sub-instance reads that instance's signals** (fixed 2026-10-16, mununu#709).
-> Source of truth: [`scope_refs`](../crates/mununu-core/src/adapter/slang/translate.rs#L1264) — surface: (CLI+API)
+> Source of truth: [`scope_refs`](../crates/mununu-core/src/adapter/slang/translate.rs#L1293) — surface: (CLI+API)
 
 Before, it was checked against the TOP-level signal of the same name, or skipped when the top had
 none — a wrong-signal check that could report a false HOLDS (`e2e_a_sub_instance_assertion_reads_its_own_signals`
@@ -3022,7 +3055,7 @@ named-signal + structural-cone resolution, never a source line):
   Universal; flips any property that depends on the register progressing.
 - **`drop-reset:<reg>`** — remove a register's reset arm (rewrite its reset mux
   `ite(rst, RESET, d)` to the data branch `d`). Flips a reset-dependent property;
-  needs the reset **free** (`--no-gate-reset`) to have effect.
+  needs the reset **free** (no `--reset` for it) to have effect.
 - **`off-by-one:<reg>[@<const_nid>][:±1]`** — perturb by ±1 the constant a register
   is compared against (`cnt < 8` → `cnt < 9`); the classic boundary fault. The bound
   is found by walking the comparison cone in the register's fanout; when the register

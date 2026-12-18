@@ -2316,11 +2316,19 @@ struct SvVerifyAutoArgs {
     /// `smt-hyper-must` gives sound νμ verdicts on every property.
     #[arg(long, value_enum, default_value_t = MustEdgeInferenceArg::Auto)]
     must_edge_inference: MustEdgeInferenceArg,
-    /// Disable reset-gating: keep `disable iff (reset)` guards in the formulas
-    /// and leave the reset input free (by default the guard is dropped and the
-    /// reset is pinned inactive so the running design is verified).
-    #[arg(long = "no-gate-reset")]
+    /// Deprecated, no effect: a run holds only the resets it declares with
+    /// `--reset`, so there is nothing to switch off; the report says so
+    /// (`gate-reset-ignored`). An error together with `--reset`.
+    #[arg(long = "no-gate-reset", hide = true)]
     no_gate_reset: bool,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive; nothing else is
+    /// taken for a reset. With no `--reset` nothing is inferred: every input is free,
+    /// a reset among them, and a register the design does not initialise starts at
+    /// any value. Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
     /// Disable auto-injection of behavioral stubs for cut flop primitives
     /// (e.g. OpenTitan's `prim_sparse_fsm_flop`). By default a cut flop is
     /// stubbed so its register survives the lift; pass this to leave it cut.
@@ -2752,9 +2760,19 @@ struct SvMutateArgs {
     /// Verification engine for the baseline + mutant runs (as `sv verify-auto`).
     #[arg(long, value_enum, default_value_t = EngineArg::PortfolioSequential)]
     engine: EngineArg,
-    /// Disable reset-gating (keep the reset a free input). Default: reset-gated.
-    #[arg(long)]
+    /// Deprecated, no effect: a run holds only the resets it declares with
+    /// `--reset`, so there is nothing to switch off; the report says so
+    /// (`gate-reset-ignored`). An error together with `--reset`.
+    #[arg(long, hide = true)]
     no_gate_reset: bool,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive; nothing else is
+    /// taken for a reset. With no `--reset` nothing is inferred: every input is free,
+    /// a reset among them, and a register the design does not initialise starts at
+    /// any value. Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
     /// Must-edge inference — `smt-hyper-must` gives sound νμ verdicts (needed for a
     /// recoverability property to flip under `drop-reset`). Default `auto`
     /// (mununu#663): per-target must for Liveness/Mixed-class properties, may-only for the rest.
@@ -5038,7 +5056,11 @@ fn sv_verify_auto(args: SvVerifyAutoArgs) -> Result<(), String> {
         max_iterations: args.max_iterations,
         must_edge_inference,
         must_edge_auto,
-        gate_reset: !args.no_gate_reset,
+        resets: mununu_core::adapter::slang::verify_auto::parse_reset_declarations(
+            &args.reset,
+            args.no_gate_reset,
+        )?,
+        gate_reset_switch_given: args.no_gate_reset,
         auto_stub_flops: !args.no_auto_stub_flops,
         config_values,
         counter_bounds,
@@ -7923,7 +7945,11 @@ fn sv_mutate(args: SvMutateArgs) -> Result<(), String> {
     let opts = VerifyAutoOptions {
         must_edge_inference,
         must_edge_auto,
-        gate_reset: !args.no_gate_reset,
+        resets: mununu_core::adapter::slang::verify_auto::parse_reset_declarations(
+            &args.reset,
+            args.no_gate_reset,
+        )?,
+        gate_reset_switch_given: args.no_gate_reset,
         symbolic_engine: args.engine == EngineArg::Symbolic,
         exact_symbolic: args.engine == EngineArg::ExactSymbolic,
         portfolio: match args.engine {
