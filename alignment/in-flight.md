@@ -41,13 +41,14 @@ One line per item: what — branch — files — capability — state — ruling
 - GitHub Actions schedules (the nightly `e2e.yml`, `tracker-audit.yml`) run on their own and are not stopped by this list.
 - Reported by another session on this machine, not verified here: the `Review gate` workflow has failed at start-up on every pull-request event since 2026-12-13. A question for the maintainer; CI configuration is not changed by alignment work.
 
-## Wrong-result fixes under way (not frozen), as of 2026-12-16 evening
+## Wrong-result fixes under way (not frozen), as of 2026-12-18
 
 - `default disable iff` not read, and a `disable iff` taken for a reset and pinned — pull request #1337 merged on 2026-12-18 as `c5f294ef`, closing #1281 and #1339 (sweep on its last head `a3888779`: 140 passed, 0 failed, 0 CRASHED; cross-review from `box` at that head). The reset of a run is a declaration (`--reset`, `resets`, a project source's `options.resets`), with nothing inferred. Worktree `../.worktrees/mununu-1281` and its local branch removed.
 - Out-of-range dynamic select reads zero — merged 2026-12-16 as `86a94588` (pull request #1340, from `box`), on the maintainer's instruction in the `laptop` session, after the fifth review from `laptop` approved its head and every required check was green. #1326 is closed.
-- #1338 — as the `box` session reported, assigned to it by its user and implemented; to be rebased onto `main` after #1340 and opened as its own pull request. Not seen from here.
-- #1342 — no branch yet; from `laptop`, now that #1337 has merged.
-- #1344 — as the `box` session reported, assigned to it by its user; measurements under way, no fix chosen. The issue was widened on 2026-12-16 from the fourth review of #1340: one `$bwmux` whose select is not the placement's window is enough.
+- #1338 — pull request #1345 from `box`. `laptop` approved its merge head `f08ff8df` on 2026-12-18 (sweep there: 141 passed, 0 failed, 0 CRASHED). Its merge waits for the maintainer.
+- #1342 — pull request #1355 from `laptop`, head `d348ff0a`, opened 2026-12-18. Queued on `box` for the verify-repro, the image sweep and the cross-review. Worktree `../.worktrees/mununu-1342`.
+- #1344 — pull request #1348 from `box`, head `339a730e`, its full image sweep running on 2026-12-18. The issue was widened on 2026-12-16 from the fourth review of #1340: one `$bwmux` whose select is not the placement's window is enough.
+- #1350 — the maintainer's priority on 2026-12-18 ("fix and merge it"). Pull request #1352 from `laptop`, head `1417a922`, after two review rounds from `box`. verify-repro CONFIRMED at the first head; the image sweep and the third review are queued on `box`. Worktree `../.worktrees/mununu-1350`.
 
 ## Open issues
 
@@ -59,3 +60,11 @@ One line per item: what — branch — files — capability — state — ruling
 - #1339 — filed 2026-12-15 from the cross-review of #1337: a `disable iff` over one signal that is no reset is pinned for the whole run. Reproduced on the released 0.5.12. Closed 2026-12-18 by #1337.
 - #1342 — filed 2026-12-16 from the sibling sweep of #1337: `btor2 check-fsm`, the CDC lint, the recoverability verbs and the synthesis posture model still take the reset from the design's structure and have no way to declare one.
 - #1344 — filed 2026-12-16 from `box` after the third review of #1340, widened after the fourth: a write placement read by a `$bwmux` whose select is not the placement's own window is still zero-filled. As measured on `box`, the SystemVerilog front end does not produce it; hand-written netlist text does.
+
+Filed 2026-12-18 from `laptop`, carrying neither `soundness` nor `alignment-hold` (labels are the maintainer's call):
+
+- #1349 — the explicit lift still takes the reset from a signal's name; it is the open row of the `reset-declaration` class.
+- #1351 — the #570 dead-vector refusal depends on the fold order, so renaming the automata turns a refusal into an answer. Every answer is sound.
+- #1353 — `context eval --minimize` evaluates on a model with no label names, so a guarded box holds vacuously. This is a wrong verdict, measured on the CLI.
+- #1354 — a label internal in one member and controllable in two others is refused or accepted depending on the fold order.
+- #1350 — filed 2026-12-18 with `soundness`: a composition of three or more automata fired a label an intermediate product never reached.
