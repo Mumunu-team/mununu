@@ -425,12 +425,12 @@ fn counterexample_max_steps(config: &VerifyConfig) -> usize {
 ///   One result **per SVA assertion** (its slang name in `property`). These sources ALSO
 ///   compose normally — the cube is an additional per-assertion safety check.
 ///   **Requires slang** (a subprocess tool absent on bare hosts): when slang is missing
-///   `verify_auto` errors and the source is silently skipped, so this path is validated in
+///   `verify_auto` errors and the source is skipped with a log line, so this path is validated in
 ///   the `mununu-sva` image, never on the host.
 ///
 /// Best-effort and side-channel to property evaluation: an unreadable file, an absent
-/// tool, a lift failure, or a `bad`-less design is silently skipped, so the pass never
-/// aborts the run. Parameterised sources (`count >= 2`) are not expanded here.
+/// tool, a lift failure, or a `bad`-less design is skipped (a failed run is logged; the report
+/// does not say it, mununu#1343), so the pass never aborts the run. Parameterised sources (`count >= 2`) are not expanded here.
 fn run_safety_cube_pass(config: &VerifyConfig, base_dir: &Path) -> Vec<SafetyCubeResult> {
     let mut out = Vec::new();
     for src in &config.sources {
@@ -499,9 +499,28 @@ fn sv_safety_cube_results(
         additional_sources,
         ..Default::default()
     };
+    // mununu#1339 — the source declares its resets (`options.resets`); nothing is inferred.
+    // An unreadable declaration is a validation issue (`ConfigIssue::SourceResetsUnreadable`),
+    // refused on the CLI and over HTTP before this pass runs; the arm below is for a caller
+    // that skipped the validation.
+    let resets = match super::config::declared_resets(&src.options) {
+        Ok(resets) => resets,
+        Err(message) => {
+            tracing::warn!(source = %src.id, %message, "sv-yosys source: unreadable `resets`");
+            return Vec::new();
+        }
+    };
+    let opts = VerifyAutoOptions {
+        resets,
+        ..Default::default()
+    };
     // slang absent / lift failure / no SVA → Err or empty → skip.
-    let Ok(report) = verify_auto(&sources, &yopts, &VerifyAutoOptions::default()) else {
-        return Vec::new();
+    let report = match verify_auto(&sources, &yopts, &opts) {
+        Ok(report) => report,
+        Err(e) => {
+            tracing::warn!(source = %src.id, message = %e.message, "sv-yosys source: no verdicts");
+            return Vec::new();
+        }
     };
     report
         .properties
@@ -2426,7 +2445,7 @@ safety_cube = true
 id = "fsm"
 adapter = "sv-yosys"
 files = ["onehot_fsm.sv"]
-options = { top = "onehot_fsm" }
+options = { top = "onehot_fsm", resets = ["rst_ni=low"] }
 
 [composition]
 semantics = "asynchronous"

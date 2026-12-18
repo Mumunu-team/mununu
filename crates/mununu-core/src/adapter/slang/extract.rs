@@ -13,9 +13,7 @@
 
 use std::path::PathBuf;
 
-use crate::adapter::slang::translate::{
-    TranslateOptions, TranslationReport, translate_ast_json_with_source,
-};
+use crate::adapter::slang::translate::{TranslationReport, translate_ast_json_with_source};
 use crate::adapter::slang::{locate_slang, run_ast_json_with_source};
 use crate::adapter::{AdapterError, AdapterErrorKind};
 
@@ -29,28 +27,17 @@ use crate::adapter::{AdapterError, AdapterErrorKind};
 /// `UnsupportedConstruct` error — the feature degrades, it never panics), or
 /// slang emits no AST.
 pub fn extract_sva(sources: &[(String, String)]) -> Result<TranslationReport, AdapterError> {
-    extract_sva_with_options(sources, &TranslateOptions::default())
+    extract_sva_with_params(sources, &[])
 }
 
-/// Like [`extract_sva`] but honoring [`TranslateOptions`] — e.g. `gate_reset`
-/// to drop `disable iff` guards so the verify-auto consumer can pin the reset
-/// input inactive at the model level.
-pub fn extract_sva_with_options(
-    sources: &[(String, String)],
-    opts: &TranslateOptions,
-) -> Result<TranslationReport, AdapterError> {
-    extract_sva_with_params(sources, opts, &[])
-}
-
-/// Like [`extract_sva_with_options`] but elaborating the design under `--param` overrides
+/// Like [`extract_sva`] but elaborating the design under `--param` overrides
 /// (`NAME` or `MODULE.NAME`, value) — mununu#717. The verify-auto path must call this with the
 /// same overrides the lift applies, or the SVA describes the design at its parameter defaults.
 pub fn extract_sva_with_params(
     sources: &[(String, String)],
-    opts: &TranslateOptions,
     params: &[(String, String)],
 ) -> Result<TranslationReport, AdapterError> {
-    extract_sva_with_declarations(sources, opts, params).map(|(report, _)| report)
+    extract_sva_with_declarations(sources, params).map(|(report, _)| report)
 }
 
 /// Where the design's names and assertions live in the RTL ([`super::SourceIndex`]: declarations,
@@ -64,7 +51,6 @@ pub type Declarations = Result<super::SourceIndex, String>;
 /// failure: the verdicts do not depend on it, the legend says what it lacks.
 pub fn extract_sva_with_declarations(
     sources: &[(String, String)],
-    opts: &TranslateOptions,
     params: &[(String, String)],
 ) -> Result<(TranslationReport, Declarations), AdapterError> {
     if sources.is_empty() {
@@ -103,7 +89,7 @@ pub fn extract_sva_with_declarations(
     // mununu#722 — the preprocessed text rides along, so a hierarchical reference into a module
     // instantiated more than once can be read from the source it was written in.
     let (json, source) = run_ast_json_with_source(&bin, &files, &include_dirs, params)?;
-    let report = translate_ast_json_with_source(&json, Some(&source), opts)?;
+    let report = translate_ast_json_with_source(&json, Some(&source))?;
     let declarations =
         super::run_source_index(&bin, &files, &include_dirs, params).map_err(|e| e.message);
     Ok((report, declarations))

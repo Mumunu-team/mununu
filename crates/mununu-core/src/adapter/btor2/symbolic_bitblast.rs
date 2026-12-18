@@ -4379,8 +4379,8 @@ impl BddBitBlaster {
     ///
     /// The SV path is unaffected: `reset_init::inject_reset_init` injects an `init`
     /// line for EVERY state cell of a reset-gated design before the model is built
-    /// (all-or-nothing), so a lifted RTL design has no free-init state. Under
-    /// `--no-gate-reset` the design is *documented* to choose its own power-up, which
+    /// (all-or-nothing), so a lifted RTL design has no free-init state. With no
+    /// reset declared the design is *documented* to choose its own power-up, which
     /// is what this now models.
     ///
     /// `Holds` iff EVERY initial state satisfies the property.

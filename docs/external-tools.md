@@ -131,7 +131,7 @@ take backslashes as Windows gives them:
 Expand-Archive oss-cad-suite-windows-x64-*.zip -DestinationPath C:\oss-cad-suite
 $env:MUNUNU_YOSYS_PATH = "C:\oss-cad-suite\oss-cad-suite\bin\yosys.exe"
 $env:MUNUNU_SLANG_PATH = "C:\oss-cad-suite\oss-cad-suite\bin\slang.exe"
-.\mununu.exe sv verify-auto design.sv --source design_sva.sv --top design --json
+.\mununu.exe sv verify-auto design.sv --source design_sva.sv --top design --reset rst_ni=low --json
 ```
 
 What the Windows bundle does **not** carry: Verilator. The counterexample replay

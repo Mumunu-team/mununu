@@ -50,6 +50,7 @@ mod exact_bitcap_fallback_849 {
         };
         // The CLI's and the API's default engine: the sequential portfolio, exact first.
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             portfolio: Some(PortfolioMode::Sequential),
             ..Default::default()
         };

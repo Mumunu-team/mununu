@@ -43,8 +43,8 @@
 //! verify-auto engines — which each re-parse the text and read `init` lines —
 //! pick up the reset state with no per-engine change.
 //!
-//! Scope guard: only fires when reset-gating is on (`resets` non-empty — empty
-//! under `--no-gate-reset`, where the design chooses its own power-up, including
+//! Scope guard: only fires when a reset is held (`resets` non-empty — empty
+//! when the run declares none, where the design chooses its own power-up, including
 //! the undefined-encoding scenarios CWE-1245 detection relies on). Eligibility is
 //! then decided **per state cell** (mununu#578): a cell that already carries an
 //! `init` line is authoritative and untouched, an array-sorted cell is skipped (a

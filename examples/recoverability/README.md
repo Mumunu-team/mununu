@@ -37,12 +37,13 @@ claim.
 
 ## Run it
 
-The properties are verified out of reset (the standard formal reset discipline — pin the reset to
-its inactive value so recovery is proved via the design's own logic, not a reset escape):
+The properties are verified out of reset (the standard formal reset discipline — declare the reset,
+so the run starts from the state it leaves and holds it inactive, and recovery is proved via the
+design's own logic, not a reset escape):
 
 ```console
 $ mununu sv verify-auto examples/recoverability/compute_engine.sv \
-      --top compute_engine --pin rst_n=1
+      --top compute_engine --reset rst_n=low
 ```
 
 No `--engine` flag: the default is the **execution planner's portfolio**, which routes this small
@@ -97,7 +98,7 @@ Verified reset-pinned (recovery must be via the design's *own* logic, not the re
 
 ```console
 $ mununu sv verify-auto examples/recoverability/compute_engine_faulty.sv \
-      --top compute_engine_faulty --pin rst_n=1
+      --top compute_engine_faulty --reset rst_n=low
 ```
 
 ```
