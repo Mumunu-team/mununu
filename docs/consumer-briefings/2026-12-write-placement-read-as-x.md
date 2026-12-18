@@ -8,7 +8,7 @@
 
 - **Verdicts on SystemVerilog input do not change.** The one `$shiftx` the x reading of #1326 left as a zero-filling shift — a part-select write's placement that a `$bwmux` alone reads on `B` — is now read as `x` like every other. Under yosys-slang that `$bwmux`'s `S` is always the placement's own window, so the bits the fill chose never reached a register; the free cell the x reading makes of it is dead, and the unobservable-cell pass removes it. The lifted model is the same model, reached without a premise the lift could not check (#1344).
 - **Tallies change.** `x-not-observable` counts one more removed cell per part-select write (of the vector's width) on a yosys-slang lift; `x-read-as-free`, the count after the pass, is unchanged. The pass does one more proof per such write: measured at ≤136 ms each, 32 placements of 104 bits in 4.4 s for the whole pass.
-- **One behaviour change at the edge:** a part-select write into a vector wider than the pass's width cap (1,024 bits), or whose proof runs past the pass's budget, keeps its free cell — a free value of the vector's width in that register's cone, counted in `x-read-as-free`, the stop named in the `x-not-observable` tally. Before, that register's model was exact under the premise. An engine that refuses a free cell in an atom's cone then withholds with that reason.
+- **One behaviour change at the edge:** a part-select write whose placement the unobservable-cell pass does not prove dead keeps its free cell — a lift with more free cells than `MUNUNU_DEAD_CELL_CAP` (1,024 by default; csrng has 45, edn 6), a proof past `MUNUNU_DEAD_CELL_RLIMIT`, or a cone the check cannot encode — a free value of the vector's width in that register's cone, counted in `x-read-as-free`, the stop named in the `x-not-observable` tally. Before, that register's model was exact under the premise. An engine that refuses a free cell in an atom's cone then withholds with that reason.
 - **Hand RTLIL:** a `$bwmux` reading a placement on `B` with an `S` that is not the window — a free `S`, or a second `$bwmux` with its own `S` — now reads the bits past the end as `x` (one free cell, observed and kept), where before they were 0 with nothing said.
 - The lift's script changed, so every cached lift re-lifts once.
 
@@ -16,7 +16,7 @@
 
 | consumer | what changes for you | action |
 |---|---|---|
-| **rosf** | `x-not-observable` rises by one per part-select write on a yosys-slang lift; verdicts unchanged; a design with a part-select write into a vector wider than 1,024 bits may lose a verdict to a kept free cell | none unless a gate reads `x-not-observable`; then allow for the new count |
+| **rosf** | `x-not-observable` rises by one per part-select write on a yosys-slang lift; verdicts unchanged; a design whose placement the pass stops on (the `x-not-observable` note names the stop and the variable to raise) may lose a verdict to a kept free cell | none unless a gate reads `x-not-observable`; then allow for the new count |
 | **monono** | the same | the same |
 | **mununu-ui** | none | none |
 

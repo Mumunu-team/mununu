@@ -4467,9 +4467,11 @@ pub(crate) const X_STATE_PREFIX: &str = "mununu_x_";
 /// measured). The premise bought one proof per write, measured at ≤136 ms each — 32 placements
 /// of 104 bits on one design, all proven dead, 4,351 ms for the whole pass (2026-12-16,
 /// `mununu-sva`, `remove_unobservable` as shipped) — so it is gone. A placement the pass cannot
-/// prove dead (a vector past the pass's width cap, a proof past its rlimit) keeps its free
-/// cell, counted in `x-read-as-free`, the stop named in the `x-not-observable` tally: an
-/// over-approximation, said. A select that CANNOT run past its vector (`vec[idx*8 +: 8]` on 128
+/// prove dead (a lift with more free cells than `MUNUNU_DEAD_CELL_CAP`, 1,024 by default, a
+/// proof past its rlimit, a cone the check cannot encode) keeps its free cell, counted in
+/// `x-read-as-free`, the stop named in the `x-not-observable` note: an over-approximation,
+/// said (pinned on a lifted placement by
+/// `x1344_a_placement_the_pass_does_not_prove_dead_keeps_its_cell_and_the_note_names_the_stop`). A select that CANNOT run past its vector (`vec[idx*8 +: 8]` on 128
 /// bits with a 4-bit `idx`) gets the same cell — its index is a 32- or 33-bit signed value on
 /// both front ends, so no width test tells it apart — and the pass removes that cell too.
 /// `read_verilog` lowers the write with `$shift` cells and has nothing to read; a part-select
@@ -11254,6 +11256,63 @@ end
             "one module, one persisted model: {models:?}"
         );
         x_states(&std::fs::read_to_string(&models[0]).expect("the persisted model"))
+    }
+
+    /// mununu#1344 review — the one path this change newly relies on: a write placement the
+    /// unobservable-cell pass does NOT prove dead keeps its free cell, and the report says why.
+    /// With `MUNUNU_DEAD_CELL_CAP=0` the pass queries nothing, so the yosys-slang placement of a
+    /// part-select write — read by the `$bwmux` that feeds the register, so it needs a query —
+    /// stays free: one cell of the vector's width, counted where `x-read-as-free` counts, and
+    /// the `x-not-observable` note names the cap and its value. Without the override the same
+    /// lift removes it (the row of `x1326_a_dynamic_select_past_its_vector_reads_as_free_…`).
+    /// yosys gated → the tool-required tier.
+    #[test]
+    fn x1344_a_placement_the_pass_does_not_prove_dead_keeps_its_cell_and_the_note_names_the_stop() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        use crate::adapter::btor2::dead_free_cells::{CAP_ENV, X_NOT_OBSERVABLE, note};
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            frontend: SvFrontend::Slang,
+            ..Default::default()
+        };
+        let stopped = {
+            let _cap = crate::adapter::env_var::override_for_test(CAP_ENV, "0");
+            sv_to_btor2_with_blackboxes(X1326_WRITE_ONLY, &yopts)
+                .unwrap_or_else(|e| panic!("the lift: {}", e.message))
+        };
+        let tally = stopped
+            .dead_free_cells
+            .as_ref()
+            .expect("the pass ran and tallied");
+        assert_eq!(
+            (tally.removed, tally.stopped_by_cap),
+            (0, 1),
+            "the placement is queued and stopped by the cap, not removed: {tally:?}"
+        );
+        let states = x_states(&stopped.btor2);
+        assert_eq!(
+            states.iter().map(|(_, w)| *w).collect::<Vec<_>>(),
+            vec![104],
+            "the placement keeps one free cell of the vector's width:\n{}",
+            stopped.btor2
+        );
+        let n = note(tally).expect("a stop is said");
+        assert_eq!(n.kind, X_NOT_OBSERVABLE);
+        assert!(
+            n.detail.contains(CAP_ENV) && n.detail.contains("now 0)"),
+            "the note names the variable that stopped the check and its value: {}",
+            n.detail
+        );
+        let proved = sv_to_btor2_with_blackboxes(X1326_WRITE_ONLY, &yopts)
+            .unwrap_or_else(|e| panic!("the lift: {}", e.message));
+        assert!(
+            x_states(&proved.btor2).is_empty(),
+            "without the override the pass removes the placement:\n{}",
+            proved.btor2
+        );
     }
 
     /// mununu#1326 — the reproducer and the enumeration of the class: a read that can run past
