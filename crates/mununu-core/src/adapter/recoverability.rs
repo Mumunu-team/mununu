@@ -1380,10 +1380,11 @@ pub fn start_value_notes(
         notes.push(crate::adapter::slang::verify_auto::VerificationNote {
             kind: "no-reset-declared".to_string(),
             level: crate::adapter::slang::verify_auto::NoteLevel::ScopeCaveat,
-            summary: "No reset was declared, so none is held: every input is free.".to_string(),
+            summary: "No reset was declared, so none is held: every input not pinned is free."
+                .to_string(),
             detail: "Nothing is inferred from a signal's name or from the design's structure. A \
                      reset is an input like any other here, so a HOLDS may rest on the \
-                     environment pulsing it. Declare the reset with `--reset SIGNAL=low|high` on \
+                     environment pulsing it (a pin ties an input but writes no start state). Declare the reset with `--reset SIGNAL=low|high` on \
                      `btor2 verify-recoverability` or `sv verify-recoverability` (API `resets`), \
                      the level at which it is active."
                 .to_string(),

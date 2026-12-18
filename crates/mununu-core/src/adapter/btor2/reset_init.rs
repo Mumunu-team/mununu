@@ -329,16 +329,19 @@ pub(crate) fn primary_inputs_listed(btor2: &str) -> String {
 // the start state is the one it leaves; nothing else changes. With nothing declared the model is
 // unchanged: every input free, a reset among them, registers the design does not initialise at
 // any start value. What transfers then depends on the reader:
-// - `check-fsm` (encoding, liveness) and the CDC lint ask universal questions, so a clean answer
-//   (no illegal encoding, no bad gray step) transfers and a finding may rest on a reset the
+// - `check-fsm`'s encoding scan, the liveness inventory's `unreachable` and the CDC lint ask
+//   universal (or reachability) questions, so a clean answer (no illegal encoding, an encoding
+//   no path reaches, no bad gray step) transfers and a finding may rest on a reset the
 //   environment would not drive;
-// - recoverability (`AG EF`) is the reverse: a VIOLATED transfers, and a HOLDS may rest on the
-//   environment pulsing the reset (the `no-reset-declared` / free-start note says so);
+// - recoverability (`AG EF`) and the liveness inventory's `absorbing` and `returns_to_reset` are
+//   the reverse: a violation transfers, and a clean answer may rest on the environment pulsing
+//   the reset (recoverability's `no-reset-declared` note and the free-start note say so);
 // - the game (`btor2 game --assume-clock-reset`): a `realizable` transfers, and an
 //   `unrealizable` may be the environment holding the design in reset.
 // Pinned by `x1342_an_input_named_like_a_reset_is_free_on_every_reader_until_it_is_declared`
-// (api/handlers.rs: `btor2 check-fsm`, the recoverability verb, the game posture) and the CDC
-// lint's e2e gray-step test with and without the declaration (cdc_lint.rs).
+// (api/handlers.rs: `btor2 check-fsm`'s encoding scan, the recoverability verb, the game
+// posture) and the CDC lint's e2e gray-step test with and without the declaration
+// (cdc_lint.rs). The liveness inventory has no row there yet.
 pub fn hold_declared_resets(btor2: &str, declared: &[(String, u64)]) -> Result<String, String> {
     if declared.is_empty() {
         return Ok(btor2.to_string());
