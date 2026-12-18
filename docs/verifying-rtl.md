@@ -2337,8 +2337,9 @@ mununu **cannot apply** is a hard **error**, never a silent drop that would veri
 different question than the one asked: a non-decimal value (`rst_n=0x1` — decimal
 `u64` only) is rejected at parse; a `SIGNAL` that is not a primary input of the
 lifted model (misspelled, or a state/output/optimized-away name) is rejected against
-the model's real inputs. Every applied pin — including one that coincides with an
-auto-detected reset pin — is echoed in the `config-concretization` note.
+the model's real inputs. Every applied pin is echoed in the `config-concretization`
+note. A pin is a tie, not a reset declaration: it writes no start state (declare a
+reset with `--reset`, API `resets`).
 
 ### SVA `|=>` with input-derived antecedents: inputs in the state
 

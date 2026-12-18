@@ -1419,12 +1419,11 @@ fn btor2_verify_recoverability_handler_impl(
     let pins = sorted_pins(&request.pins)?;
     let resets = declared_resets(&request.resets)?;
     let (content, applied_pins) =
-        crate::adapter::recoverability::apply_pins(&request.content, &resets, &pins).map_err(
-            |message| ApiError::BadRequest {
+        crate::adapter::recoverability::apply_pins(&request.content, &resets, &pins, &config_specs)
+            .map_err(|message| ApiError::BadRequest {
                 message,
                 details: None,
-            },
-        )?;
+            })?;
     // `refine`/`config_values`/`discover_assumptions` (refined-verdicts): canonical verdict PLUS a
     // diagnostic-only refinement. Either way the attribution rides along: who decided, and the
     // exact engine's abstention when the cube ladder was what did.

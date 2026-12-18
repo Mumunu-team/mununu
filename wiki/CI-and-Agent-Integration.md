@@ -64,7 +64,7 @@ Every verb above needs a property or a target atom. **`btor2 check-fsm` needs ne
 mununu --quiet sv check-fsm rtl/fsm.sv --reset rst_ni=low   # --fail-on / --quiet / exit codes as above
 
 # Or on a BTOR2 you already have (or lifted with `sv emit-btor2-per-module`):
-mununu --quiet btor2 check-fsm fsm.btor2
+mununu --quiet btor2 check-fsm fsm.btor2 --reset rst_ni=low
 ```
 
 Why this and not recoverability? Because reset makes recoverability tautological — with reset free the environment can always assert it to get back to idle, so an FSM trap is invisible; with reset held, every intended reset-recoverable error looks like a trap. Illegal-encoding reachability asks a question reset cannot paper over and design intent cannot excuse: *can the next-state logic, for some input, corrupt the register past its enum?* It is a **safety** property, decided by the word-level reachability portfolio (no bit cap), so it scales past the exact engine. Output is JSON:
@@ -75,7 +75,7 @@ Why this and not recoverability? Because reset makes recoverability tautological
                    "outcome": "holds", "illegal_encoding_reachable": false } ] }
 ```
 
-A `holds` register provably stays within its encoding (validated on the real OpenTitan csrng: `state_q`'s 8 sparse encodings auto-derived, no illegal value reachable).
+A `holds` register provably stays within its encoding (validated on the real OpenTitan csrng with `--reset rst_ni=low`: `state_q`'s 8 sparse encodings auto-derived, no illegal value reachable; with no reset declared the registers start at any value, so the scan answers for every start).
 
 **`--liveness`: the liveness inventory.** With `--liveness` (API `liveness: true`), each scanned register also gets, from the state the declared reset leaves and with it held inactive: the legal encodings **no path reaches** (`unreachable` — decided by the reach portfolio, no bit cap; a dead enum value is a defect or a leftover), the reachable encodings it can **never leave** (`absorbing` — `AG(reg == v → EF reg ≠ v)` fails, decided by the exact engine), and whether it always gets back to its reset value (`returns_to_reset`, `AG EF`; asked only of a register with a start value — the declared reset's or an initializer's — and `skipped` otherwise). An absorbing state is often intended — a `LOCK` or a fatal `ERROR` only reset clears — so it is listed, not judged; `--terminal state_q=4` (API `terminal: ["state_q=4"]`) moves an intended one to `expected_terminal`. The inventory is report-only: the exit code stays the encoding scan's. Scope: single-register FSMs whose reset is declared (one-hot FSMs split across cells and coupled FSMs are not covered); a raw BTOR2 deadlock is not a question here, since the transition relation is total — "stuck" means absorbing.
 

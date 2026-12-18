@@ -1403,9 +1403,8 @@ struct Btor2VerifyRecoverabilityArgs {
     #[arg(long = "predicate", value_name = "[NAME:]REG == VALUE")]
     predicate: Vec<String>,
     /// Also emit a structured `refinement` alongside the verdict: a `vacuous` witness when the target
-    /// is never reachable (the `AG EF` is degenerate), an auto `config_partition` over the design's
-    /// detected reset when recovery depends on it (held-in-reset vs operational), and a best-effort
-    /// "why ⊥ / what would decide it" hint. Diagnostic-only — it never changes the canonical verdict.
+    /// is never reachable (the `AG EF` is degenerate) and a best-effort "why ⊥ / what would decide
+    /// it" hint. No partition axis is inferred: name one with `--partition`. Diagnostic-only — it never changes the canonical verdict.
     #[arg(long = "refine")]
     refine: bool,
     /// Assumption discovery (refined-verdicts capability B): when the property does NOT hold, search
@@ -1423,11 +1422,11 @@ struct Btor2VerifyRecoverabilityArgs {
     /// Best for a NARROW / few-value config (the cross-product is capped).
     #[arg(long = "partition", value_name = "NAME=v1,v2,...")]
     partition: Vec<String>,
-    /// Tie an input to a constant before deciding, typically the reset held inactive
-    /// (`--pin rst_n=1`): with the reset free, every state recovers by pulsing it and the verdict
-    /// is a reset-escape `holds`. Repeatable, `SIGNAL=VALUE` (decimal). The verdict and the exit
-    /// code are then for these values, listed under `pins`; a name that is no input is an error.
-    /// Mirrored on the API as `pins`.
+    /// Tie an input to a constant before deciding. Repeatable, `SIGNAL=VALUE` (decimal). The
+    /// verdict and the exit code are then for these values, listed under `pins`; a name that is
+    /// no input is an error. A pin writes no start state: hold a reset with `--reset`, which also
+    /// starts the run from the state it leaves (with the reset free, every state recovers by
+    /// pulsing it). Mirrored on the API as `pins`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
     #[command(flatten)]
@@ -2688,8 +2687,8 @@ struct SvVerifyRecoverabilityArgs {
     #[arg(long = "predicate", value_name = "[NAME:]REG == VALUE")]
     predicate: Vec<String>,
     /// Also emit a structured `refinement` alongside the verdict: a `vacuous` witness when the target
-    /// is never reachable, an auto `config_partition` over the design's detected reset when recovery
-    /// depends on it, and a best-effort "why ⊥ / what would decide it" hint. Diagnostic-only —
+    /// is never reachable and a best-effort "why ⊥ / what would decide it" hint. No partition axis
+    /// is inferred: name one with `--partition`. Diagnostic-only —
     /// never changes the canonical verdict.
     #[arg(long = "refine")]
     refine: bool,
@@ -2704,11 +2703,11 @@ struct SvVerifyRecoverabilityArgs {
     /// per config. Implies the refined output. Best for a narrow / few-value config (cross-product capped).
     #[arg(long = "partition", value_name = "NAME=v1,v2,...")]
     partition: Vec<String>,
-    /// Tie an input to a constant before deciding, typically the reset held inactive
-    /// (`--pin rst_n=1`): with the reset free, every state recovers by pulsing it and the verdict
-    /// is a reset-escape `holds`. Repeatable, `SIGNAL=VALUE` (decimal). The verdict and the exit
-    /// code are then for these values, listed under `pins`; a name that is no input is an error.
-    /// Mirrored on the API as `pins`.
+    /// Tie an input to a constant before deciding. Repeatable, `SIGNAL=VALUE` (decimal). The
+    /// verdict and the exit code are then for these values, listed under `pins`; a name that is
+    /// no input is an error. A pin writes no start state: hold a reset with `--reset`, which also
+    /// starts the run from the state it leaves (with the reset free, every state recovers by
+    /// pulsing it). Mirrored on the API as `pins`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
     #[command(flatten)]
@@ -4051,6 +4050,7 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         &content,
         &resets,
         &sorted_pins(&args.pin)?,
+        &config_specs,
     )?;
 
     let mut summary = serde_json::json!({

@@ -383,7 +383,7 @@ pub fn sv_verify_recoverability_explained(
     lift.lift_named(LiftReader::Recoverability)?.try_map_noting(
         |(lifted, names)| -> Result<_, String> {
             let (btor2, applied) =
-                crate::adapter::recoverability::apply_pins(&lifted, resets, pins)?;
+                crate::adapter::recoverability::apply_pins(&lifted, resets, pins, &[])?;
             let start = crate::adapter::recoverability::start_value_notes(&btor2, resets);
             let (verdict, mut attribution) =
                 crate::adapter::recoverability::verify_recoverability_explained(
@@ -448,7 +448,7 @@ pub fn sv_verify_recoverability_refined_explained(
     lift.lift_named(LiftReader::Recoverability)?.try_map_noting(
         |(lifted, names)| -> Result<_, String> {
             let (btor2, applied) =
-                crate::adapter::recoverability::apply_pins(&lifted, resets, pins)?;
+                crate::adapter::recoverability::apply_pins(&lifted, resets, pins, config_specs)?;
             let start = crate::adapter::recoverability::start_value_notes(&btor2, resets);
             let (verdict, refinement, mut attribution) =
                 crate::adapter::recoverability::verify_recoverability_refined_explained(

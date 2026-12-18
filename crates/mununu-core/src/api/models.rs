@@ -1389,14 +1389,14 @@ pub struct Btor2VerifyRecoverabilityRequest {
     #[serde(default)]
     pub predicates: Vec<String>,
     /// Also compute a structured [`crate::verdict::VerdictRefinement`] alongside the verdict — a
-    /// `vacuous` witness when the target is never reachable, an auto `config_partition` over the
-    /// design's detected reset when recovery depends on it, and a "why ⊥" hint. Diagnostic-only:
+    /// `vacuous` witness when the target is never reachable and a "why ⊥" hint. No partition axis
+    /// is inferred: name one in `partitions`. Diagnostic-only:
     /// it never changes the canonical verdict. (Mirrors the CLI `--refine`.)
     #[serde(default)]
     pub refine: bool,
-    /// Inputs tied to a constant before deciding, each `"SIGNAL=VALUE"` (mirrors the CLI `--pin`),
-    /// typically the reset held inactive: with the reset free, every state recovers by pulsing it.
-    /// A name that is no input of the model is an error.
+    /// Inputs tied to a constant before deciding, each `"SIGNAL=VALUE"` (mirrors the CLI `--pin`).
+    /// A name that is no input of the model is an error. A pin writes no start state: hold a reset
+    /// with `resets`, which also starts the run from the state it leaves.
     #[serde(default)]
     pub pins: Vec<String>,
     /// Config-partition (capability A): config inputs to split the verdict over, each
@@ -1816,9 +1816,9 @@ pub struct SvVerifyRecoverabilityRequest {
     /// Diagnostic-only — never changes the canonical verdict.
     #[serde(default)]
     pub refine: bool,
-    /// Inputs tied to a constant before deciding, each `"SIGNAL=VALUE"` (mirrors the CLI `--pin`),
-    /// typically the reset held inactive: with the reset free, every state recovers by pulsing it.
-    /// A name that is no input of the model is an error.
+    /// Inputs tied to a constant before deciding, each `"SIGNAL=VALUE"` (mirrors the CLI `--pin`).
+    /// A name that is no input of the model is an error. A pin writes no start state: hold a reset
+    /// with `resets`, which also starts the run from the state it leaves.
     #[serde(default)]
     pub pins: Vec<String>,
     /// Config-partition config inputs, each `"NAME=v1,v2,..."` (mirrors the CLI `--partition`).

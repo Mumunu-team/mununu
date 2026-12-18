@@ -153,7 +153,9 @@ impl LiftReader {
                 "An illegal encoding reported for one of these registers may be its own start \
                  value: nothing in the design keeps it from powering up there. In the liveness \
                  inventory, an encoding is reached when some start value reaches it, and the \
-                 return to the reset value is asked from every one of them."
+                 return to the reset value is asked only of a register with a start value (a \
+                 declared reset's or an initializer's): these registers have none, so it is \
+                 `skipped` for them."
             }
             LiftReader::Lint
             | LiftReader::MutationTargets

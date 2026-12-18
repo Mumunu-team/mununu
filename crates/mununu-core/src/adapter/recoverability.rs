@@ -1365,13 +1365,32 @@ pub fn start_value_notes(
     resets: &[(String, u64)],
 ) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
     use crate::adapter::lift_decisions::{LiftReader, free_start_note};
-    free_start_note(
+    let mut notes: Vec<_> = free_start_note(
         LiftReader::Recoverability,
         &crate::adapter::btor2::reset_init::free_start_registers(model),
         &crate::adapter::btor2::reset_init::held_reset_labels(resets),
     )
     .into_iter()
-    .collect()
+    .collect();
+    // mununu#1342 — with nothing declared nothing is inferred, and the reader is told so whether
+    // or not a register starts free: a HOLDS may rest on pulsing a reset the environment drives.
+    // The free-start note says it when a register starts free; this one says it otherwise.
+    if resets.is_empty() && notes.is_empty() {
+        notes.push(crate::adapter::slang::verify_auto::VerificationNote {
+            kind: "no-reset-declared".to_string(),
+            level: crate::adapter::slang::verify_auto::NoteLevel::ScopeCaveat,
+            summary: "No reset was declared, so none is held: every input is free.".to_string(),
+            detail: "Nothing is inferred from a signal's name or from the design's structure. A \
+                     reset is an input like any other here, so a HOLDS may rest on the \
+                     environment pulsing it. Declare the reset with `--reset SIGNAL=low|high` on \
+                     `btor2 verify-recoverability` or `sv verify-recoverability` (API `resets`), \
+                     the level at which it is active."
+                .to_string(),
+            items: Vec::new(),
+            property: None,
+        });
+    }
+    notes
 }
 
 /// The model `AG EF target` is decided on: the declared resets held (`--reset SIGNAL=low|high` /
@@ -1388,7 +1407,36 @@ pub fn apply_pins(
     btor2: &str,
     resets: &[(String, u64)],
     pins: &[(String, u64)],
+    partition: &[(String, Vec<u64>)],
 ) -> Result<(String, Vec<String>), String> {
+    // mununu#1342 — a `--partition` axis must be an input the decided model still has free: a
+    // declared reset is held and a pinned input tied before the partition runs, so partitioning
+    // over either would decide every cell on the same model under different labels.
+    for (name, _) in partition {
+        if resets.iter().any(|(r, _)| r == name) {
+            return Err(format!(
+                "`{name}` is declared a reset (`--reset`, API `resets`) and named in `--partition` \
+                 (API `partitions`): a declared reset is held inactive, so there is nothing to \
+                 partition over. To see the verdict under each value of `{name}`, drop its \
+                 `--reset` and keep the `--partition`"
+            ));
+        }
+        if pins.iter().any(|(p, _)| p == name) {
+            return Err(format!(
+                "`{name}` is pinned (`--pin`, API `pins`) and named in `--partition` (API \
+                 `partitions`): a pinned input is tied, so there is nothing to partition over. \
+                 Keep one of the two"
+            ));
+        }
+        let (_, probe) =
+            crate::adapter::btor2::pin::pin_inputs_to_constants(btor2, &[(name.clone(), 0)]);
+        if probe.is_empty() {
+            return Err(format!(
+                "--partition: no input of the model is named `{name}` (a partition axis must \
+                 name a primary input)"
+            ));
+        }
+    }
     let both: Vec<&str> = pins
         .iter()
         .map(|(name, _)| name.as_str())
@@ -5363,8 +5411,8 @@ mod tests {
             refinement.config_partition
         );
 
-        let (held, _) =
-            apply_pins(RESET_DEP, &[("rst_n".to_string(), 1)], &[]).expect("`rst_n` is an input");
+        let (held, _) = apply_pins(RESET_DEP, &[("rst_n".to_string(), 1)], &[], &[])
+            .expect("`rst_n` is an input");
         let (verdict, _) = verify_recoverability_refined(&held, "busy == 0", &[], &[], false);
         assert_eq!(
             verdict,
@@ -5701,7 +5749,7 @@ mod tests {
     /// free reset gave.
     #[test]
     fn x1342_a_declared_reset_gives_the_no_init_shape_its_start_and_discovery_its_model() {
-        let (held, applied) = apply_pins(CEF_LIKE_NO_INIT, &[("rst_n".to_string(), 1)], &[])
+        let (held, applied) = apply_pins(CEF_LIKE_NO_INIT, &[("rst_n".to_string(), 1)], &[], &[])
             .expect("`rst_n` is an input");
         assert!(
             applied.is_empty(),
@@ -6448,7 +6496,7 @@ mod tests {
     fn x1285_recoverability_names_the_registers_that_start_at_any_value() {
         let resets = [("rst_ni".to_string(), 1u64)];
         let (model, applied) =
-            apply_pins(ONE_UNRESET, &resets, &[]).expect("the reset is an input");
+            apply_pins(ONE_UNRESET, &resets, &[], &[]).expect("the reset is an input");
         assert!(applied.is_empty(), "{applied:?}");
         let notes = start_value_notes(&model, &resets);
         assert_eq!(notes.len(), 1, "{notes:#?}");
@@ -6461,7 +6509,7 @@ mod tests {
         );
         assert!(notes[0].detail.contains("VIOLATED"), "{}", notes[0].detail);
 
-        let (model, _) = apply_pins(ONE_UNRESET, &[], &[]).expect("nothing declared");
+        let (model, _) = apply_pins(ONE_UNRESET, &[], &[], &[]).expect("nothing declared");
         let notes = start_value_notes(&model, &[]);
         assert_eq!(notes.len(), 1, "{notes:#?}");
         assert_eq!(
@@ -6478,7 +6526,7 @@ mod tests {
         // mununu#1342 — a pin is a tie and nothing more, whatever the input: pinning the reset
         // writes no start state, and it is not named as a held reset.
         let pins = [("rst_ni".to_string(), 1u64)];
-        let (model, applied) = apply_pins(ONE_UNRESET, &[], &pins).expect("an input");
+        let (model, applied) = apply_pins(ONE_UNRESET, &[], &pins, &[]).expect("an input");
         assert_eq!(applied, vec!["rst_ni=1".to_string()]);
         let notes = start_value_notes(&model, &[]);
         assert_eq!(
@@ -6487,10 +6535,61 @@ mod tests {
             "a pinned reset seeds nothing"
         );
         // One signal declared and pinned is refused with what to keep.
-        let err = apply_pins(ONE_UNRESET, &resets, &pins).expect_err("declared and pinned");
+        let err = apply_pins(ONE_UNRESET, &resets, &pins, &[]).expect_err("declared and pinned");
         assert!(
             err.contains("`rst_ni`") && err.contains("keep the `--reset`"),
             "{err}"
         );
+    }
+
+    /// mununu#1342 — a `--partition` axis the decided model no longer has free is refused, not
+    /// silently decided on one model under different labels: a declared reset (held), a pinned
+    /// input (tied), and a name that is no input.
+    #[test]
+    fn x1342_a_partition_over_a_held_reset_a_pin_or_no_input_is_refused() {
+        let rst = vec![("rst_ni".to_string(), 1)];
+        let axis = |name: &str| vec![(name.to_string(), vec![0, 1])];
+        let err = apply_pins(ONE_UNRESET, &rst, &[], &axis("rst_ni")).expect_err("held reset");
+        assert!(
+            err.contains("declared a reset") && err.contains("drop its"),
+            "{err}"
+        );
+        let err = apply_pins(ONE_UNRESET, &[], &rst, &axis("rst_ni")).expect_err("pinned");
+        assert!(err.contains("is pinned"), "{err}");
+        let err = apply_pins(ONE_UNRESET, &[], &[], &axis("no_such")).expect_err("no input");
+        assert!(
+            err.contains("no input of the model is named `no_such`"),
+            "{err}"
+        );
+        apply_pins(ONE_UNRESET, &[], &[], &axis("rst_ni")).expect("a free input is an axis");
+    }
+
+    /// mununu#1342 — with no reset declared the report says that every input is free, whether or
+    /// not a register starts free; with one declared it does not.
+    #[test]
+    fn x1342_recoverability_says_no_reset_was_declared_and_nothing_was_inferred() {
+        // Every register initialised: no free-start note, so the no-reset note says it.
+        const INITIALISED: &str = "\
+1 sort bitvec 1
+2 input 1 rst_ni
+3 zero 1
+4 state 1 q
+5 init 1 4 3
+6 next 1 4 2
+";
+        let said = |model: &str, resets: &[(String, u64)]| -> usize {
+            start_value_notes(model, resets)
+                .iter()
+                .filter(|n| {
+                    n.kind == "no-reset-declared" || n.summary.contains("no reset was declared")
+                })
+                .count()
+        };
+        let declared = [("rst_ni".to_string(), 1)];
+        // Exactly one note says it, with or without a register that starts free.
+        assert_eq!(said(INITIALISED, &[]), 1);
+        assert_eq!(said(ONE_UNRESET, &[]), 1);
+        assert_eq!(said(INITIALISED, &declared), 0);
+        assert_eq!(said(ONE_UNRESET, &declared), 0);
     }
 }

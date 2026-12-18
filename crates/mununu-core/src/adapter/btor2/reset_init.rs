@@ -298,6 +298,12 @@ pub(crate) fn declared_reset_pins(
 /// register the design does not initialise starts at any value — as the established formal tools
 /// have it. A model that does not parse cannot be checked against the declaration and is an
 /// error rather than a run with the declaration dropped.
+// SOUNDNESS: exact for what is declared — the declared reset is tied to its inactive value and
+// the start state is the one it leaves, nothing else changes; with nothing declared the model is
+// unchanged, every input free (an over-approximation of any reset protocol the environment
+// follows: a HOLDS transfers, a VIOLATED may rest on a reset the environment would not drive).
+// Pinned by `x1342_an_input_named_like_a_reset_is_free_on_every_reader_until_it_is_declared`
+// (api/handlers.rs) on every reader.
 pub fn hold_declared_resets(btor2: &str, declared: &[(String, u64)]) -> Result<String, String> {
     if declared.is_empty() {
         return Ok(btor2.to_string());

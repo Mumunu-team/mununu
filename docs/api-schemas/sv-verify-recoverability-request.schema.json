@@ -111,7 +111,7 @@
     },
     "pins": {
       "default": [],
-      "description": "Inputs tied to a constant before deciding, each `\"SIGNAL=VALUE\"` (mirrors the CLI `--pin`), typically the reset held inactive: with the reset free, every state recovers by pulsing it. A name that is no input of the model is an error.",
+      "description": "Inputs tied to a constant before deciding, each `\"SIGNAL=VALUE\"` (mirrors the CLI `--pin`). A name that is no input of the model is an error. A pin writes no start state: hold a reset with `resets`, which also starts the run from the state it leaves.",
       "items": {
         "type": "string"
       },
