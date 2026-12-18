@@ -38,7 +38,11 @@ impl ControllabilityChecker {
 
         if !shared_controllable.is_empty() {
             return Err(CltsError::CompositionError(format!(
-                "controllable actions shared between automata: {}",
+                "controllable actions shared between automata: {}. A controllable action \
+                 belongs to the one automaton that decides it: keep it in that automaton's \
+                 `controllable {{ … }}` block and let the others take it as uncontrollable. \
+                 In a composition of three or more automata the two may not be neighbours in \
+                 the member list.",
                 shared_controllable.join(", ")
             )));
         }
@@ -55,7 +59,9 @@ impl ControllabilityChecker {
 
         if !shared_internal.is_empty() {
             return Err(CltsError::CompositionError(format!(
-                "internal actions shared between automata: {}",
+                "internal actions shared between automata: {}. An internal action belongs \
+                 to one automaton: rename one copy, or declare it in that automaton's \
+                 `internal {{ … }}` block only.",
                 shared_internal.join(", ")
             )));
         }
