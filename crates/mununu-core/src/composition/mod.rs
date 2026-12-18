@@ -880,7 +880,13 @@ pub fn compose_with_notes(
         // If either side has no initial states, return an empty CLTS — which still carries
         // the members' alphabet (mununu#1350), so a later fold synchronises on it.
         let mut empty = Clts::builder();
-        declare_member_alphabet(&mut empty, left, right, &BTreeSet::new())?;
+        declare_member_alphabet(
+            &mut empty,
+            left,
+            right,
+            &MemberLabelClasses::of(left, right),
+            &BTreeSet::new(),
+        )?;
         return Ok((empty.build()?, notes));
     }
 
@@ -1288,14 +1294,20 @@ pub fn compose_with_notes(
     for key in &pending_vec {
         on_edges.extend(key.labels.iter().cloned());
     }
+    let classes = MemberLabelClasses::of(left, right);
     for key in pending_vec {
         let label_id = {
             let labels = builder.labels();
             labels.intern(key.labels.iter().map(|s| s.as_str()))?
         };
-        // Set label controllability if the transition has uncontrollable labels
+        // mununu#1350 — one class join for a label on a step and a label on none: a step with
+        // an uncontrollable reading is uncontrollable; a step whose every label a member makes
+        // internal stays internal (before, it became controllable, and whether a later fold
+        // refused a shared internal action depended on whether this product reached it).
         if key.has_uncontrollable_labels {
             builder.set_label_controllability(label_id, LabelControllability::Uncontrollable);
+        } else if classes.all_internal(key.labels.iter()) {
+            builder.set_label_controllability(label_id, LabelControllability::Internal);
         }
         // R.1 — Use modality-aware transition builder. For
         // Sharp-everywhere KMTSes (every legacy adapter today), the
@@ -1304,9 +1316,48 @@ pub fn compose_with_notes(
         // through composition per §6.5's per-axis-conjunction merge.
         builder.transition_ids_with_modality(key.source, &[label_id], key.target, key.modality);
     }
-    declare_member_alphabet(&mut builder, left, right, &on_edges)?;
+    declare_member_alphabet(&mut builder, left, right, &classes, &on_edges)?;
 
     Ok((builder.build()?, notes))
+}
+
+/// The members' label classes by name, for the product's one class join (mununu#1350).
+struct MemberLabelClasses {
+    internal: HashSet<String>,
+    uncontrollable: HashSet<String>,
+}
+
+impl MemberLabelClasses {
+    fn of(
+        left: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+        right: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+    ) -> Self {
+        let mut internal = HashSet::new();
+        let mut uncontrollable = HashSet::new();
+        for member in [left, right] {
+            internal.extend(ControllabilityChecker::collect_label_names(
+                member,
+                member.internal_alphabet(),
+            ));
+            uncontrollable.extend(ControllabilityChecker::collect_label_names(
+                member,
+                member.uncontrollable_alphabet(),
+            ));
+        }
+        Self {
+            internal,
+            uncontrollable,
+        }
+    }
+
+    fn all_internal<'a>(&self, mut symbols: impl Iterator<Item = &'a String>) -> bool {
+        let mut any = false;
+        let all = symbols.all(|s| {
+            any = true;
+            self.internal.contains(s) && !self.uncontrollable.contains(s)
+        });
+        any && all
+    }
 }
 
 /// mununu#1350 — the product's alphabet is the UNION of its members' alphabets, not the labels
@@ -1318,27 +1369,25 @@ pub fn compose_with_notes(
 /// allows, and the verdict depended on the fold order.
 ///
 /// Each label not already on an edge (`on_edges`) is declared as a one-symbol label with the
-/// members' classification: internal if either member makes it internal, uncontrollable if
-/// either makes it uncontrollable (the reading `composed_has_uncontrollable_labels` gives a
-/// shared step), controllable otherwise.
+/// class a step on it would get: uncontrollable if either member makes it uncontrollable (the
+/// reading `composed_has_uncontrollable_labels` gives a shared step), internal if a member makes
+/// it internal, controllable otherwise — so a label's class never depends on whether the
+/// product reaches it.
+///
+/// SOUNDNESS: exact — the product's alphabet is the members' union, so a later member is blocked
+/// on every label a member holds, as in the n-ary composition; the cases (a label on an
+/// unreachable member state, behind a step the partner blocks, inside a blocked vector, the
+/// control, under each of the three semantics) are pinned by
+/// `x1350_a_label_no_intermediate_product_reaches_still_blocks_a_later_member` and
+/// `x1350_the_fold_order_does_not_move_a_label_under_any_semantics`; the classes by
+/// `x1350_the_product_carries_the_members_alphabet_with_its_classification`.
 fn declare_member_alphabet(
     builder: &mut crate::clts::CltsBuilder<DefaultStateIdx, DefaultLabelIdx>,
     left: &Clts<DefaultStateIdx, DefaultLabelIdx>,
     right: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+    classes: &MemberLabelClasses,
     on_edges: &BTreeSet<String>,
 ) -> CltsResult<()> {
-    let mut internal = HashSet::new();
-    let mut uncontrollable = HashSet::new();
-    for member in [left, right] {
-        internal.extend(ControllabilityChecker::collect_label_names(
-            member,
-            member.internal_alphabet(),
-        ));
-        uncontrollable.extend(ControllabilityChecker::collect_label_names(
-            member,
-            member.uncontrollable_alphabet(),
-        ));
-    }
     let union: BTreeSet<String> = collect_alphabet(left)
         .into_iter()
         .chain(collect_alphabet(right))
@@ -1346,10 +1395,10 @@ fn declare_member_alphabet(
     for symbol in union.difference(on_edges) {
         let label_id = builder.labels().intern(std::iter::once(symbol.as_str()))?;
         builder.declare_in_alphabet(label_id);
-        if internal.contains(symbol) {
-            builder.set_label_controllability(label_id, LabelControllability::Internal);
-        } else if uncontrollable.contains(symbol) {
+        if classes.uncontrollable.contains(symbol) {
             builder.set_label_controllability(label_id, LabelControllability::Uncontrollable);
+        } else if classes.internal.contains(symbol) {
+            builder.set_label_controllability(label_id, LabelControllability::Internal);
         }
     }
     Ok(())
@@ -1632,6 +1681,10 @@ mod tests {
         left_builder.set_label_controllability(env, LabelControllability::Uncontrollable);
         left_builder.set_label_controllability(hidden, LabelControllability::Internal);
         left_builder.transition_ids(s0, &[tick], s0);
+        // A reached internal label stays internal (before, a step on it made it controllable).
+        let step_i = left_builder.labels().intern(["step_i"])?;
+        left_builder.set_label_controllability(step_i, LabelControllability::Internal);
+        left_builder.transition_ids(s0, &[step_i], s0);
         // s1 is unreachable: `env`, `hidden` and `go` never fire in the product.
         left_builder.transition_ids(s1, &[env], s1);
         left_builder.transition_ids(s1, &[hidden], s1);
@@ -1651,10 +1704,11 @@ mod tests {
         let composed = compose(&left, &right, &options)?;
         let mut alphabet = composed.alphabet();
         alphabet.sort();
-        assert_eq!(alphabet, ["env", "go", "hidden", "other", "tick"]);
+        assert_eq!(alphabet, ["env", "go", "hidden", "other", "step_i", "tick"]);
         let names = |set| ControllabilityChecker::collect_label_names(&composed, set);
         assert!(names(composed.uncontrollable_alphabet()).contains("env"));
         assert!(names(composed.internal_alphabet()).contains("hidden"));
+        assert!(names(composed.internal_alphabet()).contains("step_i"));
         assert!(names(composed.controllable_alphabet()).contains("go"));
 
         // A side with no initial state: the product is empty, its alphabet is still the union.

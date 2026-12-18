@@ -767,22 +767,47 @@ where
     S: IdStorage,
     L: IdStorage,
 {
-    let alphabet: std::collections::HashSet<String> = clts.alphabet().into_iter().collect();
-    let mut warned: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for label in guard_labels_no_step_carries(formula, clts) {
+        tracing::warn!(
+            "[mununu#590] modality guard names label `{label}`, which no transition \
+             of the model carries: a `[labels = {{…}}]` over it is vacuously TRUE and \
+             a `<labels = {{…}}>` vacuously FALSE. A label set is any-of — check the \
+             spelling, or that the label is on a step the model can take (`--sanity` \
+             lists the labels that never fire)."
+        );
+    }
+}
+
+/// The guard labels of `formula` that no transition of `clts` carries, each once, in order.
+/// mununu#1350 — read from the steps, not the alphabet: a composed product's alphabet holds every
+/// member label, one it never takes included, and `[labels = {go}] false` over such a label is
+/// the vacuous case the warning is for.
+pub(crate) fn guard_labels_no_step_carries<S, L>(
+    formula: &Formula,
+    clts: &Clts<S, L>,
+) -> Vec<String>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    let on_steps: std::collections::HashSet<String> = clts
+        .states()
+        .flat_map(|s| clts.outgoing(s).iter())
+        .flat_map(|t| t.labels().iter())
+        .filter_map(|id| clts.label_payload(*id))
+        .flat_map(|payload| payload.iter().cloned())
+        .collect();
+    let mut missing: Vec<String> = Vec::new();
     for node in formula.nodes() {
         if let Node::Modal { guard, .. } = node {
             for label in &guard.labels {
-                if !alphabet.contains(label) && warned.insert(label.as_str()) {
-                    tracing::warn!(
-                        "[mununu#590] modality guard names label `{label}`, which no transition \
-                         of the model carries: a `[labels = {{…}}]` over it is vacuously TRUE and \
-                         a `<labels = {{…}}>` vacuously FALSE. A label set is any-of — check the \
-                         spelling, or that the label is in this automaton's alphabet."
-                    );
+                if !on_steps.contains(label) && !missing.contains(label) {
+                    missing.push(label.clone());
                 }
             }
         }
     }
+    missing
 }
 
 /// Evaluates `formula` using the supplied evaluation options and automaton name.

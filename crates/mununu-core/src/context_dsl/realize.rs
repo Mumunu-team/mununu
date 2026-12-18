@@ -4514,6 +4514,146 @@ context V {
         }
     }
 
+    /// mununu#1350, the semantics dimension: `compose_with_notes` folds under all three
+    /// composition semantics (the `sv-yosys` per-module composition folds synchronously), so
+    /// under each, whether `go` fires and whether it is in the product's alphabet must not move
+    /// with the fold order. `B` never reaches `go` in the first case under any semantics.
+    #[test]
+    fn x1350_the_fold_order_does_not_move_a_label_under_any_semantics() {
+        let cases: [(&str, &str, &str, Option<bool>); 3] = [
+            (
+                "B holds go only on a state B cannot reach",
+                "transition A0 -> A1 on label tick; transition A1 -> A0 on label tick; \
+                 transition A0 -> A0 on label x;",
+                "transition B1 -> B1 on label x; transition B1 -> B1 on label go;",
+                Some(false),
+            ),
+            (
+                "B reaches go on its own, but A blocks the step that leads there",
+                "transition A0 -> A0 on label tick; transition A1 -> A1 on label y;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+                Some(false),
+            ),
+            (
+                "control: A lets B reach go",
+                "transition A0 -> A1 on label y; transition A1 -> A1 on label tick;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+                None,
+            ),
+        ];
+        let namings: [[&str; 3]; 6] = [
+            ["Ka", "Kb", "Kc"],
+            ["Ka", "Kc", "Kb"],
+            ["Kb", "Ka", "Kc"],
+            ["Kb", "Kc", "Ka"],
+            ["Kc", "Ka", "Kb"],
+            ["Kc", "Kb", "Ka"],
+        ];
+        for semantics in ["synchronous", "asynchronous", "superset"] {
+            for (case, a_edges, b_edges, expected) in cases {
+                let mut seen: Option<bool> = None;
+                for [na, nb, nc] in namings {
+                    let src = format!(
+                        "context R {{ automata {{ \
+                         automaton {na} {{ controllable {{ }} \
+                           states {{ state A0 initial; state A1; }} transitions {{ {a_edges} }} }} \
+                         automaton {nb} {{ controllable {{ }} \
+                           states {{ state B0 initial; state B1; }} transitions {{ {b_edges} }} }} \
+                         automaton {nc} {{ controllable {{ }} \
+                           states {{ state C0 initial; }} \
+                           transitions {{ transition C0 -> C0 on label go; }} }} \
+                         }} composition {{ {semantics} P {{ members [{na}, {nb}, {nc}]; }} }} }}"
+                    );
+                    let realized = match realize(&parse(&src).expect("parses"), &[]) {
+                        Ok(realized) => realized,
+                        // The order-dependent mununu#570 refusal is mununu#1351; a refusal is
+                        // not a run that fires `go`. Measured 2026-12-18: synchronous and
+                        // superset refuse the first case and the control in the two namings
+                        // that fold A with C first (A ∥ C collapses `x` and `go` into one joint
+                        // step B cannot match; the shared set was `{x, go}` before this fix
+                        // too); asynchronous refuses none of these three.
+                        Err(e) if e.to_string().contains("mununu#570") => continue,
+                        Err(e) => panic!("{semantics} {case} A={na}: {e}"),
+                    };
+                    let p = realized.context.clts("P").expect("the product");
+                    let go_fires = p.states().any(|s| {
+                        p.outgoing(s).iter().any(|t| {
+                            t.labels()
+                                .iter()
+                                .filter_map(|id| p.label_payload(*id))
+                                .any(|l| l.iter().any(|sym| sym == "go"))
+                        })
+                    });
+                    assert!(
+                        p.alphabet().iter().any(|l| l == "go"),
+                        "{semantics}, {case}: `go` is in the alphabet (A={na} B={nb} C={nc})"
+                    );
+                    if let Some(want) = expected {
+                        assert_eq!(go_fires, want, "{semantics}, {case}: A={na} B={nb} C={nc}");
+                    }
+                    match seen {
+                        None => seen = Some(go_fires),
+                        Some(first) => assert_eq!(
+                            go_fires, first,
+                            "{semantics}, {case}: the fold order moved `go` (A={na} B={nb} C={nc})"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    /// mununu#1350, a reader of the alphabet: the mununu#590 vacuity warning reads the labels on
+    /// steps, so a member label the product holds but never takes is still named, on the issue's
+    /// model, where `[labels = {go}] false` is vacuously true.
+    #[test]
+    fn x1350_the_vacuity_warning_names_a_label_the_product_holds_but_never_takes() {
+        let src = r#"
+context R {
+    automata {
+        automaton A {
+            controllable { }
+            states { state A0 initial; state A1; }
+            transitions {
+                transition A0 -> A1 on label tick;
+                transition A1 -> A0 on label tick;
+                transition A0 -> A0 on label x;
+            }
+        }
+        automaton B {
+            controllable { }
+            states { state B0 initial; state B1; }
+            transitions {
+                transition B1 -> B1 on label x;
+                transition B1 -> B1 on label go;
+            }
+        }
+        automaton C {
+            controllable { }
+            states { state C0 initial; }
+            transitions { transition C0 -> C0 on label go; }
+        }
+    }
+    composition { asynchronous P { members [A, B, C]; } }
+}
+"#;
+        let realized = realize(&parse(src).expect("parses"), &[]).expect("realizes");
+        let p = realized.context.clts("P").expect("the product");
+        assert!(
+            p.alphabet().iter().any(|l| l == "go"),
+            "`go` is the product's"
+        );
+        let formula = crate::mu_calculus::parser::parse(
+            "nu X. (([labels = {go}] false) && [labels = {tick}] X)",
+        )
+        .expect("the formula parses");
+        assert_eq!(
+            crate::mu_calculus::evaluator::guard_labels_no_step_carries(&formula, p),
+            ["go"],
+            "`go` is on no step: the warning names it, `tick` is on one"
+        );
+    }
+
     #[test]
     fn realize_merges_sidecar_formulas() {
         let base = parse(
