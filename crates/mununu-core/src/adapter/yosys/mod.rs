@@ -4443,80 +4443,61 @@ pub(crate) const X_STATE_PREFIX: &str = "mununu_x_";
 /// The names are how the report counts them (`lift_decisions::x_constants`): they are in the
 /// BTOR2 itself, so a lift read from the cache says the same.
 ///
-/// mununu#1326 — a dynamic part-select that can run past its vector (`vec[idx*8 +: 8]` on a
-/// 104-bit `vec` with a 4-bit `idx`) is a `$shiftx` cell on both front ends (yosys-slang and
-/// `read_verilog`; a packed-ARRAY element read, `mem[idx]` on `logic [12:0][7:0] mem`, is a
-/// `$bmux` tree under yosys-slang, whose out-of-range leaves are `x` constants already). The
-/// language says the bits past the end are `x`; `write_btor` writes a `$shiftx` as a shift with
-/// ZERO fill, so until this pass every verb read them as 0 — one implementation among them with
-/// nothing said (the class of #1216 again, on a cell instead of a constant). The pass runs
-/// [`SHIFTX_X_TECHMAP`] on every `$shiftx` first: the cell becomes `(shift(A, B) & shift(ones,
-/// B)) | ({Y_WIDTH{1'bx}} & ~shift(ones, B))` — the exact per-bit range mask, the in-range bits
-/// as before, the out-of-range bits an `x` constant that `setundef -anyseq` then reads as one
-/// free cell per read, named like every other. One `$shiftx` is not a read: the one yosys-slang
-/// lowers a part-select WRITE with — the written word placed at `idx*8` in a vector-wide value
-/// (A_WIDTH < Y_WIDTH), whose out-of-range bits the `$bwmux` beside it masks with the same
-/// shifted window, so they are never observed; read as `x` it would have put a dead free cell
-/// of the vector's width into the cone of every such register. The techmap is run twice: first
-/// with `SHIFTX_WRITE_PLACEMENT` defined on `mununu_write_placement` (the `$shiftx` cells whose
-/// `Y` drives a `$bwmux`'s `B` and nothing else: a cell a second reader shares — another cell,
-/// a `$bwmux` reading it on `A` or `S`, an output port — is a read as well, since that reader
-/// sees the bits past the end; the readers are the `Y` nets' output cone one step, not followed
-/// into a `$bwmux`'s `B`. The select reads who reads `Y`, never `S`: the fill is exact only
-/// when the `$bwmux`'s `S` is the placement's own window, which is how yosys-slang lowers a
-/// part-select write — a zero-filling `$shift` of all-ones by the same amount for an `+:` or
-/// `-:` select and for a non-zero-based vector, a `$demux` of the index for a single bit
-/// (measured on the four write shapes, slang 12.1.0, 2026-12-16). A `$bwmux` on `B` whose `S`
-/// is not that window — alone with a free `S`, or a second `$bwmux` with its own `S` — stays a
-/// shift and reads the bits past the end as 0 where the language says `x`: hand RTLIL only,
-/// both pinned as they are by the yosys-level test: mununu#1344), where a WIDENING cell becomes
-/// a plain zero-filling `$shift` (exact under that premise: the bits outside the window never
-/// reach the register) and every other
-/// cell is left for the second run; then over every `$shiftx` left, with the `x` fill. So a
-/// read that happens to drive a `$bwmux` (a same-width or narrowing cell on its `B`) is read as
-/// `x` like any read, and a same-width placement (a vector of one word) costs one free cell
-/// nothing observes, which the unobservable-cell pass removes on every lift that writes a model (the
-/// flattened lift, each per-instance lift, the top shell of a composition). A select that
-/// CANNOT run past its vector (`vec[idx*8 +: 8]` on 128 bits with a 4-bit `idx`) gets the same
-/// cell — its index is a 32- or 33-bit signed value on both front ends, so no width test tells
-/// it apart — and the pass removes that cell too (exact, a proof over all states). `read_verilog`
-/// lowers the write with `$shift` cells and has nothing to leave; a part-select WIDER than its
-/// vector is refused by slang (`-Wrange-width-oob`) and read past the end as `x` by the oracle.
-/// Measured 2026-12-15 in `mununu-sva` (yosys 0.71+230): the aligned, misaligned (`vec[idx +:
-/// 4]` over 13 bits), signed-index and in-range shapes each give exactly one free cell before
-/// the pass on both front ends, a write with no dynamic read none and no `$shiftx` left, a
-/// same-width read wired to a `$bwmux`'s `B` (an RTLIL fixture) the same one cell as without the
-/// `$bwmux`, the packed-array read the one it had; a widening placement an output port shares
-/// (RTLIL) one cell, a second `$bwmux` reading it on `A`, on `S`, or on `A` and `B` one cell
-/// each, the same placement with the `$bwmux` alone and its `S` the window none (exact), alone
-/// with a free `S` none and a second `$bwmux` on `B` with its own `S` none (the open shape,
-/// mununu#1344) (2026-12-16); a single-bit `vec[idx]` one 1-bit cell on both front
-/// ends; a descending `vec[idx*8+7 -: 8]` and a non-zero-based `logic [111:8] vec` one cell on
-/// the oracle and two under yosys-slang, which pads the vector's missing low bits with an `x`
-/// constant in the read's operand (`{ vec, 7'x }` for the descending select, `{ vec, 8'x }` for
-/// the non-zero-based vector) that the pass then removes as unobservable;
-/// register counts unchanged; csrng's full lift
-/// gains one free cell (its one narrowing `$shiftx`, 448 → 32 bits), edn none.
+/// mununu#1326 / mununu#1344 — a dynamic part-select that can run past its vector (`vec[idx*8
+/// +: 8]` on a 104-bit `vec` with a 4-bit `idx`) is a `$shiftx` cell on both front ends
+/// (yosys-slang and `read_verilog`; a packed-ARRAY element read, `mem[idx]` on `logic
+/// [12:0][7:0] mem`, is a `$bmux` tree under yosys-slang, whose out-of-range leaves are `x`
+/// constants already). The language says the bits past the end are `x`; `write_btor` writes a
+/// `$shiftx` as a shift with ZERO fill, so until this pass every verb read them as 0 — one
+/// implementation among them with nothing said (the class of #1216 again, on a cell instead of
+/// a constant). The pass runs [`SHIFTX_X_TECHMAP`] on every `$shiftx`: the cell becomes
+/// `(shift(A, B) & shift(ones, B)) | ({Y_WIDTH{1'bx}} & ~shift(ones, B))` — the exact per-bit
+/// range mask, the in-range bits as before, the out-of-range bits an `x` constant that `setundef
+/// -anyseq` then reads as one free cell per cell, named like every other. Every `$shiftx` is
+/// read this way, the one yosys-slang lowers a part-select WRITE with included — the written
+/// word placed at `idx*8` in a vector-wide value (A_WIDTH < Y_WIDTH), whose out-of-range bits
+/// the `$bwmux` beside it masks with the shifted window: its free cell is dead, and the
+/// unobservable-cell pass removes it on every lift that writes a model (the flattened lift,
+/// each per-instance lift, the top shell of a composition), one proof over all states per
+/// cell. Until mununu#1344 the reading left such a placement as a plain zero-filling `$shift`
+/// when a `$bwmux`'s `B` alone read it — exact only under the premise that the `$bwmux`'s `S`
+/// is the placement's own window, which the select could not check: a `$bwmux` whose `S` is a
+/// free input, or a second `$bwmux` on `B` with its own `S`, read the bits past the end as 0
+/// with nothing said (hand RTLIL; yosys-slang gives `S` the window on every write shape
+/// measured). The premise bought one proof per write, measured at ≤136 ms each — 32 placements
+/// of 104 bits on one design, all proven dead, 4,351 ms for the whole pass (2026-12-16,
+/// `mununu-sva`, `remove_unobservable` as shipped) — so it is gone. A placement the pass cannot
+/// prove dead (a lift with more free cells than `MUNUNU_DEAD_CELL_CAP`, 1,024 by default, a
+/// proof past its rlimit, a cone the check cannot encode) keeps its free cell, counted in
+/// `x-read-as-free`, the stop named in the `x-not-observable` note: an over-approximation,
+/// said (pinned on a lifted placement by
+/// `x1344_a_placement_the_pass_does_not_prove_dead_keeps_its_cell_and_the_note_names_the_stop`). A select that CANNOT run past its vector (`vec[idx*8 +: 8]` on 128
+/// bits with a 4-bit `idx`) gets the same cell — its index is a 32- or 33-bit signed value on
+/// both front ends, so no width test tells it apart — and the pass removes that cell too.
+/// `read_verilog` lowers the write with `$shift` cells and has nothing to read; a part-select
+/// WIDER than its vector is refused by slang (`-Wrange-width-oob`) and read past the end as `x`
+/// by the oracle. Measured 2026-12-15/16 in `mununu-sva` (yosys 0.71+230, slang 12.1.0): the
+/// aligned, misaligned (`vec[idx +: 4]` over 13 bits), signed-index and in-range shapes each
+/// give exactly one free cell of the read's width on both front ends and, under yosys-slang,
+/// one more of the vector's width for the write placement, which the pass removes; a write with
+/// no dynamic read that one cell, removed; a same-width read wired to a `$bwmux`'s `B` (an
+/// RTLIL fixture) the same one cell as without the `$bwmux`; a widening placement, alone or
+/// shared with any reader, one cell at the yosys level; the packed-array read the one it had; a
+/// single-bit `vec[idx]` one 1-bit cell on both front ends (the write is a `$demux`); a
+/// descending `vec[idx*8+7 -: 8]` and a non-zero-based `logic [111:8] vec` one cell on the
+/// oracle and two more under yosys-slang — the placement, and the `x` constant slang pads the
+/// vector's missing low bits with (`{ vec, 7'x }` for the descending select, `{ vec, 8'x }` for
+/// the non-zero-based vector) — both removed as unobservable; register counts unchanged;
+/// csrng's full lift gains one free cell (its one narrowing `$shiftx`, 448 → 32 bits) and one
+/// dead placement cell the pass removes, edn none.
 ///
 /// SOUNDNESS: the same direction as the `x` reading — every run of every implementation is in
-/// the model (over-approximation) — for the cases of
+/// the model (over-approximation), no cell exact under a premise — for the cases of
 /// `x1326_a_dynamic_select_past_its_vector_reads_as_free_on_every_frontend` and of
-/// `x1326_the_x_reading_leaves_no_shiftx_and_reads_one_wired_to_a_bwmux_as_a_read`. The one
-/// cell left as a zero-filling shift is a widening placement nothing but a `$bwmux`'s `B`
-/// reads; its fill never reaches a register ONLY under the premise that the `$bwmux`'s `S` is
-/// the placement's own window, which the select does not check and yosys-slang establishes
-/// (the window is a `$shift` of all-ones by the placement's amount, or a `$demux` of its index;
-/// the four write shapes measured above). Outside the premise — a `$bwmux` on `B` whose `S` is
-/// not that window, alone or second — the bits past the end reach a register as 0 where the
-/// language says `x`, with no note: hand RTLIL only, pinned at that value by the yosys-level
-/// test's two rows, open as mununu#1344.
-const READ_X_AS_FREE: &str = "select -set mununu_wp t:$bwmux %ci1:+[B] %ci1:+$shiftx[Y] \
-     t:$shiftx %i; select -set mununu_wp_y @mununu_wp %co1:+[Y] @mununu_wp %d; select -set \
-     mununu_wp_fan @mununu_wp_y %co1:-$bwmux[B] @mununu_wp_y %d; select -set mununu_wp_port \
-     @mununu_wp_y o:* %i; select -set mununu_wp_shared @mununu_wp_fan %ci1 @mununu_wp_port %u \
-     %ci1:+$shiftx[Y] @mununu_wp %i; select -set mununu_write_placement @mununu_wp \
-     @mununu_wp_shared %d; techmap -map mununu_shiftx_x.v -D SHIFTX_WRITE_PLACEMENT \
-     @mununu_write_placement; techmap -map mununu_shiftx_x.v t:$shiftx; setattr -set \
+/// `x1326_the_x_reading_leaves_no_shiftx_and_reads_every_cell_as_a_read`; a dead placement
+/// cell leaves the model only by a proof (`remove_unobservable`), and a cell the proof does not
+/// reach stays, counted.
+const READ_X_AS_FREE: &str = "techmap -map mununu_shiftx_x.v t:$shiftx; setattr -set \
      mununu_free_before_x 1 t:$anyseq; setundef -anyseq; rename -enumerate -pattern mununu_x_% \
      t:$anyseq a:mununu_free_before_x %d";
 
@@ -4525,14 +4506,13 @@ const READ_X_AS_FREE: &str = "select -set mununu_wp t:$bwmux %ci1:+[B] %ci1:+$sh
 /// with the reading writes it ([`plan_lift`], the per-module lift).
 pub(crate) const STAGED_SHIFTX_TECHMAP: &str = "mununu_shiftx_x.v";
 
-/// mununu#1326 — the techmap of a `$shiftx` cell that [`READ_X_AS_FREE`] runs twice. With
-/// `SHIFTX_WRITE_PLACEMENT` defined (the first run, over the cells that drive a `$bwmux`'s `B`):
-/// a widening cell becomes a plain zero-filling `$shift`, any other is left (`_TECHMAP_FAIL_`).
-/// Without it (the second run, over every `$shiftx` left): the data as a zero-filling `$shift`,
-/// the range mask as the same shift of all ones, and an `x` constant on every bit the mask
-/// leaves out. A plain `techmap` of the cell gives one `x` per shift stage (415 free cells on
-/// the fixture); `+/shiftx2mux.v` is not shipped by the pinned yosys; a parameter stamped on the
-/// placement cells instead of the define is refused by yosys's internal-cell check.
+/// mununu#1326 — the techmap of a `$shiftx` cell that [`READ_X_AS_FREE`] runs once, over every
+/// `$shiftx`: the data as a zero-filling `$shift`, the range mask as the same shift of all ones,
+/// and an `x` constant on every bit the mask leaves out. A plain `techmap` of the cell gives one
+/// `x` per shift stage (415 free cells on the fixture); `+/shiftx2mux.v` is not shipped by the
+/// pinned yosys. Until mununu#1344 a first run with `SHIFTX_WRITE_PLACEMENT` defined turned a
+/// widening write placement into a plain `$shift` — exact under a premise the select could not
+/// check; the dead cell the x fill makes of it is the unobservable-cell pass's to remove.
 const SHIFTX_X_TECHMAP: &str = "(* techmap_celltype = \"$shiftx\" *)
 module _mununu_shiftx_x (A, B, Y);
   parameter A_SIGNED = 0;
@@ -4543,15 +4523,10 @@ module _mununu_shiftx_x (A, B, Y);
   input [A_WIDTH-1:0] A;
   input [B_WIDTH-1:0] B;
   output [Y_WIDTH-1:0] Y;
-`ifdef SHIFTX_WRITE_PLACEMENT
-  wire _TECHMAP_FAIL_ = !(Y_WIDTH > A_WIDTH);
-  \\$shift #(.A_SIGNED(0), .B_SIGNED(B_SIGNED), .A_WIDTH(A_WIDTH), .B_WIDTH(B_WIDTH), .Y_WIDTH(Y_WIDTH)) d (.A(A), .B(B), .Y(Y));
-`else
   wire [Y_WIDTH-1:0] data, mask;
   \\$shift #(.A_SIGNED(0), .B_SIGNED(B_SIGNED), .A_WIDTH(A_WIDTH), .B_WIDTH(B_WIDTH), .Y_WIDTH(Y_WIDTH)) d (.A(A), .B(B), .Y(data));
   \\$shift #(.A_SIGNED(0), .B_SIGNED(B_SIGNED), .A_WIDTH(A_WIDTH), .B_WIDTH(B_WIDTH), .Y_WIDTH(Y_WIDTH)) m (.A({A_WIDTH{1'b1}}), .B(B), .Y(mask));
   assign Y = (data & mask) | ({Y_WIDTH{1'bx}} & ~mask);
-`endif
 endmodule
 ";
 
@@ -11148,7 +11123,9 @@ end
         src: &'static str,
         /// Free cells left in the model after the unobservable-cell pass, per front end.
         free: [usize; 2],
-        /// Free cells the pass removed, per front end.
+        /// Free cells the pass removed, per front end. Under yosys-slang every widening
+        /// part-select write is one of them since mununu#1344 (its placement, read as `x`,
+        /// is dead); `read_verilog` lowers the write with `$shift` cells and has none.
         removed: [usize; 2],
         /// The widths of the free cells left, sorted, per front end.
         widths: [&'static [usize]; 2],
@@ -11173,35 +11150,35 @@ end
                 what: "an aligned part-select of a vector",
                 src: X1326_VECTOR,
                 free: [1, 1],
-                removed: [0, 0],
+                removed: [1, 0],
                 widths: [&[8], &[8]],
             },
             X1326Shape {
                 what: "a misaligned part-select",
                 src: X1326_MISALIGNED,
                 free: [1, 1],
-                removed: [0, 0],
+                removed: [1, 0],
                 widths: [&[4], &[4]],
             },
             X1326Shape {
                 what: "a part-select on a signed index",
                 src: X1326_SIGNED_INDEX,
                 free: [1, 1],
-                removed: [0, 0],
+                removed: [1, 0],
                 widths: [&[8], &[8]],
             },
             X1326Shape {
                 what: "a part-select write with no dynamic read",
                 src: X1326_WRITE_ONLY,
                 free: [0, 0],
-                removed: [0, 0],
+                removed: [1, 0],
                 widths: [&[], &[]],
             },
             X1326Shape {
                 what: "a dynamic select that cannot run past its vector",
                 src: X1326_IN_RANGE,
                 free: [0, 0],
-                removed: [1, 1],
+                removed: [2, 1],
                 widths: [&[], &[]],
             },
             X1326Shape {
@@ -11220,21 +11197,21 @@ end
             },
             // yosys-slang pads the vector's missing low bits with an `x` constant in the read's
             // operand (`{ vec, 7'x }` here, `{ vec, 8'x }` for the non-zero-based vector): one
-            // more free cell, which nothing can observe (the index
+            // more free cell beside the placement's, which nothing can observe (the index
             // never points below the base) and the pass removes; the oracle's sv2v normalises
             // the base and has none.
             X1326Shape {
                 what: "a descending part-select",
                 src: X1326_DESCENDING,
                 free: [1, 1],
-                removed: [1, 0],
+                removed: [2, 0],
                 widths: [&[8], &[8]],
             },
             X1326Shape {
                 what: "a part-select of a non-zero-based vector",
                 src: X1326_NONZERO_BASE,
                 free: [1, 1],
-                removed: [1, 0],
+                removed: [2, 0],
                 widths: [&[8], &[8]],
             },
         ]
@@ -11279,6 +11256,63 @@ end
             "one module, one persisted model: {models:?}"
         );
         x_states(&std::fs::read_to_string(&models[0]).expect("the persisted model"))
+    }
+
+    /// mununu#1344 review — the one path this change newly relies on: a write placement the
+    /// unobservable-cell pass does NOT prove dead keeps its free cell, and the report says why.
+    /// With `MUNUNU_DEAD_CELL_CAP=0` the pass queries nothing, so the yosys-slang placement of a
+    /// part-select write — read by the `$bwmux` that feeds the register, so it needs a query —
+    /// stays free: one cell of the vector's width, counted where `x-read-as-free` counts, and
+    /// the `x-not-observable` note names the cap and its value. Without the override the same
+    /// lift removes it (the row of `x1326_a_dynamic_select_past_its_vector_reads_as_free_…`).
+    /// yosys gated → the tool-required tier.
+    #[test]
+    fn x1344_a_placement_the_pass_does_not_prove_dead_keeps_its_cell_and_the_note_names_the_stop() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        use crate::adapter::btor2::dead_free_cells::{CAP_ENV, X_NOT_OBSERVABLE, note};
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            frontend: SvFrontend::Slang,
+            ..Default::default()
+        };
+        let stopped = {
+            let _cap = crate::adapter::env_var::override_for_test(CAP_ENV, "0");
+            sv_to_btor2_with_blackboxes(X1326_WRITE_ONLY, &yopts)
+                .unwrap_or_else(|e| panic!("the lift: {}", e.message))
+        };
+        let tally = stopped
+            .dead_free_cells
+            .as_ref()
+            .expect("the pass ran and tallied");
+        assert_eq!(
+            (tally.removed, tally.stopped_by_cap),
+            (0, 1),
+            "the placement is queued and stopped by the cap, not removed: {tally:?}"
+        );
+        let states = x_states(&stopped.btor2);
+        assert_eq!(
+            states.iter().map(|(_, w)| *w).collect::<Vec<_>>(),
+            vec![104],
+            "the placement keeps one free cell of the vector's width:\n{}",
+            stopped.btor2
+        );
+        let n = note(tally).expect("a stop is said");
+        assert_eq!(n.kind, X_NOT_OBSERVABLE);
+        assert!(
+            n.detail.contains(CAP_ENV) && n.detail.contains("now 0)"),
+            "the note names the variable that stopped the check and its value: {}",
+            n.detail
+        );
+        let proved = sv_to_btor2_with_blackboxes(X1326_WRITE_ONLY, &yopts)
+            .unwrap_or_else(|e| panic!("the lift: {}", e.message));
+        assert!(
+            x_states(&proved.btor2).is_empty(),
+            "without the override the pass removes the placement:\n{}",
+            proved.btor2
+        );
     }
 
     /// mununu#1326 — the reproducer and the enumeration of the class: a read that can run past
@@ -11653,18 +11687,16 @@ endmodule
         assert!(!out.contains("mununu#1338"), "no access is guarded:\n{out}");
     }
 
-    /// mununu#1326 — at the yosys level, after the reading: no `$shiftx` is left in any shape (a
-    /// widening write placement is a plain `$shift` now, every other cell is read), and a
-    /// same-width read whose `Y` drives a `$bwmux`'s `B` is read as `x` — one `$anyseq`, the same
-    /// as the control without the `$bwmux` — so the write-placement rule catches only what it
-    /// names. A widening placement a second reader shares — an output port, a second `$bwmux` on
-    /// `A` or `S`, its own `$bwmux` on `A` and `B` — is read as `x` too; the same placement with
-    /// the `$bwmux` alone and its `S` the window is the shift (exact), and so — open,
-    /// mununu#1344, the select never reads `S` — are the one whose lone `$bwmux` has a free `S`
-    /// and the one a second `$bwmux` reads on its own `B` with another `S`. yosys gated
+    /// mununu#1326 / mununu#1344 — at the yosys level, after the reading: no `$shiftx` is left
+    /// in any shape and every cell is read — one `$anyseq` each, a read and a write placement
+    /// alike, whoever reads the placement (`B` of a `$bwmux` whose `S` is the window, or a free
+    /// `S`, or a second `$bwmux` on `A`, on `S`, on `B` with its own `S`, an output port). The
+    /// two rows that were pinned at 0 as the open shapes of mununu#1344 read 1 now: the fix. The
+    /// dead placement cells are the unobservable-cell pass's, measured at the lift level by
+    /// `x1326_a_dynamic_select_past_its_vector_reads_as_free_on_every_frontend`. yosys gated
     /// (read_slang for the two SV shapes) → the tool-required tier.
     #[test]
-    fn x1326_the_x_reading_leaves_no_shiftx_and_reads_one_wired_to_a_bwmux_as_a_read() {
+    fn x1326_the_x_reading_leaves_no_shiftx_and_reads_every_cell_as_a_read() {
         if !yosys_available() {
             eprintln!("skipping: yosys not on PATH");
             return;
@@ -11673,12 +11705,12 @@ endmodule
         let plugin = slang_plugin_arg();
         let cases: [(&str, &str, &str, usize); 11] = [
             (
-                "a part-select write with no dynamic read",
+                "a part-select write with no dynamic read (the placement, dead)",
                 "work.sv",
                 X1326_WRITE_ONLY,
-                0,
+                1,
             ),
-            ("an aligned part-select read", "work.sv", X1326_VECTOR, 1),
+            ("an aligned part-select read", "work.sv", X1326_VECTOR, 2),
             (
                 "a same-width read wired to a $bwmux's B",
                 "work.il",
@@ -11693,18 +11725,18 @@ endmodule
                 1,
             ),
             (
-                "the same placement with the $bwmux alone, its S the window",
+                "the same placement with the $bwmux alone, its S the window (dead)",
                 "work.il",
                 X1326_PLACEMENT_ALONE_RTLIL,
-                0,
+                1,
             ),
-            // mununu#1344 — open: `S` is a free input, not the window, so the bits past the end
-            // reach `y` as 0. Pinned as it is; a change here is the fix landing, or a regression.
+            // mununu#1344 — `S` is a free input, not the window: the bits past the end are `x`
+            // on it now, where the placement rule left them 0.
             (
-                "the placement with its $bwmux alone and a free S (open, mununu#1344)",
+                "the placement with its $bwmux alone and a free S (mununu#1344)",
                 "work.il",
                 X1326_PLACEMENT_FREE_WINDOW_RTLIL,
-                0,
+                1,
             ),
             (
                 "the placement a second $bwmux reads on A",
@@ -11724,13 +11756,12 @@ endmodule
                 X1326_PLACEMENT_READ_ON_A_AND_B_RTLIL,
                 1,
             ),
-            // mununu#1344 — open: the second window is not the first's, and the bits past the end
-            // reach it as 0. Pinned as it is; a change here is the fix landing, or a regression.
+            // mununu#1344 — the second window is not the first's: `x` past the end on it now.
             (
-                "the placement a second $bwmux reads on B with its own S (open, mununu#1344)",
+                "the placement a second $bwmux reads on B with its own S (mununu#1344)",
                 "work.il",
                 X1326_PLACEMENT_SHARED_ON_B_RTLIL,
-                0,
+                1,
             ),
         ];
         for (what, file, src, anyseq) in cases {
@@ -11775,10 +11806,10 @@ endmodule
         }
     }
 
-    /// mununu#1326 — the x reading runs the techmap twice before `setundef -anyseq` makes free
-    /// cells of the `x` constants: over the write placements with the define, then over every
-    /// `$shiftx` left; it names the techmap by its staged name, and the flattened plan stages
-    /// that file beside the sources (never as one of them).
+    /// mununu#1326 / mununu#1344 — the x reading runs the techmap once, over every `$shiftx`,
+    /// before `setundef -anyseq` makes free cells of the `x` constants (no placement select, no
+    /// define: mununu#1344 retired them); it names the techmap by its staged name, and the
+    /// flattened plan stages that file beside the sources (never as one of them).
     #[test]
     fn x1326_the_x_reading_maps_shiftx_before_setundef_and_the_plan_stages_the_techmap() {
         let at = |needle: &str| {
@@ -11786,21 +11817,17 @@ endmodule
                 .find(needle)
                 .unwrap_or_else(|| panic!("`{needle}` is in the reading: {READ_X_AS_FREE}"))
         };
-        let placement = format!(
-            "techmap -map {STAGED_SHIFTX_TECHMAP} -D SHIFTX_WRITE_PLACEMENT @mununu_write_placement"
-        );
         let every = format!("techmap -map {STAGED_SHIFTX_TECHMAP} t:$shiftx");
         assert!(
-            at("select -set mununu_write_placement @mununu_wp @mununu_wp_shared %d")
-                < at(&placement)
-                && at(&placement) < at(&every)
-                && at(&every) < at("setundef -anyseq"),
+            at(&every) < at("setundef -anyseq")
+                && !READ_X_AS_FREE.contains("select -set")
+                && !READ_X_AS_FREE.contains("SHIFTX_WRITE_PLACEMENT"),
             "{READ_X_AS_FREE}"
         );
         assert!(
             SHIFTX_X_TECHMAP.contains("(* techmap_celltype = \"$shiftx\" *)")
-                && SHIFTX_X_TECHMAP.contains("`ifdef SHIFTX_WRITE_PLACEMENT")
-                && SHIFTX_X_TECHMAP.contains("wire _TECHMAP_FAIL_ = !(Y_WIDTH > A_WIDTH);")
+                && !SHIFTX_X_TECHMAP.contains("`ifdef")
+                && !SHIFTX_X_TECHMAP.contains("_TECHMAP_FAIL_")
                 && SHIFTX_X_TECHMAP.contains("{Y_WIDTH{1'bx}} & ~mask"),
             "{SHIFTX_X_TECHMAP}"
         );
@@ -11814,8 +11841,8 @@ endmodule
         assert_eq!(staged.1, SHIFTX_X_TECHMAP);
         assert_eq!(
             plan.script.matches(STAGED_SHIFTX_TECHMAP).count(),
-            2,
-            "the techmap is named twice, by the reading, not read as a source: {}",
+            1,
+            "the techmap is named once, by the reading, not read as a source: {}",
             plan.script
         );
         assert!(
