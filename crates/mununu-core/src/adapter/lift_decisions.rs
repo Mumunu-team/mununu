@@ -121,6 +121,15 @@ impl LiftReader {
         LiftReader::StateCells,
     ];
 
+    /// mununu#1342 — whether the verb of this reader takes a reset declaration (`--reset`, API
+    /// `resets`): the free-start note names it as the remedy only there.
+    pub(crate) fn declares_resets(self) -> bool {
+        matches!(
+            self,
+            LiftReader::FsmEncoding | LiftReader::FsmLiveness | LiftReader::Recoverability
+        )
+    }
+
     /// What this reader's result means when some registers start at any value
     /// ([`free_start_note`]). Unlike a free net, this is the design as written, so every result
     /// is one about the design; the sentence says how a start value can show in it. Exhaustive
@@ -144,7 +153,9 @@ impl LiftReader {
                 "An illegal encoding reported for one of these registers may be its own start \
                  value: nothing in the design keeps it from powering up there. In the liveness \
                  inventory, an encoding is reached when some start value reaches it, and the \
-                 return to the reset value is asked from every one of them."
+                 return to the reset value is asked only of a register with a start value (a \
+                 declared reset's or an initializer's): these registers have none, so it is \
+                 `skipped` for them."
             }
             LiftReader::Lint
             | LiftReader::MutationTargets
@@ -607,7 +618,7 @@ pub(crate) fn free_start_note(
         more => format!("{shown} and {more} more"),
     };
     let reset = if resets.is_empty() {
-        "no reset was held inactive".to_string()
+        "no reset was declared, so none was held inactive".to_string()
     } else {
         format!(
             "the reset held inactive ({}) does not give them a value",
@@ -622,10 +633,17 @@ pub(crate) fn free_start_note(
             free.len()
         ),
         detail: format!(
-            "Every value of these registers is a start state of the model: {listed}. {} To fix \
-             a register's start value, reset it in the RTL or give it a declaration initializer \
-             (`logic q = 1'b0;`).",
-            reader.on_a_free_start_value()
+            "Every value of these registers is a start state of the model: {listed}. {} {}",
+            reader.on_a_free_start_value(),
+            if reader.declares_resets() {
+                "To start them from the design's reset, declare it: `--reset SIGNAL=low|high` \
+                 (API `resets`), the level at which the reset is active; nothing is inferred. A \
+                 register no reset reaches keeps any start value: reset it in the RTL or give it \
+                 a declaration initializer (`logic q = 1'b0;`)."
+            } else {
+                "To fix a register's start value, reset it in the RTL or give it a declaration \
+                 initializer (`logic q = 1'b0;`)."
+            }
         ),
         items: free.iter().take(FREE_START_NAMES_LISTED).cloned().collect(),
         property: None,
@@ -1511,9 +1529,14 @@ mod tests {
                 "{reader:?}: {}",
                 note.detail
             );
+            // mununu#1342 — a verb that takes a reset declaration names it; any other names
+            // only the RTL change, never a flag it does not have.
             assert!(
-                note.detail.contains("declaration initializer") && !note.detail.contains("--"),
-                "{reader:?}: the remedy is an RTL change, no flag: {}",
+                note.detail.contains("declaration initializer")
+                    && note.detail.contains("`--reset SIGNAL=low|high`")
+                        == reader.declares_resets()
+                    && (reader.declares_resets() || !note.detail.contains("--")),
+                "{reader:?}: the remedy is one the verb's surface has: {}",
                 note.detail
             );
             assert!(

@@ -211,7 +211,9 @@ fn edn_mode_controllable_counterstrategy_is_environment_only() {
 
 /// The sound-posture transform removes the reset-hold ARTIFACT: the raw reset-adversarial game is
 /// (spuriously) unrealizable — the environment holds `rst=1` forever — but on `game_sound_posture_model`
-/// (reset pinned inactive + reset-init) the genuine functional game `st'=c` is realizable.
+/// with the reset declared (`--reset rst=high`: held inactive + reset-init) the genuine functional game
+/// `st'=c` is realizable. mununu#1342 — with none declared nothing is inferred: `rst` stays the
+/// environment's, and the game is the raw one.
 #[test]
 fn sound_posture_removes_the_reset_hold_artifact() {
     // Raw model: reset is adversarial → the environment blocks by holding reset → unrealizable.
@@ -221,11 +223,18 @@ fn sound_posture_removes_the_reset_hold_artifact() {
         "raw (reset-adversarial): the env holds reset ⇒ spuriously unrealizable"
     );
     // Sound posture: reset is a released posture (not adversarial) → the controller wins `st'=c`.
-    let sound_model = game_sound_posture_model(RESET_GAME);
+    let sound_model =
+        game_sound_posture_model(RESET_GAME, &[("rst".to_string(), 0)]).expect("`rst` is an input");
     let sound = exact_two_player_strategy(&sound_model, "st == 1", &["c"]).unwrap();
     assert!(
         matches!(sound, TwoPlayerStrategy::ControllerStrategy(_)),
         "sound posture (reset released): the controller forces st=1 ⇒ realizable"
+    );
+    let undeclared = game_sound_posture_model(RESET_GAME, &[]).expect("nothing declared");
+    let undeclared = exact_two_player_strategy(&undeclared, "st == 1", &["c"]).unwrap();
+    assert!(
+        matches!(undeclared, TwoPlayerStrategy::EnvironmentCounterstrategy(_)),
+        "no reset declared: `rst` stays the environment's ⇒ the raw game"
     );
 }
 
