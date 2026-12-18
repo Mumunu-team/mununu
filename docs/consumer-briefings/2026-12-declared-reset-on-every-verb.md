@@ -51,8 +51,8 @@
 - **Fixes:** #1342 (filed 2026-12-16 from the sibling sweep of #1337; the maintainer ruled the same rule applies: a declared reset on each verb, nothing inferred).
 - **Class:** `reset-declaration` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1342_an_input_named_like_a_reset_is_free_on_every_reader_until_it_is_declared` (`check-fsm`, recoverability with a pin and with a declaration, the game posture), `x1342_bare_refine_infers_no_reset_axis_and_a_declared_reset_gives_the_operational_verdict`, `x1342_a_declared_reset_gives_the_no_init_shape_its_start_and_discovery_its_model`, `x1285_recoverability_names_the_registers_that_start_at_any_value`, `x1285_the_fsm_scans_name_the_registers_that_start_at_any_value`, `x1285_every_reader_says_what_a_free_start_value_means`, `sound_posture_removes_the_reset_hold_artifact`, and in the `mununu-sva` image `e2e_cdc_lint_decides_the_gray_step_of_a_bus` and `e2e_633_check_fsm_scans_the_state_register_and_sets_the_counters_aside`.
-- **Measured:** <measurements>
-- **Image-sweep:** <sweep>
+- **Measured:** OpenTitan `csrng` (558921ccc), `sv check-fsm csrng_main_sm.sv --top csrng_main_sm`, on the box in `mununu-sva` with the CLI built from head f23ae60d, 2026-12-18. With `--reset rst_ni=low`: `state_q`'s 8 legal encodings (3, 14, 16, 29, 36, 41, 55, 58), `holds`, no illegal encoding reachable, no notes. With no reset declared: the same 8 encodings, `violated` (exit 2), an illegal encoding reachable because `state_q` may start at any value, and one `free-start-values` note naming `--reset SIGNAL=low|high`.
+- **Image-sweep:** 140 passed, 0 failed, 0 CRASHED — head f23ae60d, which contains main 19f3ffce (box, `mununu-sva`, 2026-12-18T20:16–22:00Z). The recorded verdicts that move are this PR's own test edits.
 
 ## Not covered here
 
