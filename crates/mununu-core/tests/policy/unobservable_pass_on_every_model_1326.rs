@@ -1,5 +1,7 @@
-//! mununu#1326 — the unobservable-cell pass (mununu#1315) removes the free cells of a lift that
-//! nothing can observe before any reader sees the model. It ran on the flattened lift alone
+//! mununu#1326, mununu#1338 — the model passes of the lift: the memory range pass (an access
+//! past the end of an unpacked array is a dropped write or a free read, mununu#1338) and the
+//! unobservable-cell pass (mununu#1315), which removes the free cells of a lift that nothing
+//! can observe, run before any reader sees the model. The unobservable-cell pass ran on the flattened lift alone
 //! (mununu#1328 made every verb share that one); the per-instance lift and the top shell of the
 //! composition (mununu#1249) read their models back without it, and a model bit-blasted into the
 //! explicit reader carried each dead cell as 2^width more input combinations against its cap.
@@ -27,15 +29,17 @@ const LIFT_DIR: &[&str] = &["crates", "mununu-core", "src", "adapter", "yosys"];
 /// The file of the lift that builds and runs the scripts and reads the models back.
 const LIFT_FILE: &str = "mod.rs";
 
-/// The two entry points of the pass in the lift: the one over the flattened lift's artifacts,
-/// and the one over a BTOR2 text (the per-instance models, the top shell).
-const PASS_ENTRIES: &[&str] = &[
-    "unobservable_cells_removed",
-    "unobservable_cells_removed_from",
-];
+/// The two entry points of the model passes in the lift: the one over the flattened lift's
+/// artifacts, and the one over a BTOR2 text (the per-instance models, the top shell). Both run
+/// the memory range pass (mununu#1338) and then the unobservable-cell pass.
+const PASS_ENTRIES: &[&str] = &["lift_model_passes", "lift_model_passes_from"];
 
-/// The implementation the entry points call.
-const PASS_IMPL: &str = "remove_unobservable";
+/// The implementations the entry points call, each from exactly one function of the lift:
+/// `(implementation, the function that calls it)`.
+const PASS_IMPLS: &[(&str, &str)] = &[
+    ("remove_unobservable", "unobservable_cells_removed_from"),
+    ("guard_accesses_past_the_end", "lift_model_passes_from"),
+];
 
 /// The call that hands a BTOR2 text to the reader.
 const READS_A_MODEL: &str = "Btor2Adapter::translate(";
@@ -54,8 +58,7 @@ enum Pass {
 /// The function every flattened-lift reader goes through — it neither reads a model nor builds
 /// one (it returns the artifacts a cache hit or a fresh run built), and it is where the flattened
 /// lift's pass runs, on both.
-const FLATTENED_PASS_SITE: (&str, &str) =
-    ("run_sv_flatten_btor2_with", "unobservable_cells_removed");
+const FLATTENED_PASS_SITE: (&str, &str) = ("run_sv_flatten_btor2_with", "lift_model_passes");
 
 /// `(a function that reads a model back or builds a model value, how its model went through the
 /// pass)`.
@@ -69,10 +72,7 @@ const MODEL_READERS: &[(&str, Pass)] = &[
         ),
     ),
     // The top shell of the composition (mununu#1249): the top's own model, read once.
-    (
-        "lift_top_shell",
-        Pass::Runs("unobservable_cells_removed_from"),
-    ),
+    ("lift_top_shell", Pass::Runs("lift_model_passes_from")),
     // A fresh flattened lift's artifacts, built after yosys ran.
     (
         "run_sv_flatten_btor2_concrete",
@@ -89,7 +89,7 @@ const MODEL_READERS: &[(&str, Pass)] = &[
     // Each per-instance model (mununu#1248), passed before it is persisted or read.
     (
         "translate_sv_per_module_impl",
-        Pass::Runs("unobservable_cells_removed_from"),
+        Pass::Runs("lift_model_passes_from"),
     ),
 ];
 
@@ -182,11 +182,21 @@ fn the_pass_has_two_entry_points_and_no_other_caller_of_its_implementation() {
     let root = repo_root();
     let code = lift_code(&root);
 
-    assert_eq!(
-        fns_where(&code, |body| calls(body, PASS_IMPL) > 0),
-        sorted(["unobservable_cells_removed_from"]),
-        "`{PASS_IMPL}` is called from a function of the lift other than the entry point over a \
-         BTOR2 text: route it through `unobservable_cells_removed_from`, which traces the tally"
+    for (implementation, caller) in PASS_IMPLS {
+        assert_eq!(
+            fns_where(&code, |body| calls(body, implementation) > 0),
+            sorted([*caller]),
+            "`{implementation}` is called from a function of the lift other than `{caller}`: \
+             route it through `{caller}`, which traces the tally"
+        );
+    }
+    assert!(
+        calls(
+            &body_of(&code, "lift_model_passes_from"),
+            "unobservable_cells_removed_from"
+        ) > 0,
+        "`lift_model_passes_from` no longer runs the unobservable-cell pass after the memory \
+         range pass: the free cell a guarded read makes stays in a model nothing observes it in"
     );
     assert_eq!(
         fns_where(&code, |body| PASS_ENTRIES
@@ -197,7 +207,7 @@ fn the_pass_has_two_entry_points_and_no_other_caller_of_its_implementation() {
                 .iter()
                 .filter(|(_, p)| matches!(p, Pass::Runs(_)))
                 .map(|(name, _)| *name)
-                .chain([FLATTENED_PASS_SITE.0, "unobservable_cells_removed"]),
+                .chain([FLATTENED_PASS_SITE.0, "lift_model_passes"]),
         ),
         "the functions that call a pass entry point are not the listed readers plus the flattened \
          lift's pass site (and the artifacts entry point, which calls the text one): a lift runs \

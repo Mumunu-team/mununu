@@ -1971,6 +1971,18 @@ the top module's own component of a composition alike; the `x-not-observable` ta
 the flattened lift and traced, not reported, on the other two (the per-module verbs return models
 and nothing about the lift, #1181).
 
+**An unpacked array's access past its end is not storage** (mununu#1338). `logic [7:0] mem [0:12]`
+written and read on a 4-bit `idx` is one BTOR2 array over the index's full width, sixteen slots
+for thirteen words; up to and including 0.5.12 the three slots past the end were ordinary storage,
+so a value written at index 13 was read back, where the language ignores the write and reads `x`.
+Every lift now reads the memories' shapes (`SIZE`, `OFFSET`, the index's width) beside the model
+and, for an array its index can leave, makes each read `in_range ? read : free` — the free value
+counted by `x-read-as-free` like any other — and drops each write past the end. The range is
+tested on the address the design computes, so an `int` index at 13 is past the end and 16 is not
+slot 0 again. An array its index cannot leave is untouched. The `memory-past-the-end` note (Info)
+says how many memories were guarded, how many reads are free and how many writes dropped; the
+tally is `diagnostics.memory_range` on the API.
+
 **What changed in 0.5.12.** Every lift read an `x` as 0 and no report said so: a property that
 fails for another value came back `HOLDS`. `sv cegar` and `sv emit-btor2-per-module` had
 `--setundef-anyseq` / `--setundef-anyconst` (API `setundef_anyseq`, `setundef_anyconst` on

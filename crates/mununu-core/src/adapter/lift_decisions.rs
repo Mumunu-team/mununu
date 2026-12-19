@@ -24,6 +24,7 @@
 //! test `x1189_every_reader_reports_every_lift_decision` enumerates decision × reader.
 
 use crate::adapter::btor2::dead_free_cells::{self, DeadFreeCells};
+use crate::adapter::btor2::memory_range::{self, MemoryRangeGuards};
 use crate::adapter::slang::verify_auto::{
     AutoVerifyReport, CLOCK_ROOT_NOTE_KINDS, NoteLevel, VerificationNote, clock_notes_of_report,
     lift_clock_notes,
@@ -61,10 +62,11 @@ pub(crate) const FREE_START_NAMES_LISTED: usize = 32;
 
 /// The kinds of the lift's decisions, in the order a report lists them.
 #[cfg(test)]
-pub(crate) const LIFT_DECISION_KINDS: [&str; 7] = [
+pub(crate) const LIFT_DECISION_KINDS: [&str; 8] = [
     LIFT_RETRY,
     X_READ_AS_FREE,
     dead_free_cells::X_NOT_OBSERVABLE,
+    memory_range::MEMORY_PAST_THE_END,
     PARAMETER_OVERRIDE,
     CONTROL_SLICE,
     FLOP_STUB,
@@ -391,9 +393,11 @@ pub(crate) struct LiftDecisions<'a> {
     /// The `x` constants of the design, read as free at every step.
     pub x: Option<XConstants>,
     /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells. Every lift
-    /// runs it (`yosys::unobservable_cells_removed`, mununu#1328), so every reader's [`Self::x`]
+    /// runs it (`yosys::lift_model_passes`, mununu#1328), so every reader's [`Self::x`]
     /// counts the cells that stayed and this says why there are fewer than the design writes.
     pub dead_free_cells: Option<&'a DeadFreeCells>,
+    /// mununu#1338 — what the memory range pass did to the lift's unpacked arrays.
+    pub memory_range: Option<&'a MemoryRangeGuards>,
 }
 
 impl<'a> LiftDecisions<'a> {
@@ -412,6 +416,7 @@ impl<'a> LiftDecisions<'a> {
             // the tally says what was removed (mununu#1328).
             x: x_constants(&lifted.btor2),
             dead_free_cells: lifted.dead_free_cells.as_ref(),
+            memory_range: lifted.memory_range.as_ref(),
         }
     }
 
@@ -427,6 +432,7 @@ impl<'a> LiftDecisions<'a> {
             stubs: &report.diagnostics.auto_provided_stubs,
             x: report.diagnostics.x_constants.clone(),
             dead_free_cells: report.diagnostics.dead_free_cells.as_ref(),
+            memory_range: report.diagnostics.memory_range.as_ref(),
         }
     }
 }
@@ -797,6 +803,9 @@ pub(crate) fn lift_decision_notes(
     // mununu#1315 — why the count above is smaller than the `x`s the design writes, and what
     // to set when a cell stayed undecided. The pass's fact, so one wording for every reader.
     notes.extend(decisions.dead_free_cells.and_then(dead_free_cells::note));
+    // mununu#1338 — the unpacked arrays whose accesses past the end are a free read or a
+    // dropped write in the model. The pass's fact, so one wording for every reader.
+    notes.extend(decisions.memory_range.and_then(memory_range::note));
     if !decisions.params.is_empty() {
         notes.push(parameter_override_note(decisions.params));
     }
@@ -905,6 +914,14 @@ pub(crate) fn cdc_lint_lift_lines(decisions: &LiftDecisions<'_>) -> Vec<String> 
             line.summary
         ));
     }
+    if let Some(line) = decisions.memory_range.and_then(memory_range::note) {
+        // mununu#1338 — the same: the lint reads the netlist, the pass rewrites the model.
+        lines.push(format!(
+            "{} The netlist the lint walks is unchanged: the pass rewrites the model of the \
+             gray-step check alone.",
+            line.summary
+        ));
+    }
     if !decisions.params.is_empty() {
         let params: Vec<String> = decisions
             .params
@@ -948,16 +965,18 @@ mod tests {
         Retry,
         XConstant,
         UnobservableCell,
+        MemoryPastTheEnd,
         Parameter,
         CutPoint,
         FlopStub,
         CutModule,
     }
 
-    const DECISIONS: [Decision; 7] = [
+    const DECISIONS: [Decision; 8] = [
         Decision::Retry,
         Decision::XConstant,
         Decision::UnobservableCell,
+        Decision::MemoryPastTheEnd,
         Decision::Parameter,
         Decision::CutPoint,
         Decision::FlopStub,
@@ -970,6 +989,7 @@ mod tests {
                 Decision::Retry => LIFT_RETRY,
                 Decision::XConstant => X_READ_AS_FREE,
                 Decision::UnobservableCell => dead_free_cells::X_NOT_OBSERVABLE,
+                Decision::MemoryPastTheEnd => memory_range::MEMORY_PAST_THE_END,
                 Decision::Parameter => PARAMETER_OVERRIDE,
                 Decision::CutPoint => CONTROL_SLICE,
                 Decision::FlopStub => FLOP_STUB,
@@ -981,9 +1001,10 @@ mod tests {
         /// narrows the scope; the retry and the stub change nothing the design reads.
         fn level(self) -> NoteLevel {
             match self {
-                Decision::Retry | Decision::FlopStub | Decision::UnobservableCell => {
-                    NoteLevel::Info
-                }
+                Decision::Retry
+                | Decision::FlopStub
+                | Decision::UnobservableCell
+                | Decision::MemoryPastTheEnd => NoteLevel::Info,
                 // The source leaves the value open: every verdict is one about the source.
                 Decision::Parameter | Decision::XConstant => NoteLevel::ScopeCaveat,
                 // mununu#1219 — both cuts leave nets free: one level for both.
@@ -994,6 +1015,7 @@ mod tests {
         /// The operands the note lists (the retry has none: its reason is the summary).
         fn items(self) -> Vec<String> {
             match self {
+                Decision::MemoryPastTheEnd => names(&["mem"]),
                 Decision::Retry | Decision::UnobservableCell => Vec::new(),
                 Decision::XConstant => names(&["u_fsm.state_d"]),
                 Decision::Parameter => names(&["top.DEPTH=4"]),
@@ -1017,6 +1039,7 @@ mod tests {
         stubs: Vec<String>,
         x: Option<XConstants>,
         dead: Option<DeadFreeCells>,
+        memory: Option<MemoryRangeGuards>,
     }
 
     impl Fixture {
@@ -1029,6 +1052,7 @@ mod tests {
                 stubs: Vec::new(),
                 x: None,
                 dead: None,
+                memory: None,
             }
         }
 
@@ -1052,6 +1076,17 @@ mod tests {
                         ..Default::default()
                     })
                 }
+                Decision::MemoryPastTheEnd => {
+                    f.memory = Some(MemoryRangeGuards {
+                        memories: 1,
+                        guarded: 1,
+                        guarded_names: vec!["mem".into()],
+                        reads: 2,
+                        writes: 1,
+                        free_bits: 16,
+                        ..Default::default()
+                    })
+                }
                 Decision::Parameter => f.params = vec![("top.DEPTH".into(), "4".into())],
                 Decision::CutPoint => f.points = names(&["u_dp.sum"]),
                 Decision::FlopStub => f.stubs = names(&["prim_flop"]),
@@ -1071,6 +1106,7 @@ mod tests {
                 f.retry = f.retry.or(one.retry);
                 f.x = f.x.or(one.x);
                 f.dead = f.dead.or(one.dead);
+                f.memory = f.memory.or(one.memory);
             }
             f
         }
@@ -1085,6 +1121,7 @@ mod tests {
                 stubs: &self.stubs,
                 x: self.x.clone(),
                 dead_free_cells: self.dead.as_ref(),
+                memory_range: self.memory.as_ref(),
             }
         }
     }
@@ -1372,6 +1409,17 @@ mod tests {
             removed_bits: 12,
             kept: 1,
             ..Default::default()
+        });
+        report.diagnostics.memory_range = Some(MemoryRangeGuards {
+            memories: 1,
+            guarded: 1,
+            guarded_names: vec!["mem".into()],
+            exact: 0,
+            reads: 2,
+            writes: 1,
+            free_bits: 16,
+            unmatched: Vec::new(),
+            unread: Vec::new(),
         });
         let yopts = YosysOptions {
             cutpoint_signals: names(&["u_dp.sum"]),
