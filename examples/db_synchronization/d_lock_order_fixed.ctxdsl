@@ -1,0 +1,98 @@
+// (d) Two transactions that each lock the same two rows — in the SAME order: no deadlock.
+//
+// A transfer between two accounts locks both rows before it changes them. Request A
+// moves money from account 1 to account 2; request B from account 2 to account 1.
+//
+//   -- request A                                  -- request B
+//   BEGIN;                                        BEGIN;
+//   SELECT ... FROM account WHERE id = 1          SELECT ... FROM account WHERE id = 1
+//     FOR UPDATE;              -- a_lock1           FOR UPDATE;              -- b_lock1
+//   SELECT ... FROM account WHERE id = 2          SELECT ... FROM account WHERE id = 2
+//     FOR UPDATE;              -- a_lock2           FOR UPDATE;              -- b_lock2
+//   UPDATE account ...; UPDATE account ...;       UPDATE account ...; UPDATE account ...;
+//   COMMIT;                    -- a_commit        COMMIT;                    -- b_commit
+//
+// Each row lock is one automaton (Free / HeldA / HeldB). COMMIT releases both locks at once:
+// the label `a_commit` is shared by ReqA, L1 and L2, so all three move together. The
+// balances are not modelled — this example is about the locks only; (b) shows the row
+// values under a lock.
+//
+// The fix: every transaction locks rows in one global order (here: by id, ascending), so
+// B locks account 1 first even though it debits account 2.
+//
+// Expected verdicts: no_deadlock HOLDS, circular_wait_reachable FALSE, both_commit_fair HOLDS,
+// both_committed_reachable TRUE.
+//
+// Validated with mununu 0.5.12; see README.md for the commands and verdicts.
+context d_lock_order_fixed {
+    automata {
+        automaton L1 {
+            controllable { }
+            states { state L1_Free initial; state L1_HeldA; state L1_HeldB; }
+            transitions {
+                transition L1_Free  -> L1_HeldA on label a_lock1;
+                transition L1_Free  -> L1_HeldB on label b_lock1;
+                transition L1_HeldA -> L1_Free  on label a_commit;
+                transition L1_HeldB -> L1_Free  on label b_commit;
+            }
+        }
+        automaton L2 {
+            controllable { }
+            states { state L2_Free initial; state L2_HeldA; state L2_HeldB; }
+            transitions {
+                transition L2_Free  -> L2_HeldA on label a_lock2;
+                transition L2_Free  -> L2_HeldB on label b_lock2;
+                transition L2_HeldA -> L2_Free  on label a_commit;
+                transition L2_HeldB -> L2_Free  on label b_commit;
+            }
+        }
+        automaton ReqA {
+            controllable { }
+            states { state A_Idle initial; state A_HasFirst; state A_HasBoth; state A_Committed; }
+            transitions {
+                transition A_Idle     -> A_HasFirst  on label a_lock1;
+                transition A_HasFirst -> A_HasBoth   on label a_lock2;
+                transition A_HasBoth  -> A_Committed on label a_commit;
+                transition A_Committed -> A_Committed on label a_finished;
+            }
+        }
+        automaton ReqB {
+            controllable { }
+            states { state B_Idle initial; state B_HasFirst; state B_HasBoth; state B_Committed; }
+            transitions {
+                transition B_Idle     -> B_HasFirst  on label b_lock1;
+                transition B_HasFirst -> B_HasBoth   on label b_lock2;
+                transition B_HasBoth  -> B_Committed on label b_commit;
+                transition B_Committed -> B_Committed on label b_finished;
+            }
+        }
+    }
+    composition {
+        asynchronous Sys { members [L1, L2, ReqA, ReqB]; }
+        asynchronous SysFair { members [L1, L2, ReqA, ReqB]; fairness weak; }
+    }
+    mu_formulas {
+        // Every reachable state has a successor (the committed requests idle on a self-loop,
+        // so the only states with none are the ones where both wait on each other).
+        formula no_deadlock {
+            over Sys;
+            body = nu X . ((<> true) && ([] X));
+        }
+        // The deadlock itself, as a reachability question: each holds its first lock and
+        // waits for the other's.
+        formula circular_wait_reachable {
+            over Sys;
+            body = mu X . ((A_HasFirst && B_HasFirst) || (<> X));
+        }
+        // Liveness: both transfers commit (fair scheduler).
+        formula both_commit_fair {
+            over SysFair;
+            body = ltl F (A_Committed && B_Committed);
+        }
+        // Non-vacuity: both committing is possible at all.
+        formula both_committed_reachable {
+            over Sys;
+            body = mu X . ((A_Committed && B_Committed) || (<> X));
+        }
+    }
+}

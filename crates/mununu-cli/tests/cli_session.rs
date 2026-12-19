@@ -200,6 +200,79 @@ fn context_eval_reports_satisfying_states() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// mununu#1350 — the issue's model through the verb: `B` carries `go` only on a state it
+/// cannot reach, so under synchronisation on shared labels `go` never fires in `P`, and the
+/// sanity report lists it as never firing. Before, the fold `(A ∥ B) ∥ C` lost `go` from the
+/// intermediate product's alphabet and `C` fired it freely.
+#[test]
+fn x1350_context_eval_blocks_a_label_the_intermediate_product_never_reaches()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("repro_1350.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context repro_bug {
+    automata {
+        automaton A {
+            controllable { }
+            states { state A0 initial; state A1; }
+            transitions {
+                transition A0 -> A1 on label tick;
+                transition A1 -> A0 on label tick;
+                transition A0 -> A0 on label x;
+            }
+        }
+        automaton B {
+            controllable { }
+            states { state B0 initial; state B1; }
+            transitions {
+                transition B1 -> B1 on label x;
+                transition B1 -> B1 on label go;
+            }
+        }
+        automaton C {
+            controllable { }
+            states { state C0 initial; }
+            transitions { transition C0 -> C0 on label go; }
+        }
+    }
+    composition { asynchronous P { members [A, B, C]; } }
+    mu_formulas { formula go_never { over P; body = nu X. (([labels = {go}] false) && [true] X); } }
+}
+"#,
+    )?;
+    let file = path.to_str().unwrap();
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "eval",
+            "--automaton",
+            "P",
+            "--formula",
+            "go_never",
+            file,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Initial states satisfying: 1/1"));
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "eval",
+            "--automaton",
+            "P",
+            "--sanity",
+            file,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("label never fires: go"));
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // `mununu verify` — the general N-source verification CLI (A2.5).
 // ---------------------------------------------------------------------------

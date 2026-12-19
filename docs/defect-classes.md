@@ -345,6 +345,28 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 
 **Enumerating test:** `x1281_a_default_disable_iff_governs_the_assertions_of_its_scope_and_no_other` (`adapter/slang/translate.rs`: the eight placements); `x1281_the_default_and_the_inline_form_of_a_disable_translate_alike` (the two forms, two polarities); `x1281_a_kept_disable_excuses_an_assert_and_withholds_a_cover` (the three kinds × the two forms) and `x1281_a_cover_of_a_sequence_under_a_kept_disable_guards_every_cycle`; `x1339_a_disable_true_under_the_pinned_reset_is_noted` (the caveat: six conditions, single and compound), `x1339_a_formula_reads_a_pinned_reset_at_its_value` (own name, alias, unpinned signal, a pin that is no input), and `x1339_a_declared_reset_is_parsed_and_must_be_an_input` (with the older switch), `x1339_sv_mutate_carries_the_note_of_an_ignored_gating_switch` and `x1339_a_project_source_declares_its_resets`. In the image: `e2e_x1281_the_default_and_the_inline_disable_give_one_verdict`, `e2e_x1339_a_disable_over_a_signal_that_is_no_reset_is_a_guard_and_not_a_pin` (the two issues' reproducers), `e2e_x1339_the_declared_resets_and_no_others_are_held_inactive` (two resets: one declared, both declared, none), `e2e_x1339_an_undeclared_reset_is_a_free_input_on_every_engine` (the three engines on a free reset) and `e2e_signed_relational_comparison_is_not_decided_unsigned` (the both-constant register, with its reset declared).
 
+### `reset-declaration`
+
+**What varies:** the reader that holds a reset — every verb that starts a run from a reset state or takes a reset away from the environment. The rule (the maintainer's, 2026-12-16, following the established formal tools): the reset is declared (`--reset SIGNAL=low|high`, API `resets`, a project source's `options.resets`); a declared reset is held inactive and the run starts from the state it leaves; with no declaration nothing is held and nothing is inferred, every input is free, and a register the design does not initialise starts at any value. A `--pin` is a tie and nothing more. The one reader of a declaration is `reset_init::declared_reset_pins` (each name an input, one level per name), and the one place a verb holds it is `reset_init::hold_declared_resets`.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| `sv verify-auto`, `sv mutate`, `verify project`'s safety-cube pass | declared, held, nothing inferred (see `disable-iff-reading`) | mununu#1339 |
+| `btor2` / `sv check-fsm`, the encoding scan, the liveness inventory and their `free-start-values` note | the declared resets held (was: every input whose name contains `rst` / `reset` on a register's reset mux with one constant branch, held at the level that mux implied, its start state written in). The liveness inventory's reset value is the start value of the held model; a register with none gets no `returns_to_reset` | mununu#1342 |
+| `sv cdc-lint`, the gray-step query and its start-value line | the caller holds the declared resets on the merged model before the query; the line names `--reset` | mununu#1342 |
+| `btor2` / `sv verify-recoverability`, the decided model and its `free-start-values` note | the declared resets held; a `--pin` writes no start state (was: a pin matching an inferred reset seeded the post-reset state); one signal both declared and pinned is refused | mununu#1342 |
+| `verify-recoverability --partition` over a declared reset, a pinned input, or a name that is no input | refused, naming what to change (and the inputs, for an unknown name). Before, an axis the decided model no longer had free decided every cell on the same model under different labels | mununu#1342 |
+| `verify-recoverability` with no reset declared | a `no-reset-declared` note: every input is free, a `holds` may rest on the environment pulsing the reset | mununu#1342 |
+| `verify-recoverability --refine` with no `--partition` | no config partition (was: an axis over both levels of the inferred reset); a reset is partitioned over by naming it, `--partition rst_n=0,1` | mununu#1342 |
+| `verify-recoverability --discover-assumptions` under a base HOLDS and a violated config cell (the A→B composition) | runs on the model the caller passed, whose start is the declared reset's (was: the post-reset state of the inferred reset written in first) | mununu#1342 |
+| `btor2 game --assume-clock-reset` | the declared resets held, the clock tied; with none declared no reset is held, the reset stays the environment's, and `notes` says so with the remedy. A declared reset is held without `--assume-clock-reset` too | mununu#1342 |
+| the explicit lift (`bit_blast::translate`: the sidecar model of `verify project`, the model import) | open: a 1-bit input whose name looks like a reset is still held when the sidecar's `reset_sequence` names another or none (`looks_like_reset`), mununu#1349 | mununu#1349 |
+| a clock taken by its name (`clk`, `clk_i`, … in the game posture and the explicit lift) | not a reset; out of this class: open | — |
+
+**Readers of the change** (what the start state of a run means changed: it is the declared reset's or none): the free-start note of every reader (`lift_decisions::free_start_note`, which names `--reset` only for a reader whose verb takes it, `LiftReader::declares_resets`); `legal_encodings` and `trap_certificate::register_domain`, which read a register's start value from its `init` (the reset mux's constant is an assigned constant either way); the report fields that echo the pins (`pins`) and the game's `notes`.
+
+**Enumerating test:** `x1342_an_input_named_like_a_reset_is_free_on_every_reader_until_it_is_declared` (`api/handlers.rs`: `check-fsm`, recoverability with a pin and with a declaration, the game posture, one fixture input `rst_req` that the old inference held); `x1285_every_reader_says_what_a_free_start_value_means` (the remedy per reader); `e2e_cdc_lint_decides_the_gray_step_of_a_bus` (the CDC reader through the real lift, declared and not); `sound_posture_removes_the_reset_hold_artifact` (the game posture, declared and not).
+
 ### `member-stop-reason`
 
 **What varies:** why a reach-portfolio member returned no verdict. Each reason must reach the report under its own name, with the member's progress.
@@ -645,3 +667,46 @@ The reports that state a stop at a time limit:
 | what the composition does with the instance once it has its model (the top's own logic, a constant or partial connection) | not this class: [`composition-top-logic`](#composition-top-logic) | mununu#1249 |
 
 **Enumerating test:** `x1248_each_instance_is_lifted_as_the_design_elaborates_it` (`tests/adapters/sv_per_instance_lift.rs`, tool-gated: it runs in the image), one row per case that lifts (the shapes that do not — a module with no body, refused; a hierarchical reference, stopped by slang — are pinned by `x1248_a_bodiless_instance_and_a_hierarchical_reference_are_measured`, same file): each instance's BTOR2 is compared with the lift of a design whose defaults are the instantiated values, and must differ from the lift of the other elaboration. `x1248_the_composition_agrees_with_the_flattened_lift_on_every_row` compares, on the rows the composition can carry, its verdicts with the flattened lift's, two properties per signal so that an atom neither model can evaluate cannot pass as agreement. The seams, on every host: `x1248_a_keep_hierarchy_snapshot_is_read_one_module_per_instance`, `x1248_instances_are_grouped_by_type_and_model`, `x1248_the_per_instance_script_starts_from_the_read_of_the_discovery_pass` and `x1248_an_instance_module_name_is_checked_before_it_reaches_the_script` (`adapter/yosys/mod.rs`).
+
+### `composition-alphabet`
+
+**What varies:** how a label a member carries can be missing from the steps an intermediate product of the pairwise fold builds, under each composition semantics. A composition of three or more members is folded two at a time ([`compose_with_notes`](../crates/mununu-core/src/composition/mod.rs), grouped by `fold_groups` in `context_dsl/realize.rs`); each fold synchronises on the labels both sides have in their alphabets. The product's alphabet was the labels of the steps its reachability search built, so a label with no reachable step dropped out of it, and a member folded in later took that label as a free interleaving step: the product had runs no run of the members allows, and the verdict depended on the fold order, which the members' names decide (their listing does not). **The rule:** the alphabet of a composition is the union of its members' alphabets (alphabetised parallel composition), whatever the product reaches, and a label's class is one join whether the product reaches it or not: uncontrollable if a step on it has an uncontrollable reading (a member makes it uncontrollable), internal if every label of the step is internal in its member, controllable otherwise.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| a member carries the label only on a state it cannot reach | in the product's alphabet; a later member is blocked on it, under every semantics. Before, it fired freely in some fold orders | mununu#1350 |
+| a member reaches the label on its own, but the partner blocks the step that leads there | the same | mununu#1350 |
+| a member carries the label only inside a synchronisation vector the partner blocks | blocked; refused by the mununu#570 dead-vector check in the fold orders that show the vector dead (below) | mununu#1350 |
+| a member reaches the label in the product (the control) | unchanged: the label is on a step | mununu#1350 (as before) |
+| the semantics: `asynchronous`, `synchronous`, `superset` (the `sv-yosys` per-module composition folds synchronously) | the same alphabet and the same answer in every fold order that answers; asynchronous answers every order of the three label cases above, synchronous and superset refuse two namings (below) | mununu#1350 |
+| a side with no initial state (the empty product) | the empty product carries the union too. Before, it had no alphabet | mununu#1350 |
+| a label the member declares but never offers (`controllable { label x; }` with no transition) | in the member's alphabet since mununu#592, now carried through every fold | mununu#592, mununu#1350 |
+| a label internal in a member, reached by the product | stays internal. Before, a step on it made it controllable, so whether a later fold refused a shared internal action depended on reachability | mununu#1350 |
+| a label two members both make controllable, with an intermediate product between them that never reaches it | refused in every fold order ("controllable actions shared between automata", which now says what to change), as composing the two directly always was. Before, the fold hid the conflict; the example `examples/sterile_batch_release.rs` had it on `qp_sign`, `quarantine` and `cancel` and now gives the observing component the uncontrollable reading | mununu#1350 |
+| a vector reached by the product whose labels are not all internal (`{a, b}` with `a` internal in its member) | the vector's label set is controllable or uncontrollable, as before: the class is per label set, and an internal symbol inside a mixed set does not make the set internal | mununu#1350 (as before) |
+| a label internal in one member and controllable in two others | refused (controllable ∩ controllable) or accepted (internal vs controllable) depending on which pair the fold meets first: open, a rule for the mixed case | mununu#1354 (open) |
+| a label a model leaves controllable by default, through `--hide` (and `--minimize`, which copies through `hide_labels`) | stays controllable. Before, the copy read a label with no explicit class as uncontrollable, so a `(ctrl = controllable)` guard lost its steps after `--hide` or `--minimize` | mununu#1350 |
+| a saved and reloaded model (`persistence`), a hidden (`--hide`) or minimised (`--minimize`) one, whose alphabet holds a label no step carries | kept with its class. Before, the label was lost (minimisation also kept no class at all). Minimisation with no shared label store (`context eval --minimize`) loses every label name, on a step or not: open | mununu#1350; mununu#1353 (open) |
+| the mununu#570 dead-vector refusal, which reads the operands of each fold | follows the fold order. Measured 2026-12-18: on the vector model, the 2 namings (× 6 listings) that fold A with C first; under synchronous and superset, A ∥ C collapses two independent labels into a joint step a later member cannot match, again in those 2 namings, a refusal older than mununu#1350. Every answer is the same in every order; only whether the model is refused moves. Open: what the check should read | mununu#1351 (open) |
+
+**Readers of the alphabet the fix changes** (a label in the alphabet with no step), from the callers of `alphabet()` and the class accessors:
+
+- the next fold — the fix;
+- `fold_groups` — groups by alphabet; a member's label was already its own;
+- the mununu#592 `ControllabilityDemoted` note — now also names a label the product never takes;
+- `context eval --sanity`'s "label never fires" — now lists the label;
+- the mununu#590 modality-guard warning — reads the labels on steps (`guard_labels_no_step_carries`), so it still names such a label;
+- the inspection listing of `verify` (`alphabet` per automaton) — can grow;
+- the CLTS-to-IR export's controllable and internal lists;
+- the snapshot round trip, `hide_labels` and `minimize_bisimulation` — carry it.
+
+**Enumerating test:** `x1350_a_label_no_intermediate_product_reaches_still_blocks_a_later_member` (`context_dsl/realize.rs`) covers the three label cases and the control, every role under every name and every listing (6 × 6), asynchronous. It asserts whether the label fires and that it is in the product's alphabet. `x1350_the_fold_order_does_not_move_a_label_under_any_semantics` (same file) covers the cases under the three semantics: the alphabet, the answer, and that no two answering orders disagree.
+
+The seams:
+
+- `x1350_the_product_carries_the_members_alphabet_with_its_classification` (`composition/mod.rs`) — the union, the three classes, a reached internal label, the empty product;
+- `x1350_the_vacuity_warning_names_a_label_the_product_holds_but_never_takes` (`context_dsl/realize.rs`);
+- `x1350_round_trip_keeps_an_alphabet_label_no_transition_carries` (`persistence/mod.rs`);
+- `x1350_hide_and_minimize_keep_an_alphabet_label_no_step_carries` (`composition/hide.rs`).
+
+End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_reaches` (`mununu-cli/tests/cli_session.rs`).

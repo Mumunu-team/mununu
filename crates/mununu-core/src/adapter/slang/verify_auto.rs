@@ -1469,8 +1469,9 @@ pub fn parse_reset_declaration(entry: &str) -> Result<(String, u64), String> {
 
 /// The pins of a run that declares its resets: each declared reset at its inactive value.
 /// `Err` names every declaration that is no primary input of the lifted design, with the
-/// inputs it has. Pure over the model's input names: the seam `prepare_model` consumes.
-fn declared_reset_pins(
+/// inputs it has. Pure over the model's input names: the seam every verb that holds a reset
+/// consumes, through [`crate::adapter::btor2::reset_init::declared_reset_pins`].
+pub(crate) fn declared_reset_pins(
     declared: &[(String, u64)],
     is_input: impl Fn(&str) -> bool,
     inputs: &[&str],
@@ -6004,24 +6005,12 @@ pub(crate) fn prepare_model(
                  report it: {e}"
             ),
         })?;
-        let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
-        let is_input = |name: &str| {
-            crate::adapter::btor2::pin::input_behind(&file, name).as_deref() == Some(name)
-        };
-        let mut inputs: Vec<&str> = symbols
-            .values()
-            .map(String::as_str)
-            .filter(|name| is_input(name))
-            .collect();
-        inputs.sort_unstable();
-        inputs.dedup();
-        reset_pins = declared_reset_pins(&opts.resets, is_input, &inputs).map_err(|message| {
-            AdapterError {
+        reset_pins = crate::adapter::btor2::reset_init::declared_reset_pins(&file, &opts.resets)
+            .map_err(|message| AdapterError {
                 kind: AdapterErrorKind::UnsupportedConstruct,
                 location: None,
                 message,
-            }
-        })?;
+            })?;
         let read: Vec<&str> = extraction
             .translated
             .iter()

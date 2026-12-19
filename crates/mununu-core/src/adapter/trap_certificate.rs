@@ -217,8 +217,7 @@ fn register_domain(file: &Btor2File, nid: Nid) -> BTreeSet<u64> {
     {
         return meta.values.into_iter().collect();
     }
-    let symbols = parser::collect_symbols(file);
-    crate::adapter::fsm_scan::legal_encodings(file, nid, &symbols)
+    crate::adapter::fsm_scan::legal_encodings(file, nid)
 }
 
 /// The free leaves in the sequential cone of `signal`: anonymous inputs (undriven nets) and states

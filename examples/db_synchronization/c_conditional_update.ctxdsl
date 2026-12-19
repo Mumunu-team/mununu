@@ -1,0 +1,123 @@
+// (c) Two people save the same record: one conditional UPDATE per save, the loser refused.
+//
+// No lock is held between the read and the write. Instead the write is one statement that
+// re-checks what the client read and changes the row only if it is still true; the
+// application reads the affected-row count and turns 0 into a refusal the user sees:
+//
+//   SELECT version, ... FROM record WHERE id = $1;               -- a_read<v>
+//   -- the person edits the form; the page carries the version it showed
+//   UPDATE record SET ..., version = version + 1
+//    WHERE id = $1 AND version = $2;                             -- one statement:
+//   -- row count 1 -> saved                                      --   a_save_from<v>
+//   -- row count 0 -> "this record changed since you opened it"  --   a_stale<v>
+//
+// The UPDATE is ONE transition of the row, enabled only in the state its WHERE clause names
+// (`a_save_from0` only from V0). The refusal is a separate label the row offers in every
+// other state, so the client cannot be told "saved" unless the row actually changed. A
+// single UPDATE statement is atomic in PostgreSQL at any isolation level (under READ
+// COMMITTED a concurrent writer waits, then re-evaluates the WHERE clause on the new row
+// version), which is what makes one transition a faithful model of it.
+//
+// With two requests a read of version 1 can only follow the other request's save, so
+// `a_stale1` / `b_stale1` never fire (`--sanity` lists them); they are kept so that the
+// WHERE clause is modelled in full, and a third request would use them.
+//
+// Expected verdicts: no_lost_update HOLDS, outcome_matches_row HOLDS, no_deadlock HOLDS,
+// both_decided_fair HOLDS; every outcome reachable.
+//
+// Validated with mununu 0.5.12; see README.md for the commands and verdicts.
+context save_with_version_check {
+    automata {
+        automaton Row {
+            controllable { }
+            // The state is `version`: the number of saves applied.
+            states { state V0 initial; state V1; state V2; }
+            transitions {
+                transition V0 -> V0 on label a_read0 | label b_read0;
+                transition V1 -> V1 on label a_read1 | label b_read1;
+                // UPDATE ... WHERE version = 0: row count 1 only from V0.
+                transition V0 -> V1 on label a_save_from0 | label b_save_from0;
+                transition V1 -> V2 on label a_save_from1 | label b_save_from1;
+                // Row count 0: the version is no longer the one the client read.
+                transition V1 -> V1 on label a_stale0 | label b_stale0;
+                transition V2 -> V2 on label a_stale0 | label b_stale0;
+                transition V0 -> V0 on label a_stale1 | label b_stale1;
+                transition V2 -> V2 on label a_stale1 | label b_stale1;
+            }
+        }
+        automaton ReqA {
+            controllable { }
+            states { state A_Idle initial; state A_Saw0; state A_Saw1; state A_Saved; state A_Refused; }
+            transitions {
+                transition A_Idle -> A_Saw0    on label a_read0;
+                transition A_Idle -> A_Saw1    on label a_read1;
+                transition A_Saw0 -> A_Saved   on label a_save_from0;
+                transition A_Saw1 -> A_Saved   on label a_save_from1;
+                transition A_Saw0 -> A_Refused on label a_stale0;
+                transition A_Saw1 -> A_Refused on label a_stale1;
+                transition A_Saved   -> A_Saved   on label a_finished;
+                transition A_Refused -> A_Refused on label a_finished;
+            }
+        }
+        automaton ReqB {
+            controllable { }
+            states { state B_Idle initial; state B_Saw0; state B_Saw1; state B_Saved; state B_Refused; }
+            transitions {
+                transition B_Idle -> B_Saw0    on label b_read0;
+                transition B_Idle -> B_Saw1    on label b_read1;
+                transition B_Saw0 -> B_Saved   on label b_save_from0;
+                transition B_Saw1 -> B_Saved   on label b_save_from1;
+                transition B_Saw0 -> B_Refused on label b_stale0;
+                transition B_Saw1 -> B_Refused on label b_stale1;
+                transition B_Saved   -> B_Saved   on label b_finished;
+                transition B_Refused -> B_Refused on label b_finished;
+            }
+        }
+    }
+    composition {
+        asynchronous Sys { members [Row, ReqA, ReqB]; }
+        asynchronous SysFair { members [Row, ReqA, ReqB]; fairness weak; }
+    }
+    mu_formulas {
+        // Safety: once both saves succeeded, both are in the row.
+        formula no_lost_update {
+            over Sys;
+            body = nu X . ((!(A_Saved && B_Saved) || V2) && ([] X));
+        }
+        // Safety, "the loser is told": once both requests have ended, the row's version is
+        // exactly the number of requests that were told "saved". A request told "saved"
+        // whose write is not in the row would break it; so would a refusal that wrote.
+        formula outcome_matches_row {
+            over Sys;
+            body = nu X . (
+                   (!(A_Saved   && B_Saved)   || V2)
+                && (!(A_Saved   && B_Refused) || V1)
+                && (!(A_Refused && B_Saved)   || V1)
+                && (!(A_Refused && B_Refused) || V0)
+                && ([] X));
+        }
+        formula no_deadlock {
+            over Sys;
+            body = nu X . ((<> true) && ([] X));
+        }
+        // Liveness: every save is eventually decided, saved or refused (fair scheduler).
+        formula both_decided_fair {
+            over SysFair;
+            body = ltl F ((A_Saved || A_Refused) && (B_Saved || B_Refused));
+        }
+        // Non-vacuity: the race happens and has a loser; both orders of success exist.
+        formula a_loses_reachable {
+            over Sys;
+            body = mu X . ((A_Refused && B_Saved) || (<> X));
+        }
+        formula both_saved_reachable {
+            over Sys;
+            body = mu X . ((A_Saved && B_Saved) || (<> X));
+        }
+        // Expected FALSE: both refused would mean a refusal with nobody having saved.
+        formula both_refused_reachable {
+            over Sys;
+            body = mu X . ((A_Refused && B_Refused) || (<> X));
+        }
+    }
+}

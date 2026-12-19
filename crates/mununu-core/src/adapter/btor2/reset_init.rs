@@ -270,6 +270,106 @@ pub(crate) fn free_start_cells(file: &Btor2File) -> Vec<Nid> {
         .collect()
 }
 
+/// mununu#1339 / mununu#1342 — the declared resets of a run checked against the model, as the
+/// pins that hold them: each must be a primary input of `file`, and one signal declared at both
+/// levels is refused. The one reader of a declaration for every verb that holds a reset
+/// (`sv verify-auto`, `sv mutate`, `check-fsm`, the CDC lint, the recoverability verbs, the
+/// game posture model): with none declared nothing is held, and nothing is inferred.
+pub(crate) fn declared_reset_pins(
+    file: &Btor2File,
+    declared: &[(String, u64)],
+) -> Result<Vec<(String, u64)>, String> {
+    let is_input =
+        |name: &str| crate::adapter::btor2::pin::input_behind(file, name).as_deref() == Some(name);
+    let inputs = primary_inputs(file);
+    let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+    crate::adapter::slang::verify_auto::declared_reset_pins(declared, is_input, &inputs)
+}
+
+/// The primary inputs of `file` by name, sorted: the names a `--reset`, a `--pin` or a
+/// `--partition` may take, and the candidates a refusal of an unknown one lists.
+pub(crate) fn primary_inputs(file: &Btor2File) -> Vec<String> {
+    let symbols = parser::collect_symbols(file);
+    let mut inputs: Vec<String> = symbols
+        .values()
+        .filter(|name| {
+            crate::adapter::btor2::pin::input_behind(file, name).as_deref() == Some(name.as_str())
+        })
+        .cloned()
+        .collect();
+    inputs.sort_unstable();
+    inputs.dedup();
+    inputs
+}
+
+/// [`primary_inputs`] of a BTOR2 text, as a list for a message: "`a`, `b`", or "none" when the
+/// text has none or does not parse.
+pub(crate) fn primary_inputs_listed(btor2: &str) -> String {
+    let inputs = parser::parse(btor2)
+        .map(|file| primary_inputs(&file))
+        .unwrap_or_default();
+    if inputs.is_empty() {
+        "none".to_string()
+    } else {
+        inputs
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// mununu#1342 — the model a verb runs with its declared resets held: the post-reset start state
+/// written in ([`inject_reset_init`]), then each declared reset tied to its inactive value. With
+/// none declared the model is returned unchanged: every input is free, the reset included, and a
+/// register the design does not initialise starts at any value — as the established formal tools
+/// have it. A model that does not parse cannot be checked against the declaration and is an
+/// error rather than a run with the declaration dropped.
+// SOUNDNESS: exact for what is declared — each declared reset is tied to its inactive value and
+// the start state is the one it leaves; nothing else changes. With nothing declared the model is
+// unchanged: every input free, a reset among them, registers the design does not initialise at
+// any start value. What transfers then depends on the reader:
+// - `check-fsm`'s encoding scan, the liveness inventory's `unreachable` and the CDC lint ask
+//   universal (or reachability) questions, so a clean answer (no illegal encoding, an encoding
+//   no path reaches, no bad gray step) transfers and a finding may rest on a reset the
+//   environment would not drive;
+// - recoverability (`AG EF`) and the liveness inventory's `absorbing` and `returns_to_reset` are
+//   the reverse: a violation transfers, and a clean answer may rest on the environment pulsing
+//   the reset (recoverability's `no-reset-declared` note and the free-start note say so);
+// - the game (`btor2 game --assume-clock-reset`): a `realizable` transfers, and an
+//   `unrealizable` may be the environment holding the design in reset.
+// Pinned by `x1342_an_input_named_like_a_reset_is_free_on_every_reader_until_it_is_declared`
+// (api/handlers.rs: `btor2 check-fsm`'s encoding scan, the recoverability verb, the game
+// posture) and the CDC lint's e2e gray-step test with and without the declaration
+// (cdc_lint.rs). The liveness inventory has no row there yet.
+pub fn hold_declared_resets(btor2: &str, declared: &[(String, u64)]) -> Result<String, String> {
+    if declared.is_empty() {
+        return Ok(btor2.to_string());
+    }
+    let file = parser::parse(btor2).map_err(|e| {
+        format!(
+            "`--reset` (API `resets`): the model could not be read to hold the declared \
+             reset(s), so the run would not be the one asked for. A mununu defect, please \
+             report it: {}",
+            e.message
+        )
+    })?;
+    let pins = declared_reset_pins(&file, declared)?;
+    let seeded = inject_reset_init(btor2, &pins).map_err(|e| {
+        format!(
+            "`--reset` (API `resets`): the post-reset state could not be computed. A mununu \
+             defect, please report it: {}",
+            e.message
+        )
+    })?;
+    Ok(crate::adapter::btor2::pin::pin_inputs_to_constants(&seeded, &pins).0)
+}
+
+/// The declared resets as the report names them, `NAME=VALUE` (the inactive value held).
+pub fn held_reset_labels(declared: &[(String, u64)]) -> Vec<String> {
+    declared.iter().map(|(n, v)| format!("{n}={v}")).collect()
+}
+
 /// [`free_start_cells`] by the names the design gives them, sorted. Empty when `btor2` does not parse: the verb that reads it reports that.
 pub(crate) fn free_start_registers(btor2: &str) -> Vec<String> {
     let Ok(file) = crate::adapter::btor2::parser::parse(btor2) else {
