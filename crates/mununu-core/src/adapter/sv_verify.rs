@@ -233,7 +233,14 @@ pub fn parse_params(entries: &[String]) -> Result<Vec<(String, String)>, String>
 /// ([`cdc_lint`](crate::adapter::cdc_lint::cdc_lint)). The merged BTOR2 serves only the gray-step
 /// query on a bus's source register, which is exact there (see `gray_step_verdict`). The lift
 /// stages the primary source as `work.sv`; path locations name it `lift.primary_name` instead.
-pub fn sv_cdc_lint(lift: &SvLift) -> Result<crate::adapter::cdc_lint::CdcReport, String> {
+///
+/// `resets` are the declared resets (`--reset SIGNAL=low|high`, API `resets`): the gray-step
+/// query starts from the state they leave and holds them inactive; with none declared nothing is
+/// held and nothing is inferred (mununu#1342).
+pub fn sv_cdc_lint(
+    lift: &SvLift,
+    resets: &[(String, u64)],
+) -> Result<crate::adapter::cdc_lint::CdcReport, String> {
     let primary_name = lift.primary_name.as_str();
     let (source, yopts) = lift.staged()?;
     // mununu#1148 — the lint always merges: it reads the domains it lints, lists them in its
@@ -246,10 +253,11 @@ pub fn sv_cdc_lint(lift: &SvLift) -> Result<crate::adapter::cdc_lint::CdcReport,
     };
     let lifted = sv_to_btor2_with_blackboxes(&source, &yopts)
         .map_err(|e| format!("SV → BTOR2 (yosys-slang): {}", e.message))?;
+    let held = crate::adapter::btor2::reset_init::hold_declared_resets(&lifted.btor2, resets)?;
     let mut report = crate::adapter::cdc_lint::cdc_lint(
         &lifted.flat_netlist_json,
         &lifted.clock_domains,
-        Some(&lifted.btor2),
+        Some(&held),
     )?;
     for c in &mut report.crossings {
         for step in &mut c.path {
@@ -349,7 +357,7 @@ pub fn sv_verify_recoverability_with_predicates(
     target: &str,
     extra_predicates: &[PredicateSpec],
 ) -> Result<Lifted<PropertyVerdict>, String> {
-    sv_verify_recoverability_explained(lift, target, extra_predicates, &[])
+    sv_verify_recoverability_explained(lift, target, extra_predicates, &[], &[])
         .map(|l| l.map(|(v, _, _)| v))
 }
 
@@ -360,6 +368,7 @@ pub fn sv_verify_recoverability_explained(
     target: &str,
     extra_predicates: &[PredicateSpec],
     pins: &[(String, u64)],
+    resets: &[(String, u64)],
 ) -> Result<
     Lifted<(
         PropertyVerdict,
@@ -373,9 +382,9 @@ pub fn sv_verify_recoverability_explained(
     })?;
     lift.lift_named(LiftReader::Recoverability)?.try_map_noting(
         |(lifted, names)| -> Result<_, String> {
-            let (btor2, applied) = crate::adapter::recoverability::apply_pins(&lifted, pins)?;
-            let start =
-                crate::adapter::recoverability::start_value_notes(&lifted, &btor2, &applied);
+            let (btor2, applied) =
+                crate::adapter::recoverability::apply_pins(&lifted, resets, pins, &[])?;
+            let start = crate::adapter::recoverability::start_value_notes(&btor2, resets);
             let (verdict, mut attribution) =
                 crate::adapter::recoverability::verify_recoverability_explained(
                     &btor2,
@@ -390,8 +399,8 @@ pub fn sv_verify_recoverability_explained(
 }
 
 /// `sv verify-recoverability --refine` — lift SV and decide `AG EF target`, returning the canonical
-/// verdict PLUS a structured [`VerdictRefinement`]: a `Vacuous` witness, an auto `config_partition`
-/// over the detected reset, a `bot_diagnosis` hint, and — when `discover_assumptions` is set and the
+/// verdict PLUS a structured [`VerdictRefinement`]: a `Vacuous` witness, a `config_partition` over
+/// the inputs `config_specs` names (none is inferred, mununu#1342), a `bot_diagnosis` hint, and — when `discover_assumptions` is set and the
 /// property does not hold — discovered `holds_under` assumptions. The refinement is diagnostic-only — it
 /// never changes the canonical verdict. Sidecar-free (operates on the same lift as the plain verb).
 pub fn sv_verify_recoverability_refined(
@@ -407,6 +416,7 @@ pub fn sv_verify_recoverability_refined(
         extra_predicates,
         config_specs,
         discover_assumptions,
+        &[],
         &[],
     )
     .map(|l| l.map(|(v, r, _, _)| (v, r)))
@@ -430,15 +440,16 @@ pub fn sv_verify_recoverability_refined_explained(
     config_specs: &[(String, Vec<u64>)],
     discover_assumptions: bool,
     pins: &[(String, u64)],
+    resets: &[(String, u64)],
 ) -> Result<Lifted<RefinedRecoverability>, String> {
     parse_predicate_expr(target).map_err(|e| {
         format!("recoverability target `{target}` is not a register-comparison atom: {e}")
     })?;
     lift.lift_named(LiftReader::Recoverability)?.try_map_noting(
         |(lifted, names)| -> Result<_, String> {
-            let (btor2, applied) = crate::adapter::recoverability::apply_pins(&lifted, pins)?;
-            let start =
-                crate::adapter::recoverability::start_value_notes(&lifted, &btor2, &applied);
+            let (btor2, applied) =
+                crate::adapter::recoverability::apply_pins(&lifted, resets, pins, config_specs)?;
+            let start = crate::adapter::recoverability::start_value_notes(&btor2, resets);
             let (verdict, refinement, mut attribution) =
                 crate::adapter::recoverability::verify_recoverability_refined_explained(
                     &btor2,
@@ -487,18 +498,22 @@ pub fn sv_check_fsm(
     lift: &SvLift,
     max_width: u32,
     liveness: Option<&[(String, u64)]>,
+    resets: &[(String, u64)],
 ) -> Result<Lifted<FsmCheck>, String> {
     lift.lift_with_notes(fsm_check_reader(liveness.is_some()))?
         .try_map_noting(|btor2| {
             let check = FsmCheck {
-                registers: crate::adapter::fsm_scan::fsm_encoding_scan(&btor2, max_width)?,
+                registers: crate::adapter::fsm_scan::fsm_encoding_scan(&btor2, max_width, resets)?,
                 liveness: liveness
                     .map(|terminal| {
-                        crate::adapter::fsm_scan::fsm_liveness_scan(&btor2, max_width, terminal)
+                        crate::adapter::fsm_scan::fsm_liveness_scan(
+                            &btor2, max_width, terminal, resets,
+                        )
                     })
                     .transpose()?,
             };
-            let start = crate::adapter::fsm_scan::start_value_notes(&btor2, liveness.is_some());
+            let start =
+                crate::adapter::fsm_scan::start_value_notes(&btor2, liveness.is_some(), resets);
             Ok::<_, String>((check, start))
         })
 }
@@ -1986,7 +2001,8 @@ endmodule
             merge_clock_domains: false,
             ..Default::default()
         };
-        let findings = sv_check_fsm(&lift, DEFAULT_FSM_MAX_WIDTH, None)
+        let findings = // The design's reset, declared (`--reset rst_n=low`): nothing is inferred (mununu#1342).
+        sv_check_fsm(&lift, DEFAULT_FSM_MAX_WIDTH, None, &[("rst_n".to_string(), 1)])
             .expect("sv check-fsm runs")
             .result
             .registers;

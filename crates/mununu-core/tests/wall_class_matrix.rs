@@ -936,35 +936,26 @@ fn config_partition_over_reset_partitions_opentitan_fsms() {
     );
 }
 
-/// Slice 2b (AUTO config-atom identification) on the SAME OpenTitan RTL — a bare refined verify (NO
-/// `--partition`) auto-identifies `rst_ni` (the structurally-detected reset) as the config axis and
-/// reproduces the ConfigDependent partition. Proves the user need not name the reset: the reset-mux scan
-/// ([`detect_resets`]) does it. This is the industrial validation of the 2b auto path — host-runnable,
-/// gates `make ci`.
+/// mununu#1342 — on the SAME OpenTitan RTL, a bare refined verify (no `--partition`) names NO
+/// config axis: the reset is what the user declares, and nothing is inferred from a reset-named
+/// input or a reset-shaped mux (the maintainer's rule, as in the established formal tools). It
+/// used to auto-identify `rst_ni` (the removed reset-mux scan); the explicit `--partition rst_ni`
+/// above still gives the branching pair. Host-runnable, gates `make ci`.
 #[test]
-fn auto_config_partition_identifies_reset_on_opentitan_fsms() {
+fn a_bare_refine_infers_no_reset_axis_on_opentitan_fsms() {
     use mununu_core::adapter::recoverability::verify_recoverability_refined;
 
-    let (_v, aes) =
-        verify_recoverability_refined(AES_CIPHER, "aes_cipher_ctrl_cs == 9", &[], &[], false);
-    let part = aes
-        .config_partition
-        .expect("bare --refine auto-identifies rst_ni on aes_cipher");
-    assert!(
-        part.violated.contains(&vec![("rst_ni".to_string(), 1)])
-            && part.holds.contains(&vec![("rst_ni".to_string(), 0)]),
-        "auto reset-partition reproduces the aes_cipher branching pair: {part:?}"
-    );
-
-    let (_v, csrng) = verify_recoverability_refined(CSRNG, "state_q == 55", &[], &[], false);
-    let part = csrng
-        .config_partition
-        .expect("bare --refine auto-identifies rst_ni on csrng");
-    assert!(
-        part.violated.contains(&vec![("rst_ni".to_string(), 1)])
-            && part.holds.contains(&vec![("rst_ni".to_string(), 0)]),
-        "auto reset-partition reproduces the csrng branching pair: {part:?}"
-    );
+    for (name, btor2, target) in [
+        ("aes_cipher", AES_CIPHER, "aes_cipher_ctrl_cs == 9"),
+        ("csrng", CSRNG, "state_q == 55"),
+    ] {
+        let (_v, refined) = verify_recoverability_refined(btor2, target, &[], &[], false);
+        assert!(
+            refined.config_partition.is_none(),
+            "{name}: a bare --refine infers no reset axis: {:?}",
+            refined.config_partition
+        );
+    }
 }
 
 /// Capability B (assumption discovery, Phase 2a) — marginal reach on the fixed wall-class set (the

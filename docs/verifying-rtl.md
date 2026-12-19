@@ -176,20 +176,28 @@ the cap the deciding width is the cone's *shape*, not its bit count — see
 ["What decides at what width"](#what-decides-at-what-width--the-measured-frontier).
 
 ```bash
-mununu btor2 verify-recoverability design.btor2 --target "state_q == 3" --pin rst_n=1
+mununu btor2 verify-recoverability design.btor2 --target "state_q == 3" --reset rst_n=low
 ```
 
-**Pin the reset** ([`apply_pins`](../crates/mununu-core/src/adapter/recoverability.rs)). A
-free reset input is one more way back: every state "recovers" by pulsing it, so without a pin the
-verdict answers "can the design recover, reset included" and is `holds` on any design whose reset
-reaches the target. `--pin rst_n=1` (repeatable, `SIGNAL=VALUE`; API `pins`) ties the input to the
-constant before deciding, so `outcome`, the exit code and the `pins` field it echoes are for
-recovery out of reset. A pinned reset no longer establishes the start state by itself, so a detected
-reset pinned at its inactive value first seeds the post-reset state (the same `inject_reset_init`
-`sv verify-auto` runs): the run starts where the design starts after reset, not from every state,
-illegal encodings included. A name that is no input of the model is an error. `--partition rst_n=0,1`
-splits the verdict over the values instead, in the `refinement`, and leaves `outcome` the
-reset-free answer. Both verbs take it: `btor2 verify-recoverability` and `sv verify-recoverability`.
+**Declare the reset** ([`apply_pins`](../crates/mununu-core/src/adapter/recoverability.rs)). A
+free reset input is one more way back: every state "recovers" by pulsing it, so without a
+declaration the verdict answers "can the design recover, reset included" and is `holds` on any
+design whose reset reaches the target. `--reset rst_n=low` (repeatable, `SIGNAL=low|high`, the
+level at which the reset is active; API `resets`) holds the reset inactive and starts the run from
+the state it leaves (the same `inject_reset_init` `sv verify-auto` runs), so `outcome` and the exit
+code are for recovery out of reset. Nothing is inferred (mununu#1342): with no `--reset` no input is
+held, and a register the design does not initialise starts at any value. `--pin SIGNAL=VALUE`
+(API `pins`, echoed in `pins`) ties an input to a constant and does nothing else: a pinned reset
+gives no start state, so declare a reset rather than pin it; one signal both declared and pinned is
+an error. A name that is no input of the model is an error that lists the inputs. `--partition
+rst_n=0,1` splits the verdict over the values instead, in the `refinement`, and leaves `outcome` the
+reset-free answer; a bare `--refine` partitions over nothing (the reset axis it used to infer is
+gone: name it with `--partition`). A partition axis must be an input the decided model still has
+free: one that is also declared with `--reset` (held) or pinned with `--pin` (tied) is refused, and
+so is one that is no input (the message lists the inputs). With no reset declared, the report's
+`no-reset-declared` note says that every input is free and a `holds` may rest on the environment
+pulsing the reset. Both verbs take all of it: `btor2 verify-recoverability` and `sv
+verify-recoverability`.
 
 **The trap, as a trace.** A `violated` decided by the exact engine carries `trace` (`kind: "lasso"`):
 the path from reset into a state from which the target is unreachable, then the cycle the run stays
@@ -1374,8 +1382,10 @@ clock, and the word it stores is a source on that clock.
 
 The gray-step query runs on the merged model, which is exact for the source register when its
 whole sequential cone lies in its own domain; when the cone reaches another domain, also through
-a memory written on another clock, the row stays `unknown` and names what it reads. The reset is
-pinned inactive after the post-reset state, as in `check-fsm`. The report's `notes` state what the
+a memory written on another clock, the row stays `unknown` and names what it reads. The reset
+declared with `--reset SIGNAL=low|high` (API `resets`) is held inactive after the post-reset
+state, as in `check-fsm`; with none declared nothing is held or inferred (mununu#1342), and a bus
+register the design does not initialise starts at any value, which a line of `notes` says. The report's `notes` state what the
 lint does not see: primary inputs carry no clock, so a crossing that starts at an input port is
 not checked, and asynchronous set / reset pins, latches (a memory port written without a clock
 among them) and black-boxed modules are not analysed. The worst row drives `--fail-on` (exit 2 on
@@ -1662,7 +1672,7 @@ state after the FSM was disabled:
 # one player: can at most one injection on state_q (after 10 cycles) reach the target?
 mununu btor2 verify keymgr.btor2 --fault state_q:1 --target "state_q == 894 && state_intg_err_q == 0"
 # two players: can the attacker win against EVERY environment behaviour?
-mununu btor2 game keymgr.btor2 --fault state_q:1 --good "state_q == 680" --assume-clock-reset
+mununu btor2 game keymgr.btor2 --fault state_q:1 --good "state_q == 680" --assume-clock-reset --reset rst_ni=low
 ```
 
 | question | engine | `violated` means | `holds` means |
@@ -1904,10 +1914,11 @@ is fixed by the reset and constants alone.
 **The other verbs** (mununu#1285). `sv` / `btor2 verify-recoverability` and `sv` / `btor2
 check-fsm` put the same `free-start-values` note in `lift_notes` (level `scope-caveat`), with a
 sentence for what that verb computes: an illegal encoding found for a free register may be its own
-start value; an `AG EF` `violated` may be a state reached only from one. Under
-`verify-recoverability` the reset values are written in only when `--pin` holds the reset
-inactive, so without that pin every register without an initializer is listed. `sv cdc-lint` says
-it in a line of `notes` when a multi-bit bus row ran the gray-step check.
+start value; an `AG EF` `violated` may be a state reached only from one. On these verbs the reset
+values are written in only for a reset declared with `--reset SIGNAL=low|high` (API `resets`):
+nothing is inferred (mununu#1342), so without a declaration every register without an
+initializer is listed, and the note names `--reset` as the remedy. `sv cdc-lint` says it in a line
+of `notes` when a multi-bit bus row ran the gray-step check.
 
 **A `--cutpoint` is not listed.** A cut lifts to a state with no `next`: free at every cycle
 because you asked for it. Its own caveat in the coverage summary governs a violation under a cut.
@@ -2342,8 +2353,9 @@ mununu **cannot apply** is a hard **error**, never a silent drop that would veri
 different question than the one asked: a non-decimal value (`rst_n=0x1` — decimal
 `u64` only) is rejected at parse; a `SIGNAL` that is not a primary input of the
 lifted model (misspelled, or a state/output/optimized-away name) is rejected against
-the model's real inputs. Every applied pin — including one that coincides with an
-auto-detected reset pin — is echoed in the `config-concretization` note.
+the model's real inputs. Every applied pin is echoed in the `config-concretization`
+note. A pin is a tie, not a reset declaration: it writes no start state (declare a
+reset with `--reset`, API `resets`).
 
 ### SVA `|=>` with input-derived antecedents: inputs in the state
 

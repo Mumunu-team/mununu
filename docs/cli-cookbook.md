@@ -136,7 +136,7 @@ The JSON on stdout lists each flagged `signal` with a `kind` of `"register"` (th
 `mununu sv cdc-lint` classifies every flop that samples another clock's flop (synchronised, logic before the first stage, a capture read by logic, a multi-bit bus with its gray step decided, qualified data, reconvergence, dual-clock memories). The worst row drives `--fail-on`, so an unsafe crossing exits 2. Pulse survival across clocks is functional and runs through SymbiYosys instead; both are described in [`docs/verifying-rtl.md`](verifying-rtl.md) §"Clock-domain crossings".
 
 ```bash
-mununu --quiet sv cdc-lint rtl/top.sv --top top
+mununu --quiet sv cdc-lint rtl/top.sv --top top --reset rst_ni=low
 scripts/cdc_formal_sby.sh --top top --mode bmc --depth 20 rtl/top.sv
 ```
 
