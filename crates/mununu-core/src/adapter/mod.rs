@@ -253,6 +253,11 @@ pub struct AdapterOptions {
     /// BTOR2 reader takes the JSON in-memory because the BTOR2 source
     /// may itself live in memory (the Yosys driver case).
     pub sidecar_json: Option<String>,
+    /// mununu#1349 — the resets the caller declares for the explicit lift, as `(input, inactive
+    /// value)`: a project source's `options.resets` (`verify::config::declared_resets`). With the
+    /// sidecar's `reset_sequence.reset_input`, the only resets the lift holds inactive and starts
+    /// from; with neither, nothing is held and nothing is inferred from an input's name.
+    pub resets: Vec<(String, u64)>,
     /// Direction map for top-module ports the upstream frontend
     /// captured before any flattening / inlining destroyed the
     /// module-boundary information. Used by the BTOR2 reader (when

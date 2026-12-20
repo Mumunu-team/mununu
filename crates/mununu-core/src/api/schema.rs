@@ -336,6 +336,7 @@ mod tests {
                 auto_provided_stubs: vec![],
                 x_constants: None,
                 dead_free_cells: None,
+                memory_range: None,
                 frontend: Some("yosys-slang (read_slang)".into()),
                 lift_retry: Some("the BTOR backend reported a topological loop".into()),
                 merged_clock_domains: vec![

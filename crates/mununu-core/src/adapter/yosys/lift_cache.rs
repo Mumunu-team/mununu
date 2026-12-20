@@ -196,6 +196,11 @@ pub(super) struct CachedLift {
     /// `slang` (`verilog` only from the dev-only oracle) — see [`frontend_tag`].
     pub frontend_used: String,
     pub backend_retry: Option<String>,
+    /// mununu#1338 — the memories' dump, read by the range pass on a hit like on a miss. An
+    /// entry stored before the field existed has none: its script predates the dump, so its
+    /// key never matches a lift that makes one.
+    #[serde(default)]
+    pub memory_dump: String,
 }
 
 /// The stored tag of a concrete front end.
@@ -570,6 +575,7 @@ mod tests {
             staged_primary: "work.sv".into(),
             frontend_used: "verilog".into(),
             backend_retry: None,
+            memory_dump: String::new(),
         }
     }
 

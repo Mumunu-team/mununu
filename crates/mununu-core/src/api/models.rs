@@ -3022,6 +3022,19 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
                         stopped: d.stopped,
                     }
                 }),
+                memory_range: report.diagnostics.memory_range.as_ref().map(|g| {
+                    MemoryRangeGuardsView {
+                        memories: g.memories,
+                        guarded: g.guarded,
+                        guarded_names: g.guarded_names.clone(),
+                        exact: g.exact,
+                        reads: g.reads,
+                        writes: g.writes,
+                        free_bits: g.free_bits,
+                        unmatched: g.unmatched.clone(),
+                        unread: g.unread.clone(),
+                    }
+                }),
                 merged_clock_domains: report.diagnostics.merged_clock_domains.clone(),
                 config_values: report.diagnostics.applied_config_values.clone(),
                 cutpoints: report.diagnostics.cutpoint_signals.clone(),
@@ -3292,6 +3305,10 @@ pub struct ModelDiagnosticsView {
     /// Absent when the lift had no free cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead_free_cells: Option<DeadFreeCellsView>,
+    /// mununu#1338 — what the memory range pass did to the lift's unpacked arrays; absent when
+    /// the design has no memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_range: Option<MemoryRangeGuardsView>,
     /// The clock domains `merge_clock_domains` lifted onto one clock, each
     /// `"<net> (<edge>, <n> cells)"`, a derived clock suffixed `", derived: driven by \`<cell>\`"`;
     /// empty for a design on one root clock. Non-empty means the model ticks every one of them on
@@ -3333,6 +3350,35 @@ pub struct DeadFreeCellsView {
     pub removed_bits: u64,
     pub kept: usize,
     pub stopped: usize,
+}
+
+/// mununu#1338 — the tally of the memory range pass (`diagnostics.memory_range`): the unpacked
+/// arrays whose index can name a slot past the array, the reads past the end that are now a
+/// free value and the writes past the end that are now dropped.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryRangeGuardsView {
+    /// Memories the lift described.
+    pub memories: usize,
+    /// Memories whose index can leave the array: their ports were guarded.
+    pub guarded: usize,
+    /// The guarded memories by name.
+    #[serde(default)]
+    pub guarded_names: Vec<String>,
+    /// Memories whose index cannot leave the array: untouched.
+    pub exact: usize,
+    /// Reads past the end that are now a free value (each counted among the `x` constants).
+    pub reads: usize,
+    /// Writes past the end that are now dropped.
+    pub writes: usize,
+    /// Bits of the free values the guarded reads introduced.
+    pub free_bits: u64,
+    /// Memories the lift described that the model has no array for, left as they are.
+    #[serde(default)]
+    pub unmatched: Vec<String>,
+    /// Memories whose shape the lift gives in a form the pass does not read (an array whose
+    /// first index is negative), each with the reason: left as storage past their end.
+    #[serde(default)]
+    pub unread: Vec<String>,
 }
 
 /// One fault site of the posture (`diagnostics.fault_sites[]`).
