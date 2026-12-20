@@ -40,7 +40,7 @@
 - **Fixes:** #1353 (found while sweeping the readers of the alphabet for #1350), and the controller sibling found by enumerating every builder that copies a CLTS by label id.
 - **Class:** `label-store-of-a-copy` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1353_a_synthesised_controller_carries_its_plant_label_names`, `x1353_a_quotient_with_no_store_passed_keeps_the_label_names`, `x1353_context_eval_minimize_keeps_the_label_names`, `x1353_context_synth_emits_the_plant_label_names`.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 141 passed, 0 failed, 0 CRASHED — head 9c1d67c5 (fix 3dd48164 with main bfc9983c merged in; `make e2e` in `mununu-sva`, box, ended 2026-12-20T05:32Z)
 
 ## Not covered here
 
