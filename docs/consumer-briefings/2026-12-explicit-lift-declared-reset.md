@@ -43,7 +43,7 @@
 - **Class:** `reset-declaration` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1349_the_explicit_lift_holds_the_declared_resets_and_takes_none_from_a_name`, `x1297_the_explicit_model_starts_where_the_design_does_and_nowhere_it_does_not`, `x1297_a_reset_hold_of_several_cycles_is_answered`.
 - **Measured:** `mununu context eval --adapter btor2 --automaton Circuit --formula safety_bad_0` on a BTOR2 2-bit counter `q` with a 1-bit input `rst` and `bad` at `q == 3`. 0.5.12 (19f3ffce): initial states 1/1, exit 0, both with no sidecar and with a sidecar `reset_sequence` naming `rst` — `rst` was held by its name. This branch (3f839fd9, box, 2026-12-20): with no sidecar, initial 3/4, exit 2, and the "no reset was declared" warning naming `q`; with the sidecar, 1/1, exit 0.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 141 passed, 0 failed, 0 CRASHED — head 2b441a26 (code head 3f839fd9 with main 5a5def06 merged in; `make e2e` in `mununu-sva`, box, ended 2026-12-20T03:09Z)
 
 ## Not covered here
 
