@@ -1162,10 +1162,22 @@ fn dispatch_sv_yosys(
     // joint-vs-clustered cone comparison over its dep graph (surfaced on
     // `PartitionSummary::cluster_coi`). Empty seeds preserve the legacy
     // intrinsic-seed-only behaviour; a `None` floor uses the 0.5 default.
+    // mununu#1349 — the source's declared resets (`options.resets`) reach the explicit lift
+    // too, as they reach the safety-cube pass: the model holds them and starts from them, and
+    // nothing is taken from an input's name. An unreadable declaration is refused by the
+    // validation (`ConfigIssue::SourceResetsUnreadable`) before a run gets here.
+    let resets = crate::verify::config::declared_resets(options).map_err(|message| {
+        VerifyError::AdapterTranslationFailed {
+            source_id: source_id.to_string(),
+            adapter: crate::verify::config::PER_MODULE_COMPOSITION_ADAPTER.to_string(),
+            message,
+        }
+    })?;
     let opts = AdapterOptions {
         property_seeds: cluster_coi.property_seeds.clone(),
         cluster_similarity_floor: cluster_coi.similarity_floor,
         sidecar_json,
+        resets,
         ..AdapterOptions::default()
     };
 

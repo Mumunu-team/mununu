@@ -686,6 +686,9 @@ pub fn to_ir(
     // name that resolves in the whole circuit but is later sliced out of a
     // per-cluster cone does NOT warn — only genuine non-matches do.
     warn_unmatched_sidecar_signals(file, options, &mut warnings);
+    // mununu#1349 — a declared reset the lift cannot hold is said, against the whole design
+    // (before any cone slice drops an input), not dropped.
+    warn_declared_resets_not_held(file, options, &mut warnings)?;
 
     // R46-1/R46-2 (R.4.6) — cone restriction by SLICING. When the caller
     // (or the per-cluster fallback) requests a cone restriction, replace
@@ -3414,9 +3417,10 @@ fn enumerate_and_blast(
         })
         .collect();
 
-    // F1.0 — async-reset detection: the sidecar `reset_sequence` signal
-    // (if any) overrides the name heuristic.
-    let sidecar_reset = sidecar_reset_signal(options);
+    // F1.0 / mununu#1349 — the resets this lift holds: the declared ones and no others
+    // ([`explicit_lift_resets`], the same list the start state was written from).
+    let held_resets: std::collections::HashMap<String, u64> =
+        explicit_lift_resets(file, options)?.into_iter().collect();
     let input_meta: Vec<InputMeta> = inputs
         .iter()
         .enumerate()
@@ -3427,21 +3431,10 @@ fn enumerate_and_blast(
                 .unwrap_or_else(|| format!("in{idx}_n{}", l.nid));
             let is_clock = looks_like_clock(&symbol);
             let width = parser::bv_width(file, sort_of(&l.node)).expect("validated above");
-            // F1.0 — a clock is never also a reset; sidecar wins over the
-            // name heuristic. Only a 1-bit input is a reset: the same inputs
-            // `explicit_lift_resets` reads the start values under, so an input held
+            // F1.0 / mununu#1349 — a declared reset, never one taken from the name: the same
+            // inputs `explicit_lift_resets` gave the start values under, so an input held
             // inactive here is one whose reset values the model starts at.
-            let is_reset = if is_clock || width != 1 {
-                None
-            } else if let Some((rname, active_high)) = &sidecar_reset {
-                if rname == &symbol {
-                    Some(*active_high)
-                } else {
-                    looks_like_reset(&symbol)
-                }
-            } else {
-                looks_like_reset(&symbol)
-            };
+            let is_reset = held_resets.get(&symbol).map(|&inactive| inactive == 0);
             InputMeta {
                 nid: l.nid,
                 width,
@@ -4548,7 +4541,7 @@ fn build_cell_domains(
                 message: format!(
                     "adapter/btor2: the .mununu.json sidecar does not parse ({e}) — EVERYTHING it \
                      declares is ignored: cell domains (full bit-blast instead), the reset_sequence \
-                     (the name heuristic picks the reset), havoc / UF wraps, seeds and valuations; \
+                     (no reset is held unless the source declares one), havoc / UF wraps, seeds and valuations; \
                      memory declarations are checked separately and report this error themselves"
                 ),
                 location: None,
@@ -4646,59 +4639,41 @@ fn looks_like_clock(symbol: &str) -> bool {
     )
 }
 
-/// F1.0 (S-track KMTS-fidelity, 2026-06-14) — heuristic async-reset
-/// detection, mirroring [`looks_like_clock`]. Returns `Some(active_high)`
-/// when `symbol` names a reset, with the active level inferred from the
-/// conventional negation marker; `None` for non-reset names.
-///
-/// Why a name heuristic (like the clock one) rather than structural
-/// BTOR2 analysis: the native pipeline knows the reset from the SV
-/// `always_ff @(posedge clk or posedge rst)` syntax; Yosys lowers that
-/// into an `ite` reset-mux, losing the syntactic marker. The codebase
-/// already recovers the clock by name; reset follows the same precedent.
-/// A sidecar `reset_sequence.reset_input` overrides this (see
-/// [`sidecar_reset_signal`]). The allow-list is conservative to avoid
-/// false-positives (mis-pinning a real input would drop behaviour);
-/// a missed reset is safe (the fix simply doesn't apply).
-fn looks_like_reset(symbol: &str) -> Option<bool> {
-    let lower = symbol.to_ascii_lowercase();
-    let core = lower
-        .strip_prefix("i_")
-        .or_else(|| lower.strip_prefix("o_"))
-        .unwrap_or(lower.as_str());
-    let core = core
-        .strip_suffix("_i")
-        .or_else(|| core.strip_suffix("_o"))
-        .unwrap_or(core);
-    let active_low = matches!(
-        core,
-        "rst_n" | "resetn" | "rstn" | "reset_n" | "arstn" | "arst_n" | "nrst" | "nreset" | "rst_ni"
-    );
-    let active_high = matches!(
-        core,
-        "rst" | "reset" | "arst" | "srst" | "rst_i" | "reset_i"
-    );
-    if active_low {
-        Some(false)
-    } else if active_high {
-        Some(true)
-    } else {
-        None
+/// F1.0 / mununu#1349 — the resets declared for the explicit lift, as `(input, inactive value)`:
+/// the caller's (`AdapterOptions::resets`, a project source's `options.resets`) and the
+/// sidecar's `reset_sequence.reset_input` (active at `asserted_value`). Nothing is taken from an
+/// input's name: a reset is declared, as on every other reader (`reset-declaration` in
+/// `docs/defect-classes.md`). One signal declared at two levels is refused.
+fn declared_explicit_resets(options: &AdapterOptions) -> Result<Vec<(String, u64)>, AdapterError> {
+    let mut declared: Vec<(String, u64)> = options.resets.clone();
+    if let Some(json) = options.sidecar_json.as_ref()
+        // A sidecar that does not parse was already reported by `build_cell_domains`' warning
+        // (which names the reset among what is lost); here it is simply absent (mununu#803).
+        && let Ok(ann) =
+            serde_json::from_str::<crate::adapter::systemverilog::annotation::SvAnnotation>(json)
+        && let Some(seq) = ann.reset_sequence.as_ref()
+    {
+        declared.push((seq.reset_input.clone(), u64::from(seq.asserted_value == 0)));
     }
-}
-
-/// F1.0 — the sidecar-declared reset signal, if any: returns
-/// `(reset_input_name, active_high)` from a `reset_sequence` block. This
-/// overrides the [`looks_like_reset`] name heuristic. `active_high` is
-/// derived from `asserted_value` (non-zero ⇒ active-high).
-fn sidecar_reset_signal(options: &AdapterOptions) -> Option<(String, bool)> {
-    let json = options.sidecar_json.as_ref()?;
-    // A sidecar that does not parse was already reported by `build_cell_domains`' warning
-    // (which names the reset among what is lost); here it is simply absent (mununu#803).
-    let ann = serde_json::from_str::<crate::adapter::systemverilog::annotation::SvAnnotation>(json)
-        .ok()?;
-    let seq = ann.reset_sequence.as_ref()?;
-    Some((seq.reset_input.clone(), seq.asserted_value != 0))
+    let mut out: Vec<(String, u64)> = Vec::with_capacity(declared.len());
+    for (name, inactive) in declared {
+        match out.iter().find(|(n, _)| *n == name) {
+            Some((_, level)) if *level != inactive => {
+                return Err(AdapterError {
+                    kind: AdapterErrorKind::ParseError,
+                    message: format!(
+                        "the reset `{name}` is declared active both low and high (the sidecar's \
+                         `reset_sequence` and the source's `resets` disagree); declare it at the \
+                         one level at which it is active"
+                    ),
+                    location: None,
+                });
+            }
+            Some(_) => {}
+            None => out.push((name, inactive)),
+        }
+    }
+    Ok(out)
 }
 
 fn sort_of(node: &Node) -> Nid {
@@ -6194,34 +6169,96 @@ fn enumerate_initial_combos(
     combos
 }
 
-/// The resets of the explicit lift, as `(input, inactive level)`: the sidecar's
-/// `reset_sequence.reset_input` when it names one, and every 1-bit input whose name is a
-/// reset's ([`looks_like_reset`]). The same inputs the lift holds inactive on every step
-/// (`InputMeta::is_reset`); [`translate`] hands them to `reset_init::inject_reset_init`, which
-/// writes in the value each register takes in a cycle with them asserted.
-fn explicit_lift_resets(file: &Btor2File, options: &AdapterOptions) -> Vec<(String, u64)> {
+/// The resets of the explicit lift, as `(input, inactive level)`: each declared reset
+/// ([`declared_explicit_resets`]) that is a 1-bit input of `file` and not its clock. The same
+/// inputs the lift holds inactive on every step (`InputMeta::is_reset`); [`translate`] hands
+/// them to `reset_init::inject_reset_init`, which writes in the value each register takes in a
+/// cycle with them asserted. With none declared the list is empty: every input is free and a
+/// register the design does not initialise starts at any value (mununu#1349 — an input whose
+/// name looked like a reset's used to be held).
+fn explicit_lift_resets(
+    file: &Btor2File,
+    options: &AdapterOptions,
+) -> Result<Vec<(String, u64)>, AdapterError> {
+    let declared = declared_explicit_resets(options)?;
+    if declared.is_empty() {
+        return Ok(Vec::new());
+    }
     let symbols = parser::collect_symbols(file);
-    let sidecar_reset = sidecar_reset_signal(options);
-    file.lines
+    let holdable: std::collections::HashSet<&str> = file
+        .lines
         .iter()
         .filter_map(|l| {
             let Node::Input { sort, .. } = &l.node else {
                 return None;
             };
-            if parser::bv_width(file, *sort) != Some(1) {
-                return None;
-            }
             let symbol = symbols.get(&l.nid)?;
-            if looks_like_clock(symbol) {
-                return None;
-            }
-            let active_high = match &sidecar_reset {
-                Some((name, active_high)) if name == symbol => Some(*active_high),
-                _ => looks_like_reset(symbol),
-            }?;
-            Some((symbol.clone(), u64::from(!active_high)))
+            (parser::bv_width(file, *sort) == Some(1) && !looks_like_clock(symbol))
+                .then_some(symbol.as_str())
         })
-        .collect()
+        .collect();
+    Ok(declared
+        .into_iter()
+        .filter(|(name, _)| holdable.contains(name.as_str()))
+        .collect())
+}
+
+/// mununu#1349 — each declared reset the explicit lift does not hold, as a warning with the
+/// reason: no input of the design by that name (with the inputs it has), an input wider than
+/// one bit, or the input the lift reads as the clock.
+fn warn_declared_resets_not_held(
+    file: &Btor2File,
+    options: &AdapterOptions,
+    warnings: &mut Vec<AdapterWarning>,
+) -> Result<(), AdapterError> {
+    let declared = declared_explicit_resets(options)?;
+    if declared.is_empty() {
+        return Ok(());
+    }
+    let symbols = parser::collect_symbols(file);
+    let inputs: std::collections::BTreeMap<&str, Option<u32>> = file
+        .lines
+        .iter()
+        .filter_map(|l| {
+            let Node::Input { sort, .. } = &l.node else {
+                return None;
+            };
+            let symbol = symbols.get(&l.nid)?;
+            Some((symbol.as_str(), parser::bv_width(file, *sort)))
+        })
+        .collect();
+    for (name, _) in &declared {
+        let why = match inputs.get(name.as_str()) {
+            None => {
+                let names: Vec<&str> = inputs.keys().copied().collect();
+                format!(
+                    "the design has no input by that name (its inputs: {})",
+                    if names.is_empty() {
+                        "none".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                )
+            }
+            Some(width) if *width != Some(1) => format!(
+                "the input is {} bits wide, and a reset the lift holds is one bit",
+                width.map_or_else(|| "not".to_string(), |w| w.to_string())
+            ),
+            Some(_) if looks_like_clock(name) => {
+                "the lift reads that input as the clock (by its name)".to_string()
+            }
+            Some(_) => continue,
+        };
+        warnings.push(AdapterWarning {
+            kind: WarningKind::ApproximateTranslation,
+            message: format!(
+                "the declared reset `{name}` is not held: {why}. Nothing is held for it, so the \
+                 model starts from no reset of it; declare an input of the design."
+            ),
+            location: None,
+        });
+    }
+    Ok(())
 }
 
 /// mununu#1297 — the registers that start at any value in the explicit model, as a warning
@@ -6259,7 +6296,9 @@ fn free_start_warning(
         .map(|im| im.symbol.as_str())
         .collect();
     let reset = if resets.is_empty() {
-        "no reset was found".to_string()
+        "no reset was declared (the sidecar's `reset_sequence`, or a project source's \
+         `options.resets`; nothing is taken from an input's name)"
+            .to_string()
     } else {
         format!(
             "the reset ({}) does not give them a value",
@@ -7070,7 +7109,7 @@ pub fn translate(content: &str, options: &AdapterOptions) -> Result<AdapterOutpu
     // mununu#1297 — the value each register takes under the reset, written in as its `init`
     // by the reader every other path uses. A register the reset does not set gets none and
     // starts at any value (`enumerate_and_blast`).
-    let resets = explicit_lift_resets(&super::parser::parse(content)?, options);
+    let resets = explicit_lift_resets(&super::parser::parse(content)?, options)?;
     let content = super::reset_init::inject_reset_init(content, &resets)?;
     // A state nothing drives is free at every step (a cut point, an `x` constant of the design,
     // mununu#1216): read here as the input it is, not as a register held at one value.
@@ -10396,19 +10435,86 @@ mod tests {
 
     // ---- F1 (S-track KMTS-fidelity) — async-reset modeling ----
 
+    /// mununu#1349 — the explicit lift holds the declared resets and no others. An input whose
+    /// name looks like a reset's (`rst`) is an input like any other until it is declared, and
+    /// then the model starts from it; a declaration the lift
+    /// cannot hold is said, with the design's inputs; one reset declared at two levels is
+    /// refused. Before, every 1-bit input whose name looked like a reset's was held on every
+    /// step and the start state was written from it.
     #[test]
-    fn f1_looks_like_reset_heuristic() {
-        assert_eq!(looks_like_reset("rst"), Some(true));
-        assert_eq!(looks_like_reset("reset"), Some(true));
-        assert_eq!(looks_like_reset("arst"), Some(true));
-        assert_eq!(looks_like_reset("i_rst"), Some(true)); // i_ affix stripped
-        assert_eq!(looks_like_reset("rst_n"), Some(false)); // active-low
-        assert_eq!(looks_like_reset("resetn"), Some(false));
-        assert_eq!(looks_like_reset("arst_n"), Some(false));
-        assert_eq!(looks_like_reset("rst_ni"), Some(false));
-        assert_eq!(looks_like_reset("clk"), None);
-        assert_eq!(looks_like_reset("data"), None);
-        assert_eq!(looks_like_reset("address"), None); // contains no reset word
+    fn x1349_the_explicit_lift_holds_the_declared_resets_and_takes_none_from_a_name() {
+        // `q` is 2 bits; `rst` high loads 1, else 2; `bad` when `q` is 3.
+        const RST: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 state 2 q\n4 constd 2 1\n\
+                               5 constd 2 2\n6 input 1 rst\n7 ite 2 6 4 5\n8 next 2 3 7\n\
+                               9 ones 2\n10 eq 1 3 9\n11 bad 10\n";
+        let run = |resets: &[(&str, u64)], sidecar: Option<serde_json::Value>| {
+            translate(
+                RST,
+                &AdapterOptions {
+                    resets: resets.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+                    sidecar_json: sidecar.map(|s| s.to_string()),
+                    ..Default::default()
+                },
+            )
+        };
+        let starts = |out: &AdapterOutput| {
+            let mut s: Vec<String> = out
+                .ctxdsl
+                .lines()
+                .filter(|l| l.contains(" initial"))
+                .filter_map(|l| {
+                    Some(
+                        l.trim()
+                            .strip_prefix("state ")?
+                            .split_whitespace()
+                            .next()?
+                            .to_string(),
+                    )
+                })
+                .collect();
+            s.sort_unstable();
+            s
+        };
+        // Not declared: free, and both of its values drive the model.
+        let free = run(&[], None).expect("lifts");
+        assert_eq!(starts(&free), ["s0", "s1", "s2", "s3"], "{}", free.ctxdsl);
+        assert!(
+            free.ctxdsl.contains("rst_0") || free.ctxdsl.contains("rst_1"),
+            "an undeclared input stays in the model's alphabet:\n{}",
+            free.ctxdsl
+        );
+        // Declared (active high): held low on every step, the start is the value it loads.
+        let held = run(&[("rst", 0)], None).expect("lifts");
+        assert_eq!(starts(&held), ["s1"], "{}", held.ctxdsl);
+        // The same declaration through the sidecar's `reset_sequence`.
+        let sidecar = serde_json::json!({
+            "$schema": "mununu_sv_annotation_v1", "module": "t",
+            "reset_sequence": {"reset_input": "rst", "asserted_value": 1, "hold_cycles": 1}
+        });
+        let by_sidecar = run(&[], Some(sidecar.clone())).expect("lifts");
+        assert_eq!(starts(&by_sidecar), ["s1"], "{}", by_sidecar.ctxdsl);
+        // A declared name that is no input: said, with the inputs, and nothing held.
+        let unknown = run(&[("rst_ni", 1)], None).expect("lifts");
+        assert_eq!(starts(&unknown), ["s0", "s1", "s2", "s3"]);
+        let said: Vec<&str> = unknown
+            .warnings
+            .iter()
+            .map(|w| w.message.as_str())
+            .filter(|m| m.contains("`rst_ni` is not held"))
+            .collect();
+        assert_eq!(said.len(), 1, "{:?}", unknown.warnings);
+        assert!(said[0].contains("its inputs: rst"), "{}", said[0]);
+        // Declared at two levels (the source active high, the sidecar active low): refused.
+        let low = serde_json::json!({
+            "$schema": "mununu_sv_annotation_v1", "module": "t",
+            "reset_sequence": {"reset_input": "rst", "asserted_value": 0, "hold_cycles": 1}
+        });
+        let err = run(&[("rst", 0)], Some(low)).expect_err("two levels");
+        assert!(
+            err.message.contains("active both low and high"),
+            "{}",
+            err.message
+        );
     }
 
     /// mununu#1297 — where the explicit model starts, by where a register's start value comes
@@ -10424,6 +10530,8 @@ mod tests {
             what: &'static str,
             btor2: &'static str,
             sidecar: Option<serde_json::Value>,
+            // mununu#1349 — the resets the caller declares (`AdapterOptions::resets`).
+            resets: &'static [(&'static str, u64)],
             starts: &'static [&'static str],
             // A fragment of the start-value warning, or `None` when every register has a value.
             warns: Option<&'static str>,
@@ -10475,6 +10583,7 @@ mod tests {
                 what: "a declaration initializer",
                 btor2: INITIALISED,
                 sidecar: None,
+                resets: &[],
                 starts: &["s2"],
                 warns: None,
                 bounded: None,
@@ -10483,14 +10592,45 @@ mod tests {
                 what: "no start value and no reset: every value (it was 0 alone)",
                 btor2: HOLDS,
                 sidecar: None,
+                resets: &[],
                 starts: &["s0", "s1", "s2", "s3"],
-                warns: Some("no reset was found: q."),
+                warns: Some("no reset was declared"),
                 bounded: None,
             },
             Case {
-                what: "the value the reset leaves",
+                what: "the value the declared reset leaves",
                 btor2: RESET,
                 sidecar: None,
+                resets: &[("rst", 0)],
+                starts: &["s1"],
+                warns: None,
+                bounded: None,
+            },
+            Case {
+                what: "the same design with no reset declared: `rst` is an input like any \
+                       other, nothing is taken from its name (mununu#1349; it was held)",
+                btor2: RESET,
+                sidecar: None,
+                resets: &[],
+                starts: &["s0", "s1", "s2", "s3"],
+                warns: Some("no reset was declared"),
+                bounded: None,
+            },
+            Case {
+                what: "a declared name that is no input of the design: nothing is held",
+                btor2: RESET,
+                sidecar: None,
+                resets: &[("rst_ni", 1)],
+                starts: &["s0", "s1", "s2", "s3"],
+                warns: Some("no reset was declared"),
+                bounded: None,
+            },
+            Case {
+                what: "the source's `resets` and the sidecar's `reset_sequence` naming the same \
+                       reset at the same level: one reset",
+                btor2: RESET,
+                sidecar: Some(reset_sequence("rst", 1, 1)),
+                resets: &[("rst", 0)],
                 starts: &["s1"],
                 warns: None,
                 bounded: None,
@@ -10499,6 +10639,7 @@ mod tests {
                 what: "the value a reset the sidecar names leaves",
                 btor2: RESET_NAMED_CLEAR,
                 sidecar: Some(reset_sequence("clear", 1, 1)),
+                resets: &[],
                 starts: &["s1"],
                 warns: None,
                 bounded: None,
@@ -10507,14 +10648,16 @@ mod tests {
                 what: "the same design when nothing names the reset: `clear` is an input",
                 btor2: RESET_NAMED_CLEAR,
                 sidecar: None,
+                resets: &[],
                 starts: &["s0", "s1", "s2", "s3"],
-                warns: Some("no reset was found: q."),
+                warns: Some("no reset was declared"),
                 bounded: None,
             },
             Case {
                 what: "a register that holds through the reset (it was 0, simulated from 0)",
                 btor2: HOLDS_THROUGH_RESET,
                 sidecar: None,
+                resets: &[("rst", 0)],
                 starts: &["s0", "s1", "s2", "s3"],
                 warns: Some("the reset (rst) does not give them a value: q."),
                 bounded: None,
@@ -10523,6 +10666,7 @@ mod tests {
                 what: "start values a sidecar lists: applied, and said to be an assumption",
                 btor2: HOLDS,
                 sidecar: Some(signal(serde_json::json!({"bounded_init": [0, 2]}))),
+                resets: &[],
                 starts: &["s0", "s2"],
                 warns: None,
                 bounded: Some("assumed from the sidecar's `bounded_init`: q in {0, 2}."),
@@ -10531,6 +10675,7 @@ mod tests {
                 what: "start values a sidecar lists for a register the design initialises",
                 btor2: INITIALISED,
                 sidecar: Some(signal(serde_json::json!({"bounded_init": [0, 1]}))),
+                resets: &[],
                 starts: &["s2"],
                 warns: None,
                 bounded: Some("`bounded_init` not applied to q:"),
@@ -10539,6 +10684,7 @@ mod tests {
                 what: "a `reset_sequence` over a register with an initializer: the initializer",
                 btor2: INITIALISED,
                 sidecar: Some(reset_sequence("rst", 1, 1)),
+                resets: &[],
                 starts: &["s2"],
                 warns: None,
                 bounded: None,
@@ -10547,22 +10693,29 @@ mod tests {
                 what: "an empty list narrows nothing",
                 btor2: HOLDS,
                 sidecar: Some(signal(serde_json::json!({"bounded_init": []}))),
+                resets: &[],
                 starts: &["s0", "s1", "s2", "s3"],
-                warns: Some("no reset was found: q."),
+                warns: Some("no reset was declared"),
                 bounded: None,
             },
             Case {
                 what: "one register initialised, one not: the product",
                 btor2: MIXED,
                 sidecar: None,
+                resets: &[],
                 starts: &["s0", "s2"],
-                warns: Some("no reset was found: q2."),
+                warns: Some("no reset was declared"),
                 bounded: None,
             },
         ];
         for case in cases {
             let opts = AdapterOptions {
                 sidecar_json: case.sidecar.as_ref().map(|s| s.to_string()),
+                resets: case
+                    .resets
+                    .iter()
+                    .map(|(name, inactive)| (name.to_string(), *inactive))
+                    .collect(),
                 ..Default::default()
             };
             let out = translate(case.btor2, &opts)
@@ -10607,9 +10760,17 @@ mod tests {
                     );
                 }
             }
-            // The reset is held inactive on every step and is no label of the model.
-            assert!(
-                !out.ctxdsl.contains("rst_0") && !out.ctxdsl.contains("rst_1"),
+            // A declared reset is held inactive on every step and is no label of the model;
+            // an undeclared `rst` is an input like any other (mununu#1349).
+            let rst_declared = case.resets.iter().any(|(name, _)| *name == "rst")
+                || case
+                    .sidecar
+                    .as_ref()
+                    .is_some_and(|s| s["reset_sequence"]["reset_input"] == "rst");
+            let rst_free = case.btor2.contains("input 1 rst\n") && !rst_declared;
+            assert_eq!(
+                out.ctxdsl.contains("rst_0") || out.ctxdsl.contains("rst_1"),
+                rst_free,
                 "{}",
                 case.what
             );
@@ -10617,7 +10778,7 @@ mod tests {
 
         // A start value the model has no state for is refused, by the register's name (it
         // started at state 0 with nothing said): the design's own, then a sidecar's.
-        let counter = |bound: u64, extra: serde_json::Value| {
+        let counter = |bound: u64, extra: serde_json::Value, resets: &[(&str, u64)]| {
             let mut q = serde_json::json!({
                 "name": "q", "abstraction": "bounded_counter", "bound": bound
             });
@@ -10631,6 +10792,7 @@ mod tests {
                     })
                     .to_string(),
                 ),
+                resets: resets.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
                 ..Default::default()
             }
         };
@@ -10638,19 +10800,19 @@ mod tests {
             (
                 "an initializer outside the abstraction",
                 INITIALISED,
-                counter(1, serde_json::json!({})),
+                counter(1, serde_json::json!({}), &[]),
                 ["the register `q` starts at 2", "Widen the entry"],
             ),
             (
                 "a reset value outside the abstraction",
                 RESET,
-                counter(0, serde_json::json!({})),
+                counter(0, serde_json::json!({}), &[("rst", 0)]),
                 ["the register `q` starts at 1", "Widen the entry"],
             ),
             (
                 "a `bounded_init` with no value of the abstraction",
                 HOLDS,
-                counter(1, serde_json::json!({"bounded_init": [3]})),
+                counter(1, serde_json::json!({"bounded_init": [3]}), &[]),
                 ["`bounded_init` for `q` lists only values", "listed: 3"],
             ),
         ];
