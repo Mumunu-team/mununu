@@ -30,8 +30,7 @@
 //!   in bisimulation semantics." *JACM*, 43(3):555-600.
 
 use crate::clts::{
-    Clts, CltsBuilder, CltsError, CltsResult, DefaultLabelIdx, DefaultStateIdx,
-    LabelControllability, LabelId, StateId,
+    Clts, CltsBuilder, CltsError, CltsResult, DefaultLabelIdx, DefaultStateIdx, LabelId, StateId,
 };
 use bitvec::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -56,8 +55,9 @@ pub struct MinimizationReport {
 /// Returns `None` if the CLTS is already minimal (no states can be merged).
 /// Returns `Some((minimized_clts, report))` if reduction occurred.
 ///
-/// When `label_store` is provided, the builder reuses the shared label store
-/// (preserving label IDs across contexts). When `None`, a fresh store is used.
+/// When `label_store` is provided, the builder reuses that store, which must be the one the
+/// CLTS's label ids index (the shared store of a context it was built with). When `None`, the
+/// result keeps the CLTS's own labels at their ids (mununu#1353).
 pub fn minimize_bisimulation(
     clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
     label_store: Option<crate::clts::LabelStoreBuilder<DefaultLabelIdx>>,
@@ -120,11 +120,13 @@ pub fn minimize_bisimulation(
     }
 
     // Build the minimized CLTS
-    let mut builder = if let Some(store) = label_store {
-        CltsBuilder::with_label_store(store)
-    } else {
-        Clts::builder()
-    };
+    // mununu#1353 — the steps and the alphabet are copied by label id, so the builder holds the
+    // ids' own store: the caller's shared one, or else this CLTS's. A fresh store (as before)
+    // left every step of the result with no label name, and a guarded modality matched none.
+    let mut builder = CltsBuilder::with_label_store(match label_store {
+        Some(store) => store,
+        None => clts.label_store_builder()?,
+    });
     builder.reserve_states(class_info.len());
 
     let mut mapping: HashMap<StateId<DefaultStateIdx>, StateId<DefaultStateIdx>> = HashMap::new();
@@ -195,22 +197,7 @@ pub fn minimize_bisimulation(
 
     // mununu#1350 — carry the alphabet with its classes, a label no step carries included (a
     // composed product's member label, a declared one): merging states does not shrink it.
-    for (alphabet, class) in [
-        (
-            clts.controllable_alphabet(),
-            LabelControllability::Controllable,
-        ),
-        (
-            clts.uncontrollable_alphabet(),
-            LabelControllability::Uncontrollable,
-        ),
-        (clts.internal_alphabet(), LabelControllability::Internal),
-    ] {
-        for &label_id in alphabet {
-            builder.set_label_controllability(label_id, class);
-            builder.declare_in_alphabet(label_id);
-        }
-    }
+    builder.declare_alphabet_of(clts);
 
     let minimized = builder.build()?;
     Ok(Some((minimized, report)))
@@ -332,6 +319,47 @@ mod tests {
         builder.build().unwrap()
     }
 
+    /// mununu#1353 — with no store passed, the quotient keeps the CLTS's own labels: every step
+    /// has its name and the alphabet is the source's. Before, a fresh store left the steps with
+    /// ids that named nothing, an empty alphabet, and a guarded modality matching no step.
+    #[test]
+    fn x1353_a_quotient_with_no_store_passed_keeps_the_label_names() {
+        let mut builder = Clts::builder();
+        builder.state("s0").initial("s0");
+        builder.state("s1");
+        builder.state("s2");
+        let go = builder.labels().intern(["go"]).unwrap();
+        let tick = builder.labels().intern(["tick"]).unwrap();
+        builder.set_label_controllability(tick, LabelControllability::Uncontrollable);
+        builder.transition("s0", &[go], "s1");
+        builder.transition("s0", &[go], "s2");
+        builder.transition("s1", &[tick], "s1");
+        builder.transition("s2", &[tick], "s2");
+        let clts = builder.build().unwrap();
+        let (minimized, _) = minimize_bisimulation(&clts, None)
+            .unwrap()
+            .expect("s1 and s2 merge");
+        let mut alphabet = minimized.alphabet();
+        alphabet.sort();
+        assert_eq!(alphabet, ["go", "tick"]);
+        for state in minimized.states() {
+            for t in minimized.outgoing(state) {
+                for &id in t.labels() {
+                    assert!(minimized.label_payload(id).is_some(), "a step with no name");
+                }
+            }
+        }
+        let class = |name: &str| {
+            minimized
+                .controllable_alphabet()
+                .iter()
+                .chain(minimized.uncontrollable_alphabet())
+                .find(|id| minimized.label_payload(**id).is_some_and(|p| p == [name]))
+                .and_then(|id| minimized.label_controllability(*id))
+        };
+        assert_eq!(class("go"), Some(LabelControllability::Controllable));
+        assert_eq!(class("tick"), Some(LabelControllability::Uncontrollable));
+    }
     #[test]
     fn diamond_merges_bisimilar_states() {
         let clts = build_diamond_clts();

@@ -1719,6 +1719,18 @@ impl<S: IdStorage, L: IdStorage> Clts<S, L> {
     pub(crate) fn label_entries(&self) -> impl Iterator<Item = &[String]> {
         self.labels.entries()
     }
+
+    /// mununu#1353 — a label store builder holding this CLTS's own labels at their own ids: the
+    /// store a builder needs when it copies this CLTS's steps, alphabet or classes by label id
+    /// (`transition_ids`, `set_label_controllability`, `declare_in_alphabet`). A builder over
+    /// any other store reads those ids as other labels, or as none.
+    pub fn label_store_builder(&self) -> CltsResult<LabelStoreBuilder<L>> {
+        let mut store = LabelStoreBuilder::default();
+        // Entries are interned canonical and distinct, so interning them in order gives each
+        // the id it has here.
+        store.absorb(self.labels.entries())?;
+        Ok(store)
+    }
 }
 
 impl<S: IdStorage, L: IdStorage> Drop for Clts<S, L> {
@@ -2327,6 +2339,32 @@ impl<S: IdStorage, L: IdStorage> CltsBuilder<S, L> {
     /// default, like any other label).
     pub fn declare_in_alphabet(&mut self, label: LabelId<L>) -> &mut Self {
         self.declared_labels.insert(label);
+        self
+    }
+
+    /// mununu#1350 / mununu#1353 — declares every label of `source`'s alphabet in this one, with
+    /// its class, a label no step carries included: what a builder that copies `source` (a
+    /// quotient, a controller pruned from it) keeps, since copying states and steps does not
+    /// change the alphabet. Ids are read as they are, so this builder must hold `source`'s
+    /// labels at their ids ([`Clts::label_store_builder`], or the shared store `source` was
+    /// built over).
+    pub fn declare_alphabet_of<S2: IdStorage>(&mut self, source: &Clts<S2, L>) -> &mut Self {
+        for (alphabet, class) in [
+            (
+                source.controllable_alphabet(),
+                LabelControllability::Controllable,
+            ),
+            (
+                source.uncontrollable_alphabet(),
+                LabelControllability::Uncontrollable,
+            ),
+            (source.internal_alphabet(), LabelControllability::Internal),
+        ] {
+            for &label_id in alphabet {
+                self.set_label_controllability(label_id, class);
+                self.declare_in_alphabet(label_id);
+            }
+        }
         self
     }
 
