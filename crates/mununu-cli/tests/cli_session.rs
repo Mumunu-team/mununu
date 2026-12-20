@@ -273,6 +273,133 @@ context repro_bug {
     Ok(())
 }
 
+/// mununu#1353 — `context eval --minimize` evaluates on a model that keeps its label names: a
+/// guarded box over a label that fires from the start is violated, as it is without
+/// `--minimize`. Before, the minimised model had no label names, so `[labels = {go}] false`
+/// held vacuously.
+#[test]
+fn x1353_context_eval_minimize_keeps_the_label_names() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("repro_1353.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context M {
+    automata {
+        automaton S {
+            controllable { }
+            states { state S0 initial; state S1; state S2; }
+            transitions {
+                transition S0 -> S1 on label go;
+                transition S0 -> S2 on label go;
+                transition S1 -> S1 on label tick;
+                transition S2 -> S2 on label tick;
+            }
+        }
+    }
+    mu_formulas {
+        formula go_never { over S; body = [labels = {go}] false; }
+        formula go_possible { over S; body = <labels = {go}> true; }
+    }
+}
+"#,
+    )?;
+    let file = path.to_str().unwrap();
+    for minimize in [false, true] {
+        // A violated formula exits 2 (the CI gate), a satisfied one 0.
+        for (formula, expected, code) in [
+            ("go_never", "Initial states satisfying: 0/1", 2),
+            ("go_possible", "Initial states satisfying: 1/1", 0),
+        ] {
+            let mut args = vec![
+                "--quiet",
+                "context",
+                "eval",
+                "--automaton",
+                "S",
+                "--formula",
+                formula,
+            ];
+            if minimize {
+                args.push("--minimize");
+            }
+            args.push(file);
+            assert_cmd::cargo::cargo_bin_cmd!("mununu")
+                .args(&args)
+                .assert()
+                .code(code)
+                .stdout(predicate::str::contains(expected));
+        }
+    }
+    Ok(())
+}
+
+/// mununu#1353 (the synthesis sibling) — a controller synthesised over the second automaton of a
+/// context carries that automaton's label names and classes in its `--emit-dsl` snapshot. Before,
+/// it was built over the context's shared label store, where the plant's label ids name another
+/// automaton's labels, and it declared no class.
+#[test]
+fn x1353_context_synth_emits_the_plant_label_names() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("two.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context two {
+    automata {
+        automaton A {
+            controllable { label a1; label a2; }
+            states { state A0 initial; state A1; }
+            transitions { transition A0 -> A1 on label a1; transition A1 -> A0 on label a2; }
+        }
+        automaton B {
+            controllable { label go; }
+            states { state B0 initial; state B1; }
+            transitions { transition B0 -> B1 on label go; transition B1 -> B0 on label back; }
+        }
+    }
+    mu_formulas { formula always { over B; body = nu X. ([] X); } }
+}
+"#,
+    )?;
+    let emitted = temp.path().join("controller.ctxdsl");
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "synth",
+            "--automaton",
+            "B",
+            "--formula",
+            "always",
+            "--emit-dsl",
+            emitted.to_str().unwrap(),
+            path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Realizable: yes"));
+    let dsl = fs::read_to_string(&emitted)?;
+    for name in ["go", "back"] {
+        assert!(
+            dsl.contains(&format!("label {name}")),
+            "`{name}` missing:\n{dsl}"
+        );
+    }
+    for name in ["a1", "a2"] {
+        assert!(
+            !dsl.contains(&format!("label {name}")),
+            "`{name}` is A's:\n{dsl}"
+        );
+    }
+    // The classes are the plant's: `back` is uncontrollable. Before, the controller declared no
+    // class and the snapshot called every step controllable (on every run; the wrong names came
+    // on 8 of 12 runs of 0.5.12, by the order the context registered its automata).
+    assert!(dsl.contains("on label go; // controllable"), "{dsl}");
+    assert!(dsl.contains("on label back; // uncontrollable"), "{dsl}");
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // `mununu verify` — the general N-source verification CLI (A2.5).
 // ---------------------------------------------------------------------------
