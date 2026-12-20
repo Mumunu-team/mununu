@@ -705,6 +705,14 @@ pub(super) fn build_notes(
             .as_ref()
             .and_then(crate::adapter::btor2::dead_free_cells::note),
     );
+    // mununu#1338 — the unpacked arrays whose accesses past the end are now a free read or a
+    // dropped write (Info): why the `x` count has a cell per such read, and what a write past
+    // the end does in the model.
+    notes.extend(
+        d.memory_range
+            .as_ref()
+            .and_then(crate::adapter::btor2::memory_range::note),
+    );
 
     // Config concretization (ScopeCaveat) — H.J.b; present only when the user
     // pinned config inputs to constants.

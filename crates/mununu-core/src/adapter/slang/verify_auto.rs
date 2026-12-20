@@ -574,6 +574,11 @@ pub struct ModelDiagnostics {
     /// undecided. `None` when the lift had no free cell. The `x-not-observable` note is built
     /// from it; [`Self::x_constants`] counts the cells that stayed.
     pub dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
+    /// mununu#1338 — what the memory range pass did to the lift's unpacked arrays: the
+    /// memories whose index can leave the array, the reads past the end now free (counted in
+    /// [`Self::x_constants`]) and the writes past the end now dropped. `None` when the design
+    /// has no memory. The `memory-past-the-end` note is built from it.
+    pub memory_range: Option<crate::adapter::btor2::memory_range::MemoryRangeGuards>,
     /// The RTL front end that produced the lift (`SvFrontend::lift_label`): `yosys-slang
     /// (read_slang)` on every product lift (N1, 2026-11-04 — one front end, so the #464/#465
     /// class of two lifts disagreeing on partial writes is gone by construction); `read_verilog
@@ -5318,6 +5323,8 @@ pub(crate) struct PreLift {
     pub trace_names: crate::trace::TraceNames,
     /// mununu#1315 — the lift's unobservable-cell tally (`SvLiftResult::dead_free_cells`).
     pub dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
+    /// mununu#1338 — the lift's memory range tally (`SvLiftResult::memory_range`).
+    pub memory_range: Option<crate::adapter::btor2::memory_range::MemoryRangeGuards>,
 }
 
 /// Run the SV → BTOR2 lift (yosys) with the `auto_stub_flops` re-lift. Pure function of
@@ -5485,6 +5492,7 @@ pub(crate) fn lift_sv(
         frontend_used: lift.frontend_used,
         backend_retry: lift.backend_retry,
         dead_free_cells: lift.dead_free_cells,
+        memory_range: lift.memory_range,
         trace_names: crate::trace::TraceNames {
             aliases: crate::adapter::yosys::trace_aliases(&lift.flat_netlist_json),
             clocks: lift.clock_domains.iter().map(|d| d.net.clone()).collect(),
@@ -5937,10 +5945,12 @@ pub(crate) fn prepare_model(
         clock_domains,
         trace_names,
         dead_free_cells,
+        memory_range,
     } = lift_sv(sources, yosys_opts, opts)?;
-    // mununu#1315 — the lift ran the unobservable-cell pass (`yosys::unobservable_cells_removed`,
-    // every `sv` verb's lift does, mununu#1328); its tally reaches the report.
+    // mununu#1315, mununu#1338 — the lift ran its model passes (`yosys::lift_model_passes`,
+    // every `sv` verb's lift does, mununu#1328); their tallies reach the report.
     report.diagnostics.dead_free_cells = dead_free_cells;
+    report.diagnostics.memory_range = memory_range;
     let mut trace_names = trace_names;
     fill_declarations(&mut trace_names, &declarations);
     report.diagnostics.trace_names = trace_names;
@@ -16928,6 +16938,17 @@ module uart_tx(); endmodule"#;
                     kept: 1,
                     ..Default::default()
                 }),
+                memory_range: Some(crate::adapter::btor2::memory_range::MemoryRangeGuards {
+                    memories: 1,
+                    guarded: 1,
+                    guarded_names: vec!["mem".into()],
+                    exact: 0,
+                    reads: 2,
+                    writes: 1,
+                    free_bits: 16,
+                    unmatched: Vec::new(),
+                    unread: Vec::new(),
+                }),
                 ..Default::default()
             },
             ..Default::default()
@@ -16948,10 +16969,11 @@ module uart_tx(); endmodule"#;
                 .map(|n| n.items.clone())
                 .collect()
         };
-        let want: [Vec<String>; 7] = [
+        let want: [Vec<String>; 8] = [
             Vec::new(),
             vec!["u_dec.o".to_string()],
             Vec::new(),
+            vec!["mem".to_string()],
             vec!["WIDTH=8".to_string()],
             vec!["busy".to_string()],
             vec!["prim_flop".to_string()],
