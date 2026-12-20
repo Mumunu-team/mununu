@@ -671,8 +671,10 @@ impl<'a> Rewriter<'a> {
     }
 }
 
-/// The `memory-past-the-end` note (Info): what the pass guarded, and what it could not match.
-/// `None` when no memory was guarded and every one the dump named was found.
+/// The `memory-past-the-end` note: what the pass guarded, and what it could not match or read.
+/// Info when every memory is guarded or exact; a soundness caveat when one is left as storage
+/// past its end (`unmatched` or `unread`).
+/// `None` when no memory was guarded and every one the dump named was found and read.
 pub(crate) fn note(
     g: &MemoryRangeGuards,
 ) -> Option<crate::adapter::slang::verify_auto::VerificationNote> {
