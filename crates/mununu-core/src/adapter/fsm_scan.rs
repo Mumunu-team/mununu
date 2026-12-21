@@ -2,7 +2,7 @@
 //!
 //! Discovers the FSM-like state registers of a BTOR2 design, derives each one's set of
 //! **legal encodings** from the design (the constants its own logic compares it
-//! against, plus its reset value), and checks — starting from the real reset state —
+//! against, plus its start value), and checks — starting from the declared reset's state —
 //! whether any **illegal** encoding (a value outside that set) is reachable. A
 //! reachable illegal encoding is an unambiguous defect: some input drives the FSM to a
 //! value it never legally holds (an incomplete `case`, a missing `default`, a decoder
@@ -23,12 +23,14 @@
 //! # Starting from a legal state
 //!
 //! Reachability must start from a LEGAL encoding. yosys-lifted RTL carries no `init`
-//! line (reset is an explicit signal), so [`inject_reset_init`] derives the post-reset
-//! state (one held-reset cycle) and seeds `init` lines, and the recognized reset inputs
-//! are pinned inactive ([`pin_inputs_to_constants`]) — the same "verified out of reset"
-//! discipline verify-auto uses. Without this the init-less power-on default 0 is itself
-//! an illegal sparse encoding and the scan would trivially "find" it. Hand-written
-//! BTOR2 that already carries `init` lines is left as-is.
+//! line (reset is an explicit signal). The reset is DECLARED (`--reset SIGNAL=low|high`, API
+//! `resets`), as the established formal tools have it: [`hold_declared_resets`] derives the
+//! post-reset state (one cycle with the declared resets asserted), seeds `init` lines, and holds
+//! the declared resets inactive — the same discipline `sv verify-auto` uses. With no
+//! declaration nothing is held and nothing is inferred (mununu#1342): every input is free, and
+//! a register the design neither initialises nor resets starts at any value, illegal encodings
+//! included, which the start-value note says with the remedy. Hand-written BTOR2 that already
+//! carries `init` lines is left as-is.
 //!
 //! # Scope
 //!
@@ -55,11 +57,10 @@ use crate::adapter::btor2::ast::{Btor2File, Nid, Node, Op};
 use crate::adapter::btor2::bad_monitor::emit_ag_state_in_set_monitor_by_nid;
 use crate::adapter::btor2::bit_blast::resolve_btor2_constant;
 use crate::adapter::btor2::parser;
-use crate::adapter::btor2::pin::pin_inputs_to_constants;
-use crate::adapter::btor2::reset_init::inject_reset_init;
+use crate::adapter::btor2::reset_init::hold_declared_resets;
 use crate::adapter::reach_portfolio::decide_reach_portfolio;
 use crate::verdict::PropertyVerdict;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 /// The default "FSM-like" width bound: a state register wider than this is treated as
 /// a datapath / counter and skipped (256 encodings is a generous enum ceiling).
@@ -122,17 +123,18 @@ impl FsmFinding {
 /// illegal encoding is reachable for each. Returns one [`FsmFinding`] per checked
 /// register (registers without a non-trivial legal set are skipped). See the module
 /// docs.
-pub fn fsm_encoding_scan(btor2: &str, max_width: u32) -> Result<Vec<FsmFinding>, String> {
+///
+/// `resets` are the declared resets (`--reset SIGNAL=low|high`, API `resets`), as `(signal,
+/// inactive value)`: the scan starts from the state they leave and holds them inactive. With
+/// none declared nothing is held and nothing is inferred (mununu#1342): every input is free, and
+/// a register the design does not initialise starts at any value.
+pub fn fsm_encoding_scan(
+    btor2: &str,
+    max_width: u32,
+    resets: &[(String, u64)],
+) -> Result<Vec<FsmFinding>, String> {
     let file = parser::parse(btor2).map_err(|e| format!("parsing BTOR2: {}", e.message))?;
-    let symbols = parser::collect_symbols(&file);
-
-    // Establish a legal start: seed `init` at the post-reset state and pin the resets
-    // inactive (no-op for a design that already carries `init` lines / has no reset).
-    let resets = detect_resets(&file, &symbols);
-    let mut seeded = inject_reset_init(btor2, &resets)
-        .map_err(|e| format!("seeding reset init: {}", e.message))?;
-    let (pinned, _) = pin_inputs_to_constants(&seeded, &resets);
-    seeded = pinned;
+    let seeded = hold_declared_resets(btor2, resets)?;
 
     // The FSM-like state registers, each under its strict-preferred name (the cell's
     // own symbol or a value-identical alias; the loose cone name only when nothing
@@ -171,7 +173,7 @@ pub fn fsm_encoding_scan(btor2: &str, max_width: u32) -> Result<Vec<FsmFinding>,
         // Legal encodings = the constants the register is assigned / compared against +
         // its reset value. Skip a register with no non-trivial enum: fewer than two
         // legal values, or a legal set already covering every value of its width.
-        let legal = legal_encodings(&file, cell_nid, &symbols);
+        let legal = legal_encodings(&file, cell_nid);
         if legal.len() < 2 {
             continue;
         }
@@ -228,8 +230,36 @@ pub struct FsmLivenessFinding {
     pub notes: Vec<String>,
 }
 
+/// mununu#1285 — the note a `check-fsm` report owes its reader when some registers of the model
+/// the scans start on have no start value: the model of [`fsm_encoding_scan`] and
+/// [`fsm_liveness_scan`], seeded and pinned the same way. `liveness` says whether the report
+/// carries the liveness inventory too. Empty when every register starts at a value, and when
+/// `btor2` does not parse or seed (the scan reports that).
+pub fn start_value_notes(
+    btor2: &str,
+    liveness: bool,
+    resets: &[(String, u64)],
+) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
+    use crate::adapter::lift_decisions::{LiftReader, free_start_note};
+    let Ok(seeded) = hold_declared_resets(btor2, resets) else {
+        return Vec::new();
+    };
+    let reader = if liveness {
+        LiftReader::FsmLiveness
+    } else {
+        LiftReader::FsmEncoding
+    };
+    free_start_note(
+        reader,
+        &crate::adapter::btor2::reset_init::free_start_registers(&seeded),
+        &crate::adapter::btor2::reset_init::held_reset_labels(resets),
+    )
+    .into_iter()
+    .collect()
+}
+
 /// Liveness inventory of every FSM register [`fsm_encoding_scan`] would check, out of reset with
-/// the resets pinned inactive: which legal encodings are never reached (the reach portfolio, no
+/// the declared resets held inactive (`resets`, as there; none declared, none held): which legal encodings are never reached (the reach portfolio, no
 /// bit cap — a dead enum value is a defect or a leftover), which reachable encodings are
 /// absorbing (the exact engine on `AG(reg == v → EF reg ≠ v)`), and whether the register always
 /// gets back to its reset value (`AG EF`, the recoverability ladder). An absorbing state is often
@@ -240,13 +270,18 @@ pub fn fsm_liveness_scan(
     btor2: &str,
     max_width: u32,
     terminal: &[(String, u64)],
+    resets: &[(String, u64)],
 ) -> Result<Vec<FsmLivenessFinding>, String> {
     let file = parser::parse(btor2).map_err(|e| format!("parsing BTOR2: {}", e.message))?;
-    let symbols = parser::collect_symbols(&file);
-    let resets = detect_resets(&file, &symbols);
-    let seeded = inject_reset_init(btor2, &resets)
-        .map_err(|e| format!("seeding reset init: {}", e.message))?;
-    let (seeded, _) = pin_inputs_to_constants(&seeded, &resets);
+    let seeded = hold_declared_resets(btor2, resets)?;
+    // The start values of the model the scan runs on: the design's own `init` lines and those
+    // the declared resets wrote in. A register with neither has no reset value to return to.
+    let held = parser::parse(&seeded).map_err(|e| {
+        format!(
+            "parsing the model with the declared resets held: {}",
+            e.message
+        )
+    })?;
 
     let names = parser::canonical_register_names(&file);
     let mut registers: Vec<(Nid, Nid, &String)> = names
@@ -266,11 +301,11 @@ pub fn fsm_liveness_scan(
         if width == 0 || width > max_width || is_counter(&file, cell_nid) {
             continue;
         }
-        let legal = legal_encodings(&file, cell_nid, &symbols);
+        let legal = legal_encodings(&file, cell_nid);
         if legal.len() < 2 || legal.len() as u128 >= (1u128 << width) {
             continue;
         }
-        let reset_value = derive_idle(&file, cell_nid, &symbols);
+        let reset_value = start_value(&held, cell_nid);
         let all: Vec<u64> = (0..(1u64 << width)).collect();
         let mut f = FsmLivenessFinding {
             register: name.clone(),
@@ -491,11 +526,7 @@ fn reaches_cell_through_width_adjust(file: &Btor2File, nid: Nid, aliases: &HashS
 /// - constants it is **assigned** (constant `ite`-branch leaves in its next-state cone)
 ///   — the enum values transitions write, including states a `case` folds into
 ///   `default` and so never compares against.
-pub(crate) fn legal_encodings(
-    file: &Btor2File,
-    state_nid: Nid,
-    symbols: &HashMap<Nid, String>,
-) -> BTreeSet<u64> {
+pub(crate) fn legal_encodings(file: &Btor2File, state_nid: Nid) -> BTreeSet<u64> {
     let aliases = value_alias_nids(file, state_nid);
     let cell_sort = match file.lookup(state_nid).map(|l| &l.node) {
         Some(Node::State { sort, .. }) => *sort,
@@ -503,7 +534,9 @@ pub(crate) fn legal_encodings(
     };
     let mut legal = BTreeSet::new();
 
-    if let Some(v) = derive_idle(file, state_nid, symbols) {
+    // The start value: an `init` line. A reset's constant needs no reading of its own: it is a
+    // constant branch of the next-state `ite`, collected with the assigned constants below.
+    if let Some(v) = start_value(file, state_nid) {
         legal.insert(v);
     }
     // Compared constants (eq over a value-alias of the cell).
@@ -640,101 +673,16 @@ fn value_alias_nids(file: &Btor2File, state_nid: Nid) -> HashSet<Nid> {
     set
 }
 
-/// Detect the design's reset inputs as `(name, inactive_value)` from each state cell's
-/// reset mux — the set [`inject_reset_init`] / [`pin_inputs_to_constants`] consume.
-///
-/// `pub(crate)` so `verify_auto` can reuse it to structurally auto-pin the reset on a
-/// plain-RTL `@mununu_guarantee` design that carries no SVA `disable iff` (otherwise the
-/// free reset input leaves a reset-edge from every state to the reset state, which
-/// soundly-but-spuriously VIOLATES box/`AF`/box-universal properties).
-pub(crate) fn detect_resets(
-    file: &Btor2File,
-    symbols: &HashMap<Nid, String>,
-) -> Vec<(String, u64)> {
-    let mut resets: BTreeSet<(String, u64)> = BTreeSet::new();
-    for line in &file.lines {
-        if !matches!(&line.node, Node::State { .. }) {
-            continue;
-        }
-        if let Some(mux) = analyze_reset_mux(file, line.nid, symbols) {
-            resets.insert((mux.reset_name, mux.inactive_value));
-        }
-    }
-    resets.into_iter().collect()
-}
-
-/// The reset mux of a state cell: its `next` value is a top-level
-/// `ite(reset_input, normal_logic, RESET_CONST)` (how yosys `async2sync` lowers an RTL
-/// reset). Returns the reset input name, its inactive level, and the reset constant.
-struct ResetMux {
-    reset_name: String,
-    inactive_value: u64,
-    reset_value: u64,
-}
-
-fn analyze_reset_mux(
-    file: &Btor2File,
-    state_nid: Nid,
-    symbols: &HashMap<Nid, String>,
-) -> Option<ResetMux> {
-    let next_val = file.lines.iter().find_map(|l| match &l.node {
-        Node::Next { state, value, .. } if *state == state_nid => Some(*value),
-        _ => None,
-    })?;
-    let Node::Op {
-        op: Op::Ite, args, ..
-    } = &file.lookup(next_val.nid())?.node
-    else {
-        return None;
-    };
-    let [cond, then_op, else_op] = args[..] else {
-        return None;
-    };
-    let reset_name = symbols
-        .get(&cond.nid())
-        .filter(|s| is_reset_name(s))?
-        .clone();
-
-    // The reset value is the constant branch; polarity follows which branch it is.
-    // `ite(cond, then, else)`: reset in the `else` branch ⇒ applied when cond is 0
-    // (active-low, inactive = 1); reset in `then` ⇒ applied when cond is 1
-    // (active-high, inactive = 0).
-    match (
-        resolve_btor2_constant(file, then_op.nid()),
-        resolve_btor2_constant(file, else_op.nid()),
-    ) {
-        (None, Some(reset_value)) => Some(ResetMux {
-            reset_name,
-            inactive_value: 1,
-            reset_value,
-        }),
-        (Some(reset_value), None) => Some(ResetMux {
-            reset_name,
-            inactive_value: 0,
-            reset_value,
-        }),
-        _ => None, // both-const / neither-const is ambiguous
-    }
-}
-
-/// Derive a state register's reset/init value: its BTOR2 `init` value if present, else
-/// the constant branch of its reset mux (init-less yosys lifts). `None` if neither.
-fn derive_idle(file: &Btor2File, state_nid: Nid, symbols: &HashMap<Nid, String>) -> Option<u64> {
-    let init = file.lines.iter().find_map(|l| match &l.node {
-        Node::Init { state, value, .. } if *state == state_nid => Some(*value),
-        _ => None,
-    });
-    if let Some(v) = init.and_then(|op| resolve_btor2_constant(file, op.nid())) {
-        return Some(v);
-    }
-    analyze_reset_mux(file, state_nid, symbols).map(|m| m.reset_value)
-}
-
-/// Heuristic: does this signal name a reset input? Matches `rst` / `reset` roots with
-/// the usual polarity suffixes (`rst_ni`, `rst_n`, `reset`, `arst_n`, `resetn`, …).
-fn is_reset_name(sym: &str) -> bool {
-    let s = sym.to_ascii_lowercase();
-    s.contains("rst") || s.contains("reset")
+/// A state register's start value: its `init` line, when that is a constant. `None` otherwise —
+/// a register the design neither initialises nor resets, or one whose reset no declaration holds.
+fn start_value(file: &Btor2File, state_nid: Nid) -> Option<u64> {
+    file.lines
+        .iter()
+        .find_map(|l| match &l.node {
+            Node::Init { state, value, .. } if *state == state_nid => Some(*value),
+            _ => None,
+        })
+        .and_then(|op| resolve_btor2_constant(file, op.nid()))
 }
 
 #[cfg(test)]
@@ -792,7 +740,7 @@ mod tests {
 
     #[test]
     fn legal_fsm_finds_no_illegal_encoding() {
-        let findings = fsm_encoding_scan(LEGAL_FSM, DEFAULT_FSM_MAX_WIDTH).expect("scan");
+        let findings = fsm_encoding_scan(LEGAL_FSM, DEFAULT_FSM_MAX_WIDTH, &[]).expect("scan");
         let st = findings
             .iter()
             .find(|f| f.register == "st")
@@ -809,7 +757,7 @@ mod tests {
 
     #[test]
     fn illegal_fsm_reaches_the_illegal_encoding() {
-        let findings = fsm_encoding_scan(ILLEGAL_FSM, DEFAULT_FSM_MAX_WIDTH).expect("scan");
+        let findings = fsm_encoding_scan(ILLEGAL_FSM, DEFAULT_FSM_MAX_WIDTH, &[]).expect("scan");
         let st = findings
             .iter()
             .find(|f| f.register == "st")
@@ -852,7 +800,7 @@ mod tests {
 
     #[test]
     fn x633_a_register_stepped_by_one_is_a_counter_set_aside_under_its_alias_name() {
-        let findings = fsm_encoding_scan(COUNTER, DEFAULT_FSM_MAX_WIDTH).expect("scan");
+        let findings = fsm_encoding_scan(COUNTER, DEFAULT_FSM_MAX_WIDTH, &[]).expect("scan");
         assert_eq!(findings.len(), 1, "{findings:?}");
         let cnt = &findings[0];
         assert_eq!(
@@ -888,7 +836,7 @@ mod tests {
                 "1 sort bitvec 2\n2 sort bitvec 1\n3 state 1\n4 zero 1\n5 init 1 3 4\n\
                  6 input 2 go\n7 one 1\n8 constd 1 3\n9 eq 2 3 8\n{tail}"
             );
-            let findings = fsm_encoding_scan(&src, DEFAULT_FSM_MAX_WIDTH).expect("scan");
+            let findings = fsm_encoding_scan(&src, DEFAULT_FSM_MAX_WIDTH, &[]).expect("scan");
             assert_eq!(findings.len(), 1, "{label}: {findings:?}");
             assert_eq!(findings[0].kind, RegisterKind::Counter, "{label}");
             assert_eq!(findings[0].register, "cnt_q", "{label}");
@@ -923,7 +871,7 @@ mod tests {
 
     #[test]
     fn x633_a_counter_packed_through_yosys_concat_and_slice_is_still_a_counter() {
-        let findings = fsm_encoding_scan(PACKED_COUNTER, DEFAULT_FSM_MAX_WIDTH).expect("scan");
+        let findings = fsm_encoding_scan(PACKED_COUNTER, DEFAULT_FSM_MAX_WIDTH, &[]).expect("scan");
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].register, "cnt_q");
         assert_eq!(
@@ -959,7 +907,7 @@ mod tests {
             Some("st_q"),
             "mununu#711 — the next-value wire no longer names the cell"
         );
-        let findings = fsm_encoding_scan(&src, DEFAULT_FSM_MAX_WIDTH).expect("scan");
+        let findings = fsm_encoding_scan(&src, DEFAULT_FSM_MAX_WIDTH, &[]).expect("scan");
         assert!(
             findings.iter().all(|f| f.register != "st_d"),
             "a next-value wire is not a register: {findings:?}"
@@ -977,58 +925,11 @@ mod tests {
     fn full_coverage_register_is_skipped() {
         // A 1-bit register that legally takes both 0 and 1 (|L| = 2^1): no illegal value.
         const FULL: &str = "1 sort bitvec 1\n2 state 1 flag\n3 zero 1\n4 one 1\n5 init 1 2 3\n6 eq 1 2 3\n7 eq 1 2 4\n8 next 1 2 4\n";
-        let findings = fsm_encoding_scan(FULL, DEFAULT_FSM_MAX_WIDTH).expect("scan");
+        let findings = fsm_encoding_scan(FULL, DEFAULT_FSM_MAX_WIDTH, &[]).expect("scan");
         assert!(
             findings.iter().all(|f| f.register != "flag"),
             "a fully-covered 1-bit register has no illegal encoding to check"
         );
-    }
-
-    fn detect(src: &str) -> Vec<(String, u64)> {
-        let file = crate::adapter::btor2::parser::parse(src).expect("parse");
-        let syms = crate::adapter::btor2::parser::collect_symbols(&file);
-        detect_resets(&file, &syms)
-    }
-
-    #[test]
-    fn detect_resets_active_high_pins_to_zero() {
-        // next(st) = ite(rst, 0 /*reset*/, st+1 /*normal*/): const in THEN ⇒ active-high, inactive = 0.
-        const HI: &str = "\
-1 sort bitvec 1
-2 input 1 rst
-3 sort bitvec 2
-4 state 3 st
-5 zero 3
-6 one 3
-7 add 3 4 6
-8 ite 3 2 5 7
-9 next 3 4 8
-";
-        assert_eq!(detect(HI), vec![("rst".to_string(), 0)]);
-    }
-
-    #[test]
-    fn detect_resets_active_low_pins_to_one() {
-        // next(st) = ite(rst_n, st+1 /*normal*/, 0 /*reset*/): const in ELSE ⇒ active-low, inactive = 1.
-        const LO: &str = "\
-1 sort bitvec 1
-2 input 1 rst_n
-3 sort bitvec 2
-4 state 3 st
-5 zero 3
-6 one 3
-7 add 3 4 6
-8 ite 3 2 7 5
-9 next 3 4 8
-";
-        assert_eq!(detect(LO), vec![("rst_n".to_string(), 1)]);
-    }
-
-    #[test]
-    fn detect_resets_none_without_reset_mux() {
-        // A free-running counter (no reset mux) yields no reset to pin.
-        const NONE: &str = "1 sort bitvec 2\n2 state 1 st\n3 one 1\n4 add 1 2 3\n5 next 1 2 4\n";
-        assert!(detect(NONE).is_empty());
     }
 
     /// `st`: 0 -go-> 1 -> 2 (absorbing); the logic compares against 5, which nothing reaches.
@@ -1039,7 +940,9 @@ mod tests {
 
     #[test]
     fn the_liveness_inventory_finds_a_dead_value_an_absorbing_state_and_no_return() {
-        let f = fsm_liveness_scan(LIVENESS_FSM, DEFAULT_FSM_MAX_WIDTH, &[]).unwrap();
+        // `rst` is declared (`--reset rst=high`): the inventory starts from the state it leaves.
+        let rst = [("rst".to_string(), 0u64)];
+        let f = fsm_liveness_scan(LIVENESS_FSM, DEFAULT_FSM_MAX_WIDTH, &[], &rst).unwrap();
         assert_eq!(f.len(), 1, "{f:?}");
         let st = &f[0];
         assert_eq!(st.register, "st");
@@ -1048,9 +951,85 @@ mod tests {
         assert_eq!(st.absorbing, vec![2]);
         assert_eq!(st.returns_to_reset, PropertyVerdict::Violated);
         // Declared intended, the absorbing state moves to `expected_terminal`.
-        let f =
-            fsm_liveness_scan(LIVENESS_FSM, DEFAULT_FSM_MAX_WIDTH, &[("st".into(), 2)]).unwrap();
+        let f = fsm_liveness_scan(
+            LIVENESS_FSM,
+            DEFAULT_FSM_MAX_WIDTH,
+            &[("st".into(), 2)],
+            &rst,
+        )
+        .unwrap();
         assert!(f[0].absorbing.is_empty());
         assert_eq!(f[0].expected_terminal, vec![2]);
+    }
+    /// A design as yosys lifts it: `c_q` (cell 9) has an asynchronous reset to 3 on `rst_ni`,
+    /// `u_q` (cell 5) toggles under `en_i` and no reset reaches it.
+    const ONE_UNRESET: &str = "\
+1 sort bitvec 1
+2 input 1 en_i
+3 input 1 rst_ni
+4 input 1 clk_i
+5 state 1 u_q
+6 output 5 u_o
+7 sort bitvec 4
+8 const 7 0011
+9 state 7
+10 ite 7 3 9 8
+11 output 10 c_o
+12 uext 7 10 0 c_q
+13 not 1 5
+14 ite 1 2 13 5
+15 next 1 5 14
+16 const 7 0001
+17 add 7 10 16
+18 const 7 1001
+19 ult 1 10 18
+20 and 1 2 19
+21 ite 7 20 17 10
+22 ite 7 3 21 8
+23 next 7 9 22
+";
+
+    /// mununu#1285 — a `check-fsm` report names the registers its model starts at any value:
+    /// the one no reset reaches, not the one the reset sets. The scan's verdict over such a
+    /// register is definite (the design can power up in any encoding); before, the report did
+    /// not say the register was free.
+    #[test]
+    fn x1285_the_fsm_scans_name_the_registers_that_start_at_any_value() {
+        let rst = [("rst_ni".to_string(), 1u64)];
+        for liveness in [false, true] {
+            let notes = start_value_notes(ONE_UNRESET, liveness, &rst);
+            assert_eq!(notes.len(), 1, "{notes:#?}");
+            let note = &notes[0];
+            assert_eq!(note.kind, "free-start-values");
+            assert_eq!(note.items, vec!["u_q".to_string()], "the reset sets `c_q`");
+            assert!(note.summary.contains("rst_ni=1"), "{}", note.summary);
+            assert!(
+                note.detail.contains("illegal encoding") && note.detail.contains("power"),
+                "{}",
+                note.detail
+            );
+            assert_eq!(
+                note.detail.contains("liveness inventory"),
+                liveness,
+                "{}",
+                note.detail
+            );
+        }
+        // Every register initialised: nothing to say.
+        assert!(start_value_notes(LEGAL_FSM, false, &[]).is_empty());
+        // mununu#1342 — no reset declared: none is held or inferred, so both registers start at
+        // any value, and the note names the declaration as the remedy.
+        let notes = start_value_notes(ONE_UNRESET, false, &[]);
+        assert_eq!(notes[0].items, vec!["c_q".to_string(), "u_q".to_string()]);
+        assert!(
+            notes[0].summary.contains("no reset was declared"),
+            "{}",
+            notes[0].summary
+        );
+        assert!(
+            notes[0].detail.contains("`--reset SIGNAL=low|high`"),
+            "{}",
+            notes[0].detail
+        );
     }
 }

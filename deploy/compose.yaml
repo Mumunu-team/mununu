@@ -9,7 +9,7 @@
 #   docker compose exec mununu mununu sv verify-auto /work/design.sv --source /work/design_sva.sv --top design
 services:
   mununu:
-    image: mununu-bundle:${MUNUNU_VERSION:-0.5.11}
+    image: mununu-bundle:${MUNUNU_VERSION:-0.5.12}
     # Loopback by default: put a TLS-terminating proxy in front to expose it to a team.
     ports:
       - "127.0.0.1:8080:8080"

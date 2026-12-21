@@ -720,6 +720,30 @@ pub struct TraceReplayConfig {
     pub observe_registers: Vec<String>,
 }
 
+/// mununu#1305 — the names in a replay's inputs that are not signals of the design: the `x`
+/// constants the lift reads as free (`mununu_x_<n>`, mununu#1216), for which the model's trace
+/// carries the value its run needs. A trace of the predicate-cube engines spells one
+/// `mununu_x_<n>$next`; both spellings are listed as the trace has them. Sorted, each once. [`build_trace_replay_tb_cpp`] does not
+/// drive them; a caller that reports the replay says how many values the trace assumed.
+///
+/// SOUNDNESS: the model's verdict over an `x` is for SOME value of it; the simulation picks
+/// its own. A replay that disagrees with the model on a trace that assumed such values has
+/// not refuted the trace, and a caller must say so and not report a mismatch as a defect of
+/// either.
+pub fn trace_replay_x_values(config: &TraceReplayConfig) -> Vec<String> {
+    let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (name, _) in config
+        .held_inputs
+        .iter()
+        .chain(config.trace.iter().flatten())
+    {
+        if crate::adapter::lift_decisions::is_x_value_name(name) {
+            names.insert(name);
+        }
+    }
+    names.into_iter().map(str::to_string).collect()
+}
+
 /// P3 — render an input-driven counterexample-replay testbench: reset, drive [`TraceReplayConfig::trace`]
 /// one input-set per cycle, and dump the observed registers after every cycle (so both the entry
 /// into and the persistence in the trap state are visible). Pure — no I/O; feed the output to
@@ -755,8 +779,18 @@ pub fn build_trace_replay_tb_cpp(config: &TraceReplayConfig) -> Result<String, A
     s.push_str("int main(int argc, char** argv) {\n");
     s.push_str("    Verilated::commandArgs(argc, argv);\n");
     s.push_str(&format!("    dut = new V{top}();\n"));
+    // mununu#1305 — a value the trace gives an `x` constant of the design is not driven: the
+    // design has no such signal, and the simulator resolves the `x` its own way.
+    let not_driven = trace_replay_x_values(config);
+    if !not_driven.is_empty() {
+        s.push_str(&format!(
+            "    // Not driven: {} — values the trace assumes for `x` constants of the design.\n",
+            not_driven.join(", ")
+        ));
+    }
+    let driven = |name: &str| !crate::adapter::lift_decisions::is_x_value_name(name);
     // Held (non-cone) inputs — driven once.
-    for (name, val) in &config.held_inputs {
+    for (name, val) in config.held_inputs.iter().filter(|(n, _)| driven(n)) {
         s.push_str(&format!("    dut->{name} = {val}ull;\n"));
     }
     // Reset phase.
@@ -767,7 +801,7 @@ pub fn build_trace_replay_tb_cpp(config: &TraceReplayConfig) -> Result<String, A
     s.push_str(&format!("    dut->{rst} = {deasserted};\n"));
     // Drive phase — one input-set per cycle, dump the observed registers after each.
     for (cyc, step) in config.trace.iter().enumerate() {
-        for (name, val) in step {
+        for (name, val) in step.iter().filter(|(n, _)| driven(n)) {
             s.push_str(&format!("    dut->{name} = {val}ull;\n"));
         }
         s.push_str("    tick();\n");
@@ -973,6 +1007,57 @@ mod tests {
 
     /// P3 — the counterexample-replay testbench builder renders a reset phase, the held-input
     /// setup, one input-drive-then-sample per trace cycle, and a per-cycle observed-register dump.
+    /// mununu#1305 — a trace with a value for an `x` constant of the design and a real input:
+    /// the input is driven, the `x` cell is not (the design has no such signal, and the
+    /// testbench did not compile), and the caller can read what the trace assumed.
+    #[test]
+    fn x1305_a_replay_does_not_drive_the_x_constants_of_the_trace() {
+        let cfg = TraceReplayConfig {
+            top: "fsm".to_string(),
+            clock_signal: "clk_i".to_string(),
+            reset_signal: "rst_ni".to_string(),
+            reset_asserted: 0,
+            hold_cycles: 1,
+            held_inputs: vec![("enable_i".to_string(), 1), ("mununu_x_7".to_string(), 2)],
+            trace: vec![
+                vec![("esc_i".to_string(), 1), ("mununu_x_0".to_string(), 3)],
+                vec![("mununu_x_0".to_string(), 0), ("mununu_x_1".to_string(), 1)],
+                // The spelling of the predicate-cube engines' traces.
+                vec![("mununu_x_2$next".to_string(), 1), ("esc_i".to_string(), 0)],
+            ],
+            observe_registers: vec!["state_q".to_string()],
+        };
+        assert_eq!(
+            trace_replay_x_values(&cfg),
+            ["mununu_x_0", "mununu_x_1", "mununu_x_2$next", "mununu_x_7"]
+        );
+        let src = build_trace_replay_tb_cpp(&cfg).expect("render");
+        assert!(!src.contains("dut->mununu_x_"), "{src}");
+        assert!(
+            src.contains("dut->esc_i = 1ull;") && src.contains("dut->enable_i = 1ull;"),
+            "{src}"
+        );
+        assert!(
+            src.contains("// Not driven: mununu_x_0, mununu_x_1, mununu_x_2$next, mununu_x_7"),
+            "{src}"
+        );
+        // Every cycle still ticks, the second with nothing to drive.
+        assert_eq!(src.matches("    tick();\n").count(), 3, "{src}");
+        assert!(src.contains("dut->esc_i = 0ull;"), "{src}");
+        // A name that only looks like one is a signal of the design and is driven.
+        let lookalike = TraceReplayConfig {
+            trace: vec![vec![("mununu_x_ready".to_string(), 1)]],
+            held_inputs: Vec::new(),
+            ..cfg
+        };
+        assert!(trace_replay_x_values(&lookalike).is_empty());
+        assert!(
+            build_trace_replay_tb_cpp(&lookalike)
+                .expect("render")
+                .contains("dut->mununu_x_ready = 1ull;")
+        );
+    }
+
     #[test]
     fn build_trace_replay_tb_cpp_renders_reset_drive_and_sample() {
         let cfg = TraceReplayConfig {

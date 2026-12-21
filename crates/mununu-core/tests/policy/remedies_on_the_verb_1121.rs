@@ -705,14 +705,20 @@ fn the_scan_skips_every_test_module_and_keeps_the_code_between_them() {
     let src = "fn a() { m(\"first message with six words in it --alpha\"); }\n\
                #[cfg(test)]\nmod t1 { fn x() { let s = \"a } brace in a test string\"; } }\n\
                fn b() { m(\"second message with six words in it --beta\"); }\n\
-               #[cfg(test)]\nmod t2 { fn y() {} }\n";
+               #[cfg(test)]\nmod t2 { fn y() {} }\n\
+               #[cfg(test)]\npub(crate) mod t3 { fn z() { m(\"third message with six words in it --gamma\"); } }\n\
+               #[cfg(test)]\npub mod t4 { fn w() { m(\"fourth message with six words in it --delta\"); } }\n";
     let kept = without_test_modules(src);
     assert!(
         kept.contains("--alpha") && kept.contains("--beta"),
         "{kept}"
     );
+    // mununu#1324 — a visibility before `mod` is still a test module.
     assert!(
-        !kept.contains("brace in a test string") && !kept.contains("fn y()"),
+        !kept.contains("brace in a test string")
+            && !kept.contains("fn y()")
+            && !kept.contains("--gamma")
+            && !kept.contains("--delta"),
         "{kept}"
     );
     let lits = prose_literals(&kept);

@@ -176,20 +176,28 @@ the cap the deciding width is the cone's *shape*, not its bit count — see
 ["What decides at what width"](#what-decides-at-what-width--the-measured-frontier).
 
 ```bash
-mununu btor2 verify-recoverability design.btor2 --target "state_q == 3" --pin rst_n=1
+mununu btor2 verify-recoverability design.btor2 --target "state_q == 3" --reset rst_n=low
 ```
 
-**Pin the reset** ([`apply_pins`](../crates/mununu-core/src/adapter/recoverability.rs)). A
-free reset input is one more way back: every state "recovers" by pulsing it, so without a pin the
-verdict answers "can the design recover, reset included" and is `holds` on any design whose reset
-reaches the target. `--pin rst_n=1` (repeatable, `SIGNAL=VALUE`; API `pins`) ties the input to the
-constant before deciding, so `outcome`, the exit code and the `pins` field it echoes are for
-recovery out of reset. A pinned reset no longer establishes the start state by itself, so a detected
-reset pinned at its inactive value first seeds the post-reset state (the same `inject_reset_init`
-`sv verify-auto` runs): the run starts where the design starts after reset, not from every state,
-illegal encodings included. A name that is no input of the model is an error. `--partition rst_n=0,1`
-splits the verdict over the values instead, in the `refinement`, and leaves `outcome` the
-reset-free answer. Both verbs take it: `btor2 verify-recoverability` and `sv verify-recoverability`.
+**Declare the reset** ([`apply_pins`](../crates/mununu-core/src/adapter/recoverability.rs)). A
+free reset input is one more way back: every state "recovers" by pulsing it, so without a
+declaration the verdict answers "can the design recover, reset included" and is `holds` on any
+design whose reset reaches the target. `--reset rst_n=low` (repeatable, `SIGNAL=low|high`, the
+level at which the reset is active; API `resets`) holds the reset inactive and starts the run from
+the state it leaves (the same `inject_reset_init` `sv verify-auto` runs), so `outcome` and the exit
+code are for recovery out of reset. Nothing is inferred (mununu#1342): with no `--reset` no input is
+held, and a register the design does not initialise starts at any value. `--pin SIGNAL=VALUE`
+(API `pins`, echoed in `pins`) ties an input to a constant and does nothing else: a pinned reset
+gives no start state, so declare a reset rather than pin it; one signal both declared and pinned is
+an error. A name that is no input of the model is an error that lists the inputs. `--partition
+rst_n=0,1` splits the verdict over the values instead, in the `refinement`, and leaves `outcome` the
+reset-free answer; a bare `--refine` partitions over nothing (the reset axis it used to infer is
+gone: name it with `--partition`). A partition axis must be an input the decided model still has
+free: one that is also declared with `--reset` (held) or pinned with `--pin` (tied) is refused, and
+so is one that is no input (the message lists the inputs). With no reset declared, the report's
+`no-reset-declared` note says that every input is free and a `holds` may rest on the environment
+pulsing the reset. Both verbs take all of it: `btor2 verify-recoverability` and `sv
+verify-recoverability`.
 
 **The trap, as a trace.** A `violated` decided by the exact engine carries `trace` (`kind: "lasso"`):
 the path from reset into a state from which the target is unreachable, then the cycle the run stays
@@ -321,7 +329,7 @@ in effect — that is the user's own clock, reported as `budget-expired`.
 
 ### `sv verify-auto` fair-cycle bridge — `// @mununu_assume GF <atom>` (mununu#477)
 
-> Source of truth: [`escalate_bottom`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L8209) — surface: (CLI+API+UI)
+> Source of truth: [`escalate_bottom`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L8560) — surface: (CLI+API+UI)
 
 A `// @mununu_assume GF <REG op VALUE>` inline annotation is **auto-applied to any response-shape guarantee** (`AG(a → AF b)`) in the same source. The SV verify-auto orchestration parses the `GF <atom>` into a typed fairness atom during annotation scanning; when a response-shape guarantee is left ⊥ by the first-pass members — or is refuted by one of them, which decides without the assumption (mununu#1073, §`violation-without-fairness`) — the ⊥-escalation router dispatches through [`response_liveness_rescue_under_fairness`](../crates/mununu-core/src/adapter/liveness_rescue.rs) (the fair-cycle l2s primitive described above) instead of the plain `response_liveness_rescue`. A definite `holds` under fairness means the guarantee holds against every environment schedule satisfying the assumption infinitely often; a definite `violated` is a reachable lasso satisfying the assumption that still leaves the request forever ungranted.
 
@@ -344,7 +352,7 @@ mununu sv verify-auto wb_mem_client.sv
 
 ### An annotation inside a submodule follows it into every instance (mununu#897)
 
-> Source of truth: [`expand_annotation_instances`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L3507) + [`TranslationReport::instance_prefixes`](../crates/mununu-core/src/adapter/slang/translate.rs) + [`MununuAnnotation::module`](../crates/mununu-core/src/mununu_annotations/mod.rs) — surface: (CLI+API)
+> Source of truth: [`expand_annotation_instances`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L3817) + [`TranslationReport::instance_prefixes`](../crates/mununu-core/src/adapter/slang/translate.rs) + [`MununuAnnotation::module`](../crates/mununu-core/src/mununu_annotations/mod.rs) — surface: (CLI+API)
 
 A `@mununu_guarantee` written inside a module names its registers by their local names
 (`fill0_q`). Verified with that module as `--top`, the names bind directly. Verified under a
@@ -381,7 +389,7 @@ positional name of such a row must take the prefixed one.
 
 ### Naming an annotation property: `@mununu_guarantee(<name>)` (mununu#550)
 
-> Source of truth: [`split_tag_name`](../crates/mununu-core/src/mununu_annotations/mod.rs) + [`scan_annotation_properties`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L3830) — surface: (CLI+API)
+> Source of truth: [`split_tag_name`](../crates/mununu-core/src/mununu_annotations/mod.rs) + [`scan_annotation_properties`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L4140) — surface: (CLI+API)
 
 An annotation property is named `ann_guarantee_<index>` by position, so inserting one mid-file
 re-points every pin below it. mununu#544 fixed that for SVA assertions by giving them a `label`;
@@ -418,7 +426,7 @@ annotation, and has no such excuse.
 
 ### Template instances as annotations: `@mununu_template` (2026-10-30)
 
-> Source of truth: [`scan_annotation_properties_with`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L3839) + [`parse_template_body`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L3722) + [`template_annotations`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L5464) — surface: (CLI+API) — every `--source` of `sv verify-auto` and `POST /api/v1/sv/verify-auto`.
+> Source of truth: [`scan_annotation_properties_with`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L4149) + [`parse_template_body`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L4032) + [`template_annotations`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L5773) — surface: (CLI+API) — every `--source` of `sv verify-auto` and `POST /api/v1/sv/verify-auto`.
 
 A property template (`mununu templates --domain rtl`) can be instantiated next to the design, so the
 obligation is persisted with the RTL instead of living in a command line:
@@ -444,7 +452,7 @@ hard error, because the user typed it. `--json` carries the instance as the row'
 
 ### Per-property assumptions: the `assumes=` modifier (2026-10-30)
 
-> Source of truth: [`split_tag_head`](../crates/mununu-core/src/mununu_annotations/mod.rs) + [`row_modifiers`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L3688) + [`plan_assumptions`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L838) — surface: (CLI+API).
+> Source of truth: [`split_tag_head`](../crates/mununu-core/src/mununu_annotations/mod.rs) + [`row_modifiers`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L3998) + [`plan_assumptions`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L862) — surface: (CLI+API).
 
 `--assumes` is one mode for the whole run. Some obligations are only meaningful **without** the
 environment's promise — "the trip, once raised, holds until the stop" says nothing under an
@@ -492,11 +500,15 @@ hand-written sidecar and no supplied formula**. End to end:
 The HTTP request is just the source plus options — there is no `sidecar` or `formula`
 field:
 
-> Source of truth: [`sv_verify_auto_handler`](../crates/mununu-core/src/api/handlers.rs#L2360) — surface: API
+> Source of truth: [`sv_verify_auto_handler`](../crates/mununu-core/src/api/handlers.rs#L2429) — surface: API
 
 ```bash
-mununu sv verify-auto my_module.sv
+mununu sv verify-auto my_module.sv --reset rst_ni=low
 ```
+
+**Declare the reset.** `--reset SIGNAL=low|high` (repeatable; API `resets`) names the design's reset and the level at which it is active, as the set-up of a formal tool does; a `verify project` source declares it as `resets = ["rst_ni=low"]` in its options. The run starts from the state it leaves and holds it inactive. Nothing is inferred without it: the reset is then a free input and a register the design does not initialise starts at any value. The examples below that show only another flag leave it out for brevity.
+
+> Source of truth: [`parse_reset_declarations`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L1423) — surface: CLI+API
 
 ```jsonc
 // POST /api/v1/sv/verify-auto
@@ -512,7 +524,7 @@ model-level diagnostics.
 
 ### LTL bodies in annotations: `@mununu_guarantee ltl …` (2026-10-27)
 
-> Source of truth: [`scan_annotation_properties`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L3830) + [`translate_universal_text`](../crates/mununu-core/src/ltl/universal.rs) — surface: (CLI+API) — every `--source` of `sv verify-auto` and `POST /api/v1/sv/verify-auto`.
+> Source of truth: [`scan_annotation_properties`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L4140) + [`translate_universal_text`](../crates/mununu-core/src/ltl/universal.rs) — surface: (CLI+API) — every `--source` of `sv verify-auto` and `POST /api/v1/sv/verify-auto`.
 
 A guarantee body that starts with the keyword `ltl` is an LTL formula, read over **every** path
 from reset — the same reading as a CTXDSL `body = ltl …;` — and translated into the mu-calculus
@@ -562,7 +574,7 @@ rescue; `decided_by` says which.
 **Do not parse the transcript.** `sv verify-auto --json` emits the *same document* the HTTP API returns, described by [`docs/api-schemas/sv-verify-auto-response.schema.json`](api-schemas/sv-verify-auto-response.schema.json) and pinned by a drift test. One shape, both surfaces:
 
 ```bash
-mununu --quiet sv verify-auto design.sv --source design_sva.sv --top design --json
+mununu --quiet sv verify-auto design.sv --source design_sva.sv --top design --reset rst_ni=low --json
 ```
 
 ```jsonc
@@ -603,7 +615,7 @@ mununu --quiet sv verify-auto design.sv --json | jq '[.notes[] | select(.level==
 
 ### Which engines decided a row, and which refused: `portfolio` (mununu#873)
 
-> Source of truth: [`PortfolioAttributionView`](../crates/mununu-core/src/api/models.rs#L3560) — surface: (CLI+API)
+> Source of truth: [`PortfolioAttributionView`](../crates/mununu-core/src/api/models.rs#L3716) — surface: (CLI+API)
 
 When a ⊥ row goes to the reachability portfolio (the safety, liveness, fair-cycle and
 reachability rescues), the row carries `portfolio`: the members that answered (`decided_by`) and
@@ -626,7 +638,7 @@ mununu --quiet sv verify-auto design.sv --json \
 
 ### The counterexample of a violated safety property (mununu#710)
 
-> Source of truth: [`attach_safety_witnesses`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L1946) — surface: (CLI+API)
+> Source of truth: [`attach_safety_witnesses`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2119) — surface: (CLI+API)
 
 Every VIOLATED safety property carries a `trace` (`kind: "finite"`) — whichever engine decided it:
 the **shallowest** reset → violation path on a one-path monitor of the formula, one `steps[]` entry
@@ -828,7 +840,7 @@ map does not know, such as a monitor latch, is simply not listed.
 
 ### Where in the RTL: each row's `source:` and `involves:` (2026-10-30)
 
-> Source of truth: [`property_sources_of`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L1329) + [`attach_involves`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2517) + [`cone_named_signals`](../crates/mununu-core/src/adapter/btor2/dep_graph.rs#L298) + [`compact_lines`](../crates/mununu-core/src/trace.rs#L120) — surface: (CLI+API) — every `sv verify-auto` row, and `POST /api/v1/sv/verify-auto`.
+> Source of truth: [`property_sources_of`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L1353) + [`attach_involves`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2818) + [`cone_named_signals`](../crates/mununu-core/src/adapter/btor2/dep_graph.rs#L298) + [`compact_lines`](../crates/mununu-core/src/trace.rs#L120) — surface: (CLI+API) — every `sv verify-auto` row, and `POST /api/v1/sv/verify-auto`.
 
 Every row says where the property is written and which RTL lines it is about, whatever its verdict:
 
@@ -907,7 +919,7 @@ written, trimmed, at most 72 characters) and `trace.slice_status` (`{status: "ex
 "unavailable", reason}`), on every `Trace` the response holds.
 ### Repair candidates under a counterexample: `--localize` (2026-10-30)
 
-> Source of truth: [`repair::localize`](../crates/mununu-core/src/adapter/btor2/repair.rs) + [`attach_repair_candidates`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2331) + [`AutoVerifyReport::trace_of`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L1171) — surface: (CLI+API) — `sv verify-auto --localize`, `POST /api/v1/sv/verify-auto` with `localize: true`.
+> Source of truth: [`repair::localize`](../crates/mununu-core/src/adapter/btor2/repair.rs) + [`attach_repair_candidates`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2632) + [`AutoVerifyReport::trace_of`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L1195) — surface: (CLI+API) — `sv verify-auto --localize`, `POST /api/v1/sv/verify-auto` with `localize: true`.
 
 `involves:` is the code the verdict is about; a counterexample is what happened. `--localize` asks
 the next question, with the counterexample's **inputs fixed**: which register's next-state function,
@@ -961,7 +973,7 @@ in the ranked order) and `trace.localization` (`{status, reason}`); the API requ
 
 ### A recoverability row refuted by a trap certificate (2026-10-21)
 
-> Source of truth: [`search_trap`](../crates/mununu-core/src/adapter/trap_certificate.rs#L344) + [`TRAP_CERTIFICATE_DECIDED_BY`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L9465) — surface: (CLI+API) — `sv verify-auto` / `POST /api/v1/sv/verify-auto`, every `AG EF` row the main pass leaves ⊥
+> Source of truth: [`search_trap`](../crates/mununu-core/src/adapter/trap_certificate.rs#L355) + [`TRAP_CERTIFICATE_DECIDED_BY`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L9800) — surface: (CLI+API) — `sv verify-auto` / `POST /api/v1/sv/verify-auto`, every `AG EF` row the main pass leaves ⊥
 
 `AG EF p` (recoverability) is false iff some reachable state can never reach `p` again. When the
 main pass leaves such a row ⊥, the re-plan first looks for a **trap**: a value `v` of `p`'s own
@@ -996,7 +1008,7 @@ A verification gate never wants "did it pass". It wants **"did exactly this happ
 
 ```bash
 # every property holds, nothing unsupported/unknown/skipped, and there are EXACTLY 8 of them
-mununu sv verify-auto dut.sv --source dut_sva.sv --top dut --expect-all-hold --expect-count 8
+mununu sv verify-auto dut.sv --source dut_sva.sv --top dut --reset rst_ni=low --expect-all-hold --expect-count 8
 
 # a contrast twin: these must be VIOLATED, and every other property must still HOLD
 mununu sv verify-auto faulty.sv --source dut_sva.sv --top dut --expect-violated dut_sva_sva_1
@@ -1090,7 +1102,7 @@ verdict is scoped to the traces those assumptions admit.
 
 ### Real assertion macros, synthesis macros for the lift: `--lift-override`
 
-> Source of truth: [`VerifyAutoOptions::lift_overrides`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2926) + [`apply_lift_overrides`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L5337) — surface: (CLI+API)
+> Source of truth: [`VerifyAutoOptions::lift_overrides`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L3235) + [`apply_lift_overrides`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L5652) — surface: (CLI+API)
 
 `sv verify-auto` reads the sources twice: slang extracts the SVA, and yosys (`read_slang`) lifts the RTL to
 BTOR2. Some assertion macro sets do not survive the lift — OpenTitan's real `prim_assert.sv` expands
@@ -1133,10 +1145,64 @@ them:
 adapter/yosys: the design has 2 clock domains (clk_dst (posedge, 2 cells), clk_src (posedge, 1 cell)); …
 ```
 
-Lifting such a design onto one clock steps every domain together, which is an
-UNDER-approximation of the real interleavings: a crossing defect that needs one domain to tick
-while another does not (a lost pulse, an incoherent multi-bit bus) cannot happen in that model,
-so a HOLDS does not transfer. Until 2026-10 the lift did exactly that, silently, for any clock
+Lifting such a design onto one clock steps every domain together: a crossing defect that needs
+one domain to tick while another does not (a lost pulse, an incoherent multi-bit bus) cannot
+happen in that model, so a HOLDS does not transfer. What a VIOLATED is worth depends on what was
+merged (mununu#1202):
+
+| what was merged | the lockstep model | HOLDS | VIOLATED |
+|---|---|---|---|
+| several input clocks | a subset of the design's runs | does not transfer | transfers: the domains can tick together |
+| a gated clock | the run where the gate stays passing — if its edge is the one the other cells fire on | does not transfer | transfers only under two conditions the reader checks: the gate passes a clock of the list onto the edge the entry names (`on `posedge clk` while the gate passes`: read off the one `$and` / `$or` by the lift, and consistent with that clock's own cells — consistent, never established; nothing is read for a `$mux`, a `$xor`, a divider or a gate whose clock input is not a clock of the list), and the gating can stay passing (never checked) |
+| a divided clock | not a run of the design | does not transfer | does not transfer |
+| a clock tied to a constant; a clock with no driver in the lifted design (undriven, a black box, a cut net, several drivers) | not a run of the design, or not known to be one | does not transfer | does not transfer |
+| both edges of one clock — written directly (`posedge clk` and `negedge clk`) or through an inverted copy (`posedge clk_n` with `clk_n = ~clk`) | not a run of the design: the two edges never tick together | does not transfer | does not transfer |
+| a gate that passes a clock of the list onto the other edge of it than that clock's own cells fire on (`posedge g` with `g = ~clk & en`; `negedge g` with `g = clk & en`; `posedge gn` with `gn = ~g` — each beside `posedge clk`) | not a run of the design: for one `$and` / `$or` cell the output cannot make that edge at the instant the clock makes its listed one, whatever the other inputs do | does not transfer | does not transfer |
+
+A clock net that is a copy of an input through inverters and buffers is that input's clock
+(mununu#1324): the scan keys the domain on the input and on the edge of it the cells fire on,
+flipped once per inverter, and the domain entry says how the design wrote it —
+``clk (negedge, 1 cell, written as `posedge clk_n`: an inverted copy of `clk`)``. A `negedge`
+flop on the inverted copy is on `posedge clk`'s domain, a copy through two inverters on the
+input's own edge. A copy of a *derived* clock's output is read the same way, on that output:
+`posedge gn` with `gn = ~g`, `g = clk & en`, is ``g (negedge, 1 cell, derived: driven by `$and`,
+on `negedge clk` while the gate passes, written as `posedge gn`: an inverted copy of `g`)``. The
+middle clause is the gate's **phase**: for a derived clock driven by one `$and` / `$or`, the scan
+reads each input of that cell through inverters and buffers, and for each clock of the list an
+input is a copy of, says which edge of that clock the cells fire on while the gate passes it (the
+cells' edge on the gate's output, flipped once per inverter between the input and the clock).
+Against that clock's own cells the claim is definite: a different edge — `posedge g` with
+`g = ~clk & en`, `negedge g` with `g = clk & en`, `posedge gn` with `gn = ~g`, each beside
+`posedge clk` — is a lockstep the design cannot run (the gate's output cannot make that edge at the
+instant `clk` makes its listed one, whatever the other input does; under Verilator with the gate
+passing none of the three ever fails the issue's assertion while the merged model says VIOLATED),
+and under the opt-in the caveat says neither verdict transfers. The same edge (`g = ~clk & en`
+beside `negedge clk`, which does fail under Verilator; `clk & ~en_n`) is consistent, never
+established — the gate may never pass — so the derived caveat states its two conditions and that
+the lift checked at most the first. The claim stops at one cell: a gate of a gate is related to
+the inner gate's output, never to the clock behind it, and a `$mux`, a `$xor`, a divider or a
+gate whose clock input is not a clock of the list records no phase. A copy through anything else
+(`clk ^ pol`, a mux of clocks, a gate: its own `derived` root on its output; a black box, a cut:
+its own net) is never keyed onto an input's edge: the parity is read only along inverters and
+buffers, never guessed. Both edges of one input are refused by default in their own
+words, and the refusal offers no flag — a limit of the technique (mununu#1256): one global step
+cannot carry two edges that never fall at the same instant:
+
+```text
+adapter/yosys: the design clocks storage cells on both edges of `clk` (clk (posedge, 1 cell); clk (negedge, 1 cell, written as `posedge clk_n`: an inverted copy of `clk`)); the model has one implicit clock that steps once per edge, and the two edges of one clock never fall at the same instant, so no model on one step carries both — a limit of the technique, which no flag of this verb changes (mununu#1256). Verify the cells of each edge as a design of their own, or move the cells of one edge onto the other. Clock domains: …
+```
+
+Under `--merge-clock-domains` such a design lifts with the caveat that neither verdict transfers
+(the last row above), and the caveat's detail says the same: there is no flag that helps, verify
+the cells of each edge as a design of their own. `sv cdc-lint` reads a copy the same way: a path
+from a flop on `posedge clk_a` to one on `posedge clk_an` is a same-clock path, not a crossing,
+and a crossing into a flop on another input beside it stays a crossing. Before 2026-12-12 the
+copy was an independent input clock: the merged model's VIOLATED was claimed to be a run of the
+design, and the lint reported a crossing between the two.
+
+The caveat's summary and detail say which case the run is in. The lift does not tell a gated
+clock from a divided one (both are `derived`), so for a derived clock the caveat says a VIOLATED
+transfers only if it is a gate. Until 2026-10 the lift did exactly that, silently, for any clock
 not named like `clk` / `clk_i` (mununu#758). `--merge-clock-domains` (API `merge_clock_domains`)
 keeps that reading as an explicit choice, and every verb that takes it says so in its report: the
 `clock-domains-merged` soundness caveat lists the domains (its `items`) and says what a verdict is
@@ -1163,6 +1229,15 @@ The report then holds, beside the verb's own fields (the `detail` is cut here):
 
 Until 2026-11-22 only `sv verify-auto` and `sv cdc-lint` reported the merge: the other verbs took
 the flag, lifted the lockstep model and returned a verdict with nothing about it (mununu#1181).
+
+Five notes of `sv verify-auto` say what a definite verdict or a counterexample is worth for the
+design — `coverage-summary`, `abstraction-posture`, `exact-skip-rescue`, `violated-from-free-start`
+and `verdict-over-x`. Each is a statement about the lifted model, so whenever the report carries a
+soundness caveat (this one, a clock-root note, `control-slice`, `blackbox-cut`,
+`dropped-immediate-assume`, a portfolio alarm) each of them ends with *That is a statement about
+the lifted model: what a verdict says of the design is in the `clock-domains-merged` caveat of
+this report.*, naming every caveat present (mununu#1202, mununu#1332). Without a caveat the
+sentence stands alone.
 
 The domains are counted on the snapshot, so a snapshot that is not a netlist is not a design with
 no clock. The lift fails, naming the file and what is wrong with it (truncated, not JSON, no
@@ -1233,7 +1308,7 @@ verb that lifts has them in `lift_notes`, after the clock notes of the section a
 |---|---|---|---|
 | `lift-retry` | `info` | the lift ran its yosys script a second time (the BTOR backend's "topological loop", under [The server host needs the SV toolchain](#1-the-server-host-needs-the-sv-toolchain)) | none; the reason is in the summary |
 | `parameter-override` | `scope-caveat` | the request set module parameters (`--param`, API `lift.params`) | one `NAME=VALUE` each |
-| `control-slice` | `scope-caveat` | the request asked for cut points (`--cutpoint`, API `lift.cutpoints`) | the nets asked for |
+| `control-slice` | `soundness-caveat` (a `scope-caveat` before 0.5.12, mununu#1219) | the request asked for cut points (`--cutpoint`, API `lift.cutpoints`) | the nets asked for |
 | `flop-stub` | `info` | a flop primitive the sources do not define was lifted with a behavioural model (`sv verify-auto`'s lift, which the plan and `sv mutate` share) | the primitives |
 | `blackbox-cut` | `soundness-caveat` | the sources hold no body for a module the design instantiates | the modules |
 
@@ -1280,12 +1355,24 @@ The `control-slice` note lists the nets the request *asked* to cut. The lift doe
 which names it applied: a name outside the net grammar is skipped without a message, on every
 verb, `sv verify-auto` included (mununu#1217, open).
 
-Still not in any report: the sources a `--lift-override` replaced (mununu#1214), and the value the
-lift reads an `x` constant as (mununu#1216). The operations that lift and return the model alone
-(the model loader and `POST /translate` with `sv-yosys`, `context import`, `verify project`,
-`sv discover`, the per-module lift, `sv cegar` on the command line) report none of the above
-(mununu#1215, mununu#1190). Before mununu#1189 only `sv verify-auto` reported any of these
-decisions; the other verbs returned a result on the cut or re-sized model with nothing about it.
+Still not in any report: the sources a `--lift-override` replaced (mununu#1214).
+
+The operations that load the design as a model say the same decisions in lines, one per
+decision, each starting with the note's kind (`blackbox-cut: …`, `x-read-as-free: …`,
+`lift-retry: …`) and ending with the modules or signals in brackets (mununu#1215):
+
+| operation | where the lines are |
+|---|---|
+| a `.sv` path given to `mununu context …` or `mununu synthesize` | printed as `adapter warning: …` on standard error |
+| `POST /api/v1/context/import` | in the response's `warnings` |
+| `POST /api/v1/translate` with the `sv-yosys` adapter | the response's `warnings` |
+| `mununu verify` on a project with a SystemVerilog source (with or without `predicates`) | the source's warnings in the report |
+| `mununu sv discover` | printed as `sv discover: …` on standard error; the cells listed are the registers, so the outputs of a cut module and the `x` constants are not among them |
+| `mununu sv emit-btor2-per-module` | no report: a design that instantiates a module with no body is refused, and the refusal names the modules. Add their sources |
+| a project source with `multi_module = true` | the same refusal before anything is composed; a composition that runs puts its notes under the source's `warnings` (what the model holds of the top module, which instance inputs read the design directly, a component's own warnings) |
+
+Before mununu#1189 only `sv verify-auto` reported any of these decisions; the other verbs returned
+a result on the cut or re-sized model with nothing about it.
 
 ### Clock-domain crossings: `sv cdc-lint` and the functional recipe (2026-10-24)
 
@@ -1311,8 +1398,10 @@ clock, and the word it stores is a source on that clock.
 
 The gray-step query runs on the merged model, which is exact for the source register when its
 whole sequential cone lies in its own domain; when the cone reaches another domain, also through
-a memory written on another clock, the row stays `unknown` and names what it reads. The reset is
-pinned inactive after the post-reset state, as in `check-fsm`. The report's `notes` state what the
+a memory written on another clock, the row stays `unknown` and names what it reads. The reset
+declared with `--reset SIGNAL=low|high` (API `resets`) is held inactive after the post-reset
+state, as in `check-fsm`; with none declared nothing is held or inferred (mununu#1342), and a bus
+register the design does not initialise starts at any value, which a line of `notes` says. The report's `notes` state what the
 lint does not see: primary inputs carry no clock, so a crossing that starts at an input port is
 not checked, and asynchronous set / reset pins, latches (a memory port written without a clock
 among them) and black-boxed modules are not analysed. The worst row drives `--fail-on` (exit 2 on
@@ -1383,7 +1472,7 @@ receives each override as `-G NAME=VALUE`, the same top-scoped form the `read_sl
 the run is then **refused** ("the override did not reach the SVA extraction"), naming the value
 slang elaborated, rather than judging the properties against the default.
 
-> Source of truth: [`ast_json_args`](../crates/mununu-core/src/adapter/slang/mod.rs) + the reached-the-SVA check in [`prepare_model`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L5620) — surface: (CLI+API)
+> Source of truth: [`ast_json_args`](../crates/mununu-core/src/adapter/slang/mod.rs) + the reached-the-SVA check in [`prepare_model`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L5928) — surface: (CLI+API)
 
 `--param` is also the remedy for a **bit-blast size wall**: several wide counters
 (e.g. six 32-bit counters, each doubled by its `$past` shadow) can push a
@@ -1403,11 +1492,11 @@ the verdict host-dependent, so it is opt-in). Bit count cannot see the reachable
 wall-clock budget — the message distinguishes the four so the remedy is not blind
 trial-and-error.
 
-> Source of truth: [`bitblast_oom_skip_note`](../crates/mununu-core/src/adapter/slang/verify_auto_text.rs#L1237) — surface: (CLI+API+UI)
+> Source of truth: [`bitblast_oom_skip_note`](../crates/mununu-core/src/adapter/slang/verify_auto_text.rs#L1543) — surface: (CLI+API+UI)
 
 ### Running a full IP (OpenTitan `edn`) — block-to-IP scale, measured
 
-> Source of truth: [`VerifyAutoOptions::lift_overrides`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2926) + [`scripts/vendor_opentitan_ip.py`](../scripts/vendor_opentitan_ip.py) — surface: (CLI+API) — `sv verify-auto … --lift-override` / `POST /api/v1/sv/verify-auto` with `additional_sources`; the vendoring script is a developer tool
+> Source of truth: [`VerifyAutoOptions::lift_overrides`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L3235) + [`scripts/vendor_opentitan_ip.py`](../scripts/vendor_opentitan_ip.py) — surface: (CLI+API) — `sv verify-auto … --lift-override` / `POST /api/v1/sv/verify-auto` with `additional_sources`; the vendoring script is a developer tool
 
 Everything above was measured on **extracted blocks** — one module and the primitives it needs. A full
 IP is the top with its TL-UL register block and every sub-block: `edn` (lowRISC/opentitan 558921c) is
@@ -1427,7 +1516,7 @@ cd examples/verify/ip_opentitan_edn/source && sh run.sh --json --source mununu_p
 `run.sh` is `sv verify-auto edn.sv --top edn --source … --lift-override
 prim_assert.sv=prim_assert_shim.sv --lift-override prim_assert_standard_macros.svh=/dev/null
 --lift-override prim_assert_sec_cm.svh=/dev/null --lift-override prim_alert_sender.sv=prim_alert_sender_lift.sv
---lift-override prim_sparse_fsm_flop.sv=prim_sparse_fsm_flop_lift.sv --pin rst_ni=1`: the SVA is
+--lift-override prim_sparse_fsm_flop.sv=prim_sparse_fsm_flop_lift.sv --reset rst_ni=low`: the SVA is
 extracted from the **real** `prim_assert` macros, the lift sees the **generated synthesis shim** (every
 assertion macro of the real set empty, `INC_ASSERT` defined so the assertion-support logic —
 `prim_count`'s `fpv_err_present`, the `ASSERT_FPV_LINEAR_FSM` `<name>_cond` flop — is in the model;
@@ -1517,7 +1606,7 @@ class decides only at bit level).
 
 ### The fault-injection posture — `--fault`, `--fault-model sec-cm`, `btor2 inject-fault` (2026-10-23)
 
-> Source of truth: [`inject_faults`](../crates/mununu-core/src/adapter/btor2/fault.rs) + [`apply_fault_posture`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L6394) — surface: (CLI+API) — `sv verify-auto` / `sv mutate` / `btor2 verify` and their `POST /api/v1/…` peers; `btor2 inject-fault` is CLI-only (a file transform)
+> Source of truth: [`inject_faults`](../crates/mununu-core/src/adapter/btor2/fault.rs) + [`apply_fault_posture`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L6745) — surface: (CLI+API) — `sv verify-auto` / `sv mutate` / `btor2 verify` and their `POST /api/v1/…` peers; `btor2 inject-fault` is CLI-only (a file transform)
 
 OpenTitan's security-countermeasure checks ask what happens AFTER a corruption:
 `$rose(u_x.u_state_regs.unused_err_o) |-> ##[0:30] alert_tx_o[1].alert_p`. On the lifted design
@@ -1527,7 +1616,7 @@ of 2026-10-22). The posture puts the adversary the check was written for into th
 
 ```bash
 # the countermeasures' own sites: for every error → alert chain, the cells its flag compares
-mununu sv verify-auto edn.sv --top edn … --fault-model sec-cm --pin rst_ni=1 --pin alert_rx_i=85
+mununu sv verify-auto edn.sv --top edn … --fault-model sec-cm --reset rst_ni=low --pin alert_rx_i=85
 # the "before" instrument: select the sites, inject nothing, run the antecedent-vacuity check
 mununu sv verify-auto edn.sv --top edn … --fault-model sec-cm:0
 # named sites, one global budget of two injections after a 10-cycle warm-up
@@ -1599,7 +1688,7 @@ state after the FSM was disabled:
 # one player: can at most one injection on state_q (after 10 cycles) reach the target?
 mununu btor2 verify keymgr.btor2 --fault state_q:1 --target "state_q == 894 && state_intg_err_q == 0"
 # two players: can the attacker win against EVERY environment behaviour?
-mununu btor2 game keymgr.btor2 --fault state_q:1 --good "state_q == 680" --assume-clock-reset
+mununu btor2 game keymgr.btor2 --fault state_q:1 --good "state_q == 680" --assume-clock-reset --reset rst_ni=low
 ```
 
 | question | engine | `violated` means | `holds` means |
@@ -1707,7 +1796,7 @@ Two properties of this path are worth knowing:
 
 **Bounded response chains (2026-10-18).** Every translator shape with MORE than one box — `$rose(x) |-> ##[0:k] y` (a disjunct at every level), `a |=> ##n c`, `throughout` chains, a `$stable(bus)` leaf (`bus == bus__past`) — reduces too ([`reach_rescue::reduce_bounded_chain`](../crates/mununu-core/src/adapter/reach_rescue.rs)): the body compiles to the one-path monitor the counterexample extractor always used (a block at box depth `k` is delayed `D − k` cycles through shared 1-bit latches; `bad` fires when the attempt that started `D` cycles ago fails), and on these shapes the one-path reading is EXACT — every `||` has at most one box-bearing side, so `p ∨ []q` negates to `¬p ∧ ∃succ. ¬q`, a single path — which makes the same monitor a decider: `bad` reachable ⇔ a violation. The body may end in ONE weak-until block `nu Z. (e && (b || [] Z))` — the lowering of `e throughout b[->1]` — at its deepest level: the compiler reads the bounded part twice (the block as `false` and as `true`), and a pending latch carries the block's obligation from every attempt that reaches it until `b` (`bad` when `active ∧ ¬e`); its negation is again one existential path, so the reading stays exact. Before this they were declined in 0 ms and never reached an engine: on the full OpenTitan `edn` IP, 21 of the 54 non-trivial rows.
 
-**The re-plan runs once per run (2026-10-18).** Under a portfolio every member used to re-plan its own ⊥ rows, so a row the next engine's main pass decides in a second first paid a full rescue slice, and a row no engine decides paid one slice per member. The members now leave their ⊥ rows alone ([`VerifyAutoOptions::replan_defer`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2855), set by the planner) and the planner re-plans the MERGED report once ([`replan_merged`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L4925)) — exactly the rows no engine decided; the rescue's provenance notes land on the merged report, and a `portfolio-replan` note says how many rows were re-planned and how many decided. A single-engine run (`--engine …`) re-plans its own rows as before. And a later member does not re-run a row an earlier one decided (2026-10-19, mununu#733): the merge keeps the first definite verdict, so that work could never change it — the member records the row `unknown` / `not-attempted` and spends nothing; a `portfolio-skip` note counts them. The cost it removes: the census design `keymgr_ctrl` went 256 s → 1 092 s once the cube's SMT image ran on four rows the exact engine had decided. The trade-off, stated: the merge's contradiction alarm cannot fire in sequential mode on a skipped row; `--portfolio parallel` and the census stay the differential check.
+**The re-plan runs once per run (2026-10-18).** Under a portfolio every member used to re-plan its own ⊥ rows, so a row the next engine's main pass decides in a second first paid a full rescue slice, and a row no engine decides paid one slice per member. The members now leave their ⊥ rows alone ([`VerifyAutoOptions::replan_defer`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L3164), set by the planner) and the planner re-plans the MERGED report once ([`replan_merged`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L5233)) — exactly the rows no engine decided; the rescue's provenance notes land on the merged report, and a `portfolio-replan` note says how many rows were re-planned and how many decided. A single-engine run (`--engine …`) re-plans its own rows as before. And a later member does not re-run a row an earlier one decided (2026-10-19, mununu#733): the merge keeps the first definite verdict, so that work could never change it — the member records the row `unknown` / `not-attempted` and spends nothing; a `portfolio-skip` note counts them. The cost it removes: the census design `keymgr_ctrl` went 256 s → 1 092 s once the cube's SMT image ran on four rows the exact engine had decided. The trade-off, stated: the merge's contradiction alarm cannot fire in sequential mode on a skipped row; `--portfolio parallel` and the census stay the differential check.
 
 **What still declines.** `[] a || [] b` — two box-bearing disjuncts, false at a state with one `¬a` and one `¬b` successor although every single path satisfies the reading; a negated modality; a chain deeper than 64 boxes (the translator's own unroll cap); a `CmpReg` leaf whose sides differ in width; two weak-until blocks, or one with a deeper box beside it; any other fixpoint inside the body. Each declines as `safety-shape-not-reducible` rather than being mis-compiled.
 
@@ -1724,7 +1813,7 @@ Consumers keying on `verification_notes[i].kind` can distinguish "the engine gav
 
 ### Is this ⊥ reproducible? `determinism` and `budget` (mununu#553)
 
-> Source of truth: [`BottomReason::determinism`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L9035) + [`classify_engine_budget`](../crates/mununu-core/src/adapter/mod.rs) — surface: (CLI+API)
+> Source of truth: [`BottomReason::determinism`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L9368) + [`classify_engine_budget`](../crates/mununu-core/src/adapter/mod.rs) — surface: (CLI+API)
 
 A `⊥` that names its cause still leaves the question a gate has to answer: **would running the
 same command again give a different answer?** A deterministic abstention is a property of the
@@ -1802,72 +1891,136 @@ The success documents are schema-pinned and drift-tested like `sv verify-auto`'s
 [`sv-verify-liveness-all-report`](api-schemas/sv-verify-liveness-all-report.schema.json) (the
 `--response` form).
 
-### The withheld VIOLATED: `unestablished-initial-state` (mununu#577)
+### A register that starts at any value: `free-start-values`, `violated-from-free-start` (mununu#1283)
 
-> Source of truth: [`BottomReason::UnestablishedInitialState`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`downgrade_violated_on_unestablished_init`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2067) — surface: (CLI+API)
+> Source of truth: [`note_free_start_values`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`reset_init::inject_reset_init`](../crates/mununu-core/src/adapter/btor2/reset_init.rs) — surface: (CLI+API)
 
-Every other `⊥` on this page is an engine that did not finish. This one is a verdict that was
-**withheld because it could not be trusted** — the only place mununu turns a definite answer back
-into `unknown`.
+A register starts at a value only when the design text gives it one: a declaration initializer
+(`logic q = 1'b0;`, an `initial` block), or the value the reset leaves in it. mununu does not make
+one up. Every other register is **free at cycle 0**: each of its values is a start state of the
+model. That covers a register no reset reaches (`always_ff @(posedge clk) if (en) q <= d;`), one
+that holds through reset (`next = ite(rst, d, q)`), one whose reset value is read from a memory
+word, and every register of a design with no reset at all.
 
-**The mechanism.** An **asynchronous** reset lowers through yosys `async2sync` into a **mux**, not
-a BTOR2 `init` line. If nothing re-establishes those values, pinning the reset *inactive* removes
-the last path to them and the affected registers are **free at cycle 0** and stay free. A measured
-case: eleven state cells, **one** `init` line — and three confident violations of properties the
-hardware satisfies. [`reset_init::inject_reset_init`](../crates/mununu-core/src/adapter/btor2/reset_init.rs)
-now re-establishes them (mununu#578), so what remains is the residue described below.
+Both verdicts over a free start value are definite:
 
-A free start set **over-approximates** reachability, and [`CLAUDE.md` §Soundness
-Guarantees](../CLAUDE.md#soundness-guarantees) is explicit about what that licenses — sound for
-`HOLDS`, **unsound for `VIOLATED`**. So a universal property can be genuinely violated *in the
-model* by a start state the hardware never occupies. On the design that found this, `AG(drop_q <= k)`
-was violated for every `k` from 1 to 1022 and held only at 1023: the model believed a counter the
-RTL bounds at 1 could begin at its 10-bit maximum.
+- a `HOLDS` is for every power-up value;
+- a `VIOLATED` is a run of the design as written, starting from one of them. It is reported as
+  `violated`, with its trace.
 
-**What is withheld, and what is not.** Only a `Violated` on a **universal** property (Safety /
-Mixed) whose cone touches an init-less register, and only when a reset was pinned inactive.
+The report says what was free, in two kinds of note:
 
-- `HOLDS` is untouched — that is the direction over-approximation makes sound.
-- An **existential** refutation is untouched: a freer start set makes strictly more states
-  reachable, so *"unreachable even from this larger set"* is a **stronger** claim, and an `EF`
-  VIOLATED stays sound for exactly the reason the `AG` one does not.
-  ⚠️ **That holds only for a refutation computed over the same freer model.** It is not a licence to
-  trust any `EF` VIOLATED sitting next to an unsound `AG`: if the two were decided by engines that
-  disagree about the initial state, the `EF` can be wrong on its own terms. Measured on mununu#577's
-  own model, the target its `EF` called unreachable was reachable at cycle 0 — see
-  [mununu#579](https://github.com/Mumunu-team/mununu/issues/579).
+- `free-start-values`, once per run: how many registers start at any value, their names (the
+  first 32, then a count), and whether a reset was pinned.
+- `violated-from-free-start`, once per `violated` row whose cone reads such a register: the
+  registers that row reads. `property` names the row, and the note is a scope caveat.
 
 ```bash
-# which properties had a verdict withheld, and how many registers each cone needs established
+# the violated rows whose run can start from a value the design does not set
 mununu --quiet sv verify-auto design.sv --json \
-  | jq '[.properties[] | select(.bottom_reason.kind == "unestablished-initial-state")
-         | {property: .name, registers: .bottom_reason.registers}]'
+  | jq '[.notes[] | select(.kind == "violated-from-free-start")
+         | {property, registers: .items}]'
 ```
 
-`registers` is per-property, from that property's own cone. `determinism` is `reproducible`: this is
-a property of the model, not of the host, and **no budget is named because raising one cannot help.**
+If the hardware cannot start there, say so in the design: reset the register in the RTL, or give
+it a declaration initializer. An `assume` over the register restricts the runs too, at every
+cycle and not the first only. No flag sets a start value.
 
-**Since [mununu#578](https://github.com/Mumunu-team/mununu/issues/578) the recoverable reset values
-are established automatically**, so this `⊥` no longer fires for the async-reset case that named it.
-A register still free here is one with **no reset value to recover**: it **holds through reset**
-(`next = ite(rst, d, q)`), so the design genuinely never resets it.
+**What changed in 0.5.12.** Two readings are gone. On a design with **no reset**, every such
+register was started at 0 and the report did not say so; a `HOLDS` could rest on that 0. On a
+design **with** a reset, a universal `VIOLATED` whose cone read such a register was turned into
+`unknown` with `bottom_reason.kind = "unestablished-initial-state"` (mununu#577); that kind is no
+longer produced. The reset values themselves are read by one rule, with or without a memory in
+the model: a register gets its post-reset value when its next-value, under the asserted reset,
+is fixed by the reset and constants alone.
 
-**A `--cutpoint` is deliberately free and is NOT counted.** A cut lifts to a state with no `next` —
-free at every cycle because you asked for it, not because a reset path was lost. Withholding a
-verdict over one would be a precision loss rather than a soundness win, and would break the
-cut-point contract that applying a cut may not change a verdict; the existing cut-point caveat in
-the coverage summary is what governs a violation under a cut.
+**The other verbs** (mununu#1285). `sv` / `btor2 verify-recoverability` and `sv` / `btor2
+check-fsm` put the same `free-start-values` note in `lift_notes` (level `scope-caveat`), with a
+sentence for what that verb computes: an illegal encoding found for a free register may be its own
+start value; an `AG EF` `violated` may be a state reached only from one. On these verbs the reset
+values are written in only for a reset declared with `--reset SIGNAL=low|high` (API `resets`):
+nothing is inferred (mununu#1342), so without a declaration every register without an
+initializer is listed, and the note names `--reset` as the remedy. `sv cdc-lint` says it in a line
+of `notes` when a multi-bit bus row ran the gray-step check.
 
-The remedy is in the RTL: `detail` names the registers; give them a reset value (a reset branch, or
-a declaration initializer) and keep reset-gating on, which is what turns a reset's values into
-`init` lines. `sv verify-auto` cannot take an initial value from the command line or the request
-today — a mununu limitation. Retrying is never the answer.
+**A `--cutpoint` is not listed.** A cut lifts to a state with no `next`: free at every cycle
+because you asked for it. Its own caveat in the coverage summary governs a violation under a cut.
+
+### An `x` in the design: `x-read-as-free`, `verdict-over-x` (mununu#1216)
+
+> Source of truth: [`x_free_note`](../crates/mununu-core/src/adapter/lift_decisions.rs) + [`READ_X_AS_FREE`](../crates/mununu-core/src/adapter/yosys/mod.rs) — surface: (CLI+API)
+
+An `x` the design assigns leaves a value open: `o = 'x;` in a `default:` branch, `q <= 'x;` as a
+reset value. A tool that builds the design may pick any value there, and a different one at each
+use. mununu reads it the same way on every `sv` verb: **any value, a fresh one at every step.**
+No flag picks another reading.
+
+Both verdicts over such a value are definite for the design as written:
+
+- a verdict that speaks of every run (a `HOLDS` of an assertion, a cover that is never reached) is
+  for every value, so for whatever is built;
+- a verdict that needs some run to exist (a `VIOLATED` assertion, a cover that is reached) may
+  need an `x` at a particular value. It is reported as it is, with its trace.
+
+The report says so in two kinds of note:
+
+- `x-read-as-free` (scope caveat), once per run: how many `x` constants the design has, their
+  width in bits, and in `items` the first named signals they reach, which is where to look in the
+  source. On `sv verify-auto` it is in `notes`; on the other verbs in `lift_notes`, with a
+  sentence for what that verb computes; on `sv cdc-lint` it is a line of `notes`.
+- `verdict-over-x` (scope caveat), on `sv verify-auto`, once per row whose verdict may need one
+  at a particular value and whose cone holds one. `property` names the row.
+
+```bash
+# the rows whose verdict may need an `x` of the design at a particular value
+mununu --quiet sv verify-auto design.sv --json \
+  | jq '[.notes[] | select(.kind == "verdict-over-x") | .property]'
+```
+
+To close a value, assign it in the RTL. To say the environment keeps a signal at one, add an
+`assume` on that signal.
+
+**A read that can run past its vector is an `x` too** (mununu#1326). `vec[idx*8 +: 8]` with an
+`idx` that reaches past the last word, or `mem[idx]` on a packed array of 13 words with a 4-bit
+`idx`: the language says the bits past the end are `x`, and the lift reads them as above — one
+free cell per such read, counted by `x-read-as-free` and named on the rows whose verdict needs it
+by `verdict-over-x`. Up to and including 0.5.12 a part-select past the end read as **zero** on every verb (the
+BTOR2 backend's fill for a shift), so a property over those bits could hold for an implementation
+the source does not pick; a packed-array element read under yosys-slang already read as `x`. To
+make the read definite, guard it in the RTL (`idx < 13 ? vec[idx*8 +: 8] : '0`) or add an
+`assume` that keeps the index in range. A select that cannot run past its vector gets the same
+cell and loses it to the unobservable-cell pass, on the flattened lift, each per-instance lift and
+the top module's own component of a composition alike; the `x-not-observable` tally is reported on
+the flattened lift and traced, not reported, on the other two (the per-module verbs return models
+and nothing about the lift, #1181).
+
+**An unpacked array's access past its end is not storage** (mununu#1338). `logic [7:0] mem [0:12]`
+written and read on a 4-bit `idx` is one BTOR2 array over the index's full width, sixteen slots
+for thirteen words; up to and including 0.5.12 the three slots past the end were ordinary storage,
+so a value written at index 13 was read back, where the language ignores the write and reads `x`.
+Every lift now reads the memories' shapes (`SIZE`, `OFFSET`, the index's width) beside the model
+and, for an array its index can leave, makes each read `in_range ? read : free` — the free value
+counted by `x-read-as-free` like any other — and drops each write past the end. The range is
+tested on the address the design computes, so an `int` index at 13 is past the end and 16 is not
+slot 0 again. An array its index cannot leave is untouched. The `memory-past-the-end` note (Info)
+says how many memories were guarded, how many reads are free and how many writes dropped; the
+tally is `diagnostics.memory_range` on the API.
+
+**What changed in 0.5.12.** Every lift read an `x` as 0 and no report said so: a property that
+fails for another value came back `HOLDS`. `sv cegar` and `sv emit-btor2-per-module` had
+`--setundef-anyseq` / `--setundef-anyconst` (API `setundef_anyseq`, `setundef_anyconst` on
+`sv/cegar`; `MUNUNU_YOSYS_SETUNDEF_ANYSEQ`, `MUNUNU_YOSYS_SETUNDEF_ANYCONST` for the model
+loader) to choose another reading; those are removed: a request that passes a flag or field is refused
+as unknown, and the variables are no longer read. The explicit model (`mununu context …` on an RTL or BTOR2 file, a
+`verify` project with an RTL source) now reads a state nothing drives as an input, so an `x` and
+a cut point are free at every step there as well; each adds input bits to that model's
+enumeration, and a design with many may pass its input limit and be refused with that reason.
 
 ### A violation through an undriven net: `violation-over-free-leaves` (mununu#750)
 
-> Source of truth: [`BottomReason::ViolationOverFreeLeaves`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`withhold_violated_over_free_leaves`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2237) — surface: (CLI+API)
+> Source of truth: [`BottomReason::ViolationOverFreeLeaves`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`withhold_violated_over_free_leaves`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2538) — surface: (CLI+API)
 
-The second withheld VIOLATED. A module missing from the source set is not modelled: the lift
+A withheld VIOLATED. A module missing from the source set is not modelled: the lift
 leaves its outputs as undriven nets, free at every cycle, and so is any unconnected wire. A
 `HOLDS` over such a model transfers to the RTL; a `VIOLATED` does not — the trace may need values
 the real module never produces. On the OpenTitan census, four rows violated over a missing
@@ -1889,7 +2042,7 @@ sv-elab needs" under the agent-over-HTTP section.)
 
 > Source of truth: [`BottomReason::ViolationOverClockAsData`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`trap_certificate::named_inputs_in_cone`](../crates/mununu-core/src/adapter/trap_certificate.rs) — surface: (CLI+API)
 
-The third withheld VIOLATED. The model steps once per clock edge, so a flop never sees its clock
+Another withheld VIOLATED. The model steps once per clock edge, so a flop never sees its clock
 as a value. Logic that reads the clock *level* does: a latch enabled by the clock
 (`always_latch if (!clk) l = d;`, the classic clock-gate and latch-based pipeline) lifts as
 `l = ite(clk, S, d)`, and `clk` becomes a free input, unrelated to the edges the flops fire on.
@@ -1970,11 +2123,10 @@ every cube consistent with the `init` lines (config pins still take precedence).
 enumerates it only up to **16**; past that the property abstains with
 `bottom_reason.kind == "unestablished-initial-cubes"` — `free_dimensions`, `cap`, and `registers`
 (how many init-less registers contribute, i.e. the size of the remedy). `determinism` is
-`reproducible`; no budget is named because none applies. Unlike `unestablished-initial-state` above,
-**nothing was decided and then withheld** — the start set was never read.
+`reproducible`; no budget is named because none applies. **Nothing was decided and then withheld** — the start set was never read.
 
 The remedy is the same: establish the value in the RTL — `detail` names the registers; give them a
-reset value and keep reset-gating on (the reset's values are injected as `init`). `--pin` ties a
+reset value and declare that reset with `--reset` (its values are injected as `init`). `--pin` ties a
 primary input, not a register, and `sv verify-auto` cannot take an initial value today — a mununu
 limitation.
 
@@ -2075,7 +2227,7 @@ MUNUNU_MAX_PROCESS_MEMORY_BYTES=0 mununu sv verify-auto design.sv
 
 ### Handing over a reproducer: `MUNUNU_SHADOW_BTOR2_DUMP` (mununu#552)
 
-> Source of truth: [`dump_prepared_model`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L6599) — surface: (CLI+API, env var)
+> Source of truth: [`dump_prepared_model`](../crates/mununu-core/src/adapter/slang/verify_auto.rs#L6970) — surface: (CLI+API, env var)
 
 `MUNUNU_KEEP_YOSYS_TMP=1` and `sv emit-btor2-per-module` give you the **pre-shadow** lift. They do
 not give you the model the engine ran, and for a `$past`-bearing property that is exactly where
@@ -2224,8 +2376,9 @@ mununu **cannot apply** is a hard **error**, never a silent drop that would veri
 different question than the one asked: a non-decimal value (`rst_n=0x1` — decimal
 `u64` only) is rejected at parse; a `SIGNAL` that is not a primary input of the
 lifted model (misspelled, or a state/output/optimized-away name) is rejected against
-the model's real inputs. Every applied pin — including one that coincides with an
-auto-detected reset pin — is echoed in the `config-concretization` note.
+the model's real inputs. Every applied pin is echoed in the `config-concretization`
+note. A pin is a tie, not a reset declaration: it writes no start state (declare a
+reset with `--reset`, API `resets`).
 
 ### SVA `|=>` with input-derived antecedents: inputs in the state
 
@@ -2287,15 +2440,15 @@ Three caveats are load-bearing; plan for them.
 
 ### 1. The server host needs the SV toolchain
 
-> Source of truth: [`locate_yosys`](../crates/mununu-core/src/adapter/yosys/mod.rs#L3623) + [`read_slang_hint`](../crates/mununu-core/src/adapter/yosys/mod.rs#L3736) — surface: (CLI+API+UI)
+> Source of truth: [`locate_yosys`](../crates/mununu-core/src/adapter/yosys/mod.rs#L3750) + [`read_slang_hint`](../crates/mununu-core/src/adapter/yosys/mod.rs#L3863) — surface: (CLI+API+UI)
 
 `sv verify-auto` shells out to **slang** (elaboration + SVA) and **Yosys** with
-yosys-slang's `read_slang` (SV → BTOR2 — built into yosys ≥ 0.67 and the pinned
+yosys-slang's `read_slang` (SV → BTOR2 — built into yosys ≥ 0.71 and the pinned
 image; `MUNUNU_YOSYS_SLANG_PLUGIN` loads a plugin with `-m` on a yosys that lacks
 it). These are **not bundled** — mununu discovers each via a `locate_*` helper (a
 `MUNUNU_<TOOL>_PATH` env var, then `$PATH`) and returns a **structured error** if one
 is missing, rather than crashing. A yosys without `read_slang` (Homebrew's 0.59, say)
-lifts **no** SystemVerilog at all: the error names the fix (yosys ≥ 0.67 or
+lifts **no** SystemVerilog at all: the error names the fix (yosys ≥ 0.71 or
 `MUNUNU_YOSYS_SLANG_PLUGIN`). Run the API on a host that has them installed (the
 pinned `docker/Dockerfile.sva` image is the supported environment). See
 [`external-tools.md`](external-tools.md).
@@ -2320,8 +2473,8 @@ separately by slang and translated by mununu; an *immediate* `assert` inside a p
 is not lifted — without the flag yosys-slang refuses any temporal property as "unsupported SVA
 feature" and has no finer switch, and sv2v dropped immediate assertions too, so no default path
 ever lifted them) and names named registers/ports `instance.signal`, so cutpoints /
-`--pin` / atoms resolve by name. `read_slang` is built into yosys ≥ 0.67 and the pinned
-`mununu-sva` image (oss-cad-suite 2026-08-24, yosys 0.68); set `MUNUNU_YOSYS_SLANG_PLUGIN` to a
+`--pin` / atoms resolve by name. `read_slang` is built into yosys ≥ 0.71 and the pinned
+`mununu-sva` image (oss-cad-suite 2026-12-10, yosys 0.71); set `MUNUNU_YOSYS_SLANG_PLUGIN` to a
 yosys-slang plugin only on a yosys without it (then yosys is started with `-m <plugin>`). A yosys
 with neither lifts no SystemVerilog: the error names the fix. There is no second front end to fall
 back to and no `--frontend` / `lift.frontend` to choose one (removed 2026-11-04 with the
@@ -2375,7 +2528,7 @@ design. The lift reports the retry as the `lift-retry` note (`sv verify-auto`: i
 (mununu#1229). Any other yosys error is not retried, and a lift that succeeds on the first run
 is unchanged.
 
-> Source of truth: [`plan_lift`](../crates/mununu-core/src/adapter/yosys/mod.rs#L830) + [`slang_plugin_arg`](../crates/mununu-core/src/adapter/yosys/mod.rs#L3676) — surface: (CLI+API+UI)
+> Source of truth: [`plan_lift`](../crates/mununu-core/src/adapter/yosys/mod.rs#L830) + [`slang_plugin_arg`](../crates/mununu-core/src/adapter/yosys/mod.rs#L3803) — surface: (CLI+API+UI)
 > Source of truth: [`SvFrontend::lift_label`](../crates/mununu-core/src/adapter/yosys/mod.rs#L92) (the `diagnostics.frontend` provenance string) — surface: (CLI+API+UI)
 
 ### 2. Properties come from the module's own assertions
@@ -2405,7 +2558,7 @@ works when you want the intermediate BTOR2.)
 
 ### 3. Coverage is a fragment, and verdicts are honest
 
-> Source of truth: [`property_body`](../crates/mununu-core/src/adapter/slang/translate.rs#L2226) + [`bool_expr`](../crates/mununu-core/src/adapter/slang/translate.rs#L3021) (the translator `sv verify-auto` runs; the executable table `the_shipped_fragment_truth_table` in the same file has one row per supported and per rejected form, against the real slang 11.0.448 shapes in `adapter/slang/testdata/sva_fragment_forms.{sv,ast.json}`) — surface: (CLI+API)
+> Source of truth: [`property_body_as`](../crates/mununu-core/src/adapter/slang/translate.rs#L2280) + [`bool_expr`](../crates/mununu-core/src/adapter/slang/translate.rs#L3100) (the translator `sv verify-auto` runs; the executable table `the_shipped_fragment_truth_table` in the same file has one row per supported and per rejected form, against the real slang 11.0.448 shapes in `adapter/slang/testdata/sva_fragment_forms.{sv,ast.json}`) — surface: (CLI+API)
 
 The SVA translator supports a defined fragment; assertions outside it come back in the `unsupported`
 list **with a reason**, never dropped. Since 2026-10-14 the fragment is an executable table in the
@@ -2421,7 +2574,8 @@ repo, so the lists below cannot drift from the code without a red test.
 | `$onehot` / `$onehot0` (≤ 32-bit), `x inside {v, [lo:hi], …}` (≤ 64 values) | value-set disjunctions over the comparison fragment | #204, XL.6 |
 | `sig[hi:lo]` slices, reductions `\|x` `&x`, `reg OP reg`, `reg == $past(reg) + k` | minted slice signals; relational / addend atoms | #565, XL.1c, H.D/H.G |
 | enum members, `parameter` / `localparam` references | the elaborated integer | XL.6b, #632 |
-| `disable iff (r)` | the reset is recognised and pinned inactive (or the body gated) | XL.1c |
+| `disable iff (r)` | a guard at every cycle of the attempt: `(r \|\| body)` for an `assert` / `assume`, `(!r && body)` for a `cover`. Never the source of a pin: the run holds the declared resets (`--reset`) and infers none, and a disable that reads one shows its value (`true` / `false`) in the reported formula | XL.1c, mununu#1339 |
+| `default disable iff (r);` | the same, for every concurrent assertion of the declaring scope and of the generate blocks nested in it that has no `disable iff` of its own (IEEE 1800-2017 §16.15); a nested scope's own default replaces it, and it does not reach into an instantiated module | mununu#1281 |
 | constant bit-select `sig[k]` (packed vector, typedef or packed struct) | the 1-bit slice, bare in boolean position; `$rose` / `$fell` / `$stable` / `$changed` over a bit or a slice | 2026-10-15 |
 | `$isunknown(x)` | `false` — the model is 2-state; the property carries a **`two-state-fold`** note | 2026-10-15 |
 | `e throughout S` (`S` bounded) | `S` with `e` at every cycle of its match, gap cycles and the match end included | 2026-10-15 |
@@ -2493,7 +2647,11 @@ would strengthen), `[*0…]`, unbounded antecedents (`##[m:$]` / `[*n:$]` before
 many match ends), goto `[->n]` / non-consecutive `[=n]` (a sequence automaton); a nested
 sub-sequence inside an antecedent, an antecedent past 64 alternatives, and `[*m:n]` as a consequent
 or inside a consequent chain; `s_eventually` or `##[m:$]` over a sequence; a `cover` of an
-eventuality; ranged `nexttime [k]` / `always [m:n]`; `weak()` of an unbounded sequence;
+eventuality, and a `cover` whose body joins two multi-cycle parts or negates one (a cover asks for
+one run that shows the whole body; every other multi-cycle cover is read with each step as "some
+next state", `mu X. ((a && <> b) || <> X)` for `cover property (a ##1 b)` — until mununu#1279 the
+steps were the assert's "every next state", and such a cover could read unreachable on a design that
+reaches it); ranged `nexttime [k]` / `always [m:n]`; `weak()` of an unbounded sequence;
 `throughout` over an unbounded sequence; dynamic `sig[idx]` and the content `mem[i]` of an unpacked
 array that is not a port (a memory); a named `sequence` with local variables, a recursive `property`, and
 a property local variable outside the one expanded shape (assigned twice, assigned from another local,
@@ -2526,9 +2684,37 @@ evaluator on every valuation of random expressions; the minted IR of real slang 
 into `assign r = E` while the assertion `r == E` is lowered by the compiler: every translated
 assertion must HOLD.
 
+**A `default disable iff` is read, a `disable iff` is never a pin, and a disable that is true
+for the whole run is said** (fixed 2026-12-15, mununu#1281 and mununu#1339). slang reports `default disable iff (c);` as a declaration of its
+scope, not inside the assertions it governs, and nothing read it: every assertion under one was
+checked with no disable at all, so the default and the inline form of one condition could give
+opposite verdicts. The two forms are now one property. A `disable iff (c)` whose condition is one
+1-bit signal used to be taken for a reset: the guard was dropped from the formula and the signal
+pinned, for the whole run, at the value that enables the property. For a signal that is no reset
+(`disable iff (flush_i)`) that removed every run on which it rises, and a HOLDS was a statement
+about fewer runs than the property asks about. A `disable iff` is now always a guard at every
+cycle, whatever its condition, and it selects no reset. The reset follows the practice of the
+established formal tools: **the user declares it** — `--reset rst_ni=low` (repeatable; API
+`resets: ["rst_ni=low"]`), the level being the one at which the reset is active — and the run
+starts from the state the declared resets leave and holds exactly those inactive. With no
+declaration **nothing is inferred**, as in those tools: no input is held, whatever it is called,
+so the reset is a free input like any other, and a register the design does not initialise starts
+at any value (the `free-start-values` note lists them and names `--reset`). A property can then
+be VIOLATED from a start state the design never has, or through a reset fired in mid-run; that
+is the answer for the design with no reset set up, and declaring the reset is the set-up. The
+older `--no-gate-reset` (API `gate_reset: false`) has nothing left to switch off: it is accepted
+with no effect, and refused together with `--reset`. When a
+disable is true at the held values (a wrong-polarity condition such as `disable iff (rst_ni)` on
+an active-low reset, alone or inside a compound) it is true at every cycle of the run: the
+property is never checked, and the report carries a **`disable-iff-never-enabled`** soundness
+caveat listing the conditions; a HOLDS there says nothing about the design. A `cover` under a disable is read as "some run reaches the body while
+not disabled" (`!c && body`); it was read as "reaches the disable or the body", reached wherever
+the disable was. A cover whose sequence has a cycle with nothing to guard (`a ##1 b ##2 c`)
+is refused under a disable: a hit disabled in the gap would count.
+
 **A kept `disable iff` voids the attempt at any of its cycles** (fixed 2026-10-15, mununu#705). A
-`disable iff (D)` reset gating does not drop (a compound condition, OpenTitan's `!rst_ni ||
-!req_chk_i`) was checked only at the attempt's first cycle, so an attempt disabled mid-way still
+`disable iff (D)` kept as a guard (then only a compound condition such as OpenTitan's `!rst_ni ||
+!req_chk_i`; since mununu#1339, every one) was checked only at the attempt's first cycle, so an attempt disabled mid-way still
 had to complete — a spurious VIOLATED. Each boolean block of the body is now guarded by `D` at the
 cycle it is evaluated: exact for `a |=> c`, never weaker than SVA for longer attempts.
 
@@ -2538,7 +2724,7 @@ nothing at its first cycle (`##1 req |-> …`) has no block there, so the per-bl
 SymbiYosys (abc pdr) proves. Such a body is now also guarded as a whole, `(D || …)`.
 
 **An assertion in a sub-instance reads that instance's signals** (fixed 2026-10-16, mununu#709).
-> Source of truth: [`scope_refs`](../crates/mununu-core/src/adapter/slang/translate.rs#L1264) — surface: (CLI+API)
+> Source of truth: [`scope_refs`](../crates/mununu-core/src/adapter/slang/translate.rs#L1293) — surface: (CLI+API)
 
 Before, it was checked against the TOP-level signal of the same name, or skipped when the top had
 none — a wrong-signal check that could report a false HOLDS (`e2e_a_sub_instance_assertion_reads_its_own_signals`
@@ -2916,7 +3102,7 @@ named-signal + structural-cone resolution, never a source line):
   Universal; flips any property that depends on the register progressing.
 - **`drop-reset:<reg>`** — remove a register's reset arm (rewrite its reset mux
   `ite(rst, RESET, d)` to the data branch `d`). Flips a reset-dependent property;
-  needs the reset **free** (`--no-gate-reset`) to have effect.
+  needs the reset **free** (no `--reset` for it) to have effect.
 - **`off-by-one:<reg>[@<const_nid>][:±1]`** — perturb by ±1 the constant a register
   is compared against (`cnt < 8` → `cnt < 9`); the classic boundary fault. The bound
   is found by walking the comparison cone in the register's fanout; when the register

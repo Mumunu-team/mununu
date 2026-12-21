@@ -295,9 +295,6 @@ pub fn run_fingerprint(
         params,
         primary_source_path,
         frontend,
-        setundef_anyseq,
-        setundef_anyconst,
-        init_policy_overrides,
         per_module_btor,
         // Where per-module BTOR2 files are written: an output location, not a verdict input.
         per_module_output_dir: _,
@@ -313,8 +310,7 @@ pub fn run_fingerprint(
     let _ = writeln!(
         t,
         "include_dirs {extra_include_dirs:?} params {params:?} primary {primary_source_path:?} \
-         frontend {frontend:?} anyseq {setundef_anyseq} anyconst {setundef_anyconst} init \
-         {init_policy_overrides:?} per_module {per_module_btor} cutpoints {cutpoint_signals:?} \
+         frontend {frontend:?} per_module {per_module_btor} cutpoints {cutpoint_signals:?} \
          merge_clocks {merge_clock_domains}"
     );
     // mununu#1146 — what the include directories hold is a verdict input (a `\`include`d header
@@ -334,7 +330,8 @@ pub fn run_fingerprint(
         max_iterations,
         must_edge_inference,
         must_edge_auto,
-        gate_reset,
+        resets,
+        gate_reset_switch_given: _,
         auto_stub_flops,
         config_values,
         counter_bounds,
@@ -364,7 +361,8 @@ pub fn run_fingerprint(
     } = opts;
     let _ = writeln!(
         t,
-        "iter {max_iterations} must {must_edge_inference:?}/{must_edge_auto} gate {gate_reset} \
+        "iter {max_iterations} must {must_edge_inference:?}/{must_edge_auto} \
+         resets {resets:?} \
          stub {auto_stub_flops} pins {} bounds {} hints {predicate_hints:?} localize {localize} \
          symbolic {symbolic_engine} exact {exact_symbolic} portfolio {portfolio:?} rescue \
          {rescue_bottom_safety}/{rescue_bottom_liveness}/{rescue_bottom_recoverability} defer \

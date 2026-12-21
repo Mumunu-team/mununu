@@ -196,6 +196,11 @@ pub(super) struct CachedLift {
     /// `slang` (`verilog` only from the dev-only oracle) — see [`frontend_tag`].
     pub frontend_used: String,
     pub backend_retry: Option<String>,
+    /// mununu#1338 — the memories' dump, read by the range pass on a hit like on a miss. An
+    /// entry stored before the field existed has none: its script predates the dump, so its
+    /// key never matches a lift that makes one.
+    #[serde(default)]
+    pub memory_dump: String,
 }
 
 /// The stored tag of a concrete front end.
@@ -330,14 +335,13 @@ impl LiftCache {
     pub(super) fn store(&self, key: &LiftCacheKey, lift: &CachedLift) -> Result<(), String> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
+        // One staging directory per CALL (mununu#1302): two stores of one key from one process
+        // (two requests lifting the same design at once) were kept apart by the clock's
+        // nanoseconds alone.
         let staging = self.dir.join(format!(
-            ".staging-{}-{}-{nanos}",
+            ".staging-{}-{}",
             key.index(),
-            std::process::id()
+            crate::adapter::per_call_tag()
         ));
         let publish = || -> Result<(), String> {
             std::fs::create_dir_all(&staging)
@@ -571,6 +575,7 @@ mod tests {
             staged_primary: "work.sv".into(),
             frontend_used: "verilog".into(),
             backend_retry: None,
+            memory_dump: String::new(),
         }
     }
 

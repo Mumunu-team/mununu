@@ -651,7 +651,7 @@ impl Context {
                 .as_ref()
                 .expect("ProductGame mode requires witness map");
             let mut controller =
-                build_product_game_controller(self, clts, &visited, wm, formula, &nesting)?;
+                build_product_game_controller(clts, &visited, wm, formula, &nesting)?;
             let kept_states = controller.state_count();
             diagnostics
                 .messages
@@ -743,7 +743,14 @@ impl Context {
         }
 
         let retained = visited.iter().filter(|bit| **bit).count();
-        let mut builder = CltsBuilder::with_label_store(self.label_store.clone());
+        // mununu#1353 — the controller copies the plant's steps by label id, so it is built over
+        // the plant's own labels. The context's shared store holds every automaton's labels
+        // re-interned in registration order, so a plant id read there named another automaton's
+        // label (a controller over `B` came out with `A`'s), or none.
+        let mut builder = CltsBuilder::with_label_store(
+            clts.label_store_builder()
+                .map_err(ContextError::Controller)?,
+        );
         builder.reserve_states(retained);
         let mut mapping = HashMap::new();
 
@@ -874,6 +881,10 @@ impl Context {
             }
         }
 
+        // mununu#1353 — the plant's alphabet with its classes: a step the controller disables is
+        // still in its alphabet, so composed with the plant it blocks that step; with none, every
+        // label was unclassified and a disabled one interleaved freely.
+        builder.declare_alphabet_of(clts);
         let mut controller = builder.build().map_err(ContextError::Controller)?;
 
         diagnostics
@@ -1040,13 +1051,11 @@ impl Context {
         &self,
         controller: &Clts<DefaultStateIdx, DefaultLabelIdx>,
     ) -> Result<MinimizationOutcome, ContextError> {
-        // Delegate to the public minimization algorithm in composition::minimize.
-        // Pass the shared label store so the minimized CLTS preserves label IDs.
-        let result = crate::composition::minimize::minimize_bisimulation(
-            controller,
-            Some(self.label_store.clone()),
-        )
-        .map_err(ContextError::Controller)?;
+        // Delegate to the public minimization algorithm in composition::minimize, over the
+        // controller's own labels (mununu#1353: it is built over its plant's, not the context's
+        // shared store).
+        let result = crate::composition::minimize::minimize_bisimulation(controller, None)
+            .map_err(ContextError::Controller)?;
 
         match result {
             None => Ok(None),
@@ -2132,7 +2141,6 @@ impl CounterExampleExplorer {
 /// all mu-obligations: each obligation is serviced infinitely often along
 /// any infinite play.
 fn build_product_game_controller(
-    ctx: &Context,
     clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
     visited: &BitVec<usize, Lsb0>,
     wm: &crate::mu_calculus::WitnessMap,
@@ -2142,7 +2150,12 @@ fn build_product_game_controller(
     let obligations = formula.mu_obligations();
     let n_obligs = obligations.len().max(1);
 
-    let mut builder = CltsBuilder::with_label_store(ctx.label_store.clone());
+    // mununu#1353 — the product controller copies the plant's steps by label id: over the
+    // plant's own labels, not the context's shared store (see `synthesise_controller_with_options`).
+    let mut builder = CltsBuilder::with_label_store(
+        clts.label_store_builder()
+            .map_err(ContextError::Controller)?,
+    );
     let mut mapping: HashMap<(StateId<DefaultStateIdx>, usize), StateId<DefaultStateIdx>> =
         HashMap::new();
 
@@ -2234,6 +2247,8 @@ fn build_product_game_controller(
         }
     }
 
+    // mununu#1353 — the plant's alphabet with its classes (see `synthesise_controller_with_options`).
+    builder.declare_alphabet_of(clts);
     builder.build().map_err(ContextError::Controller)
 }
 
@@ -2486,6 +2501,118 @@ context fair {{
             !holds_at_init("transition A0 -> A2 on label a;", "fairness weak;")?,
             "fairness does not hide the dead-end branch"
         );
+        Ok(())
+    }
+
+    /// mununu#1353 (sibling probe) — a controller synthesised over one automaton of a context
+    /// with several carries that automaton's label names, with and without a composition.
+    #[test]
+    fn x1353_a_synthesised_controller_carries_its_plant_label_names() -> TestResult {
+        let src = |composition: &str| {
+            format!(
+                r#"
+context two {{
+    automata {{
+        automaton A {{
+            controllable {{ label a1; label a2; }}
+            states {{ state A0 initial; state A1; }}
+            transitions {{ transition A0 -> A1 on label a1; transition A1 -> A0 on label a2; }}
+        }}
+        automaton B {{
+            controllable {{ label go; }}
+            states {{ state B0 initial; state B1; }}
+            transitions {{ transition B0 -> B1 on label go; transition B1 -> B0 on label back; }}
+        }}
+    }}
+    {composition}
+    mu_formulas {{ formula always {{ over B; body = nu X. ([] X); }} }}
+}}
+"#
+            )
+        };
+        // The modes whose controller copies the plant's steps. `ParityGame` steps on its own
+        // `pg_step` label, interned into its builder (checked below); `Gr1` synthesises from an
+        // LTL specification, not from a plant.
+        let copying = ControllerMode::ALL
+            .into_iter()
+            .filter(|m| !matches!(m, ControllerMode::ParityGame | ControllerMode::Gr1))
+            .collect::<Vec<_>>();
+        assert_eq!(copying.len(), 5);
+        for composition in ["", "composition { asynchronous Sys { members [A, B]; } }"] {
+            for (round, mode) in (0..8).flat_map(|r| copying.iter().map(move |m| (r, *m))) {
+                let doc = parse(&src(composition))?;
+                let realized = crate::context_dsl::realize::realize(&doc, &[])?;
+                let f = realized.formulas.get("always").ok_or("formula")?;
+                let env = realized.environment_for("B");
+                let synth = realized.context.synthesise_controller_with_options(
+                    "B",
+                    &f.formula,
+                    &env,
+                    ControllerSynthesisOptions {
+                        mode,
+                        minimize: round % 2 == 1,
+                        ..Default::default()
+                    },
+                )?;
+                let composition = format!("{composition} / {mode:?} / minimise {}", round % 2 == 1);
+                assert!(synth.realizable, "{composition}");
+                let c = &synth.controller;
+                let mut names: Vec<String> = c
+                    .states()
+                    .flat_map(|st| {
+                        c.outgoing(st)
+                            .iter()
+                            .map(|t| t.labels().to_vec())
+                            .collect::<Vec<_>>()
+                    })
+                    .flatten()
+                    .map(|id| {
+                        c.label_payload(id)
+                            .map(|p| p.join("+"))
+                            .unwrap_or_else(|| format!("<no name: id {}>", id.index()))
+                    })
+                    .collect();
+                names.sort();
+                names.dedup();
+                assert_eq!(names, ["back", "go"], "composition `{composition}`");
+                let class_of = |name: &str| {
+                    c.controllable_alphabet()
+                        .iter()
+                        .chain(c.uncontrollable_alphabet())
+                        .chain(c.internal_alphabet())
+                        .find(|id| c.label_payload(**id).is_some_and(|p| p == [name]))
+                        .and_then(|id| c.label_controllability(*id))
+                };
+                assert_eq!(
+                    (class_of("go"), class_of("back")),
+                    (
+                        Some(crate::clts::LabelControllability::Controllable),
+                        Some(crate::clts::LabelControllability::Uncontrollable)
+                    ),
+                    "composition `{composition}`"
+                );
+            }
+        }
+        // The parity-game controller: every step has a name in its own store.
+        let doc = parse(&src(""))?;
+        let realized = crate::context_dsl::realize::realize(&doc, &[])?;
+        let f = realized.formulas.get("always").ok_or("formula")?;
+        let env = realized.environment_for("B");
+        let synth = realized.context.synthesise_controller_with_options(
+            "B",
+            &f.formula,
+            &env,
+            ControllerSynthesisOptions {
+                mode: ControllerMode::ParityGame,
+                ..Default::default()
+            },
+        )?;
+        let c = &synth.controller;
+        assert!(c.states().all(|st| {
+            c.outgoing(st)
+                .iter()
+                .all(|t| t.labels().iter().all(|id| c.label_payload(*id).is_some()))
+        }));
         Ok(())
     }
 

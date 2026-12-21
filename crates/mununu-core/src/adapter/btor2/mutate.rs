@@ -536,7 +536,7 @@ fn resolve_signal(file: &Btor2File, name: &str) -> Option<(Nid, u32)> {
 
 /// The bit width of the value produced at `nid` (via its sort line). `None` for a
 /// node that produces no bit-vector value (or an array sort).
-fn nid_width(file: &Btor2File, nid: Nid) -> Option<u32> {
+pub(crate) fn nid_width(file: &Btor2File, nid: Nid) -> Option<u32> {
     let sort_nid = match &file.lookup(nid)?.node {
         Node::Input { sort, .. }
         | Node::State { sort, .. }

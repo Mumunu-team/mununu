@@ -356,6 +356,8 @@ composition {
 
 This resolves `Client[0]` to `Client_0`, `Client[1]` to `Client_1`, etc.
 
+For processes that share a database row — a web server and a background worker that read and write the same record — see [`docs/ctxdsl-postgresql-synchronization.md`](https://github.com/Mumunu-team/mununu/blob/main/docs/ctxdsl-postgresql-synchronization.md): when a model needs a synchronization mechanism, how to model it with composed automata, and the PostgreSQL construct each modelled mechanism maps to, with worked examples in [`examples/db_synchronization/`](https://github.com/Mumunu-team/mununu/blob/main/examples/db_synchronization/README.md).
+
 ## Mu-Calculus Formulas
 
 Formulas are named mu-calculus expressions evaluated over a specific automaton or composition.

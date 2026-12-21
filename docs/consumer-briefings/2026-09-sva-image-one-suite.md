@@ -22,7 +22,7 @@ exposes the pins as image labels.
 measured, verdict-visible consequence: **on `--frontend slang`, a property over a plain-vector
 partial-write register (`q[hi:lo] <= d`) that used to be *refused* (`skipped`, "cone reaches a
 free input") now *decides*, exactly as the sv2v path always has**, because the 2026-08-24
-yosys-slang lifts such registers faithfully instead of splitting them into free inputs. Every
+yosys-slang lifts such registers faithfully instead of splitting them into free inputs. **Correction 2026-12-11 (mununu#1318):** that was not faithful either — the 2026-08-24 plugin lifts the bits a partial write leaves untouched under an asynchronous reset as a `$buf(x)` beside a narrow flop, and the lift read that `x` as 0 then (`setundef -zero`), which is what made the verdicts agree; the 2026-12-10 suite (sv-elab PR #397) lifts the register whole. Every
 other row of the e2e sweep and a three-row toolchain differential are identical between the
 images; the two e2e tests that pinned the old plugin's shape are re-scoped here. Details in
 *The measurement*.
@@ -108,7 +108,7 @@ under both tests writes `a_q[11:8] <= val` and leaves the other twelve bits of `
   refusal and the #496 `sv lint` rule exist for exactly that shape: `AG(a_q == 0)` was **Skipped**
   ("cone reaches a free input the lift could not attribute to a driver") rather than decided
   over havoc, and `sv lint --frontend slang` flagged `a_q`.
-- The 2026-08-24 plugin lifts it **faithfully**: the only `input` nodes are the design's four
+- The 2026-08-24 plugin lifts it **faithfully** — *corrected 2026-12-11 (mununu#1318): with an asynchronous reset it does not; the twelve untouched bits are a `$buf(x)` beside a 4-bit flop named `$driver$a_q[11:8]`, read as 0 by the `setundef -zero` of the time and as a free value since mununu#1216; the 2026-12-10 suite lifts the register whole* — the only `input` nodes are the design's four
   ports, `a_q` is a plain 16-bit state cell, the lint has nothing to flag, and `AG(a_q == 0)`
   **decides Violated** — the same verdict the `read_verilog + sv2v` path has always given for the
   same design, which the old test itself used as its "faithful" reference.

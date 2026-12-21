@@ -1,6 +1,7 @@
 // The SVA forms the translator REJECTS today (and a few it accepts), one labelled assertion each,
-// so their slang `--ast-json` shapes are on record rather than guessed. Captured 2026-10-14 in the
-// `mununu-sva` image (slang 11.0.448+e222e7dc0):
+// so their slang `--ast-json` shapes are on record rather than guessed. Captured 2026-12-16 in the
+// `mununu-sva` image (slang 12.1.0+42710c788; the 2026-10-14 capture with slang 11.0.448 had the
+// same shapes for every form but the `default disable iff` pair, added here):
 //   slang --quiet --ast-json sva_fragment_forms.ast.json sva_fragment_forms.sv
 // The truth-table test in `../translate.rs` (`the_shipped_fragment_truth_table`) spells the same
 // shapes inline; this pair is the provenance. Not a verification fixture — nothing here lifts.
@@ -25,4 +26,6 @@ module t(input logic clk, rst_n, a, b, c, input logic [7:0] v, input logic [3:0]
   p_evt:      assert property (@(posedge clk) a |-> eventually [1:3] b);
   p_nexttime: assert property (@(posedge clk) a |-> nexttime b);
   p_always:   assert property (@(posedge clk) always b);
+  default disable iff (!rst_n);
+  p_dd:       assert property (@(posedge clk) a |-> b);
 endmodule

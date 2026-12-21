@@ -1403,9 +1403,8 @@ struct Btor2VerifyRecoverabilityArgs {
     #[arg(long = "predicate", value_name = "[NAME:]REG == VALUE")]
     predicate: Vec<String>,
     /// Also emit a structured `refinement` alongside the verdict: a `vacuous` witness when the target
-    /// is never reachable (the `AG EF` is degenerate), an auto `config_partition` over the design's
-    /// detected reset when recovery depends on it (held-in-reset vs operational), and a best-effort
-    /// "why ⊥ / what would decide it" hint. Diagnostic-only — it never changes the canonical verdict.
+    /// is never reachable (the `AG EF` is degenerate) and a best-effort "why ⊥ / what would decide
+    /// it" hint. No partition axis is inferred: name one with `--partition`. Diagnostic-only — it never changes the canonical verdict.
     #[arg(long = "refine")]
     refine: bool,
     /// Assumption discovery (refined-verdicts capability B): when the property does NOT hold, search
@@ -1423,15 +1422,23 @@ struct Btor2VerifyRecoverabilityArgs {
     /// Best for a NARROW / few-value config (the cross-product is capped).
     #[arg(long = "partition", value_name = "NAME=v1,v2,...")]
     partition: Vec<String>,
-    /// Tie an input to a constant before deciding, typically the reset held inactive
-    /// (`--pin rst_n=1`): with the reset free, every state recovers by pulsing it and the verdict
-    /// is a reset-escape `holds`. Repeatable, `SIGNAL=VALUE` (decimal). The verdict and the exit
-    /// code are then for these values, listed under `pins`; a name that is no input is an error.
-    /// Mirrored on the API as `pins`.
+    /// Tie an input to a constant before deciding. Repeatable, `SIGNAL=VALUE` (decimal). The
+    /// verdict and the exit code are then for these values, listed under `pins`; a name that is
+    /// no input is an error. A pin writes no start state: hold a reset with `--reset`, which also
+    /// starts the run from the state it leaves (with the reset free, every state recovers by
+    /// pulsing it). Mirrored on the API as `pins`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// Arguments for `mununu btor2 check-fsm` — the auto FSM-recoverability scan.
@@ -1454,6 +1461,14 @@ struct Btor2CheckFsmArgs {
     terminal: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// The two-player game winning objective (`btor2 game --objective`).
@@ -1491,9 +1506,10 @@ struct Btor2GameArgs {
     discover_assumptions: bool,
     /// Model the CLOCK and RESET as a sound posture instead of adversarial inputs (the raw lifted BTOR2
     /// carries `clk`/`rst` as free inputs, so a two-player game otherwise lets the environment FREEZE THE
-    /// CLOCK or HOLD RESET — spuriously unrealizable for a modeling, not functional, reason). Pins the
-    /// detected reset inactive (+ post-reset init) and the clock to a constant, so the game is the genuine
-    /// functional one. Recommended for real RTL.
+    /// CLOCK or HOLD RESET — spuriously unrealizable for a modeling, not functional, reason). Ties the
+    /// clock to a constant and holds the resets declared with `--reset` inactive (+ post-reset init), so
+    /// the game is the genuine functional one. With no `--reset` no reset is held and nothing is inferred:
+    /// the reset stays the environment's, and the report's `notes` says so. Recommended for real RTL.
     #[arg(long = "assume-clock-reset")]
     assume_clock_reset: bool,
     /// The k-fault adversary as a GAME: the fault inputs of `--fault REG[:k]` (one global budget,
@@ -1510,6 +1526,14 @@ struct Btor2GameArgs {
     fault_warmup: u32,
     #[command(flatten)]
     ci: CiArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -2029,25 +2053,33 @@ struct ExtractionCheckArgs {
 
 #[derive(Subcommand, Debug)]
 enum SvCommand {
-    /// Emit one BTOR2 per submodule (R.0b — KMTS pipeline frontend).
+    /// Emit one BTOR2 per distinct elaboration of each submodule (R.0b — KMTS pipeline frontend).
     ///
-    /// Runs Yosys with `hierarchy -check` (no `flatten`) and emits one
-    /// BTOR2 per submodule reachable from the top. The per-submodule
-    /// BTOR2 files feed the R.2 KMTS lifter; the top-module netlist
-    /// drives composition (see docs/design/native-sv-abstraction.md
-    /// §3 + §4).
+    /// Reads the design with its module boundaries kept and lifts every
+    /// instance below the top as the design elaborates it: with the
+    /// parameter values of that instance, not the defaults of its module
+    /// type (mununu#1248). Instances whose models are the same share one
+    /// BTOR2. Each model is the instance alone: its inputs are free, and
+    /// what the top ties to a port (a constant, another instance, its own
+    /// logic) is not in it. The files feed the R.2 KMTS lifter; the
+    /// top-module netlist drives composition (see
+    /// docs/design/native-sv-abstraction.md §3 + §4).
     ///
-    /// Output: writes `<output-dir>/<module>.btor2` per submodule.
-    /// Defaults to writing into the same directory as the input file
-    /// when --output-dir is omitted. Also prints the per-submodule
-    /// state-count / property-count summary to stdout.
+    /// Output: writes `<output-dir>/<module>.btor2` when every instance of
+    /// a module type is the same model, and one
+    /// `<output-dir>/<module>$<instance path>.btor2` per distinct model
+    /// when the instances of a type differ (named after the first instance
+    /// of each). Defaults to writing into the same directory as the input
+    /// file when --output-dir is omitted. Also prints, per model, the
+    /// state-count / property-count summary and the instances it is the
+    /// model of.
     ///
-    /// SCOPE: this runs one full Yosys elaboration PER submodule (re-reading
-    /// the whole source set each time) and is built for SMALL multi-module
-    /// fixtures. A large real-RTL design can exhaust time or memory; each
-    /// per-module Yosys call is capped at 60s and fails with an actionable
-    /// error rather than hanging. For a large design, use the whole-design
-    /// path (`sv verify-auto`, or a single `write_btor`).
+    /// SCOPE: this runs one full Yosys elaboration PER INSTANCE below the
+    /// top (re-reading the whole source set each time) and is built for
+    /// SMALL multi-module fixtures. A large real-RTL design can exhaust
+    /// time or memory; each Yosys call is capped at 60s and fails with an
+    /// actionable error rather than hanging. For a large design, use the
+    /// whole-design path (`sv verify-auto`, or a single `write_btor`).
     EmitBtor2PerModule(SvEmitBtor2PerModuleArgs),
     /// Validate a `.mununu.json` sidecar (sidecar-audit C0.2).
     ///
@@ -2217,21 +2249,6 @@ struct SvEmitBtor2PerModuleArgs {
     /// to the directory of the primary input.
     #[arg(long = "output-dir", value_name = "DIR")]
     output_dir: Option<PathBuf>,
-    /// Use Yosys's `setundef -anyseq` instead of the default
-    /// `setundef -zero`. Preserves CWE-1245-class semantics at the
-    /// cost of introducing `$anyseq` state cells.
-    #[arg(long = "setundef-anyseq")]
-    setundef_anyseq: bool,
-    /// R-Y1 (§Phase 8) — Use Yosys's `setundef -anyconst` instead of
-    /// the default `setundef -zero`. Adds one nondeterministic
-    /// **constant input** per undef bit (NOT per-cycle state cells).
-    /// Preserves CWE-1245-class bug-bearing semantics at zero extra
-    /// state-cell cost — the intermediate between `-zero` (masks
-    /// bugs) and `-anyseq` (state-space explosion). When both
-    /// `--setundef-anyseq` and `--setundef-anyconst` are passed,
-    /// `--setundef-anyseq` wins (strictly more permissive).
-    #[arg(long = "setundef-anyconst")]
-    setundef_anyconst: bool,
 }
 
 /// cegar-extraction Stage 2 — `mununu sv cegar`. SV-direct CEGAR in one
@@ -2243,15 +2260,6 @@ struct SvEmitBtor2PerModuleArgs {
 struct SvCegarArgs {
     #[command(flatten)]
     lift: SvLiftArgs,
-    /// Use Yosys's `setundef -anyseq` instead of the default
-    /// `setundef -zero` (per-cycle havoc on undefined nets).
-    #[arg(long = "setundef-anyseq")]
-    setundef_anyseq: bool,
-    /// Use Yosys's `setundef -anyconst` (one nondeterministic constant
-    /// input per undef bit — the Caliptra CWE-1245 power-up policy).
-    /// `--setundef-anyseq` wins when both are set.
-    #[arg(long = "setundef-anyconst")]
-    setundef_anyconst: bool,
 
     // --- CEGAR flags (identical to `btor2 cegar`) ---
     /// μ-calculus formula evaluated over the lifted KMTS.
@@ -2332,11 +2340,19 @@ struct SvVerifyAutoArgs {
     /// `smt-hyper-must` gives sound νμ verdicts on every property.
     #[arg(long, value_enum, default_value_t = MustEdgeInferenceArg::Auto)]
     must_edge_inference: MustEdgeInferenceArg,
-    /// Disable reset-gating: keep `disable iff (reset)` guards in the formulas
-    /// and leave the reset input free (by default the guard is dropped and the
-    /// reset is pinned inactive so the running design is verified).
-    #[arg(long = "no-gate-reset")]
+    /// Deprecated, no effect: a run holds only the resets it declares with
+    /// `--reset`, so there is nothing to switch off; the report says so
+    /// (`gate-reset-ignored`). An error together with `--reset`.
+    #[arg(long = "no-gate-reset", hide = true)]
     no_gate_reset: bool,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive; nothing else is
+    /// taken for a reset. With no `--reset` nothing is inferred: every input is free,
+    /// a reset among them, and a register the design does not initialise starts at
+    /// any value. Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
     /// Disable auto-injection of behavioral stubs for cut flop primitives
     /// (e.g. OpenTitan's `prim_sparse_fsm_flop`). By default a cut flop is
     /// stubbed so its register survives the lift; pass this to leave it cut.
@@ -2568,8 +2584,11 @@ struct SvLiftArgs {
     #[arg(long = "top", value_name = "NAME")]
     top: Option<String>,
     /// Lift a multi-clock design onto the model's one implicit clock instead of refusing it.
-    /// An UNDER-approximation: the domains only ever tick together, so a crossing defect cannot
-    /// occur and a HOLDS does not transfer. Every verb's report says so: the
+    /// Every clock of the model then ticks on every step, so a HOLDS does not transfer to the
+    /// design. A VIOLATED transfers only when the merged clocks can tick together: several input
+    /// clocks, or a gated clock. With a divided clock, a clock tied to a constant, a clock with
+    /// no driver in the lifted design, or both edges of one clock, neither verdict transfers.
+    /// Every verb's report says which it is: the
     /// `clock-domains-merged` soundness caveat, in `notes` on `sv verify-auto` and in
     /// `lift_notes` on the other verbs. Also lets through a design clocked only by a derived
     /// (gated, divided, muxed) clock, which then ticks on every step, and a clock with no
@@ -2668,8 +2687,8 @@ struct SvVerifyRecoverabilityArgs {
     #[arg(long = "predicate", value_name = "[NAME:]REG == VALUE")]
     predicate: Vec<String>,
     /// Also emit a structured `refinement` alongside the verdict: a `vacuous` witness when the target
-    /// is never reachable, an auto `config_partition` over the design's detected reset when recovery
-    /// depends on it, and a best-effort "why ⊥ / what would decide it" hint. Diagnostic-only —
+    /// is never reachable and a best-effort "why ⊥ / what would decide it" hint. No partition axis
+    /// is inferred: name one with `--partition`. Diagnostic-only —
     /// never changes the canonical verdict.
     #[arg(long = "refine")]
     refine: bool,
@@ -2684,17 +2703,25 @@ struct SvVerifyRecoverabilityArgs {
     /// per config. Implies the refined output. Best for a narrow / few-value config (cross-product capped).
     #[arg(long = "partition", value_name = "NAME=v1,v2,...")]
     partition: Vec<String>,
-    /// Tie an input to a constant before deciding, typically the reset held inactive
-    /// (`--pin rst_n=1`): with the reset free, every state recovers by pulsing it and the verdict
-    /// is a reset-escape `holds`. Repeatable, `SIGNAL=VALUE` (decimal). The verdict and the exit
-    /// code are then for these values, listed under `pins`; a name that is no input is an error.
-    /// Mirrored on the API as `pins`.
+    /// Tie an input to a constant before deciding. Repeatable, `SIGNAL=VALUE` (decimal). The
+    /// verdict and the exit code are then for these values, listed under `pins`; a name that is
+    /// no input is an error. A pin writes no start state: hold a reset with `--reset`, which also
+    /// starts the run from the state it leaves (with the reset free, every state recovers by
+    /// pulsing it). Mirrored on the API as `pins`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
     #[command(flatten)]
     json: JsonArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// Arguments for `mununu sv check-fsm` — SV-direct auto illegal-encoding scan.
@@ -2716,6 +2743,14 @@ struct SvCheckFsmArgs {
     terminal: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// Arguments for `mununu sv lint` — the CI-time partial-write preflight.
@@ -2736,6 +2771,14 @@ struct SvCdcLintArgs {
     ci: CiArgs,
     #[command(flatten)]
     json: JsonArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// Arguments for `mununu sv mutate` — apply a named structural mutation + re-verify.
@@ -2765,9 +2808,19 @@ struct SvMutateArgs {
     /// Verification engine for the baseline + mutant runs (as `sv verify-auto`).
     #[arg(long, value_enum, default_value_t = EngineArg::PortfolioSequential)]
     engine: EngineArg,
-    /// Disable reset-gating (keep the reset a free input). Default: reset-gated.
-    #[arg(long)]
+    /// Deprecated, no effect: a run holds only the resets it declares with
+    /// `--reset`, so there is nothing to switch off; the report says so
+    /// (`gate-reset-ignored`). An error together with `--reset`.
+    #[arg(long, hide = true)]
     no_gate_reset: bool,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive; nothing else is
+    /// taken for a reset. With no `--reset` nothing is inferred: every input is free,
+    /// a reset among them, and a register the design does not initialise starts at
+    /// any value. Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
     /// Must-edge inference — `smt-hyper-must` gives sound νμ verdicts (needed for a
     /// recoverability property to flip under `drop-reset`). Default `auto`
     /// (mununu#663): per-target must for Liveness/Mixed-class properties, may-only for the rest.
@@ -2775,8 +2828,8 @@ struct SvMutateArgs {
     must_edge_inference: MustEdgeInferenceArg,
     /// mununu#725 — config concretization, `SIGNAL=VALUE` (repeatable), as `sv
     /// verify-auto --pin`: pins a config input to a constant for the
-    /// baseline and the mutant (e.g. `--pin rst_ni=1`). Mirrored on the API
-    /// as `config_values`.
+    /// baseline and the mutant (e.g. `--pin cfg_mode_i=1`). A pin writes no start state: declare
+    /// a reset with `--reset`. Mirrored on the API as `config_values`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
     /// Fault-injection posture: a register the adversary may overwrite (`REG` or `REG:k`;
@@ -3755,6 +3808,12 @@ fn handle_btor2(command: Btor2Command) -> Result<(), String> {
     }
 }
 
+/// mununu#1342 — `--reset` of a verb with no older gating switch (`check-fsm`, `cdc-lint`, the
+/// recoverability verbs, `game`), read by the one reader `sv verify-auto` uses.
+fn declared_resets(entries: &[String]) -> Result<Vec<(String, u64)>, String> {
+    mununu_core::adapter::slang::verify_auto::parse_reset_declarations(entries, false)
+}
+
 /// `mununu btor2 check-fsm` — auto-scan FSM-like state registers for unrecoverable
 /// traps (no user input) and print the per-register recoverability result as JSON.
 /// Exits non-zero on any trap (via `--fail-on`).
@@ -3764,7 +3823,8 @@ fn btor2_check_fsm(args: Btor2CheckFsmArgs) -> Result<(), String> {
 
     let content = std::fs::read_to_string(&args.file)
         .map_err(|e| format!("Failed to read BTOR2 '{}': {e}", args.file.display()))?;
-    let findings = fsm_encoding_scan(&content, args.max_width)?;
+    let resets = declared_resets(&args.reset)?;
+    let findings = fsm_encoding_scan(&content, args.max_width, &resets)?;
 
     let registers: Vec<serde_json::Value> = findings.iter().map(fsm_register_json).collect();
     let mut summary = serde_json::json!({
@@ -3775,10 +3835,19 @@ fn btor2_check_fsm(args: Btor2CheckFsmArgs) -> Result<(), String> {
     });
     if args.liveness {
         let terminal = mununu_core::api::models::parse_terminal_states(&args.terminal)?;
-        let inv =
-            mununu_core::adapter::fsm_scan::fsm_liveness_scan(&content, args.max_width, &terminal)?;
+        let inv = mununu_core::adapter::fsm_scan::fsm_liveness_scan(
+            &content,
+            args.max_width,
+            &terminal,
+            &resets,
+        )?;
         summary["liveness"] = liveness_json(&inv);
     }
+    // mununu#1285 — the registers the scan's model starts at any value.
+    attach_lift_notes(
+        &mut summary,
+        &mununu_core::adapter::fsm_scan::start_value_notes(&content, args.liveness, &resets),
+    )?;
     print_json_summary(&summary)?;
 
     // Exit code: the worst verdict across the checked registers.
@@ -3827,12 +3896,18 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
 
     let raw = std::fs::read_to_string(&args.file)
         .map_err(|e| format!("Failed to read BTOR2 '{}': {e}", args.file.display()))?;
-    // --assume-clock-reset: model clk/rst as a sound posture (not adversarial) before solving the game.
+    // --assume-clock-reset: model the clock and the declared resets as a sound posture (not
+    // adversarial) before solving the game; a declared reset is held either way (mununu#1342).
+    let resets = declared_resets(&args.reset)?;
     let content = if args.assume_clock_reset {
-        game_sound_posture_model(&raw)
+        game_sound_posture_model(&raw, &resets)?
     } else {
-        raw
+        mununu_core::adapter::btor2::reset_init::hold_declared_resets(&raw, &resets)?
     };
+    let posture_notes = mununu_core::adapter::btor2::symbolic_bitblast::game_posture_notes(
+        &resets,
+        args.assume_clock_reset,
+    );
     // `--fault`: inject AFTER the posture (the fault mux outermost on the final `next`; the warm-up
     // counts from the posture's init); the fault inputs join the controllable side.
     let (content, fault_inputs, fault_label) = if args.fault.is_empty() {
@@ -3901,6 +3976,10 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
         summary["fault"] = serde_json::Value::String(label.clone());
         summary["attack_exists"] = serde_json::Value::Bool(realizable);
     }
+    // mununu#1342 — what the posture held (the same `notes` the API carries).
+    if !posture_notes.is_empty() {
+        summary["notes"] = serde_json::json!(posture_notes);
+    }
     if let Some(s) = &strategy {
         summary["strategy"] =
             serde_json::to_value(s).map_err(|e| format!("serialize strategy: {e}"))?;
@@ -3966,13 +4045,23 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         .map(|s| parse_extra_predicate(s))
         .collect::<Result<Vec<_>, _>>()?;
     let config_specs = parse_config_value_specs(&args.partition)?;
-    let (content, applied_pins) =
-        mununu_core::adapter::recoverability::apply_pins(&content, &sorted_pins(&args.pin)?)?;
+    let resets = declared_resets(&args.reset)?;
+    let (content, applied_pins) = mununu_core::adapter::recoverability::apply_pins(
+        &content,
+        &resets,
+        &sorted_pins(&args.pin)?,
+        &config_specs,
+    )?;
 
     let mut summary = serde_json::json!({
         "file": args.file.display().to_string(),
         "property": recoverability_property_str(&args.target),
     });
+    // mununu#1285 — the registers the decided model starts at any value.
+    attach_lift_notes(
+        &mut summary,
+        &mununu_core::adapter::recoverability::start_value_notes(&content, &resets),
+    )?;
     if !applied_pins.is_empty() {
         summary["pins"] = serde_json::json!(applied_pins);
     }
@@ -4754,7 +4843,6 @@ fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
         ));
     }
 
-    let (setundef_anyseq, setundef_anyconst) = (args.setundef_anyseq, args.setundef_anyconst);
     let primary_source_path = args.lift.file.as_ref().map(|p| p.display().to_string());
     // SV → single flattened BTOR2 (the predicate-cube lift wants one transition system, not the
     // per-module split), through the carrier of every lifting `sv` verb: the route's own call.
@@ -4764,8 +4852,6 @@ fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
     } = read_sv_lift(&args.lift)?
         .lift_with_notes_under(LiftReader::Cegar, |yopts| {
             mununu_core::adapter::yosys::YosysOptions {
-                setundef_anyseq,
-                setundef_anyconst,
                 primary_source_path,
                 ..yopts
             }
@@ -5041,7 +5127,11 @@ fn sv_verify_auto(args: SvVerifyAutoArgs) -> Result<(), String> {
         max_iterations: args.max_iterations,
         must_edge_inference,
         must_edge_auto,
-        gate_reset: !args.no_gate_reset,
+        resets: mununu_core::adapter::slang::verify_auto::parse_reset_declarations(
+            &args.reset,
+            args.no_gate_reset,
+        )?,
+        gate_reset_switch_given: args.no_gate_reset,
         auto_stub_flops: !args.no_auto_stub_flops,
         config_values,
         counter_bounds,
@@ -5820,6 +5910,10 @@ fn run_symbolic_cegar_cli(
     if let Some(p) = sidecar {
         let sidecar_content = std::fs::read_to_string(p)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", p.display()))?;
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &sidecar_content,
+            &p.display().to_string(),
+        )?;
         options.sidecar_json = Some(sidecar_content);
     }
     // R-F5.5b — the symbolic CEGAR loop (WP refinement on ⊥, rebuilding the BDD
@@ -6063,6 +6157,10 @@ fn run_cegar_cli(
     if let Some(sidecar_path) = params.sidecar {
         let sidecar_content = std::fs::read_to_string(sidecar_path)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", sidecar_path.display()))?;
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &sidecar_content,
+            &sidecar_path.display().to_string(),
+        )?;
         adapter_options.sidecar_json = Some(sidecar_content);
         adapter_options.sidecar_path = Some(sidecar_path.to_path_buf());
     }
@@ -6319,6 +6417,12 @@ fn btor2_discover(args: Btor2DiscoverArgs) -> Result<(), String> {
                 sidecar_path.display()
             )
         })?;
+        // mununu#1215 — the merge would write the sidecar back without the removed key and
+        // say nothing; the user is told what the key was and what to do instead.
+        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            &body,
+            &sidecar_path.display().to_string(),
+        )?;
         serde_json::from_str(&body).map_err(|e| {
             format!(
                 "Failed to parse existing sidecar '{}': {e}",
@@ -7671,6 +7775,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
     // derives the published schema from, so the document a consumer parses and the schema they
     // validate against cannot drift apart.
     let pins = sorted_pins(&args.pin)?;
+    let resets = declared_resets(&args.reset)?;
     let mut report = mununu_core::api::models::SvVerifyRecoverabilityReport {
         file: file.clone(),
         property: recoverability_property_str(&args.target),
@@ -7694,6 +7799,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
                 &config_specs,
                 args.discover_assumptions,
                 &pins,
+                &resets,
             )?;
             report.refinement = Some(
                 serde_json::to_value(&refinement)
@@ -7706,7 +7812,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
             let mununu_core::adapter::sv_verify::Lifted {
                 lift_notes,
                 result: (verdict, attribution, applied),
-            } = sv_verify_recoverability_explained(&lift, &args.target, &extra, &pins)?;
+            } = sv_verify_recoverability_explained(&lift, &args.target, &extra, &pins, &resets)?;
             report.pins = applied;
             report.lift_notes = mununu_core::api::models::lift_note_views(&lift_notes);
             (verdict, Some(attribution))
@@ -7750,6 +7856,7 @@ fn sv_check_fsm(args: SvCheckFsmArgs) -> Result<(), String> {
         &read_sv_lift(&args.lift)?,
         args.max_width,
         terminal.as_deref(),
+        &declared_resets(&args.reset)?,
     )?;
 
     let registers: Vec<serde_json::Value> = findings.iter().map(fsm_register_json).collect();
@@ -7828,7 +7935,10 @@ fn sv_cdc_lint(args: SvCdcLintArgs) -> Result<(), String> {
     let as_json = args.json.json;
     let file = args.lift.primary_display();
     let run = || -> Result<(), String> {
-        let report = mununu_core::adapter::sv_verify::sv_cdc_lint(&read_sv_lift(&args.lift)?)?;
+        let report = mununu_core::adapter::sv_verify::sv_cdc_lint(
+            &read_sv_lift(&args.lift)?,
+            &declared_resets(&args.reset)?,
+        )?;
         let mut view = mununu_core::api::models::SvCdcLintResponse::from(&report);
         view.file = Some(file.clone());
         print_typed_report(&view)?;
@@ -7912,7 +8022,11 @@ fn sv_mutate(args: SvMutateArgs) -> Result<(), String> {
     let opts = VerifyAutoOptions {
         must_edge_inference,
         must_edge_auto,
-        gate_reset: !args.no_gate_reset,
+        resets: mununu_core::adapter::slang::verify_auto::parse_reset_declarations(
+            &args.reset,
+            args.no_gate_reset,
+        )?,
+        gate_reset_switch_given: args.no_gate_reset,
         symbolic_engine: args.engine == EngineArg::Symbolic,
         exact_symbolic: args.engine == EngineArg::ExactSymbolic,
         portfolio: match args.engine {
@@ -8062,8 +8176,9 @@ fn sv_discover(args: SvDiscoverArgs) -> Result<(), String> {
         ..Default::default()
     };
 
-    let cells = mununu_core::adapter::yosys::sv_discover_state_cells(&content, &yopts)
+    let discovery = mununu_core::adapter::yosys::sv_discover_state_cells(&content, &yopts)
         .map_err(|e| format!("sv discover: {e}"))?;
+    let cells = discovery.cells;
 
     let module = args.top.clone().unwrap_or_else(|| "TOP_MODULE".to_string());
     let skeleton = build_discover_skeleton(&module, &cells);
@@ -8081,6 +8196,11 @@ fn sv_discover(args: SvDiscoverArgs) -> Result<(), String> {
         multi_bit,
         cells.len() - multi_bit,
     );
+    // mununu#1215 — what the lift decided (a module cut to free outputs, an `x` constant read
+    // as free, a second run of the script): the cells above are those of that model.
+    for line in &discovery.lift_notes {
+        eprintln!("sv discover: {line}");
+    }
     if total_bits > 20 {
         eprintln!(
             "sv discover: raw state width {total_bits} exceeds MAX_STATE_BITS=20 — \
@@ -8176,8 +8296,6 @@ fn sv_emit_btor2_per_module(args: SvEmitBtor2PerModuleArgs) -> Result<(), String
         additional_sources: additional.into_iter().collect(),
         primary_source_path: Some(args.file.display().to_string()),
         frontend: mununu_core::adapter::yosys::SvFrontend::Slang,
-        setundef_anyseq: args.setundef_anyseq,
-        setundef_anyconst: args.setundef_anyconst,
         per_module_btor: true,
         per_module_output_dir: Some(output_dir.clone()),
         ..Default::default()
@@ -8205,6 +8323,12 @@ fn sv_emit_btor2_per_module(args: SvEmitBtor2PerModuleArgs) -> Result<(), String
             per_module.output.source_info.state_count,
             per_module.output.source_info.property_count,
         );
+        // mununu#1248 — a model is the elaboration of the instances it lists; a module type
+        // whose instances differ has one model per elaboration.
+        let instances = per_module.instance_paths();
+        if !instances.is_empty() {
+            println!("    instances: {}", instances.join(", "));
+        }
     }
     Ok(())
 }

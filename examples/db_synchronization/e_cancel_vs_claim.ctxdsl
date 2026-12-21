@@ -1,0 +1,120 @@
+// (e) A cancel races a background worker: the claim, the last step, and the cancel are each
+// one conditional UPDATE, and every loser is told.
+//
+// The web server and the worker are separate processes (and, in production, several
+// containers); the job row is the only thing they share. Each status change is one
+// statement whose WHERE clause names the status it starts from:
+//
+//   -- worker: claim                                        -- w_claim / w_claim_refused
+//   UPDATE job SET status = 'running' WHERE id = $1 AND status = 'queued';
+//   -- row count 0 -> the job was cancelled before it started: skip it, log why
+//   -- ... the work, outside any transaction ...            -- w_work
+//   -- worker: the last step, publishing the result         -- w_finish / w_finish_refused
+//   UPDATE job SET status = 'done' WHERE id = $1 AND status = 'running';
+//   -- row count 0 -> cancelled while running: discard the result, log why
+//
+//   -- web server: the person presses Cancel                -- u_cancel / u_cancel_refused
+//   UPDATE job SET status = 'cancelled' WHERE id = $1 AND status IN ('queued', 'running');
+//   -- row count 0 -> "this job has already finished"
+//
+// The worker's work is long and holds no lock; a cancel may land at any point of it,
+// including just before the last step. The conditional UPDATE on `done` is what makes the
+// last step lose cleanly instead of overwriting the cancel.
+//
+// Expected verdicts: cancel_and_done_exclusive HOLDS, one_winner HOLDS, outcome_matches_row
+// HOLDS, no_deadlock HOLDS, both_decided_fair HOLDS; each of the three outcomes reachable.
+//
+// Validated with mununu 0.5.12; see README.md for the commands and verdicts.
+context cancel_vs_claim {
+    automata {
+        automaton Job {
+            controllable { }
+            states { state Queued initial; state Running; state Done; state Cancelled; }
+            transitions {
+                transition Queued  -> Running   on label w_claim;
+                transition Running -> Done      on label w_finish;
+                transition Queued  -> Cancelled on label u_cancel;
+                transition Running -> Cancelled on label u_cancel;
+                // Row count 0 for each statement, in every status its WHERE clause excludes.
+                transition Running   -> Running   on label w_claim_refused;
+                transition Done      -> Done      on label w_claim_refused | label w_finish_refused | label u_cancel_refused;
+                transition Cancelled -> Cancelled on label w_claim_refused | label w_finish_refused | label u_cancel_refused;
+                transition Queued    -> Queued    on label w_finish_refused;
+            }
+        }
+        automaton Worker {
+            controllable { }
+            states {
+                state W_Idle initial; state W_Working; state W_LastStep;
+                state W_Done; state W_Skipped; state W_Discarded;
+            }
+            transitions {
+                transition W_Idle     -> W_Working   on label w_claim;
+                transition W_Idle     -> W_Skipped   on label w_claim_refused;
+                transition W_Working  -> W_LastStep  on label w_work;
+                transition W_LastStep -> W_Done      on label w_finish;
+                transition W_LastStep -> W_Discarded on label w_finish_refused;
+                transition W_Done      -> W_Done      on label w_rest;
+                transition W_Skipped   -> W_Skipped   on label w_rest;
+                transition W_Discarded -> W_Discarded on label w_rest;
+            }
+        }
+        automaton User {
+            controllable { }
+            states { state U_Idle initial; state U_Cancelled; state U_TooLate; }
+            transitions {
+                transition U_Idle -> U_Cancelled on label u_cancel;
+                transition U_Idle -> U_TooLate   on label u_cancel_refused;
+                transition U_Cancelled -> U_Cancelled on label u_rest;
+                transition U_TooLate   -> U_TooLate   on label u_rest;
+            }
+        }
+    }
+    composition {
+        asynchronous Sys { members [Job, Worker, User]; }
+        asynchronous SysFair { members [Job, Worker, User]; fairness weak; }
+    }
+    mu_formulas {
+        // Safety: the person is never told "cancelled" for a job whose result was published.
+        formula cancel_and_done_exclusive {
+            over Sys;
+            body = nu X . (!(W_Done && U_Cancelled) && ([] X));
+        }
+        // Safety, "the loser is told": once both have ended, exactly one of them succeeded
+        // and the other ended in its refused-with-reason state.
+        formula one_winner {
+            over Sys;
+            body = nu X . (
+                   (!((W_Done || W_Skipped || W_Discarded) && (U_Cancelled || U_TooLate))
+                    || ((W_Done && U_TooLate) || (U_Cancelled && (W_Skipped || W_Discarded))))
+                && ([] X));
+        }
+        // Safety: what each side was told is what the row says.
+        formula outcome_matches_row {
+            over Sys;
+            body = nu X . ((!W_Done || Done) && (!U_Cancelled || Cancelled) && ([] X));
+        }
+        formula no_deadlock {
+            over Sys;
+            body = nu X . ((<> true) && ([] X));
+        }
+        // Liveness: both the job and the cancel request are eventually decided (fair scheduler).
+        formula both_decided_fair {
+            over SysFair;
+            body = ltl F ((W_Done || W_Skipped || W_Discarded) && (U_Cancelled || U_TooLate));
+        }
+        // Non-vacuity: each of the three races is reachable.
+        formula cancel_before_claim_reachable {
+            over Sys;
+            body = mu X . ((W_Skipped && U_Cancelled) || (<> X));
+        }
+        formula cancel_during_last_step_reachable {
+            over Sys;
+            body = mu X . ((W_Discarded && U_Cancelled) || (<> X));
+        }
+        formula cancel_too_late_reachable {
+            over Sys;
+            body = mu X . ((W_Done && U_TooLate) || (<> X));
+        }
+    }
+}

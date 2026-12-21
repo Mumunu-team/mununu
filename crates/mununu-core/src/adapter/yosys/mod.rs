@@ -22,7 +22,7 @@
 //! - **Never enable Yosys's optional Verific frontend.** It is commercial and
 //!   would taint the binary. The driver passes `-p` and, only when
 //!   `MUNUNU_YOSYS_SLANG_PLUGIN` names one, `-m <plugin>`. The front end is
-//!   yosys-slang's `read_slang` (N1, 2026-11-04) — built into yosys ≥ 0.67 and the
+//!   yosys-slang's `read_slang` (N1, 2026-11-04) — built into yosys ≥ 0.71 and the
 //!   pinned `mununu-sva` image; `read_verilog` after sv2v survives only as the
 //!   dev-only differential oracle of `test_support` builds ([`SvFrontend::Verilog`]).
 //! - **No persistent state in the working tree.** The driver writes only to
@@ -44,6 +44,7 @@ pub mod multi_module;
 pub mod netlist;
 pub mod source_manifest;
 
+use crate::adapter::lift_decisions::{LiftDecisions, LiftReader, lift_decision_notes, note_line};
 use crate::adapter::{
     AdapterError, AdapterErrorKind, AdapterOptions, AdapterOutput, FormatAdapter, SourceFormat,
     SourceInfo,
@@ -72,7 +73,7 @@ use std::time::Duration;
 const PER_MODULE_YOSYS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The RTL front end of the SV → BTOR2 lift. The product has one: yosys-slang's `read_slang`
-/// (N1, 2026-11-04) — a full SystemVerilog front end, built into yosys ≥ 0.67 and the pinned
+/// (N1, 2026-11-04) — a full SystemVerilog front end, built into yosys ≥ 0.71 and the pinned
 /// `mununu-sva` image (`MUNUNU_YOSYS_SLANG_PLUGIN` names a plugin to load on a yosys without
 /// it). `Verilog` — yosys `read_verilog` after sv2v — is the dev-only differential oracle of
 /// `test_support` builds (two lifts of one source, the verdicts compared); the CLI and the API
@@ -149,62 +150,6 @@ pub struct YosysOptions {
     /// The RTL front end: [`SvFrontend::Slang`] (the default and the only product front
     /// end); [`SvFrontend::Verilog`] is the dev-only oracle of `test_support` builds.
     pub frontend: SvFrontend,
-    /// When `true`, Yosys's `setundef -anyseq` pass replaces every
-    /// undefined net with a fresh symbolic choice instead of pinning
-    /// it to zero. Preserves CWE-1245-class bug-bearing semantics
-    /// (the unmatched-case path admits any value) at the cost of
-    /// introducing `$anyseq` state cells — the bit-blast state-bit
-    /// count can grow substantially. **Default: `false`** (matches
-    /// historical `setundef -zero` behaviour; small state space; bug
-    /// silently transformed away). See the SOUNDNESS comment in
-    /// [`build_script`] for the trade-off.
-    ///
-    /// **Precedence**: when both `setundef_anyseq` and
-    /// [`Self::setundef_anyconst`] are `true`, `setundef_anyseq`
-    /// wins (it is the strictly more permissive policy).
-    pub setundef_anyseq: bool,
-    /// R-Y1 (§Phase 8) — When `true`, Yosys's `setundef -anyconst`
-    /// pass replaces every undefined net with a single nondeterministic
-    /// constant input (NOT a per-cycle state cell). The solver chooses
-    /// any concrete value at init; the value is then fixed for the
-    /// entire run. Strictly between `-zero` (deterministic; masks
-    /// bugs) and `-anyseq` (per-cycle havoc; state-space explosion):
-    /// adds `|undef_bits|` constant *inputs* without inflating the
-    /// per-cycle state count.
-    ///
-    /// **The intermediate the Caliptra CWE-1245 fixture has been
-    /// waiting for.** Under `-zero` the bug encodings `{5, 6, 7}` of
-    /// `boot_fsm_ns` are unreachable from the deterministic 0-init;
-    /// under `-anyseq` they appear but the state-bit count exceeds
-    /// `MAX_STATE_BITS = 20`. Under `-anyconst` the solver picks an
-    /// init in `{0..7}` and the run proceeds with that init held
-    /// constant; the bug-bearing encodings become reachable without
-    /// per-cycle havoc inflation.
-    ///
-    /// **Default: `false`** (preserves the historical `-zero`
-    /// behaviour; existing fixtures' verdicts unchanged). Opt in
-    /// via the API field or the CLI flag once R.0a / R.0b expose
-    /// it.
-    ///
-    /// **Precedence**: when both this and `setundef_anyseq` are
-    /// `true`, `setundef_anyseq` wins (strictly more permissive).
-    pub setundef_anyconst: bool,
-    /// R-Y2 (§Phase 8 §8.1) — Per-signal init-policy overrides:
-    /// `(signal_name, InitPolicy)` pairs. The Yosys script-builder
-    /// emits `setattr -set <attr> <val> w:<signal>` for each entry
-    /// between `hierarchy` and `proc`, giving surgical control over
-    /// individual signals. **Per-signal overrides take precedence
-    /// over the global `setundef_*` flags for the signals listed**
-    /// — e.g. set `setundef_anyconst = false` globally but list
-    /// `("boot_fsm_ns", InitPolicy::Anyconst)` in this vector to
-    /// apply anyconst only to that one signal (the Caliptra fixture
-    /// pattern; closes §Phase 8 §8.2's load-bearing fix).
-    ///
-    /// **Default**: empty vec (no overrides; global policy applies
-    /// to all signals). Populated by `crates/mununu-cli/src/loader.rs`
-    /// from the sidecar's `SvAnnotation::init_policy_overrides()` —
-    /// see that helper for the deterministic ordering.
-    pub init_policy_overrides: InitPolicyOverrides,
     /// When `true`, the per-submodule BTOR2 emission path is engaged
     /// (R.0b — KMTS pivot). Each submodule reachable from the top is
     /// emitted as its own BTOR2 file by running Yosys once per
@@ -267,12 +212,16 @@ pub struct YosysOptions {
     pub cutpoint_signals: Vec<String>,
     /// When `true`, a design whose flops sit in more than one clock domain (distinct clock nets,
     /// or both edges of one net) is lifted anyway, every domain stepping on the one implicit
-    /// clock of the BTOR2 model. **SOUNDNESS — an UNDER-approximation of the interleavings:**
-    /// the domains only ever tick together, so a crossing defect that needs one domain to tick
-    /// while the other does not (a lost pulse, an incoherent multi-bit bus) is invisible and a
-    /// HOLDS does not transfer. Roadmap B2: it also lets through a design whose one domain is a
+    /// clock of the BTOR2 model. **SOUNDNESS:** the domains only ever tick together, so a
+    /// crossing defect that needs one domain to tick while the other does not (a lost pulse, an
+    /// incoherent multi-bit bus) is invisible and a HOLDS does not transfer. For several input
+    /// clocks or a gated clock that is an under-approximation of the interleavings and a
+    /// VIOLATED transfers; for a divided clock, a constant, a clock with no driver in the lifted
+    /// design or both edges of one clock, lockstep is not a run of the design and neither verdict
+    /// transfers (mununu#1202; `MergedClockShape` words the report's caveat by the shape).
+    /// Roadmap B2: it also lets through a design whose one domain is a
     /// DERIVED clock (gated, divided, muxed — [`ClockDomain::derived_from`]), which the model then
-    /// ticks on every step; for a divided clock neither verdict transfers. Default `false`: such a
+    /// ticks on every step. Default `false`: such a
     /// design is refused at lift time ([`clock_domains_with_hierarchy`]). It also lets through a clock the
     /// lifted design holds no driver for (mununu#1148, mununu#1180).
     ///
@@ -328,6 +277,15 @@ struct SvFlattenArtifacts {
     flat_netlist_json: String,
     /// What the lift cache did for this lift (N0.2): `Off`, `Hit`, `Miss` or `Bypassed(why)`.
     cache: LiftCacheOutcome,
+    /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells
+    /// ([`lift_model_passes`]); `None` when the lift had none.
+    dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
+    /// mununu#1338 — the lift's `dump A:top t:$mem_v2 %i`, the memories' shapes the range pass reads
+    /// (`memory_range::parse_memory_dump`); empty when the design has none. Cached with the
+    /// lift, since the pass runs on a cache hit too.
+    memory_dump: String,
+    /// mununu#1338 — what the range pass did to the memories ([`lift_model_passes`]).
+    memory_range: Option<crate::adapter::btor2::memory_range::MemoryRangeGuards>,
 }
 
 /// Run the flattened Yosys script and return the design's BTOR2 text plus the
@@ -352,7 +310,7 @@ const PORT_NET_TYPE_KEYWORDS: &[&str] = &[
 /// SCOPE: **ports only.** INTERNAL net-type declarations are left untouched:
 /// their pull (`tri0` reads 0 undriven) and wired-resolution (`wand`/`wor`)
 /// semantics DO affect the modeled behaviour, and stripping them soundly depends
-/// on the `setundef` polarity (default `-zero` matches `tri0` but not `tri1`) —
+/// on how an undriven net is read (`0` matches `tri0` but not `tri1`) —
 /// a separate, gated follow-up. Port stripping needs no such gate because a port
 /// net type is invisible to isolated single-module verification.
 ///
@@ -462,9 +420,22 @@ fn run_sv_flatten_btor2_with(
         && let Some(hit) = c.lookup(k)
     {
         tracing::info!(target: "mununu::lift_cache", index = k.index(), "lift cache hit");
-        return artifacts_from_cached(hit, yopts, opt_in);
+        let mut artifacts = artifacts_from_cached(hit, yopts, opt_in)?;
+        // mununu#1318 — a stored lift is checked like a fresh one: the entry was written by
+        // whatever plugin ran then.
+        refuse_partial_writes_split_by_the_plugin(&partial_writes_split_by_the_plugin(
+            &artifacts.hier_json,
+        ))?;
+        lift_model_passes(&mut artifacts);
+        return Ok(artifacts);
     }
     let mut artifacts = run_sv_flatten_btor2_concrete(content, yopts, opt_in)?;
+    // mununu#1318 — before the model reaches any verb: a plugin that split a register on a
+    // partial write left bits with no reset value and no hold, and the x reading would make a
+    // free value of them with nothing in the report to say so.
+    refuse_partial_writes_split_by_the_plugin(&partial_writes_split_by_the_plugin(
+        &artifacts.hier_json,
+    ))?;
     artifacts.cache = match &key {
         Ok(None) => LiftCacheOutcome::Off,
         Ok(Some(_)) => LiftCacheOutcome::Miss,
@@ -484,7 +455,92 @@ fn run_sv_flatten_btor2_with(
             ),
         }
     }
+    lift_model_passes(&mut artifacts);
     Ok(artifacts)
+}
+
+/// mununu#1315 — a free cell of the lift no named net, register, output or constraint can
+/// observe, for any of its values in any state, is replaced by a constant before any reader
+/// sees the model: every `sv` verb, its `x` count, the shadow dump and every engine read the
+/// same lift (mununu#1328 — before, only `sv verify-auto` ran the pass, and the other verbs
+/// counted the raw lift's cells). Runs on a cache hit too: the cache stores the lift as the
+/// tools made it, so the two variables of the pass (`MUNUNU_DEAD_CELL_RLIMIT`,
+/// `MUNUNU_DEAD_CELL_CAP`) are not part of its key. Exact: a removal needs the proof over all
+/// states, so no verdict moves ([`crate::adapter::btor2::dead_free_cells`]).
+fn lift_model_passes(artifacts: &mut SvFlattenArtifacts) {
+    let (rewritten, dead_free_cells, memory_range) = lift_model_passes_from(
+        &artifacts.btor2,
+        &artifacts.memory_dump,
+        "the flattened lift",
+    );
+    artifacts.btor2 = rewritten;
+    artifacts.dead_free_cells = dead_free_cells;
+    artifacts.memory_range = memory_range;
+}
+
+/// The passes over one lifted model, the one place every lift that writes a model runs them —
+/// the flattened lift, each per-instance lift, the top shell of the composition — in the one
+/// order: first the memory range pass (mununu#1338: an access past the end of an unpacked
+/// array is a dropped write or a free read, the read's free value a cell like the x reading's),
+/// then the unobservable-cell pass (mununu#1315), which sees that cell and removes it when
+/// nothing observes it. Returns the model and the two tallies.
+fn lift_model_passes_from(
+    btor2: &str,
+    memory_dump: &str,
+    lift: &str,
+) -> (
+    String,
+    Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
+    Option<crate::adapter::btor2::memory_range::MemoryRangeGuards>,
+) {
+    use crate::adapter::btor2::memory_range;
+    let memories = memory_range::parse_memory_dump(memory_dump);
+    let (guarded, memory_range) = memory_range::guard_accesses_past_the_end(btor2, &memories);
+    if let Some(g) = &memory_range {
+        tracing::info!(
+            target: "mununu::memory_range",
+            lift,
+            memories = g.memories,
+            guarded = g.guarded,
+            reads = g.reads,
+            writes = g.writes,
+            unmatched = g.unmatched.len(),
+            "memory range pass"
+        );
+    }
+    let (rewritten, dead_free_cells) = unobservable_cells_removed_from(&guarded, lift);
+    (rewritten, dead_free_cells, memory_range)
+}
+
+/// The pass over one BTOR2 text, traced; the one place every lift that writes a model runs it —
+/// the flattened lift, each per-instance lift, the top shell of the composition. mununu#1326 —
+/// the per-module lift runs it too: the x reading of a dynamic select that cannot run past its
+/// vector leaves a free cell nothing observes, and a per-module model is bit-blasted, where a
+/// free cell of the read's width is 2^width more input combinations against the explicit
+/// reader's cap. The per-module verbs return models and nothing about the lift (mununu#1181), so
+/// the tally has no field there; a kept or stopped cell leaves the model as it was.
+fn unobservable_cells_removed_from(
+    btor2: &str,
+    lift: &str,
+) -> (
+    String,
+    Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
+) {
+    let started = std::time::Instant::now();
+    let (rewritten, tally) = crate::adapter::btor2::dead_free_cells::remove_unobservable(btor2);
+    if let Some(t) = &tally {
+        tracing::info!(
+            target: "mununu::dead_free_cells",
+            lift,
+            checked = t.checked,
+            removed = t.removed,
+            kept = t.kept,
+            stopped = t.stopped,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "unobservable-cell pass"
+        );
+    }
+    (rewritten, tally)
 }
 
 /// What this lift does with the cache: `Ok(None)` when the cache is off, `Ok(Some(key))` to
@@ -692,6 +748,9 @@ fn artifacts_from_cached(
         clock_domains,
         flat_netlist_json: hit.flat_netlist_json,
         cache: LiftCacheOutcome::Hit,
+        dead_free_cells: None,
+        memory_dump: hit.memory_dump,
+        memory_range: None,
     })
 }
 
@@ -704,6 +763,7 @@ fn cached_lift_of(a: &SvFlattenArtifacts) -> CachedLift {
         staged_primary: a.staged_primary.clone(),
         frontend_used: frontend_tag(a.frontend_used).to_string(),
         backend_retry: a.backend_retry.clone(),
+        memory_dump: a.memory_dump.clone(),
     }
 }
 
@@ -843,8 +903,13 @@ fn plan_lift(content: &str, yopts: &YosysOptions, dir: &Path) -> Result<LiftPlan
         ));
     }
     let sources: Vec<PathBuf> = staged.iter().map(|(p, _)| p.clone()).collect();
+    // mununu#1326 — the techmap [`READ_X_AS_FREE`] names, beside the sources (not one of them).
+    staged.push((
+        dir.join(STAGED_SHIFTX_TECHMAP),
+        SHIFTX_X_TECHMAP.to_string(),
+    ));
 
-    // The front end (N1): yosys-slang's `read_slang`, built into yosys ≥ 0.67 and the pinned
+    // The front end (N1): yosys-slang's `read_slang`, built into yosys ≥ 0.71 and the pinned
     // image; `MUNUNU_YOSYS_SLANG_PLUGIN` names a plugin to load on a yosys without it. The
     // `read_verilog` + sv2v path is the dev-only oracle of `test_support` builds — a product
     // build refuses it here, with the reason, never with a silent swap.
@@ -925,9 +990,6 @@ fn plan_lift(content: &str, yopts: &YosysOptions, dir: &Path) -> Result<LiftPlan
         yopts.top.as_deref(),
         Path::new(STAGED_BTOR),
         Path::new(STAGED_HIER_JSON),
-        yopts.setundef_anyseq,
-        yopts.setundef_anyconst,
-        &yopts.init_policy_overrides,
         &yopts.cutpoint_signals,
     );
     Ok(LiftPlan {
@@ -1147,22 +1209,15 @@ fn run_sv_flatten_btor2_concrete(
     // empty, it switched off the multi-clock refusal and the black-box scan silently, and the
     // lift cache stored that (mununu#957). So did one that was there and was not a netlist —
     // truncated, or JSON of another shape (mununu#1198). A lift error instead — never cached.
-    let hier_json = read_lift_snapshot(&plan.hier_json_path, "hierarchy")?;
-
+    //
     // The BTOR2 model has ONE implicit clock: every `next` fires on it. A design whose flops sit
     // in two domains was lifted as if they ticked together — silently, because the old refusal
     // matched clock-shaped input NAMES (`clk`, `clk_i`, …) and `clk_src`/`clk_dst` passed.
-    let flat_netlist_json =
-        read_lift_snapshot(&clock_json_path(&plan.btor_path), "flattened netlist")?;
-    let clock_domains =
-        clock_domains_with_hierarchy(&flat_netlist_json, &hier_json).map_err(|damage| {
-            lift_snapshot_error(
-                &clock_json_path(&plan.btor_path),
-                "flattened netlist",
-                &damage.to_string(),
-            )
-        })?;
+    let (hier_json, flat_netlist_json, clock_domains) =
+        scan_lifted_clocks(&plan.hier_json_path, &clock_json_path(&plan.btor_path))?;
     refuse_merged_clock_domains(&clock_domains, yopts, opt_in)?;
+    // mununu#1338 — after the snapshots: a lift with no snapshots is refused as such first.
+    let memory_dump = read_memory_dump(&plan.btor_path)?;
 
     Ok(SvFlattenArtifacts {
         btor2,
@@ -1178,7 +1233,28 @@ fn run_sv_flatten_btor2_concrete(
         clock_domains,
         flat_netlist_json,
         cache: LiftCacheOutcome::Off,
+        dead_free_cells: None,
+        memory_dump,
+        memory_range: None,
     })
+}
+
+/// The two snapshots a lift script wrote, read back, and the clock domains of the lifted design:
+/// `(hierarchy snapshot, flattened netlist, domains)`. The one reader behind every lift that
+/// returns a model — the flattened lift, each module of the per-module lift and the per-module
+/// lift's scan of the composed design (mununu#1191) — so the three judge a snapshot, and name a
+/// damaged one, the same way.
+fn scan_lifted_clocks(
+    hier_json_path: &Path,
+    clocks_json_path: &Path,
+) -> Result<(String, String, Vec<ClockDomain>), AdapterError> {
+    let hier_json = read_lift_snapshot(hier_json_path, "hierarchy")?;
+    let flat_netlist_json = read_lift_snapshot(clocks_json_path, "flattened netlist")?;
+    let clock_domains =
+        clock_domains_with_hierarchy(&flat_netlist_json, &hier_json).map_err(|damage| {
+            lift_snapshot_error(clocks_json_path, "flattened netlist", &damage.to_string())
+        })?;
+    Ok((hier_json, flat_netlist_json, clock_domains))
 }
 
 /// A JSON snapshot the lift's script writes, read back; missing or empty is a lift error that
@@ -1276,9 +1352,11 @@ pub(crate) enum MergeOptIn {
     /// flag (API `lift.merge_clock_domains`) and reports the domains.
     Offered,
     /// The entries that return the model alone ([`sv_to_btor2`], [`sv_discover_state_cells`],
-    /// [`translate_sv`]): `sv discover`, `POST /translate` with `sv-yosys`, `verify project`,
-    /// `context import`. None of them takes the flag, and
-    /// the entries refuse it ([`refuse_merge_without_domains`]).
+    /// [`translate_sv`], and the per-module lift's two, [`translate_sv_per_module`] and
+    /// [`translate_sv_per_module_with_connectivity`]): `sv discover`, `sv cegar` and
+    /// `sv emit-btor2-per-module` on the command line, `POST /translate` with `sv-yosys`,
+    /// `verify project` (with `multi_module` or without), `context import`. None of them takes
+    /// the flag, and the entries refuse it ([`refuse_merge_without_domains`]).
     NotOffered,
 }
 
@@ -1322,6 +1400,28 @@ pub(crate) fn refuse_merged_clock_domains(
         // mununu#1181 — the opt-in accepts every shape below, on every verb that takes it: the
         // caller holds the domains ([`SvLiftResult::clock_domains`]) and reports them.
         return Ok(());
+    }
+    // mununu#1324 / mununu#1256 — both edges of one input clock, written directly (`posedge clk`
+    // and `negedge clk`) or through an inverted copy (`posedge clk_n` with `clk_n = ~clk`, keyed
+    // on `clk`'s falling edge by the scan). The two edges never fall at the same instant, so no
+    // model on one global step carries both: the flag is not offered — under it the lift
+    // carries the `clock-domains-merged` caveat that neither verdict transfers.
+    if let Some((net, rising, falling)) = both_edges_of_one_input(domains) {
+        return Err(AdapterError {
+            kind: AdapterErrorKind::UnsupportedConstruct,
+            message: format!(
+                "adapter/yosys: the design clocks storage cells on both edges of `{net}` \
+                 ({}; {}); the model has one implicit clock that steps once per edge, and the \
+                 two edges of one clock never fall at the same instant, so no model on one \
+                 step carries both — a limit of the technique, which no flag of this verb \
+                 changes (mununu#1256). Verify the cells of each edge as a design of their own, \
+                 or move the cells of one edge onto the other. Clock domains: {}",
+                describe_clock_domains(std::slice::from_ref(rising)),
+                describe_clock_domains(std::slice::from_ref(falling)),
+                describe_clock_domains(domains),
+            ),
+            location: None,
+        });
     }
     // Roadmap B2 — one domain on a DERIVED clock: the census of 2026-11-11 found gated, divided
     // and muxed clocks on 19 corpus designs. The multi-clock test below never fires on a design
@@ -1391,6 +1491,24 @@ pub(crate) fn refuse_merged_clock_domains(
         });
     }
     Ok(())
+}
+
+/// mununu#1324 — the first input clock (by net) that has cells on both its edges among
+/// `domains`: the net and its rising and falling domains. The scan keys a copy of an input
+/// through inverters and buffers on the input and the edge of it, so `posedge clk_n` with
+/// `clk_n = ~clk` is `clk`'s falling edge here.
+pub(crate) fn both_edges_of_one_input(
+    domains: &[ClockDomain],
+) -> Option<(&str, &ClockDomain, &ClockDomain)> {
+    domains
+        .iter()
+        .filter(|d| d.root == ClockRoot::Input && d.posedge)
+        .find_map(|rising| {
+            domains
+                .iter()
+                .find(|d| d.root == ClockRoot::Input && !d.posedge && d.net == rising.net)
+                .map(|falling| (rising.net.as_str(), rising, falling))
+        })
 }
 
 /// mununu#1148 / mununu#1180 — what a free-source clock root is, and what the user can do about
@@ -1482,6 +1600,158 @@ fn first_line(stderr: &str) -> &str {
 /// the storage cells themselves would count a flop the model has dropped.
 const KEEP_NAMED_NETS: &str = "setattr -set keep 1 w:* w:$* %d";
 
+/// The pass every script that writes BTOR2 runs RIGHT AFTER `proc` (mununu#1303). `proc` leaves
+/// DEAD undefs in the mux trees it builds for `if (!rst) q <= 0; else case (q) …` — the inner
+/// mux's else branch is an `x` that is selected only when the outer mux overrides it — and the x
+/// reading ([`READ_X_AS_FREE`]) would make a free cell and an `x-read-as-free` note out of an `x`
+/// the design cannot observe and never wrote. `opt_muxtree` removes the branches a select signal
+/// makes unreachable and reads no `x` as a don't-care, so a live `'x` (a `default: q <= 'x`)
+/// stays any value. Measured 2026-12-09 in `mununu-sva`: a sync-reset case with no `x` in the
+/// source made 1 free cell, 0 with the pass; the same with `default: q <= 'x` made 2, 1 with it.
+/// (`opt_expr -mux_undef` would fold the live one too.)
+///
+/// The pass runs inside a `keep` bracket because its roots are CELLS, PORTS and `keep` wires: a
+/// `$mux` whose output reaches only a named wire through a connection has no root, the pass
+/// finds every port of it dead and removes the cell, the wire is left undriven (yosys: `No
+/// driver for signal …`) and `setundef -anyseq` then reads it as an ANONYMOUS free input — the
+/// #507 refusal of every property over it, with the cause unattributed. sv2v's width conversion
+/// of `assign r = c ? K : a[2:1]` is such a connection (measured 2026-12-10 on the
+/// minted-expression oracle: `r3` lost its mux; read_slang inserts an extension cell, a root,
+/// and never showed it), and after `dffunmap` the same happened to a register (3 states → 1,
+/// "No driver for signal \\b_q"). The bracket marks every named wire `keep`
+/// ([`KEEP_NAMED_NETS`]: the nets the backend writes and a property or a minted expression reads
+/// after the lift) for the pass and unmarks them after it, except the wires the design marked
+/// itself (`(* keep *)`, saved first in the `mununu_user_keep` selection), so the hierarchy
+/// snapshot written next carries the design's `keep`s and no other and `opt_clean` later (the
+/// clock snapshot's copy, the backend-loop retry) removes what it removed before. The readers
+/// the pass does not see are covered: a property or a minted atom resolved after the lift reads
+/// a NAMED net (kept); `write_btor` writes every named wire (kept); `expose -evert` in the top
+/// shell turns named wires into ports (kept before it runs); `async2sync`, `chformal -lower`,
+/// `memory_collect`, `cutpoint` and `delete` rewrite cells that exist at this point, whose
+/// inputs are roots already; a `$`-named wire no cell reads is dead for the backend as well.
+/// `select` is design-wide, so where the pass runs before `flatten` the wires of every module
+/// are marked. Measured 2026-12-10 in `mununu-sva` on every fixture of
+/// `x1303_no_lift_script_leaves_a_signal_undriven`: no `No driver`, the same dead undefs removed
+/// (2 → 1 states on the partial case, 3 → 2 on the full case), a user `(* keep *)` the only
+/// `keep` left in the hierarchy JSON.
+///
+/// The bracket also merges duplicate compares before the pass (mununu#1315). yosys-slang, not
+/// `proc`, lowers a case arm whose body holds a nested `if` as `arm = $mux(cond', body, x)` on the
+/// `$pmux`'s arm, where `cond'` is a SECOND cell computing the same compare as the arm's select
+/// bit; `opt_muxtree` reasons on signal identity, so it cannot see the guard's select is the
+/// arm's condition, and the guard's `x` survived as one `mununu_x_*` cell per such arm — 209 of
+/// OpenTitan edn's 219, none written by the design, every `unique case (state_q)` of its FSMs
+/// WITH a `default:` and `state_d = state_q` pre-assigned. `opt_merge` on the compare and logic
+/// cell types alone ([`MERGEABLE_COMPARE_CELLS`]), confined to the cells that feed a mux select
+/// ([`MERGE_IN_SELECT_CONES`]), makes the two cells one, and `opt_muxtree` then removes the arm
+/// by its own criterion. Before the merge, the `x` constants in THOSE
+/// cells' inputs become free cells of their own, named like the x reading's (the late
+/// [`READ_X_AS_FREE`] marks them free-before and leaves their names), because `opt_merge` reads
+/// two cells with equal connections as one and `1'x == 1'x`: an unrestricted merge folded eight
+/// undriven `$buf(x)` nets of edn into ONE free value and two registers written `'x` into one —
+/// an under-approximation (the design has every pair of values) — and a type-restricted merge
+/// without the early step still folds two `a & 1'bx` from two source sites. Measured 2026-12-11
+/// in `mununu-sva` (the lift's own script replayed): edn 219 → 12 free cells (6 once the
+/// example's shim drives its hookup nets), csrng 497 → 45 on the engine's own dump,
+/// the small OpenTitan corpus 25 / 15 / 24 / 38 / 98 / 50 / 13 / 77 / 31 → 0 / 1 / 0 / 0 / 0 / 0
+/// / 0 / 0 / 3, every register count unchanged, the hierarchy snapshot's net names and ports
+/// identical. What stays: a `$pmux` whose arms cover the select's values (dead by value
+/// coverage, not by a signal), a written `'x`, the live else of a `unique case` over an enum
+/// with fewer encodings than 2^n, a nested `if` on a variable assigned earlier in the same
+/// block (its guard feeds a SELECT port, outside the mux-tree analysis), an index that can run
+/// past its array, and the assertion shim's undriven nets. `opt_expr -mux_bool` before the pass
+/// dissolves the trees the pass needs (edn 12 → 131) and is not used.
+///
+/// The merge is confined to what `opt_muxtree` reads: the input cones of every `$mux` and
+/// `$pmux` through their `S` port, walked through the compare and logic types alone and
+/// intersected with them ([`MERGE_IN_SELECT_CONES`]). A compare whose result is data — an output
+/// `assign`, a flop's D — is never merged: `opt_merge` rewires the duplicate's output nets onto
+/// the survivor's, so a kept net of one statement becomes an alias of another statement's signal,
+/// and the cone of a property and the slice of its counterexample, which name the lines of every
+/// net on a signal, then list a line the property never reads — `assign grant_a = (state_q ==
+/// LANE_A)` entered the cone of a property over `state_q`
+/// (`e2e_the_slice_of_a_counterexample_names_the_lines_that_decided_it`, `lane_arbiter.sv:60`,
+/// 2026-12-11). Inside the select cones the same aliasing stands and is accepted: a condition two
+/// control statements compute verbatim is one signal, and a public net of the second names its
+/// line beside the first's. Measured 2026-12-11 in `mununu-sva`: the seventeen shapes of the
+/// battery give the confined merge the same counts as the type-wide one; `lane_arbiter`'s three
+/// output compares keep their cells (20 compare and logic cells after the bracket, 16 type-wide,
+/// 28 without the merge).
+const DEAD_MUX_BRANCHES: &str = "select -set mununu_user_keep w:* a:keep %i; setattr -set keep 1 w:* w:$* %d; setattr -set mununu_free_before_x 1 t:$anyseq; setundef -anyseq t:$eq t:$ne t:$logic_not t:$not t:$and t:$or t:$xor t:$xnor t:$reduce_or t:$reduce_and t:$reduce_xor t:$reduce_bool t:$logic_and t:$logic_or t:$lt t:$le t:$gt t:$ge; rename -enumerate -pattern mununu_x_% t:$anyseq a:mununu_free_before_x %d; select -set mununu_cmp t:$eq t:$ne t:$logic_not t:$not t:$and t:$or t:$xor t:$xnor t:$reduce_or t:$reduce_and t:$reduce_xor t:$reduce_bool t:$logic_and t:$logic_or t:$lt t:$le t:$gt t:$ge; select -set mununu_merge t:$mux t:$pmux %u %ci*:+$mux,$pmux[S]:+$eq,$ne,$logic_not,$not,$and,$or,$xor,$xnor,$reduce_or,$reduce_and,$reduce_xor,$reduce_bool,$logic_and,$logic_or,$lt,$le,$gt,$ge @mununu_cmp %i; opt_merge @mununu_merge; opt_muxtree; setattr -unset keep w:* @mununu_user_keep %d";
+
+/// The cell types the bracket merges (mununu#1315): compares and pure logic, whose output is a
+/// function of their inputs alone. Never a `$buf` (yosys-slang drives an undriven or x-assigned
+/// net with `$buf(x)`), a `$mux` / `$pmux` (an `x` arm), a flop (a free start value), a memory or
+/// an `$anyseq` (a free input): two of those with equal connections are two free values.
+pub(crate) const MERGEABLE_COMPARE_CELLS: &str = "t:$eq t:$ne t:$logic_not t:$not t:$and t:$or t:$xor t:$xnor t:$reduce_or t:$reduce_and t:$reduce_xor t:$reduce_bool t:$logic_and t:$logic_or t:$lt t:$le t:$gt t:$ge";
+
+/// Where the bracket merges (mununu#1315): the cells of [`MERGEABLE_COMPARE_CELLS`] in the input
+/// cones of the mux selects — every `$mux` / `$pmux` entered through its `S` port only, the cone
+/// walked through those types and no other (a flop, a `$buf`, an arithmetic cell ends it),
+/// intersected with the set `mununu_cmp` of those cells. The `%u` folds the two type patterns
+/// into one stack entry before `%ci*` (which expands the top entry only; `select` unions what is
+/// left on the stack, so without it the mux cells themselves would be merged — s8 of the
+/// battery, two registers written `'x`, gave 1).
+pub(crate) const MERGE_IN_SELECT_CONES: &str = "select -set mununu_merge t:$mux t:$pmux %u %ci*:+$mux,$pmux[S]:+$eq,$ne,$logic_not,$not,$and,$or,$xor,$xnor,$reduce_or,$reduce_and,$reduce_xor,$reduce_bool,$logic_and,$logic_or,$lt,$le,$gt,$ge @mununu_cmp %i";
+
+/// The bracket frees the `x` constants of exactly the cells it may merge, and merges no other
+/// type (checked when the crate compiles: the early free and the merge set name
+/// [`MERGEABLE_COMPARE_CELLS`] verbatim, and the merge runs on [`MERGE_IN_SELECT_CONES`]'s set).
+const _: () = {
+    const fn contains(hay: &str, needle: &str) -> bool {
+        let (h, n) = (hay.as_bytes(), needle.as_bytes());
+        if n.len() > h.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i + n.len() <= h.len() {
+            let mut k = 0;
+            while k < n.len() && h[i + k] == n[k] {
+                k += 1;
+            }
+            if k == n.len() {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+    const fn with(pass: &str, cells: &str) -> bool {
+        // "<pass> <cells>;" — the selection is the whole argument list of the pass.
+        let (p, c) = (pass.as_bytes(), cells.as_bytes());
+        let h = DEAD_MUX_BRANCHES.as_bytes();
+        let mut i = 0;
+        while i + p.len() + c.len() + 1 < h.len() {
+            let mut k = 0;
+            while k < p.len() && h[i + k] == p[k] {
+                k += 1;
+            }
+            if k == p.len() && h[i + k] == b' ' {
+                let mut m = 0;
+                while m < c.len() && h[i + k + 1 + m] == c[m] {
+                    m += 1;
+                }
+                if m == c.len() && h[i + k + 1 + m] == b';' {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+    assert!(with("setundef -anyseq", MERGEABLE_COMPARE_CELLS));
+    assert!(with("select -set mununu_cmp", MERGEABLE_COMPARE_CELLS));
+    assert!(contains(DEAD_MUX_BRANCHES, MERGE_IN_SELECT_CONES));
+    assert!(contains(
+        DEAD_MUX_BRANCHES,
+        "a:mununu_free_before_x %d; select -set mununu_cmp"
+    ));
+    assert!(contains(
+        DEAD_MUX_BRANCHES,
+        "@mununu_cmp %i; opt_merge @mununu_merge"
+    ));
+};
+
 /// The lift script with [`KEEP_NAMED_NETS`] and `opt_clean` spliced in before `write_btor`,
 /// when `stderr` is the BTOR backend's `Found topological loop` error — `None` for any other
 /// failure (those are not retried). `opt_clean` folds `$buf` cells into connections and drops
@@ -1517,24 +1787,55 @@ pub struct SvStateCell {
     pub width: u32,
 }
 
+/// What [`sv_discover_state_cells`] found: the registers of the lifted model, and what the
+/// lift did that the list depends on.
+#[derive(Debug, Clone)]
+pub struct SvDiscovery {
+    /// The named registers. Sorted by name; deduped.
+    pub cells: Vec<SvStateCell>,
+    /// mununu#1215 — one line per decision of the lift (a module with no body cut to free
+    /// outputs, an `x` constant read as free, a second run of the script): the list above is
+    /// that of the model these describe.
+    pub lift_notes: Vec<String>,
+}
+
 /// Drive the slang lift → Yosys-flatten → BTOR2 and return the design's named state
 /// cells (sidecar-audit C1.1 / finding E1). Unlike [`translate_sv`], this
 /// does NOT bit-blast, so it succeeds on cap-busting designs — exactly the
 /// case where the author needs the dotted state-cell names to write a
 /// param-concretization sidecar. Cells without a Yosys symbol (synthetic
-/// `chformal`-lowered flops) are skipped. Sorted by name; deduped.
+/// `chformal`-lowered flops) are skipped.
+///
+/// mununu#1215 — the lift's decisions come back beside the cells
+/// ([`SvDiscovery::lift_notes`]); before, a design with a module cut to free outputs gave a
+/// list with nothing to say it was partial.
 pub fn sv_discover_state_cells(
     content: &str,
     yopts: &YosysOptions,
-) -> Result<Vec<SvStateCell>, AdapterError> {
-    use super::btor2::ast::Node;
+) -> Result<SvDiscovery, AdapterError> {
     refuse_merge_without_domains(yopts)?;
-    let artifacts = run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered)?;
-    let file = super::btor2::parser::parse(&artifacts.btor2).map_err(|e| AdapterError {
+    let lifted = run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered)?.into_lift_result();
+    let cells = state_cells_of(&lifted.btor2)?;
+    let lift_notes = lift_lines(LiftReader::StateCells, &lifted, yopts);
+    Ok(SvDiscovery { cells, lift_notes })
+}
+
+/// The named registers of a lifted model, sorted and deduped.
+///
+/// SOUNDNESS: a `state` with no `next` and no `init` is not a register: it is a value the
+/// model picks at every step (the output of a module with no body, a cut point, an `x`
+/// constant of the design — `parser::nextless_states_as_inputs`). Listing one as a cell would
+/// offer it to a sidecar as a register to abstract (mununu#1215: the output of a cut module was
+/// listed, and after mununu#1216 every `x` constant would have been). They are left out, and
+/// the lift notes say what they are.
+fn state_cells_of(btor2: &str) -> Result<Vec<SvStateCell>, AdapterError> {
+    use super::btor2::ast::Node;
+    let file = super::btor2::parser::parse(btor2).map_err(|e| AdapterError {
         kind: AdapterErrorKind::ParseError,
         message: format!("adapter/yosys: discover could not parse the BTOR2: {e}"),
         location: None,
     })?;
+    let file = super::btor2::parser::nextless_states_as_inputs(file);
     let symbols = super::btor2::parser::collect_symbols(&file);
     let mut cells: Vec<SvStateCell> = file
         .lines
@@ -1553,18 +1854,33 @@ pub fn sv_discover_state_cells(
     Ok(cells)
 }
 
+/// mununu#1215 — what a lift decided, as lines, for an entry whose output carries lines: the
+/// clock notes, then one line per decision ([`lift_decision_notes`]), worded for `reader`.
+fn lift_lines(reader: LiftReader, lifted: &SvLiftResult, yopts: &YosysOptions) -> Vec<String> {
+    lift_decision_notes(reader, LiftDecisions::of_lift(lifted, yopts))
+        .iter()
+        .map(note_line)
+        .collect()
+}
+
+/// Lift a SystemVerilog design to the explicit model (the flattened BTOR2, bit-blasted).
+///
+/// mununu#1215 — what the lift decided is in the output's `warnings`, one per decision
+/// ([`lift_lines`], reader [`LiftReader::Model`]): a module with no body cut to free outputs,
+/// an `x` constant read as free, a second run of the script. Every caller shows the warnings
+/// where its user reads the result (the CLI prints them, `POST /api/v1/translate` returns
+/// them, `verify project` puts them beside the source).
 pub fn translate_sv(
     content: &str,
     options: &AdapterOptions,
     yopts: &YosysOptions,
 ) -> Result<AdapterOutput, AdapterError> {
     refuse_merge_without_domains(yopts)?;
-    let SvFlattenArtifacts {
-        btor2: btor,
-        hier_json,
-        staged_primary,
-        ..
-    } = run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered)?;
+    let artifacts = run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered)?;
+    let hier_json = artifacts.hier_json.clone();
+    let staged_primary = artifacts.staged_primary.clone();
+    let lifted = artifacts.into_lift_result();
+    let btor = &lifted.btor2;
 
     // Document B task B1: capture the top module's port directions
     // from the pre-flatten hierarchy snapshot, feed them through the
@@ -1590,11 +1906,10 @@ pub fn translate_sv(
     };
 
     // Hand the BTOR2 to the BTOR2 adapter.
-    let mut out =
-        super::btor2::Btor2Adapter::translate(&btor, &btor_options).map_err(|mut e| {
-            e.message = format!("adapter/yosys: BTOR2 reader failed: {}", e.message);
-            e
-        })?;
+    let mut out = super::btor2::Btor2Adapter::translate(btor, &btor_options).map_err(|mut e| {
+        e.message = format!("adapter/yosys: BTOR2 reader failed: {}", e.message);
+        e
+    })?;
 
     // Re-tag the source format so users see this as the SV-via-Yosys path.
     out.source_info = SourceInfo {
@@ -1634,6 +1949,17 @@ pub fn translate_sv(
         }
     }
 
+    // mununu#1215 — what the lift decided, where the caller's user reads the result.
+    out.warnings.extend(
+        lift_lines(LiftReader::Model, &lifted, yopts)
+            .into_iter()
+            .map(|message| crate::adapter::AdapterWarning {
+                kind: crate::adapter::WarningKind::ApproximateTranslation,
+                message: format!("adapter/yosys: {message}"),
+                location: None,
+            }),
+    );
+
     // mununu#988 — the lift dropped every immediate assertion (`--ignore-assertions`, see
     // `read_slang_command`): say so, or a design whose only checks are immediate ones lifts to a
     // model with no property and no word about why.
@@ -1669,15 +1995,212 @@ pub fn translate_sv(
 /// mununu#1181 — this entry returns the model and nothing about the lift, so it cannot say that
 /// clock domains were merged: it refuses [`YosysOptions::merge_clock_domains`]. A verb that
 /// takes the opt-in lifts with [`sv_to_btor2_with_blackboxes`] and reports the domains.
+///
+/// mununu#1215 — for the same reason it refuses a design the lift cut a module of: the outputs
+/// of a module with no body are free in the model, and this entry cannot say so
+/// ([`refuse_cut_modules_unreported`]). No surface lifts through it today.
 pub fn sv_to_btor2(content: &str, yopts: &YosysOptions) -> Result<String, AdapterError> {
     refuse_merge_without_domains(yopts)?;
-    run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered).map(|a| a.btor2)
+    let artifacts = run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered)?;
+    refuse_cut_modules_unreported(
+        "a lift that returns the model alone",
+        &blackboxed_module_names(&artifacts.hier_json),
+    )?;
+    Ok(artifacts.btor2)
+}
+
+/// mununu#1215 — the flattened model with what the lift decided as lines, worded for `reader`:
+/// for a caller that carries lines beside its result and takes no clock opt-in (`verify
+/// project`'s predicate-cube source). Like the other entries that do not return the clock
+/// domains it refuses the merge opt-in, and its default refusal of a multi-clock design does
+/// not offer a flag its caller lacks.
+pub(crate) fn sv_to_btor2_with_lines(
+    content: &str,
+    yopts: &YosysOptions,
+    reader: LiftReader,
+) -> Result<(String, Vec<String>), AdapterError> {
+    refuse_merge_without_domains(yopts)?;
+    let lifted = run_sv_flatten_btor2(content, yopts, MergeOptIn::NotOffered)?.into_lift_result();
+    let lines = lift_lines(reader, &lifted, yopts);
+    Ok((lifted.btor2, lines))
+}
+
+/// The modules of a `read_slang --keep-hierarchy` snapshot that have no body, by their type:
+/// the reader names a module after its instance (`<type>$<top>.<path>`), and a refusal names
+/// what the user wrote. Sorted, each once.
+fn cut_module_types(hier_json: &str, top: Option<&str>) -> Vec<String> {
+    let types: std::collections::BTreeSet<String> = blackboxed_module_names(hier_json)
+        .into_iter()
+        .map(|name| match top {
+            Some(top) => slang_module_type(&name, top).to_string(),
+            None => name,
+        })
+        .collect();
+    types.into_iter().collect()
+}
+
+/// mununu#1215 — the refusal of a lift that has nowhere to say a module was cut: `what` (the
+/// operation, in the user's words) does not lift a design that instantiates a module with no
+/// body. The names are the modules; the remedy is the user's.
+///
+/// SOUNDNESS: the alternative is a model in which every output of those modules is free and
+/// nothing says so; whoever reads a result on it takes an over-approximation for the design.
+/// mununu#1318 — the registers a yosys-slang plugin split on a partial write under an
+/// asynchronous reset, by name, read from the hierarchy snapshot right after `read_slang`.
+///
+/// The plugin of oss-cad-suite 2026-08-24 (sv-elab before its PR #397, merged 2026-10-18)
+/// lowered `if (!rst_n) q <= '0; else q[11:8] <= val;` as a 4-bit flop named `$driver$q[11:8]`
+/// and drove the twelve bits the else branch never writes with `$buf(x)`: their reset value
+/// and their hold were gone, and the x reading (mununu#1216) then made a fresh free value of
+/// them at every step — a wrong verdict on every property over those bits, with no message.
+/// The shape in the snapshot: a flop cell named `$driver$<reg>[hi:lo]` (the plugin's name for
+/// the driver of a PARTIAL range of a variable) while `<reg>`'s own net has `x` bits beside the
+/// flop's. The lift writes the snapshot before `opt_clean`, so there the `x` is the input of a
+/// `$buf` cell whose output is the net's bit (`$buf(12'x) -> a_q[7:0], a_q[15:12]`); a snapshot
+/// taken after `opt_clean` has the `x` inlined as a bit of the net. Both are read: a bit is `x`
+/// when it is the constant or when a chain of `$buf` cells carries the constant to it. A plugin
+/// that lifts the register whole names the cell `$driver$<reg>` and leaves no `x` bit (the
+/// 2026-12-10 suite). A wire the design itself drives with a partial `'x`
+/// (`assign w[3:0] = 'x;`) has `x` bits and no `$driver$w[…]` cell, so it is not this shape.
+/// Independent of any version string: a user's own install can pair any yosys with any plugin,
+/// and `YOSYS_MIN_VERSION` reads the yosys banner alone.
+pub(crate) fn partial_writes_split_by_the_plugin(hier_json: &str) -> Vec<String> {
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(hier_json) else {
+        return Vec::new();
+    };
+    let Some(modules) = doc.get("modules").and_then(|m| m.as_object()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (module, body) in modules {
+        let (Some(cells), Some(nets)) = (
+            body.get("cells").and_then(|c| c.as_object()),
+            body.get("netnames").and_then(|n| n.as_object()),
+        ) else {
+            continue;
+        };
+        let x_bits = bits_a_buf_chain_drives_with_x(cells);
+        for (cell_name, cell) in cells {
+            let ty = cell.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if !ty.starts_with('$') || !ty.contains("dff") {
+                continue;
+            }
+            // `$driver$<reg>[hi:lo]` — a flop for part of a variable.
+            let Some(rest) = cell_name.strip_prefix("$driver$") else {
+                continue;
+            };
+            let Some((reg, range)) = rest.rsplit_once('[') else {
+                continue;
+            };
+            if !range.ends_with(']') || !range.contains(':') {
+                continue;
+            }
+            let has_x_bit = nets
+                .get(reg)
+                .and_then(|n| n.get("bits"))
+                .and_then(|b| b.as_array())
+                .is_some_and(|bits| {
+                    bits.iter().any(|b| {
+                        b.as_str() == Some("x") || b.as_u64().is_some_and(|id| x_bits.contains(&id))
+                    })
+                });
+            if has_x_bit {
+                let shown = if modules.len() > 1 {
+                    format!("{module}.{reg}")
+                } else {
+                    reg.to_string()
+                };
+                if !out.contains(&shown) {
+                    out.push(shown);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The bit ids a chain of `$buf` cells drives from the `x` constant (mununu#1318): before
+/// `opt_clean` the snapshot carries `x` as a cell input, not as a bit of the net it reaches.
+fn bits_a_buf_chain_drives_with_x(
+    cells: &serde_json::Map<String, serde_json::Value>,
+) -> std::collections::HashSet<u64> {
+    let port = |cell: &serde_json::Value, name: &str| -> Vec<serde_json::Value> {
+        cell.get("connections")
+            .and_then(|c| c.get(name))
+            .and_then(|p| p.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let bufs: Vec<(Vec<serde_json::Value>, Vec<serde_json::Value>)> = cells
+        .values()
+        .filter(|cell| cell.get("type").and_then(|t| t.as_str()) == Some("$buf"))
+        .map(|cell| (port(cell, "A"), port(cell, "Y")))
+        .collect();
+    let mut x_bits = std::collections::HashSet::new();
+    loop {
+        let before = x_bits.len();
+        for (a, y) in &bufs {
+            for (from, to) in a.iter().zip(y) {
+                let is_x = from.as_str() == Some("x")
+                    || from.as_u64().is_some_and(|id| x_bits.contains(&id));
+                if is_x && let Some(id) = to.as_u64() {
+                    x_bits.insert(id);
+                }
+            }
+        }
+        if x_bits.len() == before {
+            return x_bits;
+        }
+    }
+}
+
+/// mununu#1318 — the refusal of a lift whose plugin split a partial write (see
+/// [`partial_writes_split_by_the_plugin`]): the model would hold a free value where the design
+/// holds its reset value, on every verb, with nothing in the report to say so.
+fn refuse_partial_writes_split_by_the_plugin(split: &[String]) -> Result<(), AdapterError> {
+    if split.is_empty() {
+        return Ok(());
+    }
+    Err(AdapterError {
+        kind: AdapterErrorKind::UnsupportedConstruct,
+        message: format!(
+            "adapter/yosys: this yosys-slang plugin split a register on a partial write under an \
+             asynchronous reset ({}): the bits the write leaves untouched lost their reset value \
+             and their hold, and the model would read them as any value at every step. Use the \
+             yosys-slang of oss-cad-suite 2026-12-10 or newer (the `mununu-sva` image carries \
+             it; the plugin fixed this in sv-elab PR #397), or assign the whole register before \
+             the partial write (`q <= q;` at the top of the else branch) so every bit has a \
+             driver",
+            split.join(", ")
+        ),
+        location: None,
+    })
+}
+
+fn refuse_cut_modules_unreported(what: &str, cut: &[String]) -> Result<(), AdapterError> {
+    if cut.is_empty() {
+        return Ok(());
+    }
+    Err(AdapterError {
+        kind: AdapterErrorKind::UnsupportedConstruct,
+        message: format!(
+            "adapter/yosys: {what} does not lift a design that instantiates a module with no \
+             body ({}): the outputs of such a module would be free values in the model, and \
+             this operation has no report to say so in. Add the source of each module to the \
+             sources, or run a verb that reports the cut (`mununu sv verify-auto`, `mununu sv \
+             lint`)",
+            cut.join(", ")
+        ),
+        location: None,
+    })
 }
 
 /// mununu#1181 — the refusal of every lift entry that returns a model and not its clock domains
-/// ([`sv_to_btor2`], [`sv_discover_state_cells`], [`translate_sv`]): asked to merge clock
-/// domains, it would lift an under-approximation nobody downstream can report, so it refuses
-/// before any tool runs. No surface passes the opt-in to one of them today; a caller that starts
+/// ([`sv_to_btor2`], [`sv_discover_state_cells`], [`translate_sv`], and since mununu#1191 the
+/// per-module lift's [`translate_sv_per_module`] and
+/// [`translate_sv_per_module_with_connectivity`]): asked to merge clock domains, it would lift
+/// an under-approximation nobody downstream can report, so it refuses before any tool runs. No surface passes the opt-in to one of them today; a caller that starts
 /// to is a defect of mununu, and this is where it stops.
 fn refuse_merge_without_domains(yopts: &YosysOptions) -> Result<(), AdapterError> {
     if !yopts.merge_clock_domains {
@@ -1715,16 +2238,25 @@ pub fn sv_to_btor2_with_blackboxes(
     content: &str,
     yopts: &YosysOptions,
 ) -> Result<SvLiftResult, AdapterError> {
-    let artifacts = run_sv_flatten_btor2(content, yopts, MergeOptIn::Offered)?;
-    Ok(SvLiftResult {
-        btor2: artifacts.btor2,
-        blackboxed_modules: blackboxed_module_names(&artifacts.hier_json),
-        frontend_used: artifacts.frontend_used,
-        backend_retry: artifacts.backend_retry,
-        clock_domains: artifacts.clock_domains,
-        flat_netlist_json: artifacts.flat_netlist_json,
-        lift_cache: artifacts.cache,
-    })
+    Ok(run_sv_flatten_btor2(content, yopts, MergeOptIn::Offered)?.into_lift_result())
+}
+
+impl SvFlattenArtifacts {
+    /// The lift's result with what it decided: the shape every reporting entry returns or
+    /// reads its notes from.
+    fn into_lift_result(self) -> SvLiftResult {
+        SvLiftResult {
+            blackboxed_modules: blackboxed_module_names(&self.hier_json),
+            btor2: self.btor2,
+            frontend_used: self.frontend_used,
+            backend_retry: self.backend_retry,
+            clock_domains: self.clock_domains,
+            flat_netlist_json: self.flat_netlist_json,
+            lift_cache: self.cache,
+            dead_free_cells: self.dead_free_cells,
+            memory_range: self.memory_range,
+        }
+    }
 }
 
 /// The SV → BTOR2 lift result: the BTOR2 text, the modules the lift could not
@@ -1749,6 +2281,14 @@ pub struct SvLiftResult {
     /// What the lift cache (`MUNUNU_LIFT_CACHE_DIR`, N0.2) did for this lift: `Off` when unset,
     /// `Hit` (no tool ran), `Miss` (the tools ran, the result is stored) or `Bypassed(why)`.
     pub lift_cache: LiftCacheOutcome,
+    /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells: checked,
+    /// removed (replaced by a constant: no kept node can observe them in any state), kept,
+    /// undecided. `None` when the lift had no free cell. The `x-not-observable` note is built
+    /// from it; the `x` count of the lift counts the cells that stayed.
+    pub dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
+    /// mununu#1338 — what the memory range pass did (`None` when the design has no memory the
+    /// pass had to guard).
+    pub memory_range: Option<crate::adapter::btor2::memory_range::MemoryRangeGuards>,
 }
 
 /// One clock domain of a flattened design: a clock net and the edge its storage cells fire on.
@@ -1765,6 +2305,29 @@ pub struct ClockDomain {
     /// and, under the opt-in, a note in the verb's report name the root (mununu#1181: every
     /// verb that takes the opt-in).
     pub root: ClockRoot,
+    /// mununu#1324 — for an [`ClockRoot::Input`] or [`ClockRoot::Derived`] root: the clock
+    /// nets of the design on which the cells of this domain are written when that net is not
+    /// the root's own net (the input; the derived driver's output), or not its edge — a copy
+    /// through inverters and buffers, each as `posedge clk_n`, sorted. `posedge clk_n` with
+    /// `clk_n = ~clk` is the falling edge of `clk`: the scan keys the domain on the source and
+    /// the edge of it (`net` = `clk`, `posedge` = `false`), and this list says how the design
+    /// wrote it. Empty for a cell clocked by the source net directly and for every free-source
+    /// root (a black box, a cut, no driver: its cells keep the net they are written on; such a
+    /// root claims no transfer whatever the edge).
+    pub through: Vec<String>,
+    /// mununu#1324 — for a [`ClockRoot::Derived`] root whose driver is one [`CLOCK_GATES`]
+    /// cell: for each clock of the list one of the gate's inputs is a copy of (through inverters
+    /// and buffers; a bit of a wide gate is paired with the same bit of its inputs), the edge of
+    /// that clock the cells of this domain fire on while the gate passes it, as `negedge clk`
+    /// (this domain's edge on the gate's output, flipped once per inverter between the input
+    /// and the clock), sorted. The caveat's reader (`MergedClockShape`) compares it with the
+    /// clock's own listed edge: a different edge is a lockstep that is not a run of the design
+    /// (`g = ~clk & en` with `posedge g` beside `posedge clk`; `negedge g` with `g = clk & en`;
+    /// `posedge gn` with `gn = ~g`), the same edge is consistent, never established (the gate
+    /// may never pass). An input that is a copy of a net no listed domain is on (the enable, a
+    /// latch output) is not recorded. Empty for every other root and driver (`$mux`, `$xor`, a
+    /// divider flop: the edge of the output is not that of an input).
+    pub passes: Vec<String>,
 }
 
 /// mununu#1148 — what drives a clock net, after the walk through inverters and buffers
@@ -1855,6 +2418,31 @@ impl ClockDomain {
 
 /// `clk_a (posedge, 3 cells), clk_b (posedge, 1 cell)`.
 pub fn describe_clock_domains(domains: &[ClockDomain]) -> String {
+    // mununu#1324 — how the design wrote a copy of the source net: `, written as `posedge
+    // clk_n`: an inverted copy of `clk``; nothing for a cell on the source net itself.
+    let written_as = |d: &ClockDomain| -> String {
+        if d.through.is_empty() {
+            return String::new();
+        }
+        let edge = if d.posedge { "posedge" } else { "negedge" };
+        let inverted = d.through.iter().filter(|t| !t.starts_with(edge)).count();
+        let what = if inverted == d.through.len() {
+            "an inverted copy"
+        } else if inverted == 0 {
+            "a copy"
+        } else {
+            "copies"
+        };
+        format!(
+            ", written as {}: {what} of `{}`",
+            d.through
+                .iter()
+                .map(|t| format!("`{t}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            d.net
+        )
+    };
     domains
         .iter()
         .map(|d| {
@@ -1865,9 +2453,29 @@ pub fn describe_clock_domains(domains: &[ClockDomain]) -> String {
                 d.cells,
                 if d.cells == 1 { "" } else { "s" },
                 match &d.root {
-                    ClockRoot::Input => String::new(),
+                    ClockRoot::Input => written_as(d),
                     ClockRoot::Undriven => ", undriven".to_string(),
-                    ClockRoot::Derived(t) => format!(", derived: driven by `{t}`"),
+                    // mununu#1324 — a gated clock names the edge of each listed clock its
+                    // cells fire on while the gate passes it, and how the design wrote a copy
+                    // of its output: `g (negedge, 1 cell, derived: driven by `$and`, on
+                    // `negedge clk` while the gate passes, written as `posedge gn`: an
+                    // inverted copy of `g`)`.
+                    ClockRoot::Derived(t) => format!(
+                        ", derived: driven by `{t}`{}{}",
+                        if d.passes.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                ", on {} while the gate passes",
+                                d.passes
+                                    .iter()
+                                    .map(|p| format!("`{p}`"))
+                                    .collect::<Vec<_>>()
+                                    .join(" and ")
+                            )
+                        },
+                        written_as(d)
+                    ),
                     ClockRoot::Constant { value, register } =>
                         format!(", tied to constant {value}: never ticks; clocks `{register}`"),
                     ClockRoot::BlackBox(t) => format!(", rooted at black box `{t}`"),
@@ -2168,6 +2776,19 @@ pub fn clock_domains_with_hierarchy(
     };
     let mut count: std::collections::BTreeMap<(String, bool), usize> = Default::default();
     let mut roots: std::collections::BTreeMap<(String, bool), ClockRoot> = Default::default();
+    // mununu#1324 — per input-rooted domain, the design's clock nets its cells are written on
+    // when they are a copy of the input (through inverters and buffers), as `posedge clk_n`.
+    let mut through: std::collections::BTreeMap<
+        (String, bool),
+        std::collections::BTreeSet<String>,
+    > = Default::default();
+    // mununu#1324 — per gate-driven domain, (clock net, edge of it the cells fire on while the
+    // gate passes that clock) for every input of the gate that is a copy of a net; filtered to
+    // the nets the list has a domain on once the list is known.
+    let mut phases: std::collections::BTreeMap<
+        (String, bool),
+        std::collections::BTreeSet<(String, bool)>,
+    > = Default::default();
     for body in modules.values() {
         let names = net_names(body);
         let drivers = clock_drivers(body, &declared);
@@ -2182,11 +2803,86 @@ pub fn clock_domains_with_hierarchy(
                 (None, Some(value)) => format!("1'b{value}"),
                 (None, None) => return,
             };
-            let key = (net, edge);
+            // mununu#1324 — a cell clocked by a copy of a top-level input (a chain of inverters
+            // and buffers, nothing else: `ClockDrivers::root_of` ends at the input only then)
+            // is keyed on the input and on the edge of the input it fires on — flipped once
+            // per inverter on the way. `posedge clk_n` with `clk_n = ~clk` is `negedge clk`.
+            // A cell clocked by such a copy of a DERIVED clock's output is keyed the same way,
+            // on the driver's output net and on the edge of it: `posedge gn` with `gn = ~g`,
+            // `g = clk & en`, is `negedge g` — with the enable high, the falling edge of `clk`,
+            // never its rising one — and the merged-shape reader
+            // (`MergedClockShape::of`) claims no transfer for a derived domain on its driver's
+            // falling edge beside another domain, or for domains on different edges.
+            //
+            // SOUNDNESS: an inverter's output has an edge exactly when its input has the other
+            // one, a buffer's exactly when its input has the same one, so a cell on such a copy
+            // is a cell on the input's edge: the model's one step is the same step for both.
+            // Holds for one inverter, two inverters, a buffered copy, a `negedge` cell on an
+            // inverted copy, the copy through a module port after `flatten`, and `clk ^ 1'b1`
+            // (which yosys folds into `$not`), and for an inverted gated clock (`inv_derived`:
+            // `g (negedge, …, derived, written as `posedge gn`)`) and a `negedge` cell on a gate's
+            // output (`neg_gate`) — pinned by
+            // `x1324_a_copy_of_an_input_through_inverters_is_keyed_on_the_input_and_its_edge`
+            // on the netlists the lift's script wrote, and by
+            // `x1324_a_derived_clock_on_the_falling_edge_of_its_driver_claims_no_transfer` for
+            // what the caveat then says: the edge is compared with the clock's own cells
+            // through the gate's PHASE (`passes`, read off the one gate: `CLOCK_GATES`), so
+            // `posedge g` with `g = ~clk & en` is the same case with the inverter before the
+            // gate (Verilator with the gate passing, 200 random cycles: `inv_derived`,
+            // `neg_gate` and `pre_inv_gate` never fail the assertion beside `posedge clk`;
+            // `pre_inv_neg_q`, the same gate beside `negedge clk`, fails at t = 40 and keeps
+            // the conditional caveat). It is NOT claimed for anything else: a `$xor` with a
+            // signal, a `$mux` or a gate end
+            // the walk as the derived root whose output the cell is keyed on, a black box or a
+            // cut as their own root with the cell on its own net and edge (such a root claims no
+            // transfer whatever the edge), and no edge of an input is inferred — pinned by
+            // `x1324_parity_is_established_only_along_inverters_and_buffers`.
+            // The same walk serves `sv cdc-lint` (`clock_bits_behind_inputs`), so the lint and
+            // the lift agree on what is one clock.
+            let name_of = |id: i64| {
+                names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("net#{id}"))
+            };
+            let (key, written_as) = match bit.as_i64().map(|id| drivers.root_of(id)) {
+                Some(ClockWalk {
+                    root: root @ (ClockRoot::Input | ClockRoot::Derived(_)),
+                    end,
+                    inverted,
+                }) => {
+                    let source = name_of(end);
+                    let source_edge = edge != inverted;
+                    let copy = (source != net || source_edge != edge)
+                        .then(|| format!("{} {net}", if edge { "posedge" } else { "negedge" }));
+                    // mununu#1324 — behind one `$and` / `$or` (`CLOCK_GATES`): each input that
+                    // is a copy of a net, with the edge of that net this cell fires on while
+                    // the gate passes it — this cell's edge on the gate's output, flipped once
+                    // per inverter between the input and the net. SOUNDNESS: see `CLOCK_GATES`;
+                    // the walk from an input stops where `root_of` stops, so a gate of a gate
+                    // is related to the inner gate's output, never through it.
+                    if matches!(&root, ClockRoot::Derived(t) if CLOCK_GATES.contains(&t.as_str())) {
+                        for input in drivers.gate_inputs.get(&end).into_iter().flatten() {
+                            let walk = drivers.root_of(*input);
+                            if matches!(walk.root, ClockRoot::Input | ClockRoot::Derived(_)) {
+                                phases
+                                    .entry((source.clone(), source_edge))
+                                    .or_default()
+                                    .insert((name_of(walk.end), source_edge != walk.inverted));
+                            }
+                        }
+                    }
+                    ((source, source_edge), copy)
+                }
+                _ => ((net, edge), None),
+            };
             *count.entry(key.clone()).or_default() += 1;
+            if let Some(copy) = written_as {
+                through.entry(key.clone()).or_default().insert(copy);
+            }
             match (bit.as_i64(), bit.as_str()) {
                 (Some(id), _) => {
-                    roots.entry(key).or_insert_with(|| drivers.root_of(id));
+                    roots.entry(key).or_insert_with(|| drivers.root_of(id).root);
                 }
                 (None, Some(value)) => {
                     // The storage cell named is the first by name, whatever the cell order.
@@ -2260,16 +2956,43 @@ pub fn clock_domains_with_hierarchy(
             fires_on(bit, edge, &register);
         }
     }
+    // mununu#1324 — a phase is kept only on a net the list has a domain on: against that
+    // domain's own cells the claim is checkable (`CLOCK_GATES`); against the enable, a latch
+    // output or a clock no cell is on there is nothing to compare it with.
+    let listed: std::collections::BTreeSet<&str> = count.keys().map(|k| k.0.as_str()).collect();
+    let passes: std::collections::BTreeMap<(String, bool), Vec<String>> = phases
+        .iter()
+        .map(|(key, phases)| {
+            (
+                key.clone(),
+                phases
+                    .iter()
+                    .filter(|(net, _)| listed.contains(net.as_str()))
+                    .map(|(net, posedge)| {
+                        format!("{} {net}", if *posedge { "posedge" } else { "negedge" })
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
     Ok(count
-        .into_iter()
+        .iter()
         .map(|((net, posedge), cells)| ClockDomain {
             root: roots
-                .get(&(net.clone(), posedge))
+                .get(&(net.clone(), *posedge))
                 .cloned()
                 .unwrap_or(ClockRoot::Undriven),
-            net,
-            posedge,
-            cells,
+            through: through
+                .remove(&(net.clone(), *posedge))
+                .map(|t| t.into_iter().collect())
+                .unwrap_or_default(),
+            passes: passes
+                .get(&(net.clone(), *posedge))
+                .cloned()
+                .unwrap_or_default(),
+            net: net.clone(),
+            posedge: *posedge,
+            cells: *cells,
         })
         .collect())
 }
@@ -2315,6 +3038,10 @@ struct ClockDrivers {
     candidate: HashMap<i64, std::collections::BTreeSet<String>>,
     /// The module's top-level input (and `inout`) bits: a clock the design receives.
     inputs: std::collections::HashSet<i64>,
+    /// mununu#1324 — output bit of a [`CLOCK_GATES`] cell → the input bits of the same index on
+    /// its `A` and `B` ports (a wide gate pairs bit `i` of `Y` with bit `i` of each input, as
+    /// the pass-through cells do; one bit's clock is never paired with another's).
+    gate_inputs: HashMap<i64, Vec<i64>>,
 }
 
 /// Single-input cells whose output ticks exactly when their input does: an inverted or buffered
@@ -2322,12 +3049,50 @@ struct ClockDrivers {
 /// polarity, not from the net).
 const CLOCK_PASS_THROUGH: &[&str] = &["$not", "$buf", "$pos", "$_NOT_", "$_BUF_"];
 
+/// mununu#1324 — the members of [`CLOCK_PASS_THROUGH`] that invert: each one on the way from
+/// a clock net to its root swaps which edge of the root the net's cells fire on. The others
+/// (`$buf`, `$pos`, `$_BUF_`) keep it. Nothing else establishes a parity: a `$xor` with a
+/// signal, a `$mux`, a gate end the walk as [`ClockRoot::Derived`].
+const CLOCK_INVERTERS: &[&str] = &["$not", "$_NOT_"];
+
+/// mununu#1324 — the two-input gates whose output can make an edge only at an instant one of
+/// their inputs makes the same edge (`$and`: the output after an edge is at most each input
+/// after it; `$or`: the output before an edge is at least each input before it). For a flop
+/// clocked by such a gate's output, the walk ([`ClockDrivers::root_of`]) stops at the gate
+/// (the domain is `derived`), and [`clock_domains_with_hierarchy`] then reads each INPUT of that
+/// one cell through inverters and buffers: an input that is a copy of a listed clock says on
+/// which edge of that clock the flop fires while the gate passes it ([`ClockDomain::passes`]).
+///
+/// SOUNDNESS: the claim is made for ONE cell and stops there. If an input is a copy of a
+/// listed clock with the wrong parity for the edge the cells fire on, the output cannot make
+/// that edge at the instant the clock makes its listed one, whatever the other inputs do at
+/// that instant — one such input is enough (`clk & ~clk2` with all three listed is no
+/// transfer). It does not extend through a second gate: a term of the inner gate can rise at
+/// the same instant, so a gate of a gate is related only to the inner gate's output net (where
+/// the walk ends), never to the clock behind it. An inverting gate (`$_NAND_`, `$_NOR_`) would
+/// need the output's own inversion folded in; the lift's script emits `$and` / `$or` with a
+/// `$not` (which the walk reads), so none is listed here and a flop behind one keeps the
+/// conditional caveat. `$xor` with a signal, `$mux`, a divider flop: the output's edge is not an
+/// input's, nothing is recorded.
+const CLOCK_GATES: &[&str] = &["$and", "$or", "$_AND_", "$_OR_"];
+
+/// mununu#1324 — where [`ClockDrivers::root_of`] ended: the root, the bit it stopped at (the
+/// input's bit for [`ClockRoot::Input`]) and whether an odd number of inverters lies between the
+/// clock net and that bit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClockWalk {
+    pub(crate) root: ClockRoot,
+    pub(crate) end: i64,
+    pub(crate) inverted: bool,
+}
+
 fn clock_drivers(
     body: &serde_json::Value,
     declared: &HashMap<String, HashMap<String, String>>,
 ) -> ClockDrivers {
     let mut driver: HashMap<i64, Vec<(String, Option<i64>)>> = HashMap::new();
     let mut candidate: HashMap<i64, std::collections::BTreeSet<String>> = HashMap::new();
+    let mut gate_inputs: HashMap<i64, Vec<i64>> = HashMap::new();
     let inputs: std::collections::HashSet<i64> = body
         .get("ports")
         .and_then(|p| p.as_object())
@@ -2352,6 +3117,7 @@ fn clock_drivers(
             driver,
             candidate,
             inputs,
+            gate_inputs,
         };
     };
     for cell in cells.values() {
@@ -2361,6 +3127,28 @@ fn clock_drivers(
         };
         let dirs = cell.get("port_directions").and_then(|d| d.as_object());
         let input_a = conns.get("A").and_then(|a| a.as_array());
+        if CLOCK_GATES.contains(&ty) {
+            let input_b = conns.get("B").and_then(|b| b.as_array());
+            for (i, y) in conns
+                .get("Y")
+                .and_then(|y| y.as_array())
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let Some(out) = y.as_i64() else { continue };
+                let same_bit = |port: Option<&Vec<serde_json::Value>>| {
+                    port.and_then(|p| p.get(i)).and_then(|b| b.as_i64())
+                };
+                gate_inputs.insert(
+                    out,
+                    [same_bit(input_a), same_bit(input_b)]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                );
+            }
+        }
         for (port, bits) in conns {
             // The direction of this port, from the cell itself, else — a black box of unknown
             // type (a deleted `(* mununu_missing_module *)` stub) — from the module the
@@ -2405,6 +3193,7 @@ fn clock_drivers(
         driver,
         candidate,
         inputs,
+        gate_inputs,
     }
 }
 
@@ -2429,8 +3218,20 @@ impl ClockDrivers {
     /// `Cut`). Not measured against the missing module's real direction: a stub whose `inout`
     /// does drive a top-level clock input lifts by default as an input clock, and no report
     /// names the stub. Pinned by `x1180_an_input_wins_over_a_port_of_unknown_direction`.
-    fn root_of(&self, bit: i64) -> ClockRoot {
+    ///
+    /// mununu#1324 — the walk also says where it ended and whether an odd number of inverters
+    /// lies on the way: the parity is established only along a chain of [`CLOCK_PASS_THROUGH`]
+    /// cells, which is the only way the walk reaches an input, so a flop on `posedge clk_n`
+    /// with `clk_n = ~clk` is keyed on the falling edge of `clk` and a flop behind anything
+    /// else is not keyed onto an input's edge at all.
+    fn root_of(&self, bit: i64) -> ClockWalk {
         let mut at = bit;
+        let mut inverted = false;
+        let ended = |root: ClockRoot, end: i64, inverted: bool| ClockWalk {
+            root,
+            end,
+            inverted,
+        };
         // A pass-through chain longer than the design has cells is a combinational loop; the
         // bound keeps the walk finite and reports the loop's cell as the driver.
         for _ in 0..=self.driver.len() {
@@ -2439,35 +3240,82 @@ impl ClockDrivers {
                 [] => {
                     // SOUNDNESS: the input is tested before the candidate ports, and the
                     // single-driver arms below never read them — the precedence stated above.
-                    return if self.inputs.contains(&at) {
+                    let root = if self.inputs.contains(&at) {
                         ClockRoot::Input
                     } else if let Some(types) = self.candidate.get(&at) {
                         ClockRoot::BlackBoxPort(types.iter().cloned().collect())
                     } else {
                         ClockRoot::Undriven
                     };
+                    return ended(root, at, inverted);
                 }
-                [(ty, Some(next))] if CLOCK_PASS_THROUGH.contains(&ty.as_str()) => at = *next,
-                [(ty, _)] if ty == "$anyseq" => return ClockRoot::Cut,
-                [(ty, _)] if ty.starts_with('$') => return ClockRoot::Derived(ty.clone()),
-                [(ty, _)] => return ClockRoot::BlackBox(ty.clone()),
+                [(ty, Some(next))] if CLOCK_PASS_THROUGH.contains(&ty.as_str()) => {
+                    inverted ^= CLOCK_INVERTERS.contains(&ty.as_str());
+                    at = *next;
+                }
+                [(ty, _)] if ty == "$anyseq" => return ended(ClockRoot::Cut, at, inverted),
+                [(ty, _)] if ty.starts_with('$') => {
+                    return ended(ClockRoot::Derived(ty.clone()), at, inverted);
+                }
+                [(ty, _)] => return ended(ClockRoot::BlackBox(ty.clone()), at, inverted),
                 // mununu#1180 — several cell outputs on one bit. Two cut black boxes on one
                 // net are two `$anyseq` cells (measured): still a cut net. Anything else is
                 // named with every driver, sorted, so the answer does not follow the cell
                 // order of the netlist.
-                many if many.iter().all(|(ty, _)| ty == "$anyseq") => return ClockRoot::Cut,
+                many if many.iter().all(|(ty, _)| ty == "$anyseq") => {
+                    return ended(ClockRoot::Cut, at, inverted);
+                }
                 many => {
                     let types: std::collections::BTreeSet<String> =
                         many.iter().map(|(ty, _)| ty.clone()).collect();
-                    return ClockRoot::MultiDriven(types.into_iter().collect());
+                    return ended(
+                        ClockRoot::MultiDriven(types.into_iter().collect()),
+                        at,
+                        inverted,
+                    );
                 }
             }
         }
-        match self.driver.get(&at).and_then(|d| d.first()) {
+        let root = match self.driver.get(&at).and_then(|d| d.first()) {
             Some((ty, _)) => ClockRoot::Derived(ty.clone()),
             None => ClockRoot::Undriven,
+        };
+        ended(root, at, inverted)
+    }
+}
+
+/// mununu#1324 — for `sv cdc-lint`: the clock bits of `body`'s storage cells that are a copy of
+/// a top-level input through inverters and buffers, each mapped to the input's bit. The lint
+/// treats both edges of one net as one clock, so the parity is not returned: a flop on
+/// `posedge clk_n` with `clk_n = ~clk` is on `clk`'s clock, and its paths from a flop on
+/// `posedge clk` are same-clock paths, not crossings. A bit the walk cannot take to an input
+/// (a `$xor`, a `$mux`, a gate, a black box, a cut) is not in the map and keeps its own class.
+pub(crate) fn clock_bits_behind_inputs(body: &serde_json::Value) -> HashMap<i64, i64> {
+    let drivers = clock_drivers(body, &HashMap::new());
+    let mut out = HashMap::new();
+    let Some(cells) = body.get("cells").and_then(|c| c.as_object()) else {
+        return out;
+    };
+    for cell in cells.values() {
+        let Some(conns) = cell.get("connections") else {
+            continue;
+        };
+        for pin in ["CLK", "RD_CLK", "WR_CLK"] {
+            for bit in conns
+                .get(pin)
+                .and_then(|b| b.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|b| b.as_i64())
+            {
+                let walk = drivers.root_of(bit);
+                if walk.root == ClockRoot::Input && walk.end != bit {
+                    out.insert(bit, walk.end);
+                }
+            }
         }
     }
+    out
 }
 
 /// Scan the pre-flatten hierarchy JSON for cells whose `type` references a
@@ -2548,68 +3396,138 @@ pub(crate) fn blackboxed_module_names(hier_json: &str) -> Vec<String> {
 /// deliberate `(* blackbox *)` cut (`cutpoint -blackbox`, next-less states, verdict kept).
 pub const MISSING_MODULE_ATTR: &str = "mununu_missing_module";
 
-/// One submodule's translated output, as returned by
-/// [`translate_sv_per_module`]. The `btor2_path` is `Some(..)` when
-/// `yopts.per_module_output_dir` was set (the BTOR2 file persists);
-/// `None` when the per-call tempdir is in use.
+/// One model of the per-module lift, as returned by [`translate_sv_per_module`]: the
+/// elaboration of one or more instances of a module, as the design instantiates them.
+///
+/// Instances of one module type whose elaborations are the same model share one output; a type
+/// whose instances differ (a parameter override, a `defparam`, a type parameter, a generate
+/// choice) has one output per distinct elaboration (mununu#1248).
 #[derive(Debug, Clone)]
 pub struct PerModuleOutput {
+    /// The module type (`producer`) when every instance of the type is this one model; for a
+    /// type whose instances differ, the first of [`Self::instance_modules`]
+    /// (`child$top.u_a`). Also the stem of the persisted file.
     pub module_name: String,
+    /// The module type the instances are instances of (`child`), whichever of the two
+    /// [`Self::module_name`] is.
+    pub module_type: String,
+    /// The modules of the hierarchy snapshot this model is the elaboration of, sorted: one per
+    /// instance, named `<type>$<instance path>` by the reader. For a design with no
+    /// submodule it is the top itself.
+    pub instance_modules: Vec<String>,
+    /// `Some(..)` when `yopts.per_module_output_dir` was set (the BTOR2 file persists); `None`
+    /// when the per-call staging directory is in use.
     pub btor2_path: Option<PathBuf>,
     pub output: AdapterOutput,
 }
 
-/// Translate a SystemVerilog design into one [`AdapterOutput`] *per
-/// submodule*, with Yosys's `hierarchy -check` preserving module
-/// boundaries and no `flatten` pass running anywhere on the path. This
-/// is the R.0b KMTS-pipeline frontend: each submodule reachable from
-/// the top is emitted as a separate BTOR2 file, then read back through
-/// the existing BTOR2 adapter to produce a per-submodule
-/// `AdapterOutput`.
+impl PerModuleOutput {
+    /// The hierarchical paths of the instances this model is the elaboration of
+    /// (`top.u_a`), in the order of [`Self::instance_modules`]. Empty for a module that is not
+    /// an instance of another: a design with no submodule.
+    pub fn instance_paths(&self) -> Vec<&str> {
+        instance_paths_of(&self.module_type, &self.instance_modules)
+    }
+}
+
+/// The instance path of each `<type>$<instance path>` module name of one module type; a name
+/// that is not one (the type itself: a module that is nobody's instance) has none.
+fn instance_paths_of<'a>(module_type: &str, instance_modules: &'a [String]) -> Vec<&'a str> {
+    instance_modules
+        .iter()
+        .filter_map(|module| module.strip_prefix(module_type)?.strip_prefix('$'))
+        .collect()
+}
+
+/// Translate a SystemVerilog design into one [`AdapterOutput`] per *distinct elaboration of a
+/// submodule*: the reader keeps the module boundaries, each instance's module is emitted as its
+/// own BTOR2 and read back through the BTOR2 adapter, and instances whose BTOR2 is the same
+/// model are grouped ([`group_instance_models`]).
 ///
-/// Strategy: two-pass invocation of Yosys.
+/// Strategy: two passes of yosys over ONE read of the design.
 ///
-/// 1. **Discovery pass.** Run Yosys with the user's `read_verilog`
-///    sources + `hierarchy -check -top <top>` + `proc` + `write_json`.
-///    This produces a hierarchy snapshot from which the submodule list
-///    is enumerated. The pass runs even when there is only one module
-///    in the design (returning a singleton list).
-/// 2. **Per-module emission pass.** For each submodule, run Yosys
-///    again, this time with `hierarchy -check -top <m>` (no
-///    `flatten`), then the same `async2sync; chformal -lower;
-///    dffunmap; setundef …; write_btor` tail as the legacy
-///    single-BTOR2 path. Each per-module BTOR2 is fed through the
-///    BTOR2 adapter to produce an `AdapterOutput`.
+/// 1. **Discovery pass.** `read_slang --keep-hierarchy`, `hierarchy -check -top <top>`, `proc`
+///    and `write_json`. The snapshot has one module per instance, named
+///    `<type>$<instance path>`, elaborated as the design instantiates it. The pass runs even
+///    when there is only one module in the design (the list is then the top alone).
+/// 2. **Per-instance emission pass.** For each instance's module, the same read, then
+///    `hierarchy -check -top <type>$<instance path>`, `flatten` (the instances below it), and
+///    the `async2sync; chformal -lower; dffunmap; <the x reading>; write_btor` tail of the
+///    single-BTOR2 path ([`READ_X_AS_FREE`], mununu#1216). mununu#1248 — the pass used to read the sources again with
+///    `--top <type>`, which elaborates the type as a top of its own, at its DEFAULT parameters:
+///    an instance the design overrides was lifted as another module.
 ///
-/// The cost (~N Yosys invocations for an N-submodule design, each re-reading
-/// the whole source set) is acceptable for the small multi-module fixtures the
-/// M.0–M.4 validation milestones target, but blows up on a large real design —
-/// each Yosys call is therefore capped at [`PER_MODULE_YOSYS_TIMEOUT`] and fails
-/// with an actionable error rather than hanging indefinitely. A single-invocation
-/// variant using Yosys `select` is feasible in principle but introduces
-/// select-scope subtleties that the two-pass shape avoids.
+/// The cost is one yosys run per instance, each re-reading the whole source set. Each run is
+/// capped at [`PER_MODULE_YOSYS_TIMEOUT`] and fails with an error rather than hanging.
+///
+/// mununu#1191 — each model is one instance's module lifted as a design of its own, so its
+/// clocks are scanned as the flattened lift scans a design's, and a module the flattened lift
+/// would refuse as a top is refused here in the same words ([`refuse_module_clocks`],
+/// [`PerModuleUse::Standalone`]). Like every entry that returns models alone, it refuses
+/// [`YosysOptions::merge_clock_domains`]. A model reaches the caller's directory only once
+/// every instance has lifted and passed its clock scan (the files are written after the
+/// grouping, below).
 pub fn translate_sv_per_module(
     content: &str,
     options: &AdapterOptions,
     yopts: &YosysOptions,
 ) -> Result<Vec<PerModuleOutput>, AdapterError> {
-    translate_sv_per_module_impl(content, options, yopts, /*surface_net_driving=*/ false)
-        .map(|(outputs, _hier)| outputs)
+    translate_sv_per_module_impl(content, options, yopts, PerModuleUse::Standalone)
+        .map(|lift| lift.outputs)
 }
 
-/// Per-module port-direction map: `module type → (port → direction)`.
+/// Per-module port-direction map: `module → (port → direction)`, keyed by the module names of
+/// the hierarchy snapshot (under the slang reader, one `<type>$<instance path>` per instance).
 pub type PortDirectionsPerModule =
     HashMap<String, HashMap<String, crate::controllability::BoundaryDirection>>;
+
+/// What the per-module composition is given (R-MM, mununu#1249): the per-instance models, the
+/// top module's netlist read as the instances' connectivity and as what feeds each instance
+/// input, the port directions, and — when the top has logic of its own — the top shell, the
+/// top lifted with its instances everted ([`build_top_shell_script`]).
+pub struct ConnectedLift {
+    /// One model per distinct elaboration, as [`translate_sv_per_module`] returns them.
+    pub outputs: Vec<PerModuleOutput>,
+    /// Each instance of the top with its ports resolved to the named nets of the top.
+    pub connectivity: Vec<InstanceConnections>,
+    /// `module → (port → direction)`, every module of the snapshot (the top included).
+    pub directions: PortDirectionsPerModule,
+    /// What feeds each instance input: a port of the top, another instance, or the top's own
+    /// logic ([`classify_top_connections`]).
+    pub top_connections: TopConnections,
+    /// The top shell's model: `Some` when the top holds a cell of its own
+    /// ([`TopConnections::needs_shell`]), its driven instance inputs surfaced as valuations
+    /// under their everted names ([`everted_port_name`]).
+    pub shell: Option<AdapterOutput>,
+    /// What makes a component not input-enabled, one entry each: a model (by name) or the shell
+    /// ([`TOP_SHELL_COMPONENT`]) whose BTOR2 holds a `constraint` line (an assumption), which the
+    /// reader drops a step for. The composition's removal of dead product states relies on every
+    /// component being input-enabled (mununu#1249). The lift's read ignores assertions, so today
+    /// no model has one; the sidecar's narrowed inputs are the composition's own check.
+    pub constrained: Vec<String>,
+}
+
+/// The name the top shell is composed and reported under (mununu#1249).
+pub const TOP_SHELL_COMPONENT: &str = "the top module's own logic";
+
+/// Whether a BTOR2 text holds a `constraint` line: `<nid> constraint <signal>`.
+pub(crate) fn btor2_has_constraint(btor2: &str) -> bool {
+    btor2
+        .lines()
+        .filter(|line| !line.trim_start().starts_with(';'))
+        .any(|line| line.split_whitespace().nth(1) == Some("constraint"))
+}
 
 /// R-MM — Like [`translate_sv_per_module`] but additionally returns the
 /// top module's instance connectivity + per-module port directions, parsed
 /// from the same discovery-pass hierarchy snapshot the per-module emission
 /// already produces (no extra Yosys invocation). This is the netlist input
 /// the KMTS multi-module composition driver (R-MM-4d) needs to wire the
-/// per-module KMTSes together: it pairs each [`PerModuleOutput`] (keyed by
-/// module *type*) with the [`InstanceConnections`] (keyed by *instance*,
-/// carrying the port→net map) and the directions (so each connected port is
-/// classified as a reader input vs a driver output).
+/// per-module KMTSes together: an [`InstanceConnections`] (keyed by *instance*,
+/// carrying the port→net map) names the instance's module, which is one of the
+/// [`PerModuleOutput::instance_modules`] of exactly one output (mununu#1248: the
+/// model of THAT instance, not of its type), and a key of the directions (so each
+/// connected port is classified as a reader input vs a driver output).
 ///
 /// Unlike the plain entry, this path **surfaces net-driving combinational
 /// outputs** (R-MM-4b) in every per-module lift — the driver needs those
@@ -2617,28 +3535,45 @@ pub type PortDirectionsPerModule =
 /// surface set is computed from the connectivity + directions (output ports
 /// that drive a connected net), so single-module designs / parse misses
 /// surface nothing.
+///
+/// mununu#1191 — the models are composed into ONE design, so the clocks of that design are
+/// scanned first, as the flattened lift scans them, and refused in its words
+/// ([`scan_composed_design_clocks`]); each module as lifted is then scanned too
+/// ([`refuse_module_clocks`], [`PerModuleUse::Composed`]). It also lifts the top shell (mununu#1249): the top's own
+/// logic, which the instances' composition alone would leave out, scanned like a module of the
+/// composed design.
 pub fn translate_sv_per_module_with_connectivity(
     content: &str,
     options: &AdapterOptions,
     yopts: &YosysOptions,
-) -> Result<
-    (
-        Vec<PerModuleOutput>,
-        Vec<InstanceConnections>,
-        PortDirectionsPerModule,
-    ),
-    AdapterError,
-> {
-    let (outputs, hier_body) =
-        translate_sv_per_module_impl(content, options, yopts, /*surface_net_driving=*/ true)?;
-    let connectivity = parse_instance_connections(&hier_body, yopts.top.as_deref());
-    let directions = parse_port_directions_per_module(&hier_body, yopts.top.as_deref());
-    Ok((outputs, connectivity, directions))
+) -> Result<ConnectedLift, AdapterError> {
+    let lift = translate_sv_per_module_impl(content, options, yopts, PerModuleUse::Composed)?;
+    let connectivity = parse_instance_connections(&lift.hier_body, yopts.top.as_deref());
+    let directions = parse_port_directions_per_module(&lift.hier_body, yopts.top.as_deref());
+    Ok(ConnectedLift {
+        outputs: lift.outputs,
+        connectivity,
+        directions,
+        top_connections: lift.top_connections,
+        shell: lift.shell,
+        constrained: lift.constrained,
+    })
 }
 
-/// R-MM-4d — Output ports that drive a connected net: a port `P` of module
-/// type `M` such that `direction(M, P) == Output` and `P` appears in some
-/// instance-of-`M`'s `port_to_net`. These are surfaced as per-state
+/// What [`translate_sv_per_module_impl`] produces: the models, the discovery snapshot they were
+/// enumerated from, and the top's own part of the design when the caller composes.
+struct PerModuleLift {
+    outputs: Vec<PerModuleOutput>,
+    hier_body: String,
+    top_connections: TopConnections,
+    shell: Option<AdapterOutput>,
+    /// [`ConnectedLift::constrained`].
+    constrained: Vec<String>,
+}
+
+/// R-MM-4d — Output ports that drive a connected net: a port `P` of an instance's
+/// module `M` such that `direction(M, P) == Output` and `P` appears in the
+/// instance's `port_to_net`. These are surfaced as per-state
 /// valuations (R-MM-4b) so the driver can synthesise their rendezvous
 /// labels.
 fn net_driving_output_ports(
@@ -2664,15 +3599,17 @@ fn net_driving_output_ports(
 /// [`translate_sv_per_module_with_connectivity`]: runs the two-pass Yosys
 /// flow and returns the per-module outputs alongside the raw discovery-pass
 /// hierarchy JSON (so the connectivity wrapper can parse it without a
-/// second Yosys run). When `surface_net_driving` is set, net-driving output
+/// second Yosys run). Under [`PerModuleUse::Composed`], net-driving output
 /// ports (computed from the connectivity + directions in the same hier.json)
 /// are surfaced as per-state valuations in every per-module lift.
 fn translate_sv_per_module_impl(
     content: &str,
     options: &AdapterOptions,
     yopts: &YosysOptions,
-    surface_net_driving: bool,
-) -> Result<(Vec<PerModuleOutput>, String), AdapterError> {
+    usage: PerModuleUse,
+) -> Result<PerModuleLift, AdapterError> {
+    // mununu#1181 / mununu#1191 — both entries return models and nothing about the lift.
+    refuse_merge_without_domains(yopts)?;
     let yosys = locate_yosys()?;
     let plugin = slang_plugin_arg();
     let tmp = TempDir::new("mununu-yosys-per-module")?;
@@ -2681,6 +3618,8 @@ fn translate_sv_per_module_impl(
     // (`input tri0 x`) so the design parses; sound (a port net type is invisible
     // to isolated single-module verification). No-op on sources without them.
     write_file(&primary, &strip_port_net_types(content))?;
+    // mununu#1326 — the techmap the scripts' x reading names ([`READ_X_AS_FREE`]).
+    write_file(&tmp.path().join(STAGED_SHIFTX_TECHMAP), SHIFTX_X_TECHMAP)?;
 
     // mununu#1138 — the scripts name the staged files relative to the staging directory,
     // which yosys runs inside of (see `plan_lift`).
@@ -2724,23 +3663,44 @@ fn translate_sv_per_module_impl(
         ),
         location: None,
     })?;
+    // mununu#1318 — the per-module lift reads the plugin's snapshot before any instance is
+    // lifted: a register split on a partial write is refused here, by name.
+    refuse_partial_writes_split_by_the_plugin(&partial_writes_split_by_the_plugin(&hier_body))?;
     // mununu#1198 — a snapshot that is not a netlist is reported as that. Left to the readers
     // below it would be "no non-blackbox modules", which blames the design for what the
     // snapshot lacks.
-    if let Err(damage) = snapshot_modules(&hier_body) {
-        return Err(AdapterError {
-            kind: AdapterErrorKind::ParseError,
-            message: crate::adapter::owner::mununu_defect(&format!(
-                "adapter/yosys: the per-module discovery pass succeeded but its hierarchy \
-                 snapshot {} cannot be used ({damage})",
-                hier_json_path.display()
-            )),
-            location: None,
-        });
-    }
-    let hier_body = collapse_slang_instance_modules(&hier_body);
-    let submodules = enumerate_submodules(&hier_body, yopts.top.as_deref());
-    if submodules.is_empty() {
+    let snapshot = match snapshot_modules(&hier_body) {
+        Ok(modules) => modules,
+        Err(damage) => {
+            return Err(AdapterError {
+                kind: AdapterErrorKind::ParseError,
+                message: crate::adapter::owner::mununu_defect(&format!(
+                    "adapter/yosys: the per-module discovery pass succeeded but its hierarchy \
+                     snapshot {} cannot be used ({damage})",
+                    hier_json_path.display()
+                )),
+                location: None,
+            });
+        }
+    };
+    // The top every instance path starts at: the caller's, or the one the reader marked.
+    let top_name: Option<String> = yopts
+        .top
+        .clone()
+        .or_else(|| marked_top(&snapshot).map(str::to_string));
+    // mununu#1215 — the per-module lift writes one model per instance and has no report: a
+    // design with a module that has no body is refused here, by the module's name, before any
+    // instance is lifted. The whole snapshot is read, so a bodiless module directly under
+    // the top (left out of the models with nothing said) and one below a lifted instance
+    // (the second pass died in yosys on the cell, with the script as the message) are both
+    // refused.
+    refuse_cut_modules_unreported(
+        "the per-module lift",
+        &cut_module_types(&hier_body, top_name.as_deref()),
+    )?;
+    // mununu#1248 — the snapshot is read as the reader wrote it: one module per instance.
+    let instance_modules = enumerate_submodules(&hier_body, yopts.top.as_deref());
+    if instance_modules.is_empty() {
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
             message: "adapter/yosys: per-module emission found no non-blackbox modules in the hierarchy snapshot".into(),
@@ -2749,67 +3709,74 @@ fn translate_sv_per_module_impl(
     }
 
     // Per-module port directions: parse the discovery snapshot once;
-    // every submodule's directions live in the same JSON document.
-    let top_directions_per_module =
-        parse_port_directions_per_module(&hier_body, yopts.top.as_deref());
+    // every instance's module has its directions in the same JSON document.
+    let directions_per_module = parse_port_directions_per_module(&hier_body, yopts.top.as_deref());
 
     // R-MM-4d — when surfacing for composition, compute the net-driving
     // output ports from the connectivity + directions (same hier.json) so
     // each per-module lift surfaces them (R-MM-4b) for the driver's
     // rendezvous-label synthesis.
-    let surface_outputs: Vec<String> = if surface_net_driving {
+    let surface_outputs: Vec<String> = if usage == PerModuleUse::Composed {
         let connectivity = parse_instance_connections(&hier_body, yopts.top.as_deref());
-        net_driving_output_ports(&connectivity, &top_directions_per_module)
+        net_driving_output_ports(&connectivity, &directions_per_module)
     } else {
         Vec::new()
     };
 
-    // Choose output directory for the per-submodule BTOR2 files. mununu#1138 — yosys runs
-    // inside the staging directory, so a caller's directory is made absolute first (a relative
-    // `--output-dir build/`, or the CLI's default — the source's parent, empty for a bare file
-    // name — used to resolve against mununu's working directory because yosys ran there).
-    let out_dir = match &yopts.per_module_output_dir {
-        Some(dir) => {
-            let abs = per_module_output_dir(dir)?;
-            std::fs::create_dir_all(&abs).map_err(io_err)?;
-            abs
-        }
-        None => tmp.path().to_path_buf(),
-    };
-    let persist = yopts.per_module_output_dir.is_some();
+    // mununu#1191 — the models are composed into one design: scan that design's clocks before
+    // any instance is lifted, so a design the flattened lift refuses is refused here first, in
+    // the flattened lift's words.
+    if usage == PerModuleUse::Composed {
+        scan_composed_design_clocks(&yosys, plugin.as_deref(), &sources, yopts, tmp.path())?;
+    }
 
-    // Pass 2 — per-submodule emission. For each module, run Yosys with
-    // `hierarchy -top <m>` (no flatten) and emit `<m>.btor2`. Feed each
-    // BTOR2 through the existing BTOR2 adapter.
-    let mut outputs = Vec::with_capacity(submodules.len());
-    for module_name in &submodules {
-        // The name comes from yosys's hierarchy of the user's design; an escaped identifier
-        // would reach `hierarchy -top` unquoted (the same gate as `validate_lift_inputs`).
-        if !is_valid_module_name(module_name) {
+    // mununu#1249 — the top module's own logic, as one more component of the composition: what
+    // feeds each instance input is read from the same snapshot, and when the top holds a cell of
+    // its own, the top is lifted with its instances everted — after the composed design's scan
+    // (the shell's clocks are among that design's) and before the instances: a top whose logic
+    // the composition cannot carry is refused before any instance is lifted.
+    let top_connections = classify_top_connections(&hier_body, top_name.as_deref());
+    let mut constrained: Vec<String> = Vec::new();
+    let shell = if usage == PerModuleUse::Composed {
+        lift_top_shell(
+            &yosys,
+            plugin.as_deref(),
+            tmp.path(),
+            &sources,
+            top_name.as_deref(),
+            yopts,
+            options,
+            &directions_per_module,
+            &top_connections,
+            &mut constrained,
+        )?
+    } else {
+        None
+    };
+
+    // Pass 2 — per-instance emission. yosys writes each instance's BTOR2 under a neutral name
+    // inside the staging directory it runs in (mununu#1138); the name a model is kept under is
+    // only known once the instances are grouped.
+    let mut staged: Vec<(String, String)> = Vec::with_capacity(instance_modules.len());
+    for (index, instance_module) in instance_modules.iter().enumerate() {
+        // The name comes from yosys's hierarchy of the user's design and reaches
+        // `hierarchy -top` unquoted (the same gate as `validate_lift_inputs`).
+        if !is_valid_instance_module_name(instance_module) {
             return Err(refuse_lift_input(
-                "a module name in the design's hierarchy",
-                module_name,
-                "a plain identifier (letters, digits, `_`, `$`, not starting with a digit)",
-                "rename the module — an escaped identifier cannot be named in the per-module \
-                 lift script today (a mununu limitation)",
+                "a module of the design's hierarchy",
+                instance_module,
+                "a module name and its instance path (letters, digits, `_`, `$`, `.`, `[`, `]`, \
+                 `-`, not starting with a digit)",
+                "rename the module, the instance or the generate block — an escaped identifier \
+                 cannot be named in the per-module lift script today (a mununu limitation)",
             ));
         }
-        let btor_path = out_dir.join(format!("{module_name}.btor2"));
-        // mununu#1138 — a persisted output goes to the caller's directory by its absolute path
-        // (quoted by `write_btor` when it carries a space); a transient one is a name inside
-        // the staging directory yosys runs in.
-        let script_btor: PathBuf = if persist {
-            btor_path.clone()
-        } else {
-            PathBuf::from(format!("{module_name}.btor2"))
-        };
-        let script = build_per_module_script(
+        let staged_btor = staged_instance_file(index, "btor2");
+        let script = build_per_instance_script(
             &sources,
-            module_name,
-            &script_btor,
-            yopts.setundef_anyseq,
-            yopts.setundef_anyconst,
-            &yopts.init_policy_overrides,
+            yopts.top.as_deref(),
+            instance_module,
+            Path::new(&staged_btor),
             &yopts.params,
         );
         run_yosys(
@@ -2817,23 +3784,94 @@ fn translate_sv_per_module_impl(
             &script,
             PER_MODULE_YOSYS_TIMEOUT,
             plugin.as_deref(),
-            &btor_path.with_file_name(format!("{module_name}.yosys.log")),
+            &tmp.path().join(staged_instance_file(index, "yosys.log")),
             tmp.path(),
         )?;
 
+        // mununu#1191 — the instance's clocks, read from the snapshots its script wrote, before
+        // its model is read: the BTOR2 has ONE implicit clock, whoever lifted it.
+        let (_hier, _flat, clock_domains) = scan_lifted_clocks(
+            &tmp.path().join(staged_instance_file(index, "hier.json")),
+            &tmp.path().join(staged_instance_file(index, "clocks.json")),
+        )?;
+        // Named for the user as the module type and the instance path (`child`, `top.u_c`); a
+        // snapshot with no marked top has only the module's own name.
+        let (module_type, instance_path) = match top_name.as_deref() {
+            Some(top) => {
+                let ty = slang_module_type(instance_module, top);
+                let path = instance_paths_of(ty, std::slice::from_ref(instance_module))
+                    .first()
+                    .copied()
+                    .unwrap_or(instance_module.as_str());
+                (ty, path)
+            }
+            None => (instance_module.as_str(), instance_module.as_str()),
+        };
+        refuse_module_clocks(module_type, instance_path, &clock_domains, yopts, usage)?;
+
+        let btor_path = tmp.path().join(&staged_btor);
         let btor = std::fs::read_to_string(&btor_path).map_err(|e| AdapterError {
             kind: AdapterErrorKind::ParseError,
             message: format!(
-                "adapter/yosys: per-module pass for '{module_name}' produced no BTOR2 at {} ({e})",
+                "adapter/yosys: per-module pass for '{instance_module}' produced no BTOR2 at {} ({e})",
                 btor_path.display()
             ),
             location: None,
         })?;
+        // mununu#1326 — the same pass the flattened lift runs, on this instance's model, before
+        // it is persisted or read.
+        let memory_dump = read_memory_dump(&btor_path)?;
+        let (btor, _dead, _memories) = lift_model_passes_from(
+            &btor,
+            &memory_dump,
+            &format!("the per-module lift of {instance_module}"),
+        );
+        staged.push((instance_module.clone(), btor));
+    }
+
+    // Choose output directory for the persisted BTOR2 files. mununu#1138 — a caller's directory
+    // is made absolute first (a relative `--output-dir build/`, or the CLI's default — the
+    // source's parent, empty for a bare file name — resolves against mununu's working
+    // directory, not the staging directory yosys ran in).
+    let out_dir = match &yopts.per_module_output_dir {
+        Some(dir) => {
+            let abs = per_module_output_dir(dir)?;
+            std::fs::create_dir_all(&abs).map_err(io_err)?;
+            Some(abs)
+        }
+        None => None,
+    };
+
+    // One model per distinct elaboration; each goes through the BTOR2 adapter once.
+    let mut outputs = Vec::new();
+    for group in group_instance_models(&staged, top_name.as_deref()) {
+        let first = group.members[0];
+        let (first_module, btor) = &staged[first];
+        let module_name = group.name;
+        if btor2_has_constraint(btor) {
+            constrained.push(format!("`{module_name}` (a `constraint` line)"));
+        }
+
+        // A persisted model is written under its final name, with the yosys log of the run
+        // that produced it beside it (`<name>.yosys.log`).
+        let btor2_path = match &out_dir {
+            Some(dir) => {
+                let path = dir.join(format!("{module_name}.btor2"));
+                write_file(&path, btor)?;
+                std::fs::copy(
+                    tmp.path().join(staged_instance_file(first, "yosys.log")),
+                    dir.join(format!("{module_name}.yosys.log")),
+                )
+                .map_err(io_err)?;
+                Some(path)
+            }
+            None => None,
+        };
 
         // Per-module port-direction context (Document B task B1 — same
-        // mechanism as `translate_sv`, scoped to each submodule's
-        // boundary).
-        let mut btor_options = match top_directions_per_module.get(module_name) {
+        // mechanism as `translate_sv`, scoped to the module's boundary). The members of a
+        // group are the same BTOR2, so they have the same ports.
+        let mut btor_options = match directions_per_module.get(first_module) {
             Some(directions) if !directions.is_empty() => crate::adapter::AdapterOptions {
                 port_directions: directions.clone(),
                 ..options.clone()
@@ -2847,7 +3885,7 @@ fn translate_sv_per_module_impl(
         }
 
         let mut out =
-            super::btor2::Btor2Adapter::translate(&btor, &btor_options).map_err(|mut e| {
+            super::btor2::Btor2Adapter::translate(btor, &btor_options).map_err(|mut e| {
                 e.message = format!(
                     "adapter/yosys: per-module BTOR2 reader failed for '{module_name}': {}",
                     e.message
@@ -2860,13 +3898,234 @@ fn translate_sv_per_module_impl(
         };
 
         outputs.push(PerModuleOutput {
-            module_name: module_name.clone(),
-            btor2_path: if persist { Some(btor_path) } else { None },
+            module_name,
+            module_type: group.module_type,
+            instance_modules: group.members.iter().map(|&i| staged[i].0.clone()).collect(),
+            btor2_path,
             output: out,
         });
     }
+    outputs.sort_by(|a, b| a.module_name.cmp(&b.module_name));
 
-    Ok((outputs, hier_body))
+    Ok(PerModuleLift {
+        outputs,
+        hier_body,
+        top_connections,
+        shell,
+        constrained,
+    })
+}
+
+/// How the per-module lift's models are used by the entry that asked for them. It decides what
+/// the clock scan of one module refuses ([`refuse_module_clocks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerModuleUse {
+    /// [`translate_sv_per_module`]: each model is returned as a design of its own.
+    Standalone,
+    /// [`translate_sv_per_module_with_connectivity`]: the models are composed along the top's
+    /// connectivity, and the clocks of the design they are composed into are scanned once,
+    /// before any module is lifted ([`scan_composed_design_clocks`]).
+    Composed,
+}
+
+/// The two snapshots of [`scan_composed_design_clocks`], relative to the staging directory. The
+/// `-` keeps them apart from every module's files.
+const DESIGN_SCAN_HIER_JSON: &str = "design-scan.hier.json";
+const DESIGN_SCAN_CLOCKS_JSON: &str = "design-scan.clocks.json";
+
+/// mununu#1191 — the clock scan of the design the per-module models are composed into: one
+/// yosys run of the flattened lift's script up to its clock snapshot
+/// ([`build_clock_scan_script`]; no BTOR2 is written), then the flattened lift's reader and its
+/// refusal, word for word ([`MergeOptIn::NotOffered`]: the surface that composes modules has no
+/// opt-in to merge domains). The read is the discovery pass's read without `--keep-hierarchy`;
+/// no cut points, because the per-module lift takes none.
+fn scan_composed_design_clocks(
+    yosys: &Path,
+    plugin: Option<&str>,
+    sources: &[PathBuf],
+    yopts: &YosysOptions,
+    staging: &Path,
+) -> Result<(), AdapterError> {
+    let script = build_clock_scan_script(
+        &[read_slang_cmd(
+            sources,
+            yopts.top.as_deref(),
+            &yopts.params,
+            &[],
+        )],
+        "",
+        yopts.top.as_deref(),
+        Path::new(DESIGN_SCAN_HIER_JSON),
+        Path::new(DESIGN_SCAN_CLOCKS_JSON),
+        &[],
+    );
+    run_yosys(
+        yosys,
+        &script,
+        PER_MODULE_YOSYS_TIMEOUT,
+        plugin,
+        &staging.join("design-scan.yosys.log"),
+        staging,
+    )?;
+    let (_hier, _flat, clock_domains) = scan_lifted_clocks(
+        &staging.join(DESIGN_SCAN_HIER_JSON),
+        &staging.join(DESIGN_SCAN_CLOCKS_JSON),
+    )?;
+    refuse_merged_clock_domains(&clock_domains, yopts, MergeOptIn::NotOffered)
+}
+
+/// mununu#1191 — the clock refusal of ONE instance's module of the per-module lift, from the
+/// domains of the module as it was lifted (a design of its own, elaborated as the design
+/// instantiates it, mununu#1248). The words are the flattened lift's
+/// ([`refuse_merged_clock_domains`]) with the module named ([`module_clock_refusal`]).
+///
+/// SOUNDNESS: under [`PerModuleUse::Standalone`] the model returned IS the module as a design
+/// of its own, so everything the flattened lift refuses of a top is refused: two domains, a
+/// derived clock, a free-source root. Under [`PerModuleUse::Composed`] a module whose every
+/// domain is rooted at one of its own inputs passes, however many such domains it has: whether
+/// two clock ports are two clocks is decided by the design that instantiates the module (the
+/// parent may tie both to one clock), and [`scan_composed_design_clocks`] has already refused
+/// the design if they are. A root that is NOT an input of the module (derived, constant,
+/// undriven, cut, a black box, several drivers) is refused in both uses: the model would tick
+/// a clock on every step that the lifted netlist gates, divides or never runs. Since
+/// mununu#1248 the instance is lifted as the design elaborates it, so under
+/// [`PerModuleUse::Composed`] such a root is one the design scan has already refused; the
+/// refusal here is the same answer, named for the instance.
+fn refuse_module_clocks(
+    module: &str,
+    instance: &str,
+    domains: &[ClockDomain],
+    yopts: &YosysOptions,
+    usage: PerModuleUse,
+) -> Result<(), AdapterError> {
+    let every_root_is_an_input = domains.iter().all(|d| matches!(d.root, ClockRoot::Input));
+    if usage == PerModuleUse::Composed && every_root_is_an_input {
+        return Ok(());
+    }
+    refuse_merged_clock_domains(domains, yopts, MergeOptIn::NotOffered).map_err(|mut e| {
+        e.message = module_clock_refusal(module, instance, usage, &e.message);
+        e
+    })
+}
+
+/// What [`module_clock_refusal`] says after the flattened lift's words when the module is one
+/// of a composed design: why the module was refused although the design's clocks were accepted,
+/// whose limit that is, and the fix that exists on the surface that composes modules
+/// (`verify project`: the source option `multi_module`).
+const COMPOSED_MODULE_REMEDY: &str = "The per-module lift lifts each instance's module on its \
+    own, and a clock it cannot follow from the module's own ports is refused there (a mununu \
+    limitation). `multi_module = false` on the source lifts the flattened design instead.";
+
+/// The flattened lift's clock refusal (`flattened`, as [`refuse_merged_clock_domains`] words
+/// it), re-addressed to one instance's module of the per-module lift: the module type and the
+/// instance path (`top.u_c`; mununu#1248, two instances of one type can be two models) are
+/// named first, and a composed use says after it what to do there ([`COMPOSED_MODULE_REMEDY`]).
+fn module_clock_refusal(
+    module: &str,
+    instance: &str,
+    usage: PerModuleUse,
+    flattened: &str,
+) -> String {
+    let rest = flattened
+        .strip_prefix("adapter/yosys: ")
+        .unwrap_or(flattened);
+    match usage {
+        PerModuleUse::Standalone => format!(
+            "adapter/yosys: module `{module}` (instance `{instance}`), lifted as a design of its \
+             own: {rest}"
+        ),
+        PerModuleUse::Composed => format!(
+            "adapter/yosys: module `{module}` (instance `{instance}`), lifted on its own as the \
+             design instantiates it: {rest} {COMPOSED_MODULE_REMEDY}"
+        ),
+    }
+}
+
+/// The name of an instance's file inside the staging directory (`instance-3.btor2`): neutral,
+/// because the name a model is kept under depends on the grouping.
+fn staged_instance_file(index: usize, extension: &str) -> String {
+    format!("instance-{index}.{extension}")
+}
+
+/// mununu#1191 — the two snapshots of one instance's clock scan, named after its staged model
+/// (`instance-3.btor2` → `instance-3.hier.json`, `instance-3.clocks.json`): the names the
+/// script writes and the names [`translate_sv_per_module_impl`] reads back.
+fn staged_snapshot_names(btor_out: &Path) -> (PathBuf, PathBuf) {
+    (
+        btor_out.with_extension("hier.json"),
+        btor_out.with_extension("clocks.json"),
+    )
+}
+
+/// The instance modules that are one model, and the name the model is kept under.
+#[derive(Debug, PartialEq, Eq)]
+struct InstanceModelGroup {
+    name: String,
+    /// The module type of the members ([`slang_module_type`]).
+    module_type: String,
+    /// Indices into the list that was grouped, ascending.
+    members: Vec<usize>,
+}
+
+/// mununu#1248 — group the per-instance BTOR2 texts (`(instance module, BTOR2)`, in the sorted
+/// order of [`enumerate_submodules`]) into distinct models. Two instances are one model when
+/// they are instances of one module type and their BTOR2 is the same text once the comment
+/// lines are dropped (yosys names the module only in the header comment; measured 2026-11-24
+/// on yosys 0.68+120: two instances with equal parameters give identical text otherwise).
+///
+/// A type whose instances are all one model keeps the type as its name, so a design that
+/// instantiates every module uniformly has the names it had. A type whose instances differ has
+/// one group per elaboration, named after the group's first instance module. No two models
+/// share a name: a type read out of an instance module's name has no `.` and an instance
+/// module's name has one ([`slang_module_type`]); a name used whole is a module's own, and
+/// module names are distinct. With no `top` (a snapshot with no marked top) every module is its
+/// own type.
+///
+/// A text that differs for a reason that is not a difference of the model only makes one group
+/// more; each group is still the elaboration of its own members.
+fn group_instance_models(
+    staged: &[(String, String)],
+    top: Option<&str>,
+) -> Vec<InstanceModelGroup> {
+    let model_text = |btor: &str| -> Vec<String> {
+        btor.lines()
+            .filter(|line| !line.starts_with(';'))
+            .map(str::to_string)
+            .collect()
+    };
+    // (type, text) → members, in order of first appearance.
+    let mut groups: Vec<(&str, Vec<String>, Vec<usize>)> = Vec::new();
+    for (index, (instance_module, btor)) in staged.iter().enumerate() {
+        let ty = top.map_or(instance_module.as_str(), |top| {
+            slang_module_type(instance_module, top)
+        });
+        let text = model_text(btor);
+        match groups
+            .iter_mut()
+            .find(|(group_ty, group_text, _)| *group_ty == ty && *group_text == text)
+        {
+            Some((_, _, members)) => members.push(index),
+            None => groups.push((ty, text, vec![index])),
+        }
+    }
+    let groups_of_type = |ty: &str| -> usize {
+        groups
+            .iter()
+            .filter(|(group_ty, ..)| *group_ty == ty)
+            .count()
+    };
+    groups
+        .iter()
+        .map(|(ty, _, members)| InstanceModelGroup {
+            name: if groups_of_type(ty) == 1 {
+                (*ty).to_string()
+            } else {
+                staged[members[0]].0.clone()
+            },
+            module_type: (*ty).to_string(),
+            members: members.clone(),
+        })
+        .collect()
 }
 
 /// Build the `chparam -set <name> <value> <module>` passes for the requested
@@ -2909,9 +4168,26 @@ fn build_chparam_passes(params: &[(String, String)], top: Option<&str>) -> Strin
     format!("{}; ", passes.join("; "))
 }
 
+/// The one read both passes of the per-module lift start from. mununu#981 — `read_slang`
+/// flattens the elaborated design into the top by default; `--keep-hierarchy` keeps one module
+/// per instance, named `<type>$<instance path>`, each elaborated as the design instantiates it.
+/// mununu#1248 — the request's parameter overrides (`-G`) apply here, to the design's top, in
+/// both passes: the emission pass no longer reads the sources again with each module as a top
+/// of its own.
+fn keep_hierarchy_read(
+    sources: &[PathBuf],
+    top: Option<&str>,
+    params: &[(String, String)],
+) -> String {
+    format!(
+        "{} --keep-hierarchy",
+        read_slang_cmd(sources, top, params, &[])
+    )
+}
+
 /// Yosys discovery-pass script: read sources, set up hierarchy,
 /// elaborate processes, dump hierarchy snapshot. Stops before
-/// `flatten` / `async2sync` because the per-module emission pass
+/// `flatten` / `async2sync` because the per-instance emission pass
 /// repeats those steps with a different top.
 fn build_discovery_script(
     sources: &[PathBuf],
@@ -2919,15 +4195,7 @@ fn build_discovery_script(
     hier_json_out: &Path,
     params: &[(String, String)],
 ) -> String {
-    // mununu#981 — `read_slang` flattens the elaborated design into the top by default, so the
-    // snapshot had ONE module and the per-module / multi-module lift found no submodule.
-    // `--keep-hierarchy` keeps one module per instance, named `<type>$<instance path>`;
-    // [`collapse_slang_instance_modules`] maps those back to the module type the per-module pass
-    // re-elaborates.
-    let read = format!(
-        "{} --keep-hierarchy",
-        read_slang_cmd(sources, top, params, &[])
-    );
+    let read = keep_hierarchy_read(sources, top, params);
     let hier = match top {
         Some(t) => format!("hierarchy -check -top {t}"),
         None => "hierarchy -check -auto-top".to_string(),
@@ -2938,31 +4206,36 @@ fn build_discovery_script(
     )
 }
 
-/// Per-submodule emission script. Runs the same chain as `build_script`
-/// but with `<m>` as the top — *each submodule is treated as a
-/// self-contained design here*. Internal `flatten` is applied within
-/// each submodule's scope because BTOR2 has no notion of sub-module
-/// references: any `$paramod` parametrised cells the submodule
-/// instantiates must be inlined into the emitted BTOR2.
+/// Per-instance emission script: the read of the discovery pass, then the same chain as
+/// `build_script` with the instance's module (`<type>$<instance path>`, or the top of a design
+/// with no submodule) as the top — the module as the design elaborates it for that instance.
+///
+/// `flatten` runs first, within the instance's scope: BTOR2 has no notion of sub-module
+/// references, so the instances below it are inlined, and a per-signal reset-value override
+/// (`setattr … w:<name>`) then selects a nested signal under its flattened name (`u_l.q`), as it
+/// did when the reader flattened the module itself. (Measured 2026-11-24, yosys 0.68+120:
+/// flatten before `proc` and after it give the same BTOR2 on a two-level design.)
 ///
 /// The "no flatten" rule of the KMTS-pipeline frontend applies at the
-/// *discovery* boundary (so per-submodule enumeration sees real module
+/// *discovery* boundary (so the enumeration sees real module
 /// boundaries) and at *cross-submodule composition* (driven by the
-/// top-level netlist, not by Yosys). Within a single submodule's BTOR2,
-/// flatten is the correct call.
-fn build_per_module_script(
+/// top-level netlist, not by Yosys).
+///
+/// mununu#1191 — the script also writes the two snapshots the clock scan reads, as
+/// [`build_script`] does: the module's hierarchy after `proc` and its flattened, cleaned
+/// netlist ([`clock_snapshot_passes`]), both under the staged file's name with `.hier.json`
+/// and `.clocks.json` in place of `.btor2`, relative to yosys's working directory, the staging
+/// directory ([`staged_snapshot_names`]).
+#[allow(clippy::too_many_arguments)]
+fn build_per_instance_script(
     sources: &[PathBuf],
-    module: &str,
+    top: Option<&str>,
+    instance_module: &str,
     btor_out: &Path,
-    setundef_anyseq: bool,
-    setundef_anyconst: bool,
-    init_policy_overrides: &InitPolicyOverrides,
     params: &[(String, String)],
 ) -> String {
-    // Parameter overrides apply to this submodule's own top (`module`) at read time (`-G`).
-    let read = read_slang_cmd(sources, Some(module), params, &[]);
-    let setundef_pass = select_setundef_pass(setundef_anyseq, setundef_anyconst);
-    let per_signal = emit_init_policy_setattrs(init_policy_overrides);
+    let read = keep_hierarchy_read(sources, top, params);
+    let (hier_json, clocks_json) = staged_snapshot_names(btor_out);
     format!(
         // `memory_collect` normalizes memory read/write accesses into `$mem` cells
         // (fixing an internal yosys assert on some fifo styles when a raw `$mem`
@@ -2971,34 +4244,291 @@ fn build_per_module_script(
         // explosion). Unlike `memory`/`memory -nomap`, it runs NO internal `opt_clean`,
         // so it does not drop dead registers (which would change memory-free lifts).
         // No-op when the design has no memories.
-        "{read}; hierarchy -check -top {module}; {per_signal}proc; memory_collect; flatten; async2sync; chformal -lower; dffunmap; {setundef_pass}; write_btor {}",
+        "{read}; hierarchy -check -top {instance_module}; flatten; proc; {DEAD_MUX_BRANCHES}; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; {}; write_btor {}",
+        yosys_path_arg(&hier_json),
+        clock_snapshot_passes(&clocks_json),
+        memory_dump_command(btor_out),
         yosys_path_arg(btor_out)
     )
 }
 
-/// R-Y1 (§Phase 8) — Three-way precedence for the Yosys `setundef`
-/// pass selection. `anyseq` wins over `anyconst` (strictly more
-/// permissive); `anyconst` wins over the default `zero`.
-///
-/// Trade-off table per §Phase 8 §8.1:
-///
-/// ```text
-///                  | extra state cells       | bug-bearing semantics
-/// -----------------+-------------------------+--------------------------
-/// `setundef -zero` | 0                       | NO (silently masks CWE-1245-class)
-/// `-anyconst`      | 0 (constant inputs)     | YES (init nondeterminism)
-/// `-anyseq`        | N per cycle per undef   | YES (per-cycle nondeterminism)
-/// ```
-///
-/// **Default**: `-zero` (preserves historical behaviour; existing
-/// fixtures' verdicts unchanged).
-fn select_setundef_pass(anyseq: bool, anyconst: bool) -> &'static str {
-    match (anyseq, anyconst) {
-        (true, _) => "setundef -anyseq",
-        (false, true) => "setundef -anyconst",
-        (false, false) => "setundef -zero",
-    }
+/// mununu#1249 — the separator between an instance name and a port name in the names the top
+/// shell gives its instances' ports (`u_b__d`): what yosys's `expose -evert -sep` is given, and
+/// the separator the composition already uses for an instance's signals (`<instance>__<signal>`).
+const SHELL_PORT_SEPARATOR: &str = "__";
+
+/// The name the top shell gives a port of one of its instances (`u_b__d`): the everted port in
+/// the shell's BTOR2, and the name of the net the shell and the instance meet on in the
+/// composition when the top's own logic feeds the port.
+pub fn everted_port_name(instance: &str, port: &str) -> String {
+    format!("{instance}{SHELL_PORT_SEPARATOR}{port}")
 }
+
+/// The staged file of the top shell's lift (`instance-shell.btor2`), beside the instances'.
+fn staged_shell_file(extension: &str) -> String {
+    format!("instance-shell.{extension}")
+}
+
+/// mununu#1249 — the top shell's script: the read of the discovery pass, the top as the design
+/// elaborates it, and `expose -evert`, which turns every instance's output ports into inputs of
+/// the top, its input ports into outputs of the top, both named `<instance>__<port>`, and
+/// removes the instance. What remains is the top's own logic — its cells, registers and
+/// constants — between the ports of the top and the ports of its instances; the rest of the
+/// chain is the per-instance one. (Measured 2026-12-09, yosys 0.68+120: the everted ports are
+/// named with the separator, the top's own registers stay states, and the top's own nets are
+/// outputs under their names.)
+fn build_top_shell_script(
+    sources: &[PathBuf],
+    top: &str,
+    btor_out: &Path,
+    params: &[(String, String)],
+) -> String {
+    let read = keep_hierarchy_read(sources, Some(top), params);
+    // The clock snapshots (mununu#1191) are taken of the shell as it is lifted, after the
+    // eversion: the design's clocks were scanned before this script runs, and the shell's are
+    // read back like an instance's.
+    let (hier_json, clocks_json) = staged_snapshot_names(btor_out);
+    format!(
+        "{read}; hierarchy -check -top {top}; proc; {DEAD_MUX_BRANCHES}; expose -evert -sep {SHELL_PORT_SEPARATOR} {top}; opt_clean; write_json {}; memory_collect; {}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; {}; write_btor {}",
+        yosys_path_arg(&hier_json),
+        clock_snapshot_passes(&clocks_json),
+        memory_dump_command(btor_out),
+        yosys_path_arg(btor_out)
+    )
+}
+
+/// mununu#1249 — lift the top shell: the top module's own logic, as one component of the
+/// composition. `None` when the top holds only instances and the wires between them (nothing of
+/// its own to model). A top whose own logic feeds more instance inputs than one component can
+/// carry ([`COMB_SPLIT_CAP`]: each driven input is a surfaced output, and each one doubles the
+/// component's states) is refused before yosys runs, naming the inputs and the flattened lift.
+/// The shell's clocks are read back and refused as an instance's of the composed design are
+/// (mununu#1191, [`refuse_module_clocks`]): the design's own scan ran first, and a clock the
+/// shell cannot follow from its ports — every instance output is one of them after the eversion
+/// — is a clock the design's scan already judged.
+#[allow(clippy::too_many_arguments)]
+fn lift_top_shell(
+    yosys: &Path,
+    plugin: Option<&str>,
+    staging: &Path,
+    sources: &[PathBuf],
+    top: Option<&str>,
+    yopts: &YosysOptions,
+    options: &AdapterOptions,
+    directions: &PortDirectionsPerModule,
+    connections: &TopConnections,
+    constrained: &mut Vec<String>,
+) -> Result<Option<AdapterOutput>, AdapterError> {
+    use super::btor2::bit_blast::COMB_SPLIT_CAP;
+    if !connections.needs_shell() {
+        return Ok(None);
+    }
+    let Some(top) = top else {
+        return Err(AdapterError {
+            kind: AdapterErrorKind::IrConsistencyError,
+            message: crate::adapter::owner::mununu_defect(
+                "adapter/yosys: the top module has logic of its own to compose, and the hierarchy \
+                 snapshot marks no top module to lift it from",
+            ),
+            location: None,
+        });
+    };
+    let driven = connections.driven_everted_ports();
+    if driven.len() > COMB_SPLIT_CAP {
+        let fed: Vec<String> = connections
+            .driven_by_top
+            .iter()
+            .map(|(instance, port)| format!("{instance}.{port}"))
+            .collect();
+        return Err(AdapterError {
+            kind: AdapterErrorKind::UnsupportedConstruct,
+            message: crate::adapter::owner::technique_limit(
+                &format!(
+                    "adapter/yosys: the per-module composition cannot carry the top module's own \
+                     logic here: it feeds {} instance inputs ({}) and the top's component holds \
+                     at most {COMB_SPLIT_CAP}, each one doubling its states",
+                    fed.len(),
+                    fed.join(", ")
+                ),
+                "`multi_module = false` on the source lifts the design flattened, as one module, \
+                 which has no such limit",
+            ),
+            location: None,
+        });
+    }
+    let staged_btor = staged_shell_file("btor2");
+    let script = build_top_shell_script(sources, top, Path::new(&staged_btor), &yopts.params);
+    run_yosys(
+        yosys,
+        &script,
+        PER_MODULE_YOSYS_TIMEOUT,
+        plugin,
+        &staging.join(staged_shell_file("yosys.log")),
+        staging,
+    )?;
+    let (_hier, _flat, clock_domains) = scan_lifted_clocks(
+        &staging.join(staged_shell_file("hier.json")),
+        &staging.join(staged_shell_file("clocks.json")),
+    )?;
+    refuse_module_clocks(top, top, &clock_domains, yopts, PerModuleUse::Composed)?;
+    let btor_path = staging.join(&staged_btor);
+    let btor = std::fs::read_to_string(&btor_path).map_err(|e| AdapterError {
+        kind: AdapterErrorKind::ParseError,
+        message: format!(
+            "adapter/yosys: the top shell pass for '{top}' produced no BTOR2 at {} ({e})",
+            btor_path.display()
+        ),
+        location: None,
+    })?;
+    // mununu#1326 — the same pass the flattened and the per-instance lifts run, on the top's own
+    // model, before the reader takes it: a composition whose top holds a dead free cell would
+    // have carried it as input combinations of the shell's bit-blasted model.
+    let memory_dump = read_memory_dump(&btor_path)?;
+    let (btor, _dead, _memories) =
+        lift_model_passes_from(&btor, &memory_dump, &format!("the top shell of {top}"));
+    if btor2_has_constraint(&btor) {
+        constrained.push(format!("`{TOP_SHELL_COMPONENT}` (a `constraint` line)"));
+    }
+    let btor_options = AdapterOptions {
+        surface_output_ports: driven,
+        port_directions: directions.get(top).cloned().unwrap_or_default(),
+        ..options.clone()
+    };
+    let mut out =
+        super::btor2::Btor2Adapter::translate(&btor, &btor_options).map_err(|mut e| {
+            e.message = format!(
+                "adapter/yosys: the BTOR2 reader failed on the top shell of '{top}': {}",
+                e.message
+            );
+            e
+        })?;
+    out.source_info = SourceInfo {
+        format: SourceFormat::SystemVerilog,
+        ..out.source_info
+    };
+    Ok(Some(out))
+}
+
+/// The prefix of the name the lift gives each state that stands for an `x` constant of the
+/// design ([`READ_X_AS_FREE`]). A net of the design with such a name would be counted as one;
+/// yosys numbers past a name already taken, so the model is the same either way.
+pub(crate) const X_STATE_PREFIX: &str = "mununu_x_";
+
+/// mununu#1216 — how the lift reads an `x` constant left in the design after `proc` (an
+/// assigned `'x`, a `default: … = 'x` branch, a reset value of `'x`): as ANY value, a fresh one
+/// at every step. `setundef -anyseq` puts an `$anyseq` cell in its place, which `write_btor`
+/// writes as a `state` with no `next` and no `init`; every engine reads that as a free value at
+/// each step (`parser::nextless_states_as_inputs`, `parser::nextless_states_free`).
+///
+/// SOUNDNESS: the language leaves the value open, and a synthesis tool may pick a different one
+/// at each use, so "any value at every step" is every run of every implementation: an
+/// OVER-approximation of the one that is built. `setundef -zero`, the reading until #1216, was
+/// one implementation among them with nothing said: a property that fails for another value was
+/// reported as holding. There is no option for a narrower reading; a design that means a value
+/// assigns it, and an environment that pins one says so with an `assume`.
+///
+/// Every script that writes BTOR2 runs [`DEAD_MUX_BRANCHES`] RIGHT AFTER `proc` (mununu#1303),
+/// never here: the undefs `proc` leaves in dead branches of its mux trees must go before this
+/// reading makes free cells of them, and the pass run after `dffunmap` left a partially written
+/// 16-bit register and its fully written neighbour undriven (measured 2026-12-10: 3 states → 1,
+/// yosys "No driver for signal \\b_q"), which this reading then turned into free inputs — a
+/// register discovered no more, a fully written register flagged as a partial write, a minted
+/// cone with a free input in it. Right after `proc` the same designs keep every register, and
+/// the hierarchy and clock snapshots written after it see the same non-mux cells, ports,
+/// instances and flip-flop clocks (measured on `producer_consumer_top` and on a gated-clock
+/// design).
+///
+/// The cells already free before the pass (a `--cutpoint`, a black box's outputs) are marked
+/// first, so the `rename` names only the ones the pass adds: [`X_STATE_PREFIX`] and a number.
+/// The names are how the report counts them (`lift_decisions::x_constants`): they are in the
+/// BTOR2 itself, so a lift read from the cache says the same.
+///
+/// mununu#1326 / mununu#1344 — a dynamic part-select that can run past its vector (`vec[idx*8
+/// +: 8]` on a 104-bit `vec` with a 4-bit `idx`) is a `$shiftx` cell on both front ends
+/// (yosys-slang and `read_verilog`; a packed-ARRAY element read, `mem[idx]` on `logic
+/// [12:0][7:0] mem`, is a `$bmux` tree under yosys-slang, whose out-of-range leaves are `x`
+/// constants already). The language says the bits past the end are `x`; `write_btor` writes a
+/// `$shiftx` as a shift with ZERO fill, so until this pass every verb read them as 0 — one
+/// implementation among them with nothing said (the class of #1216 again, on a cell instead of
+/// a constant). The pass runs [`SHIFTX_X_TECHMAP`] on every `$shiftx`: the cell becomes
+/// `(shift(A, B) & shift(ones, B)) | ({Y_WIDTH{1'bx}} & ~shift(ones, B))` — the exact per-bit
+/// range mask, the in-range bits as before, the out-of-range bits an `x` constant that `setundef
+/// -anyseq` then reads as one free cell per cell, named like every other. Every `$shiftx` is
+/// read this way, the one yosys-slang lowers a part-select WRITE with included — the written
+/// word placed at `idx*8` in a vector-wide value (A_WIDTH < Y_WIDTH), whose out-of-range bits
+/// the `$bwmux` beside it masks with the shifted window: its free cell is dead, and the
+/// unobservable-cell pass removes it on every lift that writes a model (the flattened lift,
+/// each per-instance lift, the top shell of a composition), one proof over all states per
+/// cell. Until mununu#1344 the reading left such a placement as a plain zero-filling `$shift`
+/// when a `$bwmux`'s `B` alone read it — exact only under the premise that the `$bwmux`'s `S`
+/// is the placement's own window, which the select could not check: a `$bwmux` whose `S` is a
+/// free input, or a second `$bwmux` on `B` with its own `S`, read the bits past the end as 0
+/// with nothing said (hand RTLIL; yosys-slang gives `S` the window on every write shape
+/// measured). The premise bought one proof per write, measured at ≤136 ms each — 32 placements
+/// of 104 bits on one design, all proven dead, 4,351 ms for the whole pass (2026-12-16,
+/// `mununu-sva`, `remove_unobservable` as shipped) — so it is gone. A placement the pass cannot
+/// prove dead (a lift with more free cells than `MUNUNU_DEAD_CELL_CAP`, 1,024 by default, a
+/// proof past its rlimit, a cone the check cannot encode) keeps its free cell, counted in
+/// `x-read-as-free`, the stop named in the `x-not-observable` note: an over-approximation,
+/// said (pinned on a lifted placement by
+/// `x1344_a_placement_the_pass_does_not_prove_dead_keeps_its_cell_and_the_note_names_the_stop`). A select that CANNOT run past its vector (`vec[idx*8 +: 8]` on 128
+/// bits with a 4-bit `idx`) gets the same cell — its index is a 32- or 33-bit signed value on
+/// both front ends, so no width test tells it apart — and the pass removes that cell too.
+/// `read_verilog` lowers the write with `$shift` cells and has nothing to read; a part-select
+/// WIDER than its vector is refused by slang (`-Wrange-width-oob`) and read past the end as `x`
+/// by the oracle. Measured 2026-12-15/16 in `mununu-sva` (yosys 0.71+230, slang 12.1.0): the
+/// aligned, misaligned (`vec[idx +: 4]` over 13 bits), signed-index and in-range shapes each
+/// give exactly one free cell of the read's width on both front ends and, under yosys-slang,
+/// one more of the vector's width for the write placement, which the pass removes; a write with
+/// no dynamic read that one cell, removed; a same-width read wired to a `$bwmux`'s `B` (an
+/// RTLIL fixture) the same one cell as without the `$bwmux`; a widening placement, alone or
+/// shared with any reader, one cell at the yosys level; the packed-array read the one it had; a
+/// single-bit `vec[idx]` one 1-bit cell on both front ends (the write is a `$demux`); a
+/// descending `vec[idx*8+7 -: 8]` and a non-zero-based `logic [111:8] vec` one cell on the
+/// oracle and two more under yosys-slang — the placement, and the `x` constant slang pads the
+/// vector's missing low bits with (`{ vec, 7'x }` for the descending select, `{ vec, 8'x }` for
+/// the non-zero-based vector) — both removed as unobservable; register counts unchanged;
+/// csrng's full lift gains one free cell (its one narrowing `$shiftx`, 448 → 32 bits) and one
+/// dead placement cell the pass removes, edn none.
+///
+/// SOUNDNESS: the same direction as the `x` reading — every run of every implementation is in
+/// the model (over-approximation), no cell exact under a premise — for the cases of
+/// `x1326_a_dynamic_select_past_its_vector_reads_as_free_on_every_frontend` and of
+/// `x1326_the_x_reading_leaves_no_shiftx_and_reads_every_cell_as_a_read`; a dead placement
+/// cell leaves the model only by a proof (`remove_unobservable`), and a cell the proof does not
+/// reach stays, counted.
+const READ_X_AS_FREE: &str = "techmap -map mununu_shiftx_x.v t:$shiftx; setattr -set \
+     mununu_free_before_x 1 t:$anyseq; setundef -anyseq; rename -enumerate -pattern mununu_x_% \
+     t:$anyseq a:mununu_free_before_x %d";
+
+/// mununu#1326 — the staged name of [`SHIFTX_X_TECHMAP`], which [`READ_X_AS_FREE`] names
+/// relative to the staging directory yosys runs inside of; every staging that runs a script
+/// with the reading writes it ([`plan_lift`], the per-module lift).
+pub(crate) const STAGED_SHIFTX_TECHMAP: &str = "mununu_shiftx_x.v";
+
+/// mununu#1326 — the techmap of a `$shiftx` cell that [`READ_X_AS_FREE`] runs once, over every
+/// `$shiftx`: the data as a zero-filling `$shift`, the range mask as the same shift of all ones,
+/// and an `x` constant on every bit the mask leaves out. A plain `techmap` of the cell gives one
+/// `x` per shift stage (415 free cells on the fixture); `+/shiftx2mux.v` is not shipped by the
+/// pinned yosys. Until mununu#1344 a first run with `SHIFTX_WRITE_PLACEMENT` defined turned a
+/// widening write placement into a plain `$shift` — exact under a premise the select could not
+/// check; the dead cell the x fill makes of it is the unobservable-cell pass's to remove.
+const SHIFTX_X_TECHMAP: &str = "(* techmap_celltype = \"$shiftx\" *)
+module _mununu_shiftx_x (A, B, Y);
+  parameter A_SIGNED = 0;
+  parameter B_SIGNED = 0;
+  parameter A_WIDTH = 1;
+  parameter B_WIDTH = 1;
+  parameter Y_WIDTH = 1;
+  input [A_WIDTH-1:0] A;
+  input [B_WIDTH-1:0] B;
+  output [Y_WIDTH-1:0] Y;
+  wire [Y_WIDTH-1:0] data, mask;
+  \\$shift #(.A_SIGNED(0), .B_SIGNED(B_SIGNED), .A_WIDTH(A_WIDTH), .B_WIDTH(B_WIDTH), .Y_WIDTH(Y_WIDTH)) d (.A(A), .B(B), .Y(data));
+  \\$shift #(.A_SIGNED(0), .B_SIGNED(B_SIGNED), .A_WIDTH(A_WIDTH), .B_WIDTH(B_WIDTH), .Y_WIDTH(Y_WIDTH)) m (.A({A_WIDTH{1'b1}}), .B(B), .Y(mask));
+  assign Y = (data & mask) | ({Y_WIDTH{1'bx}} & ~mask);
+endmodule
+";
 
 /// Spawn Yosys with the given script. Captures stdout/stderr — and the `error` lines of the
 /// full log kept at `log` (`-l`; `-q` keeps sv-elab's diagnostics off the console) — into the
@@ -3090,56 +4620,44 @@ fn yosys_run_outcome_to_result(
 }
 
 /// The module type of a `read_slang --keep-hierarchy` module name: yosys-slang names each
-/// instance's module `<type>$<instance path>` (`producer$producer_consumer_top.u_producer`).
-/// A name with no `$`, or one yosys itself mangled (`$paramod…`, leading `$`), is returned as is.
-fn slang_module_type(name: &str) -> &str {
+/// instance's module `<type>$<instance path>` (`producer$producer_consumer_top.u_producer`),
+/// and an instance path starts at the top. The type is what stands before `$<top>.`, so that a
+/// `$` in the type's own name, or in the top's, stays where it is (measured 2026-11-24 on yosys
+/// 0.68+120: an instance of `child$v2` under `top` is the module `child$v2$top.u_c`). A name
+/// that is not of that form, or one yosys itself mangled (`$paramod…`, a leading `$`), is
+/// returned as is.
+fn slang_module_type<'a>(name: &'a str, top: &str) -> &'a str {
     if name.starts_with('$') {
         return name;
     }
-    name.split_once('$').map_or(name, |(ty, _)| ty)
+    // A module type has no `.`, so the text up to the first one is `<type>$<top>`.
+    let ty = name
+        .split_once('.')
+        .and_then(|(head, _)| head.strip_suffix(top))
+        .and_then(|head| head.strip_suffix('$'));
+    match ty {
+        Some(ty) if !ty.is_empty() => ty,
+        _ => name,
+    }
 }
 
-/// mununu#981 — rewrite a `read_slang --keep-hierarchy` snapshot so every per-instance module
-/// `<type>$<path>` becomes its type: each cell's `type` is mapped, and the `modules` map keeps one
-/// body per type (the first by name — the map is sorted; the other instances' bodies are dropped,
-/// their cells still point at the type). The per-module pass then re-elaborates each TYPE with
-/// `read_slang --top <type>`, the shape the `read_verilog` discovery produced before the
-/// slang-only lift (N1). A snapshot that fails to parse is returned unchanged (the readers are
-/// best-effort on it already).
-fn collapse_slang_instance_modules(hier_json: &str) -> String {
-    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(hier_json) else {
-        return hier_json.to_string();
-    };
-    let Some(modules) = root.get_mut("modules").and_then(|m| m.as_object_mut()) else {
-        return hier_json.to_string();
-    };
-    if !modules.keys().any(|k| slang_module_type(k) != k) {
-        return hier_json.to_string();
-    }
-    let mut collapsed = serde_json::Map::new();
-    for (name, mut body) in std::mem::take(modules) {
-        if let Some(cells) = body.get_mut("cells").and_then(|c| c.as_object_mut()) {
-            for cell in cells.values_mut() {
-                if let Some(ty) = cell.get_mut("type")
-                    && let Some(t) = ty.as_str()
-                {
-                    let mapped = slang_module_type(t).to_string();
-                    *ty = serde_json::Value::String(mapped);
-                }
-            }
-        }
-        collapsed
-            .entry(slang_module_type(&name).to_string())
-            .or_insert(body);
-    }
-    *modules = collapsed;
-    root.to_string()
+/// The module of a hierarchy snapshot that yosys marked `(* top *)`.
+fn marked_top(modules: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    modules.iter().find_map(|(name, body)| {
+        body.get("attributes")
+            .and_then(|a| a.get("top"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.ends_with('1'))
+            .then_some(name.as_str())
+    })
 }
 
 /// Enumerate submodule names from a Yosys `write_json` hierarchy
 /// snapshot. Returns module names in deterministic (sorted) order,
 /// excluding the top module and any module flagged `(* blackbox *)`
-/// (blackbox bodies are not extractable to BTOR2).
+/// (blackbox bodies are not extractable to BTOR2). On a
+/// `read_slang --keep-hierarchy` snapshot the names are one per INSTANCE
+/// (`<type>$<instance path>`, at every depth of the hierarchy).
 ///
 /// When `explicit_top` is provided, it is excluded from the result.
 /// When `explicit_top` is `None`, the function attempts to discover
@@ -3157,15 +4675,9 @@ pub fn enumerate_submodules(hier_json: &str, explicit_top: Option<&str>) -> Vec<
     };
 
     // Determine which name to exclude as the top.
-    let auto_top: Option<String> = modules.iter().find_map(|(name, body)| {
-        let is_top = body
-            .get("attributes")
-            .and_then(|a| a.get("top"))
-            .map(|v| v.as_str().is_some_and(|s| s.ends_with('1')))
-            .unwrap_or(false);
-        if is_top { Some(name.clone()) } else { None }
-    });
-    let top_name = explicit_top.map(str::to_string).or(auto_top);
+    let top_name = explicit_top
+        .map(str::to_string)
+        .or_else(|| marked_top(modules).map(str::to_string));
 
     let mut out: Vec<String> = modules
         .iter()
@@ -3267,9 +4779,12 @@ fn parse_port_directions_per_module(
 pub struct InstanceConnections {
     /// Cell instance name in the parent (e.g. `u_producer`).
     pub instance: String,
-    /// Instantiated submodule type (e.g. `producer`). May be a Yosys
-    /// `$paramod$…` mangled name for parameterised instances; the driver
-    /// resolves that to the source module.
+    /// The module the instance instantiates, as the hierarchy snapshot names it. Under the
+    /// slang reader that is the instance's OWN module, `<type>$<instance path>`
+    /// (`producer$producer_consumer_top.u_producer`) — the elaboration of this instance, which
+    /// is what the composition looks up (mununu#1248); a snapshot with plain names gives the
+    /// type (`producer`). A cell of the top that is not an instance (a logic cell) is listed
+    /// too, with its cell type.
     pub module_type: String,
     /// Port name on the instance → connected net name in the parent. Only
     /// ports whose bit-vector resolves to a *named* net appear here;
@@ -3346,6 +4861,12 @@ pub fn parse_instance_connections(
             .and_then(|t| t.as_str())
             .unwrap_or("")
             .to_string();
+        // mununu#1249 — an instance is a cell whose type is a module of the snapshot; the top's
+        // own cells (`$and`, `$dff`, `$scopeinfo`) are its logic, which the top shell models,
+        // not instances without a model.
+        if !modules.contains_key(&module_type) {
+            continue;
+        }
         let mut port_to_net: BTreeMap<String, String> = BTreeMap::new();
         if let Some(conns) = body.get("connections").and_then(|c| c.as_object()) {
             for (port, bits_val) in conns {
@@ -3383,6 +4904,193 @@ fn normalize_net_bits(bits: &[serde_json::Value]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// mununu#1249 — what feeds each input port of each instance of the top, read from the top's
+/// netlist in the hierarchy snapshot. The composition composes the instances; an instance input
+/// fed by anything other than a port of the top or another instance's output — a cell of the
+/// top, a register of the top, a constant, a slice or a concatenation — is fed by the top's own
+/// logic, which the top shell drives ([`build_top_shell_script`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TopConnections {
+    /// `(port, net)`: the top's input ports and the net name the connectivity resolves each to
+    /// (the port's own name unless the net has an alias the table lists first).
+    pub top_inputs: Vec<(String, String)>,
+    /// `(instance, port, net)`: an output port of an instance and the named net it drives.
+    pub instance_outputs: Vec<(String, String, String)>,
+    /// `(instance, port, net)`: the instance reads an input port of the top directly.
+    pub from_top_input: Vec<(String, String, String)>,
+    /// `(instance, port, net)`: the instance reads another instance's output directly.
+    pub from_instance_output: Vec<(String, String, String)>,
+    /// `(instance, port)`: the top's own logic feeds the port; the shell drives it on the net
+    /// [`everted_port_name`] names.
+    pub driven_by_top: Vec<(String, String)>,
+    /// Whether the top has a cell that is not an instance of a module of the snapshot: a gate,
+    /// a register, a memory of its own.
+    pub top_has_cells: bool,
+}
+
+impl TopConnections {
+    /// Whether the composition needs the top shell: the top feeds an instance input from logic
+    /// of its own, or holds a cell of its own that a property may name.
+    ///
+    /// SOUNDNESS: nothing is left out either way. Without a shell the top is instances and
+    /// wires, and every wire is a net two instances (or an instance and a port of the top) meet
+    /// on in the composition; with one, every cell of the top is in the shell, and the everted
+    /// ports the shell does not drive are copies of ports the instances read directly.
+    pub fn needs_shell(&self) -> bool {
+        !self.driven_by_top.is_empty() || self.top_has_cells
+    }
+
+    /// The everted output ports the shell drives, in the order of [`Self::driven_by_top`].
+    pub fn driven_everted_ports(&self) -> Vec<String> {
+        self.driven_by_top
+            .iter()
+            .map(|(instance, port)| everted_port_name(instance, port))
+            .collect()
+    }
+}
+
+/// The top module of a snapshot: `explicit_top`, else the module whose `attributes.top` is set.
+fn top_module_of<'a>(
+    modules: &'a serde_json::Map<String, serde_json::Value>,
+    explicit_top: Option<&str>,
+) -> Option<(String, &'a serde_json::Map<String, serde_json::Value>)> {
+    let auto_top: Option<String> = modules.iter().find_map(|(name, body)| {
+        let is_top = body
+            .get("attributes")
+            .and_then(|a| a.get("top"))
+            .map(|v| v.as_str().is_some_and(|s| s.ends_with('1')))
+            .unwrap_or(false);
+        if is_top { Some(name.clone()) } else { None }
+    });
+    let name = explicit_top.map(str::to_string).or(auto_top)?;
+    let body = modules.get(&name)?.as_object()?;
+    Some((name, body))
+}
+
+/// Net-bits → net-name, from a module's `netnames` table. First writer wins (deterministic
+/// under `preserve_order`) when a net carries several alias names.
+fn named_net_bits(
+    module: &serde_json::Map<String, serde_json::Value>,
+) -> HashMap<Vec<String>, String> {
+    let mut bits_to_net: HashMap<Vec<String>, String> = HashMap::new();
+    if let Some(netnames) = module.get("netnames").and_then(|n| n.as_object()) {
+        for (net_name, info) in netnames {
+            if let Some(bits) = info.get("bits").and_then(|b| b.as_array()) {
+                let key = normalize_net_bits(bits);
+                if !key.is_empty() {
+                    bits_to_net.entry(key).or_insert_with(|| net_name.clone());
+                }
+            }
+        }
+    }
+    bits_to_net
+}
+
+/// mununu#1249 — read what feeds each instance input of the top from the hierarchy snapshot
+/// (the `write_json` of the discovery pass, before `flatten`). Best-effort on a snapshot that is
+/// not one, like [`parse_instance_connections`]: an empty result, which the shell reads as
+/// nothing to lift.
+///
+/// An instance is a cell whose type is a module of the snapshot; every other cell is the top's
+/// own (`$scopeinfo`, a bookkeeping cell of the reader, excepted). A port's direction is the
+/// cell's own `port_directions` entry, else the module's port declaration, else input. An
+/// instance input whose bits are those of an input port of the top reads that port; one whose
+/// bits are those of another instance's output reads that instance; everything else — a cell's
+/// output, a constant (`"0"`, `"1"`, `"x"`), a slice or concatenation of nets — is the top's own
+/// logic, and the shell drives it. Inout ports count as inputs, as the composition reads them.
+pub fn classify_top_connections(hier_json: &str, explicit_top: Option<&str>) -> TopConnections {
+    let mut out = TopConnections::default();
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(hier_json) else {
+        return out;
+    };
+    let Some(modules) = root.get("modules").and_then(|m| m.as_object()) else {
+        return out;
+    };
+    let Some((_, top)) = top_module_of(modules, explicit_top) else {
+        return out;
+    };
+    let bits_to_net = named_net_bits(top);
+
+    let mut top_input_bits: HashMap<Vec<String>, String> = HashMap::new();
+    if let Some(ports) = top.get("ports").and_then(|p| p.as_object()) {
+        for (port, info) in ports {
+            if info.get("direction").and_then(|d| d.as_str()) != Some("input") {
+                continue;
+            }
+            let Some(bits) = info.get("bits").and_then(|b| b.as_array()) else {
+                continue;
+            };
+            let key = normalize_net_bits(bits);
+            let net = bits_to_net
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| port.clone());
+            out.top_inputs.push((port.clone(), net.clone()));
+            top_input_bits.insert(key, net);
+        }
+    }
+
+    let Some(cells) = top.get("cells").and_then(|c| c.as_object()) else {
+        return out;
+    };
+    let mut output_bits: HashMap<Vec<String>, String> = HashMap::new();
+    let mut inputs: Vec<(String, String, Vec<String>)> = Vec::new();
+    for (cell, body) in cells {
+        let cell_type = body.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let Some(module) = modules.get(cell_type).and_then(|m| m.as_object()) else {
+            if cell_type != "$scopeinfo" {
+                out.top_has_cells = true;
+            }
+            continue;
+        };
+        let Some(connections) = body.get("connections").and_then(|c| c.as_object()) else {
+            continue;
+        };
+        for (port, bits_value) in connections {
+            let Some(bits) = bits_value.as_array() else {
+                continue;
+            };
+            let bits = normalize_net_bits(bits);
+            let direction = body
+                .get("port_directions")
+                .and_then(|d| d.get(port))
+                .and_then(|d| d.as_str())
+                .or_else(|| {
+                    module
+                        .get("ports")
+                        .and_then(|p| p.get(port))
+                        .and_then(|p| p.get("direction"))
+                        .and_then(|d| d.as_str())
+                })
+                .unwrap_or("input");
+            if direction == "output" {
+                if let Some(net) = bits_to_net.get(&bits) {
+                    out.instance_outputs
+                        .push((cell.clone(), port.clone(), net.clone()));
+                    output_bits.entry(bits).or_insert_with(|| net.clone());
+                }
+            } else {
+                inputs.push((cell.clone(), port.clone(), bits));
+            }
+        }
+    }
+    for (cell, port, bits) in inputs {
+        if let Some(net) = top_input_bits.get(&bits) {
+            out.from_top_input.push((cell, port, net.clone()));
+        } else if let Some(net) = output_bits.get(&bits) {
+            out.from_instance_output.push((cell, port, net.clone()));
+        } else {
+            out.driven_by_top.push((cell, port));
+        }
+    }
+    out.top_inputs.sort();
+    out.instance_outputs.sort();
+    out.from_top_input.sort();
+    out.from_instance_output.sort();
+    out.driven_by_top.sort();
+    out
 }
 
 /// Parse the yosys `write_json` output and extract any modules with the
@@ -3618,7 +5326,7 @@ fn parse_yosys_src(src: &str) -> (Option<String>, Option<u32>) {
 /// (mununu#1121, U2.5 — two messages twenty lines apart used to name two different minimums).
 /// An older yosys lifts only with `MUNUNU_YOSYS_SLANG_PLUGIN`; `docs/external-tools.md` §Yosys
 /// is the prose copy, and the policy test `one_yosys_minimum_version_1121` holds them equal.
-pub const YOSYS_MIN_VERSION: &str = "0.67";
+pub const YOSYS_MIN_VERSION: &str = "0.71";
 
 fn locate_yosys() -> Result<PathBuf, AdapterError> {
     if let Some(path) = crate::adapter::env_var::read("MUNUNU_YOSYS_PATH") {
@@ -3666,7 +5374,7 @@ fn locate_sv2v() -> Result<PathBuf, AdapterError> {
 
 /// The yosys `-m` argument loading a yosys-slang plugin, when `MUNUNU_YOSYS_SLANG_PLUGIN`
 /// names one (a path to `slang.so`, or a bare name yosys resolves from its plugin dir); `None`
-/// otherwise — `read_slang` is built into yosys ≥ 0.67 and the pinned `mununu-sva` image, and
+/// otherwise — `read_slang` is built into yosys ≥ 0.71 and the pinned `mununu-sva` image, and
 /// loading the plugin beside the built-in reader would register the command twice.
 ///
 /// `read_slang` is a full SystemVerilog front end. mununu uses it for the **RTL lift only**
@@ -3977,40 +5685,9 @@ fn tool_version(bin: &Path, flag: &str, label: &str) -> Result<String, AdapterEr
 //     SVA is present in the design.
 //  8. `dffunmap` — unmap SDFF (synchronous-reset) cells to plain DFF +
 //     explicit reset logic (write_btor only accepts plain DFF).
-//  9. `setundef -zero` — replace any remaining X / undef bits with 0
-//     (deterministic; bit-blaster does not model X-prop).
+//  9. `setundef -anyseq` — replace any remaining X / undef bits with a value
+//     that is free at every step, and name what was added ([`READ_X_AS_FREE`]).
 // 10. `write_btor` — emit the BTOR2.
-
-/// R-Y2 (§Phase 8 §8.1) — Per-signal init-policy override list.
-///
-/// Each pair is `(signal_name, InitPolicy)`. The Yosys script-builder
-/// emits `setattr -mod -set <attr> <val> w:<signal>` for each entry
-/// between `read_verilog` and `proc`, giving surgical control over
-/// individual signals (e.g. anyconst on `boot_fsm_ns` while other
-/// undefs stay zero on the Caliptra fixture).
-pub type InitPolicyOverrides = Vec<(
-    String,
-    crate::adapter::systemverilog::annotation::InitPolicy,
-)>;
-
-/// R-Y2 — Emit one Yosys `setattr` command per init-policy override.
-/// Returns an empty string when overrides is empty (no-op insertion
-/// preserves the legacy script shape).
-fn emit_init_policy_setattrs(overrides: &InitPolicyOverrides) -> String {
-    let mut commands: Vec<String> = Vec::new();
-    for (name, policy) in overrides {
-        if let Some((attr, val)) = policy.yosys_attribute() {
-            commands.push(format!("setattr -set {attr} {val} w:{name}"));
-        }
-    }
-    if commands.is_empty() {
-        String::new()
-    } else {
-        // Trailing semicolon so the caller can concatenate without
-        // worrying about whether overrides are present.
-        format!("{}; ", commands.join("; "))
-    }
-}
 
 /// A Yosys net name is safe to interpolate into the `-p` script iff it is a
 /// plain identifier (optionally hierarchical `a.b.c` or bit-selected `sig[3:0]`).
@@ -4041,6 +5718,25 @@ pub(crate) fn is_valid_module_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
+}
+
+/// The module of one instance, as `read_slang --keep-hierarchy` names it —
+/// `<type>$<instance path>`, the path made of instance and generate-block names
+/// (`leaf$top.gen[0].u_g`, `leaf$top.gen[-1].u_g`) — is safe in the `-p` script iff it starts
+/// like an identifier and has only identifier characters, `$`, `.`, `[`, `]` and `-` (a
+/// negative generate index; measured 2026-11-24 on yosys 0.68+120: `hierarchy -top` takes
+/// such a name). `hierarchy -top` takes it unquoted (the same gate as
+/// [`is_valid_module_name`], which every plain module name also passes here), and a name that
+/// starts like an identifier cannot read as an option. An escaped identifier is refused.
+pub(crate) fn is_valid_instance_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '[' | ']' | '-'))
 }
 
 /// A parameter name is one or more module-name segments joined by `.` (`WIDTH`,
@@ -4129,18 +5825,6 @@ pub(crate) fn validate_lift_inputs(yopts: &YosysOptions) -> Result<(), AdapterEr
             ));
         }
     }
-    // The annotation sidecar's init-policy overrides name signals that `setattr … w:<name>`
-    // writes into the same script (the sibling the first sweep missed).
-    for (name, _) in &yopts.init_policy_overrides {
-        if !is_valid_net_name(name) {
-            return Err(refuse_lift_input(
-                "the init-policy override's signal name",
-                name,
-                "a plain net name (letters, digits, `_`, `$`, `.`, a `[hi:lo]` select)",
-                "name the signal as the RTL declares it in the annotation sidecar",
-            ));
-        }
-    }
     // mununu#1138 — an include directory reaches the script as a link's name (`inc0`), so its
     // own path may carry anything (a missing one is slang's own warning, as before; the planner
     // touches no file). Without symbolic links (not unix) the absolute path is written as one
@@ -4177,29 +5861,24 @@ pub(crate) fn validate_lift_inputs(yopts: &YosysOptions) -> Result<(), AdapterEr
     Ok(())
 }
 
-/// mununu#1138 — the per-module output directory as yosys must see it from inside the staging
-/// directory: absolute (a relative one resolves against mununu's working directory, an empty
-/// one — the CLI's default for a bare file name — is that directory), and refused for a `"` or
-/// a line break, which the quoted `write_btor` argument cannot carry. Pure: the caller creates it.
+/// mununu#1138 — the per-module output directory, absolute: a relative one resolves against
+/// mununu's working directory, an empty one — the CLI's default for a bare file name — is that
+/// directory. mununu#1248 — the models are written there by mununu once the instances are
+/// grouped, so the path reaches no yosys script and any directory the platform takes is
+/// accepted. Pure: the caller creates it.
+///
+/// mununu#1191 — no yosys script names this directory: every instance is lifted into the
+/// staging directory under a neutral name, and the models are written here once all of them
+/// lifted and passed the clock scan, so a `"` or a line break in it is not refused.
 fn per_module_output_dir(dir: &Path) -> Result<PathBuf, AdapterError> {
     let cwd = || std::env::current_dir().map_err(io_err);
-    let abs = if dir.as_os_str().is_empty() {
+    Ok(if dir.as_os_str().is_empty() {
         cwd()?
     } else if dir.is_absolute() {
         dir.to_path_buf()
     } else {
         cwd()?.join(dir)
-    };
-    let text = abs.display().to_string();
-    if text.chars().any(|c| matches!(c, '"' | '\n' | '\r')) {
-        return Err(refuse_lift_input(
-            "the per-module output directory",
-            &text,
-            "a path without a `\"` or a line break",
-            "move or rename the directory (`--output-dir` on `sv emit-btor2-per-module`)",
-        ));
-    }
-    Ok(abs)
+    })
 }
 
 /// Emit the explicit control-slice cut-point pass: `cutpoint w:<sig> …; ` (empty
@@ -4287,19 +5966,34 @@ fn read_slang_cmd(
     )
 }
 
-// The lift-script builder threads each independent Yosys-pass knob (top, output
-// paths, the two setundef flags, per-signal init overrides, and now the cut points)
-// as its own argument; bundling them into a struct would not improve clarity here.
-#[allow(clippy::too_many_arguments)]
-fn build_script(
+/// The passes that write the clock scan's netlist to `clocks_json_out` and leave the design as
+/// it was before them. Every script that ends in `write_btor` holds them
+/// (`tests/policy/per_module_lift_scans_clocks_1191.rs` pins that), so a model is never written
+/// from a design whose clocks nobody read (mununu#1191).
+///
+/// SOUNDNESS (mununu#1229): the clock scan reads a cleaned COPY of the design (`design -save` /
+/// `-load` around it). The copy must hold every storage cell the BTOR2 holds, or a clock domain
+/// of the model goes uncounted and the multi-clock refusal is skipped with nothing said:
+/// [`KEEP_NAMED_NETS`] before the copy's `opt_clean` makes it so. The marks are on the copy
+/// only; the design `write_btor` reads is the saved one.
+fn clock_snapshot_passes(clocks_json_out: &Path) -> String {
+    format!(
+        "design -save mununu_pre_clocks; {KEEP_NAMED_NETS}; opt_clean; write_json {}; design -load mununu_pre_clocks",
+        yosys_path_arg(clocks_json_out)
+    )
+}
+
+/// The flattened lift up to and including its two snapshots: the hierarchy (`hier_json_out`,
+/// written right after `proc`) and the flattened, cleaned netlist the clock scan reads
+/// (`clocks_json_out`). [`build_script`] is this script followed by the passes that write the
+/// BTOR2; the per-module lift's composed entry runs it alone, to scan the clocks of the design
+/// the modules are composed into (mununu#1191).
+fn build_clock_scan_script(
     read_cmds: &[String],
     chparam: &str,
     top: Option<&str>,
-    btor_out: &Path,
     hier_json_out: &Path,
-    setundef_anyseq: bool,
-    setundef_anyconst: bool,
-    init_policy_overrides: &InitPolicyOverrides,
+    clocks_json_out: &Path,
     cutpoint_signals: &[String],
 ) -> String {
     // The read command(s) come from the caller — [`read_slang_cmd`] for the product lift, the
@@ -4315,51 +6009,20 @@ fn build_script(
     // the pipeline succeed even when the blackbox body is empty — the
     // blackbox's outputs become uncontrollable free signals, exactly
     // the chaotic-stub semantics Document A §2 prescribes.
-    // SOUNDNESS — `setundef` three-way trade-off (R-Y1, §Phase 8 §8.1):
-    //
-    // `setundef` decides how Yosys treats nets that have no assigned
-    // value on some path (an `always_comb` case statement with no
-    // `default:` arm; an `unique casez` with unmatched encodings).
-    //
-    // - `-zero` (default) pins them to 0. Deterministic; state space
-    //   stays small; **silently de-bugs CWE-1245-class defects**
-    //   because the unmatched-case path becomes a deterministic
-    //   transition to 0 instead of an admissible-any-value sink.
-    //
-    // - `-anyconst` introduces one nondeterministic *constant input*
-    //   per undef bit (NOT per-cycle state cells). Solver picks any
-    //   concrete value at init; value is then fixed for the run.
-    //   Preserves CWE-1245-class bug-bearing semantics at zero
-    //   extra state-cell cost — for a 3-bit FSM register this is 3
-    //   constant inputs ≡ 8 init choices, vs `-anyseq`'s 2^56
-    //   inflation on the Caliptra fixture. This is **the
-    //   intermediate the Caliptra CWE-1245 fixture has been
-    //   waiting for.** Opt in via `YosysOptions::setundef_anyconst`.
-    //
-    // - `-anyseq` makes them free symbolic choices each cycle.
-    //   Preserves the bug-bearing semantics, but introduces fresh
-    //   `$anyseq` state cells at each undefined point — the
-    //   state-bit count explodes (≈ 56 bits on the Caliptra fixture
-    //   vs ≈ 19 bits under `-zero`). For designs near the
-    //   `MAX_STATE_BITS` cap, `-anyseq` pushes the design *over*
-    //   the cap and the bit-blaster refuses it. Opt in via
-    //   `YosysOptions::setundef_anyseq`.
-    //
-    // Precedence when multiple flags are set: `-anyseq` wins over
-    // `-anyconst` (strictly more permissive); `-anyconst` wins over
-    // the default `-zero`. mununu defaults to `-zero` (small state
-    // space; CWE-1245 hidden unless re-instated). The Phase A.4
-    // step 4.6 + §Phase 8 §8.2 documented this trade-off explicitly.
-    // Per-signal granularity (anyconst only on selected registers)
-    // is R-Y2 (§Phase 8 §8.1), shipping post-R-Y1.
-    let setundef_pass = select_setundef_pass(setundef_anyseq, setundef_anyconst);
-    let per_signal = emit_init_policy_setattrs(init_policy_overrides);
+    // How an `x` constant is read: [`READ_X_AS_FREE`].
     // Explicit control-slice cut points, spliced after the discovery `write_json`
     // snapshot (so state-cell discovery still sees the real signals) and before
     // `flatten`/bit-blast: each named net is driven by a free `$anyseq`, and
     // cone-of-influence drops its now-dead datapath fanin. Over-approximation —
     // see `YosysOptions::cutpoint_signals`.
     let cutpoints = emit_cutpoints(cutpoint_signals);
+    // `cutpoint -blackbox` between the hierarchy snapshot and `flatten`
+    // replaces every output of every `(* blackbox *)` cell with an
+    // `$anyseq` (free variable) cell. This is what makes the rest of
+    // the pipeline succeed even when the blackbox body is empty — the
+    // blackbox's outputs become uncontrollable free signals, exactly
+    // the chaotic-stub semantics Document A §2 prescribes.
+    // How an `x` constant is read: [`READ_X_AS_FREE`], in the tail [`build_script`] adds.
     // `memory_collect` (see the single-module lift above): normalize memory ports
     // for BTOR2 array emission, no opt_clean / map-to-flops. No-op when memory-free.
     // The explicit control-slice cut points splice in just before `cutpoint -blackbox`
@@ -4369,18 +6032,77 @@ fn build_script(
         // named in the hierarchy JSON and is now removed, so its cell is undefined when the BTOR2 is
         // written — the old reader's missing-module shape (anonymous inputs). The `=` includes
         // black-box modules in the selection; with no such module the pass is a no-op.
-        //
-        // SOUNDNESS (mununu#1229): the clock scan reads a cleaned COPY of the design (`design
-        // -save` / `-load` around it). The copy must hold every storage cell the BTOR2 holds, or
-        // a clock domain of the model goes uncounted and the multi-clock refusal is skipped with
-        // nothing said: [`KEEP_NAMED_NETS`] before the copy's `opt_clean` makes it so. The marks
-        // are on the copy only; the design `write_btor` reads is the saved one.
-        "{}; {hier}; {per_signal}proc; write_json {}; delete =A:{MISSING_MODULE_ATTR}; {cutpoints}cutpoint -blackbox; memory_collect; flatten; design -save mununu_pre_clocks; {KEEP_NAMED_NETS}; opt_clean; write_json {}; design -load mununu_pre_clocks; async2sync; chformal -lower; dffunmap; {setundef_pass}; write_btor {}",
+        "{}; {hier}; proc; {DEAD_MUX_BRANCHES}; write_json {}; delete =A:{MISSING_MODULE_ATTR}; {cutpoints}cutpoint -blackbox; memory_collect; flatten; {}",
         read_cmds.join("; "),
         yosys_path_arg(hier_json_out),
-        yosys_path_arg(&clock_json_path(btor_out)),
+        clock_snapshot_passes(clocks_json_out)
+    )
+}
+
+// The lift-script builder threads each independent Yosys-pass knob (top, output
+// paths, and the cut points)
+// as its own argument; bundling them into a struct would not improve clarity here.
+#[allow(clippy::too_many_arguments)]
+fn build_script(
+    read_cmds: &[String],
+    chparam: &str,
+    top: Option<&str>,
+    btor_out: &Path,
+    hier_json_out: &Path,
+    cutpoint_signals: &[String],
+) -> String {
+    // Everything up to the clock scan's snapshot is [`build_clock_scan_script`]; what follows
+    // it here turns the same design into the BTOR2.
+    let scan = build_clock_scan_script(
+        read_cmds,
+        chparam,
+        top,
+        hier_json_out,
+        &clock_json_path(btor_out),
+        cutpoint_signals,
+    );
+    // How an `x` constant is read: [`READ_X_AS_FREE`] (mununu#1216).
+    format!(
+        "{scan}; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; {}; write_btor {}",
+        memory_dump_command(btor_out),
         yosys_path_arg(btor_out)
     )
+}
+
+/// mununu#1338 — the memories' shapes, dumped beside the model for the range pass: `SIZE`,
+/// `OFFSET` and `ABITS` of every `$mem_v2`, which the BTOR2 does not carry (its array is over
+/// the index's full width). An empty file when the design has none.
+///
+/// Of the top module alone (`A:top`, the attribute `hierarchy -top` / `-auto-top` sets):
+/// `write_btor` writes the top, and the top shell keeps its instances' modules in the design
+/// (no `flatten`), so a plain `t:$mem_v2` also listed an instance's memory, whose name can be
+/// the top's own (`mem` in both) — the top's array would then be guarded on the instance's
+/// `SIZE`, dropping writes the design performs (measured 2026-12-17, yosys 0.71+230).
+fn memory_dump_command(btor_out: &Path) -> String {
+    format!(
+        "tee -q -o {} dump A:top t:$mem_v2 %i",
+        yosys_path_arg(&memory_dump_path(btor_out))
+    )
+}
+
+/// Where [`memory_dump_command`] writes, next to the model.
+fn memory_dump_path(btor_out: &Path) -> PathBuf {
+    btor_out.with_extension("mems.txt")
+}
+
+/// The dump [`memory_dump_command`] wrote beside `btor_path`. Its absence after a yosys run
+/// that wrote the model is a mununu defect: the memories would go unguarded with nothing said.
+fn read_memory_dump(btor_path: &Path) -> Result<String, AdapterError> {
+    let path = memory_dump_path(btor_path);
+    std::fs::read_to_string(&path).map_err(|e| AdapterError {
+        kind: AdapterErrorKind::ParseError,
+        message: crate::adapter::owner::mununu_defect(&format!(
+            "adapter/yosys: yosys wrote the model but not the memory dump {} ({e}); without it \
+             an unpacked array's accesses past its end would be left as storage",
+            path.display()
+        )),
+        location: None,
+    })
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), AdapterError> {
@@ -4510,24 +6232,32 @@ mod tests {
                         value: "0".into(),
                         register: "k".into(),
                     },
+                    through: Vec::new(),
+                    passes: Vec::new(),
                 },
                 ClockDomain {
                     net: "clk_a".into(),
                     posedge: false,
                     cells: 1,
                     root: ClockRoot::Input,
+                    through: Vec::new(),
+                    passes: Vec::new(),
                 },
                 ClockDomain {
                     net: "clk_a".into(),
                     posedge: true,
                     cells: 2,
                     root: ClockRoot::Input,
+                    through: Vec::new(),
+                    passes: Vec::new(),
                 },
                 ClockDomain {
                     net: "clk_b".into(),
                     posedge: true,
                     cells: 1,
                     root: ClockRoot::Input,
+                    through: Vec::new(),
+                    passes: Vec::new(),
                 },
             ]
         );
@@ -4686,6 +6416,7 @@ mod tests {
             staged_primary: String::new(),
             frontend_used: lift_cache::frontend_tag(SvFrontend::Slang).to_string(),
             backend_retry: None,
+            memory_dump: String::new(),
         };
         let merged = YosysOptions {
             merge_clock_domains: true,
@@ -4744,16 +6475,12 @@ mod tests {
         inc: &[PathBuf],
         params: &[(String, String)],
     ) -> String {
-        let overrides: InitPolicyOverrides = Vec::new();
         build_script(
             &[read_slang_cmd(sources, top, params, inc)],
             "",
             top,
             Path::new("/tmp/out.btor"),
             Path::new("/tmp/hier.json"),
-            false,
-            false,
-            &overrides,
             cuts,
         )
     }
@@ -4795,16 +6522,12 @@ mod tests {
         inc: &[PathBuf],
         params: &[(String, String)],
     ) -> String {
-        let overrides: InitPolicyOverrides = Vec::new();
         build_script(
             &oracle_read_cmds(sources, inc),
             &build_chparam_passes(params, top),
             top,
             Path::new("/tmp/out.btor"),
             Path::new("/tmp/hier.json"),
-            false,
-            false,
-            &overrides,
             &[],
         )
     }
@@ -4815,13 +6538,13 @@ mod tests {
     fn backend_loop_error_retries_with_opt_clean_before_write_btor_only() {
         let script = "read_slang --top t a.sv; hierarchy -top t; proc; write_json h.json; \
                       cutpoint -blackbox; memory_collect; flatten; async2sync; chformal -lower; \
-                      dffunmap; setundef -zero; write_btor d.btor";
+                      dffunmap; setundef -anyseq; write_btor d.btor";
         let loop_err =
             "ERROR: Found topological loop while processing cell $6638. Active cells:\n    $6602\n";
         let retried = backend_loop_retry_script(script, loop_err).expect("the loop error retries");
         assert!(
             retried.ends_with(&format!(
-                "; setundef -zero; {KEEP_NAMED_NETS}; opt_clean; write_btor d.btor"
+                "; setundef -anyseq; {KEEP_NAMED_NETS}; opt_clean; write_btor d.btor"
             )),
             "{retried}"
         );
@@ -5433,7 +7156,9 @@ endmodule
     /// Roadmap B2 at the seam: a clock traced through an inverter or a buffer to a top input is
     /// a root; a gated (`$and`), divided (a flop's `Q`) or buffered-gated clock is derived; a
     /// black-box instance's output (a PLL) is a root. The ports' directions come from
-    /// `port_directions`, as yosys writes them.
+    /// `port_directions`, as yosys writes them. Since mununu#1324 the buffered-gated clock is
+    /// keyed on the gate's output (`gclk`, the net the buffer copies) with the written net in
+    /// `through`, as a copy of an input is; before, on the written net `gclk_b`.
     #[test]
     fn clock_domains_marks_a_gated_or_divided_clock_as_derived() {
         let json = r#"{"modules": {"top": {
@@ -5478,7 +7203,7 @@ endmodule
                 ("clk".to_string(), None),
                 ("clk_n".to_string(), None),
                 ("div".to_string(), Some("$dff".to_string())),
-                ("gclk_b".to_string(), Some("$and".to_string())),
+                ("gclk".to_string(), Some("$and".to_string())),
                 ("pll_out".to_string(), None),
             ]
         );
@@ -5599,6 +7324,7 @@ endmodule
         };
         // One row per entry that calls the flatten lift and returns no `clock_domains`; the
         // fourth caller, `sv_to_btor2_with_blackboxes`, returns them and is the one that merges.
+        // mununu#1191 — and the per-module lift's two entries, which return models alone too.
         let refusals = [
             ("sv_to_btor2", sv_to_btor2(SV, &merged).err()),
             (
@@ -5608,6 +7334,15 @@ endmodule
             (
                 "translate_sv",
                 translate_sv(SV, &AdapterOptions::default(), &merged).err(),
+            ),
+            (
+                "translate_sv_per_module",
+                translate_sv_per_module(SV, &AdapterOptions::default(), &merged).err(),
+            ),
+            (
+                "translate_sv_per_module_with_connectivity",
+                translate_sv_per_module_with_connectivity(SV, &AdapterOptions::default(), &merged)
+                    .err(),
             ),
         ];
         for (entry, err) in refusals {
@@ -5630,6 +7365,8 @@ endmodule
             posedge: true,
             cells: 1,
             root,
+            through: Vec::new(),
+            passes: Vec::new(),
         };
         let roots = [
             ClockRoot::Input,
@@ -5843,7 +7580,17 @@ endmodule
             let expected = match &d.root {
                 ClockRoot::Input => format!("{} (posedge, {cells})", d.net),
                 ClockRoot::Undriven => format!("{} (posedge, {cells}, undriven)", d.net),
+                // mununu#1324 — the gate `clk & en` passes the listed `clk` onto its rising
+                // edge; the divider's output edge is no input's.
+                ClockRoot::Derived(t) if t == "$and" => {
+                    assert_eq!(d.passes, vec!["posedge clk".to_string()], "{}", d.net);
+                    format!(
+                        "{} (posedge, {cells}, derived: driven by `{t}`, on `posedge clk` while the gate passes)",
+                        d.net
+                    )
+                }
                 ClockRoot::Derived(t) => {
+                    assert!(d.passes.is_empty(), "{}", d.net);
                     format!("{} (posedge, {cells}, derived: driven by `{t}`)", d.net)
                 }
                 ClockRoot::BlackBox(t) => {
@@ -6122,6 +7869,7 @@ endmodule
             staged_primary: String::new(),
             frontend_used: lift_cache::frontend_tag(SvFrontend::Slang).to_string(),
             backend_retry: None,
+            memory_dump: String::new(),
         };
         let reported = YosysOptions {
             merge_clock_domains: true,
@@ -6251,6 +7999,8 @@ endmodule
                 posedge: true,
                 cells: 1,
                 root: root.clone(),
+                through: Vec::new(),
+                passes: Vec::new(),
             }];
             assert!(domains[0].is_free_source(), "{root:?}");
             assert_eq!(domains[0].derived_from(), None, "{root:?}");
@@ -6457,6 +8207,8 @@ endmodule
             posedge: true,
             cells: 2,
             root: ClockRoot::Derived("$and".into()),
+            through: Vec::new(),
+            passes: Vec::new(),
         }];
         let Err(e) =
             refuse_merged_clock_domains(&gated, &YosysOptions::default(), MergeOptIn::Offered)
@@ -6617,7 +8369,7 @@ endmodule
         );
     }
 
-    /// The lift's tool on this host: a yosys whose `read_slang` is built in (yosys ≥ 0.67, the
+    /// The lift's tool on this host: a yosys whose `read_slang` is built in (yosys ≥ 0.71, the
     /// pinned image) or loadable from `MUNUNU_YOSYS_SLANG_PLUGIN`. A yosys without it (a brew
     /// 0.59) SKIPS the lift tests here rather than failing them; the image runs them.
     fn yosys_available() -> bool {
@@ -6669,17 +8421,20 @@ endmodule
             "valid": { "bits": [7] }
           }
         },
+        "bounded_buffer": { "ports": {}, "cells": {}, "netnames": {} },
+        "consumer": { "ports": {}, "cells": {}, "netnames": {} },
         "producer": { "ports": { "valid": { "direction": "output", "bits": [2] } } }
       }
     }"#;
 
-    /// mununu#981 — the seam between `read_slang --keep-hierarchy`'s snapshot and the per-module
-    /// readers: a per-instance module name `<type>$<path>` reads as its type everywhere (the module
-    /// map, every cell's `type`), two instances of one type collapse to one module, and yosys's own
-    /// `$paramod…` names and an already-plain snapshot are left alone. The snapshot shape is the one
-    /// yosys 0.68+120 writes for `producer_consumer_top` (measured in `mununu-sva`).
+    /// mununu#981, mununu#1248 — the seam between `read_slang --keep-hierarchy`'s snapshot and
+    /// the per-module readers: the snapshot is read as written, one module per instance. Every
+    /// instance of the top names its OWN module, that module is one the emission pass lifts and
+    /// a key of the directions, two instances of one type are two modules, and yosys's own
+    /// `$paramod…` names are not lifted. The snapshot shape is the one yosys 0.68+120 writes
+    /// for `producer_consumer_top` (measured in `mununu-sva`).
     #[test]
-    fn a_keep_hierarchy_snapshot_reads_as_module_types() {
+    fn x1248_a_keep_hierarchy_snapshot_is_read_one_module_per_instance() {
         let snap = r#"{"modules":{
             "producer_consumer_top":{"attributes":{"top":"00000000000000000000000000000001"},
               "ports":{},"cells":{
@@ -6691,40 +8446,235 @@ endmodule
             "bounded_buffer$producer_consumer_top.u_buffer":{"attributes":{},"ports":{"push":{"direction":"input","bits":[2]}},"cells":{}},
             "bounded_buffer$producer_consumer_top.u_buffer2":{"attributes":{},"ports":{"push":{"direction":"input","bits":[2]}},"cells":{}},
             "$paramod$abc\\fifo":{"attributes":{},"ports":{},"cells":{}}}}"#;
-        let c = collapse_slang_instance_modules(snap);
-        let subs = enumerate_submodules(&c, Some("producer_consumer_top"));
-        assert_eq!(subs, vec!["bounded_buffer", "producer"], "{c}");
-        let conns = parse_instance_connections(&c, Some("producer_consumer_top"));
-        let types: Vec<(&str, &str)> = conns
-            .iter()
-            .map(|i| (i.instance.as_str(), i.module_type.as_str()))
-            .collect();
+        let lifted = enumerate_submodules(snap, Some("producer_consumer_top"));
         assert_eq!(
-            types,
+            lifted,
             vec![
-                ("u_buffer", "bounded_buffer"),
-                ("u_buffer2", "bounded_buffer"),
-                ("u_producer", "producer")
+                "bounded_buffer$producer_consumer_top.u_buffer",
+                "bounded_buffer$producer_consumer_top.u_buffer2",
+                "producer$producer_consumer_top.u_producer",
             ]
         );
+        assert!(
+            lifted.iter().all(|m| is_valid_instance_module_name(m)),
+            "{lifted:?}"
+        );
+        let conns = parse_instance_connections(snap, Some("producer_consumer_top"));
+        let dirs = parse_port_directions_per_module(snap, None);
+        assert_eq!(conns.len(), 3, "{conns:?}");
+        for inst in &conns {
+            assert!(
+                lifted.contains(&inst.module_type) && dirs.contains_key(&inst.module_type),
+                "instance `{}` names a module that is lifted and has directions: {}",
+                inst.instance,
+                inst.module_type
+            );
+            assert!(
+                inst.module_type.ends_with(&format!(".{}", inst.instance)),
+                "its own module: {inst:?}"
+            );
+        }
         assert_eq!(
             conns[2].port_to_net.get("valid").map(String::as_str),
             Some("valid")
         );
-        let dirs = parse_port_directions_per_module(&c, None);
-        assert!(dirs.contains_key("producer") && dirs.contains_key("bounded_buffer"));
-        assert!(
-            c.contains("$paramod$abc"),
-            "yosys's own mangling is untouched: {c}"
+        // The driven net is surfaced through the instance's own module.
+        assert_eq!(net_driving_output_ports(&conns, &dirs), vec!["valid"]);
+        // The instances a model stands for are named by their paths; the top is not one.
+        assert_eq!(
+            instance_paths_of("bounded_buffer", &lifted[..2]),
+            vec![
+                "producer_consumer_top.u_buffer",
+                "producer_consumer_top.u_buffer2"
+            ]
         );
-        // Negative control: the raw snapshot gives the readers instance-suffixed types, which the
-        // composition driver cannot match against the per-module lifts' type names.
-        let raw = parse_instance_connections(snap, Some("producer_consumer_top"));
-        assert!(raw.iter().all(|i| i.module_type.contains('$')), "{raw:?}");
-        // A plain snapshot (no keep-hierarchy names) comes back byte-identical.
-        let plain = r#"{"modules":{"top":{"cells":{"u":{"type":"leaf"}}},"leaf":{}}}"#;
-        assert_eq!(collapse_slang_instance_modules(plain), plain);
-        assert_eq!(collapse_slang_instance_modules("not json"), "not json");
+        let top = "producer_consumer_top";
+        assert!(instance_paths_of(top, &[top.to_string()]).is_empty());
+        // The type is still readable from the name, for the grouping and the file names.
+        assert_eq!(
+            slang_module_type(&conns[0].module_type, top),
+            "bounded_buffer"
+        );
+        assert_eq!(slang_module_type("producer", top), "producer");
+        assert_eq!(
+            slang_module_type("$paramod$abc\\fifo", top),
+            "$paramod$abc\\fifo"
+        );
+        // A `$` in the type's own name, or in the top's, is not where the name is split.
+        assert_eq!(slang_module_type("child$v2$top.u_c", "top"), "child$v2");
+        assert_eq!(slang_module_type("a$top$top.u_a", "top"), "a$top");
+        assert_eq!(slang_module_type("child$t$op.gen[0].u_g", "t$op"), "child");
+        assert_eq!(
+            instance_paths_of("child$v2", &["child$v2$top.u_c".to_string()]),
+            vec!["top.u_c"]
+        );
+        // A name that does not start an instance path at this top is its own type.
+        assert_eq!(
+            slang_module_type("child$other.u_c", "top"),
+            "child$other.u_c"
+        );
+    }
+
+    /// mununu#1248 — which instances are one model, and what the model is called. The table is
+    /// the dimension of the defect seen from the grouping: how the per-instance BTOR2 of the
+    /// instances of a type can relate.
+    #[test]
+    fn x1248_instances_are_grouped_by_type_and_model() {
+        let staged = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            rows.iter()
+                .map(|(module, body)| {
+                    (
+                        (*module).to_string(),
+                        format!(
+                            "; BTOR description generated by Yosys for module {module}.\n{body}"
+                        ),
+                    )
+                })
+                .collect()
+        };
+        let names_and_members = |rows: &[(&str, &str)]| -> Vec<(String, Vec<usize>)> {
+            group_instance_models(&staged(rows), Some("top"))
+                .into_iter()
+                .map(|g| (g.name, g.members))
+                .collect()
+        };
+        let group = |name: &str, members: &[usize]| (name.to_string(), members.to_vec());
+        const D: &str = "1 sort bitvec 1\n2 input 1 d\n3 state 1 q\n4 next 1 3 2\n";
+        const N: &str = "1 sort bitvec 1\n2 input 1 d\n3 state 1 q\n4 not 1 2\n5 next 1 3 4\n";
+
+        // A design with no submodule: the top, under its own name.
+        assert_eq!(names_and_members(&[("top", D)]), vec![group("top", &[0])]);
+        // One instance of a type: the type's name, whatever the instance is called.
+        assert_eq!(
+            names_and_members(&[("child$top.u_c", D)]),
+            vec![group("child", &[0])]
+        );
+        // Two instances that elaborate to the same model: one model, the type's name. The header
+        // comment, which names the instance's module, is not part of the model.
+        assert_eq!(
+            names_and_members(&[("child$top.u_a", D), ("child$top.u_b", D)]),
+            vec![group("child", &[0, 1])]
+        );
+        // Two instances that differ: two models, each named after its instance's module.
+        assert_eq!(
+            names_and_members(&[("child$top.u_a", D), ("child$top.u_b", N)]),
+            vec![group("child$top.u_a", &[0]), group("child$top.u_b", &[1])]
+        );
+        // Three instances, two elaborations: the equal ones share a model, named after the first.
+        assert_eq!(
+            names_and_members(&[
+                ("child$top.u_a", D),
+                ("child$top.u_b", N),
+                ("child$top.u_c", D)
+            ]),
+            vec![
+                group("child$top.u_a", &[0, 2]),
+                group("child$top.u_b", &[1])
+            ]
+        );
+        // Two TYPES with the same text stay two models: a model belongs to its type.
+        assert_eq!(
+            names_and_members(&[("a$top.u_a", D), ("b$top.u_b", D)]),
+            vec![group("a", &[0]), group("b", &[1])]
+        );
+        // A type whose own name has a `$` is not read as the text before the first one
+        // (measured 2026-11-24, yosys 0.68+120: `child$v2$top.u_c`), so it is not put with
+        // another type that starts the same.
+        assert_eq!(
+            names_and_members(&[("child$v2$top.u_c", D), ("child$top.u_c", D)]),
+            vec![group("child$v2", &[0]), group("child", &[1])]
+        );
+        // With no top to read a path from, every module is its own type.
+        assert_eq!(
+            group_instance_models(&staged(&[("child$top.u_a", D), ("child$top.u_b", D)]), None)
+                .into_iter()
+                .map(|g| g.name)
+                .collect::<Vec<_>>(),
+            vec!["child$top.u_a", "child$top.u_b"]
+        );
+        // A split type beside a uniform one, an instance below another one: every instance is a
+        // member of exactly one group and no two groups share a name.
+        let mixed = [
+            ("child$top.u_a", D),
+            ("child$top.u_b", N),
+            ("leaf$top.u_a.u_l", D),
+            ("leaf$top.u_b.u_l", D),
+        ];
+        let groups = names_and_members(&mixed);
+        let mut members: Vec<usize> = groups.iter().flat_map(|(_, m)| m.clone()).collect();
+        members.sort_unstable();
+        assert_eq!(members, vec![0, 1, 2, 3], "{groups:?}");
+        let names: std::collections::BTreeSet<&str> =
+            groups.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names.len(), groups.len(), "{groups:?}");
+        assert!(names.contains("leaf"), "{groups:?}");
+    }
+
+    /// mununu#1248 — the per-instance pass starts from the read of the discovery pass, with the
+    /// design's top and the request's parameter overrides, and takes the instance's module as
+    /// its top with `hierarchy`. It does not read the sources again with a module as a top of
+    /// its own: that read elaborates the module at its defaults, and gave every module every
+    /// override of the request by its bare name.
+    #[test]
+    fn x1248_the_per_instance_script_starts_from_the_read_of_the_discovery_pass() {
+        let sources = [PathBuf::from("work.sv")];
+        let params = [("W".to_string(), "3".to_string())];
+        for top in [Some("top"), None] {
+            let read = keep_hierarchy_read(&sources, top, &params);
+            assert!(read.ends_with("--keep-hierarchy"), "{read}");
+            assert_eq!(read.matches("-G W=3").count(), 1, "{read}");
+            let discovery =
+                build_discovery_script(&sources, top, Path::new(STAGED_HIER_JSON), &params);
+            let emission = build_per_instance_script(
+                &sources,
+                top,
+                "child$top.u_c",
+                Path::new("instance-0.btor2"),
+                &params,
+            );
+            for script in [&discovery, &emission] {
+                assert!(
+                    script.starts_with(&format!("{read}; hierarchy ")),
+                    "{script}"
+                );
+                assert_eq!(script.matches("read_slang").count(), 1, "{script}");
+            }
+            assert!(
+                emission.contains("; hierarchy -check -top child$top.u_c; flatten; proc; "),
+                "{emission}"
+            );
+            assert!(!emission.contains("--top child"), "{emission}");
+        }
+    }
+
+    /// The module of an instance is named in the per-instance script unquoted: the names the
+    /// reader makes for instances, generate blocks and plain modules pass, and anything that
+    /// would end a command or split an argument is refused.
+    #[test]
+    fn x1248_an_instance_module_name_is_checked_before_it_reaches_the_script() {
+        for ok in [
+            "producer",
+            "_m$1",
+            "producer$producer_consumer_top.u_producer",
+            "leaf$top.gen[0].u_g",
+            "leaf$top.gen[-1].u_g",
+            "leaf$top.u_m0.u_l",
+        ] {
+            assert!(is_valid_instance_module_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "1m",
+            "$paramod$abc\\fifo",
+            "-top",
+            "leaf$top.\\odd name ",
+            "a b",
+            "a;b",
+            "a\"b",
+            "a#b",
+        ] {
+            assert!(!is_valid_instance_module_name(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -6839,9 +8789,12 @@ endmodule
             ..Default::default()
         };
 
-        let (outputs, connectivity, _directions) =
-            translate_sv_per_module_with_connectivity(&top, &opts, &yopts)
-                .expect("per-module + connectivity");
+        let ConnectedLift {
+            outputs,
+            connectivity,
+            ..
+        } = translate_sv_per_module_with_connectivity(&top, &opts, &yopts)
+            .expect("per-module + connectivity");
 
         // Per-module BTOR2 still produced (one AdapterOutput per type).
         let types: std::collections::BTreeSet<&str> =
@@ -6937,130 +8890,313 @@ endmodule
         assert!(vals.contains(&"F"), "valid=F in some state");
     }
 
-    // ----- R-Y1 (§Phase 8): setundef 3-way precedence ----------------
+    // ----- mununu#1216: an `x` constant is read as free at every step -----
 
+    /// Both script builders (the flattened lift and the per-module one) read an `x` constant
+    /// the same way: no `-zero`, no `-anyconst`, and the states the pass adds are named after
+    /// the ones already free were marked.
     #[test]
-    fn select_setundef_pass_defaults_to_zero() {
-        assert_eq!(select_setundef_pass(false, false), "setundef -zero");
-    }
-
-    #[test]
-    fn select_setundef_pass_anyconst_wins_over_zero() {
-        assert_eq!(select_setundef_pass(false, true), "setundef -anyconst");
-    }
-
-    #[test]
-    fn select_setundef_pass_anyseq_wins_over_anyconst() {
-        // Precedence: anyseq is strictly more permissive than anyconst.
-        // When both flags are set, anyseq must win so the caller gets
-        // the most-bug-bearing semantics (zero false-negatives at the
-        // cost of state-space).
-        assert_eq!(select_setundef_pass(true, true), "setundef -anyseq");
-    }
-
-    #[test]
-    fn select_setundef_pass_anyseq_wins_when_alone() {
-        assert_eq!(select_setundef_pass(true, false), "setundef -anyseq");
-    }
-
-    #[test]
-    fn yosys_options_default_has_setundef_anyconst_false() {
-        // R-Y1 strict additivity: the new field must default to false
-        // so existing fixtures' verdicts are unchanged.
-        let opts = YosysOptions::default();
-        assert!(!opts.setundef_anyconst);
-        assert!(!opts.setundef_anyseq);
-    }
-
-    #[test]
-    fn build_per_module_script_emits_anyconst_when_flagged() {
+    fn x1216_both_lift_scripts_read_an_x_constant_as_free_and_name_it() {
         use std::path::PathBuf;
-        let sources = vec![PathBuf::from("/tmp/foo.sv")];
-        let btor = PathBuf::from("/tmp/out.btor");
-        let no_overrides: InitPolicyOverrides = Vec::new();
-
-        let zero_script =
-            build_per_module_script(&sources, "top", &btor, false, false, &no_overrides, &[]);
-        assert!(zero_script.contains("setundef -zero"));
-        assert!(!zero_script.contains("setundef -anyconst"));
-        assert!(!zero_script.contains("setundef -anyseq"));
-
-        let anyconst_script =
-            build_per_module_script(&sources, "top", &btor, false, true, &no_overrides, &[]);
-        assert!(anyconst_script.contains("setundef -anyconst"));
-        assert!(!anyconst_script.contains("setundef -zero"));
-
-        let anyseq_script =
-            build_per_module_script(&sources, "top", &btor, true, false, &no_overrides, &[]);
-        assert!(anyseq_script.contains("setundef -anyseq"));
-        assert!(!anyseq_script.contains("setundef -anyconst"));
-
-        // Precedence: both flags set → anyseq wins
-        let both_script =
-            build_per_module_script(&sources, "top", &btor, true, true, &no_overrides, &[]);
-        assert!(both_script.contains("setundef -anyseq"));
-        assert!(!both_script.contains("setundef -anyconst"));
+        let per_module = build_per_instance_script(
+            &[PathBuf::from("foo.sv")],
+            None,
+            "top",
+            Path::new("out.btor"),
+            &[],
+        );
+        let flattened = build_script(
+            &["read_slang foo.sv".to_string()],
+            "",
+            Some("top"),
+            Path::new("out.btor"),
+            Path::new("hier.json"),
+            &[],
+        );
+        let shell = build_top_shell_script(
+            &[PathBuf::from("foo.sv")],
+            "top",
+            Path::new("out.btor"),
+            &[],
+        );
+        for script in [per_module, flattened, shell] {
+            assert!(!script.contains("setundef -zero"), "{script}");
+            assert!(!script.contains("setundef -anyconst"), "{script}");
+            let dead = script
+                .find(&format!("proc; {DEAD_MUX_BRANCHES}; "))
+                .unwrap_or_else(|| {
+                    panic!("the dead mux branches go right after `proc` (mununu#1303): {script}")
+                });
+            assert!(
+                !READ_X_AS_FREE.contains("opt_muxtree"),
+                "after `dffunmap` the pass leaves registers undriven (mununu#1303)"
+            );
+            // The bracket (mununu#1315) marks, frees and names the `x` constants of the cells it
+            // merges with the same three passes, so the x reading's own are the LAST ones.
+            let mark = script
+                .rfind("setattr -set mununu_free_before_x 1 t:$anyseq")
+                .unwrap_or_else(|| panic!("the cells already free are marked: {script}"));
+            let pass = script.rfind("setundef -anyseq").expect("the pass");
+            let name = script
+                .rfind(&format!("rename -enumerate -pattern {X_STATE_PREFIX}%"))
+                .unwrap_or_else(|| panic!("the added cells are named: {script}"));
+            let write = script.find("write_btor").expect("the backend");
+            let bracket_end = dead + "proc; ".len() + DEAD_MUX_BRANCHES.len();
+            assert!(
+                dead < bracket_end
+                    && bracket_end < mark
+                    && mark < pass
+                    && pass < name
+                    && name < write,
+                "{script}"
+            );
+            assert_eq!(
+                script.matches("setundef -anyseq").count(),
+                2,
+                "the bracket's early pass and the x reading's late one, no other: {script}"
+            );
+        }
     }
 
-    // ---- R-Y2 (§Phase 8 §8.1): per-signal init policy ----
+    // ----- mununu#1249: the top shell (yosys-free) -----------------------
 
+    /// The snapshot yosys 0.68+120 writes for the issue's design (measured 2026-12-09 in
+    /// `mununu-sva`), with one more instance, `u_d`, reading `a` directly, and a `$scopeinfo`
+    /// cell: the top's ports `clk`, `rst`, `go`; a `$logic_not`, an `$and` and the register `o`
+    /// (`$aldff`) of its own; `u_a` reading `go`, `u_b` tied to the constant `0`, `u_c` reading
+    /// `o`.
+    const X1249_TOP_SNAPSHOT: &str = r#"{"modules":{
+        "top":{"attributes":{"top":"00000000000000000000000000000001"},
+          "ports":{"clk":{"direction":"input","bits":[2]},"rst":{"direction":"input","bits":[3]},"go":{"direction":"input","bits":[4]}},
+          "cells":{
+            "$1":{"type":"$logic_not","port_directions":{"A":"input","Y":"output"},"connections":{"A":[3],"Y":[5]}},
+            "$2":{"type":"$and","port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[6],"B":[7],"Y":[8]}},
+            "$driver$o":{"type":"$aldff","port_directions":{"AD":"input","ALOAD":"input","CLK":"input","D":"input","Q":"output"},"connections":{"AD":["1"],"ALOAD":[3],"CLK":[2],"D":[8],"Q":[6]}},
+            "$scope":{"type":"$scopeinfo","connections":{}},
+            "u_a":{"type":"child$top.u_a","port_directions":{"clk":"input","d":"input","q":"output","rst":"input"},"connections":{"clk":[2],"d":[4],"q":[7],"rst":[3]}},
+            "u_b":{"type":"child$top.u_b","port_directions":{"clk":"input","d":"input","q":"output","rst":"input"},"connections":{"clk":[2],"d":["0"],"q":[9],"rst":[3]}},
+            "u_c":{"type":"child$top.u_c","port_directions":{"clk":"input","d":"input","rst":"input"},"connections":{"clk":[2],"d":[6],"rst":[3]}},
+            "u_d":{"type":"child$top.u_d","connections":{"clk":[2],"d":[7],"rst":[3]}}},
+          "netnames":{"a":{"bits":[7]},"b":{"bits":[9]},"clk":{"bits":[2]},"go":{"bits":[4]},"o":{"bits":[6]},"rst":{"bits":[3]}}},
+        "child$top.u_a":{"attributes":{},"ports":{"clk":{"direction":"input","bits":[2]},"rst":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]}},"cells":{}},
+        "child$top.u_b":{"attributes":{},"ports":{"clk":{"direction":"input","bits":[2]},"rst":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]}},"cells":{}},
+        "child$top.u_c":{"attributes":{},"ports":{"clk":{"direction":"input","bits":[2]},"rst":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]}},"cells":{}},
+        "child$top.u_d":{"attributes":{},"ports":{"clk":{"direction":"input","bits":[2]},"rst":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]}},"cells":{}}}}"#;
+
+    /// mununu#1249 — the seam between the top's netlist and the composition: each instance
+    /// input is read from a port of the top, from another instance, or from the top's own logic
+    /// (a cell's output, a register, a constant); the top's own cells are seen; a `$scopeinfo`
+    /// cell is not one of them; and a direction missing from the cell comes from the module.
     #[test]
-    fn emit_init_policy_setattrs_empty_returns_empty_string() {
-        let empty: InitPolicyOverrides = Vec::new();
-        assert!(emit_init_policy_setattrs(&empty).is_empty());
+    fn x1249_the_top_netlist_says_what_feeds_each_instance_input() {
+        let s = |x: &str| x.to_string();
+        let top = classify_top_connections(X1249_TOP_SNAPSHOT, Some("top"));
+        assert_eq!(
+            top.top_inputs,
+            vec![
+                (s("clk"), s("clk")),
+                (s("go"), s("go")),
+                (s("rst"), s("rst"))
+            ]
+        );
+        assert_eq!(
+            top.instance_outputs,
+            vec![(s("u_a"), s("q"), s("a")), (s("u_b"), s("q"), s("b"))],
+            "an output left unconnected (`u_c.q`) drives no net"
+        );
+        assert_eq!(
+            top.from_top_input,
+            vec![
+                (s("u_a"), s("clk"), s("clk")),
+                (s("u_a"), s("d"), s("go")),
+                (s("u_a"), s("rst"), s("rst")),
+                (s("u_b"), s("clk"), s("clk")),
+                (s("u_b"), s("rst"), s("rst")),
+                (s("u_c"), s("clk"), s("clk")),
+                (s("u_c"), s("rst"), s("rst")),
+                (s("u_d"), s("clk"), s("clk")),
+                (s("u_d"), s("rst"), s("rst")),
+            ]
+        );
+        assert_eq!(
+            top.from_instance_output,
+            vec![(s("u_d"), s("d"), s("a"))],
+            "the direction of `u_d.d` comes from its module, the cell has none"
+        );
+        // The constant (`u_b.d`) and the register of the top (`u_c.d`, the named net `o`) are
+        // both the top's own: named or not, the shell drives them.
+        assert_eq!(
+            top.driven_by_top,
+            vec![(s("u_b"), s("d")), (s("u_c"), s("d"))]
+        );
+        assert_eq!(top.driven_everted_ports(), vec!["u_b__d", "u_c__d"]);
+        assert!(top.top_has_cells && top.needs_shell());
+        // The instances are the cells whose type is a module of the snapshot: the top's own
+        // cells are not instances without a model.
+        let instances: Vec<String> = parse_instance_connections(X1249_TOP_SNAPSHOT, Some("top"))
+            .into_iter()
+            .map(|c| c.instance)
+            .collect();
+        assert_eq!(instances, ["u_a", "u_b", "u_c", "u_d"]);
+        // The auto-top is the marked module.
+        assert_eq!(classify_top_connections(X1249_TOP_SNAPSHOT, None), top);
+
+        // A top of instances and wires alone needs no shell; a `$scopeinfo` cell changes nothing.
+        let wires = r#"{"modules":{
+            "t":{"attributes":{"top":"1"},"ports":{"go":{"direction":"input","bits":[2]}},
+              "cells":{"$s":{"type":"$scopeinfo","connections":{}},
+                       "u_a":{"type":"c$t.u_a","connections":{"d":[2],"q":[3]}},
+                       "u_b":{"type":"c$t.u_b","connections":{"d":[3]}}},
+              "netnames":{"go":{"bits":[2]},"a":{"bits":[3]}}},
+            "c$t.u_a":{"attributes":{},"ports":{"d":{"direction":"input","bits":[2]},"q":{"direction":"output","bits":[3]}},"cells":{}},
+            "c$t.u_b":{"attributes":{},"ports":{"d":{"direction":"input","bits":[2]},"q":{"direction":"output","bits":[3]}},"cells":{}}}}"#;
+        let top = classify_top_connections(wires, None);
+        assert!(!top.top_has_cells && !top.needs_shell(), "{top:?}");
+        assert!(top.driven_by_top.is_empty(), "{top:?}");
+        assert_eq!(top.from_instance_output, vec![(s("u_b"), s("d"), s("a"))]);
+        // Not a netlist: nothing, like the connectivity reader.
+        assert_eq!(
+            classify_top_connections("{", None),
+            TopConnections::default()
+        );
+        assert_eq!(
+            classify_top_connections(r#"{"modules":{}}"#, Some("top")),
+            TopConnections::default()
+        );
     }
 
+    /// mununu#1249 — the shell's script: the read of the discovery pass, the top, `proc`, and
+    /// `expose -evert` with the composition's separator before the tail every lift shares.
     #[test]
-    fn emit_init_policy_setattrs_skips_inherit() {
-        use crate::adapter::systemverilog::annotation::InitPolicy;
-        let overrides: InitPolicyOverrides = vec![("ignored".to_string(), InitPolicy::Inherit)];
-        // Inherit yields no attribute → emitted string is empty.
-        assert!(emit_init_policy_setattrs(&overrides).is_empty());
-    }
-
-    #[test]
-    fn emit_init_policy_setattrs_anyconst_per_signal() {
-        use crate::adapter::systemverilog::annotation::InitPolicy;
-        let overrides: InitPolicyOverrides = vec![
-            ("boot_fsm_ns".to_string(), InitPolicy::Anyconst),
-            ("other_reg".to_string(), InitPolicy::Zero),
-        ];
-        let cmds = emit_init_policy_setattrs(&overrides);
-        assert!(cmds.contains("setattr -set anyconst 1 w:boot_fsm_ns"));
-        assert!(cmds.contains("setattr -set init 0 w:other_reg"));
-        // Trailing semicolon-space so caller can concatenate.
-        assert!(cmds.ends_with("; "));
-    }
-
-    #[test]
-    fn build_per_module_script_includes_per_signal_setattrs() {
-        use crate::adapter::systemverilog::annotation::InitPolicy;
+    fn x1249_the_shell_script_everts_the_instances_of_the_top() {
         use std::path::PathBuf;
-        let sources = vec![PathBuf::from("/tmp/foo.sv")];
-        let btor = PathBuf::from("/tmp/out.btor");
-        let overrides: InitPolicyOverrides =
-            vec![("boot_fsm_ns".to_string(), InitPolicy::Anyconst)];
-        // Global policy stays default (-zero); per-signal anyconst
-        // applies only to boot_fsm_ns.
-        let script = build_per_module_script(&sources, "top", &btor, false, false, &overrides, &[]);
+        let sources = [PathBuf::from("work.sv")];
+        let params = [("W".to_string(), "4".to_string())];
+        let script =
+            build_top_shell_script(&sources, "top", Path::new("instance-shell.btor2"), &params);
+        let read = keep_hierarchy_read(&sources, Some("top"), &params);
         assert!(
-            script.contains("setattr -set anyconst 1 w:boot_fsm_ns"),
-            "per-signal setattr missing from script: {script}"
+            script.starts_with(&format!("{read}; hierarchy -check -top top; proc; ")),
+            "{script}"
+        );
+        let at = |needle: &str| {
+            script
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is in the script: {script}"))
+        };
+        assert!(
+            at("proc; ") < at(&format!("expose -evert -sep {SHELL_PORT_SEPARATOR} top; "))
+                && at("expose -evert") < at("async2sync; ")
+                && at("dffunmap; ") < at(READ_X_AS_FREE)
+                && at(READ_X_AS_FREE) < at("write_btor instance-shell.btor2"),
+            "{script}"
+        );
+        // mununu#1191 — the clock snapshots are of the shell as lifted: after the eversion,
+        // before the passes that write the model.
+        assert!(
+            at("expose -evert") < at("write_json instance-shell.hier.json; ")
+                && at("write_json instance-shell.hier.json; ")
+                    < at(&clock_snapshot_passes(Path::new(
+                        "instance-shell.clocks.json"
+                    )))
+                && at("instance-shell.clocks.json") < at("async2sync; "),
+            "{script}"
         );
         assert!(
-            script.contains("setundef -zero"),
-            "global -zero policy should still apply: {script}"
+            script.ends_with("write_btor instance-shell.btor2"),
+            "{script}"
         );
-        // Per-signal setattr comes between hierarchy and proc.
-        let hier_pos = script.find("hierarchy").expect("hierarchy command present");
-        let setattr_pos = script
-            .find("setattr -set anyconst")
-            .expect("setattr present");
-        let proc_pos = script.find("; proc;").expect("proc command present");
+        assert_eq!(everted_port_name("u_b", "d"), "u_b__d");
+    }
+
+    /// mununu#1249 — a `constraint` line is found by its keyword in the second column; a symbol
+    /// or a comment that says the word is not one.
+    #[test]
+    fn x1249_a_constraint_line_of_a_btor2_text_is_recognised() {
+        assert!(btor2_has_constraint(
+            "1 sort bitvec 1\n2 input 1 d\n3 constraint 2\n"
+        ));
+        assert!(!btor2_has_constraint(
+            "1 sort bitvec 1\n2 input 1 constraint\n; constraint none\n3 bad 2\n"
+        ));
+        assert!(!btor2_has_constraint(""));
+    }
+
+    /// mununu#1249 — a top whose own logic feeds more instance inputs than one component is
+    /// split over is refused before yosys runs (the yosys given here does not exist), naming the
+    /// inputs, the cap and the flattened lift; a top with nothing of its own lifts no shell.
+    #[test]
+    fn x1249_a_top_that_feeds_more_inputs_than_the_cap_is_refused_before_yosys_runs() {
+        use super::super::btor2::bit_blast::COMB_SPLIT_CAP;
+        use std::path::PathBuf;
+        let no_yosys = Path::new("/nonexistent/yosys");
+        let staging = std::env::temp_dir();
+        let sources = [PathBuf::from("work.sv")];
+        let directions = PortDirectionsPerModule::new();
+        let yopts = YosysOptions::default();
+        let lift = |connections: &TopConnections| {
+            lift_top_shell(
+                no_yosys,
+                None,
+                &staging,
+                &sources,
+                Some("top"),
+                &yopts,
+                &AdapterOptions::default(),
+                &directions,
+                connections,
+                &mut Vec::new(),
+            )
+        };
+        let mut many = TopConnections::default();
+        for i in 0..=COMB_SPLIT_CAP {
+            many.driven_by_top.push((format!("u_{i}"), "d".to_string()));
+        }
+        let err = lift(&many).expect_err("refused");
+        assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
+        for part in [
+            &format!("feeds {} instance inputs", COMB_SPLIT_CAP + 1),
+            "u_0.d",
+            &format!("u_{COMB_SPLIT_CAP}.d"),
+            &format!("at most {COMB_SPLIT_CAP}"),
+            "a limit of the technique",
+            "`multi_module = false`",
+        ] {
+            assert!(err.message.contains(part), "`{part}` in: {}", err.message);
+        }
+        // At the cap, yosys would run: the refusal is not what stops it.
+        many.driven_by_top.pop();
+        let err = lift(&many).expect_err("the yosys given does not exist");
         assert!(
-            hier_pos < setattr_pos && setattr_pos < proc_pos,
-            "setattr must appear between hierarchy and proc; ordering = hier@{hier_pos} setattr@{setattr_pos} proc@{proc_pos}"
+            !err.message.contains("a limit of the technique"),
+            "{}",
+            err.message
         );
+        // Nothing of its own: no shell, no yosys.
+        assert!(
+            lift(&TopConnections::default())
+                .expect("no shell")
+                .is_none()
+        );
+        // Logic of its own and no top to lift it from: a mununu defect, not a run.
+        let cells = TopConnections {
+            top_has_cells: true,
+            ..TopConnections::default()
+        };
+        let err = lift_top_shell(
+            no_yosys,
+            None,
+            &staging,
+            &sources,
+            None,
+            &yopts,
+            &AdapterOptions::default(),
+            &directions,
+            &cells,
+            &mut Vec::new(),
+        )
+        .expect_err("refused");
+        assert!(err.message.contains("a mununu defect"), "{}", err.message);
     }
 
     // ----- Lift-input validation (yosys-free) --------------------------
@@ -7129,16 +9265,6 @@ endmodule
                 "additional source name",
             ),
             (
-                "init-policy override name with a command",
-                &|o| {
-                    o.init_policy_overrides = vec![(
-                        "q; shell id".into(),
-                        crate::adapter::systemverilog::annotation::InitPolicy::Zero,
-                    )]
-                },
-                "init-policy override's signal name",
-            ),
-            (
                 "an empty include directory",
                 &|o| o.extra_include_dirs = vec![PathBuf::new()],
                 "include directory",
@@ -7176,16 +9302,9 @@ endmodule
                 o.additional_sources =
                     vec![("rtl/sub-mod_v2.sv".into(), "module s; endmodule\n".into())]
             }),
-            (
-                "a hierarchical override name and a plain include dir",
-                &|o| {
-                    o.init_policy_overrides = vec![(
-                        "core.q_reg[3:0]".into(),
-                        crate::adapter::systemverilog::annotation::InitPolicy::Zero,
-                    )];
-                    o.extra_include_dirs = vec![PathBuf::from("rtl/include")];
-                },
-            ),
+            ("a plain include dir", &|o| {
+                o.extra_include_dirs = vec![PathBuf::from("rtl/include")]
+            }),
         ];
         for (what, mutate) in plain {
             if let Err(e) = plan(*mutate) {
@@ -7252,11 +9371,11 @@ endmodule
             "{unknown}"
         );
         let missing = read_slang_hint("ERROR: No such command: read_slang");
-        assert!(missing.contains("yosys ≥ 0.67"), "{missing}");
+        assert!(missing.contains("yosys ≥ 0.71"), "{missing}");
         let both =
             read_slang_hint("No such command: read_slang\nx.sv:1:1: error: unknown module 'y'");
         assert!(
-            both.contains("yosys ≥ 0.67") && both.contains("(* blackbox *)"),
+            both.contains("yosys ≥ 0.71") && both.contains("(* blackbox *)"),
             "{both}"
         );
     }
@@ -7590,12 +9709,16 @@ endmodule
         assert_eq!(plan.staged[0].0, dir.join("work.sv"));
     }
 
-    /// mununu#1138 — the per-module output directory reaches `write_btor` absolute whatever the
-    /// caller gave (yosys runs inside the staging directory): a relative directory resolves
-    /// against mununu's working directory, the CLI's empty default is that directory, an
-    /// absolute one is kept, and a `"` is refused by name.
+    /// mununu#1138 — the per-module output directory is absolute whatever the caller gave: a
+    /// relative directory resolves against mununu's working directory, the CLI's empty default
+    /// is that directory, an absolute one is kept. mununu#1191 — no script names it any more
+    /// (the script's outputs are the module's three files, relative to the staging directory
+    /// yosys runs in), so a `"` in it is carried, not refused.
+    /// is that directory, an absolute one is kept. mununu#1248 — the per-instance script names
+    /// only a file inside the staging directory yosys runs in, so a directory with a space or a
+    /// `"` is taken as it is.
     #[test]
-    fn x1138_a_relative_per_module_output_directory_is_made_absolute_for_the_script() {
+    fn x1138_a_relative_per_module_output_directory_is_made_absolute() {
         let cwd = std::env::current_dir().expect("cwd");
         assert_eq!(
             per_module_output_dir(Path::new("build/sub")).expect("relative"),
@@ -7604,31 +9727,551 @@ endmodule
         assert_eq!(per_module_output_dir(Path::new("")).expect("empty"), cwd);
         let abs = cwd.join("out dir");
         assert_eq!(per_module_output_dir(&abs).expect("absolute"), abs);
-        let script = build_per_module_script(
+        assert_eq!(
+            per_module_output_dir(Path::new("a\"b")).expect("a quote"),
+            cwd.join("a\"b")
+        );
+        // mununu#1191 — the script names its outputs relative to the staging directory yosys
+        // runs in (the staged file and its two snapshots); the output directory is written to
+        // afterwards, by mununu.
+        let script = build_per_instance_script(
             &[PathBuf::from("work.sv")],
-            "m",
-            &per_module_output_dir(Path::new("build"))
-                .expect("relative")
-                .join("m.btor2"),
-            false,
-            false,
-            &Default::default(),
+            Some("t"),
+            "m$t.u_m",
+            Path::new(&staged_instance_file(0, "btor2")),
             &[],
         );
+        for needle in [
+            "write_json instance-0.hier.json; ",
+            "write_json instance-0.clocks.json; ",
+        ] {
+            assert!(script.contains(needle), "{needle} not in {script}");
+        }
         assert!(
-            script.contains(&format!(
-                "write_btor {}",
-                cwd.join("build").join("m.btor2").display()
-            )),
+            script.ends_with("; write_btor instance-0.btor2"),
             "{script}"
         );
-        let err = per_module_output_dir(Path::new("a\"b")).expect_err("a quote");
+    }
+
+    /// mununu#1191 — the flattened lift's script is the clock-scan script and a tail, and it is
+    /// the text it was before the split (the lift cache keys on it). The scan script alone —
+    /// what the per-module lift runs on the design it composes — writes both snapshots and no
+    /// model; the per-module script takes the same clock snapshot, under the module's names.
+    #[test]
+    fn x1191_every_lift_script_takes_the_clock_snapshot_the_flattened_lift_takes() {
+        let read = [read_slang_cmd(
+            &[PathBuf::from("work.sv")],
+            Some("m"),
+            &[],
+            &[],
+        )];
+        let flattened = build_script(
+            &read,
+            "",
+            Some("m"),
+            Path::new("design.btor"),
+            Path::new("hier.json"),
+            &[],
+        );
+        assert_eq!(
+            flattened,
+            format!(
+                "read_slang --ignore-assertions --ignore-timing --empty-blackboxes --top m -I. \
+                 work.sv; hierarchy -top m; proc; {DEAD_MUX_BRANCHES}; write_json hier.json; delete \
+                 =A:{MISSING_MODULE_ATTR}; cutpoint -blackbox; memory_collect; flatten; design \
+                 -save mununu_pre_clocks; {KEEP_NAMED_NETS}; opt_clean; write_json clocks.json; \
+                 design -load mununu_pre_clocks; async2sync; chformal -lower; dffunmap; \
+                 {READ_X_AS_FREE}; tee -q -o design.mems.txt dump A:top t:$mem_v2 %i; write_btor design.btor"
+            )
+        );
+        let scan = build_clock_scan_script(
+            &read,
+            "",
+            Some("m"),
+            Path::new("hier.json"),
+            Path::new("clocks.json"),
+            &[],
+        );
+        let snapshot = clock_snapshot_passes(Path::new("clocks.json"));
+        assert!(scan.ends_with(&snapshot), "{scan}");
+        assert!(!scan.contains("write_btor"), "the scan writes no model");
+        let tail = flattened
+            .strip_prefix(scan.as_str())
+            .expect("the flattened script starts with the scan script");
+        assert_eq!(
+            tail,
+            format!(
+                "; async2sync; chformal -lower; dffunmap; {READ_X_AS_FREE}; tee -q -o design.mems.txt dump A:top t:$mem_v2 %i; write_btor design.btor"
+            )
+        );
+
+        let per_module = build_per_instance_script(
+            &[PathBuf::from("work.sv")],
+            Some("m"),
+            "m",
+            Path::new("instance-0.btor2"),
+            &[],
+        );
+        let at = |needle: &str| {
+            per_module
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` not in {per_module}"))
+        };
+        let module_snapshot = clock_snapshot_passes(Path::new("instance-0.clocks.json"));
+        // mununu#1248 — the per-instance script flattens first (the instances below it), so its
+        // hierarchy snapshot follows `flatten`; the clock snapshot follows the memory pass, as
+        // in the flattened script, and both come before the passes that rewrite the storage.
+        assert!(at("; flatten; ") < at("write_json instance-0.hier.json; "));
+        assert!(at("write_json instance-0.hier.json; ") < at(&module_snapshot));
         assert!(
-            err.message.contains("per-module output directory"),
+            per_module.ends_with(&format!(
+                "{module_snapshot}{}",
+                tail.replace("design.btor", "instance-0.btor2")
+                    .replace("design.mems.txt", "instance-0.mems.txt")
+            )),
+            "{per_module}"
+        );
+    }
+
+    /// mununu#1191 — one module of the per-module lift, over every shape the flattened lift
+    /// refuses of a top. Returned as a design of its own, the module is refused for each of
+    /// them, in the flattened lift's words with the module named. Composed into a design whose
+    /// clocks were scanned, two clock INPUTS pass (the design decides whether they are two
+    /// clocks) and every other root is refused the same way, with what to do on that surface.
+    #[test]
+    fn x1191_a_module_of_the_per_module_lift_is_refused_as_the_flattened_lift_refuses_a_top() {
+        let yopts = YosysOptions::default();
+        let shapes = every_refused_clock_shape();
+        assert_eq!(shapes.len(), 8, "two input clocks and seven refused roots");
+        for (shape, domains) in &shapes {
+            let flattened = refuse_merged_clock_domains(domains, &yopts, MergeOptIn::NotOffered)
+                .expect_err("a refused shape");
+            let rest = flattened
+                .message
+                .strip_prefix("adapter/yosys: ")
+                .expect("the adapter's prefix");
+            let only_inputs = domains.iter().all(|d| d.root == ClockRoot::Input);
+            for usage in [PerModuleUse::Standalone, PerModuleUse::Composed] {
+                let verdict = refuse_module_clocks("m", "top.u_m", domains, &yopts, usage);
+                if usage == PerModuleUse::Composed && only_inputs {
+                    verdict.unwrap_or_else(|e| {
+                        panic!(
+                            "{shape}: two clock inputs of a composed module: {}",
+                            e.message
+                        )
+                    });
+                    continue;
+                }
+                let err = verdict
+                    .err()
+                    .unwrap_or_else(|| panic!("{shape} / {usage:?}: lifted"));
+                assert_eq!(err.kind, flattened.kind, "{shape} / {usage:?}");
+                assert_eq!(
+                    err.message,
+                    module_clock_refusal("m", "top.u_m", usage, &flattened.message),
+                    "{shape} / {usage:?}"
+                );
+                // The module's name, then the flattened lift's words, whole; a surface with
+                // no merge opt-in is told so once.
+                let (named, words) = (err.message.find("`m`"), err.message.find(rest));
+                assert!(
+                    matches!((named, words), (Some(n), Some(w)) if n < w),
+                    "{shape} / {usage:?}: {}",
+                    err.message
+                );
+                assert_eq!(
+                    err.message.matches(MERGE_NOT_OFFERED_HERE).count(),
+                    1,
+                    "{shape} / {usage:?}: {}",
+                    err.message
+                );
+                assert_eq!(
+                    err.message.ends_with(COMPOSED_MODULE_REMEDY),
+                    usage == PerModuleUse::Composed,
+                    "{shape} / {usage:?}: {}",
+                    err.message
+                );
+            }
+        }
+        // What lifts in both uses: one input clock, and a module with no storage cell.
+        let one_input = vec![ClockDomain {
+            net: "clk".into(),
+            posedge: true,
+            cells: 1,
+            root: ClockRoot::Input,
+            through: Vec::new(),
+            passes: Vec::new(),
+        }];
+        for usage in [PerModuleUse::Standalone, PerModuleUse::Composed] {
+            for domains in [&one_input[..], &[][..]] {
+                refuse_module_clocks("m", "top.u_m", domains, &yopts, usage)
+                    .unwrap_or_else(|e| panic!("{usage:?}: {}", e.message));
+            }
+        }
+        // A clock input beside a clock that is not one: the composed relaxation asks that
+        // EVERY root is an input.
+        let mut mixed = one_input.clone();
+        mixed.push(ClockDomain {
+            net: "gclk".into(),
+            posedge: true,
+            cells: 1,
+            root: ClockRoot::Derived("$and".into()),
+            through: Vec::new(),
+            passes: Vec::new(),
+        });
+        assert!(
+            refuse_module_clocks("m", "top.u_m", &mixed, &yopts, PerModuleUse::Composed).is_err()
+        );
+    }
+
+    /// mununu#1191 — the one reader of a lift's two snapshots, as each module of the
+    /// per-module lift and its design scan now call it: a pair of netlists is the domains, and
+    /// a missing or damaged file of either is a lift error naming THAT file.
+    #[test]
+    fn x1191_the_snapshot_reader_names_whichever_of_the_two_files_is_damaged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (hier, clocks) = staged_snapshot_names(&dir.path().join("instance-0.btor2"));
+        assert_ne!(hier, clocks);
+        for (netlist, domains) in [(ONE_CLOCK_NETLIST, 1), (COMBINATIONAL_NETLIST, 0)] {
+            std::fs::write(&hier, netlist).expect("write");
+            std::fs::write(&clocks, netlist).expect("write");
+            let (hier_text, flat_text, found) =
+                scan_lifted_clocks(&hier, &clocks).unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!((hier_text.as_str(), flat_text.as_str()), (netlist, netlist));
+            assert_eq!(found.len(), domains);
+        }
+        let names = |path: &Path| path.file_name().and_then(|n| n.to_str()).map(String::from);
+        let (hier_name, clocks_name) = (
+            names(&hier).expect("a name"),
+            names(&clocks).expect("a name"),
+        );
+        for (case, text, _) in damaged_snapshots() {
+            for (damaged, sound, damaged_name, sound_name) in [
+                (&hier, &clocks, &hier_name, &clocks_name),
+                (&clocks, &hier, &clocks_name, &hier_name),
+            ] {
+                std::fs::write(damaged, &text).expect("write");
+                std::fs::write(sound, ONE_CLOCK_NETLIST).expect("write");
+                let err = scan_lifted_clocks(&hier, &clocks)
+                    .expect_err(&format!("{case}: {damaged_name} is not a netlist"));
+                assert_eq!(err.kind, AdapterErrorKind::ParseError, "{case}");
+                assert!(
+                    err.message.contains(damaged_name.as_str())
+                        && !err.message.contains(sound_name.as_str()),
+                    "{case}: {}",
+                    err.message
+                );
+            }
+        }
+        std::fs::write(&hier, ONE_CLOCK_NETLIST).expect("write");
+        std::fs::remove_file(&clocks).expect("remove");
+        let err = scan_lifted_clocks(&hier, &clocks).expect_err("a missing clock snapshot");
+        assert!(
+            err.message.contains(clocks_name.as_str()),
             "{}",
             err.message
         );
-        assert!(err.message.contains("--output-dir"), "{}", err.message);
+    }
+
+    /// mununu#1191 — the per-module lift through the real tools, beside the flattened lift of
+    /// the same sources (the entry that returns a model alone, so both word the refusal for a
+    /// surface with no merge opt-in). Every shape the flattened lift refuses of a top is
+    /// refused of a module lifted as a design of its own, in the flattened lift's words with
+    /// the module named, and of the design the modules are composed into, word for word. A
+    /// module whose two clock ports the design ties to one clock is refused on its own and
+    /// accepted composed. A module the design instantiates ungated, and whose default
+    /// parameters gate its clock, is lifted as instantiated and passes both scans (mununu#1248;
+    /// before it, lifted at its defaults, it was refused in both uses). No model reaches the
+    /// caller's directory unless every module lifted and passed
+    /// its clock scan; a module mununu's own BTOR2 reader then cannot take fails the lift and
+    /// leaves the models, the one that reader refused among them.
+    ///
+    /// Before, every lift below but the last returned models: the per-module script took no
+    /// clock snapshot.
+    #[test]
+    #[ignore = "requires yosys (mununu-sva image)"]
+    fn e2e_x1191_the_per_module_lift_refuses_what_the_flattened_lift_refuses() {
+        const WRAPPER: &str = "\
+module top(input logic clk, input logic en, input logic d, output logic o);
+  child u_c(.clk(clk), .en(en), .d(d), .q(o));
+endmodule
+";
+        let child = |body: &str| {
+            format!(
+                "module child(input logic clk, input logic en, input logic d, output logic q);\n\
+                 {body}endmodule\n{WRAPPER}"
+            )
+        };
+        let opts = AdapterOptions::default();
+        let top_is = |top: &str| YosysOptions {
+            top: Some(top.into()),
+            ..Default::default()
+        };
+        let flattened = |case: &str, src: &str, top: &str| {
+            sv_to_btor2(src, &top_is(top))
+                .err()
+                .unwrap_or_else(|| panic!("{case}: the flattened lift takes `{top}` as a top"))
+        };
+        let design_domains = |case: &str, src: &str, yopts: &YosysOptions| {
+            sv_to_btor2_with_blackboxes(src, yopts)
+                .unwrap_or_else(|e| panic!("{case}: {}", e.message))
+                .clock_domains
+        };
+        let standalone = |src: &str| translate_sv_per_module(src, &opts, &top_is("top"));
+        let composed = |src: &str| {
+            translate_sv_per_module_with_connectivity(src, &opts, &top_is("top"))
+                .map(|lift| lift.outputs)
+        };
+        let refused = |case: &str, lifted: Result<Vec<PerModuleOutput>, AdapterError>| {
+            lifted.err().unwrap_or_else(|| panic!("{case}: lifted"))
+        };
+        let modules = |case: &str, lifted: Result<Vec<PerModuleOutput>, AdapterError>| {
+            lifted
+                .unwrap_or_else(|e| panic!("{case}: {}", e.message))
+                .into_iter()
+                .map(|o| o.module_name)
+                .collect::<Vec<_>>()
+        };
+
+        // (shape, the child's body, what the clock scan finds in the child taken as a top)
+        type Found = fn(&[ClockDomain]) -> bool;
+        let shapes: [(&str, &str, Found); 4] = [
+            (
+                "two clocks",
+                "  logic a;\n  always_ff @(posedge clk) a <= d;\n  \
+                 always_ff @(posedge en) q <= a;\n",
+                |found| found.len() == 2 && found.iter().all(|d| d.root == ClockRoot::Input),
+            ),
+            (
+                "a gated clock",
+                "  logic gclk;\n  assign gclk = clk & en;\n  \
+                 always_ff @(posedge gclk) q <= d;\n",
+                |found| {
+                    found
+                        .iter()
+                        .any(|d| matches!(d.root, ClockRoot::Derived(_)))
+                },
+            ),
+            (
+                "a divided clock",
+                "  logic div;\n  always_ff @(posedge clk) div <= div ^ en;\n  \
+                 always_ff @(posedge div) q <= d;\n",
+                |found| {
+                    found
+                        .iter()
+                        .any(|d| matches!(d.root, ClockRoot::Derived(_)))
+                },
+            ),
+            (
+                "a constant clock",
+                "  logic a;\n  wire pclk = 1'b0;\n  always_ff @(posedge clk) a <= d ^ en;\n  \
+                 always_ff @(posedge pclk) q <= a;\n",
+                |found| {
+                    found
+                        .iter()
+                        .any(|d| matches!(d.root, ClockRoot::Constant { .. }))
+                },
+            ),
+        ];
+        for (shape, body, found) in shapes {
+            let src = child(body);
+            let domains = design_domains(
+                shape,
+                &src,
+                &YosysOptions {
+                    merge_clock_domains: true,
+                    ..top_is("child")
+                },
+            );
+            assert!(
+                found(&domains),
+                "{shape}: {}",
+                describe_clock_domains(&domains)
+            );
+            let of_child = flattened(shape, &src, "child");
+            let alone = refused(shape, standalone(&src));
+            assert_eq!(alone.kind, of_child.kind, "{shape}");
+            assert_eq!(
+                alone.message,
+                module_clock_refusal(
+                    "child",
+                    "top.u_c",
+                    PerModuleUse::Standalone,
+                    &of_child.message
+                ),
+                "{shape}"
+            );
+            // The wrapper passes the child's ports through, so the design has the child's
+            // clocks: it is refused before any module is lifted, as the flattened lift does.
+            let of_design = flattened(shape, &src, "top");
+            let design = refused(shape, composed(&src));
+            assert_eq!(design.kind, of_design.kind, "{shape}");
+            assert_eq!(design.message, of_design.message, "{shape}");
+        }
+
+        // Two clock ports on the module, one clock in the design.
+        const TIED_PORTS: &str = "\
+module pair(input logic clk_a, input logic clk_b, input logic d, output logic q);
+  logic a;
+  always_ff @(posedge clk_a) a <= d;
+  always_ff @(posedge clk_b) q <= a;
+endmodule
+module top(input logic clk, input logic d, output logic o);
+  pair u_p(.clk_a(clk), .clk_b(clk), .d(d), .q(o));
+endmodule
+";
+        let domains = design_domains("tied ports", TIED_PORTS, &top_is("top"));
+        assert_eq!(domains.len(), 1, "{}", describe_clock_domains(&domains));
+        let of_pair = flattened("tied ports", TIED_PORTS, "pair");
+        assert_eq!(
+            refused("tied ports, alone", standalone(TIED_PORTS)).message,
+            module_clock_refusal(
+                "pair",
+                "top.u_p",
+                PerModuleUse::Standalone,
+                &of_pair.message
+            )
+        );
+        assert_eq!(
+            modules("tied ports, composed", composed(TIED_PORTS)),
+            ["pair"]
+        );
+
+        // The design instantiates the stage ungated; the stage's default parameter gates it.
+        const GATED_BY_DEFAULT: &str = "\
+module stage #(parameter int GATE = 1)
+              (input logic clk, input logic en, input logic d, output logic q);
+  logic gclk;
+  if (GATE) begin : g
+    assign gclk = clk & en;
+  end else begin : g
+    assign gclk = clk;
+  end
+  always_ff @(posedge gclk) q <= d;
+endmodule
+module top(input logic clk, input logic en, input logic d, output logic o);
+  stage #(.GATE(0)) u_s(.clk(clk), .en(en), .d(d), .q(o));
+endmodule
+";
+        let domains = design_domains("gated by default", GATED_BY_DEFAULT, &top_is("top"));
+        assert!(
+            domains.len() == 1 && domains[0].root == ClockRoot::Input,
+            "{}",
+            describe_clock_domains(&domains)
+        );
+        // mununu#1248 — the instance is lifted as the design elaborates it (GATE = 0), so it has
+        // the one clean clock the design has and passes both scans; the type lifted as a top of
+        // its own (GATE = 1) is still refused by the flattened lift, which is not what the
+        // per-module lift reads any more.
+        let _refused_as_a_top = flattened("gated by default", GATED_BY_DEFAULT, "stage");
+        assert_eq!(
+            modules("gated by default, alone", standalone(GATED_BY_DEFAULT)),
+            ["stage"]
+        );
+        assert_eq!(
+            modules("gated by default, composed", composed(GATED_BY_DEFAULT)),
+            ["stage"]
+        );
+
+        // The first module passes and the second is refused: nothing is left in the directory
+        // the caller asked the models to be kept in. Composed, both pass and both are kept.
+        const ONE_REFUSED: &str = "\
+module a_ok(input logic clk, input logic d, output logic q);
+  always_ff @(posedge clk) q <= d;
+endmodule
+module z_two(input logic clk_a, input logic clk_b, input logic d, output logic q);
+  logic a;
+  always_ff @(posedge clk_a) a <= d;
+  always_ff @(posedge clk_b) q <= a;
+endmodule
+module top(input logic clk, input logic d, output logic o);
+  logic m;
+  a_ok u_a(.clk(clk), .d(d), .q(m));
+  z_two u_z(.clk_a(clk), .clk_b(clk), .d(m), .q(o));
+endmodule
+";
+        let out = tempfile::tempdir().expect("tempdir");
+        let kept = || {
+            let mut names: Vec<String> = std::fs::read_dir(out.path())
+                .expect("read_dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let keep = YosysOptions {
+            per_module_output_dir: Some(out.path().to_path_buf()),
+            ..top_is("top")
+        };
+        let of_two = flattened("one refused", ONE_REFUSED, "z_two");
+        assert_eq!(
+            refused(
+                "one refused",
+                translate_sv_per_module(ONE_REFUSED, &opts, &keep)
+            )
+            .message,
+            module_clock_refusal(
+                "z_two",
+                "top.u_z",
+                PerModuleUse::Standalone,
+                &of_two.message
+            )
+        );
+        assert_eq!(kept(), Vec::<String>::new(), "a refused lift kept files");
+        let ConnectedLift { outputs, .. } =
+            translate_sv_per_module_with_connectivity(ONE_REFUSED, &opts, &keep)
+                .unwrap_or_else(|e| panic!("one clock in the design: {}", e.message));
+        for o in &outputs {
+            let path = o
+                .btor2_path
+                .as_deref()
+                .unwrap_or_else(|| panic!("`{}` was kept and is not named", o.module_name));
+            assert_eq!(path, out.path().join(format!("{}.btor2", o.module_name)));
+            let model = std::fs::read_to_string(path).expect("the kept model");
+            assert!(model.contains(" sort "), "`{}`: {model}", o.module_name);
+        }
+        // Each kept model has the yosys log that produced it beside it (mununu#1248).
+        assert_eq!(
+            kept(),
+            [
+                "a_ok.btor2",
+                "a_ok.yosys.log",
+                "z_two.btor2",
+                "z_two.yosys.log"
+            ]
+        );
+
+        // Every module lifts and passes its clock scan, and mununu's own reader cannot take one
+        // of them (more input combinations per step than it enumerates): the lift fails, and
+        // the models the caller asked for are there — the kept file is the one the reader
+        // refuses when it is read directly.
+        const READER_REFUSES: &str = "\
+module wide(input logic clk, input logic [11:0] d, output logic q);
+  always_ff @(posedge clk) q <= ^d;
+endmodule
+module top(input logic clk, input logic [11:0] d, output logic o);
+  wide u_w(.clk(clk), .d(d), .q(o));
+endmodule
+";
+        let out = tempfile::tempdir().expect("tempdir");
+        let keep = YosysOptions {
+            per_module_output_dir: Some(out.path().to_path_buf()),
+            ..top_is("top")
+        };
+        let err = refused(
+            "the reader refuses",
+            translate_sv_per_module(READER_REFUSES, &opts, &keep),
+        );
+        let model = std::fs::read_to_string(out.path().join("wide.btor2"))
+            .expect("the model is kept although the reader refused it");
+        let Err(direct) = crate::adapter::btor2::Btor2Adapter::translate(&model, &opts) else {
+            panic!("the reader refuses the kept model read directly");
+        };
+        assert_eq!(
+            err.kind, direct.kind,
+            "{} / {}",
+            err.message, direct.message
+        );
     }
 
     /// mununu#1138 — a caller include directory with a space in its path is staged as a link
@@ -7767,13 +10410,11 @@ endmodule
             "\"/out dir/m.btor2\""
         );
         assert_eq!(yosys_path_arg(Path::new("m.btor2")), "m.btor2");
-        let script = build_per_module_script(
+        let script = build_per_instance_script(
             &[PathBuf::from("work.sv")],
+            None,
             "m",
             Path::new("/out dir/m.btor2"),
-            false,
-            false,
-            &Default::default(),
             &[],
         );
         assert!(
@@ -7879,6 +10520,2363 @@ endmodule
             lifted.as_ref().is_ok_and(|b| !b.is_empty()),
             "the slang front-end should lift the while loop, got {lifted:?}"
         );
+    }
+
+    /// mununu#1303 — a 16-bit register written in part beside one written in full: the x
+    /// reading adds one cell for the unwritten bits, and the dead-branch pass run after
+    /// `dffunmap` left both registers undriven.
+    const X1303_PARTSEL: &str = "module partsel (input logic clk, input logic rst_n, input logic [3:0] val);\n\
+        logic [15:0] a_q;\n  logic [15:0] b_q;\n\
+        always_ff @(posedge clk or negedge rst_n) begin\n\
+          if (!rst_n) begin a_q <= '0; b_q <= '0; end\n\
+          else begin a_q[11:8] <= val; b_q <= {12'b0, val}; end\n\
+        end\n\
+      endmodule\n";
+
+    /// mununu#1303 — a mux whose output reaches only a named wire through a connection: sv2v
+    /// lowers the 64-bit sink to a plain `assign`, so the `$mux` has no cell, port or `keep`
+    /// root (the minted-expression oracle's `r3`, 2026-12-10).
+    const X1303_NAMED_WIRE_SINK: &str = "module t (input logic clk, input logic c, input logic [3:0] a, output logic [1:0] y);\n\
+        logic signed [63:0] r;\n\
+        assign r = c ? $countones(6'h2a * 2'd3) : a[2:1];\n\
+        always_ff @(posedge clk) y <= a[1:0];\n\
+      endmodule\n";
+
+    /// mununu#1303 — the same with no width conversion at all.
+    const X1303_UNREAD_WIRE: &str = "module t (input logic clk, input logic c, input logic [3:0] a, output logic [1:0] y);\n\
+        logic [1:0] k;\n\
+        assign k = c ? 2'd1 : a[1:0];\n\
+        always_ff @(posedge clk) y <= a[1:0];\n\
+      endmodule\n";
+
+    /// mununu#1303 — a wire the design marks `(* keep *)` beside one it does not: the bracket's
+    /// marks must leave the first and not the second.
+    const X1303_USER_KEEP: &str = "module t (input logic clk, input logic c, input logic [1:0] a, output logic [1:0] y);\n\
+        (* keep *) logic [1:0] k;\n\
+        logic [1:0] r;\n\
+        assign k = c ? 2'd1 : a;\n\
+        assign r = c ? 2'd2 : a;\n\
+        always_ff @(posedge clk) y <= r;\n\
+      endmodule\n";
+
+    /// mununu#1303 — the unread wire sits in a submodule: the pass runs before `flatten` in the
+    /// flattened script, so the bracket must mark the wires of every module.
+    const X1303_SUBMODULE_WIRE: &str = "module sub (input wire c, input wire [3:0] a, output wire [1:0] o);\n\
+        wire [1:0] w;\n\
+        assign w = c ? 2'd1 : a[2:1];\n\
+        assign o = a[1:0];\n\
+      endmodule\n\
+      module top (input wire clk, input wire c, input wire [3:0] a, output reg [1:0] y);\n\
+        wire [1:0] o;\n\
+        sub u (.c(c), .a(a), .o(o));\n\
+        always @(posedge clk) y <= o;\n\
+      endmodule\n";
+
+    /// mununu#1303 — a sync-reset case whose `default:` arm is `default_arm`: `proc` leaves a
+    /// dead undef in its mux tree whatever the arm says (the inner mux's else branch, overridden
+    /// by the reset mux); a `'x` in the arm is the one live undef.
+    fn x1303_case(default_arm: &str) -> String {
+        format!(
+            "module t(input logic clk, input logic rst_n, input logic d, output logic [1:0] st);\n\
+               always_ff @(posedge clk)\n\
+                 if (!rst_n) st <= 2'd0;\n\
+                 else case (st)\n\
+                   2'd0: st <= d ? 2'd1 : 2'd0;\n\
+                   2'd1: st <= 2'd2;\n\
+                   default: st <= {default_arm};\n\
+                 endcase\n\
+             endmodule\n"
+        )
+    }
+
+    /// mununu#1303 — every shape the dead-branch pass must leave driven, as `(what, top,
+    /// source)`: the ones it has left undriven (a register after `dffunmap`, a mux read only by
+    /// a named wire) and the ones its bracket must not disturb. A new shape of the class is a
+    /// row here; `x1303_no_lift_script_leaves_a_signal_undriven` lifts each on every frontend.
+    fn x1303_shapes() -> Vec<(&'static str, &'static str, String)> {
+        vec![
+            (
+                "a register written in part beside one written in full",
+                "partsel",
+                X1303_PARTSEL.to_string(),
+            ),
+            (
+                "a mux read only by a named 64-bit wire",
+                "t",
+                X1303_NAMED_WIRE_SINK.to_string(),
+            ),
+            (
+                "a mux read only by a named wire of its own width",
+                "t",
+                X1303_UNREAD_WIRE.to_string(),
+            ),
+            (
+                "a wire the design marks keep beside one it does not",
+                "t",
+                X1303_USER_KEEP.to_string(),
+            ),
+            (
+                "a submodule's unread wire, lifted before flatten",
+                "top",
+                X1303_SUBMODULE_WIRE.to_string(),
+            ),
+            ("a sync-reset case with no x", "t", x1303_case("2'd0")),
+            ("a sync-reset case with a default 'x", "t", x1303_case("'x")),
+        ]
+    }
+
+    /// The frontends the lift has here: read_slang, and the sv2v + `read_verilog` oracle when
+    /// `test_support` builds it and sv2v is on PATH (required under `MUNUNU_REQUIRE_TOOLS=1`).
+    fn x1303_frontends() -> Vec<SvFrontend> {
+        let slang = YosysOptions::default().frontend;
+        #[cfg(feature = "test_support")]
+        if crate::adapter::require_tool("sv2v", sv2v_available()) {
+            return vec![slang, SvFrontend::Verilog];
+        }
+        vec![slang]
+    }
+
+    /// One lift of `src` through the real flattened script — the plan, its staging (sv2v for
+    /// the oracle frontend) and one yosys run, as [`run_sv_flatten_btor2_concrete`] does them —
+    /// returning the kept yosys log, the BTOR2, the hierarchy snapshot and the clock snapshot.
+    fn x1303_lift(src: &str, yopts: &YosysOptions) -> (String, String, String, String) {
+        let yosys = locate_yosys().expect("yosys");
+        let tmp = TempDir::new("mununu-x1303").expect("a staging directory");
+        let plan = plan_lift(src, yopts, tmp.path()).expect("the lift plan");
+        stage_lift(&plan).expect("the staged sources");
+        let out = run_lift_script(&yosys, &plan, &plan.script).expect("yosys ran");
+        assert!(
+            out.status.success(),
+            "yosys failed on {}:\n{}\n{}\n{}",
+            plan.script,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            yosys_log_errors(&lift_log_path(&plan))
+        );
+        let read = |p: &Path| {
+            std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+        };
+        (
+            read(&lift_log_path(&plan)),
+            read(&plan.btor_path),
+            read(&plan.hier_json_path),
+            read(&clock_json_path(&plan.btor_path)),
+        )
+    }
+
+    /// The anonymous inputs of a BTOR2 text — `N input S` with no symbol, what `setundef
+    /// -anyseq` makes of a signal nothing drives.
+    fn anonymous_inputs(btor2: &str) -> Vec<&str> {
+        btor2
+            .lines()
+            .filter(|l| {
+                let fields: Vec<&str> = l
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect();
+                fields.len() == 3 && fields[1] == "input"
+            })
+            .collect()
+    }
+
+    /// The wires of every module of a `write_json` snapshot that carry a `keep` attribute, sorted.
+    fn kept_wires(netlist_json: &str) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(netlist_json).expect("a yosys netlist");
+        let mut kept: Vec<String> = v["modules"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, m)| m["netnames"].as_object().into_iter().flatten())
+            .filter(|(_, net)| net["attributes"].get("keep").is_some())
+            .map(|(name, _)| name.clone())
+            .collect();
+        kept.sort();
+        kept
+    }
+
+    /// mununu#1303 — the tripwire of the class: no lift script leaves a signal undriven. The
+    /// dead-branch pass did it twice (a register after `dffunmap`, a mux read only by a named
+    /// wire), each time read by `setundef -anyseq` as an anonymous free input and refused by
+    /// #507 with the cause unattributed. Every shape of [`x1303_shapes`] goes through the real
+    /// flattened script on every frontend here; the kept yosys log must carry no `No driver for
+    /// signal` and the BTOR2 no anonymous input. yosys + read_slang (and sv2v for the oracle)
+    /// gated → the tool-required tier.
+    #[test]
+    fn x1303_no_lift_script_leaves_a_signal_undriven() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        for frontend in x1303_frontends() {
+            for (what, top, src) in x1303_shapes() {
+                let yopts = YosysOptions {
+                    top: Some(top.to_string()),
+                    frontend,
+                    ..Default::default()
+                };
+                let (log, btor2, _, _) = x1303_lift(&src, &yopts);
+                let undriven: Vec<&str> = log
+                    .lines()
+                    .filter(|l| l.contains("No driver for signal"))
+                    .collect();
+                assert!(
+                    undriven.is_empty(),
+                    "{what} ({}): the lift left a signal undriven: {undriven:?}\n{btor2}",
+                    frontend.lift_label()
+                );
+                let anonymous = anonymous_inputs(&btor2);
+                assert!(
+                    anonymous.is_empty(),
+                    "{what} ({}): anonymous input(s) {anonymous:?} in\n{btor2}",
+                    frontend.lift_label()
+                );
+            }
+        }
+    }
+
+    /// mununu#1326 — the issue's fixture, edn's `prim_fifo_sync` shape: a packed array of 13
+    /// words read on a 4-bit index. `mem[13]` is `x` in SystemVerilog. yosys-slang lowers the
+    /// read to a `$bmux` tree whose out-of-range leaves are `x`; sv2v rewrites it to
+    /// `mem[idx * 8 +: 8]`, a `$shiftx`.
+    const X1326_PACKED_ARRAY: &str = "module t(input logic clk, input logic [3:0] idx, input logic we, input logic [7:0] wd, output logic [7:0] rd);\n\
+        logic [12:0][7:0] mem;\n\
+        always_ff @(posedge clk) if (we) mem[idx] <= wd;\n\
+        assign rd = mem[idx];\n\
+      endmodule\n";
+
+    /// mununu#1326 — the same words as one vector, read with a dynamic part-select: a `$shiftx`
+    /// on BOTH front ends, written by `write_btor` with zero fill until the x reading mapped it.
+    const X1326_VECTOR: &str = "module t(input logic clk, input logic [3:0] idx, input logic we, input logic [7:0] wd, output logic [7:0] rd);\n\
+        logic [103:0] vec;\n\
+        always_ff @(posedge clk) if (we) vec[idx*8 +: 8] <= wd;\n\
+        assign rd = vec[idx*8 +: 8];\n\
+      endmodule\n";
+
+    /// mununu#1326 — a part-select that is not a whole word: for `idx` in 10..12 some bits are
+    /// in range and some past the end, so the mask is per bit.
+    const X1326_MISALIGNED: &str = "module t(input logic clk, input logic [3:0] idx, input logic we, input logic [3:0] wd, output logic [3:0] rd);\n\
+        logic [12:0] vec;\n\
+        always_ff @(posedge clk) if (we) vec[idx +: 4] <= wd;\n\
+        assign rd = vec[idx +: 4];\n\
+      endmodule\n";
+
+    /// mununu#1326 — a signed index: the `$shiftx` carries `B_SIGNED`, and a negative index is
+    /// past the other end.
+    const X1326_SIGNED_INDEX: &str = "module t(input logic clk, input logic signed [3:0] idx, input logic we, input logic [7:0] wd, output logic [7:0] rd);\n\
+        logic [103:0] vec;\n\
+        always_ff @(posedge clk) if (we) vec[idx*8 +: 8] <= wd;\n\
+        assign rd = vec[idx*8 +: 8];\n\
+      endmodule\n";
+
+    /// mununu#1326 — a part-select WRITE with no dynamic read: yosys-slang places the written
+    /// word with a widening `$shiftx` that a `$bwmux` masks; the x reading must leave it alone,
+    /// or every such register carries a dead free cell of the vector's width in its cone.
+    const X1326_WRITE_ONLY: &str = "module t(input logic clk, input logic [3:0] idx, input logic we, input logic [7:0] wd, output logic [7:0] rd);\n\
+        logic [103:0] vec;\n\
+        always_ff @(posedge clk) if (we) vec[idx*8 +: 8] <= wd;\n\
+        assign rd = vec[7:0];\n\
+      endmodule\n";
+
+    /// mununu#1326 — a dynamic select that CANNOT run past its vector (16 words, a 4-bit index):
+    /// the same `$shiftx`, the same mapping — its index is a 32- or 33-bit signed value on both
+    /// front ends — and a free cell nothing observes, which the unobservable-cell pass removes.
+    const X1326_IN_RANGE: &str = "module t(input logic clk, input logic [3:0] idx, input logic we, input logic [7:0] wd, output logic [7:0] rd);\n\
+        logic [127:0] vec;\n\
+        always_ff @(posedge clk) if (we) vec[idx*8 +: 8] <= wd;\n\
+        assign rd = vec[idx*8 +: 8];\n\
+      endmodule\n";
+
+    /// mununu#1326 — a part-select write into a vector of ONE word: yosys-slang's placement is
+    /// a same-width `$shiftx`, which the first techmap run leaves and the second reads as `x`; the
+    /// `$bwmux` masks every bit of it the index puts past the end, so the cell is dead and the
+    /// pass removes it. `read_verilog` lowers the write with `$shift` cells: nothing to read.
+    const X1326_SAME_WIDTH_WRITE: &str = "module t(input logic clk, input logic [3:0] idx, input logic we, input logic [7:0] wd, output logic [7:0] rd);\n\
+        logic [7:0] vec;\n\
+        always_ff @(posedge clk) if (we) vec[idx*8 +: 8] <= wd;\n\
+        assign rd = vec;\n\
+      endmodule\n";
+
+    /// mununu#1326 — a single-bit select: `vec[idx]` on 8 bits with a 4-bit `idx`, one 1-bit cell.
+    const X1326_SINGLE_BIT: &str = "module t(input logic clk, input logic [3:0] idx, input logic we, input logic wd, output logic rd);\n\
+        logic [7:0] vec;\n\
+        always_ff @(posedge clk) if (we) vec[idx] <= wd;\n\
+        assign rd = vec[idx];\n\
+      endmodule\n";
+
+    /// mununu#1326 — a descending part-select (`-:`), 13 words of 8 bits, a 4-bit `idx`.
+    const X1326_DESCENDING: &str = "module t(input logic clk, input logic [3:0] idx, input logic we, input logic [7:0] wd, output logic [7:0] rd);\n\
+        logic [103:0] vec;\n\
+        always_ff @(posedge clk) if (we) vec[idx*8+7 -: 8] <= wd;\n\
+        assign rd = vec[idx*8+7 -: 8];\n\
+      endmodule\n";
+
+    /// mununu#1326 — a vector that does not start at bit 0 (`[111:8]`), 13 words, a 4-bit `idx`.
+    const X1326_NONZERO_BASE: &str = "module t(input logic clk, input logic [3:0] idx, input logic we, input logic [7:0] wd, output logic [7:0] rd);\n\
+        logic [111:8] vec;\n\
+        always_ff @(posedge clk) if (we) vec[idx*8+8 +: 8] <= wd;\n\
+        assign rd = vec[idx*8+8 +: 8];\n\
+      endmodule\n";
+
+    /// mununu#1326 — the shape the write-placement rule must NOT catch: a same-width READ whose
+    /// `Y` drives a `$bwmux`'s `B` (hand-built RTLIL — no front end measured makes one). Read as
+    /// `x` like any read; the same netlist without the `$bwmux` is the control.
+    const X1326_READ_INTO_BWMUX_RTLIL: &str = "autoidx 10
+module \\t
+  wire width 8 input 1 \\vec_in
+  wire width 3 input 2 \\idx
+  wire width 8 input 3 \\sel
+  wire width 8 output 4 \\y
+  wire width 8 \\rd
+  cell $shiftx \\r
+    parameter \\A_SIGNED 0
+    parameter \\B_SIGNED 0
+    parameter \\A_WIDTH 8
+    parameter \\B_WIDTH 3
+    parameter \\Y_WIDTH 8
+    connect \\A \\vec_in
+    connect \\B \\idx
+    connect \\Y \\rd
+  end
+  cell $bwmux \\m
+    parameter \\WIDTH 8
+    connect \\A \\vec_in
+    connect \\B \\rd
+    connect \\S \\sel
+    connect \\Y \\y
+  end
+end
+";
+
+    /// The control of [`X1326_READ_INTO_BWMUX_RTLIL`]: the same read, no `$bwmux`.
+    const X1326_READ_ALONE_RTLIL: &str = "autoidx 10
+module \\t
+  wire width 8 input 1 \\vec_in
+  wire width 3 input 2 \\idx
+  wire width 8 output 4 \\rd
+  cell $shiftx \\r
+    parameter \\A_SIGNED 0
+    parameter \\B_SIGNED 0
+    parameter \\A_WIDTH 8
+    parameter \\B_WIDTH 3
+    parameter \\Y_WIDTH 8
+    connect \\A \\vec_in
+    connect \\B \\idx
+    connect \\Y \\rd
+  end
+end
+";
+
+    /// mununu#1326 — a widening write placement a second reader shares: its `Y` drives a
+    /// `$bwmux`'s `B` AND an output port (hand-built RTLIL — no front end measured makes one).
+    /// That reader sees the bits past the end, so the cell is read as `x`, not left as a shift.
+    const X1326_SHARED_PLACEMENT_RTLIL: &str = "autoidx 10
+module \\t
+  wire width 8 input 1 \\wd
+  wire width 4 input 2 \\idx
+  wire width 16 input 3 \\vec_in
+  wire width 16 input 4 \\sel
+  wire width 16 output 5 \\y
+  wire width 16 output 6 \\placed
+  cell $shiftx \\p
+    parameter \\A_SIGNED 0
+    parameter \\B_SIGNED 1
+    parameter \\A_WIDTH 8
+    parameter \\B_WIDTH 4
+    parameter \\Y_WIDTH 16
+    connect \\A \\wd
+    connect \\B \\idx
+    connect \\Y \\placed
+  end
+  cell $bwmux \\m
+    parameter \\WIDTH 16
+    connect \\A \\vec_in
+    connect \\B \\placed
+    connect \\S \\sel
+    connect \\Y \\y
+  end
+end
+";
+
+    /// The control of [`X1326_SHARED_PLACEMENT_RTLIL`]: the same placement, the `$bwmux` its
+    /// only reader and its `S` the placement's own window (a `$shift` of all-ones by the same
+    /// amount, as yosys-slang lowers a part-select write) — a plain zero-filling shift, no free
+    /// cell, exact.
+    const X1326_PLACEMENT_ALONE_RTLIL: &str = "autoidx 10
+module \\t
+  wire width 8 input 1 \\wd
+  wire width 4 input 2 \\idx
+  wire width 16 input 3 \\vec_in
+  wire width 16 output 4 \\y
+  wire width 16 \\placed
+  wire width 16 \\window
+  cell $shiftx \\p
+    parameter \\A_SIGNED 0
+    parameter \\B_SIGNED 1
+    parameter \\A_WIDTH 8
+    parameter \\B_WIDTH 4
+    parameter \\Y_WIDTH 16
+    connect \\A \\wd
+    connect \\B \\idx
+    connect \\Y \\placed
+  end
+  cell $shift \\w
+    parameter \\A_SIGNED 0
+    parameter \\B_SIGNED 1
+    parameter \\A_WIDTH 8
+    parameter \\B_WIDTH 4
+    parameter \\Y_WIDTH 16
+    connect \\A 8'11111111
+    connect \\B \\idx
+    connect \\Y \\window
+  end
+  cell $bwmux \\m
+    parameter \\WIDTH 16
+    connect \\A \\vec_in
+    connect \\B \\placed
+    connect \\S \\window
+    connect \\Y \\y
+  end
+end
+";
+
+    /// mununu#1344 — the one-cell instance of the open shape: the same placement, the `$bwmux`
+    /// its only reader, but `S` a free input and not the placement's window, so a bit of `sel`
+    /// set outside the window reads `placed` past the end of `wd` — `x` in yosys, 0 in the
+    /// model. Pinned at its current value (no free cell); a change here is the fix landing.
+    const X1326_PLACEMENT_FREE_WINDOW_RTLIL: &str = "autoidx 10
+module \\t
+  wire width 8 input 1 \\wd
+  wire width 4 input 2 \\idx
+  wire width 16 input 3 \\vec_in
+  wire width 16 input 4 \\sel
+  wire width 16 output 5 \\y
+  wire width 16 \\placed
+  cell $shiftx \\p
+    parameter \\A_SIGNED 0
+    parameter \\B_SIGNED 1
+    parameter \\A_WIDTH 8
+    parameter \\B_WIDTH 4
+    parameter \\Y_WIDTH 16
+    connect \\A \\wd
+    connect \\B \\idx
+    connect \\Y \\placed
+  end
+  cell $bwmux \\m
+    parameter \\WIDTH 16
+    connect \\A \\vec_in
+    connect \\B \\placed
+    connect \\S \\sel
+    connect \\Y \\y
+  end
+end
+";
+
+    /// mununu#1326 — the shared placement read by a second `$bwmux` on its `A`.
+    const X1326_PLACEMENT_READ_ON_A_RTLIL: &str = "autoidx 10
+module \\t
+  wire width 8 input 1 \\wd
+  wire width 4 input 2 \\idx
+  wire width 16 input 3 \\vec_in
+  wire width 16 input 4 \\sel
+  wire width 16 input 5 \\other
+  wire width 16 output 6 \\y
+  wire width 16 output 7 \\z
+  wire width 16 \\placed
+  cell $shiftx \\p
+    parameter \\A_SIGNED 0
+    parameter \\B_SIGNED 1
+    parameter \\A_WIDTH 8
+    parameter \\B_WIDTH 4
+    parameter \\Y_WIDTH 16
+    connect \\A \\wd
+    connect \\B \\idx
+    connect \\Y \\placed
+  end
+  cell $bwmux \\m
+    parameter \\WIDTH 16
+    connect \\A \\vec_in
+    connect \\B \\placed
+    connect \\S \\sel
+    connect \\Y \\y
+  end
+  cell $bwmux \\n
+    parameter \\WIDTH 16
+    connect \\A \\placed
+    connect \\B \\other
+    connect \\S \\sel
+    connect \\Y \\z
+  end
+end
+";
+
+    /// mununu#1326 — the shared placement read by a second `$bwmux` on its `S`.
+    const X1326_PLACEMENT_READ_ON_S_RTLIL: &str = "autoidx 10
+module \\t
+  wire width 8 input 1 \\wd
+  wire width 4 input 2 \\idx
+  wire width 16 input 3 \\vec_in
+  wire width 16 input 4 \\sel
+  wire width 16 input 5 \\other
+  wire width 16 output 6 \\y
+  wire width 16 output 7 \\z
+  wire width 16 \\placed
+  cell $shiftx \\p
+    parameter \\A_SIGNED 0
+    parameter \\B_SIGNED 1
+    parameter \\A_WIDTH 8
+    parameter \\B_WIDTH 4
+    parameter \\Y_WIDTH 16
+    connect \\A \\wd
+    connect \\B \\idx
+    connect \\Y \\placed
+  end
+  cell $bwmux \\m
+    parameter \\WIDTH 16
+    connect \\A \\vec_in
+    connect \\B \\placed
+    connect \\S \\sel
+    connect \\Y \\y
+  end
+  cell $bwmux \\n
+    parameter \\WIDTH 16
+    connect \\A \\other
+    connect \\B \\vec_in
+    connect \\S \\placed
+    connect \\Y \\z
+  end
+end
+";
+
+    /// mununu#1326 — the placement read by its own `$bwmux` on `A` and `B` alike.
+    const X1326_PLACEMENT_READ_ON_A_AND_B_RTLIL: &str = "autoidx 10
+module \\t
+  wire width 8 input 1 \\wd
+  wire width 4 input 2 \\idx
+  wire width 16 input 4 \\sel
+  wire width 16 output 6 \\y
+  wire width 16 \\placed
+  cell $shiftx \\p
+    parameter \\A_SIGNED 0
+    parameter \\B_SIGNED 1
+    parameter \\A_WIDTH 8
+    parameter \\B_WIDTH 4
+    parameter \\Y_WIDTH 16
+    connect \\A \\wd
+    connect \\B \\idx
+    connect \\Y \\placed
+  end
+  cell $bwmux \\m
+    parameter \\WIDTH 16
+    connect \\A \\placed
+    connect \\B \\placed
+    connect \\S \\sel
+    connect \\Y \\y
+  end
+end
+";
+
+    /// mununu#1344 — the one shape still left as a shift: a second `$bwmux` reading the placement
+    /// on its own `B` with another `S`. Pinned at its current value so a change is noticed.
+    const X1326_PLACEMENT_SHARED_ON_B_RTLIL: &str = "autoidx 10
+module \\t
+  wire width 8 input 1 \\wd
+  wire width 4 input 2 \\idx
+  wire width 16 input 3 \\vec_in
+  wire width 16 input 4 \\sel
+  wire width 16 input 5 \\other
+  wire width 16 output 6 \\y
+  wire width 16 output 7 \\z
+  wire width 16 \\placed
+  cell $shiftx \\p
+    parameter \\A_SIGNED 0
+    parameter \\B_SIGNED 1
+    parameter \\A_WIDTH 8
+    parameter \\B_WIDTH 4
+    parameter \\Y_WIDTH 16
+    connect \\A \\wd
+    connect \\B \\idx
+    connect \\Y \\placed
+  end
+  cell $bwmux \\m
+    parameter \\WIDTH 16
+    connect \\A \\vec_in
+    connect \\B \\placed
+    connect \\S \\sel
+    connect \\Y \\y
+  end
+  cell $bwmux \\n
+    parameter \\WIDTH 16
+    connect \\A \\vec_in
+    connect \\B \\placed
+    connect \\S \\other
+    connect \\Y \\z
+  end
+end
+";
+
+    /// One row of [`x1326_shapes`]: what the lift must leave of a shape, per front end
+    /// (`[yosys-slang, the read_verilog + sv2v oracle]`).
+    struct X1326Shape {
+        what: &'static str,
+        src: &'static str,
+        /// Free cells left in the model after the unobservable-cell pass, per front end.
+        free: [usize; 2],
+        /// Free cells the pass removed, per front end. Under yosys-slang every widening
+        /// part-select write is one of them since mununu#1344 (its placement, read as `x`,
+        /// is dead); `read_verilog` lowers the write with `$shift` cells and has none.
+        removed: [usize; 2],
+        /// The widths of the free cells left, sorted, per front end.
+        widths: [&'static [usize]; 2],
+    }
+
+    /// mununu#1326 — every shape of a dynamic select: what varies is the cell the front end
+    /// lowers the read to (a `$bmux` tree with `x` leaves, a narrowing `$shiftx`, a widening
+    /// `$shiftx` that is a masked write, a same-width one) and whether anything can observe the
+    /// free cell the reading makes. yosys-slang's `$bmux` tree has ONE `x` constant for its three
+    /// out-of-range leaves (24 bits, the issue's measurement); the mapped `$shiftx` has one of the
+    /// read's width. A new shape of the class is a row here.
+    fn x1326_shapes() -> Vec<X1326Shape> {
+        vec![
+            X1326Shape {
+                what: "a packed-array element read",
+                src: X1326_PACKED_ARRAY,
+                free: [1, 1],
+                removed: [0, 0],
+                widths: [&[24], &[8]],
+            },
+            X1326Shape {
+                what: "an aligned part-select of a vector",
+                src: X1326_VECTOR,
+                free: [1, 1],
+                removed: [1, 0],
+                widths: [&[8], &[8]],
+            },
+            X1326Shape {
+                what: "a misaligned part-select",
+                src: X1326_MISALIGNED,
+                free: [1, 1],
+                removed: [1, 0],
+                widths: [&[4], &[4]],
+            },
+            X1326Shape {
+                what: "a part-select on a signed index",
+                src: X1326_SIGNED_INDEX,
+                free: [1, 1],
+                removed: [1, 0],
+                widths: [&[8], &[8]],
+            },
+            X1326Shape {
+                what: "a part-select write with no dynamic read",
+                src: X1326_WRITE_ONLY,
+                free: [0, 0],
+                removed: [1, 0],
+                widths: [&[], &[]],
+            },
+            X1326Shape {
+                what: "a dynamic select that cannot run past its vector",
+                src: X1326_IN_RANGE,
+                free: [0, 0],
+                removed: [2, 1],
+                widths: [&[], &[]],
+            },
+            X1326Shape {
+                what: "a part-select write into a vector of one word",
+                src: X1326_SAME_WIDTH_WRITE,
+                free: [0, 0],
+                removed: [1, 0],
+                widths: [&[], &[]],
+            },
+            X1326Shape {
+                what: "a single-bit select",
+                src: X1326_SINGLE_BIT,
+                free: [1, 1],
+                removed: [0, 0],
+                widths: [&[1], &[1]],
+            },
+            // yosys-slang pads the vector's missing low bits with an `x` constant in the read's
+            // operand (`{ vec, 7'x }` here, `{ vec, 8'x }` for the non-zero-based vector): one
+            // more free cell beside the placement's, which nothing can observe (the index
+            // never points below the base) and the pass removes; the oracle's sv2v normalises
+            // the base and has none.
+            X1326Shape {
+                what: "a descending part-select",
+                src: X1326_DESCENDING,
+                free: [1, 1],
+                removed: [2, 0],
+                widths: [&[8], &[8]],
+            },
+            X1326Shape {
+                what: "a part-select of a non-zero-based vector",
+                src: X1326_NONZERO_BASE,
+                free: [1, 1],
+                removed: [2, 0],
+                widths: [&[8], &[8]],
+            },
+        ]
+    }
+
+    /// The free cells the x reading named in a BTOR2 text — `N state S mununu_x_K` — with the
+    /// width of each.
+    fn x_states(btor2: &str) -> Vec<(String, usize)> {
+        let mut widths: HashMap<&str, usize> = HashMap::new();
+        let mut states = Vec::new();
+        for line in btor2.lines() {
+            let fields: Vec<&str> = line
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect();
+            match fields.as_slice() {
+                [id, "sort", "bitvec", w] => {
+                    widths.insert(id, w.parse().expect("a width"));
+                }
+                [_, "state", sort, name] if name.starts_with(X_STATE_PREFIX) => {
+                    states.push((name.to_string(), widths.get(sort).copied().unwrap_or(0)));
+                }
+                _ => {}
+            }
+        }
+        states
+    }
+
+    /// The `mununu_x_*` states of a persisted per-module model.
+    fn persisted_x_states(dir: &Path) -> Vec<(String, usize)> {
+        let mut models: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("the output directory")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "btor2"))
+            .collect();
+        models.sort();
+        assert_eq!(
+            models.len(),
+            1,
+            "one module, one persisted model: {models:?}"
+        );
+        x_states(&std::fs::read_to_string(&models[0]).expect("the persisted model"))
+    }
+
+    /// mununu#1344 review — the one path this change newly relies on: a write placement the
+    /// unobservable-cell pass does NOT prove dead keeps its free cell, and the report says why.
+    /// With `MUNUNU_DEAD_CELL_CAP=0` the pass queries nothing, so the yosys-slang placement of a
+    /// part-select write — read by the `$bwmux` that feeds the register, so it needs a query —
+    /// stays free: one cell of the vector's width, counted where `x-read-as-free` counts, and
+    /// the `x-not-observable` note names the cap and its value. Without the override the same
+    /// lift removes it (the row of `x1326_a_dynamic_select_past_its_vector_reads_as_free_…`).
+    /// yosys gated → the tool-required tier.
+    #[test]
+    fn x1344_a_placement_the_pass_does_not_prove_dead_keeps_its_cell_and_the_note_names_the_stop() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        use crate::adapter::btor2::dead_free_cells::{CAP_ENV, X_NOT_OBSERVABLE, note};
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            frontend: SvFrontend::Slang,
+            ..Default::default()
+        };
+        let stopped = {
+            let _cap = crate::adapter::env_var::override_for_test(CAP_ENV, "0");
+            sv_to_btor2_with_blackboxes(X1326_WRITE_ONLY, &yopts)
+                .unwrap_or_else(|e| panic!("the lift: {}", e.message))
+        };
+        let tally = stopped
+            .dead_free_cells
+            .as_ref()
+            .expect("the pass ran and tallied");
+        assert_eq!(
+            (tally.removed, tally.stopped_by_cap),
+            (0, 1),
+            "the placement is queued and stopped by the cap, not removed: {tally:?}"
+        );
+        let states = x_states(&stopped.btor2);
+        assert_eq!(
+            states.iter().map(|(_, w)| *w).collect::<Vec<_>>(),
+            vec![104],
+            "the placement keeps one free cell of the vector's width:\n{}",
+            stopped.btor2
+        );
+        let n = note(tally).expect("a stop is said");
+        assert_eq!(n.kind, X_NOT_OBSERVABLE);
+        assert!(
+            n.detail.contains(CAP_ENV) && n.detail.contains("now 0)"),
+            "the note names the variable that stopped the check and its value: {}",
+            n.detail
+        );
+        let proved = sv_to_btor2_with_blackboxes(X1326_WRITE_ONLY, &yopts)
+            .unwrap_or_else(|e| panic!("the lift: {}", e.message));
+        assert!(
+            x_states(&proved.btor2).is_empty(),
+            "without the override the pass removes the placement:\n{}",
+            proved.btor2
+        );
+    }
+
+    /// mununu#1326 — the reproducer and the enumeration of the class: a read that can run past
+    /// its vector gives the model exactly one free cell, of the read's width, on every front
+    /// end and for every shape of the select; a part-select write alone gives none; a select
+    /// that cannot run past its vector, and a same-width placement, give one that the
+    /// unobservable-cell pass removes. Before the x reading mapped `$shiftx`, every shape but the
+    /// packed-array read under yosys-slang gave none: `write_btor` filled the bits past the end
+    /// with zero. The per-module lift stages the techmap too (a staging without it fails in
+    /// yosys, loudly) and runs the pass: its persisted model keeps the observable cell and loses
+    /// the dead one. yosys + read_slang (and sv2v for the oracle) gated → the tool-required tier.
+    #[test]
+    fn x1326_a_dynamic_select_past_its_vector_reads_as_free_on_every_frontend() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        for frontend in x1303_frontends() {
+            let label = frontend.lift_label();
+            let column = match frontend {
+                SvFrontend::Slang => 0,
+                SvFrontend::Verilog => 1,
+            };
+            for shape in x1326_shapes() {
+                let what = shape.what;
+                let yopts = YosysOptions {
+                    top: Some("t".to_string()),
+                    frontend,
+                    ..Default::default()
+                };
+                let lifted = sv_to_btor2_with_blackboxes(shape.src, &yopts)
+                    .unwrap_or_else(|e| panic!("{what} ({label}): {}", e.message));
+                let btor2 = lifted.btor2;
+                let states = x_states(&btor2);
+                assert_eq!(
+                    states.len(),
+                    shape.free[column],
+                    "{what} ({label}): the bits past the end are {} free cell(s), not {}:\n{btor2}",
+                    states.len(),
+                    shape.free[column]
+                );
+                let removed = lifted.dead_free_cells.as_ref().map_or(0, |d| d.removed);
+                assert_eq!(
+                    removed, shape.removed[column],
+                    "{what} ({label}): the unobservable-cell pass removed {removed} cell(s), not {}:\n{btor2}",
+                    shape.removed[column]
+                );
+                let mut widths: Vec<usize> = states.iter().map(|(_, w)| *w).collect();
+                widths.sort_unstable();
+                assert_eq!(
+                    widths, shape.widths[column],
+                    "{what} ({label}): the free cells are {widths:?} bits wide, not {:?}:\n{btor2}",
+                    shape.widths[column]
+                );
+                assert!(
+                    anonymous_inputs(&btor2).is_empty(),
+                    "{what} ({label}): anonymous input(s) in\n{btor2}"
+                );
+            }
+        }
+        // Three-word vectors of 2-bit words: the per-module lift bit-blasts its model into the
+        // explicit one, whose caps the wider shapes exceed. The persisted model is what the
+        // reader read: one free cell when `idx == 3` runs past a 6-bit vector, none when the
+        // vector has the fourth word.
+        for (what, vec_width, cells) in [
+            ("a select past a 6-bit vector", 6, 1),
+            ("a select within an 8-bit vector", 8, 0),
+        ] {
+            let tiny = format!(
+                "module t(input logic clk, input logic [1:0] idx, input logic we, input logic [1:0] wd, output logic [1:0] rd);\n\
+                   logic [{}:0] vec;\n\
+                   always_ff @(posedge clk) if (we) vec[idx*2 +: 2] <= wd;\n\
+                   assign rd = vec[idx*2 +: 2];\n\
+                 endmodule\n",
+                vec_width - 1
+            );
+            let out = TempDir::new("mununu-x1326-per-module").expect("a temp dir");
+            let per_module = translate_sv_per_module(
+                &tiny,
+                &AdapterOptions::default(),
+                &YosysOptions {
+                    top: Some("t".to_string()),
+                    per_module_output_dir: Some(out.path().to_path_buf()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{what}: the per-module lift stages the techmap the x reading names: {}",
+                    e.message
+                )
+            });
+            assert_eq!(per_module.len(), 1, "{what}: one module, one model");
+            let states = persisted_x_states(out.path());
+            assert_eq!(
+                states.len(),
+                cells,
+                "{what}: the per-module model keeps {} free cell(s), not {cells}: {states:?}",
+                states.len()
+            );
+        }
+        // The top shell of a composition (the top lifted with its instances everted, mununu#1249)
+        // runs the pass too: the top's own select past a 6-bit vector feeds an instance input, so
+        // its cell is observed and kept; within an 8-bit vector the cell is dead and leaves the
+        // shell's model before the reader takes it.
+        for (what, vec_width, kept) in [
+            ("the top's select past a 6-bit vector", 6, true),
+            ("the top's select within an 8-bit vector", 8, false),
+        ] {
+            let design = format!(
+                "module child(input logic clk, input logic d, output logic q);\n\
+                   always_ff @(posedge clk) q <= d;\n\
+                 endmodule\n\
+                 module top(input logic clk, input logic [1:0] idx, input logic we, input logic [1:0] wd, output logic q);\n\
+                   logic [{}:0] vec;\n\
+                   logic [1:0] rd;\n\
+                   always_ff @(posedge clk) if (we) vec[idx*2 +: 2] <= wd;\n\
+                   assign rd = vec[idx*2 +: 2];\n\
+                   child u(.clk(clk), .d(rd[0] ^ rd[1]), .q(q));\n\
+                 endmodule\n",
+                vec_width - 1
+            );
+            let lift = translate_sv_per_module_with_connectivity(
+                &design,
+                &AdapterOptions::default(),
+                &YosysOptions {
+                    top: Some("top".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{what}: the composition lifts: {}", e.message));
+            let shell = lift.shell.unwrap_or_else(|| {
+                panic!("{what}: the top holds logic of its own, so it has a shell")
+            });
+            let free = shell.ctxdsl.matches(X_STATE_PREFIX).count();
+            assert_eq!(
+                free > 0,
+                kept,
+                "{what}: the shell's model names {free} free cell(s) of the x reading:\n{}",
+                shell.ctxdsl
+            );
+        }
+    }
+
+    /// mununu#1338 — one unpacked array per row, written and read on an index that can name a
+    /// slot past the array (or not: the exact fit is the control): `(what, source, guarded,
+    /// reads, writes, free cells after both passes and cells the unobservable-cell pass removed,
+    /// both over the front end's own on the exact fit)`, the counts the same on both front ends. The lift reads the array twice, for `rd` and for
+    /// `write_btor`'s read-modify-write of the word; the second reaches only the data of the
+    /// write at its own address, which the guard drops past the end, so the memory pass leaves
+    /// it (measured 2026-12-17: guarded, it kept a second free cell on yosys-slang that the
+    /// unobservable-cell pass cannot prove dead).
+    struct X1338Shape {
+        what: &'static str,
+        src: &'static str,
+        guarded: usize,
+        reads: usize,
+        writes: usize,
+        free: usize,
+        removed: usize,
+    }
+
+    fn x1338_shapes() -> Vec<X1338Shape> {
+        let design = |decl: &str, idx: &str| {
+            format!(
+                "module t(input logic clk, input {idx} idx, input logic we, input logic [7:0] wd, \
+                 output logic [7:0] rd);\n  logic [7:0] mem {decl};\n  always_ff @(posedge clk) \
+                 if (we) mem[idx] <= wd;\n  assign rd = mem[idx];\nendmodule\n"
+            )
+        };
+        let leak = |what: &'static str, decl: &str, idx: &str| X1338Shape {
+            what,
+            src: Box::leak(design(decl, idx).into_boxed_str()),
+            guarded: 1,
+            reads: 1,
+            writes: 1,
+            free: 1,
+            removed: 0,
+        };
+        vec![
+            leak("13 words on a 4-bit index", "[0:12]", "logic [3:0]"),
+            leak("13 words at 3 on a 4-bit index", "[3:15]", "logic [3:0]"),
+            leak("16 words on a 5-bit index", "[0:15]", "logic [4:0]"),
+            leak("13 words on an int index", "[0:12]", "int"),
+            X1338Shape {
+                guarded: 0,
+                reads: 0,
+                writes: 0,
+                free: 0,
+                removed: 0,
+                ..leak(
+                    "16 words on a 4-bit index (the exact fit)",
+                    "[0:15]",
+                    "logic [3:0]",
+                )
+            },
+        ]
+    }
+
+    /// mununu#1338 — the rows of the class on the real lift, both front ends: a memory whose
+    /// index can leave the array has its reads past the end free (one cell of the word's width
+    /// per read the design makes) and its writes past the end dropped; the exact fit is
+    /// untouched and the tally says so. yosys gated → the tool-required tier.
+    #[test]
+    fn x1338_a_memory_access_past_the_array_is_a_free_read_and_a_dropped_write_on_every_frontend() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        for frontend in x1303_frontends() {
+            let label = frontend.lift_label();
+            // The free cells and removals of the front end's own x reading, on the exact fit
+            // (the last row, which the pass leaves alone): read_verilog's `proc` leaves a
+            // disabled write's address and data `x` (two cells nothing observes but the
+            // unobservable-cell pass cannot prove so, measured 2026-12-17); yosys-slang none.
+            // The pass's own cells are counted over them.
+            let (base_free, base_removed) = {
+                let shapes = x1338_shapes();
+                let exact = shapes.last().expect("the exact fit is the last row");
+                let yopts = YosysOptions {
+                    top: Some("t".to_string()),
+                    frontend,
+                    ..Default::default()
+                };
+                let lifted = sv_to_btor2_with_blackboxes(exact.src, &yopts)
+                    .unwrap_or_else(|e| panic!("the exact fit ({label}): {}", e.message));
+                (
+                    x_states(&lifted.btor2).len(),
+                    lifted.dead_free_cells.as_ref().map_or(0, |d| d.removed),
+                )
+            };
+            eprintln!(
+                "{label}: the exact fit keeps {base_free} free cell(s), removes {base_removed}"
+            );
+            for shape in x1338_shapes() {
+                let what = shape.what;
+                let yopts = YosysOptions {
+                    top: Some("t".to_string()),
+                    frontend,
+                    ..Default::default()
+                };
+                let lifted = sv_to_btor2_with_blackboxes(shape.src, &yopts)
+                    .unwrap_or_else(|e| panic!("{what} ({label}): {}", e.message));
+                let btor2 = &lifted.btor2;
+                let tally = lifted.memory_range.as_ref().unwrap_or_else(|| {
+                    panic!("{what} ({label}): the lift saw no memory:\n{btor2}")
+                });
+                assert_eq!(
+                    (tally.memories, tally.guarded, tally.reads, tally.writes),
+                    (1, shape.guarded, shape.reads, shape.writes),
+                    "{what} ({label}): (memories, guarded, reads, writes) is not as expected: \
+                     {tally:?}\n{btor2}"
+                );
+                assert!(
+                    tally.unmatched.is_empty(),
+                    "{what} ({label}): a memory the dump named is not in the model: {tally:?}"
+                );
+                let states = x_states(btor2);
+                assert_eq!(
+                    states.len(),
+                    base_free + shape.free,
+                    "{what} ({label}): {} free cell(s) stayed, not {} over the exact fit's {base_free}:\n{btor2}",
+                    states.len(),
+                    shape.free
+                );
+                // The pass's free cells (the else-branch of each guarded read) are a word wide.
+                let width_of: HashMap<String, usize> = states.iter().cloned().collect();
+                let nid_name: HashMap<&str, &str> = btor2
+                    .lines()
+                    .filter_map(
+                        |l| match l.split_whitespace().collect::<Vec<_>>().as_slice() {
+                            [id, "state", _, name] => Some((*id, *name)),
+                            _ => None,
+                        },
+                    )
+                    .collect();
+                let read_cells: Vec<&str> = btor2
+                    .lines()
+                    .filter(|l| l.contains("mununu#1338: a read"))
+                    .filter_map(|l| l.split_whitespace().nth(5))
+                    .collect();
+                assert_eq!(read_cells.len(), shape.reads, "{what} ({label}):\n{btor2}");
+                for cell in read_cells {
+                    let name = nid_name.get(cell).copied().unwrap_or("");
+                    assert_eq!(
+                        width_of.get(name).copied(),
+                        Some(8),
+                        "{what} ({label}): the free value of a guarded read ({cell} `{name}`) is \
+                         not a free cell a word wide:\n{btor2}"
+                    );
+                }
+                let removed = lifted.dead_free_cells.as_ref().map_or(0, |d| d.removed);
+                assert_eq!(
+                    removed,
+                    base_removed + shape.removed,
+                    "{what} ({label}): the unobservable-cell pass removed {removed} cell(s), not {}:\n{btor2}",
+                    shape.removed
+                );
+                let guarded_lines = btor2.matches("mununu#1338").count();
+                assert_eq!(
+                    guarded_lines,
+                    shape.reads + shape.writes,
+                    "{what} ({label}): every guarded access is marked in the model:\n{btor2}"
+                );
+            }
+        }
+    }
+
+    /// mununu#1338 review, B1 — the top shell keeps its instances' modules in the design (no
+    /// `flatten`), and an instance's memory can carry the top's own name: here the top's `mem` is
+    /// 16 words on a 4-bit index (exact) and the instance's `mem` 13. The dump is of the top
+    /// alone, so the top's array is read on its own shape — untouched — and never guarded on the
+    /// instance's `SIZE`, which dropped the top's writes at 13..15. yosys gated → the
+    /// tool-required tier.
+    #[test]
+    fn x1338_the_top_shell_reads_its_own_memory_not_an_instances_of_the_same_name() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        const TWO: &str = "\
+module leaf(input logic clk, input logic [3:0] i, input logic we, input logic [7:0] d, output logic [7:0] q);
+  logic [7:0] mem [0:12];
+  always_ff @(posedge clk) if (we) mem[i] <= d;
+  assign q = mem[i];
+endmodule
+module top(input logic clk, input logic [3:0] i, input logic we, input logic [7:0] d, output logic [7:0] q, output logic [7:0] r);
+  logic [7:0] mem [0:15];
+  always_ff @(posedge clk) if (we) mem[i] <= d;
+  assign r = mem[i];
+  leaf u_leaf(.clk, .i, .we, .d, .q);
+endmodule
+";
+        let yosys = locate_yosys().expect("yosys");
+        let tmp = TempDir::new("mununu-x1338-shell").expect("a staging directory");
+        let src = tmp.path().join("two.sv");
+        std::fs::write(&src, TWO).expect("the source is written");
+        // The shell script maps `$shiftx` with the staged helper, as the real lift stages it.
+        write_file(&tmp.path().join(STAGED_SHIFTX_TECHMAP), SHIFTX_X_TECHMAP)
+            .expect("the helper is staged");
+        let staged = staged_shell_file("btor2");
+        let script = build_top_shell_script(&[src], "top", Path::new(&staged), &[]);
+        run_yosys(
+            &yosys,
+            &script,
+            std::time::Duration::from_secs(300),
+            slang_plugin_arg().as_deref(),
+            &tmp.path().join(staged_shell_file("yosys.log")),
+            tmp.path(),
+        )
+        .unwrap_or_else(|e| panic!("the shell lift: {}", e.message));
+        let btor_path = tmp.path().join(&staged);
+        let btor = std::fs::read_to_string(&btor_path).expect("the shell's model");
+        let dump = read_memory_dump(&btor_path).expect("the shell's memory dump");
+        let shapes: Vec<(String, u64)> =
+            crate::adapter::btor2::memory_range::parse_memory_dump(&dump)
+                .into_iter()
+                .map(|m| (m.name, m.size))
+                .collect();
+        assert_eq!(
+            shapes,
+            vec![("mem".to_string(), 16)],
+            "the dump lists the top's memory alone:\n{dump}"
+        );
+        let (out, _dead, tally) = lift_model_passes_from(&btor, &dump, "the top shell of top");
+        let tally = tally.expect("a tally");
+        assert_eq!(
+            (tally.memories, tally.guarded, tally.exact, tally.writes),
+            (1, 0, 1, 0),
+            "the top's exact array is untouched: {tally:?}"
+        );
+        assert!(!out.contains("mununu#1338"), "no access is guarded:\n{out}");
+    }
+
+    /// mununu#1326 / mununu#1344 — at the yosys level, after the reading: no `$shiftx` is left
+    /// in any shape and every cell is read — one `$anyseq` each, a read and a write placement
+    /// alike, whoever reads the placement (`B` of a `$bwmux` whose `S` is the window, or a free
+    /// `S`, or a second `$bwmux` on `A`, on `S`, on `B` with its own `S`, an output port). The
+    /// two rows that were pinned at 0 as the open shapes of mununu#1344 read 1 now: the fix. The
+    /// dead placement cells are the unobservable-cell pass's, measured at the lift level by
+    /// `x1326_a_dynamic_select_past_its_vector_reads_as_free_on_every_frontend`. yosys gated
+    /// (read_slang for the two SV shapes) → the tool-required tier.
+    #[test]
+    fn x1326_the_x_reading_leaves_no_shiftx_and_reads_every_cell_as_a_read() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let yosys = locate_yosys().expect("yosys");
+        let plugin = slang_plugin_arg();
+        let cases: [(&str, &str, &str, usize); 11] = [
+            (
+                "a part-select write with no dynamic read (the placement, dead)",
+                "work.sv",
+                X1326_WRITE_ONLY,
+                1,
+            ),
+            ("an aligned part-select read", "work.sv", X1326_VECTOR, 2),
+            (
+                "a same-width read wired to a $bwmux's B",
+                "work.il",
+                X1326_READ_INTO_BWMUX_RTLIL,
+                1,
+            ),
+            ("the same read alone", "work.il", X1326_READ_ALONE_RTLIL, 1),
+            (
+                "a widening placement an output port shares",
+                "work.il",
+                X1326_SHARED_PLACEMENT_RTLIL,
+                1,
+            ),
+            (
+                "the same placement with the $bwmux alone, its S the window (dead)",
+                "work.il",
+                X1326_PLACEMENT_ALONE_RTLIL,
+                1,
+            ),
+            // mununu#1344 — `S` is a free input, not the window: the bits past the end are `x`
+            // on it now, where the placement rule left them 0.
+            (
+                "the placement with its $bwmux alone and a free S (mununu#1344)",
+                "work.il",
+                X1326_PLACEMENT_FREE_WINDOW_RTLIL,
+                1,
+            ),
+            (
+                "the placement a second $bwmux reads on A",
+                "work.il",
+                X1326_PLACEMENT_READ_ON_A_RTLIL,
+                1,
+            ),
+            (
+                "the placement a second $bwmux reads on S",
+                "work.il",
+                X1326_PLACEMENT_READ_ON_S_RTLIL,
+                1,
+            ),
+            (
+                "the placement its $bwmux reads on A and B",
+                "work.il",
+                X1326_PLACEMENT_READ_ON_A_AND_B_RTLIL,
+                1,
+            ),
+            // mununu#1344 — the second window is not the first's: `x` past the end on it now.
+            (
+                "the placement a second $bwmux reads on B with its own S (mununu#1344)",
+                "work.il",
+                X1326_PLACEMENT_SHARED_ON_B_RTLIL,
+                1,
+            ),
+        ];
+        for (what, file, src, anyseq) in cases {
+            let dir = TempDir::new("mununu-x1326-yosys").expect("a temp dir");
+            write_file(&dir.path().join(file), src).expect("the fixture");
+            write_file(&dir.path().join(STAGED_SHIFTX_TECHMAP), SHIFTX_X_TECHMAP)
+                .expect("the techmap");
+            let read = if file.ends_with(".il") {
+                format!("read_rtlil {file}")
+            } else {
+                format!("read_slang --ignore-assertions {file}")
+            };
+            let script = format!(
+                "{read}; hierarchy -top t; proc; flatten; async2sync; chformal -lower; dffunmap; \
+                 {READ_X_AS_FREE}; tee -o counts.txt select -count t:$shiftx; tee -a counts.txt \
+                 select -count t:$anyseq"
+            );
+            run_yosys(
+                &yosys,
+                &script,
+                Duration::from_secs(120),
+                plugin.as_deref(),
+                &dir.path().join("yosys.log"),
+                dir.path(),
+            )
+            .unwrap_or_else(|e| panic!("{what}: {}", e.message));
+            let counts: Vec<usize> = std::fs::read_to_string(dir.path().join("counts.txt"))
+                .expect("the counts")
+                .lines()
+                .filter(|l| l.contains("objects"))
+                .map(|l| {
+                    l.split_whitespace()
+                        .find_map(|w| w.parse().ok())
+                        .unwrap_or_else(|| panic!("{what}: a count in `{l}`"))
+                })
+                .collect();
+            assert_eq!(
+                counts,
+                vec![0, anyseq],
+                "{what}: [$shiftx left, $anyseq made] after the reading"
+            );
+        }
+    }
+
+    /// mununu#1326 / mununu#1344 — the x reading runs the techmap once, over every `$shiftx`,
+    /// before `setundef -anyseq` makes free cells of the `x` constants (no placement select, no
+    /// define: mununu#1344 retired them); it names the techmap by its staged name, and the
+    /// flattened plan stages that file beside the sources (never as one of them).
+    #[test]
+    fn x1326_the_x_reading_maps_shiftx_before_setundef_and_the_plan_stages_the_techmap() {
+        let at = |needle: &str| {
+            READ_X_AS_FREE
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is in the reading: {READ_X_AS_FREE}"))
+        };
+        let every = format!("techmap -map {STAGED_SHIFTX_TECHMAP} t:$shiftx");
+        assert!(
+            at(&every) < at("setundef -anyseq")
+                && !READ_X_AS_FREE.contains("select -set")
+                && !READ_X_AS_FREE.contains("SHIFTX_WRITE_PLACEMENT"),
+            "{READ_X_AS_FREE}"
+        );
+        assert!(
+            SHIFTX_X_TECHMAP.contains("(* techmap_celltype = \"$shiftx\" *)")
+                && !SHIFTX_X_TECHMAP.contains("`ifdef")
+                && !SHIFTX_X_TECHMAP.contains("_TECHMAP_FAIL_")
+                && SHIFTX_X_TECHMAP.contains("{Y_WIDTH{1'bx}} & ~mask"),
+            "{SHIFTX_X_TECHMAP}"
+        );
+        let dir = Path::new("/staging");
+        let plan = plan_lift(X1326_VECTOR, &YosysOptions::default(), dir).expect("a plan");
+        let staged = plan
+            .staged
+            .iter()
+            .find(|(p, _)| p == &dir.join(STAGED_SHIFTX_TECHMAP))
+            .unwrap_or_else(|| panic!("the techmap is staged: {:?}", plan.staged));
+        assert_eq!(staged.1, SHIFTX_X_TECHMAP);
+        assert_eq!(
+            plan.script.matches(STAGED_SHIFTX_TECHMAP).count(),
+            1,
+            "the techmap is named once, by the reading, not read as a source: {}",
+            plan.script
+        );
+        assert!(
+            plan.script.contains("work.sv; hierarchy"),
+            "the sources end at work.sv: {}",
+            plan.script
+        );
+    }
+
+    /// mununu#1303 — a mux whose output reaches only a named wire through a connection keeps its
+    /// mux through the lift: `r` is driven by its `ite` and the model has no anonymous input, on
+    /// the oracle frontend (sv2v, where `opt_muxtree` alone removed it: 2026-12-10, `r3` of the
+    /// minted-expression oracle refused on every property) and on read_slang alike.
+    #[test]
+    fn x1303_a_mux_read_only_by_a_named_wire_keeps_its_mux_through_the_lift() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        for frontend in x1303_frontends() {
+            let yopts = YosysOptions {
+                top: Some("t".to_string()),
+                frontend,
+                ..Default::default()
+            };
+            let btor2 = sv_to_btor2(X1303_NAMED_WIRE_SINK, &yopts).expect("the design lifts");
+            let label = frontend.lift_label();
+            assert!(
+                anonymous_inputs(&btor2).is_empty(),
+                "{label}: the wire's mux was removed and the wire read as an anonymous input:\n{btor2}"
+            );
+            // `r`'s line, then the node it extends (yosys puts the symbol on the extension);
+            // that node is the mux.
+            let fields = |id: &str| -> Vec<&str> {
+                btor2
+                    .lines()
+                    .map(|l| {
+                        l.split(';')
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                    })
+                    .find(|f| f.first() == Some(&id))
+                    .unwrap_or_else(|| panic!("{label}: no node {id} in\n{btor2}"))
+            };
+            let r = btor2
+                .lines()
+                .map(|l| {
+                    l.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                })
+                .find(|f| f.last() == Some(&"r"))
+                .unwrap_or_else(|| panic!("{label}: `r` is not in the model:\n{btor2}"));
+            let mut node = r;
+            while matches!(node[1], "uext" | "sext") {
+                node = fields(node[3]);
+            }
+            assert_eq!(
+                node[1], "ite",
+                "{label}: `r` is not driven by its mux:\n{btor2}"
+            );
+        }
+    }
+
+    /// mununu#1303 — the bracket's `keep` marks do not leak: after the pass the hierarchy
+    /// snapshot carries `keep` on exactly the wires the design marked (here `k`), while the
+    /// clock snapshot, taken on a copy with every named net kept ([`KEEP_NAMED_NETS`]), carries
+    /// it on the unmarked `r` too. A leaked mark would change what `opt_clean` removes there and
+    /// in the backend-loop retry.
+    #[test]
+    fn x1303_the_hierarchy_snapshot_carries_only_the_designs_own_keep() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        let (_, btor2, hier, clocks) = x1303_lift(X1303_USER_KEEP, &yopts);
+        assert_eq!(
+            kept_wires(&hier),
+            vec!["k".to_string()],
+            "the hierarchy snapshot carries the design's keep and no other:\n{hier}"
+        );
+        let on_the_copy = kept_wires(&clocks);
+        assert!(
+            on_the_copy.contains(&"k".to_string()) && on_the_copy.contains(&"r".to_string()),
+            "the clock snapshot's copy keeps every named net: {on_the_copy:?}"
+        );
+        assert!(anonymous_inputs(&btor2).is_empty(), "{btor2}");
+    }
+
+    /// mununu#1303 — the pass's bracket: the design's own `keep`s saved, the named nets marked
+    /// ([`KEEP_NAMED_NETS`], the same selection the snapshots and the retry use), the pass, the
+    /// marks lifted from every wire but the saved ones.
+    #[test]
+    fn x1303_the_dead_branch_pass_runs_inside_the_keep_bracket() {
+        let at = |cmd: &str| {
+            DEAD_MUX_BRANCHES
+                .find(cmd)
+                .unwrap_or_else(|| panic!("`{cmd}` is not in {DEAD_MUX_BRANCHES}"))
+        };
+        let save = at("select -set mununu_user_keep w:* a:keep %i");
+        let mark = at(KEEP_NAMED_NETS);
+        let pass = at("opt_muxtree");
+        let unmark = at("setattr -unset keep w:* @mununu_user_keep %d");
+        assert!(
+            save < mark && mark < pass && pass < unmark,
+            "{DEAD_MUX_BRANCHES}"
+        );
+        assert_eq!(DEAD_MUX_BRANCHES.matches("opt_muxtree").count(), 1);
+        // mununu#1315 — between the marks and the pass: the `x` constants of the cells the merge
+        // may unify become named free cells first (the ones already free marked and left alone),
+        // then the merge, on the SAME cell types and no other, inside the mux selects' cones and
+        // nowhere else, then the pass.
+        let free_before = at("setattr -set mununu_free_before_x 1 t:$anyseq");
+        let early_x = at(&format!("setundef -anyseq {MERGEABLE_COMPARE_CELLS}"));
+        let early_name = at(&format!(
+            "rename -enumerate -pattern {X_STATE_PREFIX}% t:$anyseq a:mununu_free_before_x %d"
+        ));
+        let cmp = at(&format!("select -set mununu_cmp {MERGEABLE_COMPARE_CELLS}"));
+        let cones = at(MERGE_IN_SELECT_CONES);
+        let merge = at("opt_merge @mununu_merge");
+        assert!(
+            mark < free_before
+                && free_before < early_x
+                && early_x < early_name
+                && early_name < cmp
+                && cmp < cones
+                && cones < merge
+                && merge < pass,
+            "{DEAD_MUX_BRANCHES}"
+        );
+        assert_eq!(DEAD_MUX_BRANCHES.matches("opt_merge").count(), 1);
+        assert_eq!(DEAD_MUX_BRANCHES.matches("setundef").count(), 1);
+        // The walk enters a mux through its select alone, follows exactly the mergeable types,
+        // and the set is their intersection with those types (not the mux cells: two muxes with
+        // equal connections and an `x` arm are two values).
+        let walk_rule = format!(
+            "+{}",
+            MERGEABLE_COMPARE_CELLS
+                .split_whitespace()
+                .map(|t| t.trim_start_matches("t:"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert_eq!(
+            MERGE_IN_SELECT_CONES,
+            format!(
+                "select -set mununu_merge t:$mux t:$pmux %u %ci*:+$mux,$pmux[S]:{walk_rule} \
+                 @mununu_cmp %i"
+            )
+        );
+        for excluded in [
+            "$buf", "$mux", "$pmux", "dff", "$mem", "$anyseq", "$eqx", "$nex",
+        ] {
+            assert!(
+                !MERGEABLE_COMPARE_CELLS.contains(excluded),
+                "`{excluded}` cells are never merged: two with equal connections are two values"
+            );
+        }
+    }
+
+    // ----- mununu#1315: the guard mux of a case arm, and what the merge must leave ----------
+
+    /// A sparse enum (three of four encodings) and the FSM frame every shape below shares.
+    fn x1315_fsm(arms: &str) -> String {
+        format!(
+            "module t(input logic clk, input logic rst_n, input logic go, input logic inst, \
+               input logic [1:0] sel, input logic [3:0] len, output logic out);\n\
+               typedef enum logic [1:0] {{ A = 2'b00, B = 2'b01, C = 2'b11 }} st_e;\n\
+               st_e st_q, st_d; logic err;\n\
+               always_comb begin\n\
+                 st_d = st_q; out = 1'b0; err = 1'b0;\n\
+                 {arms}\n\
+               end\n\
+               always_ff @(posedge clk) if (!rst_n) st_q <= A; else st_q <= st_d;\n\
+             endmodule\n"
+        )
+    }
+
+    /// Every shape the bracket of [`DEAD_MUX_BRANCHES`] was measured on (2026-12-11,
+    /// `mununu-sva`, yosys 0.68+120 and 0.71+230 alike), as `(what, source, free cells)`: the
+    /// count of `mununu_x_*` states the lift leaves. The guard shapes go to 0; everything the
+    /// design means stays. The counts of the variants that were rejected are in the comments: a
+    /// row that moves is the fix changing direction, not a tolerance.
+    fn x1315_shapes() -> Vec<(&'static str, String, usize)> {
+        let ff = |arms: &str| {
+            format!(
+                "module t(input logic clk, input logic rst_n, input logic [1:0] sel, \
+                   output logic [3:0] q);\n\
+                   always_ff @(posedge clk) if (!rst_n) q <= '0; else case (sel) {arms} endcase\n\
+                 endmodule\n"
+            )
+        };
+        vec![
+            // dead by VALUE coverage, not by a signal: out of this fix's scope, stays (1 before too)
+            (
+                "a full 2-bit case with no default",
+                ff("2'd0: q <= 4'd1; 2'd1: q <= 4'd2; 2'd2: q <= 4'd4; 2'd3: q <= 4'd8;"),
+                1,
+            ),
+            // the else arm is LIVE (sel == 3 holds q): no cell, before and after
+            (
+                "a 3-arm case whose else arm holds",
+                ff("2'd0: q <= 4'd1; 2'd1: q <= 4'd2; 2'd2: q <= 4'd4;"),
+                0,
+            ),
+            // a written `'x` stays one free cell (`opt_expr -mux_undef` would fold it)
+            (
+                "a written 'x default",
+                ff("2'd0: q <= 4'd1; 2'd1: q <= 4'd2; default: q <= 'x;"),
+                1,
+            ),
+            // OpenTitan edn's shape: `unique case` WITH default, pre-assigned, a nested if in an
+            // arm — yosys-slang's guard mux re-tests the arm's condition with a second compare
+            // cell and an `x` else arm. 1 on the parent (opt_muxtree alone), 0 with the merge.
+            (
+                "a unique case with default and a nested if in an arm",
+                x1315_fsm(
+                    "unique case (st_q) A: begin if (go) st_d = B; end \
+                     B: begin st_d = C; out = 1'b1; end C: st_d = A; default: st_d = A; endcase",
+                ),
+                0,
+            ),
+            // the same without `unique`: the no-match arm is the pre-assigned hold, the guard
+            // the only `x`. 1 on the parent, 0 with the merge.
+            (
+                "a plain sparse case with no default and a nested if",
+                x1315_fsm(
+                    "case (st_q) A: begin if (go) st_d = B; end \
+                     B: begin st_d = C; out = 1'b1; end C: st_d = A; endcase",
+                ),
+                0,
+            ),
+            // `unique` on a sparse enum with NO default: yosys-slang marks it full_case, so the
+            // no-match arm (encoding 2'b10, live by value) is an `x` that must stay; the guard's
+            // goes. 2 on the parent, 1 with the merge.
+            (
+                "a unique case over a sparse enum with no default",
+                x1315_fsm(
+                    "unique case (st_q) A: begin if (go) st_d = B; end \
+                     B: begin st_d = C; out = 1'b1; end C: st_d = A; endcase",
+                ),
+                1,
+            ),
+            // a nested if on a variable assigned EARLIER in the same block: its guard feeds a
+            // SELECT port, outside the mux-tree analysis, and its dead `x` stays (csrng's
+            // `cmd_err_ack`, 15 cells). 3 on the parent, 1 with the merge; documented residue.
+            (
+                "a nested if on a block-local variable",
+                x1315_fsm(
+                    "unique case (st_q) A: begin if (sel == 2'd1) err = 1'b1; \
+                     if (err) begin out = 1'b1; st_d = C; end end \
+                     B: st_d = C; C: st_d = A; default: st_d = A; endcase",
+                ),
+                1,
+            ),
+            // sibling ifs inside an else-if arm, no block-local read: 7 on the parent, 0 now
+            (
+                "sibling ifs inside an else-if arm",
+                x1315_fsm(
+                    "unique case (st_q) A: begin if (sel == 2'd1) st_d = B; \
+                     else if (sel == 2'd2) begin if (inst) st_d = B; \
+                     if (!inst) begin out = 1'b1; st_d = C; end end end \
+                     B: st_d = C; C: st_d = A; default: st_d = A; endcase",
+                ),
+                0,
+            ),
+            // two registers written `'x` are two free values. An unrestricted `opt_merge` gave 1:
+            // yosys-slang drives each with `$buf(x)`, equal connections, one cell — the
+            // under-approximation the type list exists to prevent.
+            (
+                "two registers written 'x",
+                "module t(input logic clk, input logic [1:0] sel, output logic [3:0] a, \
+                   output logic [3:0] b);\n\
+                   always_ff @(posedge clk) begin\n\
+                     case (sel) 2'd0: a <= 4'd1; default: a <= 'x; endcase\n\
+                     case (sel) 2'd0: b <= 4'd1; default: b <= 'x; endcase\n\
+                   end\n\
+                 endmodule\n"
+                    .to_string(),
+                2,
+            ),
+            // two identical logic cells with an `x` input, from two source sites, are two free
+            // values. The type-restricted merge WITHOUT the early free step gave 1 — why the
+            // bracket frees those cells' `x` constants first.
+            (
+                "two identical `a & 1'bx` from two sites",
+                "module t(input logic [3:0] a, output logic p, output logic q);\n\
+                   assign p = a[0] & 1'bx;\n\
+                   assign q = a[0] & 1'bx;\n\
+                 endmodule\n"
+                    .to_string(),
+                2,
+            ),
+            // a named compare read by an `if` AND an output `assign`, duplicated by the arm's
+            // guard: the guard goes (0, control 1), the design's own cell survives the merge and
+            // the public net keeps its name (`x1315_a_duplicated_compare_outside_every_select_cone_stays_two_cells`
+            // reads the outputs).
+            (
+                "a named compare that is both a select and data",
+                "module t(input logic clk, input logic rst_n, input logic sel, input logic ack, \
+                   output logic out_a, output logic [2:0] cnt_q);\n\
+                   typedef enum logic [1:0] {A = 2'd0, B = 2'd1, C = 2'd2} st_e;\n\
+                   st_e st_q, st_d;\n\
+                   wire is_a = (st_q == A);\n\
+                   assign out_a = is_a;\n\
+                   always_comb begin\n\
+                     st_d = st_q;\n\
+                     unique case (st_q) A: if (sel) st_d = B; B: st_d = C; C: st_d = A; \
+                       default: st_d = A; endcase\n\
+                   end\n\
+                   always_ff @(posedge clk or negedge rst_n) begin\n\
+                     if (!rst_n) begin st_q <= A; cnt_q <= '0; end\n\
+                     else begin st_q <= st_d; \
+                       if (is_a && !ack) cnt_q <= cnt_q + 3'd1; else cnt_q <= '0; end\n\
+                   end\n\
+                 endmodule\n"
+                    .to_string(),
+                0,
+            ),
+            // an `x` freed by the bracket (in a logic cell) and one freed by the x reading (a
+            // written default): three cells, three names, one count
+            (
+                "an x freed before the merge and one freed after",
+                "module t(input logic clk, input logic [1:0] sel, input logic [3:0] a, \
+                   output logic p, output logic q, output logic [3:0] r);\n\
+                   assign p = a[0] & 1'bx;\n\
+                   assign q = a[0] & 1'bx;\n\
+                   always_ff @(posedge clk) case (sel) 2'd0: r <= 4'd1; default: r <= 'x; endcase\n\
+                 endmodule\n"
+                    .to_string(),
+                3,
+            ),
+        ]
+    }
+
+    fn x1315_free_cells(btor2: &str) -> usize {
+        btor2
+            .lines()
+            .filter(|l| l.split_whitespace().nth(1) == Some("state") && l.contains(X_STATE_PREFIX))
+            .count()
+    }
+
+    /// mununu#1315 — the class's enumerating test: every case-arm shape the bracket was measured
+    /// on, lifted by the real script, with the free cells it must leave. The two guard shapes
+    /// (edn's and the plain one) fail on the parent at 1. yosys + read_slang gated → the
+    /// tool-required tier.
+    #[test]
+    fn x1315_every_case_arm_shape_keeps_a_written_x_and_loses_the_guard_x() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        let mut wrong = Vec::new();
+        for (what, source, cells) in x1315_shapes() {
+            // The lift runs the unobservable-cell pass before it returns (mununu#1328), so the
+            // cells the bracket made are the states that stayed plus the tally's removed ones;
+            // a removed cell keeps its name on the comment line the pass leaves.
+            let lifted = sv_to_btor2_with_blackboxes(&source, &yopts).expect(what);
+            let btor2 = lifted.btor2;
+            let removed = lifted.dead_free_cells.as_ref().map_or(0, |d| d.removed);
+            let found = x1315_free_cells(&btor2) + removed;
+            if found != cells {
+                wrong.push(format!(
+                    "{what}: {found} free cell(s) ({removed} removed by the pass), {cells} \
+                     expected\n{btor2}"
+                ));
+            }
+            let names: std::collections::BTreeSet<&str> = btor2
+                .lines()
+                .filter(|l| l.contains(X_STATE_PREFIX))
+                .filter_map(|l| l.split_whitespace().find(|w| w.starts_with(X_STATE_PREFIX)))
+                .collect();
+            assert_eq!(
+                names.len(),
+                found,
+                "{what}: every free cell has a name of its own"
+            );
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+    }
+
+    /// mununu#1328 — the dimension that varies is the verb that lifts SystemVerilog. Every lift
+    /// runs the unobservable-cell pass, so every reader counts the same `x` constants and says
+    /// how many were left out: one fixture with a dead cell (a full case's `default`) and a live
+    /// one (a written `'x` an output reads), through every `LiftReader` and every lift entry
+    /// that returns a model (`sv_to_btor2`, `sv_to_btor2_with_lines`,
+    /// `sv_to_btor2_with_blackboxes`, `sv verify-auto`'s `prepare_model`). The per-module lift
+    /// (`translate_sv_per_module_impl`, `sv emit-btor2-per-module`) runs its own scripts and
+    /// reports no lift decision: not in this table. yosys + read_slang gated.
+    #[test]
+    fn x1328_every_sv_verb_counts_the_same_x_constants_after_the_pass() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let source = "module t(input logic clk, input logic [1:0] s, input logic a, \
+                      output logic [1:0] y, output logic [3:0] z);\n\
+                      always_comb begin case (s) 2'd0: y = 2'd1; 2'd1: y = 2'd2; \
+                      2'd2: y = 2'd3; 2'd3: y = 2'd0; default: y = 2'd0; endcase end\n\
+                      always_comb begin if (a) z = 4'd3; else z = 'x; end\nendmodule\n";
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        let counted = |summary: &str| -> usize {
+            summary
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(usize::MAX)
+        };
+        let count_of = |notes: &[crate::adapter::slang::verify_auto::VerificationNote],
+                        kind: &str|
+         -> Option<usize> {
+            notes
+                .iter()
+                .find(|n| n.kind == kind)
+                .map(|n| counted(&n.summary))
+        };
+        // Every reader of a `SvLift` (the `sv` verbs other than verify-auto).
+        let lift = crate::adapter::sv_verify::SvLift {
+            primary_name: "t.sv".to_string(),
+            source: source.to_string(),
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        for reader in crate::adapter::lift_decisions::LiftReader::ALL {
+            let lifted = lift.lift_with_notes(reader).expect("the lift");
+            assert_eq!(
+                x1315_free_cells(&lifted.result),
+                1,
+                "{reader:?}: one cell stays"
+            );
+            assert_eq!(
+                (
+                    count_of(&lifted.lift_notes, "x-read-as-free"),
+                    count_of(&lifted.lift_notes, "x-not-observable"),
+                ),
+                (Some(1), Some(1)),
+                "{reader:?}: one `x` constant read as free, one left out: {:#?}",
+                lifted.lift_notes
+            );
+        }
+        // The entries that return a model.
+        let plain = sv_to_btor2(source, &yopts).expect("sv_to_btor2");
+        assert_eq!(
+            x1315_free_cells(&plain),
+            1,
+            "sv_to_btor2 returns the rewritten lift"
+        );
+        let (with_lines, lines) = sv_to_btor2_with_lines(
+            source,
+            &yopts,
+            crate::adapter::lift_decisions::LiftReader::Cegar,
+        )
+        .expect("sv_to_btor2_with_lines");
+        assert_eq!(with_lines, plain, "one lift, one text");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("1 `x` constant(s)") && l.contains("read as any"))
+                && lines.iter().any(|l| l.contains("cannot be observed")),
+            "the lines carry both facts: {lines:#?}"
+        );
+        let lifted = sv_to_btor2_with_blackboxes(source, &yopts).expect("with_blackboxes");
+        let tally = lifted.dead_free_cells.expect("the lift had free cells");
+        assert_eq!(
+            (tally.checked, tally.removed, tally.kept, tally.stopped),
+            (2, 1, 1, 0)
+        );
+        assert_eq!(lifted.btor2, plain);
+        // `sv verify-auto`'s model is the same lift, and its report carries the same tally.
+        // One property, or `prepare_model` returns before the lift.
+        let annotated = format!("// @mununu_guarantee (z <= 15)\n{source}");
+        let report = crate::planner::verify_auto(
+            &[("t.sv".to_string(), annotated)],
+            &yopts,
+            &crate::adapter::slang::verify_auto::VerifyAutoOptions::default(),
+        )
+        .expect("verify-auto runs the fixture");
+        assert_eq!(
+            report.diagnostics.x_constants.as_ref().map(|x| x.count),
+            Some(1),
+            "verify-auto counts the cells that stayed"
+        );
+        assert_eq!(
+            report
+                .diagnostics
+                .dead_free_cells
+                .as_ref()
+                .map(|d| (d.removed, d.kept)),
+            Some((1, 1))
+        );
+        // `sv cdc-lint` walks the netlist and says the same in its lines.
+        let cdc = crate::adapter::sv_verify::sv_cdc_lint(&lift, &[]).expect("cdc-lint");
+        assert!(
+            cdc.notes.iter().any(|n| n.contains("cannot be observed")),
+            "cdc-lint's lines say what the pass left out: {:#?}",
+            cdc.notes
+        );
+    }
+
+    /// mununu#1315 (R3) — the reproducer: csrng's `cmd_err_ack` shape, a nested `if` on a
+    /// block-local variable inside a `case` arm, lifted and verified through `verify_auto`.
+    /// yosys-slang materialises the variable's value-at-that-point as `ite(arm, 1, x)` whose `x`
+    /// is picked only outside the arm and read only inside it, so no mux pass removes it and
+    /// the parent reports one `x` constant read as free (`x-read-as-free`, 15 of them on
+    /// csrng). After the unobservable-cell pass the report counts none: the cell is left out of
+    /// the model before any engine sees it. Only surfaces the parent has are read here, so
+    /// `make verify-repro` can build this test against it. yosys + read_slang gated → the
+    /// tool-required tier.
+    #[test]
+    fn x1315_the_guard_x_of_a_nested_if_inside_a_case_arm_is_not_read_as_free() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let source = "// @mununu_guarantee (st_o <= 3)\n\
+            module t(input logic clk, input logic rst_n, input logic a, input logic b, \
+            output logic pop, output logic [1:0] st_o);\n\
+            typedef enum logic [1:0] {IDLE, RUN, DONE} st_e; st_e st_q, st_d;\n\
+            logic err;\n\
+            always_comb begin\n  st_d = st_q; pop = 1'b0; err = 1'b0;\n\
+              unique case (st_q)\n    IDLE: if (a) st_d = RUN;\n\
+                RUN: begin\n      if (b) err = 1'b1;\n      if (err) begin pop = 1'b1; \
+            st_d = DONE; end\n    end\n    DONE: st_d = IDLE;\n    default: st_d = IDLE;\n\
+              endcase\nend\n\
+            always_ff @(posedge clk or negedge rst_n) if (!rst_n) st_q <= IDLE; \
+            else st_q <= st_d;\n\
+            assign st_o = st_q;\nendmodule\n";
+        let sources = vec![("t.sv".to_string(), source.to_string())];
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        let report = crate::planner::verify_auto(
+            &sources,
+            &yopts,
+            &crate::adapter::slang::verify_auto::VerifyAutoOptions::default(),
+        )
+        .expect("verify_auto lifts and verifies the shape");
+        let read_as_free = report
+            .diagnostics
+            .x_constants
+            .as_ref()
+            .map_or(0, |x| x.count);
+        let notes: Vec<&str> = report
+            .notes
+            .iter()
+            .filter(|n| n.kind == "x-read-as-free")
+            .map(|n| n.summary.as_str())
+            .collect();
+        assert_eq!(
+            (read_as_free, notes.len()),
+            (0, 0),
+            "the arm's guard `x` is not an `x` constant of the design: {notes:?}"
+        );
+        let probe = report
+            .properties
+            .iter()
+            .find(|p| p.name.contains("ann_guarantee"))
+            .expect("the @mununu_guarantee row is present");
+        assert!(
+            matches!(
+                probe.outcome,
+                crate::adapter::slang::verify_auto::VerifyOutcome::Holds
+            ),
+            "a two-bit register is at most 3: {:?}",
+            probe.outcome
+        );
+    }
+
+    /// mununu#1315 — the merge is confined to the mux selects' cones: a compare duplicated
+    /// OUTSIDE every select cone (two output `assign`s of the same compare) stays two cells and
+    /// two outputs, where the type-wide merge left one cell and `q` an alias of `p`
+    /// (`connect \q \p` in the dump) — the aliasing that put `lane_arbiter.sv:60` into a cone it
+    /// is not in. And inside a select cone the design's own named compare survives the merge with
+    /// the arm's guard, the public net keeping its name: `out_a` is an output of the model.
+    /// yosys + read_slang gated → the tool-required tier.
+    #[test]
+    fn x1315_a_duplicated_compare_outside_every_select_cone_stays_two_cells() {
+        if !yosys_available() {
+            eprintln!("yosys with read_slang not available; skipping");
+            return;
+        }
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            frontend: SvFrontend::Slang,
+            ..Default::default()
+        };
+        let btor2 = sv_to_btor2(
+            "module t(input logic [3:0] a, output logic p, output logic q);\n\
+               assign p = (a == 4'd1);\n\
+               assign q = (a == 4'd1);\n\
+             endmodule\n",
+            &yopts,
+        )
+        .expect("the lift");
+        let eq_nodes = btor2
+            .lines()
+            .filter(|l| l.split_whitespace().nth(1) == Some("eq"))
+            .count();
+        assert_eq!(
+            eq_nodes, 2,
+            "two compare cells, neither in a select cone:\n{btor2}"
+        );
+        for out in ["p", "q"] {
+            assert!(
+                btor2.lines().any(|l| {
+                    let mut w = l.split_whitespace();
+                    w.nth(1) == Some("output") && w.nth(1) == Some(out)
+                }),
+                "`{out}` is an output of the model:\n{btor2}"
+            );
+        }
+        assert_eq!(x1315_free_cells(&btor2), 0);
+        let (what, source, cells) = x1315_shapes()
+            .into_iter()
+            .find(|(what, _, _)| *what == "a named compare that is both a select and data")
+            .expect("the shape is in the table");
+        let btor2 = sv_to_btor2(&source, &yopts).expect(what);
+        assert_eq!(x1315_free_cells(&btor2), cells, "{what}:\n{btor2}");
+        assert!(
+            btor2.lines().any(|l| {
+                let mut w = l.split_whitespace();
+                w.nth(1) == Some("output") && w.nth(1) == Some("out_a")
+            }),
+            "the public net of the compare that survived the merge is an output of the model:\n{btor2}"
+        );
+    }
+
+    /// mununu#1315 — a cell the bracket frees (an `x` in a logic cell, before the merge) is in
+    /// the same name space and on the same report path as one the x reading frees after
+    /// `dffunmap`: `lift_decisions::x_constants` counts both and names what each reaches.
+    #[test]
+    fn x1315_an_x_freed_before_the_merge_is_counted_like_one_freed_after() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let (what, source, cells) = x1315_shapes()
+            .into_iter()
+            .find(|(what, _, _)| what.starts_with("an x freed before"))
+            .expect("the early-and-late shape");
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        let btor2 = sv_to_btor2(&source, &yopts).expect(what);
+        let x = crate::adapter::lift_decisions::x_constants(&btor2).expect("free cells");
+        assert_eq!((x.count, x.bits), (cells, 1 + 1 + 4), "{what}\n{btor2}");
+        for name in ["p", "q", "r"] {
+            assert!(
+                x.reaches.iter().any(|r| r == name),
+                "{name} is reached by one of them: {:?}\n{btor2}",
+                x.reaches
+            );
+        }
+    }
+
+    /// mununu#1303 — the pass that drops dead mux branches runs right after `proc`, never after
+    /// `dffunmap`: there it left a 16-bit register written in part and its neighbour written in
+    /// full undriven (measured 2026-12-10 in `mununu-sva`: 3 states → 1, yosys "No driver for
+    /// signal \\b_q"), and the x reading made free inputs of them. The lift of the two registers
+    /// carries both, whole (mununu#1318: on the 2026-08-24 plugin it carried a third state, the
+    /// free cell of `a_q`'s unwritten bits — the plugin's defect, fixed in the 2026-12-10 suite).
+    /// yosys + read_slang gated → the tool-required tier.
+    #[test]
+    fn x1303_a_partially_written_register_keeps_its_state_cells_through_the_x_reading() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let yopts = YosysOptions {
+            top: Some("partsel".to_string()),
+            ..Default::default()
+        };
+        let lifted = sv_to_btor2_with_blackboxes(X1303_PARTSEL, &yopts).expect("the design lifts");
+        let btor2 = &lifted.btor2;
+        let states: Vec<&str> = btor2
+            .lines()
+            .filter(|l| l.split_whitespace().nth(1) == Some("state"))
+            .collect();
+        // mununu#1318 — on the plugin of oss-cad-suite 2026-12-10 (sv-elab PR #397) `a_q` is one
+        // whole register: its unwritten bits hold their reset value, and the x reading has no
+        // cell to add. The 2026-08-24 plugin split it into a 4-bit flop and twelve `x` bits (3
+        // states here, one of them the reading's); that plugin is below YOSYS_MIN_VERSION now,
+        // and `partial_writes_split_by_the_plugin` refuses its lift by the register's name.
+        // The count is version-independent: a cell the unobservable-cell pass removed (mununu#1315)
+        // is a `zero` in the text and counted from the tally, so a plugin that split the register
+        // fails this assertion whether or not the pass could prove its cell unobservable.
+        let removed = lifted.dead_free_cells.as_ref().map_or(0, |t| t.removed);
+        assert_eq!(
+            states.len(),
+            2,
+            "the two registers, whole, and no free cell:\n{btor2}"
+        );
+        assert_eq!(
+            states.iter().filter(|l| l.contains(X_STATE_PREFIX)).count() + removed,
+            0,
+            "the x reading adds nothing to a register the plugin lifts whole (kept + removed):\n{btor2}"
+        );
+    }
+
+    /// mununu#1303 — the x pass sees only the undefs the design can observe. `proc` leaves a
+    /// dead undef in the mux tree of `if (!rst) q <= 0; else case (q) …` (the inner mux's else
+    /// branch, overridden by the outer mux); the first row has no `x` in its source and gets no
+    /// `mununu_x_*` cell, the second writes `'x` in a `default:` branch and gets exactly one.
+    /// yosys + read_slang gated → the `mununu-sva` image.
+    #[test]
+    #[ignore = "requires the mununu-sva image (yosys + slang); run by the e2e sweep"]
+    fn e2e_x1303_a_dead_undef_of_the_mux_tree_is_not_an_x_constant() {
+        let yopts = YosysOptions {
+            top: Some("t".to_string()),
+            ..Default::default()
+        };
+        for (arm, cells) in [("2'd0", 0usize), ("'x", 1)] {
+            let btor2 = sv_to_btor2(&x1303_case(arm), &yopts).expect("the design lifts");
+            let found = btor2.lines().filter(|l| l.contains(X_STATE_PREFIX)).count();
+            assert_eq!(
+                found, cells,
+                "`default: st <= {arm}`: {cells} x cell(s) expected in\n{btor2}"
+            );
+        }
+    }
+
+    // ----- mununu#1215: a lift entry reports what the lift cut, or refuses ------------------
+
+    /// A design that instantiates a module with no body: the lift cuts `ext` to free outputs.
+    const X1215_CUT: &str = "\
+(* blackbox *)
+module ext(input logic clk, input logic a, output logic y);
+endmodule
+module top(input logic clk, input logic rst, input logic a, output logic ok);
+  logic y;
+  ext u_ext(.clk(clk), .a(a), .y(y));
+  logic seen;
+  always_ff @(posedge clk) if (rst) seen <= 1'b0; else seen <= seen | y;
+  assign ok = !seen;
+endmodule
+";
+
+    /// The class's enumerating test (mununu#1215): every entry of the lift × a cut module.
+    /// An entry with a report names the module in it; an entry with none refuses, by the
+    /// module's name. A new entry is a row here.
+    #[test]
+    fn x1215_every_lift_entry_reports_a_cut_module_or_refuses_it() {
+        if !yosys_available() {
+            eprintln!("skipping: no yosys that reads slang here");
+            return;
+        }
+        let yopts = YosysOptions {
+            top: Some("top".into()),
+            ..Default::default()
+        };
+        let names_the_cut = |entry: &str, text: &str| {
+            assert!(
+                text.contains("ext") && text.contains("no body"),
+                "{entry}: the cut module is not named: {text}"
+            );
+        };
+
+        // With a report.
+        let lifted = sv_to_btor2_with_blackboxes(X1215_CUT, &yopts).expect("the lift");
+        assert_eq!(lifted.blackboxed_modules, vec!["ext".to_string()]);
+
+        let out = translate_sv(X1215_CUT, &AdapterOptions::default(), &yopts).expect("the model");
+        let cut: Vec<&str> = out
+            .warnings
+            .iter()
+            .map(|w| w.message.as_str())
+            .filter(|m| m.contains(crate::adapter::lift_decisions::BLACKBOX_CUT))
+            .collect();
+        assert_eq!(cut.len(), 1, "translate_sv: {:#?}", out.warnings);
+        names_the_cut("translate_sv", cut[0]);
+
+        let found = sv_discover_state_cells(X1215_CUT, &yopts).expect("the cells");
+        let names: Vec<&str> = found.cells.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["seen"],
+            "the output of the cut module is a free value, not a register"
+        );
+        assert_eq!(found.lift_notes.len(), 1, "{:#?}", found.lift_notes);
+        names_the_cut("sv_discover_state_cells", &found.lift_notes[0]);
+
+        // With none.
+        let refusals = [
+            ("sv_to_btor2", sv_to_btor2(X1215_CUT, &yopts).err()),
+            (
+                "translate_sv_per_module",
+                translate_sv_per_module(
+                    X1215_CUT,
+                    &AdapterOptions::default(),
+                    &YosysOptions {
+                        per_module_btor: true,
+                        ..yopts.clone()
+                    },
+                )
+                .err(),
+            ),
+            (
+                "translate_sv_per_module_with_connectivity",
+                translate_sv_per_module_with_connectivity(
+                    X1215_CUT,
+                    &AdapterOptions::default(),
+                    &YosysOptions {
+                        per_module_btor: true,
+                        ..yopts.clone()
+                    },
+                )
+                .err(),
+            ),
+        ];
+        for (entry, err) in refusals {
+            let err = err.unwrap_or_else(|| panic!("{entry} lifted a cut module and said nothing"));
+            names_the_cut(entry, &err.message);
+            assert!(
+                err.message.contains("Add the source"),
+                "{entry}: the refusal names what the user can do: {}",
+                err.message
+            );
+        }
+
+        // The control: a design with every body lifts through each of them with nothing said.
+        let whole = X1215_CUT
+            .replace("(* blackbox *)\n", "")
+            .replace("output logic y);\n", "output logic y);\n  assign y = a;\n");
+        let out = translate_sv(&whole, &AdapterOptions::default(), &yopts).expect("the model");
+        assert!(
+            out.warnings.iter().all(|w| !w
+                .message
+                .contains(crate::adapter::lift_decisions::BLACKBOX_CUT)),
+            "{:#?}",
+            out.warnings
+        );
+        assert!(
+            sv_discover_state_cells(&whole, &yopts)
+                .expect("the cells")
+                .lift_notes
+                .is_empty()
+        );
+        sv_to_btor2(&whole, &yopts).expect("sv_to_btor2 lifts a design with every body");
+        translate_sv_per_module(
+            &whole,
+            &AdapterOptions::default(),
+            &YosysOptions {
+                per_module_btor: true,
+                ..yopts.clone()
+            },
+        )
+        .expect("the per-module lift takes a design with every body");
+    }
+
+    /// The seam under the test above, with no tool: the lines an entry writes for a lift that
+    /// cut a module, read an `x` as free and ran its script twice, for each of the two readers
+    /// that write lines.
+    #[test]
+    fn x1215_the_lines_of_a_lift_say_each_decision_for_the_reader() {
+        let lifted = SvLiftResult {
+            // A register, the free output of the cut module, and one `x` constant.
+            btor2: "1 sort bitvec 1\n2 state 1 seen\n3 state 1 y\n4 state 1 mununu_x_0\n\
+                    5 or 1 2 3\n6 and 1 5 4\n7 next 1 2 6\n"
+                .to_string(),
+            blackboxed_modules: vec!["ext".to_string()],
+            frontend_used: SvFrontend::Slang,
+            backend_retry: Some("the BTOR backend reported a loop".to_string()),
+            clock_domains: Vec::new(),
+            flat_netlist_json: String::new(),
+            lift_cache: LiftCacheOutcome::Off,
+            dead_free_cells: None,
+            memory_range: None,
+        };
+        let yopts = YosysOptions::default();
+        for reader in [LiftReader::Model, LiftReader::StateCells, LiftReader::Cegar] {
+            let lines = lift_lines(reader, &lifted, &yopts);
+            let kinds: Vec<&str> = lines
+                .iter()
+                .map(|l| l.split(':').next().unwrap_or_default())
+                .collect();
+            assert_eq!(
+                kinds,
+                ["lift-retry", "x-read-as-free", "blackbox-cut"],
+                "{reader:?}: {lines:#?}"
+            );
+            assert!(
+                lines[2].contains("[ext]") && lines[2].contains(reader.on_a_free_net()),
+                "{reader:?}: the cut names the module and says what the reader may conclude: {}",
+                lines[2]
+            );
+            assert!(lines[1].contains(reader.on_an_x_value()), "{reader:?}");
+        }
+        let none = SvLiftResult {
+            btor2: "1 sort bitvec 1\n2 state 1 seen\n3 next 1 2 2\n".to_string(),
+            blackboxed_modules: Vec::new(),
+            backend_retry: None,
+            ..lifted
+        };
+        assert!(lift_lines(LiftReader::Model, &none, &yopts).is_empty());
+    }
+
+    /// The registers `sv discover` lists are the registers: a state the model picks at every
+    /// step (a cut module's output, an `x` constant) is not one.
+    #[test]
+    fn x1215_the_cells_listed_leave_out_the_free_values() {
+        let btor2 = "1 sort bitvec 1\n2 sort bitvec 4\n3 state 2 count\n4 state 1 y\n\
+                     5 state 2 mununu_x_0\n6 state 1 flag\n7 zero 1\n8 init 1 6 7\n\
+                     9 add 2 3 5\n10 next 2 3 9\n11 next 1 6 4\n";
+        let cells = state_cells_of(btor2).expect("the model parses");
+        assert_eq!(
+            cells,
+            vec![
+                SvStateCell {
+                    name: "count".into(),
+                    width: 4
+                },
+                SvStateCell {
+                    name: "flag".into(),
+                    width: 1
+                },
+            ]
+        );
+    }
+
+    /// The per-instance snapshot names a module after its instance; the refusal names the type,
+    /// once, whether the bodiless module sits under the top or below another instance.
+    #[test]
+    fn x1215_a_cut_module_of_a_per_instance_snapshot_is_named_by_its_type() {
+        let hier = r#"{ "modules": {
+            "top": { "attributes": { "top": "00000000000000000000000000000001" }, "ports": {},
+                     "cells": { "u_h": { "type": "hole$top.u_h" },
+                                "u_m": { "type": "mid$top.u_m" } } },
+            "mid$top.u_m": { "attributes": {}, "ports": {},
+                             "cells": { "u_h": { "type": "hole$top.u_m.u_h" } } },
+            "hole$top.u_h": { "attributes": { "blackbox": "00000000000000000000000000000001" },
+                              "ports": {} },
+            "hole$top.u_m.u_h": { "attributes": { "blackbox": "00000000000000000000000000000001" },
+                                  "ports": {} }
+        } }"#;
+        assert_eq!(cut_module_types(hier, Some("top")), ["hole"]);
+        assert_eq!(
+            cut_module_types(hier, None),
+            ["hole$top.u_h", "hole$top.u_m.u_h"]
+        );
+        assert!(
+            refuse_cut_modules_unreported(
+                "the per-module lift",
+                &cut_module_types(hier, Some("top"))
+            )
+            .expect_err("refused")
+            .message
+            .contains("(hole)")
+        );
+    }
+
+    /// The refusal of an entry with no report names every cut module and what the user can do;
+    /// a lift that cut none is not refused.
+    #[test]
+    fn x1215_a_cut_module_is_refused_by_name_where_there_is_no_report() {
+        assert!(refuse_cut_modules_unreported("the per-module lift", &[]).is_ok());
+        let err = refuse_cut_modules_unreported(
+            "the per-module lift",
+            &["ext".to_string(), "vendor_ram".to_string()],
+        )
+        .expect_err("a cut with nowhere to say it");
+        assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
+        for needed in [
+            "the per-module lift",
+            "ext, vendor_ram",
+            "no body",
+            "Add the source",
+            "`mununu sv verify-auto`",
+        ] {
+            assert!(err.message.contains(needed), "{needed}: {}", err.message);
+        }
+    }
+
+    /// mununu#1318 — the shape the 2026-08-24 plugin leaves, read from two of its snapshots:
+    /// the lift's own `hier.json` (captured 2026-12-12 in `mununu-sva` under
+    /// `MUNUNU_KEEP_YOSYS_TMP`, written before `opt_clean`: the `x` is a `$buf` input), and one
+    /// after `opt_clean` (captured 2026-12-11, `read_slang; hierarchy; proc; opt_clean;
+    /// write_json` on the issue's design: the `x` inlined in the net): `a_q` named by the split,
+    /// `b_q` (written whole) not. The same design under the 2026-12-10 plugin names nothing, and
+    /// a wire the design drives with a partial `'x` itself (`assign w[3:0] = 'x`) names nothing
+    /// on either plugin. The first chain run of the bump (2026-12-12) read only the inlined
+    /// shape, and the head binary on the 2026-08-24 image refused nothing.
+    #[test]
+    fn x1318_a_register_split_by_the_plugin_is_named_and_a_whole_one_or_a_partial_x_wire_is_not() {
+        let split = partial_writes_split_by_the_plugin(include_str!(
+            "testdata/partsel_write_split_by_plugin_lift_script_20260824.json"
+        ));
+        assert_eq!(
+            split,
+            vec!["a_q".to_string()],
+            "the lift's own snapshot, before opt_clean"
+        );
+        assert_eq!(
+            partial_writes_split_by_the_plugin(include_str!(
+                "testdata/partsel_write_split_by_plugin_20260824.json"
+            )),
+            split,
+            "the snapshot after opt_clean"
+        );
+        assert!(
+            partial_writes_split_by_the_plugin(include_str!(
+                "testdata/partsel_write_whole_20261210.json"
+            ))
+            .is_empty()
+        );
+        assert!(
+            partial_writes_split_by_the_plugin(include_str!(
+                "testdata/xwire_partial_x_assign_20260824.json"
+            ))
+            .is_empty()
+        );
+        assert!(partial_writes_split_by_the_plugin("not json").is_empty());
+        let err = refuse_partial_writes_split_by_the_plugin(&split).expect_err("refused");
+        assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
+        for needle in ["a_q", "2026-12-10", "q <= q;", "sv-elab PR #397"] {
+            assert!(err.message.contains(needle), "{}", err.message);
+        }
+        assert!(refuse_partial_writes_split_by_the_plugin(&[]).is_ok());
     }
 
     // ----- Hierarchy JSON parser tests (yosys-free) ------------------
@@ -8416,7 +13414,9 @@ endmodule
             top: Some("dut".into()),
             ..Default::default()
         };
-        let cells = sv_discover_state_cells(dut, &yopts).expect("discover state cells");
+        let cells = sv_discover_state_cells(dut, &yopts)
+            .expect("discover state cells")
+            .cells;
         let wide = cells
             .iter()
             .find(|c| c.name == "wide")
@@ -8716,7 +13716,18 @@ mod lift_cache_tests {
         };
         let m = lift_manifest(src, &base, yosys_id()).expect("manifest");
         assert_eq!(m.format, LIFT_CACHE_FORMAT);
-        assert_eq!(m.staged, vec![("work.sv".to_string(), src.to_string())]);
+        // mununu#1326 — the techmap the x reading names is staged beside the source and keyed
+        // with it: a change to it re-lifts every design.
+        assert_eq!(
+            m.staged,
+            vec![
+                ("work.sv".to_string(), src.to_string()),
+                (
+                    STAGED_SHIFTX_TECHMAP.to_string(),
+                    SHIFTX_X_TECHMAP.to_string()
+                ),
+            ]
+        );
         assert_eq!(m.attempt.frontend, "slang");
         // mununu#1138 — yosys runs inside the staging directory and the script names the
         // staged files relative to it, so the placeholder directory is not in the script.
@@ -8756,8 +13767,9 @@ mod lift_cache_tests {
             .additional_sources
             .push(("peer.sv".into(), "module p; endmodule\n".into()));
         let m2 = lift_manifest(src, &extra, yosys_id()).expect("manifest");
-        assert_eq!(m2.staged.len(), 2);
+        assert_eq!(m2.staged.len(), 3, "the sources, then the techmap");
         assert_eq!(m2.staged[1].0, "peer.sv");
+        assert_eq!(m2.staged[2].0, STAGED_SHIFTX_TECHMAP);
         assert_ne!(key(&extra, src), k0);
         let mut merged = base.clone();
         merged.merge_clock_domains = true;
@@ -8919,5 +13931,856 @@ mod lift_cache_tests {
             "the lift under MUNUNU_KEEP_YOSYS_TMP ran the tools and kept its directory"
         );
         assert_eq!(lift().cache, LiftCacheOutcome::Hit);
+    }
+}
+
+/// mununu#1324 — the clock-domain scan on the netlists the lift's own script wrote (captured
+/// 2026-12-12 in `mununu-sva` 2026-12-10 with `MUNUNU_KEEP_YOSYS_TMP`, `clocks.json` after
+/// `flatten` + `opt_clean`; `src` attributes dropped) for every shape of what can lie between a
+/// flop's clock pin and the net it is written on.
+#[cfg(test)]
+pub(crate) mod x1324_tests {
+    use super::*;
+
+    pub(crate) const X1324_BBOX_INV_CLOCKS: &str = r#"{"modules":{"bbox_inv":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[7],"D":[4],"Q":[5]}},"u":{"hide_name":0,"type":"clkbuf","parameters":{},"attributes":{"hdlname":"u"},"connections":{"a":[6],"y":[7]}}},"netnames":{"cb":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"cb","keep":"00000000000000000000000000000001"}},"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk_n":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"clk_n","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_BBOX_INV_HIER: &str = r#"{"modules":{"bbox_inv":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$1":{"hide_name":1,"type":"$buf","parameters":{"WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[6],"Y":[7]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[4],"Q":[5]}},"u":{"hide_name":0,"type":"clkbuf","parameters":{},"attributes":{"hdlname":"u"},"port_directions":{"a":"input","y":"output"},"connections":{"a":[7],"y":[8]}}},"netnames":{"$0y":{"hide_name":1,"bits":[6],"attributes":{}},"cb":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"cb"}},"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk"}},"clk_n":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"clk_n"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0"}}}},"clkbuf":{"attributes":{"mununu_missing_module":"1","blackbox":"00000000000000000000000000000001"},"ports":{"a":{"direction":"input","bits":[2]},"y":{"direction":"output","bits":[3]}},"cells":{},"netnames":{"a":{"hide_name":0,"bits":[2],"attributes":{}},"y":{"hide_name":0,"bits":[3],"attributes":{}}}}}}"#;
+    pub(crate) const X1324_BUF_COPY_CLOCKS: &str = r#"{"modules":{"buf_copy":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk2":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk2","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_DOUBLE_INV_CLOCKS: &str = r#"{"modules":{"double_inv":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$2":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[6],"Y":[7]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[7],"D":[4],"Q":[5]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk_n":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"clk_n","keep":"00000000000000000000000000000001"}},"clk_nn":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"clk_nn","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_ICG_LATCH_CLOCKS: &str = r#"{"modules":{"icg_latch":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"en":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$5":{"hide_name":1,"type":"$dlatch","parameters":{"EN_POLARITY":"00000000000000000000000000000000","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"D":"input","EN":"input","Q":"output"},"connections":{"D":[7],"EN":[2],"Q":[8]}},"$6":{"hide_name":1,"type":"$and","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[2],"B":[8],"Y":[9]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[9],"D":[5],"Q":[6]}},"$procmux$3":{"hide_name":1,"type":"$mux","parameters":{"WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","B":"input","S":"input","Y":"output"},"connections":{"A":[3],"B":["x"],"S":[2],"Y":[7]}}},"netnames":{"$4":{"hide_name":1,"bits":[7],"attributes":{}},"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"en":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"en","keep":"00000000000000000000000000000001"}},"en_l":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"en_l","keep":"00000000000000000000000000000001"}},"gclk":{"hide_name":0,"bits":[9],"attributes":{"hdlname":"gclk","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_INV_DERIVED_CLOCKS: &str = r#"{"modules":{"inv_derived":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"en":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$0":{"hide_name":1,"type":"$and","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[2],"B":[3],"Y":[7]}},"$2":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[7],"Y":[8]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[5],"Q":[6]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"en":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"en","keep":"00000000000000000000000000000001"}},"g":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"g","keep":"00000000000000000000000000000001"}},"gn":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"gn","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_INV_EDGE_CLOCKS: &str = r#"{"modules":{"inv_edge":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[6],"D":[4],"Q":[5]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk_n":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"clk_n","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_MIXED_EDGES_CLOCKS: &str = r#"{"modules":{"mixed_edges":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q1":{"direction":"output","bits":[4]},"q2":{"direction":"output","bits":[5]},"q3":{"direction":"output","bits":[6]},"q4":{"direction":"output","bits":[7]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[8]}},"$driver$q1":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$q2":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000000","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$q3":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[4],"Q":[6]}},"$driver$q4":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000000","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[4],"Q":[7]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk_n":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"clk_n","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q1":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q1","init":"0","keep":"00000000000000000000000000000001"}},"q2":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q2","init":"0","keep":"00000000000000000000000000000001"}},"q3":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"q3","init":"0","keep":"00000000000000000000000000000001"}},"q4":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"q4","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_MUX_CLK_CLOCKS: &str = r#"{"modules":{"mux_clk":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk_a":{"direction":"input","bits":[2]},"clk_b":{"direction":"input","bits":[3]},"sel":{"direction":"input","bits":[4]},"d":{"direction":"input","bits":[5]},"q":{"direction":"output","bits":[6]},"r":{"direction":"output","bits":[7]}},"cells":{"$0":{"hide_name":1,"type":"$mux","parameters":{"WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","B":"input","S":"input","Y":"output"},"connections":{"A":[3],"B":[2],"S":[4],"Y":[8]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[5],"Q":[6]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[6],"Q":[7]}}},"netnames":{"clk_a":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk_a","keep":"00000000000000000000000000000001"}},"clk_b":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"clk_b","keep":"00000000000000000000000000000001"}},"cm":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"cm","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}},"sel":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"sel","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_NEG_GATE_CLOCKS: &str = r#"{"modules":{"neg_gate":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"en":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$0":{"hide_name":1,"type":"$and","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[2],"B":[3],"Y":[7]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000000","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[7],"D":[5],"Q":[6]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"en":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"en","keep":"00000000000000000000000000000001"}},"g":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"g","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_INV_ENABLE_CLOCKS: &str = r#"{"creator":"Yosys 0.71+230 (git sha1 f144d5186, Release, Clang /usr/bin/clang++ 21.1.8)","modules":{"inv_enable":{"attributes":{"top":"00000000000000000000000000000001","src":"work.sv:1.8"},"ports":{"clk":{"direction":"input","bits":[2]},"en_n":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:2.18-2.23"},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[3],"Y":[7]}},"$1":{"hide_name":1,"type":"$and","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:2.12-2.23"},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[2],"B":[7],"Y":[8]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:4.3"},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:5.3"},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[5],"Q":[6]}}},"netnames":{"$0y":{"hide_name":1,"bits":[7],"attributes":{}},"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001","src":"work.sv:1.25"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001","src":"work.sv:1.48"}},"en_n":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"en_n","keep":"00000000000000000000000000000001","src":"work.sv:1.36"}},"g":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"g","keep":"00000000000000000000000000000001","src":"work.sv:2.8"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001","src":"work.sv:1.62"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001","src":"work.sv:1.76"}}}}}}"#;
+    pub(crate) const X1324_PRE_INV_GATE_CLOCKS: &str = r#"{"creator":"Yosys 0.71+230 (git sha1 f144d5186, Release, Clang /usr/bin/clang++ 21.1.8)","modules":{"pre_inv_gate":{"attributes":{"top":"00000000000000000000000000000001","src":"work.sv:1.8"},"ports":{"clk":{"direction":"input","bits":[2]},"en":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:2.12-2.16"},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[7]}},"$1":{"hide_name":1,"type":"$and","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:2.12-2.21"},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[7],"B":[3],"Y":[8]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:4.3"},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:5.3"},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[5],"Q":[6]}}},"netnames":{"$0y":{"hide_name":1,"bits":[7],"attributes":{}},"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001","src":"work.sv:1.27"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001","src":"work.sv:1.48"}},"en":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"en","keep":"00000000000000000000000000000001","src":"work.sv:1.38"}},"g":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"g","keep":"00000000000000000000000000000001","src":"work.sv:2.8"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001","src":"work.sv:1.62"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001","src":"work.sv:1.76"}}}}}}"#;
+    pub(crate) const X1324_PRE_INV_NEG_Q_CLOCKS: &str = r#"{"creator":"Yosys 0.71+230 (git sha1 f144d5186, Release, Clang /usr/bin/clang++ 21.1.8)","modules":{"pre_inv_neg_q":{"attributes":{"top":"00000000000000000000000000000001","src":"work.sv:1.8"},"ports":{"clk":{"direction":"input","bits":[2]},"en":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:2.12-2.16"},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[7]}},"$1":{"hide_name":1,"type":"$and","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:2.12-2.21"},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[7],"B":[3],"Y":[8]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000000","WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:4.3"},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{"src":"work.sv:5.3"},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[5],"Q":[6]}}},"netnames":{"$0y":{"hide_name":1,"bits":[7],"attributes":{}},"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001","src":"work.sv:1.28"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001","src":"work.sv:1.49"}},"en":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"en","keep":"00000000000000000000000000000001","src":"work.sv:1.39"}},"g":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"g","keep":"00000000000000000000000000000001","src":"work.sv:2.8"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001","src":"work.sv:1.63"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001","src":"work.sv:1.77"}}}}}}"#;
+    pub(crate) const X1324_NEG_ON_INV_CLOCKS: &str = r#"{"modules":{"neg_on_inv":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000000","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[6],"D":[4],"Q":[5]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk_n":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"clk_n","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_PORT_INV_CLOCKS: &str = r#"{"modules":{"port_inv":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$u.q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[6],"D":[4],"Q":[5]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"clk_n":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"clk_n","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","keep":"00000000000000000000000000000001"}},"u.c":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"u c","keep":"00000000000000000000000000000001"}},"u.d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"u d","keep":"00000000000000000000000000000001"}},"u.q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"u q","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_TRUE_CROSSING_CLOCKS: &str = r#"{"modules":{"true_crossing":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk_a":{"direction":"input","bits":[2]},"clk_b":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"qa":{"direction":"output","bits":[5]},"qb":{"direction":"output","bits":[6]},"qn":{"direction":"output","bits":[7]}},"cells":{"$0":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[8]}},"$driver$qa":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$qb":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[3],"D":[5],"Q":[6]}},"$driver$qn":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[8],"D":[5],"Q":[7]}}},"netnames":{"clk_a":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk_a","keep":"00000000000000000000000000000001"}},"clk_an":{"hide_name":0,"bits":[8],"attributes":{"hdlname":"clk_an","keep":"00000000000000000000000000000001"}},"clk_b":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"clk_b","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"qa":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"qa","init":"0","keep":"00000000000000000000000000000001"}},"qb":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"qb","init":"0","keep":"00000000000000000000000000000001"}},"qn":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"qn","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_XOR_CONST_CLOCKS: &str = r#"{"modules":{"xor_const":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]},"r":{"direction":"output","bits":[5]}},"cells":{"$auto$opt_expr.cc:631:replace_const_cells$1":{"hide_name":1,"type":"$not","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[6]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[6],"D":[4],"Q":[5]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"cx":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"cx","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+    pub(crate) const X1324_XOR_SIG_CLOCKS: &str = r#"{"modules":{"xor_sig":{"attributes":{"top":"00000000000000000000000000000001"},"ports":{"clk":{"direction":"input","bits":[2]},"pol":{"direction":"input","bits":[3]},"d":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]},"r":{"direction":"output","bits":[6]}},"cells":{"$0":{"hide_name":1,"type":"$xor","parameters":{"A_SIGNED":"00000000000000000000000000000000","A_WIDTH":"00000000000000000000000000000001","B_SIGNED":"00000000000000000000000000000000","B_WIDTH":"00000000000000000000000000000001","Y_WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"A":"input","B":"input","Y":"output"},"connections":{"A":[2],"B":[3],"Y":[7]}},"$driver$q":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[4],"Q":[5]}},"$driver$r":{"hide_name":1,"type":"$dff","parameters":{"CLK_POLARITY":"00000000000000000000000000000001","WIDTH":"00000000000000000000000000000001"},"attributes":{},"port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[7],"D":[5],"Q":[6]}}},"netnames":{"clk":{"hide_name":0,"bits":[2],"attributes":{"hdlname":"clk","keep":"00000000000000000000000000000001"}},"cx":{"hide_name":0,"bits":[7],"attributes":{"hdlname":"cx","keep":"00000000000000000000000000000001"}},"d":{"hide_name":0,"bits":[4],"attributes":{"hdlname":"d","keep":"00000000000000000000000000000001"}},"pol":{"hide_name":0,"bits":[3],"attributes":{"hdlname":"pol","keep":"00000000000000000000000000000001"}},"q":{"hide_name":0,"bits":[5],"attributes":{"hdlname":"q","init":"0","keep":"00000000000000000000000000000001"}},"r":{"hide_name":0,"bits":[6],"attributes":{"hdlname":"r","init":"0","keep":"00000000000000000000000000000001"}}}}}}"#;
+
+    /// (case, flat netlist, hierarchy snapshot or none).
+    fn captures() -> Vec<(&'static str, &'static str, &'static str)> {
+        vec![
+            ("bbox_inv", X1324_BBOX_INV_CLOCKS, X1324_BBOX_INV_HIER),
+            ("buf_copy", X1324_BUF_COPY_CLOCKS, ""),
+            ("double_inv", X1324_DOUBLE_INV_CLOCKS, ""),
+            ("icg_latch", X1324_ICG_LATCH_CLOCKS, ""),
+            ("inv_derived", X1324_INV_DERIVED_CLOCKS, ""),
+            ("inv_edge", X1324_INV_EDGE_CLOCKS, ""),
+            ("inv_enable", X1324_INV_ENABLE_CLOCKS, ""),
+            ("mixed_edges", X1324_MIXED_EDGES_CLOCKS, ""),
+            ("mux_clk", X1324_MUX_CLK_CLOCKS, ""),
+            ("neg_gate", X1324_NEG_GATE_CLOCKS, ""),
+            ("neg_on_inv", X1324_NEG_ON_INV_CLOCKS, ""),
+            ("port_inv", X1324_PORT_INV_CLOCKS, ""),
+            ("pre_inv_gate", X1324_PRE_INV_GATE_CLOCKS, ""),
+            ("pre_inv_neg_q", X1324_PRE_INV_NEG_Q_CLOCKS, ""),
+            ("true_crossing", X1324_TRUE_CROSSING_CLOCKS, ""),
+            ("xor_const", X1324_XOR_CONST_CLOCKS, ""),
+            ("xor_sig", X1324_XOR_SIG_CLOCKS, ""),
+        ]
+    }
+
+    fn scan(flat: &str, hier: &str) -> Vec<ClockDomain> {
+        clock_domains_with_hierarchy(flat, hier).expect("a netlist")
+    }
+
+    /// Every capture with the domains the scan gives it:
+    /// `(net, posedge, cells, root, through, passes)`. A copy of an input through inverters and
+    /// buffers is keyed on the input and the edge of it; a copy through anything else keeps its
+    /// own net and root; a gate names the edge of each listed clock its cells fire on while it
+    /// passes that clock.
+    type Domain = (
+        &'static str,
+        bool,
+        usize,
+        ClockRoot,
+        Vec<&'static str>,
+        Vec<&'static str>,
+    );
+
+    fn expected() -> Vec<(&'static str, Vec<Domain>)> {
+        use ClockRoot::*;
+        let and = || Derived("$and".into());
+        vec![
+            (
+                "bbox_inv",
+                vec![
+                    ("cb", true, 1, BlackBox("clkbuf".into()), vec![], vec![]),
+                    ("clk", true, 1, Input, vec![], vec![]),
+                ],
+            ),
+            ("buf_copy", vec![("clk", true, 2, Input, vec![], vec![])]),
+            (
+                "double_inv",
+                vec![("clk", true, 2, Input, vec!["posedge clk_nn"], vec![])],
+            ),
+            // `gclk = clk & en_l`, `en_l` a latch output: the gate passes `clk` onto its rising
+            // edge; the latch output is no listed clock, nothing is said of it.
+            (
+                "icg_latch",
+                vec![
+                    ("clk", true, 1, Input, vec![], vec![]),
+                    ("gclk", true, 1, and(), vec![], vec!["posedge clk"]),
+                ],
+            ),
+            // `posedge gn`, `gn = ~(clk & en)`: the gate's falling edge, which is `clk`'s.
+            (
+                "inv_derived",
+                vec![
+                    ("clk", true, 1, Input, vec![], vec![]),
+                    (
+                        "g",
+                        false,
+                        1,
+                        and(),
+                        vec!["posedge gn"],
+                        vec!["negedge clk"],
+                    ),
+                ],
+            ),
+            (
+                "inv_edge",
+                vec![
+                    ("clk", false, 1, Input, vec!["posedge clk_n"], vec![]),
+                    ("clk", true, 1, Input, vec![], vec![]),
+                ],
+            ),
+            // `g = clk & ~en_n`: the inverter is on the enable, the clock passes uninverted.
+            (
+                "inv_enable",
+                vec![
+                    ("clk", true, 1, Input, vec![], vec![]),
+                    ("g", true, 1, and(), vec![], vec!["posedge clk"]),
+                ],
+            ),
+            (
+                "mixed_edges",
+                vec![
+                    ("clk", false, 2, Input, vec!["posedge clk_n"], vec![]),
+                    ("clk", true, 2, Input, vec!["negedge clk_n"], vec![]),
+                ],
+            ),
+            (
+                "mux_clk",
+                vec![
+                    ("clk_a", true, 1, Input, vec![], vec![]),
+                    ("cm", true, 1, Derived("$mux".into()), vec![], vec![]),
+                ],
+            ),
+            // `negedge g`, `g = clk & en`: the gate's falling edge is `clk`'s.
+            (
+                "neg_gate",
+                vec![
+                    ("clk", true, 1, Input, vec![], vec![]),
+                    ("g", false, 1, and(), vec![], vec!["negedge clk"]),
+                ],
+            ),
+            (
+                "neg_on_inv",
+                vec![("clk", true, 2, Input, vec!["negedge clk_n"], vec![])],
+            ),
+            (
+                "port_inv",
+                vec![
+                    ("clk", false, 1, Input, vec!["posedge clk_n"], vec![]),
+                    ("clk", true, 1, Input, vec![], vec![]),
+                ],
+            ),
+            // `posedge g`, `g = ~clk & en`: the gate's rising edge is `clk`'s falling one.
+            (
+                "pre_inv_gate",
+                vec![
+                    ("clk", true, 1, Input, vec![], vec![]),
+                    ("g", true, 1, and(), vec![], vec!["negedge clk"]),
+                ],
+            ),
+            // The same gate beside a `negedge clk` cell: the same edge.
+            (
+                "pre_inv_neg_q",
+                vec![
+                    ("clk", false, 1, Input, vec![], vec![]),
+                    ("g", true, 1, and(), vec![], vec!["negedge clk"]),
+                ],
+            ),
+            (
+                "true_crossing",
+                vec![
+                    ("clk_a", false, 1, Input, vec!["posedge clk_an"], vec![]),
+                    ("clk_a", true, 1, Input, vec![], vec![]),
+                    ("clk_b", true, 1, Input, vec![], vec![]),
+                ],
+            ),
+            (
+                "xor_const",
+                vec![
+                    ("clk", false, 1, Input, vec!["posedge cx"], vec![]),
+                    ("clk", true, 1, Input, vec![], vec![]),
+                ],
+            ),
+            (
+                "xor_sig",
+                vec![
+                    ("clk", true, 1, Input, vec![], vec![]),
+                    ("cx", true, 1, Derived("$xor".into()), vec![], vec![]),
+                ],
+            ),
+        ]
+    }
+
+    /// mununu#1324 — what lies between a flop's clock pin and the net it is written on, one
+    /// capture per shape: the input itself; a buffered copy (folded by `opt_clean`); one
+    /// inverter (`posedge clk_n` = `negedge clk`, directly, through a module port after
+    /// `flatten`, and as `clk ^ 1'b1`, which yosys folds into `$not`); two inverters (the same
+    /// edge: one domain); a `negedge` flop on the inverted copy (the same edge as `posedge
+    /// clk`: one domain); both polarities across four flops (two domains, each with its copy);
+    /// a `$xor` with a signal (parity unknown: `derived`, its own net); a `$mux` of two clocks
+    /// and a latch-based clock gate (`derived`, on the rising edge of the driver's output); an
+    /// inverted gated clock and a `negedge` cell on a gate's output (`derived`, keyed on the
+    /// driver's output and its FALLING edge — the inverter is read the same way as for an
+    /// input); a gate with the inverter before it (`~clk & en`), beside a `posedge` and beside
+    /// a `negedge` cell of `clk`, and a gate with the inverter on its enable (`clk & ~en_n`):
+    /// each names the edge of `clk` its cells fire on while the gate passes; a black-box
+    /// boundary (`rooted at black box`). The reproducer of the issue is the `inv_edge` row: on
+    /// `main` its second domain was `clk_n (posedge, 1 cell)`, an independent input clock.
+    #[test]
+    fn x1324_a_copy_of_an_input_through_inverters_is_keyed_on_the_input_and_its_edge() {
+        let captures = captures();
+        let expected = expected();
+        assert_eq!(
+            captures.iter().map(|c| c.0).collect::<Vec<_>>(),
+            expected.iter().map(|e| e.0).collect::<Vec<_>>(),
+            "one expectation per capture"
+        );
+        for ((name, flat, hier), (_, want)) in captures.into_iter().zip(expected) {
+            type Got = (String, bool, usize, ClockRoot, Vec<String>, Vec<String>);
+            let got: Vec<Got> = scan(flat, hier)
+                .into_iter()
+                .map(|d| (d.net, d.posedge, d.cells, d.root, d.through, d.passes))
+                .collect();
+            let want: Vec<Got> = want
+                .into_iter()
+                .map(|(n, p, c, r, t, g)| {
+                    (
+                        n.to_string(),
+                        p,
+                        c,
+                        r,
+                        t.into_iter().map(String::from).collect(),
+                        g.into_iter().map(String::from).collect(),
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    /// mununu#1324 — the parity of a clock copy is a proof obligation: it is established only
+    /// along a chain of inverters and buffers, every pass-through cell is one or the other, and
+    /// a domain behind any other cell is never keyed onto an input's edge: behind a `$`-cell it
+    /// is keyed on that cell's output and the edge of it (`derived`, the parity of the chain
+    /// between them folded the same way); behind a black box or a cut it keeps its own net and
+    /// root with nothing in `through`.
+    #[test]
+    fn x1324_parity_is_established_only_along_inverters_and_buffers() {
+        const BUFFERS: &[&str] = &["$buf", "$pos", "$_BUF_"];
+        for ty in CLOCK_PASS_THROUGH {
+            assert!(
+                CLOCK_INVERTERS.contains(ty) != BUFFERS.contains(ty),
+                "{ty}: an inverter or a buffer, not both and not neither"
+            );
+        }
+        for ty in CLOCK_INVERTERS.iter().chain(BUFFERS) {
+            assert!(CLOCK_PASS_THROUGH.contains(ty), "{ty} is a pass-through");
+        }
+        for (name, flat, hier) in captures() {
+            for d in scan(flat, hier) {
+                if !matches!(d.root, ClockRoot::Input | ClockRoot::Derived(_)) {
+                    assert!(
+                        d.through.is_empty(),
+                        "{name}: {} is keyed on its own net",
+                        d.net
+                    );
+                }
+                // An edge on a listed clock is read off one `$and` / `$or` only.
+                if !matches!(&d.root, ClockRoot::Derived(t) if CLOCK_GATES.contains(&t.as_str())) {
+                    assert!(d.passes.is_empty(), "{name}: {} passes nothing", d.net);
+                }
+            }
+        }
+        // The walk itself: one inverter flips, two restore, a buffer keeps.
+        let drivers = clock_drivers(
+            &serde_json::json!({
+                "ports": {"clk": {"direction": "input", "bits": [2]}},
+                "cells": {
+                    "n1": {"type": "$not", "port_directions": {"A": "input", "Y": "output"}, "connections": {"A": [2], "Y": [3]}},
+                    "n2": {"type": "$not", "port_directions": {"A": "input", "Y": "output"}, "connections": {"A": [3], "Y": [4]}},
+                    "b1": {"type": "$buf", "port_directions": {"A": "input", "Y": "output"}, "connections": {"A": [4], "Y": [5]}},
+                    "x1": {"type": "$xor", "port_directions": {"A": "input", "B": "input", "Y": "output"}, "connections": {"A": [2], "B": [6], "Y": [7]}}
+                }
+            }),
+            &HashMap::new(),
+        );
+        let walk = |bit| {
+            let w = drivers.root_of(bit);
+            (w.root, w.end, w.inverted)
+        };
+        assert_eq!(walk(2), (ClockRoot::Input, 2, false));
+        assert_eq!(walk(3), (ClockRoot::Input, 2, true));
+        assert_eq!(walk(4), (ClockRoot::Input, 2, false));
+        assert_eq!(walk(5), (ClockRoot::Input, 2, false));
+        assert_eq!(walk(7), (ClockRoot::Derived("$xor".into()), 7, false));
+        // Behind a `$`-cell the parity is the chain's between the cell and the pin: an
+        // inverted copy of the `$xor` output ends at the `$xor`, inverted.
+        let drivers = clock_drivers(
+            &serde_json::json!({
+                "ports": {"clk": {"direction": "input", "bits": [2]}},
+                "cells": {
+                    "x1": {"type": "$xor", "port_directions": {"A": "input", "B": "input", "Y": "output"}, "connections": {"A": [2], "B": [6], "Y": [7]}},
+                    "n1": {"type": "$not", "port_directions": {"A": "input", "Y": "output"}, "connections": {"A": [7], "Y": [8]}}
+                }
+            }),
+            &HashMap::new(),
+        );
+        let w = drivers.root_of(8);
+        assert_eq!(
+            (w.root, w.end, w.inverted),
+            (ClockRoot::Derived("$xor".into()), 7, true)
+        );
+    }
+
+    /// mununu#1324 / mununu#1256 — both edges of one input clock, written directly or through
+    /// an inverted copy: refused without the flag in words that offer no flag (a limit of the
+    /// technique); under the flag the lift goes through with the caveat that neither verdict
+    /// transfers. A copy on the same edge is one domain and lifts by default. Every other
+    /// refused shape still offers the flag.
+    #[test]
+    fn x1324_both_edges_of_one_input_are_refused_without_offering_the_flag() {
+        use crate::adapter::slang::verify_auto_text::{
+            MergedClockShape, merged_clock_domains_note,
+        };
+        let refuse = |domains: &[ClockDomain]| {
+            refuse_merged_clock_domains(domains, &YosysOptions::default(), MergeOptIn::Offered)
+                .err()
+                .map(|e| e.message)
+        };
+        let merged = YosysOptions {
+            merge_clock_domains: true,
+            ..Default::default()
+        };
+        let both_edges = [
+            "inv_edge",
+            "port_inv",
+            "xor_const",
+            "mixed_edges",
+            "true_crossing",
+        ];
+        let one_domain = ["buf_copy", "double_inv", "neg_on_inv"];
+        for (name, flat, hier) in captures() {
+            let domains = scan(flat, hier);
+            let message = refuse(&domains);
+            if both_edges.contains(&name) {
+                let message = message.unwrap_or_else(|| panic!("{name}: refused by default"));
+                let input = domains[0].net.clone();
+                for needle in [
+                    format!("both edges of `{input}`"),
+                    "a limit of the technique".to_string(),
+                    "no flag of this verb changes".to_string(),
+                    "Verify the cells of each edge as a design of their own".to_string(),
+                ] {
+                    assert!(message.contains(&needle), "{name}: {needle}: {message}");
+                }
+                assert!(
+                    !message.contains("--merge-clock-domains"),
+                    "{name}: {message}"
+                );
+                assert!(
+                    refuse_merged_clock_domains(&domains, &merged, MergeOptIn::Offered).is_ok()
+                );
+                let described: Vec<String> = domains
+                    .iter()
+                    .map(|d| describe_clock_domains(std::slice::from_ref(d)))
+                    .collect();
+                assert_eq!(
+                    MergedClockShape::of(&described),
+                    MergedClockShape::NotARunOfTheDesign,
+                    "{name}"
+                );
+                let note = merged_clock_domains_note(&described).expect("a merge");
+                assert!(
+                    note.summary.contains("neither verdict transfers"),
+                    "{name}: {}",
+                    note.summary
+                );
+                assert!(
+                    note.detail.contains("both edges of one clock"),
+                    "{name}: {}",
+                    note.detail
+                );
+                assert!(
+                    note.detail.contains("no flag of this verb"),
+                    "{name}: {}",
+                    note.detail
+                );
+            } else if one_domain.contains(&name) {
+                assert_eq!(message, None, "{name}: one domain lifts by default");
+                assert_eq!(domains.len(), 1, "{name}");
+            } else {
+                let message = message.unwrap_or_else(|| panic!("{name}: refused by default"));
+                assert!(
+                    message.contains("--merge-clock-domains"),
+                    "{name}: the flag is offered: {message}"
+                );
+            }
+        }
+        // Written directly: `posedge clk` and `negedge clk`, no copy.
+        let direct = vec![
+            ClockDomain {
+                net: "clk".into(),
+                posedge: false,
+                cells: 1,
+                root: ClockRoot::Input,
+                through: Vec::new(),
+                passes: Vec::new(),
+            },
+            ClockDomain {
+                net: "clk".into(),
+                posedge: true,
+                cells: 1,
+                root: ClockRoot::Input,
+                through: Vec::new(),
+                passes: Vec::new(),
+            },
+        ];
+        let message = refuse(&direct).expect("refused");
+        assert!(
+            message.contains("both edges of `clk`") && !message.contains("--merge-clock-domains"),
+            "{message}"
+        );
+        assert!(both_edges_of_one_input(&direct).is_some());
+        assert!(both_edges_of_one_input(&direct[1..]).is_none());
+    }
+
+    /// mununu#1324 — how a copy is described: the input and its edge first, then how the design
+    /// wrote it.
+    #[test]
+    fn x1324_a_copy_is_described_by_the_input_and_how_the_design_wrote_it() {
+        let (_, flat, hier) = captures()
+            .into_iter()
+            .find(|c| c.0 == "inv_edge")
+            .expect("inv_edge");
+        assert_eq!(
+            describe_clock_domains(&scan(flat, hier)),
+            "clk (negedge, 1 cell, written as `posedge clk_n`: an inverted copy of `clk`), clk (posedge, 1 cell)"
+        );
+        let (_, flat, hier) = captures()
+            .into_iter()
+            .find(|c| c.0 == "double_inv")
+            .expect("double_inv");
+        assert_eq!(
+            describe_clock_domains(&scan(flat, hier)),
+            "clk (posedge, 2 cells, written as `posedge clk_nn`: a copy of `clk`)"
+        );
+        let (_, flat, hier) = captures()
+            .into_iter()
+            .find(|c| c.0 == "inv_derived")
+            .expect("inv_derived");
+        assert_eq!(
+            describe_clock_domains(&scan(flat, hier)),
+            "clk (posedge, 1 cell), g (negedge, 1 cell, derived: driven by `$and`, on `negedge clk` while the gate passes, written as `posedge gn`: an inverted copy of `g`)"
+        );
+    }
+
+    /// mununu#1324 — what varies is the edge of a listed clock a gate's cells fire on while
+    /// the gate passes that clock, read off ONE `$and` / `$or` cell (`CLOCK_GATES`) and
+    /// compared with that clock's own listed edge. Verilator, 200 random cycles, the gate
+    /// passing: `inv_derived` (`posedge gn`, `gn = ~(clk & en)`), `neg_gate` (`negedge g`,
+    /// `g = clk & en`) and `pre_inv_gate` (`posedge g`, `g = ~clk & en`) never fail the issue's
+    /// assertion beside `posedge clk` while the merged model says VIOLATED, so their shape is
+    /// `NotARunOfTheDesign`; `pre_inv_neg_q` (the same gate beside `negedge clk`) fails at
+    /// t = 40 and `inv_enable` (`clk & ~en_n`, enable low) at t = 35 — runs of the design, the
+    /// conditional derived caveat. Also enumerated: `clk & ~clk2` with all three listed (no
+    /// transfer: one input is enough), a gate whose clock input is not a clock of the list
+    /// (nothing recorded, conditional), the `$mux`, the latch-based gate and the `$xor`
+    /// (conditional), both edges of a listed clock or of the gate's output beside a gate (no
+    /// transfer, as before), a lone derived domain (conditional). Two rules of the previous
+    /// head are retired here: "derived and input domains on different edges claim no
+    /// transfer" — `pre_inv_neg_q` measured it false — and "a `negedge` derived entry beside
+    /// another domain claims no transfer" — for a gate it is this check; for a `$mux` of two
+    /// clocks it was an over-claim (a `negedge` cell on the mux output ticks with `posedge
+    /// clk_a` when the mux selects `clk_b`: argued, not measured); the rows "two gates on both
+    /// edges" and "negedge mux beside an input" are conditional now. Before 33c83f8d:
+    /// `gn (posedge, 1 cell, derived: driven by `$and`)` and "a VIOLATED is then a run of the
+    /// design" for all five gates.
+    #[test]
+    fn x1324_a_derived_clock_on_the_falling_edge_of_its_driver_claims_no_transfer() {
+        use crate::adapter::slang::verify_auto_text::{
+            MergedClockShape as Shape, merged_clock_domains_note,
+        };
+        let described = |domains: &[ClockDomain]| -> Vec<String> {
+            domains
+                .iter()
+                .map(|d| describe_clock_domains(std::slice::from_ref(d)))
+                .collect()
+        };
+        let check = |name: &str, domains: &[ClockDomain], want: Shape| {
+            let described = described(domains);
+            assert_eq!(Shape::of(&described), want, "{name}: {described:?}");
+            let note = merged_clock_domains_note(&described).expect("a merge");
+            assert_eq!(
+                note.summary.contains("neither verdict transfers"),
+                want == Shape::NotARunOfTheDesign,
+                "{name}: {}",
+                note.summary
+            );
+            assert_eq!(
+                note.detail.contains("only under two conditions"),
+                want == Shape::Derived,
+                "{name}: {}",
+                note.detail
+            );
+            if want == Shape::NotARunOfTheDesign {
+                assert!(
+                    note.detail.contains("onto the other edge of it")
+                        && note.detail.contains("with the gating as a clock enable"),
+                    "{name}: {}",
+                    note.detail
+                );
+            }
+        };
+        // (capture, the gate's `passes`, the shape beside the capture's other domain)
+        let gates = [
+            ("inv_derived", "negedge clk", Shape::NotARunOfTheDesign),
+            ("neg_gate", "negedge clk", Shape::NotARunOfTheDesign),
+            ("pre_inv_gate", "negedge clk", Shape::NotARunOfTheDesign),
+            ("pre_inv_neg_q", "negedge clk", Shape::Derived),
+            ("inv_enable", "posedge clk", Shape::Derived),
+            ("icg_latch", "posedge clk", Shape::Derived),
+        ];
+        let no_edge_read = ["mux_clk", "xor_sig"];
+        for (name, flat, hier) in captures() {
+            let domains = scan(flat, hier);
+            if let Some((_, passes, want)) = gates.iter().find(|(n, _, _)| *n == name) {
+                let gate = domains
+                    .iter()
+                    .find(|d| d.derived_from().is_some())
+                    .unwrap_or_else(|| panic!("{name}: a derived domain"));
+                assert_eq!(gate.passes, vec![passes.to_string()], "{name}");
+                check(name, &domains, *want);
+                // Refused by default as derived, the flag offered: the lift under it carries
+                // the caveat checked above.
+                let message = refuse_merged_clock_domains(
+                    &domains,
+                    &YosysOptions::default(),
+                    MergeOptIn::Offered,
+                )
+                .err()
+                .map(|e| e.message)
+                .unwrap_or_else(|| panic!("{name}: refused by default"));
+                assert!(
+                    message.contains("derived from logic")
+                        && message.contains("--merge-clock-domains"),
+                    "{name}: {message}"
+                );
+            } else if no_edge_read.contains(&name) {
+                assert!(domains.iter().all(|d| d.passes.is_empty()), "{name}");
+                check(name, &domains, Shape::Derived);
+            }
+        }
+        let domain =
+            |net: &str, posedge: bool, root: ClockRoot, through: &[&str], passes: &[&str]| {
+                ClockDomain {
+                    net: net.into(),
+                    posedge,
+                    cells: 1,
+                    root,
+                    through: through.iter().map(|t| t.to_string()).collect(),
+                    passes: passes.iter().map(|p| p.to_string()).collect(),
+                }
+            };
+        let gate = || ClockRoot::Derived("$and".into());
+        let input = |net: &str, posedge: bool| domain(net, posedge, ClockRoot::Input, &[], &[]);
+        // `g = clk & ~clk2`, all three listed on `posedge`: one input on the wrong edge is
+        // enough.
+        check(
+            "and of clk and ~clk2",
+            &[
+                input("clk", true),
+                input("clk2", true),
+                domain("g", true, gate(), &[], &["negedge clk2", "posedge clk"]),
+            ],
+            Shape::NotARunOfTheDesign,
+        );
+        // A gate whose clock input is not a clock of the list: nothing read, conditional.
+        check(
+            "gate of an unlisted clock",
+            &[input("clk", true), domain("g", true, gate(), &[], &[])],
+            Shape::Derived,
+        );
+        // A `negedge` cell on the inverted copy of the gate's output: the gate's rising edge,
+        // `clk`'s rising edge.
+        check(
+            "negedge on the inverted gate",
+            &[
+                input("clk", true),
+                domain("g", true, gate(), &["negedge gn"], &["posedge clk"]),
+            ],
+            Shape::Derived,
+        );
+        // A gate passing `clk` onto its rising edge beside a `negedge clk` cell: the other
+        // edge (the mirror of `pre_inv_neg_q`).
+        check(
+            "gate beside a negedge input cell",
+            &[
+                input("clk", false),
+                domain("g", true, gate(), &[], &["posedge clk"]),
+            ],
+            Shape::NotARunOfTheDesign,
+        );
+        // Retired rule: a derived domain beside an input cell on the other edge, with no edge
+        // read (a `$mux`), is conditional — a `negedge` cell on `mux(clk_a, clk_b)` ticks with
+        // `posedge clk_a` when the mux selects `clk_b`.
+        check(
+            "negedge mux beside an input",
+            &[
+                input("clk_a", true),
+                domain("m", false, ClockRoot::Derived("$mux".into()), &[], &[]),
+            ],
+            Shape::Derived,
+        );
+        // Retired rule: two gates on both edges of their own outputs, no clock of the list
+        // among their inputs — conditional (their edges may coincide: one enable rises as the
+        // other falls while the clock is high).
+        check(
+            "two gates on both edges",
+            &[
+                domain("g1", true, gate(), &[], &[]),
+                domain("g2", false, gate(), &[], &[]),
+            ],
+            Shape::Derived,
+        );
+        // Both edges of a listed clock beside a gate: no transfer, as before.
+        check(
+            "both edges of the clock beside a gate",
+            &[
+                input("clk", false),
+                input("clk", true),
+                domain("g", true, gate(), &[], &["posedge clk"]),
+            ],
+            Shape::NotARunOfTheDesign,
+        );
+        // Both edges of the gate's own output: no transfer, as before.
+        check(
+            "both edges of the gate",
+            &[
+                input("clk", true),
+                domain("g", false, gate(), &[], &["negedge clk"]),
+                domain("g", true, gate(), &[], &["posedge clk"]),
+            ],
+            Shape::NotARunOfTheDesign,
+        );
+        // A lone derived domain is in lockstep with itself on either edge.
+        check(
+            "lone gate, falling",
+            &[domain("g", false, gate(), &[], &[])],
+            Shape::Derived,
+        );
+        check(
+            "lone gate, rising",
+            &[domain("g", true, gate(), &[], &[])],
+            Shape::Derived,
+        );
+        // Two independent inputs on different edges can tick together: not a derived shape,
+        // unchanged.
+        check(
+            "two inputs on different edges",
+            &[input("clk_a", true), input("clk_b", false)],
+            Shape::IndependentInputs,
+        );
+    }
+
+    /// mununu#1324 — no caveat over a list with a derived entry affirms a transfer: the
+    /// derived caveat states its two conditions and that the lift checked at most the first,
+    /// the no-transfer caveat denies both, and the divider sentence stands in the derived one.
+    /// Over every capture with a derived domain and every synthetic list of the test above.
+    #[test]
+    fn x1324_no_caveat_with_a_derived_entry_affirms_a_transfer() {
+        use crate::adapter::slang::verify_auto_text::merged_clock_domains_note;
+        const AFFIRMS: &[&str] = &[
+            "is then a run of the design",
+            "VIOLATED transfers",
+            "is a run of the design in which",
+            "tick together — and",
+        ];
+        let described = |domains: &[ClockDomain]| -> Vec<String> {
+            domains
+                .iter()
+                .map(|d| describe_clock_domains(std::slice::from_ref(d)))
+                .collect()
+        };
+        let mut lists: Vec<(String, Vec<String>)> = captures()
+            .into_iter()
+            .map(|(name, flat, hier)| (name.to_string(), scan(flat, hier)))
+            .filter(|(_, d)| d.iter().any(|d| d.derived_from().is_some()))
+            .map(|(name, d)| (name, described(&d)))
+            .collect();
+        for (name, passes) in [
+            ("gate on the same edge", vec!["posedge clk"]),
+            ("gate on the other edge", vec!["negedge clk"]),
+            ("gate of an unlisted clock", vec![]),
+        ] {
+            let mut gate = ClockDomain {
+                net: "g".into(),
+                posedge: true,
+                cells: 1,
+                root: ClockRoot::Derived("$and".into()),
+                through: Vec::new(),
+                passes: passes.into_iter().map(String::from).collect(),
+            };
+            let clk = ClockDomain {
+                net: "clk".into(),
+                posedge: true,
+                cells: 1,
+                root: ClockRoot::Input,
+                through: Vec::new(),
+                passes: Vec::new(),
+            };
+            lists.push((name.into(), described(&[clk, gate.clone()])));
+            gate.root = ClockRoot::Derived("$dff".into());
+            gate.passes.clear();
+            lists.push((
+                format!("{name}, a divider"),
+                described(std::slice::from_ref(&gate)),
+            ));
+        }
+        assert!(lists.len() >= 10, "{}", lists.len());
+        for (name, merged) in lists {
+            let note = merged_clock_domains_note(&merged).expect("a merge");
+            for text in [&note.summary, &note.detail] {
+                for phrase in AFFIRMS {
+                    assert!(!text.contains(phrase), "{name}: {phrase:?} in {text}");
+                }
+            }
+            if !note.summary.contains("neither verdict transfers") {
+                assert!(
+                    note.detail.contains("only under two conditions")
+                        && note.detail.contains("which the lift never checks")
+                        && note
+                            .detail
+                            .contains("A divided clock cannot tick on every step"),
+                    "{name}: {}",
+                    note.detail
+                );
+            }
+        }
+    }
+
+    /// The designs of the captures above that the issue and its variants are made of.
+    pub(crate) const X1324_INV_EDGE_SV: &str = "\
+module inv_edge(input clk, input d, output reg q, output reg r);
+  wire clk_n = ~clk;
+  initial q = 1'b0; initial r = 1'b0;
+  always @(posedge clk) q <= d;
+  always @(posedge clk_n) r <= q;
+  a_follow: assert property (@(posedge clk) r == q);
+endmodule
+";
+    pub(crate) const X1324_NEG_ON_INV_SV: &str = "\
+module neg_on_inv(input clk, input d, output reg q, output reg r);
+  wire clk_n = ~clk;
+  initial q = 1'b0; initial r = 1'b0;
+  always @(posedge clk) q <= d;
+  always @(negedge clk_n) r <= q;
+endmodule
+";
+    pub(crate) const X1324_TRUE_CROSSING_SV: &str = "\
+module true_crossing(input clk_a, input clk_b, input d, output reg qa, output reg qb, output reg qn);
+  wire clk_an = ~clk_a;
+  initial qa = 0; initial qb = 0; initial qn = 0;
+  always @(posedge clk_a) qa <= d;
+  always @(posedge clk_b) qb <= qa;
+  always @(posedge clk_an) qn <= qa;
+endmodule
+";
+    pub(crate) const X1324_INV_DERIVED_SV: &str = "\
+module inv_derived(input clk, input en, input d, output reg q, output reg r);
+  wire g = clk & en; wire gn = ~g;
+  initial q = 1'b0; initial r = 1'b0;
+  always @(posedge clk) q <= d;
+  always @(posedge gn) r <= q;
+  a_x: assert property (@(posedge clk) r == q);
+endmodule
+";
+
+    /// mununu#1324 — the real lift on the issue's design and two variants: the inverted copy
+    /// is both edges of `clk` (refused by default naming them, offering no flag; lifted under
+    /// the flag with the domains the captures show), a `negedge` flop on the copy is one domain
+    /// and lifts by default, and a true two-clock design beside an inverted copy is refused for
+    /// the copy's edges first. The verdict on `inv_edge` under Verilator is on the issue
+    /// (the assertion holds; model-only here: the lift is what is measured).
+    #[test]
+    #[ignore = "requires slang + Yosys (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1324_an_inverted_copy_of_a_clock_is_the_other_edge_of_that_clock() {
+        let opts = |top: &str, merge: bool| YosysOptions {
+            top: Some(top.to_string()),
+            merge_clock_domains: merge,
+            ..Default::default()
+        };
+        let err = sv_to_btor2_with_blackboxes(X1324_INV_EDGE_SV, &opts("inv_edge", false))
+            .err()
+            .expect("both edges of `clk` are refused by default");
+        assert!(
+            err.message.contains("both edges of `clk`")
+                && err
+                    .message
+                    .contains("written as `posedge clk_n`: an inverted copy of `clk`")
+                && err.message.contains("a limit of the technique")
+                && !err.message.contains("--merge-clock-domains"),
+            "{}",
+            err.message
+        );
+        let merged = sv_to_btor2_with_blackboxes(X1324_INV_EDGE_SV, &opts("inv_edge", true))
+            .expect("the flag lifts it");
+        assert_eq!(
+            describe_clock_domains(&merged.clock_domains),
+            "clk (negedge, 1 cell, written as `posedge clk_n`: an inverted copy of `clk`), clk (posedge, 1 cell)"
+        );
+        let one = sv_to_btor2_with_blackboxes(X1324_NEG_ON_INV_SV, &opts("neg_on_inv", false))
+            .expect("the same edge through an inverted copy is one domain");
+        assert_eq!(
+            describe_clock_domains(&one.clock_domains),
+            "clk (posedge, 2 cells, written as `negedge clk_n`: an inverted copy of `clk`)"
+        );
+        let err =
+            sv_to_btor2_with_blackboxes(X1324_TRUE_CROSSING_SV, &opts("true_crossing", false))
+                .err()
+                .expect("refused");
+        assert!(
+            err.message.contains("both edges of `clk_a`")
+                && !err.message.contains("--merge-clock-domains"),
+            "{}",
+            err.message
+        );
+        // The inverted gated clock: keyed on the gate's output and its falling edge, and the
+        // caveat under the flag claims no transfer (before: `gn (posedge, 1 cell, derived …)`
+        // and "a VIOLATED is then a run of the design").
+        let merged = sv_to_btor2_with_blackboxes(X1324_INV_DERIVED_SV, &opts("inv_derived", true))
+            .expect("the flag lifts it");
+        assert_eq!(
+            describe_clock_domains(&merged.clock_domains),
+            "clk (posedge, 1 cell), g (negedge, 1 cell, derived: driven by `$and`, on `negedge clk` while the gate passes, written as `posedge gn`: an inverted copy of `g`)"
+        );
+        let note = crate::adapter::slang::verify_auto_text::lift_clock_notes(&merged.clock_domains)
+            .into_iter()
+            .next()
+            .expect("the caveat");
+        assert!(
+            note.summary.contains("neither verdict transfers"),
+            "{}",
+            note.summary
+        );
     }
 }

@@ -910,6 +910,13 @@
       },
       "type": "array"
     },
+    "notes": {
+      "description": "mununu#1342 — what the posture held, and what it did not: the declared resets held inactive, or, with `assume_clock_reset` and no reset declared, that none was held. Empty otherwise.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "objective": {
       "allOf": [
         {

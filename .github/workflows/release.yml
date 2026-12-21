@@ -39,7 +39,7 @@ jobs:
             archive: tar.gz
           - target: x86_64-apple-darwin
             os: macos-15-intel
-            z3: brew
+            z3: zip-osx
             archive: tar.gz
           - target: aarch64-apple-darwin
             os: macos-latest
@@ -81,6 +81,30 @@ jobs:
           "Z3_BIN=$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           $bin | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           & "$bin\z3.exe" --version
+      # Intel macOS takes the Z3 project's official x64-osx release, as Windows does, and not
+      # Homebrew: Homebrew has no bottles for Intel macOS any more, so `brew install z3` built Z3
+      # and ten dependencies from source in 70 minutes and then exited 1 on a link conflict of a
+      # dependency (python) with the runner image — the v0.5.12 tag run published nothing. bin/
+      # holds `z3` (z3-sys reads the version from it) and libz3.dylib (the build links it, and it
+      # ships in the archive).
+      - name: Z3 (official release zip, Intel macOS)
+        if: matrix.z3 == 'zip-osx'
+        shell: bash
+        run: |
+          set -euo pipefail
+          v=5.1.0
+          asset="z3-$v-x64-osx-13.3"
+          # The zip's sha256 (the release's asset digest); a bump of v changes it.
+          sha=f25cabdb01a32942a42227c36902c0846c759dcaabef4aca3b2e86331447f6ff
+          curl -fsSL -o "$RUNNER_TEMP/z3.zip" "https://github.com/Z3Prover/z3/releases/download/z3-$v/$asset.zip"
+          echo "$sha  $RUNNER_TEMP/z3.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/z3.zip" -d "$RUNNER_TEMP"
+          bin="$RUNNER_TEMP/$asset/bin"
+          echo "Z3_LIBRARY_PATH_OVERRIDE=$bin" >> "$GITHUB_ENV"
+          echo "Z3_BIN=$bin" >> "$GITHUB_ENV"
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/z3" --version
+          otool -D "$bin/libz3.dylib"
       - name: Build
         shell: bash
         run: cargo build --release -p mununu-cli -p mununu-extract
@@ -114,6 +138,17 @@ jobs:
                 codesign --force --sign - "dist/$name/$b"
               done
               otool -L "dist/$name/mununu" | grep z3 ;;
+            zip-osx)
+              # The install name the binary recorded is the one the official dylib carries,
+              # whatever it is; the file itself comes from the unpacked zip.
+              recorded=$(otool -L "dist/$name/mununu" | awk '/libz3/ {print $1; exit}')
+              [ -n "$recorded" ] || { echo "mununu records no libz3 load command" >&2; exit 1; }
+              cp "$Z3_BIN/libz3.dylib" "dist/$name/"
+              for b in mununu mununu-extract; do
+                install_name_tool -change "$recorded" "@executable_path/libz3.dylib" "dist/$name/$b"
+                codesign --force --sign - "dist/$name/$b"
+              done
+              otool -L "dist/$name/mununu" | grep z3 ;;
             apt)
               sudo apt-get install -y patchelf
               so=$(ldconfig -p | awk '/libz3\.so\.4 / {print $NF; exit}')
@@ -130,7 +165,7 @@ jobs:
           case "${{ matrix.z3 }}" in
             brew) brew uninstall --ignore-dependencies z3 ;;
             apt)  sudo apt-get remove -y libz3-dev libz3-4 ;;
-            zip)  rm -rf "$Z3_BIN" ;;
+            zip|zip-osx) rm -rf "$Z3_BIN" ;;
           esac
       - name: Smoke-test the packaged binaries on this OS, without a system Z3
         shell: bash

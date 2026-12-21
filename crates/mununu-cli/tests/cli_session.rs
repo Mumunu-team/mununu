@@ -200,6 +200,206 @@ fn context_eval_reports_satisfying_states() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// mununu#1350 — the issue's model through the verb: `B` carries `go` only on a state it
+/// cannot reach, so under synchronisation on shared labels `go` never fires in `P`, and the
+/// sanity report lists it as never firing. Before, the fold `(A ∥ B) ∥ C` lost `go` from the
+/// intermediate product's alphabet and `C` fired it freely.
+#[test]
+fn x1350_context_eval_blocks_a_label_the_intermediate_product_never_reaches()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("repro_1350.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context repro_bug {
+    automata {
+        automaton A {
+            controllable { }
+            states { state A0 initial; state A1; }
+            transitions {
+                transition A0 -> A1 on label tick;
+                transition A1 -> A0 on label tick;
+                transition A0 -> A0 on label x;
+            }
+        }
+        automaton B {
+            controllable { }
+            states { state B0 initial; state B1; }
+            transitions {
+                transition B1 -> B1 on label x;
+                transition B1 -> B1 on label go;
+            }
+        }
+        automaton C {
+            controllable { }
+            states { state C0 initial; }
+            transitions { transition C0 -> C0 on label go; }
+        }
+    }
+    composition { asynchronous P { members [A, B, C]; } }
+    mu_formulas { formula go_never { over P; body = nu X. (([labels = {go}] false) && [true] X); } }
+}
+"#,
+    )?;
+    let file = path.to_str().unwrap();
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "eval",
+            "--automaton",
+            "P",
+            "--formula",
+            "go_never",
+            file,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Initial states satisfying: 1/1"));
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "eval",
+            "--automaton",
+            "P",
+            "--sanity",
+            file,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("label never fires: go"));
+    Ok(())
+}
+
+/// mununu#1353 — `context eval --minimize` evaluates on a model that keeps its label names: a
+/// guarded box over a label that fires from the start is violated, as it is without
+/// `--minimize`. Before, the minimised model had no label names, so `[labels = {go}] false`
+/// held vacuously.
+#[test]
+fn x1353_context_eval_minimize_keeps_the_label_names() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("repro_1353.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context M {
+    automata {
+        automaton S {
+            controllable { }
+            states { state S0 initial; state S1; state S2; }
+            transitions {
+                transition S0 -> S1 on label go;
+                transition S0 -> S2 on label go;
+                transition S1 -> S1 on label tick;
+                transition S2 -> S2 on label tick;
+            }
+        }
+    }
+    mu_formulas {
+        formula go_never { over S; body = [labels = {go}] false; }
+        formula go_possible { over S; body = <labels = {go}> true; }
+    }
+}
+"#,
+    )?;
+    let file = path.to_str().unwrap();
+    for minimize in [false, true] {
+        // A violated formula exits 2 (the CI gate), a satisfied one 0.
+        for (formula, expected, code) in [
+            ("go_never", "Initial states satisfying: 0/1", 2),
+            ("go_possible", "Initial states satisfying: 1/1", 0),
+        ] {
+            let mut args = vec![
+                "--quiet",
+                "context",
+                "eval",
+                "--automaton",
+                "S",
+                "--formula",
+                formula,
+            ];
+            if minimize {
+                args.push("--minimize");
+            }
+            args.push(file);
+            assert_cmd::cargo::cargo_bin_cmd!("mununu")
+                .args(&args)
+                .assert()
+                .code(code)
+                .stdout(predicate::str::contains(expected));
+        }
+    }
+    Ok(())
+}
+
+/// mununu#1353 (the synthesis sibling) — a controller synthesised over the second automaton of a
+/// context carries that automaton's label names and classes in its `--emit-dsl` snapshot. Before,
+/// it was built over the context's shared label store, where the plant's label ids name another
+/// automaton's labels, and it declared no class.
+#[test]
+fn x1353_context_synth_emits_the_plant_label_names() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("two.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context two {
+    automata {
+        automaton A {
+            controllable { label a1; label a2; }
+            states { state A0 initial; state A1; }
+            transitions { transition A0 -> A1 on label a1; transition A1 -> A0 on label a2; }
+        }
+        automaton B {
+            controllable { label go; }
+            states { state B0 initial; state B1; }
+            transitions { transition B0 -> B1 on label go; transition B1 -> B0 on label back; }
+        }
+    }
+    mu_formulas { formula always { over B; body = nu X. ([] X); } }
+}
+"#,
+    )?;
+    let emitted = temp.path().join("controller.ctxdsl");
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "synth",
+            "--automaton",
+            "B",
+            "--formula",
+            "always",
+            "--emit-dsl",
+            emitted.to_str().unwrap(),
+            path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Realizable: yes"));
+    let dsl = fs::read_to_string(&emitted)?;
+    for name in ["go", "back"] {
+        assert!(
+            dsl.contains(&format!("label {name}")),
+            "`{name}` missing:\n{dsl}"
+        );
+    }
+    for name in ["a1", "a2"] {
+        assert!(
+            !dsl.contains(&format!("label {name}")),
+            "`{name}` is A's:\n{dsl}"
+        );
+    }
+    // The classes are the plant's: `back` is uncontrollable. Before, the controller declared no
+    // class and the snapshot called every step controllable (on every run; the wrong names came
+    // on 8 of 12 runs of 0.5.12, by the order the context registered its automata).
+    assert!(dsl.contains("on label go; // controllable"), "{dsl}");
+    assert!(dsl.contains("on label back; // uncontrollable"), "{dsl}");
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // `mununu verify` — the general N-source verification CLI (A2.5).
 // ---------------------------------------------------------------------------
@@ -527,7 +727,7 @@ const MERGED_KIND: &str = "clock-domains-merged";
 const CAVEAT_LEVEL: &str = "soundness-caveat";
 
 /// Where a command's output carries what the lift merged.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum MergeReport {
     /// JSON: the `lift_notes` array, absent when the lift has nothing to say.
     LiftNotes,
@@ -736,12 +936,10 @@ fn reports_a_merge(report: MergeReport, stdout: &str) -> Result<bool, String> {
     };
     match report {
         MergeReport::LiftNotes => match notes_under("lift_notes")? {
+            // The key is absent when the lift has nothing to say; present, it may carry other
+            // notes (a free start, an `x` read as free) beside or instead of the caveat.
             None => Ok(false),
-            // The key is absent when there is nothing to say: present, it holds the caveat.
-            Some(notes) if notes.iter().any(is_the_caveat) => Ok(true),
-            Some(notes) => Err(format!(
-                "`lift_notes` is present without the caveat: {notes:?}"
-            )),
+            Some(notes) => Ok(notes.iter().any(is_the_caveat)),
         },
         MergeReport::Notes => {
             let notes = notes_under("notes")?.ok_or("the report has no `notes`")?;
@@ -882,6 +1080,107 @@ fn every_sv_verb_under_merge_clock_domains_prints_the_merged_domains() -> Result
     Ok(())
 }
 
+/// mununu#1324 — the two-clock design with `clk_b` an inverted copy of `clk_a`: both edges of
+/// one input, through a copy. `seen` fires on the rising edge, `st` on the falling one.
+fn inverted_copy_design() -> String {
+    TWO_CLOCKS
+        .replace(
+            "input logic clk_a, input logic clk_b,",
+            "input logic clk_a,",
+        )
+        .replace("  logic seen;\n", "  wire clk_b = ~clk_a;\n  logic seen;\n")
+}
+
+/// mununu#1324 — over the binary, one row per `sv` verb and mode (the table above, so
+/// `sv verify-liveness` and `sv cegar` are called as verbs): a flop on an inverted copy of the
+/// input is the input's other edge. Without `--merge-clock-domains` every verb but `cdc-lint`
+/// refuses the design as both edges of `clk_a`, in words that offer no flag; `cdc-lint` never
+/// refuses and lists the copy under the input. With the flag every verb reports the merge, and
+/// what it prints says neither verdict transfers. Before this change the verbs refused "2 clock
+/// domains" offering the flag, and under it said a VIOLATED was a run where they tick together.
+#[test]
+fn every_sv_verb_reads_an_inverted_copy_as_the_other_edge_of_its_clock()
+-> Result<(), Box<dyn Error>> {
+    if !slang_lift_available() {
+        eprintln!("skipped: yosys with read_slang is not available on this host");
+        return Ok(());
+    }
+    let temp = tempdir()?;
+    let path = temp.path().join("inv.sv");
+    fs::write(&path, inverted_copy_design())?;
+    let mut wrong = Vec::new();
+    for row in MERGE_ROWS {
+        for merge in [false, true] {
+            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+            cmd.current_dir(temp.path())
+                .args([
+                    "sv",
+                    row.verb,
+                    path.to_str().unwrap(),
+                    "--top",
+                    "top",
+                    "--quiet",
+                ])
+                .args(row.args);
+            if merge {
+                cmd.arg("--merge-clock-domains");
+            }
+            let output = cmd.output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let verdict: Result<(), String> = if !merge && row.verb != "cdc-lint" {
+                if output.status.success() {
+                    Err("lifted both edges of `clk_a` by default".to_string())
+                } else if !stderr.contains("both edges of `clk_a`")
+                    || !stderr.contains("written as `posedge clk_b`: an inverted copy of `clk_a`")
+                    || !stderr.contains("a limit of the technique")
+                {
+                    Err(format!(
+                        "the refusal does not name both edges of `clk_a`: {stderr}"
+                    ))
+                } else if stderr.contains("--merge-clock-domains") {
+                    Err(format!("the refusal offers the flag: {stderr}"))
+                } else {
+                    Ok(())
+                }
+            } else if !output.status.success() {
+                Err(format!("exit {:?}: {stderr}", output.status.code()))
+            } else {
+                match reports_a_merge(row.report, &stdout) {
+                    Ok(true) if row.report == MergeReport::Domains => {
+                        if stdout.contains("\"through\"") && stdout.contains("posedge clk_b") {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "the lint's domains do not carry the copy: {stdout}"
+                            ))
+                        }
+                    }
+                    Ok(true) if stdout.contains("neither verdict transfers to the design") => {
+                        Ok(())
+                    }
+                    Ok(true) => Err(format!(
+                        "the merge is reported without saying neither verdict transfers: {stdout}"
+                    )),
+                    Ok(false) => Err(format!("no merge reported: {stdout}")),
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err(why) = verdict {
+                wrong.push(format!("{} (merge {merge}): {why}", row.name));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} runs:\n{}",
+        wrong.len(),
+        2 * MERGE_ROWS.len(),
+        wrong.join("\n")
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // mununu#1190 — `sv cegar` lifts what the lift arguments of the other `sv` verbs describe.
 // ---------------------------------------------------------------------------------------------
@@ -982,11 +1281,12 @@ fn sv_cegar_lifts_the_design_its_lift_arguments_describe() -> Result<(), Box<dyn
     };
     let file = [by_param.to_str().unwrap()];
 
-    // The parameter's default: one clock domain, nothing for the lift to report.
+    // The parameter's default: one clock domain, so the lift says nothing of its clocks (other
+    // lift notes may be there).
     let plain = report(&cegar(&file, "st == 1", &[])?)?;
     assert!(
-        plain.get("lift_notes").is_none(),
-        "a lift with nothing to say adds no `lift_notes`: {plain}"
+        kinds(&plain).iter().all(|k| !k.starts_with("clock-")),
+        "a one-clock lift says nothing of its clocks: {plain}"
     );
 
     // `--param SPLIT=1` gives the design a second domain: refused without the opt-in.

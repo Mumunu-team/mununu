@@ -85,7 +85,7 @@
         },
         "merge_clock_domains": {
           "default": false,
-          "description": "Lift a multi-clock design onto the model's one implicit clock instead of refusing it. An UNDER-approximation: the domains only ever tick together, so a HOLDS does not transfer. Also lets through a design clocked only by a derived (gated, divided, muxed) clock, which then ticks on every step, and a clock with no driver in the lifted design (a black box, a cut net, a constant, undriven). Every route reports what was merged: `sv/verify-auto` in `notes`, `sv/cdc-lint` in `domains` and `notes`, the others in `lift_notes`.",
+          "description": "Lift a multi-clock design onto the model's one implicit clock instead of refusing it. Every clock of the model then ticks on every step, so a HOLDS does not transfer to the design. A VIOLATED transfers only when the merged clocks can tick together: several input clocks, or a gated clock. With a divided clock, a clock tied to a constant, a clock with no driver in the lifted design, or both edges of one clock, neither verdict transfers. Also lets through a design clocked only by a derived (gated, divided, muxed) clock, which then ticks on every step, and a clock with no driver in the lifted design (a black box, a cut net, a constant, undriven). Every route reports what was merged: `sv/verify-auto` in `notes`, `sv/cdc-lint` in `domains` and `notes`, the others in `lift_notes`.",
           "type": "boolean"
         },
         "params": {
@@ -230,7 +230,7 @@
     },
     "gate_reset": {
       "default": null,
-      "description": "Reset-gating: drop recognized `disable iff (reset)` guards and pin the reset input inactive at the model level (default `true`). Set `false` to keep the guard and leave the reset free.",
+      "description": "Deprecated, no effect: a run holds only the resets it declares in `resets`, so there is nothing to switch on or off. When it is sent, with either value, the report carries a `gate-reset-ignored` note. `false` together with a non-empty `resets` is an error.",
       "type": [
         "boolean",
         "null"
@@ -303,6 +303,14 @@
         "boolean",
         "null"
       ]
+    },
+    "resets": {
+      "default": [],
+      "description": "The design's resets, declared: each entry `\"signal=low\"` or `\"signal=high\"`, the level at which the reset is active (`\"rst_ni=low\"`). The run starts from the state they leave and holds them inactive; nothing else is taken for a reset. Default empty: nothing is held and nothing is inferred — every input is free, a reset among them. An entry that names no input of the design is an error.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
     },
     "resume_from": {
       "default": null,

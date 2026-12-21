@@ -684,6 +684,10 @@ struct CorpusDesign {
     /// `@mununu_guarantee <mu-formula>` lines prepended to the PRIMARY source.
     annotations: &'static [&'static str],
     config: &'static [(&'static str, u64)],
+    /// The design's reset, declared as `--reset` declares it: (signal, inactive value). The
+    /// tool infers none (mununu#1339), so an entry whose recorded verdict is a verdict out of
+    /// reset names it here; an empty list leaves the reset a free input.
+    resets: &'static [(&'static str, u64)],
     /// (property-name-substring, recorded verdict) — the monotone ledger.
     ledger: &'static [(&'static str, LedgerVerdict)],
 }
@@ -785,10 +789,12 @@ fn corpus_report(
         ..Default::default()
     };
     let config_values = d.config.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    let resets = d.resets.iter().map(|(k, v)| (k.to_string(), *v)).collect();
     // exact-symbolic (ROBDD, 2-valued, ≤40 bits) vs the two cube engines (abstraction-based,
     // no hard bit cap) vs the multi-engine portfolio — selected by `engine.apply`.
     let mut opts = VerifyAutoOptions {
         config_values,
+        resets,
         // the block's own `prim_assert.sv` stub defines INC_ASSERT; the files that cannot be
         // lifted under it carry a `_lift.sv` variant (see `lift_variants`)
         lift_overrides: lift_variants(&root.join(d.dir).join("source")),
@@ -1104,7 +1110,8 @@ const CORPUS: &[CorpusDesign] = &[
             "nu X. ((mu Y. ((bit_cnt_q == 0) or [] Y)) and [] X)",
             "nu Y. ((mu X. ((bit_cnt_q == 0) or <> X)) and [] Y)",
         ],
-        config: &[("rst_ni", 1)], // gate reset (see edn note) for a meaningful recoverability verdict
+        config: &[],
+        resets: &[("rst_ni", 1)], // declared reset (see edn note) for a meaningful recoverability verdict
         ledger: &[
             // Recorded definite verdicts — must be preserved (a flip = a soundness/precision bug).
             ("(mu Y. ((bit_cnt_q == 0) or [] Y))", LedgerVerdict::False), // AG AF: VIOLATED
@@ -1138,13 +1145,17 @@ const CORPUS: &[CorpusDesign] = &[
         // Idle = 9'b011000001 = 193 (enum symbols are NOT folded in the @mununu_guarantee
         // mu-formula path — only in the design's own SVA — so the atom uses the integer).
         annotations: &["nu Y. ((mu X. ((state_q == 193) or <> X)) and [] Y)"],
-        // rst_ni pinned INACTIVE (active-low → 1). The prim_assert shim strips the design's
-        // `disable iff (!rst_ni)` SVA that auto reset-gating relies on, so WITHOUT this pin
-        // reset is a free input that trivially "recovers" to Idle (a reset-trivial False-True).
-        // Pinning makes recoverability MEANINGFUL: recovery must happen via the FSM, not reset.
+        // rst_ni DECLARED as the reset (active-low → inactive at 1): the run starts from the
+        // state it leaves and holds it inactive. The tool infers no reset (mununu#1339), and a
+        // config pin of `rst_ni` would tie the input without a start state, so WITHOUT the
+        // declaration the reset is a free input that trivially "recovers" to Idle (a
+        // reset-trivial False-True). Declaring it makes recoverability MEANINGFUL: recovery
+        // must happen via the FSM, not reset. Every entry below that declares it does so for
+        // this reason (the "edn note").
         // Verified: free escalate ⇒ VIOLATED (the Error trap, edn_main_sm.sv:179 is terminal);
         // EF(AG Error) confirms a permanently-stuck Error is reachable.
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(state_q == 193)", LedgerVerdict::False)], // VIOLATED (Error/Reject traps)
     },
     // prim_esc_receiver — single-clock 5-state escalation FSM ({Idle,Check,PingResp,EscResp,
@@ -1170,7 +1181,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "prim_esc_receiver",
         annotations: &["nu Y. ((mu X. ((state_q == 0) or <> X)) and [] Y)"], // Idle = 0
-        config: &[("rst_ni", 1)], // gate reset (see edn note) — else recovery is reset-trivial
+        config: &[],
+        resets: &[("rst_ni", 1)], // declared reset (see edn note) — else recovery is reset-trivial
         ledger: &[("(state_q == 0)", LedgerVerdict::True)], // HOLDS via COI (recovers to Idle)
     },
     // aes_ctr_fsm — 3-state AES counter-mode FSM (reg `aes_ctr_cs`; CTR_IDLE/CTR_INCR/
@@ -1187,7 +1199,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "aes_ctr_fsm",
         annotations: &["nu Y. ((mu X. ((aes_ctr_cs == 14) or <> X)) and [] Y)"], // CTR_IDLE = 5'b01110 = 14
-        config: &[("rst_ni", 1)], // gate reset (see edn note) — else recovery is reset-trivial
+        config: &[],
+        resets: &[("rst_ni", 1)], // declared reset (see edn note) — else recovery is reset-trivial
         ledger: &[("(aes_ctr_cs == 14)", LedgerVerdict::False)], // VIOLATED (CTR_ERROR trap)
     },
     // rom_ctrl_fsm — 8-state ROM-integrity FSM (mubi-tagged enum; `Done` = {6'b100000,
@@ -1214,6 +1227,10 @@ const CORPUS: &[CorpusDesign] = &[
         top: "rom_ctrl_fsm",
         annotations: &["nu Y. ((mu X. ((state_q == 518) or <> X)) and [] Y)"], // Done = 518
         config: &[],
+        // `rst_ni` is active-low and asynchronous (`negedge rst_ni`, `if (!rst_ni)`). Undeclared it
+        // is a free input and the environment leaves the Invalid trap by resetting, so the
+        // recovery is reset-trivial; declared, the verdict is the one out of reset.
+        resets: &[("rst_ni", 1)],
         ledger: &[("(state_q == 518)", LedgerVerdict::False)], // VIOLATED via COI (Invalid trap)
     },
     // prim_count — dual-redundant hardened counter (primary `cnt_o`, ResetValue 0).
@@ -1227,7 +1244,8 @@ const CORPUS: &[CorpusDesign] = &[
         files: &["prim_count.sv", "prim_assert.sv", "prim_count_pkg.sv"],
         top: "prim_count",
         annotations: &["nu Y. ((mu X. ((cnt_o == 0) or <> X)) and [] Y)"],
-        config: &[("rst_ni", 1)], // gate reset (see edn note) — else recovery is reset-trivial
+        config: &[],
+        resets: &[("rst_ni", 1)], // declared reset (see edn note) — else recovery is reset-trivial
         ledger: &[("(cnt_o == 0)", LedgerVerdict::True)], // HOLDS (clearable via clr_i)
     },
     // ---- tranche 2 (OpenTitan Apache-2.0, byte-exact upstream at 558921c). All reset-gated
@@ -1250,7 +1268,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "prim_arbiter_ppc",
         annotations: &["nu Y. ((mu X. ((gnt_o == 0) or <> X)) and [] Y)"],
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(gnt_o == 0)", LedgerVerdict::True)],
     },
     // prim_arbiter_tree — round-robin arbiter. AG EF (gnt_o==0) no-grant recoverability
@@ -1261,7 +1280,8 @@ const CORPUS: &[CorpusDesign] = &[
         files: &["prim_arbiter_tree.sv", "prim_assert.sv"],
         top: "prim_arbiter_tree",
         annotations: &["nu Y. ((mu X. ((gnt_o == 0) or <> X)) and [] Y)"],
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(gnt_o == 0)", LedgerVerdict::True)],
     },
     // prim_packer_fifo — AG EF (depth_o==0): the packer FIFO is always drainable to empty.
@@ -1273,7 +1293,8 @@ const CORPUS: &[CorpusDesign] = &[
         files: &["prim_packer_fifo.sv", "prim_assert.sv"],
         top: "prim_packer_fifo",
         annotations: &["nu Y. ((mu X. ((depth_o == 0) or <> X)) and [] Y)"],
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(depth_o == 0)", LedgerVerdict::True)], // HOLDS (always drainable) via Mul/shift support
     },
     // prim_esc_sender — 5-state escalation-sender FSM (Idle=0). AG EF Idle recoverability.
@@ -1291,7 +1312,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "prim_esc_sender",
         annotations: &["nu Y. ((mu X. ((state_q == 0) or <> X)) and [] Y)"], // Idle = 0
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(state_q == 0)", LedgerVerdict::True)], // HOLDS (esc_sender recovers to Idle)
     },
     // prim_alert_sender — 7-state alert-sender FSM (Idle=0), the alert-path sibling of
@@ -1318,7 +1340,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "prim_alert_sender",
         annotations: &["nu Y. ((mu X. ((state_q == 0) or <> X)) and [] Y)"], // Idle = 0
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         // mununu#651 (2026-10-10) — CORRECTED False → True. The July row read VIOLATED; on the
         // current lift two independent engines decide HOLDS on the same BTOR2 — the exact
         // engine (full-state ROBDD, once the #651 refusal stopped skipping it) and the
@@ -1346,7 +1369,8 @@ const CORPUS: &[CorpusDesign] = &[
         files: &["usbdev_linkstate.sv", "prim_assert.sv", "prim_filter.sv"],
         top: "usbdev_linkstate",
         annotations: &["nu Y. ((mu X. ((link_state_q == 0) or <> X)) and [] Y)"], // LinkDisconnected = 0
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(link_state_q == 0)", LedgerVerdict::True)], // HOLDS; the cone reads no undriven net
     },
     // aes_cipher_control_fsm — 7-state AES cipher-core FSM (CIPHER_CTRL_IDLE=6'b001001=9).
@@ -1363,7 +1387,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "aes_cipher_control_fsm",
         annotations: &["nu Y. ((mu X. ((aes_cipher_ctrl_cs == 9) or <> X)) and [] Y)"], // CIPHER_CTRL_IDLE = 9
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(aes_cipher_ctrl_cs == 9)", LedgerVerdict::False)], // VIOLATED via COI (cipher error trap)
     },
     // otbn_start_stop_control — OTBN secure-wipe start/stop FSM. Big closure (lc_ctrl/otp/secded)
@@ -1392,7 +1417,8 @@ const CORPUS: &[CorpusDesign] = &[
         // Halt = 8'b00000001 = 1 (the idle/done state; reset state is Initial=167). AG EF Halt
         // = the secure-wipe FSM always returns to idle.
         annotations: &["nu Y. ((mu X. ((state_q == 1) or <> X)) and [] Y)"],
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(state_q == 1)", LedgerVerdict::False)], // VIOLATED via COI (Locked trap)
     },
     // csrng_main_sm — sparse command FSM (MainSmIdle = 6'b110111 = 55). AG EF Idle
@@ -1415,7 +1441,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "csrng_main_sm",
         annotations: &["nu Y. ((mu X. ((state_q == 55) or <> X)) and [] Y)"], // MainSmIdle = 55
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(state_q == 55)", LedgerVerdict::False)], // VIOLATED (MainSmError trap, inputs free)
     },
     // prim_fifo_sync — synchronous FIFO; AG EF (depth_o==0) drainability = HOLDS. `depth_o` is
@@ -1439,7 +1466,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "prim_fifo_sync",
         annotations: &["nu Y. ((mu X. ((depth_o == 0) or <> X)) and [] Y)"],
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(depth_o == 0)", LedgerVerdict::True)],
     },
     // ibex_controller — the lowRISC ibex RISC-V core's main control FSM (ctrl_fsm_e, 4-bit:
@@ -1466,7 +1494,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "ibex_controller",
         annotations: &["nu Y. ((mu X. ((ctrl_fsm_cs == 5) or <> X)) and [] Y)"], // DECODE = 5
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         // HOLDS (exact engine) — the core always returns to executing. Non-spurious (reset gated,
         // DECODE=5 is the real execution state). The cube engines honestly ⊥ (sound-may KleeneBot).
         ledger: &[("(ctrl_fsm_cs == 5)", LedgerVerdict::True)],
@@ -1507,7 +1536,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "keymgr_ctrl",
         annotations: &["nu Y. ((mu X. ((state_q == 865) or <> X)) and [] Y)"], // StCtrlReset = 865
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         // VIOLATED (exact) — the key manager does NOT return to StCtrlReset: its terminal
         // StCtrlDisabled / StCtrlInvalid hardening states only reset escapes (the same
         // SEC_CM sparse-FSM pattern as csrng/edn — an EXPECTED violation, not a finding).
@@ -2036,6 +2066,7 @@ fn e2e_p3_verilator_replays_ag_ef_trap_counterexample() {
             ..Default::default()
         },
         &VerifyAutoOptions {
+            resets: vec![("rst_ni".to_string(), 1)],
             exact_symbolic: true,
             config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
             ..Default::default()
@@ -2089,6 +2120,13 @@ fn e2e_p3_verilator_replays_ag_ef_trap_counterexample() {
         observe_registers: vec!["st_o".to_string()],
     };
     let tb = build_trace_replay_tb_cpp(&cfg).expect("render replay testbench");
+    // mununu#1305 — values the trace gives `x` constants of the design are not driven (the
+    // RTL has no such signal). This design's trap needs none of them: the replay below must
+    // reach it whatever the simulator makes of an `x`.
+    let assumed = mununu_core::adapter::verilator::trace_replay_x_values(&cfg);
+    if !assumed.is_empty() {
+        eprintln!("replay: the trace assumed values for {assumed:?}; not driven");
+    }
 
     // 3. Compile the design + testbench under Verilator and run.
     let ver = locate_verilator().expect("verilator present (mununu-sva)");
@@ -2230,6 +2268,7 @@ fn e2e_sv_mutate_stick_flips_recoverability() {
         ..Default::default()
     };
     let base_opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         exact_symbolic: true,
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         ..Default::default()
@@ -2290,6 +2329,7 @@ fn e2e_sv_mutate_off_by_one_flips_a_threshold_property() {
         ..Default::default()
     };
     let base_opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         exact_symbolic: true,
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         ..Default::default()
@@ -2386,6 +2426,7 @@ fn e2e_opentitan_sva_census() {
         lift_overrides.extend(lift_variants(&root.join(d.dir).join("source")));
         let opts = VerifyAutoOptions {
             config_values: d.config.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            resets: d.resets.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             portfolio: Some(PortfolioMode::Sequential),
             lift_overrides,
             ..Default::default()
@@ -2506,6 +2547,7 @@ endmodule
             ..Default::default()
         },
         &VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             exact_symbolic: true,
             config_values: [("rst_n".to_string(), 1u64)].into_iter().collect(),
             ..Default::default()
@@ -2703,6 +2745,7 @@ fn e2e_opentitan_ip_edn_full() {
         ..Default::default()
     };
     let opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         portfolio: Some(PortfolioMode::Sequential),
         lift_overrides: ip_lift_overrides(&dir),
@@ -2891,6 +2934,9 @@ fn e2e_opentitan_ip_edn_full() {
     // from `Error` the FSM never returns to `Idle`. The main FSM's row is refuted by the trap
     // certificate (ledger §3.18, 2026-10-21) with the path into `Error`; until then it was pinned ⊥ —
     // the state's cone is over the exact cap and the cube certified no MUST path into the trap.
+    // Since mununu#1216 that cone holds the design's `x` constants (73 `mununu_x_<n>` cells on
+    // `main` 60f2a33d); the certificate's free-leaf scan took them for lost drivers and withheld
+    // the search until mununu#1303, and the row shipped ⊥ with no `bottom_reason`.
     // Under the slang-only lift each endpoint row's 405-bit cone is over the exact cap: the exact
     // member refuses it at `prepare`, and its fallback, the scalable recoverability engine, refutes
     // the row with no path (mununu#849, measured on the SVA host 2026-11-05). The row names that
@@ -3092,6 +3138,7 @@ fn e2e_opentitan_ip_csrng_full() {
         ..Default::default()
     };
     let opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         portfolio: Some(PortfolioMode::Sequential),
         lift_overrides: ip_lift_overrides(&dir),
@@ -3290,6 +3337,7 @@ fn e2e_opentitan_ip_edn_sec_cm_posture() {
             config.insert("alert_rx_i".to_string(), 85);
         }
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_ni".to_string(), 1)],
             config_values: config,
             portfolio: Some(PortfolioMode::Sequential),
             lift_overrides: ip_lift_overrides(&dir),
@@ -3428,12 +3476,60 @@ fn e2e_opentitan_ip_edn_sec_cm_posture() {
         "rows off their pins:\n{}",
         drift.join("\n")
     );
+    // How many rows are shown non-vacuous is bounded by how many DECIDE within the wall-clock
+    // budget, which the pins above tolerate per row — so the count is not pinned. Measured
+    // 2026-12-10, each head alone in `mununu-sva`, the same 21 sites (mununu#1317): `main`
+    // 05a57907 7 HOLD / 8 ⊥ → 6 notes; #1314 ab7aab35 (the dead undefs of `proc`'s mux trees
+    // removed, 58 → 38 free cells in the rows' cones) 5 HOLD / 10 ⊥ → 4 notes. A consistent,
+    // model-dependent decide set, not run-to-run variance — 4 on all three heads of #1314, ≥ 6 on
+    // every `main` sweep since #1306: the head's model decides the main FSM row and ack ep1,
+    // which `main`'s does not, and loses the counter row, ack ep3 and the two write-pointer
+    // rows; the two read-pointer rows decided on both. Every deciding chain was non-vacuous on
+    // both heads. The invariant that does not move with the clock: every chain that decides is
+    // shown non-vacuous — one `antecedent-reachable` note, no vacuity finding — the one-hot row
+    // excepted (its documented limit, below), and at least one chain is exercised.
+    let decided: Vec<_> = rows
+        .iter()
+        .copied()
+        .filter(|p| {
+            matches!(p.outcome, VerifyOutcome::Holds)
+                && p.label.as_deref() != Some("FpvSecCmRegWeOnehotCheck_A")
+        })
+        .collect();
+    assert!(!decided.is_empty(), "no chain decided within the budget");
+    for p in &decided {
+        let notes = after
+            .notes
+            .iter()
+            .filter(|n| {
+                n.kind == "antecedent-reachable" && n.property.as_deref() == Some(p.name.as_str())
+            })
+            .count();
+        assert_eq!(
+            notes,
+            1,
+            "{}: a deciding chain is shown non-vacuous once (vacuity={:?})",
+            p.name,
+            p.vacuity.as_ref().map(|v| v.kind.tag())
+        );
+        assert!(
+            p.vacuity.is_none(),
+            "{}: a deciding chain is not vacuous under the posture",
+            p.name
+        );
+    }
+    // The check runs only on rows that hold, so a ⊥ row carries no antecedent note.
     let reachable = after
         .notes
         .iter()
         .filter(|n| n.kind == "antecedent-reachable")
         .count();
-    assert!(reachable >= 6, "{reachable} rows shown non-vacuous");
+    assert_eq!(
+        reachable,
+        decided.len(),
+        "{reachable} rows shown non-vacuous for {} deciding chains",
+        decided.len()
+    );
     // The one-hot row's flag reads the register-write enables, not state: its `cone-fallback`
     // sites cannot raise it, so it stays vacuous — a site-selection limit, recorded, not hidden.
     assert!(
@@ -3489,6 +3585,7 @@ fn e2e_opentitan_ip_edn_stick_flips_the_error_record() {
         ..Default::default()
     };
     let base_opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         portfolio: Some(PortfolioMode::Sequential),
         lift_overrides: ip_lift_overrides(&dir),

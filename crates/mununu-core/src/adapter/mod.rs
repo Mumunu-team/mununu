@@ -253,6 +253,11 @@ pub struct AdapterOptions {
     /// BTOR2 reader takes the JSON in-memory because the BTOR2 source
     /// may itself live in memory (the Yosys driver case).
     pub sidecar_json: Option<String>,
+    /// mununu#1349 — the resets the caller declares for the explicit lift, as `(input, inactive
+    /// value)`: a project source's `options.resets` (`verify::config::declared_resets`). With the
+    /// sidecar's `reset_sequence.reset_input`, the only resets the lift holds inactive and starts
+    /// from; with neither, nothing is held and nothing is inferred from an input's name.
+    pub resets: Vec<(String, u64)>,
     /// Direction map for top-module ports the upstream frontend
     /// captured before any flattening / inlining destroyed the
     /// module-boundary information. Used by the BTOR2 reader (when
@@ -1606,6 +1611,26 @@ pub(crate) fn subprocess_failure_reason(stderr: &str, stdout: &str) -> String {
     } else {
         reason
     }
+}
+
+/// mununu#1302 — the part of a scratch name that keeps two calls apart: the process id, the
+/// clock at the process's first call, and a process-wide count, `<pid>-<start>-<n>`. A server
+/// answers every request from one process, so a name built from the process id and the
+/// request's own data (a row index, a property's name, a cache key) is the same for two requests
+/// at once, and they share the path. The start component is for two processes with one process
+/// id: two containers on one mounted cache or staging directory each count from 0 at a small
+/// pid. A new scratch directory or file takes this in its name; never the process id alone.
+pub(crate) fn per_call_tag() -> String {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static START: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let start = START.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    });
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{start:x}-{call}", std::process::id())
 }
 
 /// The directory mununu creates its per-call working directories under (the lift's staging

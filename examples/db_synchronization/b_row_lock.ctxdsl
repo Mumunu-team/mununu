@@ -1,0 +1,166 @@
+// (b) The same two requests, each holding the row lock from its read to its commit.
+//
+// The implementation this models (PostgreSQL, READ COMMITTED, one transaction per request):
+//
+//   BEGIN;
+//   SELECT edits FROM record WHERE id = $1 FOR UPDATE;   -- a_lock_read<v>: waits while the
+//                                                        --   other transaction holds the row,
+//                                                        --   then reads the latest committed value
+//   -- application computes v + 1
+//   UPDATE record SET edits = $2 WHERE id = $1;          -- a_write<v+1>
+//   COMMIT;                                              -- a_commit: the lock is released
+//   -- or, on any error before COMMIT:
+//   ROLLBACK;                                            -- a_rollback<v>: the lock is released
+//                                                        --   AND the row is back to v
+//
+// Three automata take part in one statement when they share its label: `a_lock_read0` is
+// the client's step, the lock going from Free to HeldA and the row's read of 0, at once —
+// because `SELECT ... FOR UPDATE` acquires the lock and reads in one statement. Both
+// transaction ends release the lock: COMMIT keeps the write, ROLLBACK restores the value
+// the client read (nobody else can have written it while the lock was held).
+//
+// Expected verdicts: no_lost_update HOLDS, row_counts_commits HOLDS, mutual_exclusion HOLDS,
+// no_deadlock HOLDS; both_finish VIOLATED over every interleaving (a starving scheduler, see
+// README) and HOLDS on the weakly fair composition.
+//
+// Validated with mununu 0.5.12; see README.md for the commands and verdicts.
+context lost_update_row_lock {
+    automata {
+        automaton Row {
+            controllable { }
+            states { state V0 initial; state V1; state V2; }
+            transitions {
+                // SELECT ... FOR UPDATE reads the value the row holds now.
+                transition V0 -> V0 on label a_lock_read0 | label b_lock_read0;
+                transition V1 -> V1 on label a_lock_read1 | label b_lock_read1;
+                // UPDATE: a blind write; the lock, not the row, keeps it safe.
+                transition wildcard "*" -> V1 on label a_write1 | label b_write1;
+                transition wildcard "*" -> V2 on label a_write2 | label b_write2;
+                // ROLLBACK restores the value the transaction read.
+                transition wildcard "*" -> V0 on label a_rollback0 | label b_rollback0;
+                transition wildcard "*" -> V1 on label a_rollback1 | label b_rollback1;
+            }
+        }
+        automaton Lock {
+            controllable { }
+            states { state Free initial; state HeldA; state HeldB; }
+            transitions {
+                transition Free  -> HeldA on label a_lock_read0 | label a_lock_read1;
+                transition Free  -> HeldB on label b_lock_read0 | label b_lock_read1;
+                // Both ends of a transaction release the lock.
+                transition HeldA -> Free  on label a_commit | label a_rollback0 | label a_rollback1;
+                transition HeldB -> Free  on label b_commit | label b_rollback0 | label b_rollback1;
+            }
+        }
+        automaton ReqA {
+            controllable { }
+            states {
+                state A_Idle initial; state A_Saw0; state A_Saw1; state A_Wrote1; state A_Wrote2;
+                state A_Committed; state A_Aborted;
+            }
+            transitions {
+                transition A_Idle   -> A_Saw0      on label a_lock_read0;
+                transition A_Idle   -> A_Saw1      on label a_lock_read1;
+                transition A_Saw0   -> A_Wrote1    on label a_write1;
+                transition A_Saw1   -> A_Wrote2    on label a_write2;
+                transition A_Wrote1 -> A_Committed on label a_commit;
+                transition A_Wrote2 -> A_Committed on label a_commit;
+                // An error at any point before COMMIT rolls back.
+                transition A_Saw0   -> A_Aborted   on label a_rollback0;
+                transition A_Wrote1 -> A_Aborted   on label a_rollback0;
+                transition A_Saw1   -> A_Aborted   on label a_rollback1;
+                transition A_Wrote2 -> A_Aborted   on label a_rollback1;
+                transition A_Committed -> A_Committed on label a_finished;
+                transition A_Aborted   -> A_Aborted   on label a_finished;
+            }
+        }
+        automaton ReqB {
+            controllable { }
+            states {
+                state B_Idle initial; state B_Saw0; state B_Saw1; state B_Wrote1; state B_Wrote2;
+                state B_Committed; state B_Aborted;
+            }
+            transitions {
+                transition B_Idle   -> B_Saw0      on label b_lock_read0;
+                transition B_Idle   -> B_Saw1      on label b_lock_read1;
+                transition B_Saw0   -> B_Wrote1    on label b_write1;
+                transition B_Saw1   -> B_Wrote2    on label b_write2;
+                transition B_Wrote1 -> B_Committed on label b_commit;
+                transition B_Wrote2 -> B_Committed on label b_commit;
+                transition B_Saw0   -> B_Aborted   on label b_rollback0;
+                transition B_Wrote1 -> B_Aborted   on label b_rollback0;
+                transition B_Saw1   -> B_Aborted   on label b_rollback1;
+                transition B_Wrote2 -> B_Aborted   on label b_rollback1;
+                transition B_Committed -> B_Committed on label b_finished;
+                transition B_Aborted   -> B_Aborted   on label b_finished;
+            }
+        }
+    }
+    composition {
+        asynchronous Sys { members [Row, Lock, ReqA, ReqB]; }
+        asynchronous SysFair { members [Row, Lock, ReqA, ReqB]; fairness weak; }
+    }
+    mu_formulas {
+        // Safety: once both requests committed, both edits are in the row.
+        formula no_lost_update {
+            over Sys;
+            body = nu X . ((!(A_Committed && B_Committed) || V2) && ([] X));
+        }
+        // Safety, the stronger form: once both requests have ended, the row holds exactly
+        // the edits of the transactions that committed — a ROLLBACK leaves no trace.
+        formula row_counts_commits {
+            over Sys;
+            body = nu X . (
+                   (!(A_Committed && B_Committed) || V2)
+                && (!(A_Committed && B_Aborted)   || V1)
+                && (!(A_Aborted   && B_Committed) || V1)
+                && (!(A_Aborted   && B_Aborted)   || V0)
+                && ([] X));
+        }
+        // Safety: the two transactions are never both between their read and their end.
+        formula mutual_exclusion {
+            over Sys;
+            body = nu X . (!((A_Saw0 || A_Saw1 || A_Wrote1 || A_Wrote2)
+                          && (B_Saw0 || B_Saw1 || B_Wrote1 || B_Wrote2)) && ([] X));
+        }
+        // Every reachable state has a successor (the finished requests idle on a self-loop).
+        formula no_deadlock {
+            over Sys;
+            body = nu X . ((<> true) && ([] X));
+        }
+        // Liveness: both requests end (commit or roll back). Over EVERY interleaving this
+        // is violated only by a scheduler that runs one finished request's idle loop forever;
+        // over the weakly fair composition it holds.
+        formula both_finish_any_schedule {
+            over Sys;
+            body = ltl F ((A_Committed || A_Aborted) && (B_Committed || B_Aborted));
+        }
+        formula both_finish_fair {
+            over SysFair;
+            body = ltl F ((A_Committed || A_Aborted) && (B_Committed || B_Aborted));
+        }
+        // Liveness: a held lock is eventually released (fair scheduler).
+        formula lock_released_fair {
+            over SysFair;
+            body = ltl G (!Free -> F Free);
+        }
+        // Non-vacuity: every outcome the safety properties constrain is reachable.
+        formula both_committed_reachable {
+            over Sys;
+            body = mu X . ((A_Committed && B_Committed) || (<> X));
+        }
+        formula one_rolled_back_reachable {
+            over Sys;
+            body = mu X . ((A_Aborted && B_Committed) || (<> X));
+        }
+        formula both_rolled_back_reachable {
+            over Sys;
+            body = mu X . ((A_Aborted && B_Aborted) || (<> X));
+        }
+        formula both_in_tx_reachable {
+            over Sys;
+            body = mu X . (((A_Saw0 || A_Saw1 || A_Wrote1 || A_Wrote2)
+                          && (B_Saw0 || B_Saw1 || B_Wrote1 || B_Wrote2)) || (<> X));
+        }
+    }
+}

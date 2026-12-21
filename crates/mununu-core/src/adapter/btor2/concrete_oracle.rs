@@ -28,7 +28,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::adapter::AdapterError;
-use crate::adapter::btor2::ast::{ConstValue, Node};
+use crate::adapter::btor2::ast::Node;
 use crate::adapter::btor2::parser::{self, bv_width};
 use crate::adapter::btor2::predicate_expr::CmpOp;
 use crate::adapter::btor2::{ast::Btor2File, bit_blast};
@@ -73,35 +73,61 @@ pub enum AgOracle {
 /// the initial cube; a predicate over a register absent here is enumerated over both
 /// truth values there, not pinned.
 pub(crate) fn init_valuation(file: &Btor2File) -> BTreeMap<String, u128> {
+    init_values_by_cell(file)
+        .into_iter()
+        .filter_map(|(name, v)| v.map(|v| (name, v)))
+        .collect()
+}
+
+/// The state cells that HAVE an `init` line whose value [`init_valuation`] does not carry: a
+/// value that does not fit 128 bits, or an `init` operand that is not a constant.
+///
+/// SOUNDNESS: such a cell is NOT free at cycle 0 — it has one start value, which this module
+/// cannot hold. A reader that takes "absent from `init_valuation`" as "free" must leave these
+/// out of that reading: both truth values of a predicate over one over-approximate the start
+/// set. Reading its literal as 0, which `const_to_u128` did for a binary or hex literal past 128
+/// bits, gave the cell a start value the model does not have (mununu#1292).
+pub(crate) fn init_not_carried(file: &Btor2File) -> std::collections::BTreeSet<String> {
+    init_values_by_cell(file)
+        .into_iter()
+        .filter_map(|(name, v)| v.is_none().then_some(name))
+        .collect()
+}
+
+/// Every named state cell with an `init` line: its value when it is a constant that fits 128
+/// bits in full, `None` otherwise.
+fn init_values_by_cell(file: &Btor2File) -> BTreeMap<String, Option<u128>> {
+    init_values_full(file)
+        .into_iter()
+        .map(|(name, v)| (name, v.and_then(|v| u128::try_from(v).ok())))
+        .collect()
+}
+
+/// Every named state cell with an `init` line, with its value in full at the cell's width
+/// (`None` when the `init` operand is not a constant). The one reader of an `init` literal: the
+/// fixed-width tables ([`init_valuation`], the cube lift's 64-bit pins, `sv verify-auto`'s) keep
+/// a value only when it fits them, and ask here for what does not (mununu#1292).
+pub(crate) fn init_values_full(file: &Btor2File) -> BTreeMap<String, Option<num_bigint::BigUint>> {
     let symbols = parser::collect_symbols(file);
-    let mut init_of: HashMap<crate::adapter::btor2::ast::Nid, u128> = HashMap::new();
-    for line in &file.lines {
-        if let Node::Init { state, value, .. } = &line.node
-            && let Some(cl) = file.lookup(value.nid())
-            && let Node::Const { sort, value: cv } = &cl.node
-        {
-            let mut v = const_to_u128(file, *sort, cv);
-            if value.is_negated() {
-                // PR A5 — `init s -N` is the constant's bit-not within its width.
-                let w = bv_width(file, *sort).unwrap_or(0);
-                let mask = if w == 0 || w >= 128 {
-                    u128::MAX
-                } else {
-                    (1u128 << w) - 1
-                };
-                v = !v & mask;
-            }
-            init_of.insert(*state, v);
-        }
-    }
     let mut out = BTreeMap::new();
     for line in &file.lines {
-        if matches!(line.node, Node::State { .. })
-            && let Some(name) = symbols.get(&line.nid)
-            && let Some(v) = init_of.get(&line.nid)
-        {
-            out.insert(name.clone(), *v);
-        }
+        let Node::Init { state, value, .. } = &line.node else {
+            continue;
+        };
+        let Some(name) = symbols.get(state) else {
+            continue;
+        };
+        let full = file.lookup(value.nid()).and_then(|cl| match &cl.node {
+            Node::Const { sort, value: cv } => {
+                // The literal at its width, in full; `init s -N` is the constant's bit-not
+                // within that width (PR A5).
+                let bv = bit_blast::eval_const_value(cv, bv_width(file, *sort)?).ok()?;
+                let bv = if value.is_negated() { bv.not() } else { bv };
+                Some(bv.to_biguint())
+            }
+            _ => None,
+        });
+        out.insert(name.clone(), full);
     }
     out
 }
@@ -131,24 +157,6 @@ pub(crate) fn init_valuation_defaulted(file: &Btor2File) -> (BTreeMap<String, u1
         }
     }
     (out, defaulted)
-}
-
-fn const_to_u128(file: &Btor2File, sort: crate::adapter::btor2::ast::Nid, cv: &ConstValue) -> u128 {
-    match cv {
-        ConstValue::Zero => 0,
-        ConstValue::One => 1,
-        ConstValue::Ones => {
-            let w = bv_width(file, sort).unwrap_or(0);
-            if w == 0 || w >= 128 {
-                u128::MAX
-            } else {
-                (1u128 << w) - 1
-            }
-        }
-        ConstValue::Dec(d) => *d as u128,
-        ConstValue::Bin(b) => u128::from_str_radix(b, 2).unwrap_or(0),
-        ConstValue::Hex(h) => u128::from_str_radix(h, 16).unwrap_or(0),
-    }
 }
 
 /// 1-bit primary input symbols (the enumerable environment).
@@ -187,6 +195,20 @@ pub fn reachable_register_states(
 
     // A free-init register is explored from ONE of its values, so the enumeration is
     // bounded (incomplete) by construction: `Holds` must not be claimed from it.
+    // A cell whose start value this module cannot hold has no seed here: 0 for it is not one
+    // of the design's initial states, and a walk from it says nothing about the design.
+    let not_carried = init_not_carried(file);
+    if !not_carried.is_empty() {
+        return Err(AdapterError {
+            kind: crate::adapter::AdapterErrorKind::UnsupportedConstruct,
+            message: format!(
+                "concrete oracle: the start value of {} does not fit the oracle's 128-bit \
+                 values or is not a constant",
+                not_carried.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+            location: None,
+        });
+    }
     let (init, defaulted) = init_valuation_defaulted(file);
     if defaulted {
         bounded = true;
@@ -433,6 +455,58 @@ mod tests {
 10 next 2 3 9
 11 init 2 3 4
 ";
+
+    /// mununu#1292 — what varies: the width of the cell and the spelling of its `init` literal.
+    /// A value is carried only in full; a cell whose value is not carried is listed, so that no
+    /// reader takes it for a free one, and the concrete reach refuses to start from it.
+    #[test]
+    fn x1292_an_init_value_is_carried_in_full_or_listed_as_not_carried() {
+        let hex_top = format!("consth 2 8{}", "0".repeat(49));
+        let bin_top = format!("const 2 1{}", "0".repeat(199));
+        // (label, width, the literal's line, negated init operand, the value carried)
+        let cases: Vec<(&str, u32, &str, bool, Option<u128>)> = vec![
+            ("zero, 200 bits", 200, "zero 2", false, Some(0)),
+            ("one, 200 bits", 200, "one 2", false, Some(1)),
+            ("small decimal, 200 bits", 200, "constd 2 5", false, Some(5)),
+            ("small hex, 200 bits", 200, "consth 2 ff", false, Some(255)),
+            ("hex, bit 199 set", 200, &hex_top, false, None),
+            ("binary, bit 199 set", 200, &bin_top, false, None),
+            ("ones, 200 bits", 200, "ones 2", false, None),
+            ("ones, 129 bits", 129, "ones 2", false, None),
+            ("ones, 128 bits", 128, "ones 2", false, Some(u128::MAX)),
+            ("ones, 8 bits", 8, "ones 2", false, Some(255)),
+            ("minus one, 8 bits", 8, "constd 2 -1", false, Some(255)),
+            ("not zero, 8 bits", 8, "zero 2", true, Some(255)),
+            ("not zero, 200 bits", 200, "zero 2", true, None),
+            ("not ones, 200 bits", 200, "ones 2", true, Some(0)),
+        ];
+        for (label, width, literal, negated, want) in cases {
+            let sign = if negated { "-" } else { "" };
+            let src = format!(
+                "1 sort bitvec 1\n2 sort bitvec {width}\n3 state 2 q\n4 {literal}\n\
+                 5 init 2 3 {sign}4\n6 next 2 3 3\n"
+            );
+            let file = parser::parse(&src).unwrap_or_else(|e| panic!("{label}: {}", e.message));
+            assert_eq!(init_valuation(&file).get("q").copied(), want, "{label}");
+            assert_eq!(
+                init_not_carried(&file).contains("q"),
+                want.is_none(),
+                "{label}: listed exactly when its value is not carried"
+            );
+            assert_eq!(
+                reachable_register_states(&file, 8, 2).is_err(),
+                want.is_none(),
+                "{label}: the concrete reach has no seed for a value it cannot hold"
+            );
+        }
+        // An `init` whose operand is not a constant has a start value too, and is listed.
+        let src = "1 sort bitvec 2\n2 state 1 a\n3 state 1 b\n4 zero 1\n5 init 1 2 4\n\
+                   6 init 1 3 2\n7 next 1 2 2\n8 next 1 3 3\n";
+        let file = parser::parse(src).expect("parse");
+        assert_eq!(init_valuation(&file).get("a"), Some(&0));
+        assert!(!init_valuation(&file).contains_key("b"));
+        assert!(init_not_carried(&file).contains("b"));
+    }
 
     /// A state with no `init` line is free at cycle 0: absent from the pinned valuation, defaulted
     /// (and flagged) only in the simulation seed, and a BFS from that seed is `bounded`.

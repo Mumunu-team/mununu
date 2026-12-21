@@ -125,15 +125,13 @@ window where a definite verdict may not transfer (depth 1 = the cycle-0 case abo
 Leaving it free is the more faithful reading of SVA, where `$past` is undefined
 before the first clock edge. It is not a choice this adapter can make.
 
-An init-less BTOR2 state cell means **different things to different engines**. The
-cube and exact engines default it to 0 (`state_cell_init_values` /
-`initial_state_bdd`, per the `setundef -zero` power-up); the reachability
-portfolio leaves it FREE, per BTOR2's nondeterministic-init semantics. That is
-precisely the verdict disagreement
-[`reset_init::inject_zero_init`](../../crates/mununu-core/src/adapter/btor2/reset_init.rs)
-exists to close — and it cannot close this one, because it runs on the
-pre-augmentation BTOR2, before the shadow is appended. A free shadow escapes the
-mitigation by construction.
+When this was decided, an init-less BTOR2 state cell meant **different things to
+different engines**: the cube and exact engines defaulted it to 0, the reachability
+portfolio left it free. A pass over the lifted BTOR2 closed that disagreement for
+the design's own cells and could not close it for a shadow, which is appended
+afterwards. (Since mununu#579 and mununu#1283 every engine reads an init-less cell
+as free and no pass writes a made-up 0; the shadow's `init 0` is the one that
+remains.)
 
 So the shadow carries an explicit `init 0`, and every engine decides the same
 model. What is given up is bounded by §3 and stated at the code.

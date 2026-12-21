@@ -163,6 +163,9 @@ pub(super) fn coverage_summary_note(report: &AutoVerifyReport) -> VerificationNo
             report.properties.len(),
             report.unsupported.len(),
         ),
+        // mununu#1202, mununu#1332 — under a soundness caveat the sentence is about the lifted
+        // model; `defer_transfer_claims_to_the_caveats` appends the pointer wherever this note
+        // is (re)built, so it is not written here.
         detail: "A definite verdict transfers to the RTL (see abstraction-posture); ⊥ means the \
                  abstraction is too coarse to decide — an honest 'don't know', not a violation."
             .into(),
@@ -223,6 +226,68 @@ pub(super) fn witness_not_shortest_note(
         items: vec![by.to_string()],
         property: Some(name.to_string()),
     }
+}
+
+/// mununu#1339 — the note of a request that carried the older reset-gating switch
+/// (`--no-gate-reset`, API `gate_reset`). The switch chose between holding the resets the tool
+/// inferred and leaving them free; nothing is inferred any more, so it changes nothing, and a
+/// caller that relied on its old default is told that no reset was held on its account.
+pub(crate) fn gate_reset_ignored_note() -> VerificationNote {
+    VerificationNote {
+        kind: super::verify_auto::GATE_RESET_IGNORED.into(),
+        level: NoteLevel::Info,
+        summary: "`--no-gate-reset` / API `gate_reset` has no effect: a run holds only the \
+                  resets it declares"
+            .into(),
+        detail: "The switch used to choose between holding the resets the tool found in the \
+                 design and leaving them free. The tool no longer looks for resets: declare \
+                 each one with `--reset SIGNAL=low|high` (API `resets`), the level being the \
+                 one at which the reset is active, and the run starts from the state it \
+                 leaves and holds it inactive. With no declaration every input is free. Drop \
+                 the switch from the command or the request."
+            .into(),
+        items: Vec::new(),
+        property: None,
+    }
+}
+
+/// mununu#1281 / mununu#1339 — the note for a `disable iff` that is true at every cycle of
+/// the run.
+///
+/// `conditions` are the `disable iff` conditions that fold to true once the pinned resets
+/// have their values (`disables_true_under`): a wrong polarity, `disable iff (rst_ni)` on an
+/// active-low reset, alone or in a compound (`rst_ni || flush_i`). The property is never
+/// checked: an assert under it HOLDS with nothing examined and a cover under it is
+/// unreachable. SOUNDNESS: such a HOLDS is no statement about the design, so the note is a
+/// soundness caveat and the notes that say a verdict transfers to the RTL defer to it
+/// (`defer_transfer_claims_to_the_caveats`). Cases: single and compound wrong polarity on
+/// either reset polarity (noted); right polarity, a signal that is not pinned, no pin at all
+/// (no note) — `x1339_a_disable_true_under_the_pinned_reset_is_noted`. Pure: the seam
+/// `sv verify-auto` consumes.
+pub(crate) fn disable_never_enabled_note(conditions: &[String]) -> Option<VerificationNote> {
+    if conditions.is_empty() {
+        return None;
+    }
+    Some(VerificationNote {
+        kind: super::verify_auto::DISABLE_IFF_NEVER_ENABLED.into(),
+        level: NoteLevel::SoundnessCaveat,
+        summary: format!(
+            "{} `disable iff` condition(s) are true at every cycle of this run: the properties \
+             under them are never checked",
+            conditions.len()
+        ),
+        detail: "The run holds each declared reset at its inactive value and each pinned input \
+                 at its pin, and with those values the listed conditions are true. Every \
+                 property under one of them is disabled for the whole run: an assert HOLDS \
+                 with nothing examined and a cover is unreachable. If a condition's polarity \
+                 is a mistake, invert it in the `disable iff` (or in the `default disable \
+                 iff`) and run again. To check the property while the signal is active, as \
+                 written, do not hold it: drop its `--reset` (API `resets`) or its `--pin` \
+                 (API `pins`), and it is a free input."
+            .into(),
+        items: conditions.to_vec(),
+        property: None,
+    })
 }
 
 /// mununu#1148 — one note per clock domain whose root the model ticks every step without a
@@ -340,43 +405,201 @@ pub(crate) fn clock_root_notes(
         .collect()
 }
 
+/// mununu#1202 — what a verdict on a lockstep model is worth, by the shapes that were merged.
+///
+/// SOUNDNESS: the model ticks every clock on every step. Whether that is a run of the design
+/// depends on what was merged, and so does what a verdict says about the design. A HOLDS
+/// transfers in no case (the model lacks the runs in which the clocks do not tick together).
+/// A VIOLATED transfers only when ticking together is something the design can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergedClockShape {
+    /// Several input clocks on different nets: they can tick together, so the model's runs are
+    /// runs of the design. A VIOLATED transfers.
+    IndependentInputs,
+    /// A derived clock (gated, divided or muxed; the lift does not tell which) and nothing
+    /// worse. A VIOLATED is a run of the design only under two conditions the reader checks:
+    /// the driver passes a clock of the list onto the edge the entry names (mununu#1324: for
+    /// one `$and` / `$or` the lift read it off the netlist — `on `posedge clk` while the gate
+    /// passes` — and found it consistent with that clock's own cells; consistent, never
+    /// established; for a `$mux`, a `$xor`, a divider or a gate whose clock input is not a
+    /// clock of the list it read nothing), and the gating can stay passing (never checked). A
+    /// divided clock cannot tick every step, so with one among them a VIOLATED does not
+    /// transfer.
+    Derived,
+    /// A shape under which lockstep is not a run of the design, or is not known to be one: a
+    /// clock tied to a constant, a clock with no driver in the lifted design (undriven, a
+    /// black box, a cut net, several drivers), both edges of one net, which never tick
+    /// together, or — mununu#1324 — a gate whose cells fire, while it passes a clock of the
+    /// list, on the other edge of that clock than its own cells do (`on `negedge clk` while the
+    /// gate passes` beside `clk (posedge, …)`): for one `$and` / `$or` cell the output cannot
+    /// make that edge at the instant the clock makes its listed one, whatever the other inputs
+    /// do. Neither verdict transfers.
+    NotARunOfTheDesign,
+}
+
+impl MergedClockShape {
+    /// The shape of a merge from its domain descriptions
+    /// ([`crate::adapter::yosys::describe_clock_domains`], one per entry: `net (edge, N
+    /// cells[, root])`). The descriptions are what a report keeps
+    /// (`diagnostics.merged_clock_domains`), so the shape is read from them; the test
+    /// `x1202_every_clock_root_has_a_merged_shape` holds this reader to every root the lift
+    /// can describe.
+    pub(crate) fn of(merged: &[String]) -> Self {
+        const NO_RUN: [&str; 6] = [
+            ", undriven",
+            ", tied to constant",
+            ", rooted at black box",
+            ", on a port of black box",
+            ", driven by more than one cell",
+            ", rooted at a cut net",
+        ];
+        let net_and_edge = |d: &str| -> Option<(String, bool)> {
+            let (net, rest) = d.split_once(" (")?;
+            Some((net.to_string(), rest.starts_with("posedge")))
+        };
+        let edges: Vec<(String, bool)> = merged.iter().filter_map(|d| net_and_edge(d)).collect();
+        let both_edges_of_one_net = edges
+            .iter()
+            .any(|(net, pos)| edges.iter().any(|(n, p)| n == net && p != pos));
+        // mununu#1324 — a derived entry names, for each listed clock one input of its gate is
+        // a copy of, the edge of that clock its cells fire on while the gate passes it (`on
+        // `negedge clk` while the gate passes`; `ClockDomain::passes`, read off ONE `$and` /
+        // `$or` cell — `CLOCK_GATES` in `adapter/yosys/mod.rs` has the argument). Against that
+        // clock's own listed edge the claim is definite: a different edge is a lockstep the
+        // design cannot run (`pre_inv_gate`, `inv_derived`, `neg_gate`: the assertion never
+        // fails under Verilator with the gate passing, the merged model says VIOLATED); the
+        // same edge is consistent, not established, and keeps the conditional caveat. Two
+        // rules of the previous head are retired here: "derived and input domains on different
+        // edges claim no transfer" — `pre_inv_neg_q` (`negedge clk` beside `~clk & en`) fails
+        // under Verilator at t = 40, so it IS a run of the design — and "a `negedge` derived
+        // entry beside another domain claims no transfer": for a gate it is this check; for a
+        // `$mux` of two clocks it was an over-claim (a `negedge` cell on the mux output ticks
+        // with `posedge clk_a` when the mux selects `clk_b` — argued, not measured). A lone
+        // derived domain is in lockstep with itself whatever its edge.
+        let passes_of = |d: &str| -> Vec<(String, bool)> {
+            let Some((_, rest)) = d.split_once(", on `") else {
+                return Vec::new();
+            };
+            let Some((list, _)) = rest.split_once(" while the gate passes") else {
+                return Vec::new();
+            };
+            list.split(" and ")
+                .filter_map(|p| {
+                    let (edge, net) = p.trim_matches('`').split_once(' ')?;
+                    Some((net.to_string(), edge == "posedge"))
+                })
+                .collect()
+        };
+        let gate_on_the_other_edge = merged.iter().filter(|d| d.contains(", derived")).any(|d| {
+            passes_of(d)
+                .iter()
+                .any(|(net, pos)| edges.iter().any(|(n, p)| n == net && p != pos))
+        });
+        if both_edges_of_one_net
+            || gate_on_the_other_edge
+            || merged.iter().any(|d| NO_RUN.iter().any(|m| d.contains(m)))
+        {
+            MergedClockShape::NotARunOfTheDesign
+        } else if merged.iter().any(|d| d.contains(", derived")) {
+            MergedClockShape::Derived
+        } else {
+            MergedClockShape::IndependentInputs
+        }
+    }
+
+    /// What the caveat says a verdict is worth.
+    fn worth(self) -> &'static str {
+        match self {
+            MergedClockShape::IndependentInputs => {
+                "A HOLDS does not transfer to the design: a crossing defect that needs one \
+                 domain to tick while another does not (a lost pulse, an incoherent multi-bit \
+                 bus) cannot occur in this model. A VIOLATED is a run of the design in which \
+                 the domains happen to tick together."
+            }
+            MergedClockShape::Derived => {
+                "A HOLDS does not transfer to the design. A domain marked `derived` (a gated, \
+                 divided or muxed clock) ticks here on every step. A VIOLATED is a run of the \
+                 design only under two conditions, which the reader checks: the driver passes \
+                 a clock of the list onto the edge the entry names — where the entry says `on \
+                 `posedge clk` while the gate passes`, the lift read that edge off the one \
+                 `$and` / `$or` cell and found it consistent with the cells of `clk`; \
+                 consistent, not established — and the gating can stay passing (an enable held \
+                 high), which the lift never checks. Where the entry says nothing of an edge — \
+                 a `$mux`, a `$xor`, a divider, a gate whose clock input is not a clock of the \
+                 list — the lift checked neither. A divided clock cannot tick on every step: \
+                 with one among them the model is not a run of the design and a VIOLATED does \
+                 not transfer either. The lift does not tell a gate from a divider; read the \
+                 driver named in the list."
+            }
+            MergedClockShape::NotARunOfTheDesign => {
+                "NEITHER verdict transfers to the design. The list holds a clock the design \
+                 never ticks on every step, or one whose source is not in the model: a clock \
+                 tied to a constant, a clock with no driver the model can follow (undriven, a \
+                 black box, a cut net, several drivers), both edges of one clock, which never \
+                 tick together, or a gate that passes a clock of the list onto the other edge \
+                 of it than that clock's own cells fire on (`on `negedge clk` while the gate \
+                 passes` beside `clk (posedge, …)`: `posedge g` with `g = ~clk & en`, `negedge \
+                 g` with `g = clk & en`, `posedge gn` with `gn = ~g`) — for one `$and` / `$or` \
+                 cell the output cannot make that edge at the instant the clock makes its \
+                 listed one, whatever the other inputs do. The lockstep model then has runs the \
+                 design does not have, so a VIOLATED may be one of those, and it lacks runs the \
+                 design has, so a HOLDS says nothing of them. For a clock with no driver in the \
+                 model, lift the body that drives it; for a constant clock, drive it; for both \
+                 edges of one clock, or a gate on the other edge of its clock, there is no flag \
+                 of this verb that helps — a limit of the technique (one step cannot carry two \
+                 edges that never coincide) — so verify the cells of each edge as a design of \
+                 their own, or move the cells of one edge onto the other with the gating as a \
+                 clock enable (`if (en) q <= d;` on the root clock)."
+            }
+        }
+    }
+
+    /// The clause the caveat's summary ends with.
+    fn in_short(self) -> &'static str {
+        match self {
+            MergedClockShape::IndependentInputs => {
+                "a HOLDS does not transfer; a VIOLATED is a run where they tick together"
+            }
+            MergedClockShape::Derived => {
+                "a HOLDS does not transfer; a VIOLATED does only if every derived clock is a gate \
+                 that passes its clock onto the listed edge and can stay passing, which the lift \
+                 does not check"
+            }
+            MergedClockShape::NotARunOfTheDesign => "neither verdict transfers to the design",
+        }
+    }
+}
+
 /// The `clock-domains-merged` caveat over [`merged_clock_domain_descriptions`]; `None` when
-/// nothing was merged. SOUNDNESS: the merge is an UNDER-approximation of the interleavings, so a
-/// HOLDS does not transfer — the note is a soundness caveat on every verb's report, not only on
+/// nothing was merged. SOUNDNESS: the lockstep model lacks the runs in which the clocks do not
+/// tick together, so a HOLDS never transfers; whether a VIOLATED does is
+/// [`MergedClockShape`]'s (mununu#1202). A soundness caveat on every verb's report, not only on
 /// `sv verify-auto`'s (mununu#1181).
 pub(crate) fn merged_clock_domains_note(merged: &[String]) -> Option<VerificationNote> {
     let first = merged.first()?;
+    let shape = MergedClockShape::of(merged);
+    let what = if merged.len() > 1 {
+        format!("{} clock domains merged onto one clock", merged.len())
+    } else if first.contains(", derived") {
+        // Roadmap B2 — one domain, on a derived clock.
+        "a derived clock merged onto the model's clock".to_string()
+    } else {
+        // mununu#1148 — one domain, on a clock the design holds no driver for; the
+        // `clock-rooted-at-black-box` / `clock-undriven` note beside this one names it.
+        "a clock with no driver in the lifted design merged onto the model's clock".to_string()
+    };
     Some(VerificationNote {
         kind: crate::adapter::lift_decisions::CLOCK_DOMAINS_MERGED.into(),
         level: NoteLevel::SoundnessCaveat,
-        summary: if merged.len() > 1 {
-            format!(
-                "lift: {} clock domains merged onto one clock — every verdict assumes they \
-                 tick together.",
-                merged.len()
-            )
-        } else if first.contains(", derived") {
-            // Roadmap B2 — one domain, on a derived clock.
-            "lift: a derived clock merged onto the model's clock — every verdict assumes it \
-             ticks on every step."
-                .to_string()
-        } else {
-            // mununu#1148 — one domain, on a clock the design holds no driver for; the
-            // `clock-rooted-at-black-box` / `clock-undriven` note beside this one names it.
-            "lift: a clock with no driver in the lifted design merged onto the model's \
-             clock — every verdict assumes it ticks on every step."
-                .to_string()
-        },
-        detail: "`--merge-clock-domains` lifted a multi-clock design onto the model's one \
-                 implicit clock. That is an UNDER-approximation of the real interleavings: a \
-                 crossing defect that needs one domain to tick while another does not (a \
-                 lost pulse, an incoherent multi-bit bus) cannot occur in this model, so a \
-                 HOLDS does not transfer to the design. A VIOLATED is a run of the design in \
-                 which the domains happen to tick together. A domain marked `derived` (a \
-                 gated, divided or muxed clock) ticks here on every step: for a gated clock \
-                 that is the run where the enable stays high; a divided clock cannot tick \
-                 every step, so neither verdict transfers."
-            .to_string(),
+        summary: format!(
+            "lift: {what} — the model ticks every clock on every step: {}.",
+            shape.in_short()
+        ),
+        detail: format!(
+            "`--merge-clock-domains` lifted the design onto the model's one implicit clock, \
+             so every clock in the list ticks on every step. {}",
+            shape.worth()
+        ),
         items: merged.to_vec(),
         property: None,
     })
@@ -404,6 +627,70 @@ pub(crate) const CUT_HOLDS_TRANSFERS: &str = "Because freeing a net only ADDS tr
     SAFETY / universal property a definite HOLDS transfers to the concrete RTL (safety + \
     over-approx = sound).";
 
+/// The notes of `sv verify-auto` whose text says what a definite verdict, or a counterexample,
+/// is worth for the design: "a definite verdict transfers to the RTL", "a definite HOLDS or
+/// VIOLATED transfers to the concrete RTL", "it is a run of the design as written". Each is true
+/// of the lifted model. Under a soundness caveat (a merged clock, a cut point, a black-boxed
+/// module, a dropped assume, a contradiction between engines) the model is not the design, and
+/// [`defer_transfer_claims_to_the_caveats`] ends each with a pointer at the caveats. A new note
+/// that carries such a sentence is added here; `x1332_every_transfer_sentence_is_in_a_note_that_defers_to_the_caveats`
+/// reads the source and fails on one that is not (mununu#1202, mununu#1332).
+pub(crate) const TRANSFER_CLAIMING_NOTES: &[&str] = &[
+    "coverage-summary",
+    "abstraction-posture",
+    "exact-skip-rescue",
+    "violated-from-free-start",
+    "verdict-over-x",
+];
+
+/// How the pointer starts; [`defer_transfer_claims_to_the_caveats`] strips an earlier one at it
+/// before writing the current one, so a note re-built or re-pointed carries exactly one.
+pub(crate) const TRANSFER_CLAIM_DEFERRED: &str =
+    " That is a statement about the lifted model: what a verdict says of the design is in the ";
+
+/// mununu#1202, mununu#1332 — every note of [`TRANSFER_CLAIMING_NOTES`] in `notes` ends by
+/// naming the notes at [`NoteLevel::SoundnessCaveat`] beside it, in their order, and carries no
+/// pointer when there is none. Pure over the list; idempotent, and a later call with more
+/// caveats replaces the pointer. Called as the last step of every path that assembles the notes
+/// of a report: [`build_notes`], the coverage and posture refreshes of a merged report, the end
+/// of the portfolio merge and of the single-engine run — the rescue notes, the dropped-assume
+/// caveat and the portfolio alarm join the list after `build_notes`, which is why #1202's
+/// pointer, written inside it, never reached the `exact-skip-rescue` note.
+pub(crate) fn defer_transfer_claims_to_the_caveats(notes: &mut [VerificationNote]) {
+    let mut caveats: Vec<&str> = Vec::new();
+    for n in notes.iter() {
+        if n.level == NoteLevel::SoundnessCaveat && !caveats.contains(&n.kind.as_str()) {
+            caveats.push(n.kind.as_str());
+        }
+    }
+    let pointer = match caveats.as_slice() {
+        [] => String::new(),
+        [one] => format!("{TRANSFER_CLAIM_DEFERRED}`{one}` caveat of this report."),
+        [init @ .., last] => {
+            let named: Vec<String> = init.iter().map(|k| format!("`{k}`")).collect();
+            format!(
+                "{TRANSFER_CLAIM_DEFERRED}{} and `{last}` caveats of this report.",
+                named.join(", ")
+            )
+        }
+    };
+    for note in notes
+        .iter_mut()
+        .filter(|n| TRANSFER_CLAIMING_NOTES.contains(&n.kind.as_str()))
+    {
+        if let Some(at) = note.detail.find(TRANSFER_CLAIM_DEFERRED) {
+            note.detail.truncate(at);
+        }
+        note.detail.push_str(&pointer);
+    }
+}
+
+/// What `sv verify-auto` may conclude over the `x` constants of a design (the detail of its
+/// `x-read-as-free` note; the other verbs have `LiftReader::on_an_x_value`).
+const ON_AN_X_VALUE: &str = "A HOLDS of an assertion is for every value they take. A VIOLATED of \
+     one, or a cover that is reached, may need one of them at a particular value: each such row \
+     has a `verdict-over-x` note.";
+
 pub(super) fn build_notes(
     report: &AutoVerifyReport,
     must_edge_posture: &str,
@@ -426,6 +713,28 @@ pub(super) fn build_notes(
         d.lift_retry
             .as_deref()
             .map(crate::adapter::lift_decisions::lift_retry_note),
+    );
+    // The `x` constants of the design (ScopeCaveat, mununu#1216): the note every other `sv`
+    // verb puts in its `lift_notes`, with this verb's own conclusion.
+    notes.extend(
+        d.x_constants
+            .as_ref()
+            .map(|x| crate::adapter::lift_decisions::x_free_note(x, ON_AN_X_VALUE)),
+    );
+    // mununu#1315 — the free cells the pass removed or could not settle (Info): a reader who
+    // sees fewer `x` constants than the design writes learns why, and what to set.
+    notes.extend(
+        d.dead_free_cells
+            .as_ref()
+            .and_then(crate::adapter::btor2::dead_free_cells::note),
+    );
+    // mununu#1338 — the unpacked arrays whose accesses past the end are now a free read or a
+    // dropped write (Info): why the `x` count has a cell per such read, and what a write past
+    // the end does in the model.
+    notes.extend(
+        d.memory_range
+            .as_ref()
+            .and_then(crate::adapter::btor2::memory_range::note),
     );
 
     // Config concretization (ScopeCaveat) — H.J.b; present only when the user
@@ -519,7 +828,10 @@ pub(super) fn build_notes(
         };
         notes.push(VerificationNote {
             kind: crate::adapter::lift_decisions::CONTROL_SLICE.into(),
-            level: NoteLevel::ScopeCaveat,
+            // mununu#1219 — a soundness caveat like `blackbox-cut`: both leave nets free, and
+            // a consumer that gates on the level must not read a verdict under a cut as one
+            // about the design.
+            level: NoteLevel::SoundnessCaveat,
             summary: if clocks.is_empty() {
                 format!(
                     "{} net(s) cut to free inputs (control-slice) — an over-approximation of \
@@ -604,13 +916,20 @@ pub(super) fn build_notes(
 
     // Reset gating (Info).
     if !d.gated_resets.is_empty() {
+        // mununu#1339 — the pins are the declared resets, never read off the design or a
+        // `disable iff`; a disable stays in its formula.
         notes.push(VerificationNote {
             kind: "reset-gating".into(),
             level: NoteLevel::Info,
             summary: format!("{} reset(s) pinned inactive.", d.gated_resets.len()),
-            detail: "The `disable iff (!rst)` guards were dropped and the reset input pinned to \
-                     its inactive value, so the body is verified only while out of reset (the \
-                     standard formal reset discipline)."
+            detail: "Each declared reset (`--reset`, API `resets`) is pinned to its inactive \
+                     value, so the design is verified while out of reset, from the state \
+                     the reset leaves (the standard formal reset discipline). Only the \
+                     declared resets are held: nothing is inferred from the design, and no \
+                     signal is pinned because a `disable iff` names it. A `disable iff` \
+                     stays in its property as a guard at every cycle; where it reads a \
+                     pinned reset the formula shows that reset's value (`true` / `false`). \
+                     A run that declares no reset leaves every input free."
                 .into(),
             items: d.gated_resets.clone(),
             property: None,
@@ -673,6 +992,10 @@ pub(super) fn build_notes(
     };
     notes.extend(kept);
 
+    // mununu#1202, mununu#1332 — the notes that say what a verdict is worth defer to the
+    // soundness caveats beside them (the merged clocks, a cut point, a black box, …). The
+    // single-engine run and the portfolio merge call this again once the late notes are in.
+    defer_transfer_claims_to_the_caveats(&mut notes);
     notes
 }
 
@@ -794,11 +1117,11 @@ pub(crate) fn row_not_run_reason(
 /// No longer `Copy`: [`Self::EngineDidNotComplete`] carries the engine's verbatim message.
 /// mununu#1121 — the one remedy for an init-less register that exists on `sv verify-auto`
 /// (`docs/policies/failure-paths.md` Rule 5). The verb takes no sidecar and no `init` key; the
-/// value has to come from the RTL, and the values a reset branch gives are the ones reset-gating
-/// recovers (mununu#578) when it is on.
+/// value has to come from the RTL, and the values a reset branch gives are the ones a declared
+/// reset recovers (mununu#578).
 pub(super) const INIT_REMEDY: &str = "To decide this property, give those registers a reset value in the \
-     RTL (a reset branch, or a declaration initializer) and keep reset-gating on — it is on by \
-     default; `--no-gate-reset` (API `gate_reset: false`) turns it off. `sv verify-auto` cannot \
+     RTL (a reset branch, or a declaration initializer) and declare the reset that gives it \
+     (`--reset SIGNAL=low|high`, API `resets`). `sv verify-auto` cannot \
      take an initial value from the command line or the request today: a mununu limitation.";
 
 impl BottomReason {
@@ -840,23 +1163,6 @@ impl BottomReason {
                  memory, a smaller cone, or a lower engine tier can. Host-dependent without a \
                  clock: RSS varies with allocator state and neighbouring processes"
                 .to_string(),
-            Self::UnestablishedInitialState {
-                registers,
-                gated_resets,
-            } => format!(
-                "the property's cone touches {} register(s) whose INITIAL VALUE is not \
-                 established ({}), with {} pinned inactive. A free cycle-0 state OVER-approximates \
-                 reachability, and that licenses a definite HOLDS but never a definite VIOLATED — \
-                 so the violation is withheld rather than reported. Since mununu#578 the reset \
-                 values that CAN be recovered are established automatically, so a register still \
-                 free here is one with no reset value to recover — it HOLDS through reset \
-                 (`next = ite(rst, d, q)`). {} A `--cutpoint` is deliberately free and is NOT \
-                 counted here.",
-                registers.len(),
-                named_registers(registers),
-                gated_resets.join(", "),
-                INIT_REMEDY
-            ),
             Self::ViolationOverFreeLeaves { leaves } => format!(
                 "the violation was found on a model FREER than the RTL: the property's cone reads \
                  {} undriven net(s) ({}) — an unconnected wire or the output of a module \

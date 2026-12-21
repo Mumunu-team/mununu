@@ -1396,14 +1396,14 @@ pub struct Btor2VerifyRecoverabilityRequest {
     #[serde(default)]
     pub predicates: Vec<String>,
     /// Also compute a structured [`crate::verdict::VerdictRefinement`] alongside the verdict — a
-    /// `vacuous` witness when the target is never reachable, an auto `config_partition` over the
-    /// design's detected reset when recovery depends on it, and a "why ⊥" hint. Diagnostic-only:
+    /// `vacuous` witness when the target is never reachable and a "why ⊥" hint. No partition axis
+    /// is inferred: name one in `partitions`. Diagnostic-only:
     /// it never changes the canonical verdict. (Mirrors the CLI `--refine`.)
     #[serde(default)]
     pub refine: bool,
-    /// Inputs tied to a constant before deciding, each `"SIGNAL=VALUE"` (mirrors the CLI `--pin`),
-    /// typically the reset held inactive: with the reset free, every state recovers by pulsing it.
-    /// A name that is no input of the model is an error.
+    /// Inputs tied to a constant before deciding, each `"SIGNAL=VALUE"` (mirrors the CLI `--pin`).
+    /// A name that is no input of the model is an error. A pin writes no start state: hold a reset
+    /// with `resets`, which also starts the run from the state it leaves.
     #[serde(default)]
     pub pins: Vec<String>,
     /// Config-partition (capability A): config inputs to split the verdict over, each
@@ -1418,6 +1418,14 @@ pub struct Btor2VerifyRecoverabilityRequest {
     /// CLI `--discover-assumptions`.
     #[serde(default)]
     pub discover_assumptions: bool,
+    /// mununu#1342 — the design's resets, declared: each entry `"signal=low"` or
+    /// `"signal=high"`, the level at which the reset is active (`"rst_ni=low"`). The run starts
+    /// from the state they leave and holds them inactive. Default empty: nothing is held and
+    /// nothing is inferred — every input is free, a reset among them, and a register the design
+    /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
+    /// input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
 }
 
 /// Response for `POST /api/v1/btor2/verify-recoverability`.
@@ -1460,7 +1468,8 @@ pub struct Btor2VerifyRecoverabilityResponse {
     /// `parameter-override` for the parameters set; `flop-stub` for a flop primitive the lift
     /// supplied a model for; `lift-retry` when the lift ran its script twice. Each says what it
     /// means for this result. Empty — and omitted — when the lift made none of these decisions, and
-    /// on the `btor2` routes, which lift nothing.
+    /// on the `btor2` routes, which lift nothing. One kind is not about the lift and can appear
+    /// on both: `free-start-values`, the registers the model starts at any value (mununu#1285).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_notes: Vec<VerificationNoteView>,
 }
@@ -1483,6 +1492,14 @@ pub struct Btor2CheckFsmRequest {
     /// Intended absorbing states, each `"REG=VALUE"` (`--terminal`).
     #[serde(default)]
     pub terminal: Vec<String>,
+    /// mununu#1342 — the design's resets, declared: each entry `"signal=low"` or
+    /// `"signal=high"`, the level at which the reset is active (`"rst_ni=low"`). The run starts
+    /// from the state they leave and holds them inactive. Default empty: nothing is held and
+    /// nothing is inferred — every input is free, a reset among them, and a register the design
+    /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
+    /// input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
 }
 
 fn default_fsm_max_width() -> u32 {
@@ -1534,7 +1551,8 @@ pub struct Btor2CheckFsmResponse {
     /// `parameter-override` for the parameters set; `flop-stub` for a flop primitive the lift
     /// supplied a model for; `lift-retry` when the lift ran its script twice. Each says what it
     /// means for this result. Empty — and omitted — when the lift made none of these decisions, and
-    /// on the `btor2` routes, which lift nothing.
+    /// on the `btor2` routes, which lift nothing. One kind is not about the lift and can appear
+    /// on both: `free-start-values`, the registers the model starts at any value (mununu#1285).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_notes: Vec<VerificationNoteView>,
 }
@@ -1633,10 +1651,12 @@ pub struct Btor2GameRequest {
     /// `--discover-assumptions`.
     #[serde(default)]
     pub discover_assumptions: bool,
-    /// Model the clock and reset as a sound POSTURE instead of adversarial inputs — pin the detected reset
-    /// inactive (+ post-reset init) and the clock to a constant, so the environment cannot spuriously
-    /// FREEZE THE CLOCK or HOLD RESET (a modeling artifact of the raw lift). Recommended for real RTL.
-    /// Mirrors the CLI `--assume-clock-reset`.
+    /// Model the clock and reset as a sound POSTURE instead of adversarial inputs — the clock tied to a
+    /// constant and the DECLARED resets (`resets`) held inactive after the post-reset init, so the
+    /// environment cannot spuriously FREEZE THE CLOCK or HOLD RESET (a modeling artifact of the raw
+    /// lift). With no reset declared none is held and the reset stays the environment's (mununu#1342:
+    /// nothing is inferred), and the response's `notes` says so. Recommended for real RTL. Mirrors the
+    /// CLI `--assume-clock-reset`.
     #[serde(default)]
     pub assume_clock_reset: bool,
     /// The k-fault adversary as a game: these fault sites' inputs (`"REG[:k]"`, one global budget,
@@ -1647,6 +1667,14 @@ pub struct Btor2GameRequest {
     /// Cycles before the first injection may fire (default 10). Mirrors `--fault-warmup`.
     #[serde(default)]
     pub fault_warmup: Option<u32>,
+    /// mununu#1342 — the design's resets, declared: each entry `"signal=low"` or
+    /// `"signal=high"`, the level at which the reset is active (`"rst_ni=low"`). The run starts
+    /// from the state they leave and holds them inactive. Default empty: nothing is held and
+    /// nothing is inferred — every input is free, a reset among them, and a register the design
+    /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
+    /// input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
 }
 
 /// The verdict envelope of a game: the `outcome` of the property the verb decides and a `detail`
@@ -1739,6 +1767,11 @@ pub struct Btor2GameResponse {
     /// With `faults`: `realizable` read as "an attack wins against every environment behaviour".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attack_exists: Option<bool>,
+    /// mununu#1342 — what the posture held, and what it did not: the declared resets held
+    /// inactive, or, with `assume_clock_reset` and no reset declared, that none was held. Empty
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// Request for `POST /api/v1/sv/verify-liveness` — the SV lift fields plus the
@@ -1790,9 +1823,9 @@ pub struct SvVerifyRecoverabilityRequest {
     /// Diagnostic-only — never changes the canonical verdict.
     #[serde(default)]
     pub refine: bool,
-    /// Inputs tied to a constant before deciding, each `"SIGNAL=VALUE"` (mirrors the CLI `--pin`),
-    /// typically the reset held inactive: with the reset free, every state recovers by pulsing it.
-    /// A name that is no input of the model is an error.
+    /// Inputs tied to a constant before deciding, each `"SIGNAL=VALUE"` (mirrors the CLI `--pin`).
+    /// A name that is no input of the model is an error. A pin writes no start state: hold a reset
+    /// with `resets`, which also starts the run from the state it leaves.
     #[serde(default)]
     pub pins: Vec<String>,
     /// Config-partition config inputs, each `"NAME=v1,v2,..."` (mirrors the CLI `--partition`).
@@ -1802,6 +1835,14 @@ pub struct SvVerifyRecoverabilityRequest {
     /// `holds_under` (conditional-only). Mirrors the CLI `--discover-assumptions`.
     #[serde(default)]
     pub discover_assumptions: bool,
+    /// mununu#1342 — the design's resets, declared: each entry `"signal=low"` or
+    /// `"signal=high"`, the level at which the reset is active (`"rst_ni=low"`). The run starts
+    /// from the state they leave and holds them inactive. Default empty: nothing is held and
+    /// nothing is inferred — every input is free, a reset among them, and a register the design
+    /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
+    /// input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
 }
 
 /// Request for `POST /api/v1/sv/check-fsm` — the SV lift fields plus the FSM width
@@ -1820,6 +1861,14 @@ pub struct SvCheckFsmRequest {
     /// Intended absorbing states, each `"REG=VALUE"` (`--terminal`).
     #[serde(default)]
     pub terminal: Vec<String>,
+    /// mununu#1342 — the design's resets, declared: each entry `"signal=low"` or
+    /// `"signal=high"`, the level at which the reset is active (`"rst_ni=low"`). The run starts
+    /// from the state they leave and holds them inactive. Default empty: nothing is held and
+    /// nothing is inferred — every input is free, a reset among them, and a register the design
+    /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
+    /// input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
 }
 
 /// The SV design and how to lift it, shared by every `sv` route: the API peer of the CLI's
@@ -1851,7 +1900,10 @@ pub struct SvLiftRequest {
     #[serde(default)]
     pub cutpoints: Vec<String>,
     /// Lift a multi-clock design onto the model's one implicit clock instead of refusing it.
-    /// An UNDER-approximation: the domains only ever tick together, so a HOLDS does not transfer.
+    /// Every clock of the model then ticks on every step, so a HOLDS does not transfer to the
+    /// design. A VIOLATED transfers only when the merged clocks can tick together: several input
+    /// clocks, or a gated clock. With a divided clock, a clock tied to a constant, a clock with
+    /// no driver in the lifted design, or both edges of one clock, neither verdict transfers.
     /// Also lets through a design clocked only by a derived (gated, divided, muxed) clock, which
     /// then ticks on every step, and a clock with no driver in the lifted design (a black box, a
     /// cut net, a constant, undriven). Every route reports what was merged: `sv/verify-auto` in
@@ -1906,6 +1958,14 @@ pub struct SvLintRequest {
 pub struct SvCdcLintRequest {
     /// The SV design and how to lift it (the CLI's shared lift flags).
     pub lift: SvLiftRequest,
+    /// mununu#1342 — the design's resets, declared: each entry `"signal=low"` or
+    /// `"signal=high"`, the level at which the reset is active (`"rst_ni=low"`). The run starts
+    /// from the state they leave and holds them inactive. Default empty: nothing is held and
+    /// nothing is inferred — every input is free, a reset among them, and a register the design
+    /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
+    /// input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
 }
 
 /// One clock domain: a clock net, its edge and how many storage cells fire on it.
@@ -1914,6 +1974,19 @@ pub struct ClockDomainView {
     pub net: String,
     pub posedge: bool,
     pub cells: usize,
+    /// mununu#1324 — for an input clock, or a derived one: the design's clock nets its cells
+    /// are written on when they are a copy of the source net (the input; the derived driver's
+    /// output) through inverters and buffers (`posedge clk_n` with `clk_n = ~clk` is `clk`'s
+    /// falling edge; `posedge gn` with `gn = ~g` is `g`'s), each as `posedge clk_n`; absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<String>,
+    /// mununu#1324 — for a derived clock driven by one `$and` / `$or`: for each clock of the
+    /// list one of the gate's inputs is a copy of, the edge of that clock this domain's cells
+    /// fire on while the gate passes it (`negedge clk`); the `clock-domains-merged` caveat
+    /// claims no transfer when it differs from that clock's own listed edge. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<String>,
 }
 
 /// One `sv cdc-lint` row: a crossing, a dual-clock memory or a reconvergence point.
@@ -1964,6 +2037,8 @@ impl From<&crate::adapter::cdc_lint::CdcReport> for SvCdcLintResponse {
                     net: d.net.clone(),
                     posedge: d.posedge,
                     cells: d.cells,
+                    through: d.through.clone(),
+                    passes: d.passes.clone(),
                 })
                 .collect(),
             crossings: r
@@ -2054,9 +2129,19 @@ pub struct SvMutateRequest {
     /// Default (unspecified) ⇒ `portfolio-sequential`.
     #[serde(default)]
     pub engine: Option<String>,
-    /// Reset-gating (pin the reset inactive + inject the post-reset init). Default `true`.
+    /// Deprecated, no effect: a run holds only the resets it declares in `resets`, so there
+    /// is nothing to switch on or off. When it is sent, with either value, the report
+    /// carries a `gate-reset-ignored` note. `false` together with a non-empty `resets` is
+    /// an error.
     #[serde(default)]
     pub gate_reset: Option<bool>,
+    /// The design's resets, declared: each entry `"signal=low"` or `"signal=high"`, the
+    /// level at which the reset is active (`"rst_ni=low"`). The run starts from the state
+    /// they leave and holds them inactive; nothing else is taken for a reset. Default
+    /// empty: nothing is held and nothing is inferred — every input is free, a reset among
+    /// them. An entry that names no input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
     /// Must-edge inference (`"smt-hyper-must"` gives sound νμ verdicts for a
     /// recoverability property under `drop-reset`). Default (absent or `"auto"`,
     /// mununu#663): per-target must for Liveness/Mixed-class properties, may-only for the
@@ -2133,8 +2218,9 @@ pub struct SvMutateResponse {
     /// `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with no body, whose
     /// outputs are free; `control-slice` for the cut points requested; `parameter-override` for the
     /// parameters set; `flop-stub` for a flop primitive the lift supplied a model for; `lift-retry`
-    /// when the lift ran its script twice. Each says what it means for this result. Empty — and
-    /// omitted — when the lift made none of these decisions.
+    /// when the lift ran its script twice. Each says what it means for this result. Also the
+    /// notes about the request itself: `gate-reset-ignored` when the request carried the
+    /// deprecated `gate_reset` (mununu#1339). Empty — and omitted — when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_notes: Vec<VerificationNoteView>,
 }
@@ -2152,15 +2238,6 @@ pub struct SvMutateResponse {
 pub struct SvCegarRequest {
     /// The SV design and how to lift it (the CLI's shared lift flags).
     pub lift: SvLiftRequest,
-    /// Yosys `setundef -anyseq` (per-cycle havoc on undefined nets).
-    /// Mirrors the CLI `--setundef-anyseq`.
-    #[serde(default)]
-    pub setundef_anyseq: bool,
-    /// Yosys `setundef -anyconst` (one nondeterministic constant input
-    /// per undefined bit — the Caliptra CWE-1245 power-up policy).
-    /// Mirrors the CLI `--setundef-anyconst`.
-    #[serde(default)]
-    pub setundef_anyconst: bool,
 
     // --- CEGAR parameters (identical to Btor2CegarRequest) ---
     /// μ-calculus formula evaluated over the lifted KMTS.
@@ -2389,11 +2466,19 @@ pub struct SvVerifyAutoRequest {
     /// property.
     #[serde(default)]
     pub must_edge_inference: Option<String>,
-    /// Reset-gating: drop recognized `disable iff (reset)` guards and pin the
-    /// reset input inactive at the model level (default `true`). Set `false`
-    /// to keep the guard and leave the reset free.
+    /// Deprecated, no effect: a run holds only the resets it declares in `resets`, so there
+    /// is nothing to switch on or off. When it is sent, with either value, the report
+    /// carries a `gate-reset-ignored` note. `false` together with a non-empty `resets` is
+    /// an error.
     #[serde(default)]
     pub gate_reset: Option<bool>,
+    /// The design's resets, declared: each entry `"signal=low"` or `"signal=high"`, the
+    /// level at which the reset is active (`"rst_ni=low"`). The run starts from the state
+    /// they leave and holds them inactive; nothing else is taken for a reset. Default
+    /// empty: nothing is held and nothing is inferred — every input is free, a reset among
+    /// them. An entry that names no input of the design is an error.
+    #[serde(default)]
+    pub resets: Vec<String>,
     /// Auto-inject behavioral stubs for cut flop primitives (e.g. OpenTitan's
     /// `prim_sparse_fsm_flop`) so the register survives the lift (default
     /// `true`). Set `false` to leave cut flops reported as black-boxed.
@@ -2879,8 +2964,7 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
                                 .and_then(|b| b.knob())
                                 .map(str::to_string),
                             registers: match r {
-                                BottomReason::UnestablishedInitialState { registers, .. }
-                                | BottomReason::UnestablishedInitialCubes { registers, .. } => {
+                                BottomReason::UnestablishedInitialCubes { registers, .. } => {
                                     Some(registers.len())
                                 }
                                 _ => None,
@@ -2936,6 +3020,28 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
                 auto_provided_stubs: report.diagnostics.auto_provided_stubs.clone(),
                 frontend: report.diagnostics.frontend.clone(),
                 lift_retry: report.diagnostics.lift_retry.clone(),
+                dead_free_cells: report.diagnostics.dead_free_cells.as_ref().map(|d| {
+                    DeadFreeCellsView {
+                        checked: d.checked,
+                        removed: d.removed,
+                        removed_bits: d.removed_bits,
+                        kept: d.kept,
+                        stopped: d.stopped,
+                    }
+                }),
+                memory_range: report.diagnostics.memory_range.as_ref().map(|g| {
+                    MemoryRangeGuardsView {
+                        memories: g.memories,
+                        guarded: g.guarded,
+                        guarded_names: g.guarded_names.clone(),
+                        exact: g.exact,
+                        reads: g.reads,
+                        writes: g.writes,
+                        free_bits: g.free_bits,
+                        unmatched: g.unmatched.clone(),
+                        unread: g.unread.clone(),
+                    }
+                }),
                 merged_clock_domains: report.diagnostics.merged_clock_domains.clone(),
                 config_values: report.diagnostics.applied_config_values.clone(),
                 cutpoints: report.diagnostics.cutpoint_signals.clone(),
@@ -3182,9 +3288,10 @@ pub struct ModelDiagnosticsView {
     /// Modules instantiated without a body, cut to free inputs (registers they
     /// drive are not modeled as state). Empty for a self-contained design.
     pub blackboxed_modules: Vec<String>,
-    /// Reset inputs pinned inactive at the model level (`"<signal>=<value>"`),
-    /// with their `disable iff` guards dropped from the formulas. Empty when
-    /// reset-gating is off or no `disable iff` reset was recognized.
+    /// Reset inputs pinned at the model level (`"<signal>=<value>"`), each at the
+    /// value at which the reset is inactive: the resets the request declared
+    /// (`resets`) and no others. Nothing is inferred from the design or from a
+    /// `disable iff`, which stays in its formula. Empty when none was declared.
     pub gated_resets: Vec<String>,
     /// Cut flop-primitive modules for which a behavioral stub was auto-injected
     /// so the register survives the lift (e.g. `prim_sparse_fsm_flop`).
@@ -3199,10 +3306,21 @@ pub struct ModelDiagnosticsView {
     /// design) — the reason, else `None`. The `lift-retry` note carries the same text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lift_retry: Option<String>,
+    /// mununu#1315 — the unobservable-cell pass over the lift's free cells: how many it checked,
+    /// removed (no named net, register, output or constraint can observe them in any state),
+    /// kept, and left undecided (a limit; the `x-not-observable` note names what to set).
+    /// Absent when the lift had no free cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_free_cells: Option<DeadFreeCellsView>,
+    /// mununu#1338 — what the memory range pass did to the lift's unpacked arrays; absent when
+    /// the design has no memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_range: Option<MemoryRangeGuardsView>,
     /// The clock domains `merge_clock_domains` lifted onto one clock, each
     /// `"<net> (<edge>, <n> cells)"`, a derived clock suffixed `", derived: driven by \`<cell>\`"`;
-    /// empty for a design on one root clock. Non-empty means every verdict assumes the domains
-    /// tick together, and a derived one on every step (the `clock-domains-merged` note).
+    /// empty for a design on one root clock. Non-empty means the model ticks every one of them on
+    /// every step; what a verdict is then worth depends on what was merged and is in the
+    /// `clock-domains-merged` note (for some shapes neither verdict transfers).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// mununu#1148, mununu#1180 — a domain whose root the model ticks every step without a
     /// driver it can read ends with ", rooted at black box `<cell>`", ", rooted at a cut net
@@ -3229,6 +3347,45 @@ pub struct ModelDiagnosticsView {
     /// The registers the adversary may corrupt under the posture. Empty without one.
     #[serde(default)]
     pub fault_sites: Vec<FaultSiteView>,
+}
+
+/// mununu#1315 — the tally of the unobservable-cell pass (`diagnostics.dead_free_cells`).
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DeadFreeCellsView {
+    pub checked: usize,
+    pub removed: usize,
+    pub removed_bits: u64,
+    pub kept: usize,
+    pub stopped: usize,
+}
+
+/// mununu#1338 — the tally of the memory range pass (`diagnostics.memory_range`): the unpacked
+/// arrays whose index can name a slot past the array, the reads past the end that are now a
+/// free value and the writes past the end that are now dropped.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryRangeGuardsView {
+    /// Memories the lift described.
+    pub memories: usize,
+    /// Memories whose index can leave the array: their ports were guarded.
+    pub guarded: usize,
+    /// The guarded memories by name.
+    #[serde(default)]
+    pub guarded_names: Vec<String>,
+    /// Memories whose index cannot leave the array: untouched.
+    pub exact: usize,
+    /// Reads past the end that are now a free value (each counted among the `x` constants).
+    pub reads: usize,
+    /// Writes past the end that are now dropped.
+    pub writes: usize,
+    /// Bits of the free values the guarded reads introduced.
+    pub free_bits: u64,
+    /// Memories the lift described that the model has no array for, left as they are.
+    #[serde(default)]
+    pub unmatched: Vec<String>,
+    /// Memories whose shape the lift gives in a form the pass does not read (an array whose
+    /// first index is negative), each with the reason: left as storage past their end.
+    #[serde(default)]
+    pub unread: Vec<String>,
 }
 
 /// One fault site of the posture (`diagnostics.fault_sites[]`).
@@ -3271,13 +3428,12 @@ pub struct BottomReasonView {
     /// | `engine-contradiction` | 🔴 **SOUNDNESS ALARM.** Two engines returned OPPOSITE definite verdicts; one is unsound. **Retrying is actively wrong.** Escalate, do not re-run |
     /// | `report-self-contradiction` | 🔴 **SOUNDNESS ALARM (mununu#579).** Two properties of the SAME model came back with definite verdicts that cannot both be right — one engine disagreeing with itself across properties, where `engine-contradiction` compares engines on one property. **Both** are withheld, deliberately: a contradiction says one verdict is broken, not which. **Retrying is actively wrong**, and so is believing whichever looks more plausible. Escalate |
     /// | `engine-crashed` | the engine process died. Not an abstention; report it |
-    /// | `unestablished-initial-state` | 🔴 **the withheld VIOLATED.** The property's cone touches `registers` register(s) with no established cycle-0 value. A free start set over-approximates reachability, which licenses a definite `HOLDS` but never a definite `VIOLATED` — so the violation is withheld. **Retrying cannot help.** Since mununu#578 recoverable reset values are established automatically, so a register still free here has none to recover: it holds through reset, or it is a `--cutpoint` / blackboxed output (free at every cycle by construction). `detail` names the registers: give them a reset value in the RTL and keep reset-gating on (`sv verify-auto` cannot take an initial value today — a mununu limitation), or drop the cutpoint |
     /// | `violation-over-free-leaves` | 🔴 **the withheld VIOLATED, again (mununu#750).** The violation was found through an undriven net — an unconnected wire or the output of a module missing from the source set, free at every cycle — so its trace (kept in `counterexample`) is a MAY-trace: the real driver may never produce those values. `detail` names the nets. **Retrying cannot help**; vendor the missing module or provide the driver. A deliberate cut — a `--cutpoint` or a `(* blackbox *)` stub — is not counted (mununu#578) |
     /// | `violation-over-clock-as-data` | 🔴 **a withheld VIOLATED (mununu#1030).** The property's cone reads a clock net as DATA — a latch enabled by a clock level, or other logic on the clock — which the model treats as a free input, not as the clock the flops fire on; the trace (kept in `counterexample`) is a MAY-trace that may need a clock value between edges the hardware never shows. `detail` names the clocks. **Retrying cannot help**; a `holds` over the same model transfers |
     /// | `existential-holds-over-free-leaves` | **a withheld existential HOLDS (mununu#1126).** A cover / `EF` row was reached on a model that reads undriven nets, free at every cycle, so the run that reaches the target may be one the real driver never produces; the HOLDS is withheld (no trace: a cover carries none). `detail` names the nets. **Retrying cannot help**; vendor the missing module or provide the driver |
     /// | `existential-holds-over-clock-as-data` | **a withheld existential HOLDS (mununu#1126).** A cover / `EF` row was reached on a model that reads a clock net as DATA, so the target may be reachable only with a clock value between edges the hardware never shows. `detail` names the clocks. **Retrying cannot help**; a refutation (unreachable) over the same model transfers |
     /// | `violation-without-fairness` | 🔴 **a withheld VIOLATED (mununu#1073).** A response property was refuted by a member that does not carry the run's `@mununu_assume GF …` fairness, and the fair-cycle route could not decide it under the assumption (an atom its monitor cannot bind, or no verdict in its slice). `detail` names the assumptions. **Retrying cannot help** unless the cause was the slice; write the fairness atom over a register, or use `sv verify-liveness --fairness` |
-    /// | `unestablished-initial-cubes` | **nothing decided (mununu#579).** The property's predicates have `registers` register(s) with no `init` line (plus any free inputs), and the cube path's initial cube set — the product of those free dimensions — is past the 16 it enumerates. An init-less register is free at cycle 0 on every engine; `detail` names them: give them a reset value in the RTL and keep reset-gating on (`sv verify-auto` cannot take an initial value today — a mununu limitation), then re-run. **Retrying cannot help.** |
+    /// | `unestablished-initial-cubes` | **nothing decided (mununu#579).** The property's predicates have `registers` register(s) with no `init` line (plus any free inputs), and the cube path's initial cube set — the product of those free dimensions — is past the 16 it enumerates. An init-less register is free at cycle 0 on every engine; `detail` names them: give them a reset value in the RTL and declare that reset (`--reset`, API `resets`; `sv verify-auto` cannot take an initial value today — a mununu limitation), then re-run. **Retrying cannot help.** |
     /// | `violation-at-unestablished-initial-cubes` | 🔴 **a withheld VIOLATED (mununu#1085).** The cube path read the violation ONLY at initial cube(s) its cycle-0 filter kept without a cycle-0 state proved to inhabit them — the query was inconclusive, the run budget had expired, the design or a memory `init` did not encode, or every candidate proved empty and the product was kept. The design may never occupy such a cube at cycle 0, so the violation is withheld. `detail` names each cube and its doubt; branch on **`determinism`**: `host-dependent` (a clock or `MUNUNU_CUBE_SMT_RLIMIT`) means a re-run with more of it may decide the row, `reproducible` means an encoding gap of the input |
     /// | `safety-shape-not-reducible` | the property's SHAPE is outside the forms the rescue lane decides (`detail` lists them) — a bigger budget **cannot** help; write the assertion in one of those forms. One already in them that still declines is a mununu limitation to report |
     /// | `no-state-model-non-safety` | zero state registers; a modelling issue, not an engine cap |
@@ -3324,7 +3480,7 @@ pub struct BottomReasonView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_knob: Option<String>,
     /// mununu#577 — how many registers in THIS property's cone have no established cycle-0 value,
-    /// for `unestablished-initial-state` and `unestablished-initial-cubes` only.
+    /// for `unestablished-initial-cubes` only.
     ///
     /// Per-property, from the property's own cone — not a whole-design count — so it is the number
     /// that sizes the remedy. It is a field for the same reason `budget` is: the count is otherwise
@@ -4283,7 +4439,7 @@ mod bottom_reason_view_tests {
         );
     }
 
-    /// mununu#577 — the withheld-VIOLATED reason must cross the API boundary with its COUNT as a
+    /// mununu#577 — a reason that counts registers crosses the API boundary with its COUNT as a
     /// field, not only inside `detail`'s prose.
     ///
     /// The count is per-property (each property's own cone), so a gate sizing the remedy reads it
@@ -4291,11 +4447,12 @@ mod bottom_reason_view_tests {
     /// into prose and forced a consumer to grep for it — which is the defect mununu#553 was filed
     /// against, and it would arrive here through the very field added to fix it.
     #[test]
-    fn the_withheld_violated_carries_its_register_count_as_a_field() {
+    fn the_unread_initial_cubes_reason_carries_its_register_count_as_a_field() {
         let report = AutoVerifyReport {
-            properties: vec![bottom_prop(Some(BottomReason::UnestablishedInitialState {
+            properties: vec![bottom_prop(Some(BottomReason::UnestablishedInitialCubes {
+                free_dimensions: 40,
+                cap: 16,
                 registers: (0..6).map(|i| format!("r{i}_q")).collect(),
-                gated_resets: vec!["rst_n".into()],
             }))],
             ..Default::default()
         };
@@ -4304,26 +4461,15 @@ mod bottom_reason_view_tests {
         let r = view.properties[0]
             .bottom_reason
             .as_ref()
-            .expect("a withheld VIOLATED must carry its reason across the API boundary");
+            .expect("the reason must cross the API boundary");
 
-        assert_eq!(
-            r.kind, "unestablished-initial-state",
-            "the tag is what a gate branches on"
-        );
+        assert_eq!(r.kind, "unestablished-initial-cubes");
         assert_eq!(
             r.registers,
             Some(6),
             "the register count must be a FIELD — a consumer must not have to parse `detail`"
         );
-        assert_eq!(
-            r.determinism, "reproducible",
-            "this is a property of the model, not of the host: re-running will not change it"
-        );
-        assert!(
-            r.budget.is_none() && r.budget_knob.is_none(),
-            "no engine budget fired — raising one cannot help, and claiming a knob would send a \
-             gate into a retry loop: {r:?}"
-        );
+        assert_eq!(r.determinism, "reproducible");
     }
 
     /// `decided_by` must vary PER PROPERTY within a single report.

@@ -87,12 +87,45 @@ pub fn hide_labels(
                     LabelControllability::Internal
                 } else {
                     clts.label_controllability(label_id)
-                        .unwrap_or(LabelControllability::Uncontrollable)
+                        // A label with no explicit class is controllable (the builder's
+                        // default, `CltsBuilder::build`); mununu#1350 — it was read here as
+                        // uncontrollable, so `--hide` turned controllable labels uncontrollable.
+                        .unwrap_or(LabelControllability::Controllable)
                 };
 
                 builder.set_label_controllability(new_label_id, controllability);
                 builder.transition_ids(source_new, &[new_label_id], target_new);
             }
+        }
+    }
+
+    // mununu#1350 — carry the alphabet, a label no step carries included (a composed product's
+    // member label, a declared one): hiding renames a class, it does not shrink the alphabet.
+    for (alphabet, class) in [
+        (
+            clts.controllable_alphabet(),
+            LabelControllability::Controllable,
+        ),
+        (
+            clts.uncontrollable_alphabet(),
+            LabelControllability::Uncontrollable,
+        ),
+        (clts.internal_alphabet(), LabelControllability::Internal),
+    ] {
+        for &label_id in alphabet {
+            let Some(payload) = clts.label_payload(label_id) else {
+                continue;
+            };
+            let new_label_id = builder
+                .labels()
+                .intern(payload.iter().map(|s| s.as_str()))?;
+            let class = if payload.iter().any(|s| labels_to_hide.contains(s)) {
+                LabelControllability::Internal
+            } else {
+                class
+            };
+            builder.set_label_controllability(new_label_id, class);
+            builder.declare_in_alphabet(new_label_id);
         }
     }
 
@@ -133,6 +166,83 @@ pub fn hide_labels_with_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mununu#1350 — hiding and minimising keep an alphabet label no step carries (a composed
+    /// product's member label), with its class; the hidden one becomes internal.
+    #[test]
+    fn x1350_hide_and_minimize_keep_an_alphabet_label_no_step_carries() {
+        // The shared label store, as the synthesis path passes it to minimisation (with none,
+        // minimisation starts a fresh store and loses every label name: mununu#1353).
+        let mut store = crate::clts::LabelStoreBuilder::<DefaultLabelIdx>::default();
+        for name in ["tick", "idle", "quiet"] {
+            store.intern([name]).unwrap();
+        }
+        let mut builder = crate::clts::CltsBuilder::with_label_store(store.clone());
+        builder.state("s0").initial("s0");
+        builder.state("s1");
+        builder.state("s2");
+        let tick = builder.labels().intern(["tick"]).unwrap();
+        let idle = builder.labels().intern(["idle"]).unwrap();
+        let quiet = builder.labels().intern(["quiet"]).unwrap();
+        builder.set_label_controllability(idle, LabelControllability::Uncontrollable);
+        builder.declare_in_alphabet(idle);
+        builder.declare_in_alphabet(quiet);
+        // s1 and s2 are bisimilar, so minimisation has something to merge.
+        builder.transition("s0", &[tick], "s1");
+        builder.transition("s0", &[tick], "s2");
+        builder.transition("s1", &[tick], "s1");
+        builder.transition("s2", &[tick], "s2");
+        let clts = builder.build().unwrap();
+        let class_of = |c: &Clts<DefaultStateIdx, DefaultLabelIdx>, name: &str| {
+            c.controllable_alphabet()
+                .iter()
+                .chain(c.uncontrollable_alphabet())
+                .chain(c.internal_alphabet())
+                .find(|id| {
+                    c.label_payload(**id)
+                        .is_some_and(|p| p.iter().any(|s| s == name))
+                })
+                .and_then(|id| c.label_controllability(*id))
+        };
+
+        let hidden = hide_labels(&clts, &HashSet::from(["quiet".to_string()])).unwrap();
+        let mut alphabet = hidden.alphabet();
+        alphabet.sort();
+        assert_eq!(alphabet, ["idle", "quiet", "tick"]);
+        assert_eq!(
+            class_of(&hidden, "idle"),
+            Some(LabelControllability::Uncontrollable)
+        );
+        assert_eq!(
+            class_of(&hidden, "quiet"),
+            Some(LabelControllability::Internal)
+        );
+        // A label left controllable (`tick`, by default) stays controllable: before, the step
+        // loop read a label with no explicit class as uncontrollable, so `--hide` (and
+        // `--minimize`, which copies through `hide_labels`) turned a controllable label
+        // uncontrollable.
+        assert_eq!(
+            class_of(&hidden, "tick"),
+            Some(LabelControllability::Controllable)
+        );
+        let copied = hide_labels(&clts, &HashSet::new()).unwrap();
+        assert_eq!(
+            class_of(&copied, "tick"),
+            Some(LabelControllability::Controllable)
+        );
+
+        let (minimized, _) =
+            crate::composition::minimize::minimize_bisimulation(&clts, Some(store))
+                .unwrap()
+                .expect("s1 and s2 merge");
+        let mut alphabet = minimized.alphabet();
+        alphabet.sort();
+        assert_eq!(alphabet, ["idle", "quiet", "tick"]);
+        assert_eq!(
+            class_of(&minimized, "idle"),
+            Some(LabelControllability::Uncontrollable)
+        );
+    }
 
     fn build_test_clts() -> Clts<DefaultStateIdx, DefaultLabelIdx> {
         let mut builder = Clts::builder();

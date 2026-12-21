@@ -1465,7 +1465,6 @@ fn compose_and_register(
             .iter()
             .map(|m| resolve_member_name(m, constants))
             .collect();
-        composition_members.insert(composition_name.clone(), member_names.clone());
 
         if member_names.is_empty() {
             return Err(RealizationError::InvalidComposition {
@@ -1499,53 +1498,103 @@ fn compose_and_register(
             .with_sync_vectors(sync_vectors.into_iter().collect())
             .with_dead_vectors_as_errors(!composition.allow_dead_vectors);
 
-        // Compose members left-associatively.
         // Members can be base automata (from context) or previously realized compositions.
-        let first_name = &member_names[0];
-        let mut composed_name = first_name.clone();
-        let mut composed_clts = context
-            .clts(first_name)
-            .or_else(|| realized.get(first_name.as_str()))
-            .ok_or_else(|| {
-                RealizationError::UnknownAutomaton(format!(
-                    "composition '{}' references unknown member '{}'",
-                    composition_name, first_name
-                ))
-            })?
-            .clone();
+        let mut member_clts: Vec<Clts<DefaultStateIdx, DefaultLabelIdx>> =
+            Vec::with_capacity(member_names.len());
+        for member_name in &member_names {
+            member_clts.push(
+                context
+                    .clts(member_name)
+                    .or_else(|| realized.get(member_name.as_str()))
+                    .ok_or_else(|| {
+                        RealizationError::UnknownAutomaton(format!(
+                            "composition '{}' references unknown member '{}'",
+                            composition_name, member_name
+                        ))
+                    })?
+                    .clone(),
+            );
+        }
 
-        for member_name in member_names.iter().skip(1) {
-            let member_clts = context
-                .clts(member_name)
-                .or_else(|| realized.get(member_name as &str))
-                .ok_or_else(|| {
-                    RealizationError::UnknownAutomaton(format!(
-                        "composition '{}' references unknown member '{}'",
-                        composition_name, member_name
-                    ))
-                })?
-                .clone();
+        // An asynchronous composition folds its members group by group: members that share no
+        // label (directly, through other members, or through a synchronisation vector) never
+        // synchronise, and folding them one by one into a single growing product makes the
+        // intermediate products far larger than the result. Within a group, and for the other
+        // semantics, the fold is left-associative in the listed order, as before.
+        let groups: Vec<Vec<usize>> = if semantics == CompositionSemantics::Asynchronous {
+            let alphabets: Vec<std::collections::BTreeSet<String>> = member_clts
+                .iter()
+                .map(|m| m.alphabet().into_iter().collect())
+                .collect();
+            crate::composition::fold_groups(&alphabets, &options.sync_vectors)
+        } else {
+            vec![(0..member_names.len()).collect()]
+        };
 
-            // Create a temporary context for composition.
-            // Use finish() (no controllability re-validation) because members
-            // may themselves be composed CLTS that carry inherited labels.
-            // The original automata were already validated at registration time.
-            // mununu#1106 item 5 — composed directly (no `left` / `right` temp context), so the
-            // notes a fold produces name the members the user wrote, and reach the result.
-            let (next, fold_notes) =
-                crate::composition::compose_with_notes(&composed_clts, &member_clts, &options)
-                    .map_err(|e| RealizationError::InvalidComposition {
-                        name: composition_name.clone(),
-                        reason: format!("failed to compose automata: {}", e),
-                    })?;
-            composed_clts = next;
+        // A product state is named `part|part|…` in the order the members were folded, and
+        // `environment_for` finds a member's part by the member's position in this list. So the
+        // list is the FOLD order: recorded in the listed order, a member's predicate would be
+        // read off another member's part and silently evaluate false.
+        composition_members.insert(
+            composition_name.clone(),
+            groups
+                .iter()
+                .flatten()
+                .map(|&index| member_names[index].clone())
+                .collect(),
+        );
+
+        // mununu#1106 item 5 — composed directly (no `left` / `right` temp context), so the
+        // notes a fold produces name the members the user wrote, and reach the result.
+        let mut fold = |left: (String, Clts<DefaultStateIdx, DefaultLabelIdx>),
+                        right: (String, Clts<DefaultStateIdx, DefaultLabelIdx>)|
+         -> Result<
+            (String, Clts<DefaultStateIdx, DefaultLabelIdx>),
+            RealizationError,
+        > {
+            let (next, fold_notes) = crate::composition::compose_with_notes(
+                &left.1, &right.1, &options,
+            )
+            .map_err(|e| RealizationError::InvalidComposition {
+                name: composition_name.clone(),
+                reason: format!("failed to compose automata: {}", e),
+            })?;
             for note in &fold_notes {
-                let text = note.render(&composed_name, member_name);
+                let text = note.render(&left.0, &right.0);
                 tracing::warn!(composition = %composition_name, "{text}");
                 notes.push(format!("composition `{composition_name}`: {text}"));
             }
-            composed_name = format!("{composed_name} ∥ {member_name}");
+            Ok((format!("{} ∥ {}", left.0, right.0), next))
+        };
+
+        let mut member_slots: Vec<Option<Clts<DefaultStateIdx, DefaultLabelIdx>>> =
+            member_clts.into_iter().map(Some).collect();
+        let mut composed: Option<(String, Clts<DefaultStateIdx, DefaultLabelIdx>)> = None;
+        for group in &groups {
+            let mut group_product: Option<(String, Clts<DefaultStateIdx, DefaultLabelIdx>)> = None;
+            for &index in group {
+                let Some(member) = member_slots.get_mut(index).and_then(Option::take) else {
+                    continue;
+                };
+                let next = (member_names[index].clone(), member);
+                group_product = Some(match group_product {
+                    Some(so_far) => fold(so_far, next)?,
+                    None => next,
+                });
+            }
+            if let Some(group_product) = group_product {
+                composed = Some(match composed {
+                    Some(so_far) => fold(so_far, group_product)?,
+                    None => group_product,
+                });
+            }
         }
+        let Some((_, composed_clts)) = composed else {
+            return Err(RealizationError::InvalidComposition {
+                name: composition_name,
+                reason: "composition has no members".to_string(),
+            });
+        };
 
         realized.insert(composition_name, composed_clts);
     }
@@ -4199,6 +4248,126 @@ context C {
         );
     }
 
+    /// An asynchronous composition folds its members group by group (members that share no
+    /// label are independent). The result must be the composition the user would get by nesting
+    /// the groups by hand: the same product states and the same number of steps.
+    #[test]
+    fn a_flat_composition_of_independent_groups_equals_the_hand_nested_one() {
+        let cell = |i: usize| {
+            format!(
+                r#"
+        automaton Asker{i} {{
+            controllable {{ label ask{i}; }}
+            states {{ state A{i}idle initial; state A{i}waiting; state A{i}done; }}
+            transitions {{
+                transition A{i}idle -> A{i}waiting on label ask{i};
+                transition A{i}waiting -> A{i}done on label ok{i};
+                transition A{i}waiting -> A{i}idle on label fail{i};
+            }}
+        }}
+        automaton Worker{i} {{
+            controllable {{ }}
+            states {{ state W{i}idle initial; state W{i}busy; }}
+            transitions {{
+                transition W{i}idle -> W{i}busy on label ask{i};
+                transition W{i}busy -> W{i}idle on label ok{i};
+                transition W{i}busy -> W{i}idle on label fail{i};
+            }}
+        }}
+        automaton Ledger{i} {{
+            controllable {{ }}
+            states {{ state L{i}none initial; state L{i}once; state L{i}twice; }}
+            transitions {{
+                transition L{i}none -> L{i}once on label ok{i};
+                transition L{i}once -> L{i}twice on label ok{i};
+                transition L{i}twice -> L{i}twice on label ok{i};
+            }}
+        }}
+"#
+            )
+        };
+        // (sorted product-state names, number of steps); with `sort_parts`, each name's parts
+        // are sorted too, so two products that differ only in the order of the parts compare equal.
+        let shape = |compositions: &str, sort_parts: bool| -> (Vec<String>, usize) {
+            // One formula per member state the check below reads, so each is a predicate.
+            let atoms = ["A0waiting", "W1busy", "L1twice", "L2once", "W2idle"];
+            let formulas: String = atoms
+                .iter()
+                .map(|a| format!("formula f_{a} {{ over Sys; body = {a}; }} "))
+                .collect();
+            let src = format!(
+                "context G {{ automata {{ {} {} {} }} composition {{ {compositions} }} \
+                 mu_formulas {{ {formulas} }} }}",
+                cell(0),
+                cell(1),
+                cell(2)
+            );
+            let doc = parse(&src).expect("parses");
+            let realized = realize(&doc, &[]).expect("realizes");
+            let p = realized.context.clts("Sys").expect("the product");
+            // A member's state, used as an atom, holds in exactly the product states whose name
+            // carries it. A member list in another order than the fold reads the wrong part.
+            let env = realized.environment_for("Sys");
+            for atom in atoms {
+                let bits = env
+                    .predicate(atom)
+                    .unwrap_or_else(|| panic!("`{atom}` is a predicate"));
+                for s in p.states() {
+                    let named = p
+                        .state_name(s)
+                        .is_some_and(|n| n.split('|').any(|part| part == atom));
+                    assert_eq!(
+                        bits.get(s.index()).is_some_and(|b| *b),
+                        named,
+                        "`{atom}` in product state {:?} ({compositions})",
+                        p.state_name(s)
+                    );
+                }
+            }
+            let mut names: Vec<String> = p
+                .states()
+                .map(|s| {
+                    let name = p.state_name(s).unwrap_or_default().to_string();
+                    if sort_parts {
+                        let mut parts: Vec<&str> = name.split('|').collect();
+                        parts.sort_unstable();
+                        parts.join("|")
+                    } else {
+                        name
+                    }
+                })
+                .collect();
+            names.sort();
+            let steps = p.states().map(|s| p.outgoing(s).iter().count()).sum();
+            (names, steps)
+        };
+        let nested = "asynchronous C0 { members [Asker0, Worker0, Ledger0]; } \
+                      asynchronous C1 { members [Asker1, Worker1, Ledger1]; } \
+                      asynchronous C2 { members [Asker2, Worker2, Ledger2]; } \
+                      asynchronous Sys { members [C0, C1, C2]; }";
+        let together = "asynchronous Sys { members [Asker0, Worker0, Ledger0, Asker1, Worker1, \
+                        Ledger1, Asker2, Worker2, Ledger2]; }";
+        let interleaved = "asynchronous Sys { members [Asker0, Asker1, Asker2, Worker0, Worker1, \
+                           Worker2, Ledger0, Ledger1, Ledger2]; }";
+
+        let (nested_names, nested_steps) = shape(nested, false);
+        assert!(nested_names.len() > 1, "the product is not degenerate");
+        // Groups listed together: the very same state names as the hand-nested composition.
+        assert_eq!(shape(together, false), (nested_names, nested_steps));
+        // Groups listed interleaved: the same states and steps; a name's parts follow the groups.
+        assert_eq!(shape(interleaved, true), shape(nested, true));
+        assert!(
+            shape(interleaved, false).0.iter().all(|n| {
+                let parts: Vec<&str> = n.split('|').collect();
+                parts.len() == 9
+                    && parts[..3].iter().all(|part| part[1..].starts_with('0'))
+                    && parts[3..6].iter().all(|part| part[1..].starts_with('1'))
+            }),
+            "an interleaved listing names each product state group by group: {:?}",
+            shape(interleaved, false).0.first()
+        );
+    }
+
     /// mununu#589, the control: two automata with NO vector anywhere in the composition never
     /// get a joint step — the rendezvous rule only completes a vector some member carries.
     #[test]
@@ -4237,6 +4406,262 @@ context V {
         assert!(
             !joint,
             "no member carries a vector, so J and L only interleave"
+        );
+    }
+
+    /// mununu#1350 — the product of a pairwise fold carries its members' whole alphabet, so a
+    /// label one member holds but the intermediate product never reaches still synchronises a
+    /// member folded in later. `B` carries `go` only where it can never take it; `C` offers `go`
+    /// everywhere. Under synchronisation on shared labels `go` never fires in `P`, whatever the
+    /// fold order. The fold is read from the members' names and their listing, so every role is
+    /// tried under every name and every listing (6 × 6). The cases are the ways `B` can hold
+    /// `go` without the product reaching it; the control is a `B` that reaches it.
+    #[test]
+    fn x1350_a_label_no_intermediate_product_reaches_still_blocks_a_later_member() {
+        // (case, A's transitions, B's transitions, whether `go` fires in P)
+        let cases: [(&str, &str, &str, bool); 4] = [
+            (
+                "B holds go only on a state B cannot reach",
+                "transition A0 -> A1 on label tick; transition A1 -> A0 on label tick; \
+                 transition A0 -> A0 on label x;",
+                "transition B1 -> B1 on label x; transition B1 -> B1 on label go;",
+                false,
+            ),
+            (
+                "B reaches go on its own, but A blocks the step that leads there",
+                "transition A0 -> A0 on label tick; transition A1 -> A1 on label y;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+                false,
+            ),
+            (
+                "B holds go only inside a vector A blocks",
+                "transition A0 -> A0 on label tick; transition A1 -> A1 on label y;",
+                "transition B0 -> B1 on {label go, label y}; transition B1 -> B1 on label go;",
+                false,
+            ),
+            (
+                "control: A lets B reach go",
+                "transition A0 -> A1 on label y; transition A1 -> A1 on label tick;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+                true,
+            ),
+        ];
+        let perms: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let names = ["Ka", "Kb", "Kc"];
+        for (case, a_edges, b_edges, fires) in cases {
+            for naming in perms {
+                // naming[role] = which name the role (A, B, C) takes.
+                let (na, nb, nc) = (names[naming[0]], names[naming[1]], names[naming[2]]);
+                for (listing, opt) in perms
+                    .iter()
+                    .flat_map(|l| ["", "allow_dead_vectors;"].map(move |o| (*l, o)))
+                {
+                    let roles = [na, nb, nc];
+                    let members = listing.map(|i| roles[i]).join(", ");
+                    let src = format!(
+                        "context R {{ automata {{ \
+                         automaton {na} {{ controllable {{ }} \
+                           states {{ state A0 initial; state A1; }} transitions {{ {a_edges} }} }} \
+                         automaton {nb} {{ controllable {{ }} \
+                           states {{ state B0 initial; state B1; }} transitions {{ {b_edges} }} }} \
+                         automaton {nc} {{ controllable {{ }} \
+                           states {{ state C0 initial; }} \
+                           transitions {{ transition C0 -> C0 on label go; }} }} \
+                         }} composition {{ asynchronous P {{ members [{members}]; {opt} }} }} }}"
+                    );
+                    let doc = parse(&src).expect("parses");
+                    let realized = match realize(&doc, &[]) {
+                        Ok(realized) => realized,
+                        // The vector `{go, y}` can never fire (A never offers `y`): where the
+                        // fold shows it, mununu#570 refuses the model unless it opts in. A
+                        // refusal is not a run that fires `go`; the opt-in run is checked below.
+                        Err(err) if opt.is_empty() && err.to_string().contains("mununu#570") => {
+                            // Measured 2026-12-18: 12 of 36, the two namings that fold A with C
+                            // first (the names decide the order, the listing does not). Before
+                            // the fix those two fired `go`. That the refusal follows the fold
+                            // order is the class's open row.
+                            assert!(case.contains("vector"), "{case}: {err}");
+                            continue;
+                        }
+                        Err(err) => panic!("{case} [{members}] {opt}: {err}"),
+                    };
+                    let p = realized.context.clts("P").expect("the product");
+                    let go_fires = p.states().any(|s| {
+                        p.outgoing(s).iter().any(|t| {
+                            t.labels()
+                                .iter()
+                                .filter_map(|id| p.label_payload(*id))
+                                .any(|l| l.iter().any(|sym| sym == "go"))
+                        })
+                    });
+                    assert_eq!(
+                        go_fires, fires,
+                        "{case}: names A={na} B={nb} C={nc}, members [{members}]"
+                    );
+                    assert!(
+                        p.alphabet().iter().any(|l| l == "go"),
+                        "{case}: `go` is in the product's alphabet ([{members}])"
+                    );
+                }
+            }
+        }
+    }
+
+    /// mununu#1350, the semantics dimension: `compose_with_notes` folds under all three
+    /// composition semantics (the `sv-yosys` per-module composition folds synchronously), so
+    /// under each, whether `go` fires and whether it is in the product's alphabet must not move
+    /// with the fold order. `B` never reaches `go` in the first case under any semantics.
+    #[test]
+    fn x1350_the_fold_order_does_not_move_a_label_under_any_semantics() {
+        let cases: [(&str, &str, &str); 3] = [
+            (
+                "B holds go only on a state B cannot reach",
+                "transition A0 -> A1 on label tick; transition A1 -> A0 on label tick; \
+                 transition A0 -> A0 on label x;",
+                "transition B1 -> B1 on label x; transition B1 -> B1 on label go;",
+            ),
+            (
+                "B reaches go on its own, but A blocks the step that leads there",
+                "transition A0 -> A0 on label tick; transition A1 -> A1 on label y;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+            ),
+            (
+                "control: A lets B reach go",
+                "transition A0 -> A1 on label y; transition A1 -> A1 on label tick;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+            ),
+        ];
+        // (semantics, case index) → (whether `go` fires, how many of the 6 namings answer),
+        // measured 2026-12-18. The two namings that do not answer are the mununu#570 refusal of
+        // mununu#1351 (synchronous, superset: A ∥ C collapses `x`/`y` and `go` into one joint
+        // step B cannot match). Under synchronous the control does not fire `go` in any naming
+        // that answers (measured, the same in each).
+        let expected = |semantics: &str, case: usize| -> (bool, usize) {
+            match (semantics, case) {
+                ("synchronous", 0) => (false, 4),
+                ("synchronous", 1) => (false, 6),
+                ("synchronous", _) => (false, 4),
+                ("asynchronous", 2) => (true, 6),
+                ("asynchronous", _) => (false, 6),
+                ("superset", 0) => (false, 4),
+                ("superset", 1) => (false, 6),
+                (_, _) => (true, 4),
+            }
+        };
+        let namings: [[&str; 3]; 6] = [
+            ["Ka", "Kb", "Kc"],
+            ["Ka", "Kc", "Kb"],
+            ["Kb", "Ka", "Kc"],
+            ["Kb", "Kc", "Ka"],
+            ["Kc", "Ka", "Kb"],
+            ["Kc", "Kb", "Ka"],
+        ];
+        for semantics in ["synchronous", "asynchronous", "superset"] {
+            for (index, (case, a_edges, b_edges)) in cases.into_iter().enumerate() {
+                let (want, want_answered) = expected(semantics, index);
+                let mut answered = 0usize;
+                for [na, nb, nc] in namings {
+                    let src = format!(
+                        "context R {{ automata {{ \
+                         automaton {na} {{ controllable {{ }} \
+                           states {{ state A0 initial; state A1; }} transitions {{ {a_edges} }} }} \
+                         automaton {nb} {{ controllable {{ }} \
+                           states {{ state B0 initial; state B1; }} transitions {{ {b_edges} }} }} \
+                         automaton {nc} {{ controllable {{ }} \
+                           states {{ state C0 initial; }} \
+                           transitions {{ transition C0 -> C0 on label go; }} }} \
+                         }} composition {{ {semantics} P {{ members [{na}, {nb}, {nc}]; }} }} }}"
+                    );
+                    let realized = match realize(&parse(&src).expect("parses"), &[]) {
+                        Ok(realized) => realized,
+                        // The order-dependent mununu#570 refusal is mununu#1351; a refusal is
+                        // not a run that fires `go`. Measured 2026-12-18: synchronous and
+                        // superset refuse the first case and the control in the two namings
+                        // that fold A with C first (A ∥ C collapses `x` and `go` into one joint
+                        // step B cannot match; the shared set was `{x, go}` before this fix
+                        // too); asynchronous refuses none of these three.
+                        Err(e) if e.to_string().contains("mununu#570") => continue,
+                        Err(e) => panic!("{semantics} {case} A={na}: {e}"),
+                    };
+                    let p = realized.context.clts("P").expect("the product");
+                    let go_fires = p.states().any(|s| {
+                        p.outgoing(s).iter().any(|t| {
+                            t.labels()
+                                .iter()
+                                .filter_map(|id| p.label_payload(*id))
+                                .any(|l| l.iter().any(|sym| sym == "go"))
+                        })
+                    });
+                    assert!(
+                        p.alphabet().iter().any(|l| l == "go"),
+                        "{semantics}, {case}: `go` is in the alphabet (A={na} B={nb} C={nc})"
+                    );
+                    answered += 1;
+                    assert_eq!(go_fires, want, "{semantics}, {case}: A={na} B={nb} C={nc}");
+                }
+                assert_eq!(
+                    answered, want_answered,
+                    "{semantics}, {case}: the namings that answer (the rest are mununu#1351)"
+                );
+            }
+        }
+    }
+
+    /// mununu#1350, a reader of the alphabet: the mununu#590 vacuity warning reads the labels on
+    /// steps, so a member label the product holds but never takes is still named, on the issue's
+    /// model, where `[labels = {go}] false` is vacuously true.
+    #[test]
+    fn x1350_the_vacuity_warning_names_a_label_the_product_holds_but_never_takes() {
+        let src = r#"
+context R {
+    automata {
+        automaton A {
+            controllable { }
+            states { state A0 initial; state A1; }
+            transitions {
+                transition A0 -> A1 on label tick;
+                transition A1 -> A0 on label tick;
+                transition A0 -> A0 on label x;
+            }
+        }
+        automaton B {
+            controllable { }
+            states { state B0 initial; state B1; }
+            transitions {
+                transition B1 -> B1 on label x;
+                transition B1 -> B1 on label go;
+            }
+        }
+        automaton C {
+            controllable { }
+            states { state C0 initial; }
+            transitions { transition C0 -> C0 on label go; }
+        }
+    }
+    composition { asynchronous P { members [A, B, C]; } }
+}
+"#;
+        let realized = realize(&parse(src).expect("parses"), &[]).expect("realizes");
+        let p = realized.context.clts("P").expect("the product");
+        assert!(
+            p.alphabet().iter().any(|l| l == "go"),
+            "`go` is the product's"
+        );
+        let formula = crate::mu_calculus::parser::parse(
+            "nu X. (([labels = {go}] false) && [labels = {tick}] X)",
+        )
+        .expect("the formula parses");
+        assert_eq!(
+            crate::mu_calculus::evaluator::guard_labels_no_step_carries(&formula, p),
+            ["go"],
+            "`go` is on no step: the warning names it, `tick` is on one"
         );
     }
 

@@ -572,6 +572,16 @@ fn context_import_handler_impl(
     // by the slot-3 close cadence checkpoint at
     // .claude/reviews/slot-3-close-cadence-2026-06-12.md
     // (R-S2b.6 + R-S6.6 unreachable from API before this wire-in).
+    if let Some(sidecar) = request.sidecar.as_deref() {
+        crate::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            sidecar,
+            "the request's `sidecar`",
+        )
+        .map_err(|message| ApiError::BadRequest {
+            message,
+            details: None,
+        })?;
+    }
     let options = AdapterOptions {
         sidecar_json: request.sidecar.clone(),
         sv_source_path: request
@@ -1411,13 +1421,13 @@ fn btor2_verify_recoverability_handler_impl(
             details: None,
         })?;
     let pins = sorted_pins(&request.pins)?;
+    let resets = declared_resets(&request.resets)?;
     let (content, applied_pins) =
-        crate::adapter::recoverability::apply_pins(&request.content, &pins).map_err(|message| {
-            ApiError::BadRequest {
+        crate::adapter::recoverability::apply_pins(&request.content, &resets, &pins, &config_specs)
+            .map_err(|message| ApiError::BadRequest {
                 message,
                 details: None,
-            }
-        })?;
+            })?;
     // `refine`/`config_values`/`discover_assumptions` (refined-verdicts): canonical verdict PLUS a
     // diagnostic-only refinement. Either way the attribution rides along: who decided, and the
     // exact engine's abstention when the cube ladder was what did.
@@ -1446,7 +1456,11 @@ fn btor2_verify_recoverability_handler_impl(
         };
 
     Ok(Json(Btor2VerifyRecoverabilityResponse {
-        lift_notes: Vec::new(),
+        // A BTOR2 request has no lift; the one note it can owe is about the model's start
+        // values (mununu#1285).
+        lift_notes: crate::api::models::lift_note_views(
+            &crate::adapter::recoverability::start_value_notes(&content, &resets),
+        ),
         outcome: verdict.as_str().to_string(),
         property: recoverability_property_str(&request.target),
         pins: applied_pins,
@@ -1481,12 +1495,14 @@ fn btor2_check_fsm_handler_impl(
 ) -> ApiResult<Json<Btor2CheckFsmResponse>> {
     use crate::adapter::fsm_scan::fsm_encoding_scan;
 
-    let findings = fsm_encoding_scan(&request.content, request.max_width).map_err(|message| {
-        ApiError::BadRequest {
-            message,
-            details: None,
-        }
-    })?;
+    let resets = declared_resets(&request.resets)?;
+    let findings =
+        fsm_encoding_scan(&request.content, request.max_width, &resets).map_err(|message| {
+            ApiError::BadRequest {
+                message,
+                details: None,
+            }
+        })?;
 
     let illegal_encodings_found = findings.iter().filter(|f| f.is_finding()).count();
     let registers = findings
@@ -1509,20 +1525,33 @@ fn btor2_check_fsm_handler_impl(
                     details: None,
                 }
             })?;
-        crate::adapter::fsm_scan::fsm_liveness_scan(&request.content, request.max_width, &terminal)
-            .map_err(|message| ApiError::BadRequest {
-                message,
-                details: None,
-            })?
-            .iter()
-            .map(crate::api::models::FsmLivenessView::from)
-            .collect()
+        crate::adapter::fsm_scan::fsm_liveness_scan(
+            &request.content,
+            request.max_width,
+            &terminal,
+            &resets,
+        )
+        .map_err(|message| ApiError::BadRequest {
+            message,
+            details: None,
+        })?
+        .iter()
+        .map(crate::api::models::FsmLivenessView::from)
+        .collect()
     } else {
         Vec::new()
     };
 
     Ok(Json(Btor2CheckFsmResponse {
-        lift_notes: Vec::new(),
+        // A BTOR2 request has no lift; the one note it can owe is about the model's start
+        // values (mununu#1285).
+        lift_notes: crate::api::models::lift_note_views(
+            &crate::adapter::fsm_scan::start_value_notes(
+                &request.content,
+                request.liveness,
+                &resets,
+            ),
+        ),
         fsm_registers_checked: findings.iter().filter(|f| f.is_checked()).count(),
         illegal_encodings_found,
         registers,
@@ -1552,12 +1581,23 @@ fn btor2_game_handler_impl(request: Btor2GameRequest) -> ApiResult<Json<Btor2Gam
     };
     use crate::api::models::GameObjective;
 
-    // assume_clock_reset: model clk/rst as a sound posture (not adversarial) before solving.
-    let content = if request.assume_clock_reset {
-        game_sound_posture_model(&request.content)
-    } else {
-        request.content.clone()
+    // assume_clock_reset: model the clock and the declared resets as a sound posture (not
+    // adversarial) before solving; a declared reset is held either way (mununu#1342).
+    let resets = declared_resets(&request.resets)?;
+    let bad_request = |message: String| ApiError::BadRequest {
+        message,
+        details: None,
     };
+    let content = if request.assume_clock_reset {
+        game_sound_posture_model(&request.content, &resets).map_err(bad_request)?
+    } else {
+        crate::adapter::btor2::reset_init::hold_declared_resets(&request.content, &resets)
+            .map_err(bad_request)?
+    };
+    let posture_notes = crate::adapter::btor2::symbolic_bitblast::game_posture_notes(
+        &resets,
+        request.assume_clock_reset,
+    );
     // `faults`: inject after the posture; the fault inputs join the controllable side.
     let (content, fault_inputs, fault_label) = if request.faults.is_empty() {
         (content, Vec::new(), None)
@@ -1660,6 +1700,7 @@ fn btor2_game_handler_impl(request: Btor2GameRequest) -> ApiResult<Json<Btor2Gam
         strategy_error,
         attack_exists: fault_label.as_ref().map(|_| realizable),
         fault: fault_label,
+        notes: posture_notes,
     }))
 }
 
@@ -1817,6 +1858,7 @@ fn sv_verify_recoverability_handler_impl(
         })?;
     let lift = sv_lift_of(&request.lift)?;
     let pins = sorted_pins(&request.pins)?;
+    let resets = declared_resets(&request.resets)?;
     let (lift_notes, verdict, refinement, attribution, applied_pins) =
         if request.refine || !config_specs.is_empty() || request.discover_assumptions {
             let crate::adapter::sv_verify::Lifted {
@@ -1829,6 +1871,7 @@ fn sv_verify_recoverability_handler_impl(
                 &config_specs,
                 request.discover_assumptions,
                 &pins,
+                &resets,
             )
             .map_err(|message| ApiError::BadRequest {
                 message,
@@ -1839,12 +1882,11 @@ fn sv_verify_recoverability_handler_impl(
             let crate::adapter::sv_verify::Lifted {
                 lift_notes,
                 result: (v, a, p),
-            } = sv_verify_recoverability_explained(&lift, &request.target, &extra, &pins).map_err(
-                |message| ApiError::BadRequest {
+            } = sv_verify_recoverability_explained(&lift, &request.target, &extra, &pins, &resets)
+                .map_err(|message| ApiError::BadRequest {
                     message,
                     details: None,
-                },
-            )?;
+                })?;
             (lift_notes, v, None, Some(a), p)
         };
     Ok(Json(Btor2VerifyRecoverabilityResponse {
@@ -1894,7 +1936,13 @@ fn sv_check_fsm_handler_impl(request: SvCheckFsmRequest) -> ApiResult<Json<Btor2
                 registers: findings,
                 liveness,
             },
-    } = sv_check_fsm(&lift, request.max_width, terminal.as_deref()).map_err(bad_request)?;
+    } = sv_check_fsm(
+        &lift,
+        request.max_width,
+        terminal.as_deref(),
+        &declared_resets(&request.resets)?,
+    )
+    .map_err(bad_request)?;
 
     let illegal_encodings_found = findings.iter().filter(|f| f.is_finding()).count();
     let registers = findings
@@ -1994,7 +2042,8 @@ pub async fn sv_cdc_lint_handler(
     blocking(move || {
         use crate::adapter::sv_verify::sv_cdc_lint;
         let lift = sv_lift_of(&request.lift)?;
-        let report = sv_cdc_lint(&lift).map_err(|message| ApiError::BadRequest {
+        let resets = declared_resets(&request.resets)?;
+        let report = sv_cdc_lint(&lift, &resets).map_err(|message| ApiError::BadRequest {
             message,
             details: None,
         })?;
@@ -2066,6 +2115,28 @@ fn sorted_pins(entries: &[String]) -> Result<Vec<(String, u64)>, ApiError> {
     let mut pins: Vec<(String, u64)> = parse_config_values(entries)?.into_iter().collect();
     pins.sort();
     Ok(pins)
+}
+
+/// `resets` / `gate_reset` of a request, shared by `sv/verify-auto` and `sv/mutate`: the
+/// declared resets as `(signal, inactive value)`, and whether the request carried the older
+/// gating switch at all (either value: it has no effect, and the report says so).
+fn parse_resets(
+    entries: &[String],
+    gate_reset: Option<bool>,
+) -> Result<(Vec<(String, u64)>, bool), ApiError> {
+    crate::adapter::slang::verify_auto::parse_reset_declarations(entries, gate_reset == Some(false))
+        .map(|resets| (resets, gate_reset.is_some()))
+        .map_err(|message| ApiError::BadRequest {
+            message,
+            details: None,
+        })
+}
+
+/// mununu#1342 — the `resets` of a request on a verb with no older gating switch (`check-fsm`,
+/// the CDC lint, the recoverability verbs, the game): the declared resets as `(signal, inactive
+/// value)`, read by the one reader `sv verify-auto` uses.
+fn declared_resets(entries: &[String]) -> Result<Vec<(String, u64)>, ApiError> {
+    parse_resets(entries, None).map(|(resets, _)| resets)
 }
 
 fn parse_config_values(
@@ -2162,6 +2233,7 @@ fn sv_mutate_handler_impl(request: SvMutateRequest) -> ApiResult<Json<SvMutateRe
         engine_selection(request.engine.as_deref());
     // mununu#663 — absent / `"auto"` resolves the policy per property, as on `sv/verify-auto`.
     let must_edge_auto = matches!(request.must_edge_inference.as_deref(), None | Some("auto"));
+    let (resets, gate_reset_switch_given) = parse_resets(&request.resets, request.gate_reset)?;
     let base_opts = VerifyAutoOptions {
         faults: crate::adapter::btor2::fault::FaultPosture::parse(
             &request.faults,
@@ -2174,7 +2246,8 @@ fn sv_mutate_handler_impl(request: SvMutateRequest) -> ApiResult<Json<SvMutateRe
         })?,
         must_edge_inference,
         must_edge_auto,
-        gate_reset: request.gate_reset.unwrap_or(true),
+        resets,
+        gate_reset_switch_given,
         symbolic_engine: engine_symbolic,
         exact_symbolic: engine_exact,
         portfolio: engine_portfolio,
@@ -2244,11 +2317,7 @@ fn sv_cegar_handler_impl(request: SvCegarRequest) -> ApiResult<Json<Btor2CegarRe
         result: btor2,
     } = sv_lift_of(&request.lift)?
         .lift_with_notes_under(crate::adapter::sv_verify::LiftReader::Cegar, |yopts| {
-            YosysOptions {
-                setundef_anyseq: request.setundef_anyseq,
-                setundef_anyconst: request.setundef_anyconst,
-                ..yopts
-            }
+            YosysOptions { ..yopts }
         })
         .map_err(|message| ApiError::BadRequest {
             message,
@@ -2482,13 +2551,12 @@ fn attach_testbenches(
             // uses (`MUNUNU_LIFT_STAGING_ROOT`, else the system temporary directory); a root
             // whose path has whitespace is refused there with the variable to set
             // (mununu#1176) and reaches the row as `replay: unavailable — …`.
-            let dir = crate::adapter::verilator::scratch_root().map(|root| {
-                root.join(format!(
-                    "mununu-replay-{}-{idx}-{}",
-                    std::process::id(),
-                    p.name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-                ))
-            });
+            // One directory per CALL (mununu#1302): the row index and the property's name are
+            // the same for two requests replaying the same row at once, and a name built from
+            // them and the process id alone was one directory for both — one request's build
+            // read the other's sources, or lost its files to the other's clean-up.
+            let dir = crate::adapter::verilator::scratch_root()
+                .map(|root| root.join(replay_scratch_name(idx, &p.name)));
             let at: Result<&std::path::Path, String> = dir.as_deref().map_err(Clone::clone);
             let staged: Result<&std::path::Path, String> = at.and_then(|dir| {
                 std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -2582,11 +2650,13 @@ fn sv_verify_auto_inputs(request: &SvVerifyAutoRequest) -> ApiResult<VerifyAutoI
             }
         })?,
     };
+    let (resets, gate_reset_switch_given) = parse_resets(&request.resets, request.gate_reset)?;
     let opts = VerifyAutoOptions {
         max_iterations: request.max_iterations.unwrap_or(16),
         must_edge_inference,
         must_edge_auto,
-        gate_reset: request.gate_reset.unwrap_or(true),
+        resets,
+        gate_reset_switch_given,
         auto_stub_flops: request.auto_stub_flops.unwrap_or(true),
         config_values,
         counter_bounds,
@@ -4618,6 +4688,50 @@ fn codesign_emit_chaotic_stub_handler_impl(
     Ok(Json(CodesignEmitChaoticStubResponse { ctxdsl, warnings }))
 }
 
+/// mununu#1302 — the name of the scratch directory one replay of one row builds in: the row's
+/// index and the property's name for whoever reads the directory listing, and
+/// [`crate::adapter::per_call_tag`] so that two requests replaying the same row at once each
+/// get their own.
+fn replay_scratch_name(idx: usize, property: &str) -> String {
+    format!(
+        "mununu-replay-{}-{idx}-{}",
+        crate::adapter::per_call_tag(),
+        property.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+    )
+}
+
+#[cfg(test)]
+mod replay_scratch_tests {
+    use super::replay_scratch_name;
+
+    /// mununu#1302 — two replays of the same row index and property name, as two concurrent
+    /// requests over the same design make them, build in two directories; the name still says
+    /// which row and property it is, and holds nothing a path cannot.
+    #[test]
+    fn x1302_two_replays_of_the_same_row_and_name_get_two_directories() {
+        let names: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| replay_scratch_name(3, "a.b/never grant")))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("no panic"))
+                .collect()
+        });
+        let distinct: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(distinct.len(), names.len(), "{names:?}");
+        for name in &names {
+            assert!(name.starts_with("mununu-replay-"), "{name}");
+            assert!(name.ends_with("-3-a_b_never_grant"), "{name}");
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "{name}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod contract_handler_tests {
     use super::*;
@@ -5458,8 +5572,6 @@ members = ["x"]
                 source: "module m(input logic clk); endmodule\n".to_string(),
                 ..Default::default()
             },
-            setundef_anyseq: false,
-            setundef_anyconst: false,
             formula: "nu X. < true > X".to_string(),
             predicates: vec![],
             controllable: vec![],
@@ -5504,8 +5616,6 @@ endmodule
                 source: sv.to_string(),
                 ..Default::default()
             },
-            setundef_anyseq: false,
-            setundef_anyconst: false,
             formula: "nu X. < true > X".to_string(),
             predicates: vec![PredicateSpecRequest {
                 name: "burst_zero".to_string(),
@@ -5930,6 +6040,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_verify_recoverability_handler_detects_absorbing_trap() {
         let request = Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
             content: LIVENESS_STALLER.to_string(),
             target: "st == 0".to_string(),
             predicates: Vec::new(),
@@ -5954,19 +6065,21 @@ members = ["x"]
         assert!(out.exact_abstention.is_none(), "response: {out:?}");
     }
 
-    /// A pinned reset establishes the post-reset start state. The trap `st == 3` is reachable
+    /// A declared reset establishes the post-reset start state. The trap `st == 3` is reachable
     /// only as an initial state (from reset the design stays at 0), so with the start state free
-    /// a pinned `AG EF (st == 0)` was refuted from a state the design never occupies.
+    /// `AG EF (st == 0)` is refuted from a state the design never occupies. mununu#1342 — a pin
+    /// on the reset is a tie and writes no start state: that refutation is what it gives.
     #[tokio::test]
-    async fn a_pinned_reset_starts_recoverability_from_the_reset_state() {
+    async fn a_declared_reset_starts_recoverability_from_the_reset_state() {
         const TRAP_ONLY_AT_POWER_UP: &str = "1 sort bitvec 1\n2 input 1 rst_n\n3 sort bitvec 2\n\
 4 state 3 st\n5 zero 3\n6 const 3 11\n7 eq 1 4 6\n8 ite 3 7 6 5\n9 ite 3 2 8 5\n10 next 3 4 9\n";
         let request = Btor2VerifyRecoverabilityRequest {
+            resets: vec!["rst_n=low".to_string()],
             content: TRAP_ONLY_AT_POWER_UP.to_string(),
             target: "st == 0".to_string(),
             predicates: Vec::new(),
             refine: false,
-            pins: vec!["rst_n=1".to_string()],
+            pins: Vec::new(),
             partitions: Vec::new(),
             discover_assumptions: false,
         };
@@ -5977,6 +6090,121 @@ members = ["x"]
             out.outcome, "holds",
             "from reset the trap is unreachable: {out:?}"
         );
+        assert!(out.pins.is_empty(), "a declared reset is no pin: {out:?}");
+        let pinned = Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
+            content: TRAP_ONLY_AT_POWER_UP.to_string(),
+            target: "st == 0".to_string(),
+            predicates: Vec::new(),
+            refine: false,
+            pins: vec!["rst_n=1".to_string()],
+            partitions: Vec::new(),
+            discover_assumptions: false,
+        };
+        let Json(out) = btor2_verify_recoverability_handler(Json(pinned))
+            .await
+            .expect("runs");
+        assert_eq!(
+            out.outcome, "violated",
+            "a pin writes no start state: `st` may start in the trap: {out:?}"
+        );
+    }
+
+    /// mununu#1342 — no verb takes an input for a reset unless the request declares it. The
+    /// fixtures read `rst_req`, a functional request input whose mux has the shape the old
+    /// inference took for an active-low reset (`ite(rst_req, …, 0)`): it was held at 1 on
+    /// `check-fsm` and in the game posture, and a `--pin` on it wrote a post-reset start state.
+    /// What varies is the reader; on each the input is now free until declared, and declared it
+    /// is held. The requests are built from JSON, so the test builds against the parent too.
+    #[tokio::test]
+    async fn x1342_an_input_named_like_a_reset_is_free_on_every_reader_until_it_is_declared() {
+        // `check-fsm`: `r2` steps 0 → 1 → 2 → 3 (illegal: `r2 | 1` from 2) whenever `rst_req` is
+        // low, and holds while it is high.
+        const FSM: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_req\n4 input 1 go\n\
+5 state 1 busy\n6 zero 1\n7 init 1 5 6\n8 ite 1 3 4 6\n9 next 1 5 8\n10 state 2 r2\n\
+11 zero 2\n12 init 2 10 11\n13 one 2\n14 constd 2 2\n15 eq 1 10 11\n16 eq 1 10 13\n\
+17 or 2 10 13\n18 ite 2 16 14 17\n19 ite 2 15 13 18\n20 ite 2 3 10 19\n21 next 2 10 20\n";
+        let fsm = |resets: &[&str]| {
+            serde_json::from_value::<Btor2CheckFsmRequest>(serde_json::json!({
+                "content": FSM, "resets": resets,
+            }))
+            .expect("a check-fsm request")
+        };
+        let r2 = |out: &Btor2CheckFsmResponse| {
+            out.registers
+                .iter()
+                .find(|r| r.register == "r2")
+                .map(|r| r.outcome.clone())
+        };
+        let Json(free) = btor2_check_fsm_handler(Json(fsm(&[]))).await.expect("runs");
+        assert_eq!(
+            r2(&free).as_deref(),
+            Some("violated"),
+            "`rst_req` is free: `r2` reaches 3: {free:?}"
+        );
+        let Json(held) = btor2_check_fsm_handler(Json(fsm(&["rst_req=low"])))
+            .await
+            .expect("runs");
+        assert_eq!(
+            r2(&held).as_deref(),
+            Some("holds"),
+            "declared, it is held: {held:?}"
+        );
+
+        // `verify-recoverability`: `q` has no start value and holds while `rst_req` is high. A
+        // pin is a tie: `q` may start at 1 and stay there. Declared, the run starts from the
+        // state the reset leaves, 0.
+        const REC: &str = "1 sort bitvec 1\n2 input 1 rst_req\n3 state 1 q\n4 zero 1\n5 ite 1 2 3 4\n6 next 1 3 5\n";
+        let rec = |pins: &[&str], resets: &[&str]| {
+            serde_json::from_value::<Btor2VerifyRecoverabilityRequest>(serde_json::json!({
+                "content": REC, "target": "q == 0", "pins": pins, "resets": resets,
+            }))
+            .expect("a recoverability request")
+        };
+        let Json(pinned) = btor2_verify_recoverability_handler(Json(rec(&["rst_req=1"], &[])))
+            .await
+            .expect("runs");
+        assert_eq!(
+            pinned.outcome, "violated",
+            "a pin writes no start: {pinned:?}"
+        );
+        let Json(declared) = btor2_verify_recoverability_handler(Json(rec(&[], &["rst_req=low"])))
+            .await
+            .expect("runs");
+        assert_eq!(declared.outcome, "holds", "{declared:?}");
+        // A partition over the declared reset is refused: the reset is held, nothing is left to
+        // partition over (it used to decide every cell on the same model).
+        let over_reset =
+            serde_json::from_value::<Btor2VerifyRecoverabilityRequest>(serde_json::json!({
+                "content": REC, "target": "q == 0", "resets": ["rst_req=low"],
+                "partitions": ["rst_req=0,1"],
+            }))
+            .expect("a recoverability request");
+        assert!(
+            matches!(
+                btor2_verify_recoverability_handler(Json(over_reset)).await,
+                Err(ApiError::BadRequest { .. })
+            ),
+            "a partition over a declared reset is a bad request"
+        );
+
+        // `game` with the clock-and-reset posture: `st' = rst_req ? c : 0`. Free, the environment
+        // holds `rst_req` low and the controller never sets `st`.
+        const GAME: &str = "1 sort bitvec 1\n2 input 1 c\n3 input 1 rst_req\n4 state 1 st\n\
+5 zero 1\n6 init 1 4 5\n7 ite 1 3 2 5\n8 next 1 4 7\n";
+        let game = |resets: &[&str]| {
+            serde_json::from_value::<Btor2GameRequest>(serde_json::json!({
+                "content": GAME, "good": "st == 1", "controllable": ["c"],
+                "assume_clock_reset": true, "resets": resets,
+            }))
+            .expect("a game request")
+        };
+        let Json(free) = btor2_game_handler(Json(game(&[]))).await.expect("runs");
+        assert!(!free.realizable, "the environment holds `rst_req` low");
+        let Json(held) = btor2_game_handler(Json(game(&["rst_req=low"])))
+            .await
+            .expect("runs");
+        assert!(held.realizable, "declared, it is the posture's");
     }
 
     /// A trap only the reset clears: with `rst_n` free every state recovers by pulsing it, so
@@ -5988,6 +6216,7 @@ members = ["x"]
         const RESET_ONLY_ESCAPE: &str = "1 sort bitvec 1\n2 input 1 rst_n\n3 input 1 go\n\
 4 state 1 trapped\n5 zero 1\n6 init 1 4 5\n7 or 1 4 3\n8 ite 1 2 7 5\n9 next 1 4 8\n";
         let request = |pins: &[&str]| Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
             content: RESET_ONLY_ESCAPE.to_string(),
             target: "trapped == 0".to_string(),
             predicates: Vec::new(),
@@ -6044,6 +6273,7 @@ members = ["x"]
         const STUCK: &str =
             "1 sort bitvec 1\n2 state 1 flag\n3 zero 1\n4 init 1 2 3\n5 next 1 2 3\n";
         let request = Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
             content: STUCK.to_string(),
             target: "flag == 1".to_string(),
             predicates: Vec::new(),
@@ -6069,6 +6299,7 @@ members = ["x"]
 5 state 1 busy\n6 zero 1\n7 init 1 5 6\n8 const 2 11\n9 eq 1 4 8\n10 not 1 5\n11 and 1 3 10\n\
 12 and 1 5 9\n13 or 1 11 12\n14 next 1 5 13\n";
         let request = Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
             content: MODE_DEP.to_string(),
             target: "busy == 0".to_string(),
             predicates: Vec::new(),
@@ -6096,6 +6327,7 @@ members = ["x"]
 5 state 1 st\n6 zero 1\n7 init 1 5 6\n8 one 1\n9 constd 1 2\n10 eq 2 5 6\n11 eq 2 5 8\n\
 13 ite 1 4 8 6\n14 ite 1 3 6 9\n15 ite 1 11 14 9\n16 ite 1 10 13 15\n17 next 1 5 16\n";
         let request = Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
             content: EN_TRAP.to_string(),
             target: "st == 0".to_string(),
             predicates: Vec::new(),
@@ -6123,6 +6355,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_verify_recoverability_handler_rejects_malformed_target() {
         let request = Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
             content: LIVENESS_STALLER.to_string(),
             target: "definitely not an atom".to_string(),
             predicates: Vec::new(),
@@ -6166,6 +6399,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_check_fsm_handler_reports_the_illegal_encoding() {
         let request = Btor2CheckFsmRequest {
+            resets: Vec::new(),
             content: ILLEGAL_ENCODING_FSM.to_string(),
             max_width: crate::adapter::fsm_scan::DEFAULT_FSM_MAX_WIDTH,
             liveness: false,
@@ -6186,6 +6420,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_check_fsm_handler_rejects_malformed_btor2() {
         let request = Btor2CheckFsmRequest {
+            resets: Vec::new(),
             content: "this is not btor2".to_string(),
             max_width: crate::adapter::fsm_scan::DEFAULT_FSM_MAX_WIDTH,
             liveness: false,
@@ -6216,6 +6451,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_game_handler_assume_clock_reset_removes_reset_artifact() {
         let raw = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_RESET.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6230,7 +6466,8 @@ members = ["x"]
             !out.realizable,
             "reset-adversarial ⇒ spuriously unrealizable"
         );
-        let posture = Btor2GameRequest {
+        let posture = |resets: &[&str]| Btor2GameRequest {
+            resets: resets.iter().map(|r| r.to_string()).collect(),
             content: GAME_RESET.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6240,10 +6477,29 @@ members = ["x"]
             faults: vec![],
             fault_warmup: None,
         };
-        let Json(out) = btor2_game_handler(Json(posture)).await.expect("game runs");
+        let Json(out) = btor2_game_handler(Json(posture(&["rst=high"])))
+            .await
+            .expect("game runs");
         assert!(
             out.realizable,
-            "reset as posture ⇒ the controller wins st'=c"
+            "the declared reset as posture ⇒ the controller wins st'=c"
+        );
+        assert_eq!(
+            out.notes,
+            ["the declared reset(s) are held inactive from the state they leave: rst=0"]
+        );
+        // mununu#1342 — no reset declared: none is held or inferred, `rst` stays the
+        // environment's, and the response says so with the remedy.
+        let Json(out) = btor2_game_handler(Json(posture(&[])))
+            .await
+            .expect("game runs");
+        assert!(!out.realizable, "the environment holds `rst`: {out:?}");
+        assert!(
+            out.notes.len() == 1
+                && out.notes[0].starts_with("no reset was declared")
+                && out.notes[0].contains("`--reset SIGNAL=low|high`"),
+            "{:?}",
+            out.notes
         );
     }
 
@@ -6251,6 +6507,7 @@ members = ["x"]
     async fn btor2_game_handler_realizable_returns_controller_strategy() {
         use crate::adapter::btor2::symbolic_bitblast::TwoPlayerStrategy;
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_CTRL.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6272,6 +6529,7 @@ members = ["x"]
     async fn btor2_game_handler_unrealizable_returns_counterstrategy() {
         use crate::adapter::btor2::symbolic_bitblast::TwoPlayerStrategy;
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_ENVBLK.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6294,6 +6552,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_game_handler_discovers_env_assumption() {
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_ENVBLK.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6324,6 +6583,7 @@ members = ["x"]
     async fn btor2_game_handler_recurrence_realizable_emits_controller_strategy() {
         use crate::adapter::btor2::symbolic_bitblast::TwoPlayerStrategy;
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_CTRL.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6355,6 +6615,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_game_handler_discovers_fairness_assumption() {
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_BUFFER.to_string(),
             good: "count == 1".to_string(),
             controllable: vec!["c".to_string()],
@@ -6384,6 +6645,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_game_handler_discovers_fairness_conjunction() {
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_TWOGATE.to_string(),
             good: "st == 2".to_string(),
             controllable: vec!["c".to_string()],
@@ -6407,6 +6669,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_game_handler_rejects_unknown_controllable_input() {
         let request = Btor2GameRequest {
+            resets: Vec::new(),
             content: GAME_CTRL.to_string(),
             good: "st == 1".to_string(),
             controllable: vec!["nope".to_string()], // not a primary input
@@ -6445,6 +6708,7 @@ members = ["x"]
     #[tokio::test]
     async fn sv_verify_recoverability_handler_rejects_malformed_target_before_lift() {
         let request = SvVerifyRecoverabilityRequest {
+            resets: Vec::new(),
             lift: SvLiftRequest {
                 source: "module m; endmodule".to_string(),
                 ..Default::default()
@@ -7011,7 +7275,8 @@ endmodule
     /// it transfers from; every route says so with the `clock-domains-merged` soundness caveat
     /// in `lift_notes`. Fails on the parent, where no row carried it: the routes lifted through
     /// entries that drop the clock domains. The same routes on the design with one clock carry
-    /// no `lift_notes` key at all.
+    /// no `clock-*` note (other notes, such as the registers that start at any value, are not
+    /// about clocks and may be there).
     #[test]
     #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
     fn e2e_x1181_every_sv_route_reports_the_merged_clock_domains() {
@@ -7037,14 +7302,269 @@ endmodule
             "input logic clk_a, input logic clk_a,",
             "input logic clk_a,",
         );
+        // Since mununu#1283 / #1285 a route's `lift_notes` may carry notes that are not about
+        // clocks (the registers that start at any value, the `x` constants read as free); the
+        // one-clock design says nothing about its CLOCKS, which is every kind named `clock-*`.
         for merge in [false, true] {
             for (route, response) in every_response(&lift_of(&one_clock, merge)) {
+                let clock_notes: Vec<&Value> = response["lift_notes"]
+                    .as_array()
+                    .map(|notes| {
+                        notes
+                            .iter()
+                            .filter(|n| n["kind"].as_str().is_some_and(|k| k.starts_with("clock-")))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 assert!(
-                    response.get("lift_notes").is_none(),
+                    clock_notes.is_empty(),
                     "{route} (merge_clock_domains: {merge}): a design on one input clock has \
-                     nothing to say about its clocks: {response:#}"
+                     nothing to say about its clocks: {clock_notes:#?}"
                 );
             }
+        }
+    }
+
+    /// mununu#1324 — the two-clock design with `clk_b` an inverted copy of `clk_a`: both edges of
+    /// one input, through a copy.
+    fn inverted_copy_design() -> String {
+        TWO_CLOCKS
+            .replace(
+                "input logic clk_a, input logic clk_b,",
+                "input logic clk_a,",
+            )
+            .replace("  logic seen;\n", "  wire clk_b = ~clk_a;\n  logic seen;\n")
+    }
+
+    /// mununu#1324 — the change of meaning swept through every reader of the clock domains, on
+    /// the real lift: a flop on an inverted copy of the input is the input's other edge. By
+    /// default every route refuses the design as both edges of `clk_a`, in words that offer no
+    /// flag; `sv/cdc-lint`, which never refuses, lists the copy under the input with how it was
+    /// written and reports no crossing between the two flops. Under `merge_clock_domains` every
+    /// route's first lift note is the caveat that neither verdict transfers, with the copy's
+    /// entry among its items; `sv/verify-auto`'s own `notes` say the same. Before this change
+    /// the routes refused "2 clock domains" offering the flag, lifted under it with "a VIOLATED
+    /// is a run where they tick together", and the lint reported one crossing.
+    #[test]
+    #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1324_every_sv_route_reads_an_inverted_copy_as_the_other_edge_of_its_clock() {
+        const ENTRY: &str =
+            "clk_a (negedge, 1 cell, written as `posedge clk_b`: an inverted copy of `clk_a`)";
+        let design = inverted_copy_design();
+        let lift = lift_of(&design, false);
+        let mut refusals: Vec<(&str, String)> = every_route(&lift)
+            .into_iter()
+            .map(|(route, answer)| {
+                (
+                    route,
+                    answer.err().unwrap_or_else(|| {
+                        panic!("{route}: lifted both edges of `clk_a` by default")
+                    }),
+                )
+            })
+            .collect();
+        let auto = body(sv_verify_auto_handler_impl(request(&lift, json!({}))))
+            .expect_err("sv/verify-auto: lifted both edges of `clk_a` by default");
+        refusals.push(("sv/verify-auto", auto));
+        for (route, refusal) in &refusals {
+            assert!(
+                refusal.contains("both edges of `clk_a`")
+                    && refusal.contains(ENTRY)
+                    && refusal.contains("a limit of the technique")
+                    && !refusal.contains("--merge-clock-domains"),
+                "{route}: {refusal}"
+            );
+        }
+        let cdc = |merge: bool| -> Value {
+            let cdc_request: SvCdcLintRequest = request(&lift_of(&design, merge), json!({}));
+            sv_lift_of(&cdc_request.lift)
+                .map_err(refusal_text)
+                .and_then(|lift| crate::adapter::sv_verify::sv_cdc_lint(&lift, &[]))
+                .map(|report| {
+                    serde_json::to_value(SvCdcLintResponse::from(&report))
+                        .expect("a lint serialises")
+                })
+                .unwrap_or_else(|refusal| panic!("sv/cdc-lint: {refusal}"))
+        };
+        for merge in [false, true] {
+            let report = cdc(merge);
+            let domains: Vec<(String, bool, Vec<String>)> = report["domains"]
+                .as_array()
+                .expect("domains")
+                .iter()
+                .map(|d| {
+                    (
+                        d["net"].as_str().unwrap_or("").to_string(),
+                        d["posedge"].as_bool().unwrap_or(true),
+                        d["through"]
+                            .as_array()
+                            .map(|t| {
+                                t.iter()
+                                    .filter_map(|x| x.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                domains,
+                vec![
+                    (
+                        "clk_a".to_string(),
+                        false,
+                        vec!["posedge clk_b".to_string()]
+                    ),
+                    ("clk_a".to_string(), true, vec![])
+                ],
+                "sv/cdc-lint (merge {merge}): {report:#}"
+            );
+            assert_eq!(
+                report["crossings"].as_array().map(Vec::len),
+                Some(0),
+                "sv/cdc-lint (merge {merge}): a path to the other edge of the same clock is not a crossing: {report:#}"
+            );
+        }
+
+        let merged = lift_of(&design, true);
+        let mut notes: Vec<(&str, Value)> = every_response(&merged)
+            .into_iter()
+            .map(|(route, response)| (route, response["lift_notes"][0].clone()))
+            .collect();
+        let auto = body(sv_verify_auto_handler_impl(request(&merged, json!({}))))
+            .unwrap_or_else(|refusal| panic!("sv/verify-auto: {refusal}"));
+        let caveat = auto["notes"]
+            .as_array()
+            .and_then(|n| {
+                n.iter()
+                    .find(|n| n["kind"] == "clock-domains-merged")
+                    .cloned()
+            })
+            .unwrap_or_else(|| panic!("sv/verify-auto: no caveat in {auto:#}"));
+        notes.push(("sv/verify-auto", caveat));
+        for (route, note) in &notes {
+            assert_eq!(note["kind"], "clock-domains-merged", "{route}: {note:#}");
+            assert_eq!(note["level"], "soundness-caveat", "{route}: {note:#}");
+            let summary = note["summary"].as_str().unwrap_or("");
+            assert!(
+                summary.ends_with("neither verdict transfers to the design."),
+                "{route}: {summary}"
+            );
+            assert!(
+                note["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|i| i.as_str() == Some(ENTRY))),
+                "{route}: {note:#}"
+            );
+            let detail = note["detail"].as_str().unwrap_or("");
+            assert!(
+                detail.contains("both edges of one clock")
+                    && detail.contains("no flag of this verb"),
+                "{route}: {detail}"
+            );
+        }
+    }
+
+    /// mununu#1338 — on the real lift and the default portfolio: an unpacked array of 13 words on a
+    /// 4-bit index. Before, the BTOR2 array had 16 slots and a value written at index 13 was
+    /// read back: the property that it is HELD. The language ignores the write and reads `x`
+    /// there, so the row is now VIOLATED with a `verdict-over-x` note, the in-range twin HOLDS
+    /// as before, and the `memory-past-the-end` note says what the pass did.
+    #[test]
+    #[ignore = "requires yosys-slang (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1338_a_value_written_past_the_array_is_not_read_back() {
+        let design = "\
+module top(input logic clk, input logic [3:0] idx, input logic we, input logic [7:0] wd, output logic [7:0] rd);
+  logic [7:0] mem [0:12];
+  always_ff @(posedge clk) if (we) mem[idx] <= wd;
+  assign rd = mem[idx];
+  a_past_the_end_reads_back: assert property (@(posedge clk) (we && idx == 4'd13 && wd == 8'd5) |=> (idx != 4'd13 || rd == 8'd5));
+  a_in_range_reads_back: assert property (@(posedge clk) (we && idx == 4'd3 && wd == 8'd5) |=> (idx != 4'd3 || rd == 8'd5));
+endmodule
+";
+        let auto = body(sv_verify_auto_handler_impl(request(
+            &lift_of(design, false),
+            // The default portfolio: the model keeps the memory as an array, which the exact
+            // engine refuses ("state has non-bitvec sort", measured 2026-12-17).
+            json!({}),
+        )))
+        .unwrap_or_else(|refusal| panic!("{refusal}"));
+        let row = |label: &str| -> Value {
+            auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["label"] == label)
+                .unwrap_or_else(|| panic!("no `{label}` row: {auto:#}"))
+                .clone()
+        };
+        let past_the_end = row("a_past_the_end_reads_back");
+        assert_eq!(
+            past_the_end["outcome"], "violated",
+            "a write past the end is ignored and the read there is any value: {past_the_end:#}"
+        );
+        let in_range = row("a_in_range_reads_back");
+        assert_eq!(
+            in_range["outcome"], "holds",
+            "a word of the array is read back: {in_range:#}"
+        );
+        let notes = auto["notes"].as_array().expect("notes");
+        let memory = notes
+            .iter()
+            .find(|n| n["kind"] == "memory-past-the-end")
+            .unwrap_or_else(|| panic!("no `memory-past-the-end` note: {auto:#}"));
+        assert!(
+            memory["summary"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("1 memory(ies)") && s.contains("1 write(s)")),
+            "{memory:#}"
+        );
+        assert!(
+            notes.iter().any(|n| n["kind"] == "x-read-as-free"),
+            "the free read is counted among the x constants: {notes:#?}"
+        );
+        let name = past_the_end["name"].as_str().expect("name");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n["kind"] == "verdict-over-x" && n["property"] == name),
+            "the violated row's verdict needs the free value at a particular one: {notes:#?}"
+        );
+        assert_eq!(
+            auto["diagnostics"]["memory_range"]["guarded"], 1,
+            "the tally reaches the response: {:#}",
+            auto["diagnostics"]
+        );
+    }
+
+    /// mununu#1339 — `sv/mutate` runs the preparation `sv/verify-auto` runs, so a request that
+    /// still carries the deprecated `gate_reset` is told it has no effect, in `lift_notes`
+    /// (the response's only notes); a request without it is told nothing of the kind. What
+    /// varies is the value sent: absent, `true`, `false`.
+    #[test]
+    #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1339_sv_mutate_says_that_the_gating_switch_is_ignored() {
+        let lift = lift_of(TWO_CLOCKS, true);
+        let run = |gate_reset: Option<bool>| -> bool {
+            let mut rest = json!({ "mutation": "stick:st", "engine": "exact-symbolic" });
+            if let Some(value) = gate_reset {
+                rest["gate_reset"] = json!(value);
+            }
+            let response = body(sv_mutate_handler_impl(request(&lift, rest)))
+                .unwrap_or_else(|refusal| panic!("gate_reset {gate_reset:?}: {refusal}"));
+            response["lift_notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().any(|n| n["kind"] == "gate-reset-ignored"))
+        };
+        assert!(
+            !run(None),
+            "no switch in the request, yet the note is there"
+        );
+        for sent in [true, false] {
+            assert!(
+                run(Some(sent)),
+                "`gate_reset: {sent}` was sent and nothing says it is ignored"
+            );
         }
     }
 
@@ -7129,7 +7649,7 @@ endmodule
         });
         let want = [
             (PARAMETER_OVERRIDE, "scope-caveat", "LIMIT=2"),
-            (CONTROL_SLICE, "scope-caveat", "busy"),
+            (CONTROL_SLICE, "soundness-caveat", "busy"),
             (BLACKBOX_CUT, "soundness-caveat", "vendor_cell"),
         ];
         // The decisions a note list does not report, as `(kind, why)`.
@@ -7181,8 +7701,16 @@ endmodule
                 reached.push(reader);
             }
         }
+        // The two readers that are not behind an `sv/` route write lines, not `lift_notes`:
+        // the model load (`POST /translate`, the CLI loader, `verify project`) and `sv discover`
+        // (CLI). `x1215_every_lift_entry_reports_a_cut_module_or_refuses_it` walks those.
+        let lines_only = [LiftReader::Model, LiftReader::StateCells];
         for reader in LiftReader::ALL {
-            assert!(reached.contains(&reader), "no route reads as {reader:?}");
+            assert_eq!(
+                reached.contains(&reader),
+                !lines_only.contains(&reader),
+                "{reader:?}: every reader is behind a route here or writes lines elsewhere"
+            );
         }
 
         // `sv/cdc-lint` has no blocking body of its own: these are its three steps. Its notes
@@ -7190,7 +7718,7 @@ endmodule
         let cdc_request: SvCdcLintRequest = request(&lift, json!({}));
         let cdc = sv_lift_of(&cdc_request.lift)
             .map_err(refusal_text)
-            .and_then(|lift| crate::adapter::sv_verify::sv_cdc_lint(&lift))
+            .and_then(|lift| crate::adapter::sv_verify::sv_cdc_lint(&lift, &[]))
             .map(|report| {
                 serde_json::to_value(SvCdcLintResponse::from(&report)).expect("a lint serialises")
             })
@@ -7264,6 +7792,197 @@ endmodule
         );
     }
 
+    /// mununu#1332 — on the real lift: a cube run (`engine: symbolic`) under
+    /// `merge_clock_domains` with a property the cube cannot seed (a relational atom over an
+    /// input is unseedable, `seed_from_formula`; an atom-less formula would be folded to a
+    /// constant before any engine, mununu#722) and the exact engine rescues. The
+    /// `exact-skip-rescue` note, which joins `notes` after the rebuild, ends by naming the
+    /// `clock-domains-merged` caveat, as `coverage-summary` and `abstraction-posture` do; with a
+    /// cut point in the same request each names both caveats; on one clock none carries a
+    /// pointer; no other note ever does. Before this change the rescue note said "a definite
+    /// verdict transfers to the RTL" beside the caveat.
+    #[test]
+    #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1332_a_rescued_property_under_merged_clocks_defers_to_the_caveats() {
+        use crate::adapter::slang::verify_auto_text::{
+            TRANSFER_CLAIM_DEFERRED, TRANSFER_CLAIMING_NOTES,
+        };
+        let design = TWO_CLOCKS
+            .replace(
+                "input logic req,",
+                "input logic req, input logic [1:0] mode,",
+            )
+            .replace(
+                "endmodule",
+                "  a_mode_tautology: assert property (@(posedge clk_a) (mode > 2'd1) |-> (mode >= 2'd2));\nendmodule",
+            );
+        assert_ne!(
+            design, TWO_CLOCKS,
+            "the design gained the input and the property"
+        );
+        let one_clock = design
+            .replace(
+                "input logic clk_a, input logic clk_b,",
+                "input logic clk_a,",
+            )
+            .replace("posedge clk_b", "posedge clk_a");
+        struct Case<'a> {
+            case: &'a str,
+            source: &'a str,
+            merge: bool,
+            cuts: Vec<&'a str>,
+            /// How every claiming note ends; `None` when no note may carry a pointer.
+            tail: Option<&'a str>,
+        }
+        let cases = [
+            Case {
+                case: "merged",
+                source: &design,
+                merge: true,
+                cuts: Vec::new(),
+                tail: Some("`clock-domains-merged` caveat of this report."),
+            },
+            Case {
+                case: "merged, one net cut",
+                source: &design,
+                merge: true,
+                cuts: vec!["gnt"],
+                tail: Some("`clock-domains-merged` and `control-slice` caveats of this report."),
+            },
+            Case {
+                case: "one clock",
+                source: &one_clock,
+                merge: false,
+                cuts: Vec::new(),
+                tail: None,
+            },
+        ];
+        for Case {
+            case,
+            source,
+            merge,
+            cuts,
+            tail,
+        } in cases
+        {
+            let mut lift = lift_of(source, merge);
+            if !cuts.is_empty() {
+                lift["cutpoints"] = json!(cuts);
+            }
+            let auto = body(sv_verify_auto_handler_impl(request(
+                &lift,
+                json!({"engine": "symbolic"}),
+            )))
+            .unwrap_or_else(|refusal| panic!("{case}: {refusal}"));
+            let notes = auto["notes"].as_array().expect("notes");
+            let rescue = notes
+                .iter()
+                .find(|n| n["kind"] == "exact-skip-rescue")
+                .unwrap_or_else(|| panic!("{case}: the exact engine rescued nothing: {auto:#}"));
+            // The note names the row by its name; the row is the labelled tautology, HOLDS.
+            let rescued = auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["label"] == "a_mode_tautology")
+                .unwrap_or_else(|| panic!("{case}: no `a_mode_tautology` row: {auto:#}"));
+            assert_eq!(rescued["outcome"], "holds", "{case}: {rescued:#}");
+            let name = rescued["name"].as_str().expect("name");
+            assert!(
+                rescue["summary"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(name) && s.contains("HOLDS")),
+                "{case}: {rescue:#}"
+            );
+            for n in notes {
+                let kind = n["kind"].as_str().unwrap_or("");
+                let detail = n["detail"].as_str().unwrap_or("");
+                let claims = TRANSFER_CLAIMING_NOTES.contains(&kind);
+                match tail {
+                    Some(tail) => assert_eq!(
+                        detail.matches(TRANSFER_CLAIM_DEFERRED).count() == 1
+                            && detail.ends_with(tail),
+                        claims,
+                        "{case} / {kind}: {detail}"
+                    ),
+                    None => assert!(
+                        !detail.contains(TRANSFER_CLAIM_DEFERRED),
+                        "{case} / {kind}: {detail}"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// mununu#1326 — on the real lift and the exact engine: a dynamic part-select that can run
+    /// past its vector (`vec[idx*4 +: 4]` on 13 words, a 4-bit `idx`) reads the bits past the
+    /// end as a free value. The property that says they are zero at `idx == 13` is VIOLATED,
+    /// with a `verdict-over-x` note on its row and an `x-read-as-free` note counting the one
+    /// free cell; the property over an in-range read HOLDS as before. Before this change the
+    /// lift wrote the read with zero fill and the first property HELD: a verdict over an
+    /// implementation the source does not pick.
+    #[test]
+    #[ignore = "requires yosys-slang (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1326_a_read_past_the_vector_is_a_free_value_not_zero() {
+        let design = "\
+module top(input logic clk, input logic [3:0] idx, input logic we, input logic [3:0] wd, output logic [3:0] rd);
+  logic [51:0] vec;
+  always_ff @(posedge clk) if (we) vec[idx*4 +: 4] <= wd;
+  assign rd = vec[idx*4 +: 4];
+  a_zero_past_the_end: assert property (@(posedge clk) (idx == 4'd13 && vec == 52'd0) |-> rd == 4'd0);
+  a_in_range_reads_the_word: assert property (@(posedge clk) (idx == 4'd0 && vec == 52'd0) |-> rd == 4'd0);
+endmodule
+";
+        let auto = body(sv_verify_auto_handler_impl(request(
+            &lift_of(design, false),
+            json!({"engine": "exact-symbolic"}),
+        )))
+        .unwrap_or_else(|refusal| panic!("{refusal}"));
+        let row = |label: &str| -> Value {
+            auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["label"] == label)
+                .unwrap_or_else(|| panic!("no `{label}` row: {auto:#}"))
+                .clone()
+        };
+        let past_the_end = row("a_zero_past_the_end");
+        assert_eq!(
+            past_the_end["outcome"], "violated",
+            "the bits past the end are any value, so they are not always zero: {past_the_end:#}"
+        );
+        let in_range = row("a_in_range_reads_the_word");
+        assert_eq!(
+            in_range["outcome"], "holds",
+            "an in-range read is the word: {in_range:#}"
+        );
+        let notes = auto["notes"].as_array().expect("notes");
+        let x_free = notes
+            .iter()
+            .find(|n| n["kind"] == "x-read-as-free")
+            .unwrap_or_else(|| panic!("no `x-read-as-free` note: {auto:#}"));
+        assert!(
+            x_free["summary"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("1 `x` constant(s) of the design (4 bit(s))")),
+            "{x_free:#}"
+        );
+        let name = past_the_end["name"].as_str().expect("name");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n["kind"] == "verdict-over-x" && n["property"] == name),
+            "the violated row's verdict needs the free value at a particular one: {notes:#?}"
+        );
+        assert!(
+            !notes
+                .iter()
+                .any(|n| n["kind"] == "verdict-over-x" && n["property"] == in_range["name"]),
+            "the in-range row's cone has no free cell: {notes:#?}"
+        );
+    }
+
     /// The refusal the opt-in answers is unchanged on every route of the table: without the
     /// opt-in each refuses the two-clock design, counting the domains and naming the flag its
     /// own request takes (`lift.merge_clock_domains`).
@@ -7292,5 +8011,31 @@ endmodule
                 "{route}: {refusal}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod reset_request_tests {
+    use super::*;
+
+    /// mununu#1339 — the older gating switch on a request, every value: absent it is not
+    /// noted; `true` (the old default, "find the reset and hold it") and `false` are noted;
+    /// `false` beside a declaration is refused.
+    #[test]
+    fn x1339_a_request_with_the_gating_switch_is_marked_for_the_note() {
+        let declared = vec!["rst_ni=low".to_string()];
+        let pins = vec![("rst_ni".to_string(), 1)];
+        for (gate_reset, given) in [(None, false), (Some(true), true)] {
+            let (resets, switch) = parse_resets(&declared, gate_reset).expect("accepted");
+            assert_eq!((resets, switch), (pins.clone(), given), "{gate_reset:?}");
+            let (resets, switch) = parse_resets(&[], gate_reset).expect("accepted");
+            assert_eq!((resets, switch), (Vec::new(), given), "{gate_reset:?}");
+        }
+        let (resets, switch) = parse_resets(&[], Some(false)).expect("accepted");
+        assert_eq!((resets, switch), (Vec::new(), true));
+        assert!(matches!(
+            parse_resets(&declared, Some(false)),
+            Err(ApiError::BadRequest { .. })
+        ));
     }
 }

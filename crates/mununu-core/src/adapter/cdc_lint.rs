@@ -53,9 +53,6 @@ use serde_json::Value;
 use crate::adapter::btor2::ast::Node;
 use crate::adapter::btor2::bad_monitor::emit_ag_gray_step_monitor_by_nid;
 use crate::adapter::btor2::parser;
-use crate::adapter::btor2::pin::pin_inputs_to_constants;
-use crate::adapter::btor2::reset_init::inject_reset_init;
-use crate::adapter::fsm_scan::detect_resets;
 use crate::adapter::reach_portfolio::decide_reach_portfolio;
 use crate::adapter::yosys::{ClockDomain, net_names};
 use crate::verdict::PropertyVerdict;
@@ -197,8 +194,9 @@ pub(crate) const LATCH_NOTE: &str =
 /// it (`domains`: [`SvLiftResult::clock_domains`](crate::adapter::yosys::SvLiftResult) — the
 /// lift's scan has the hierarchy snapshot, where a stub's port directions are, so the roots the
 /// notes name are the ones the lift decided on) and, for the gray-step query, the BTOR2 the same
-/// lift produced (`btor2`, lifted with merged clock domains; `None` skips the query and leaves
-/// multi-bit buses `unknown`).
+/// lift produced (`btor2`, lifted with merged clock domains, with the declared resets already
+/// held — [`crate::adapter::btor2::reset_init::hold_declared_resets`], mununu#1342; `None` skips
+/// the query and leaves multi-bit buses `unknown`).
 pub fn cdc_lint(
     flat_json: &str,
     domains: &[ClockDomain],
@@ -236,6 +234,15 @@ pub fn cdc_lint(
                 .to_string(),
         );
     }
+    // mununu#1324 — a clock net that is a copy of an input through inverters and buffers.
+    if report.domains.iter().any(|d| !d.through.is_empty()) {
+        report.notes.push(
+            "a clock written as a copy of an input (through inverters or buffers) is that \
+             input's clock here: a path between cells on the input and on the copy is not a \
+             crossing"
+                .to_string(),
+        );
+    }
     let clocks: BTreeSet<i64> = net.flops.iter().map(|f| f.clk).collect();
     if clocks.len() < 2 {
         report
@@ -244,6 +251,9 @@ pub fn cdc_lint(
         return Ok(report);
     }
     lint_crossings(&net, &mut report, btor2);
+    if let Some(line) = btor2.and_then(|btor2| gray_step_start_line(&report, btor2)) {
+        report.notes.push(line);
+    }
     collapse_bits(&mut report.crossings);
     report.crossings.sort_by(|a, b| {
         (a.kind, &a.destination, &a.source).cmp(&(b.kind, &b.destination, &b.source))
@@ -292,7 +302,12 @@ fn top_module(root: &Value) -> Option<&Value> {
 /// memory (see [`Netlist::add_memory`]).
 struct Flop {
     name: String,
+    /// The clock the cell is compared on: the bit of the top-level input its clock net is a
+    /// copy of through inverters and buffers (mununu#1324: `posedge clk_n` with `clk_n = ~clk`
+    /// is `clk`'s clock here, as both edges of one net are one clock), else the net's own bit.
     clk: i64,
+    /// The clock net the design wrote, for the row's `source_clock` / `destination_clock`.
+    clk_net: i64,
     /// The output bits. A memory write port has one, which no net of the design carries: it
     /// stands for the stored word, and is named after the memory.
     q: Vec<i64>,
@@ -336,6 +351,8 @@ struct Netlist {
     has_latches: bool,
     /// Memory cells the lint could not read, as `` `name` (why) ``: one note names them all.
     unread_memories: Vec<String>,
+    /// mununu#1324 — clock bit → the top-level input it copies ([`crate::adapter::yosys::clock_bits_behind_inputs`]).
+    clock_classes: HashMap<i64, i64>,
 }
 
 const ASYNC_PINS: [&str; 5] = ["ARST", "SET", "CLR", "AD", "ALOAD"];
@@ -408,6 +425,7 @@ impl Netlist {
             has_async_pins: false,
             has_latches: false,
             unread_memories: Vec::new(),
+            clock_classes: crate::adapter::yosys::clock_bits_behind_inputs(module),
         };
         let empty = serde_json::Map::new();
         let cells = module
@@ -474,7 +492,8 @@ impl Netlist {
                 n.add_loads(Driver::Flop(idx, 0), &data);
                 n.flops.push(Flop {
                     name: name.clone(),
-                    clk,
+                    clk: n.clock_class(clk),
+                    clk_net: clk,
                     q,
                     data,
                     stores_memory_word: false,
@@ -604,7 +623,8 @@ impl Netlist {
             self.add_loads(Driver::Flop(idx, 0), &data);
             self.flops.push(Flop {
                 name: name.to_string(),
-                clk,
+                clk: self.clock_class(clk),
+                clk_net: clk,
                 q: vec![word],
                 data,
                 stores_memory_word: true,
@@ -636,7 +656,8 @@ impl Netlist {
                 self.add_loads(Driver::Flop(idx, 0), &inputs);
                 self.flops.push(Flop {
                     name: name.to_string(),
-                    clk,
+                    clk: self.clock_class(clk),
+                    clk_net: clk,
                     q: out,
                     data: inputs,
                     stores_memory_word: false,
@@ -685,6 +706,12 @@ impl Netlist {
 
     fn clock_name(&self, clk: i64) -> String {
         self.bit_name(clk)
+    }
+
+    /// mununu#1324 — the clock a storage cell on `bit` is compared on: the input `bit` is a
+    /// copy of through inverters and buffers, else `bit` itself.
+    fn clock_class(&self, bit: i64) -> i64 {
+        *self.clock_classes.get(&bit).unwrap_or(&bit)
     }
 
     fn is_transparent(&self, c: usize) -> bool {
@@ -941,9 +968,9 @@ fn lint_crossings(net: &Netlist, report: &mut CdcReport, btor2: Option<&str>) {
             kind,
             outcome,
             source: net.register_name(c.src),
-            source_clock: net.clock_name(src_clk),
+            source_clock: net.clock_name(net.flops[c.src].clk_net),
             destination: c.dst_bit_name.clone(),
-            destination_clock: net.clock_name(dst.clk),
+            destination_clock: net.clock_name(dst.clk_net),
             stages,
             path,
             detail,
@@ -1074,7 +1101,7 @@ fn lint_crossings(net: &Netlist, report: &mut CdcReport, btor2: Option<&str>) {
             kind: CrossingKind::MultiBitBus,
             outcome,
             source: net.register_name(*src),
-            source_clock: net.clock_name(net.flops[*src].clk),
+            source_clock: net.clock_name(net.flops[*src].clk_net),
             destination: dsts.join(", "),
             destination_clock: net.clock_name(*dst_clk),
             stages,
@@ -1112,7 +1139,7 @@ fn lint_crossings(net: &Netlist, report: &mut CdcReport, btor2: Option<&str>) {
                 source: names.join(", "),
                 source_clock: net.clock_name(src_clk),
                 destination: net.register_name(hi),
-                destination_clock: net.clock_name(h.clk),
+                destination_clock: net.clock_name(h.clk_net),
                 stages: None,
                 path: Vec::new(),
                 detail: "separately synchronised signals can arrive one destination cycle apart; \
@@ -1261,8 +1288,9 @@ fn foreign_cone_source(net: &Netlist, cones: &mut Cones, src: usize) -> Option<u
 /// interleavings. It is exact for the source register when the register's sequential cone (every
 /// flop that can influence it) lies in its own domain: the other domains then cannot affect it,
 /// so how they tick is irrelevant. When the cone reaches another domain the row stays `unknown`.
-/// The reset is pinned inactive after the post-reset state, as `check-fsm` does: a bus is not
-/// expected to be gray across its own reset.
+/// The model is the one the caller passed, with the declared resets held inactive after the
+/// post-reset state, as `check-fsm` does: a bus is not expected to be gray across its own reset.
+/// With no reset declared nothing is held, and the reset is an input like any other (mununu#1342).
 fn gray_step_verdict(
     net: &Netlist,
     cones: &mut Cones,
@@ -1308,13 +1336,7 @@ fn gray_step_verdict(
     }) else {
         return unchecked(format!("found no state named `{name}` in the lifted model"));
     };
-    let symbols = parser::collect_symbols(&file);
-    let resets = detect_resets(&file, &symbols);
-    let Ok(seeded) = inject_reset_init(btor2, &resets) else {
-        return unchecked("could not seed the post-reset state".to_string());
-    };
-    let (pinned, _) = pin_inputs_to_constants(&seeded, &resets);
-    let Ok(monitored) = emit_ag_gray_step_monitor_by_nid(&pinned, nid, sort) else {
+    let Ok(monitored) = emit_ag_gray_step_monitor_by_nid(btor2, nid, sort) else {
         return unchecked("could not build its monitor".to_string());
     };
     let Ok(mfile) = parser::parse(&monitored) else {
@@ -1336,6 +1358,43 @@ fn gray_step_verdict(
 
 /// The detail of a `violated` gray-step row. mununu#1175 — a two-bit step found on a path the
 /// concrete simulator did not confirm says so after the finding, member by member.
+/// mununu#1285 — the line a report with a gray-step row owes its reader when some registers of
+/// the model the query ran on have no start value: the model the caller passed, with the
+/// declared resets held. `None` when no row asked the query
+/// or every register starts at a value.
+fn gray_step_start_line(report: &CdcReport, btor2: &str) -> Option<String> {
+    if !report
+        .crossings
+        .iter()
+        .any(|c| matches!(c.kind, CrossingKind::MultiBitBus))
+    {
+        return None;
+    }
+    let free = crate::adapter::btor2::reset_init::free_start_registers(btor2);
+    if free.is_empty() {
+        return None;
+    }
+    use crate::adapter::lift_decisions::FREE_START_NAMES_LISTED as LISTED;
+    let shown = free
+        .iter()
+        .take(LISTED)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let listed = match free.len().saturating_sub(LISTED) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    };
+    Some(format!(
+        "{} register(s) start at any value (the design does not initialise them and no \
+         declared reset gives them one): {listed}. The gray-step check of a multi-bit bus is \
+         over every such value: a `holds` is for all of them, and a `violated` may be a step \
+         taken from one of them. To start them from the reset, declare it with `--reset \
+         SIGNAL=low|high` (API `resets`)",
+        free.len()
+    ))
+}
+
 fn gray_step_violated_detail(
     name: &str,
     outcome: &crate::adapter::reach_portfolio::ReachOutcome,
@@ -1380,6 +1439,110 @@ mod tests {
         };
         let detail = gray_step_violated_detail("ptr", &confirmed);
         assert!(!detail.contains("not confirmed"), "{detail}");
+    }
+
+    /// mununu#1324 — a flop on a copy of a clock through inverters and buffers is on that
+    /// clock for the lint: a path from a flop on `posedge clk_a` to one on `posedge clk_an`
+    /// (`clk_an = ~clk_a`) is a same-clock path, not a crossing, while the path into a flop on
+    /// `clk_b` beside it is the crossing it was. On the netlists the lift's script wrote
+    /// (`yosys::x1324_tests`): before this change the lint reported two crossings on
+    /// `true_crossing` and one on `inv_edge` and `mixed_edges` each. A copy through a black box
+    /// stays another clock (`bbox_inv`: the crossing stays).
+    #[test]
+    fn x1324_a_copy_of_the_clock_is_not_another_clock_for_the_lint() {
+        use crate::adapter::yosys::x1324_tests::*;
+        let rows = |r: &CdcReport| -> Vec<(String, String, String, String)> {
+            r.crossings
+                .iter()
+                .map(|c| {
+                    (
+                        c.source.clone(),
+                        c.destination.clone(),
+                        c.source_clock.clone(),
+                        c.destination_clock.clone(),
+                    )
+                })
+                .collect()
+        };
+        let r = lint(X1324_TRUE_CROSSING_CLOCKS);
+        assert_eq!(
+            rows(&r),
+            vec![(
+                "qa".to_string(),
+                "qb".to_string(),
+                "clk_a".to_string(),
+                "clk_b".to_string()
+            )],
+            "{r:#?}"
+        );
+        assert_eq!(r.crossings[0].outcome, PropertyVerdict::Violated);
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.starts_with("a clock written as a copy of an input")),
+            "{:?}",
+            r.notes
+        );
+        for flat in [
+            X1324_INV_EDGE_CLOCKS,
+            X1324_MIXED_EDGES_CLOCKS,
+            X1324_NEG_ON_INV_CLOCKS,
+            X1324_DOUBLE_INV_CLOCKS,
+        ] {
+            let r = lint(flat);
+            assert!(r.crossings.is_empty(), "{r:#?}");
+            assert!(
+                r.notes.iter().any(|n| n.starts_with("one clock net")),
+                "{:?}",
+                r.notes
+            );
+        }
+        let r = lint(X1324_BBOX_INV_CLOCKS);
+        assert_eq!(
+            r.crossings.len(),
+            1,
+            "a copy through a black box is another clock: {r:#?}"
+        );
+    }
+
+    /// mununu#1324 — the real lint on the designs: one crossing on `true_crossing`, from `qa`
+    /// on `clk_a` to `qb` on `clk_b`; none on `inv_edge`.
+    #[test]
+    #[ignore = "requires slang + Yosys (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1324_cdc_lint_keeps_the_true_crossing_beside_an_inverted_copy() {
+        use crate::adapter::sv_verify::{SvLift, sv_cdc_lint};
+        use crate::adapter::yosys::x1324_tests::{X1324_INV_EDGE_SV, X1324_TRUE_CROSSING_SV};
+        let run = |top: &str, src: &str| {
+            sv_cdc_lint(
+                &SvLift {
+                    primary_name: format!("{top}.sv"),
+                    source: src.to_string(),
+                    additional_sources: Vec::new(),
+                    top: Some(top.to_string()),
+                    include_dirs: Vec::new(),
+                    merge_clock_domains: false,
+                    ..Default::default()
+                },
+                &[],
+            )
+            .expect("the lint runs")
+        };
+        let r = run("true_crossing", X1324_TRUE_CROSSING_SV);
+        let rows: Vec<(&str, &str, &str, &str)> = r
+            .crossings
+            .iter()
+            .map(|c| {
+                (
+                    c.source.as_str(),
+                    c.destination.as_str(),
+                    c.source_clock.as_str(),
+                    c.destination_clock.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, vec![("qa", "qb", "clk_a", "clk_b")], "{r:#?}");
+        let r = run("inv_edge", X1324_INV_EDGE_SV);
+        assert!(r.crossings.is_empty(), "{r:#?}");
     }
 
     /// A hand-written netlist in yosys `write_json` shape: `clk_a` = bit 2, `clk_b` = bit 3.
@@ -1428,6 +1591,8 @@ mod tests {
             posedge: true,
             cells: 1,
             root,
+            through: Vec::new(),
+            passes: Vec::new(),
         };
         let notes = clock_root_notes(&[
             d("clk", ClockRoot::Input),
@@ -1614,18 +1779,23 @@ endmodule
 "
             )
         };
-        let run = |src: String| {
-            sv_cdc_lint(&SvLift {
-                primary_name: "cdc.sv".to_string(),
-                source: src,
-                additional_sources: Vec::new(),
-                top: Some("cdc".to_string()),
-                include_dirs: Vec::new(),
-                merge_clock_domains: false,
-                ..Default::default()
-            })
+        let run_with = |src: String, resets: &[(String, u64)]| {
+            sv_cdc_lint(
+                &SvLift {
+                    primary_name: "cdc.sv".to_string(),
+                    source: src,
+                    additional_sources: Vec::new(),
+                    top: Some("cdc".to_string()),
+                    include_dirs: Vec::new(),
+                    merge_clock_domains: false,
+                    ..Default::default()
+                },
+                resets,
+            )
             .expect("the lint runs")
         };
+        // The design's reset, declared (`--reset rst_n=low`): the query starts from its state.
+        let run = |src: String| run_with(src, &[("rst_n".to_string(), 1)]);
         let row = |r: &CdcReport, kind: CrossingKind| {
             r.crossings
                 .iter()
@@ -1649,6 +1819,20 @@ endmodule
         let bus = row(&gray, CrossingKind::MultiBitBus);
         assert_eq!(bus.outcome, PropertyVerdict::Holds, "{bus:#?}");
         assert_eq!(gray.worst(), PropertyVerdict::Holds, "{gray:#?}");
+
+        // mununu#1342 — with no reset declared nothing is held or inferred: `bus` and `cnt` start
+        // at any value, so the first increment can step `bus` by two bits, and the report says
+        // that the registers start free, with the remedy.
+        let free = run_with(design("(cnt + 2'd1) ^ ((cnt + 2'd1) >> 1)"), &[]);
+        let bus = row(&free, CrossingKind::MultiBitBus);
+        assert_eq!(bus.outcome, PropertyVerdict::Violated, "{bus:#?}");
+        assert!(
+            free.notes
+                .iter()
+                .any(|n| n.contains("start at any value") && n.contains("--reset")),
+            "{:#?}",
+            free.notes
+        );
     }
 
     /// mununu#1148 — the lint through the real lift on a clock the design holds no driver for,
@@ -1680,15 +1864,18 @@ endmodule
             ("declared", declared, "a cut net"),
             ("stub", stub, "black box `prim_clock_gating`"),
         ] {
-            let report = sv_cdc_lint(&SvLift {
-                primary_name: "top.sv".to_string(),
-                source: src,
-                additional_sources: Vec::new(),
-                top: Some("top".to_string()),
-                include_dirs: Vec::new(),
-                merge_clock_domains: false,
-                ..Default::default()
-            })
+            let report = sv_cdc_lint(
+                &SvLift {
+                    primary_name: "top.sv".to_string(),
+                    source: src,
+                    additional_sources: Vec::new(),
+                    top: Some("top".to_string()),
+                    include_dirs: Vec::new(),
+                    merge_clock_domains: false,
+                    ..Default::default()
+                },
+                &[],
+            )
             .unwrap_or_else(|e| panic!("{name}: the lint lifts a black-box clock: {e}"));
             assert!(
                 report.domains.iter().any(|d| d.net == "gclk"),
@@ -1750,15 +1937,18 @@ module top(input logic clk_a, input logic clk_b, input logic rst, input logic re
 endmodule
 ";
         let lint = |name: &str, src: &str| {
-            sv_cdc_lint(&SvLift {
-                primary_name: "top.sv".to_string(),
-                source: src.to_string(),
-                additional_sources: Vec::new(),
-                top: Some("top".to_string()),
-                include_dirs: Vec::new(),
-                merge_clock_domains: false,
-                ..Default::default()
-            })
+            sv_cdc_lint(
+                &SvLift {
+                    primary_name: "top.sv".to_string(),
+                    source: src.to_string(),
+                    additional_sources: Vec::new(),
+                    top: Some("top".to_string()),
+                    include_dirs: Vec::new(),
+                    merge_clock_domains: false,
+                    ..Default::default()
+                },
+                &[],
+            )
             .unwrap_or_else(|e| panic!("{name}: the lint lifts a two-clock design: {e}"))
         };
         let nets = |report: &CdcReport| -> Vec<String> {
@@ -2175,15 +2365,18 @@ endmodule
     fn e2e_x1230_every_memory_case_has_its_row_through_the_real_lift() {
         use crate::adapter::sv_verify::{SvLift, sv_cdc_lint};
         for case in memory_cases() {
-            let report = sv_cdc_lint(&SvLift {
-                primary_name: "work.sv".to_string(),
-                source: case.sv.to_string(),
-                additional_sources: Vec::new(),
-                top: Some("top".to_string()),
-                include_dirs: Vec::new(),
-                merge_clock_domains: false,
-                ..Default::default()
-            })
+            let report = sv_cdc_lint(
+                &SvLift {
+                    primary_name: "work.sv".to_string(),
+                    source: case.sv.to_string(),
+                    additional_sources: Vec::new(),
+                    top: Some("top".to_string()),
+                    include_dirs: Vec::new(),
+                    merge_clock_domains: false,
+                    ..Default::default()
+                },
+                &[],
+            )
             .unwrap_or_else(|e| panic!("{}: {e}", case.name));
             assert_memory_case(&case, &report);
         }
@@ -2207,15 +2400,18 @@ module top(input logic clk_a, input logic clk_b, input logic d, output logic y);
   assign y = q;
 endmodule
 "#;
-        let report = sv_cdc_lint(&SvLift {
-            primary_name: "top.sv".to_string(),
-            source: DESIGN.to_string(),
-            additional_sources: Vec::new(),
-            top: Some("top".to_string()),
-            include_dirs: Vec::new(),
-            merge_clock_domains: false,
-            ..Default::default()
-        })
+        let report = sv_cdc_lint(
+            &SvLift {
+                primary_name: "top.sv".to_string(),
+                source: DESIGN.to_string(),
+                additional_sources: Vec::new(),
+                top: Some("top".to_string()),
+                include_dirs: Vec::new(),
+                merge_clock_domains: false,
+                ..Default::default()
+            },
+            &[],
+        )
         .unwrap();
         assert!(report.crossings.is_empty(), "{report:#?}");
         assert!(
@@ -2223,5 +2419,81 @@ endmodule
             "{:#?}",
             report.notes
         );
+    }
+    /// A design as yosys lifts it: `c_q` (cell 9) has an asynchronous reset to 3 on `rst_ni`,
+    /// `u_q` (cell 5) toggles under `en_i` and no reset reaches it.
+    const ONE_UNRESET: &str = "\
+1 sort bitvec 1
+2 input 1 en_i
+3 input 1 rst_ni
+4 input 1 clk_i
+5 state 1 u_q
+6 output 5 u_o
+7 sort bitvec 4
+8 const 7 0011
+9 state 7
+10 ite 7 3 9 8
+11 output 10 c_o
+12 uext 7 10 0 c_q
+13 not 1 5
+14 ite 1 2 13 5
+15 next 1 5 14
+16 const 7 0001
+17 add 7 10 16
+18 const 7 1001
+19 ult 1 10 18
+20 and 1 2 19
+21 ite 7 20 17 10
+22 ite 7 3 21 8
+23 next 7 9 22
+";
+
+    /// mununu#1285 — a report with a gray-step row says which registers the query's model
+    /// starts at any value; a report with no such row, or a model with none, says nothing.
+    #[test]
+    fn x1285_a_gray_step_row_names_the_registers_that_start_at_any_value() {
+        let row = |kind| Crossing {
+            kind,
+            outcome: PropertyVerdict::Holds,
+            source: "g_q".into(),
+            source_clock: "clk_a".into(),
+            destination: "s_q".into(),
+            destination_clock: "clk_b".into(),
+            stages: Some(2),
+            path: Vec::new(),
+            detail: String::new(),
+        };
+        let bus = CdcReport {
+            crossings: vec![row(CrossingKind::MultiBitBus)],
+            ..Default::default()
+        };
+        // The caller passes the model with the declared reset held (mununu#1342): `c_q` starts
+        // at its reset value, `u_q`, which no reset reaches, at any.
+        let held = crate::adapter::btor2::reset_init::hold_declared_resets(
+            ONE_UNRESET,
+            &[("rst_ni".to_string(), 1)],
+        )
+        .expect("`rst_ni` is an input");
+        let line = gray_step_start_line(&bus, &held).expect("`u_q` starts free");
+        assert!(
+            line.starts_with("1 register(s) start at any value"),
+            "{line}"
+        );
+        assert!(line.contains("u_q") && !line.contains("c_q"), "{line}");
+        assert!(line.contains("`--reset SIGNAL=low|high`"), "{line}");
+        // With no reset declared nothing is held or inferred: both start at any value.
+        let line = gray_step_start_line(&bus, ONE_UNRESET).expect("both start free");
+        assert!(
+            line.starts_with("2 register(s) start at any value"),
+            "{line}"
+        );
+
+        let no_bus = CdcReport {
+            crossings: vec![row(CrossingKind::Synchronized)],
+            ..Default::default()
+        };
+        assert_eq!(gray_step_start_line(&no_bus, ONE_UNRESET), None);
+        let all_set = "1 sort bitvec 1\n2 state 1 q\n3 zero 1\n4 init 1 2 3\n5 next 1 2 2\n";
+        assert_eq!(gray_step_start_line(&bus, all_set), None);
     }
 }

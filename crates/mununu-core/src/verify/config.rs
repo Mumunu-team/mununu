@@ -160,8 +160,9 @@ pub struct SourceSection {
     /// A2.4. Recognised values today (subject to A2 evolution):
     /// `"c-codesign"` (firmware C via `codesign::c_extract_llvm`),
     /// `"sv-yosys"` / `"yosys"` (SystemVerilog via sv2v→Yosys→BTOR2 —
-    /// the sole SV route since S.2b; `multi_module = true` opts into
-    /// top-netlist composition), `"ctxdsl"` (raw
+    /// the sole SV route since S.2b; `multi_module = true` asks for the
+    /// per-module composition: each instance as the design elaborates it,
+    /// the top's own logic as the top shell), `"ctxdsl"` (raw
     /// hand-authored automaton), `"xstate"`, `"crewai"` (CrewAI
     /// agentic JSON), `"langgraph"` (LangGraph StateGraph JSON),
     /// `"microcode"` (restricted JSON microcode form — plan Part 5.5),
@@ -412,6 +413,9 @@ pub enum ConfigIssue {
     InvalidSourceId { id: String },
     /// Two `[[sources]]` entries share the same `id`.
     DuplicateSourceId(String),
+    /// mununu#1339 — `[[sources]]` entry's `options.resets` cannot be read as reset
+    /// declarations; `message` says what to write.
+    SourceResetsUnreadable { source_id: String, message: String },
     /// `[[sources]]` entry had an empty `adapter` field.
     EmptyAdapter { source_id: String },
     /// `[[sources]]` entry had an empty `files` list.
@@ -522,6 +526,9 @@ impl fmt::Display for ConfigIssue {
             }
             ConfigIssue::EmptyAdapter { source_id } => {
                 write!(f, "[[sources]] `{source_id}` has empty `adapter`")
+            }
+            ConfigIssue::SourceResetsUnreadable { source_id, message } => {
+                write!(f, "[[sources]] `{source_id}`: {message}")
             }
             ConfigIssue::SourceOptionRemoved {
                 source_id,
@@ -667,9 +674,49 @@ pub const PLAIN_OPTION_KEYS: &[&str] = &[
     "defines",
     "mode",
     "multi_module",
+    "resets",
     "synthesize_automaton",
     "top",
 ];
+
+/// The adapter whose `multi_module` option asks for the per-module composition.
+pub(crate) const PER_MODULE_COMPOSITION_ADAPTER: &str = "sv-yosys";
+
+/// Whether a source's `options` ask for the per-module composition: `multi_module` set to the
+/// boolean `true`. The dispatcher reads the option through this function and the validation's
+/// test pins what it reads, so the two cannot come to read it differently.
+/// Any other value (absent, `false`, a string) is the flattened lift.
+pub(crate) fn asks_for_per_module_composition(options: &BTreeMap<String, toml::Value>) -> bool {
+    options
+        .get("multi_module")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// mununu#1339 — the resets an `sv-yosys` source declares: `options.resets`, an array of
+/// `"signal=low"` / `"signal=high"` strings (the level at which the reset is active), read by
+/// the one parser of `--reset` and of the API's `resets`. Absent: none, and nothing is
+/// inferred. Anything else (not an array, an entry that is no string, a malformed entry) is an
+/// error that says what to write.
+pub(crate) fn declared_resets(
+    options: &BTreeMap<String, toml::Value>,
+) -> Result<Vec<(String, u64)>, String> {
+    let Some(value) = options.get("resets") else {
+        return Ok(Vec::new());
+    };
+    let shape = || {
+        "`options.resets` is an array of strings, each `\"signal=low\"` or `\"signal=high\"` \
+         (for example `resets = [\"rst_ni=low\"]`)"
+            .to_string()
+    };
+    let entries: Vec<String> = value
+        .as_array()
+        .ok_or_else(shape)?
+        .iter()
+        .map(|entry| entry.as_str().map(str::to_string).ok_or_else(shape))
+        .collect::<Result<_, _>>()?;
+    crate::adapter::slang::verify_auto::parse_reset_declarations(&entries, false)
+}
 
 fn path_to_option(p: PathBuf) -> String {
     p.to_string_lossy().into_owned()
@@ -799,6 +846,15 @@ impl VerifyConfig {
             if source.files.is_empty() {
                 issues.push(ConfigIssue::SourceNoFiles {
                     source_id: source.id.clone(),
+                });
+            }
+            // mununu#1339 — a `resets` that cannot be read is refused here, on both surfaces,
+            // with what to write: a run that dropped it would verify with the reset free and
+            // say nothing.
+            if let Err(message) = declared_resets(&source.options) {
+                issues.push(ConfigIssue::SourceResetsUnreadable {
+                    source_id: source.id.clone(),
+                    message,
                 });
             }
             // N1 (2026-11-04) — the lift is slang-only; a key that used to pick the sv2v +
@@ -1089,8 +1145,10 @@ members = ["light", "ghost"]
     /// it": every `.get("<key>")` in the orchestrator's non-test code must be named by exactly one
     /// of [`PATH_OPTION_KEYS`] (confined), [`EXECUTABLE_OPTION_KEYS`] (refused under a root) or
     /// [`PLAIN_OPTION_KEYS`]. A new path-bearing option nobody classified would otherwise be read
-    /// unconfined. The options map does not leave `orchestrator.rs` (no other module takes a
-    /// `BTreeMap<String, toml::Value>`), so that file is the whole read surface.
+    /// unconfined. The options map does not leave `orchestrator.rs` but for one function of this
+    /// file, `asks_for_per_module_composition`, which reads the plain key `multi_module` (and
+    /// `declared_resets`, which reads the plain key `resets`); so
+    /// that file is the whole read surface of the keys that name a path or an executable.
     #[test]
     fn every_option_key_the_orchestrator_reads_is_classified() {
         let src = include_str!("orchestrator.rs");
@@ -1112,6 +1170,117 @@ members = ["light", "ghost"]
             assert_eq!(
                 n, 1,
                 "option `{key}` is classified {n} times; add it to one list"
+            );
+        }
+    }
+
+    /// mununu#1339 — an `sv-yosys` source declares its resets in `options.resets`, read by the
+    /// parser of `--reset`; absent is none; a wrong shape says what to write.
+    #[test]
+    fn x1339_a_project_source_declares_its_resets() {
+        let options = |toml_text: &str| -> BTreeMap<String, toml::Value> {
+            toml::from_str(toml_text).expect("toml")
+        };
+        assert_eq!(declared_resets(&options("top = \"m\"")), Ok(Vec::new()));
+        assert_eq!(
+            declared_resets(&options("resets = [\"rst_ni=low\", \"sw_rst=high\"]")),
+            Ok(vec![("rst_ni".to_string(), 1), ("sw_rst".to_string(), 0)])
+        );
+        for wrong in ["resets = \"rst_ni=low\"", "resets = [1]"] {
+            let err = declared_resets(&options(wrong)).expect_err(wrong);
+            assert!(err.contains("resets = [\"rst_ni=low\"]"), "{err}");
+        }
+        let err = declared_resets(&options("resets = [\"rst_ni=asserted\"]")).expect_err("level");
+        assert!(err.contains("SIGNAL=low or SIGNAL=high"), "{err}");
+    }
+
+    /// mununu#1339 — a project whose source declares a reset the tool cannot read does not
+    /// validate, and the issue says what to write; a readable declaration and none both do.
+    #[test]
+    fn x1339_an_unreadable_reset_declaration_is_a_validation_issue() {
+        let project = |resets: &str| {
+            VerifyConfig::from_toml(&format!(
+                "[project]\nname = \"p\"\n\n[[sources]]\nid = \"system\"\nadapter = \"sv-yosys\"\n\
+                 files = [\"top.sv\"]\n\n[sources.options]\n{resets}\n\n[composition]\n\
+                 semantics = \"synchronous\"\nmembers = [\"system\"]\n"
+            ))
+            .expect("the project parses")
+        };
+        for readable in ["", "resets = [\"rst_ni=low\"]"] {
+            assert_eq!(project(readable).validate(), Vec::new(), "{readable}");
+        }
+        for unreadable in [
+            "resets = \"rst_ni=low\"",
+            "resets = [1]",
+            "resets = [\"rst_ni=asserted\"]",
+        ] {
+            let issues = project(unreadable).validate();
+            let [ConfigIssue::SourceResetsUnreadable { source_id, message }] = issues.as_slice()
+            else {
+                panic!("{unreadable}: {issues:?}");
+            };
+            assert_eq!(source_id, "system");
+            let shown = issues[0].to_string();
+            assert!(
+                shown.contains("`system`") && shown.contains(message),
+                "{shown}"
+            );
+        }
+    }
+
+    /// A one-source project whose source has `adapter` and, when given, the line `multi_module`
+    /// of `[sources.options]`.
+    fn one_source_project(adapter: &str, multi_module: Option<&str>) -> VerifyConfig {
+        let options = match multi_module {
+            Some(value) => format!("[sources.options]\nmulti_module = {value}\n"),
+            None => String::new(),
+        };
+        let toml_src = format!(
+            "[project]\nname = \"p\"\n\n[[sources]]\nid = \"system\"\nadapter = \"{adapter}\"\n\
+             files = [\"top.sv\"]\n\n{options}\n[composition]\nsemantics = \"synchronous\"\n\
+             members = [\"system\"]\n"
+        );
+        VerifyConfig::from_toml(&toml_src).expect("the project parses")
+    }
+
+    /// mununu#1249 — `multi_module = true` on an `sv-yosys` source validates: the per-module
+    /// composition models each instance as the design elaborates it (mununu#1248) and the top
+    /// module's own logic as the top shell, so the option is no longer refused (mununu#1273 held
+    /// it until both were fixed). What varies is what the project file says: the adapter, and
+    /// the value of `multi_module`. The dispatcher reads the option with
+    /// `asks_for_per_module_composition` under `PER_MODULE_COMPOSITION_ADAPTER`, so "composed"
+    /// below is "composed per module", and the validation has nothing to say about it anywhere.
+    #[test]
+    fn x1249_the_per_module_composition_validates_and_runs_where_the_file_asks_for_it() {
+        // (adapter, the `multi_module` line, composed per module)
+        let cases: &[(&str, Option<&str>, bool)] = &[
+            ("sv-yosys", Some("true"), true),
+            ("sv-yosys", Some("false"), false),
+            ("sv-yosys", None, false),
+            // Not a boolean: the option's reader takes it as unset, and the flattened lift runs.
+            ("sv-yosys", Some("\"true\""), false),
+            ("sv-yosys", Some("1"), false),
+            // An adapter that never reads the key composes nothing per module.
+            ("ctxdsl", Some("true"), false),
+            ("xstate", Some("true"), false),
+        ];
+        for (adapter, multi_module, composed) in cases {
+            let cfg = one_source_project(adapter, *multi_module);
+            assert_eq!(
+                asks_for_per_module_composition(&cfg.sources[0].options)
+                    && *adapter == PER_MODULE_COMPOSITION_ADAPTER,
+                *composed,
+                "{adapter} with multi_module {multi_module:?}: what the dispatcher does"
+            );
+            let about_the_option: Vec<String> = cfg
+                .validate()
+                .iter()
+                .map(ToString::to_string)
+                .filter(|issue| issue.contains("multi_module"))
+                .collect();
+            assert!(
+                about_the_option.is_empty(),
+                "{adapter} with multi_module {multi_module:?}: {about_the_option:?}"
             );
         }
     }

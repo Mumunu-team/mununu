@@ -45,7 +45,7 @@ use std::collections::HashMap;
 /// Returns an empty map when:
 /// - The sidecar JSON is absent (`AdapterOptions::sidecar_json` is None).
 /// - The sidecar JSON fails to parse as an `SvAnnotation` (matches the
-///   defensive-skip pattern used by `sidecar_anyconst_symbols` in
+///   defensive-skip pattern used by `sidecar_bounded_init_overrides` in
 ///   `bit_blast.rs`).
 /// - No signal declares `config_values`.
 ///
@@ -56,7 +56,7 @@ use std::collections::HashMap;
 /// downstream).
 ///
 /// This is the predicate-cube path's analogue of
-/// `bit_blast::sidecar_anyconst_symbols` — both walk the same
+/// `bit_blast::sidecar_bounded_init_overrides` — both walk the same
 /// `SvAnnotation` shape but populate different fields for different
 /// abstraction layers (bit-blast vs predicate-cube).
 pub fn sidecar_config_values(options: &AdapterOptions) -> HashMap<String, Vec<u64>> {
@@ -306,7 +306,7 @@ mod tests {
     }
 
     /// R-S8 session 2 — Malformed sidecar JSON returns empty
-    /// (defensive-skip pattern matches `bit_blast::sidecar_anyconst_symbols`).
+    /// (defensive-skip pattern matches `bit_blast::sidecar_bounded_init_overrides`).
     #[test]
     fn r_s8_session2_sidecar_config_values_malformed_json_returns_empty() {
         let opts = AdapterOptions {

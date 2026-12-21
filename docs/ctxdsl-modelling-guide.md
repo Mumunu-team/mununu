@@ -154,8 +154,8 @@ Initial states satisfying: 0/1     ← FALSE from reset
 
 ## 5. `summarize` shows the declared automaton; `eval` runs the unrolled one
 
-> Source of truth: [`context_summarize`](../crates/mununu-cli/src/main.rs#L8622)
-> vs [`context_eval`](../crates/mununu-cli/src/main.rs#L8707) — surface: CLI.
+> Source of truth: [`context_summarize`](../crates/mununu-cli/src/main.rs#L8634)
+> vs [`context_eval`](../crates/mununu-cli/src/main.rs#L8719) — surface: CLI.
 
 `context summarize` reports `state_count` from the **declared** `states`
 block. `context eval` evaluates over the **unrolled** product of states and
@@ -244,7 +244,7 @@ from both members bind in formulas over the product.
 
 > Source of truth: [`validate_param_value`](../crates/mununu-core/src/adapter/templates/mod.rs#L541)
 > (`ParamType::Predicate | ParamType::State` must be alphanumeric + `_`) and
-> [`PropertySpec::formula`](../crates/mununu-core/src/verify/config.rs#L331).
+> [`PropertySpec::formula`](../crates/mununu-core/src/verify/config.rs#L332).
 > Surface: CLI+API.
 
 ```toml
@@ -440,6 +440,25 @@ This is why the worked example in
 [`v10_mem_fabric_client_mux`](../examples/verify/v10_mem_fabric_client_mux/README.md)
 carries a four-word stream rather than a one-word one: a duplicate needs two
 words to state, and a skip needs a dropped word *and its successor*.
+
+## C. Shared state across processes: the transition is atomic, the implementation may not be
+
+> Concept: a transition whose guard reads shared state and whose effect writes it is atomic in CTXDSL, and atomic in the implementation only if one statement or one locked transaction makes it so.
+
+Part II §A for the case where the shared state is a database row that several processes write —
+a web server and a background worker, each in several containers. A check-then-write on that row
+("read the status, decide, write the new status") modelled as one transition asserts that nothing
+can happen in between, which in the implementation is true only for a single conditional
+`UPDATE … WHERE …` or a transaction that holds the row lock from the read to the commit. An
+in-process lock protects neither, because the contenders are not in one process.
+
+[`ctxdsl-postgresql-synchronization.md`](ctxdsl-postgresql-synchronization.md) gives the criteria
+for when a model needs a synchronization mechanism, how to split the step to expose the race as a
+property violation, the mapping from each modelled mechanism (atomic guarded transition, lock
+automaton, try-acquire, lock ordering, abort) to its PostgreSQL construct with the conditions
+under which it is faithful, the properties and their caveats, and how a counterexample becomes a
+deterministic two-connection test. The worked models, each validated with mununu 0.5.12, are in
+[`examples/db_synchronization/`](../examples/db_synchronization/README.md).
 
 ## What CTXDSL correctly does not do
 
