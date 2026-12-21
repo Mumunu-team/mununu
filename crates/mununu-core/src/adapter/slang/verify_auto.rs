@@ -938,8 +938,10 @@ fn plan_concurrent_assumptions(
     };
     match mode {
         AssumeMode::Check => {
-            rep.exempt =
-                exempt_rows("--assumes check applies no assumption: the modifier changed nothing");
+            rep.exempt = exempt_rows(
+                "--assumes check on `sv verify-auto` applies no assumption: the modifier \
+                     changed nothing",
+            );
             return (rep, Vec::new());
         }
         AssumeMode::Ignore => {
@@ -948,8 +950,10 @@ fn plan_concurrent_assumptions(
                 .iter()
                 .map(|a| (display(a), "ignored (--assumes ignore)".to_string()))
                 .collect();
-            rep.exempt =
-                exempt_rows("--assumes ignore applies to every row: the modifier changed nothing");
+            rep.exempt = exempt_rows(
+                "--assumes ignore on `sv verify-auto` applies to every row: the modifier \
+                     changed nothing",
+            );
             return (rep, Vec::new());
         }
         AssumeMode::Precondition => {}
@@ -1119,7 +1123,7 @@ pub(crate) fn finish_assumptions(report: &mut AutoVerifyReport) {
                 summary: format!("{name}: HOLDS vacuously — the assumptions admit no trace"),
                 detail: "Every trace eventually breaks an applied assumption, so a guarantee \
                          relativized to them holds on nothing. Fix the assumptions or run with \
-                         --assumes check to see which one fails."
+                         --assumes check on `sv verify-auto` to see which one fails."
                     .to_string(),
                 items: Vec::new(),
                 property: Some(name),
@@ -4012,8 +4016,8 @@ fn row_modifiers(
             ("assumes", other) => {
                 return Err(format!(
                     "@mununu_{tag}{named}: `assumes={other}` \u{2014} a row's modifier is \
-                     `ignore` or `precondition`; `check` is a run mode (`--assumes check`), not \
-                     a property's"
+                     `ignore` or `precondition`; `check` is a run mode (`--assumes check` on `sv \
+                     verify-auto`), not a property's"
                 ));
             }
             (key, _) => {
@@ -4270,8 +4274,8 @@ fn scan_annotation_properties_with(
                                 scan.skipped.push(format!(
                                     "@mununu_guarantee({n}) \u{2014} duplicate name, already used \
                                      by `{}`. A name is a PIN: two properties answering to one \
-                                     would make `--expect {n}` silently match only the first. \
-                                     Rename one of them.",
+                                     would make `--expect {n}` on `sv verify-auto` silently match \
+                                     only the first. Rename one of them.",
                                     prev.name
                                 ));
                                 continue;
@@ -4353,8 +4357,8 @@ fn scan_annotation_properties_with(
                         scan.skipped.push(format!(
                             "@mununu_template({label}) \u{2014} duplicate name, already used by \
                              `{}`. A name is a PIN: two properties answering to one would make \
-                             `--expect {label}` silently match only the first. Rename one of \
-                             them.",
+                             `--expect {label}` on `sv verify-auto` silently match only the \
+                             first. Rename one of them.",
                             prev.name
                         ));
                         continue;
@@ -5389,7 +5393,8 @@ pub(crate) fn apply_resume(
                  needs the reach portfolio and is not re-checked for a resumed row. A \
                  property whose breadcrumb records disagreed is re-run, because the merge would \
                  have raised its engine-contradiction alarm and a resume must not pick a side. \
-                 Run without --resume-from for the trace of a resumed `violated` row."
+                 Run without --resume-from on `sv verify-auto` for the trace of a resumed \
+                 `violated` row."
             .to_string(),
         items,
         property: None,

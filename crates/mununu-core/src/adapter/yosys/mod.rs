@@ -4513,7 +4513,7 @@ pub(crate) const STAGED_SHIFTX_TECHMAP: &str = "mununu_shiftx_x.v";
 /// pinned yosys. Until mununu#1344 a first run with `SHIFTX_WRITE_PLACEMENT` defined turned a
 /// widening write placement into a plain `$shift` — exact under a premise the select could not
 /// check; the dead cell the x fill makes of it is the unobservable-cell pass's to remove.
-const SHIFTX_X_TECHMAP: &str = "(* techmap_celltype = \"$shiftx\" *)
+const SHIFTX_X_TECHMAP: &str = r#"(* techmap_celltype = "$shiftx" *)
 module _mununu_shiftx_x (A, B, Y);
   parameter A_SIGNED = 0;
   parameter B_SIGNED = 0;
@@ -4524,11 +4524,11 @@ module _mununu_shiftx_x (A, B, Y);
   input [B_WIDTH-1:0] B;
   output [Y_WIDTH-1:0] Y;
   wire [Y_WIDTH-1:0] data, mask;
-  \\$shift #(.A_SIGNED(0), .B_SIGNED(B_SIGNED), .A_WIDTH(A_WIDTH), .B_WIDTH(B_WIDTH), .Y_WIDTH(Y_WIDTH)) d (.A(A), .B(B), .Y(data));
-  \\$shift #(.A_SIGNED(0), .B_SIGNED(B_SIGNED), .A_WIDTH(A_WIDTH), .B_WIDTH(B_WIDTH), .Y_WIDTH(Y_WIDTH)) m (.A({A_WIDTH{1'b1}}), .B(B), .Y(mask));
+  \$shift #(.A_SIGNED(0), .B_SIGNED(B_SIGNED), .A_WIDTH(A_WIDTH), .B_WIDTH(B_WIDTH), .Y_WIDTH(Y_WIDTH)) d (.A(A), .B(B), .Y(data));
+  \$shift #(.A_SIGNED(0), .B_SIGNED(B_SIGNED), .A_WIDTH(A_WIDTH), .B_WIDTH(B_WIDTH), .Y_WIDTH(Y_WIDTH)) m (.A({A_WIDTH{1'b1}}), .B(B), .Y(mask));
   assign Y = (data & mask) | ({Y_WIDTH{1'bx}} & ~mask);
 endmodule
-";
+"#;
 
 /// Spawn Yosys with the given script. Captures stdout/stderr — and the `error` lines of the
 /// full log kept at `log` (`-l`; `-q` keeps sv-elab's diagnostics off the console) — into the
