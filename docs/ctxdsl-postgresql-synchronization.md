@@ -1,6 +1,6 @@
 # Concurrent access to shared state: modelling it in CTXDSL, and the PostgreSQL it maps to
 
-> Source of truth: [`context_eval`](../crates/mununu-cli/src/main.rs#L8829) (`mununu context eval`, and `POST /api/v1/context/eval` — [route](../crates/mununu-core/src/api/server.rs#L289)); the worked models in [`examples/db_synchronization/`](../examples/db_synchronization/README.md) — surface: CLI+API
+> Source of truth: [`context_eval`](../crates/mununu-cli/src/main.rs#L8831) (`mununu context eval`, and `POST /api/v1/context/eval` — [route](../crates/mununu-core/src/api/server.rs#L289)); the worked models in [`examples/db_synchronization/`](../examples/db_synchronization/README.md) — surface: CLI+API
 
 This page is for a model of an application whose processes share a database: when the model needs
 a synchronization mechanism, how to model it, which PostgreSQL construct each modelled mechanism
@@ -140,7 +140,7 @@ state name; per-value labels keep it explicit. Keep the domain to the values the
 
 ## 4. Properties, and how to write them
 
-> Source of truth: the formulas of [`examples/db_synchronization/`](../examples/db_synchronization/README.md), evaluated by [`context_eval`](../crates/mununu-cli/src/main.rs#L8829) — surface: CLI+API
+> Source of truth: the formulas of [`examples/db_synchronization/`](../examples/db_synchronization/README.md), evaluated by [`context_eval`](../crates/mununu-cli/src/main.rs#L8831) — surface: CLI+API
 
 State names of the composed automata are atoms in formulas over the composition (`A_Done`, `V2`);
 a misspelled one is refused at realization, naming the atoms that exist. All the safety shapes are

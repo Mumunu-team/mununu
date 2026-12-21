@@ -1,6 +1,6 @@
 # Shared database state: CTXDSL models and their PostgreSQL mapping
 
-> Source of truth: [`context_eval`](../../crates/mununu-cli/src/main.rs#L8829) (`mununu context eval`; the same evaluation is `POST /api/v1/context/eval`, [route](../../crates/mununu-core/src/api/server.rs#L289)) — surface: CLI+API
+> Source of truth: [`context_eval`](../../crates/mununu-cli/src/main.rs#L8831) (`mununu context eval`; the same evaluation is `POST /api/v1/context/eval`, [route](../../crates/mununu-core/src/api/server.rs#L289)) — surface: CLI+API
 
 Worked examples for [`docs/ctxdsl-postgresql-synchronization.md`](../../docs/ctxdsl-postgresql-synchronization.md),
 which gives the criteria, the CTXDSL → PostgreSQL mapping table and the properties these files use.
