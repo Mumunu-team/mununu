@@ -166,9 +166,14 @@ pub(super) fn coverage_summary_note(report: &AutoVerifyReport) -> VerificationNo
         // mununu#1202, mununu#1332 — under a soundness caveat the sentence is about the lifted
         // model; `defer_transfer_claims_to_the_caveats` appends the pointer wherever this note
         // is (re)built, so it is not written here.
-        detail: "A definite verdict transfers to the RTL (see abstraction-posture); ⊥ means the \
-                 abstraction is too coarse to decide — an honest 'don't know', not a violation."
-            .into(),
+        // mununu#1235 — with no model there is no verdict and no posture to point at.
+        detail: if report.diagnostics.not_lifted.is_some() {
+            "No property was checked and no model was built (see design-not-lifted)."
+        } else {
+            "A definite verdict transfers to the RTL (see abstraction-posture); ⊥ means the \
+             abstraction is too coarse to decide — an honest 'don't know', not a violation."
+        }
+        .into(),
         items: Vec::new(),
         property: None,
     }
@@ -883,6 +888,21 @@ pub(super) fn build_notes(
 
     // Abstraction posture — A.3: honest about the may-relation actually used.
     match posture {
+        // mununu#1235 — no model, so no posture: say the design was not lifted, and what a
+        // reader must not conclude from this report.
+        NotePosture::NotLifted => notes.push(VerificationNote {
+            kind: "design-not-lifted".into(),
+            level: NoteLevel::ScopeCaveat,
+            summary: "The design was not lifted: there is no property to check.".into(),
+            detail: "The run found no assertion it could turn into a property and stopped \
+                     before building a model. Nothing here says the design lifts: its clock \
+                     domains, the modules with no body, the parameters and every refusal of \
+                     the lift were not reached, and there is no register count. To see what \
+                     the lift says about this design, run `sv lint` on it, or add an assertion."
+                .into(),
+            items: Vec::new(),
+            property: None,
+        }),
         NotePosture::Exact => notes.push(VerificationNote {
             kind: "abstraction-posture".into(),
             level: NoteLevel::Info,

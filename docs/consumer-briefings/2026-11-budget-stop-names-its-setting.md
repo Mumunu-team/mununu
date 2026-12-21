@@ -1,6 +1,6 @@
 # Consumer briefing: a stop at a time limit names the setting that set the limit, or says there is none (2026-11)
 
-> Source of truth: [`SetBy`](../../crates/mununu-core/src/adapter/run_budget.rs#L56) — surface: CLI+API — the member reasons in `abstained` / `undecided` of `btor2 verify` / `POST /api/v1/btor2/verify`, the `portfolio` block and the notes of `sv verify-auto` rows
+> Source of truth: [`SetBy`](../../crates/mununu-core/src/adapter/run_budget.rs) — surface: CLI+API — the member reasons in `abstained` / `undecided` of `btor2 verify` / `POST /api/v1/btor2/verify`, the `portfolio` block and the notes of `sv verify-auto` rows
 
 **Audience:** anyone who reads or matches the `reason` text of a reach-portfolio member, the l2s note of a justice verdict, the `detail` of the `time-budget-exceeded` / `memory-budget-exceeded` escalation notes, or the reason text of a `budget-expired` row.
 

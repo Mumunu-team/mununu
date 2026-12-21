@@ -1,6 +1,6 @@
 # Consumer briefing: the per-module SV lift scans clocks and refuses what the flattened lift refuses (2026-11)
 
-> Source of truth: [`refuse_module_clocks`](../../crates/mununu-core/src/adapter/yosys/mod.rs#L2973) — surface: CLI+API — `sv emit-btor2-per-module`, and `mununu verify` / `POST /api/v1/verify` with an `sv-yosys` source set to `multi_module = true`.
+> Source of truth: [`refuse_module_clocks`](../../crates/mununu-core/src/adapter/yosys/mod.rs) — surface: CLI+API — `sv emit-btor2-per-module`, and `mununu verify` / `POST /api/v1/verify` with an `sv-yosys` source set to `multi_module = true`.
 
 **Audience:** rosf, monono, mununu-ui, and anyone who lifts a SystemVerilog design one module at a time or composes it from its instances.
 

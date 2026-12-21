@@ -1,6 +1,6 @@
 # Consumer briefing: `multi_module = true` on an `sv-yosys` source is refused until its two defects are fixed (2026-11)
 
-> Source of truth: [`asks_for_per_module_composition`](../../crates/mununu-core/src/verify/config.rs#L682) (the option's reader) and [`dispatch_sv_yosys`](../../crates/mununu-core/src/verify/orchestrator.rs#L1069) (where it now runs) — surface: CLI+API — `mununu verify`, `mununu verify --print-alphabet`, `POST /api/v1/verify`. The refusal this page describes is retired; see the 2026-12 note below.
+> Source of truth: [`asks_for_per_module_composition`](../../crates/mununu-core/src/verify/config.rs) (the option's reader) and [`dispatch_sv_yosys`](../../crates/mununu-core/src/verify/orchestrator.rs) (where it now runs) — surface: CLI+API — `mununu verify`, `mununu verify --print-alphabet`, `POST /api/v1/verify`. The refusal this page describes is retired; see the 2026-12 note below.
 
 **Audience:** anyone whose `verify.toml` (or the `config` of a `POST /api/v1/verify` request) has an `sv-yosys` source with `[sources.options] multi_module = true`.
 

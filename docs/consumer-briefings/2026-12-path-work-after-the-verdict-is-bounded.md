@@ -1,6 +1,6 @@
 # Consumer briefing: the path work after a verdict has a limit of its own, and says when it stops (2026-12)
 
-> Source of truth: [`safety_path_under_slice`](../../crates/mununu-core/src/adapter/slang/verify_auto.rs#L2072) — surface: CLI+API — the `trace` and the notes of a violated row of `sv verify-auto`, and `trace_shortest` of `btor2 verify --fault … --target`
+> Source of truth: [`safety_path_under_slice`](../../crates/mununu-core/src/adapter/slang/verify_auto.rs) — surface: CLI+API — the `trace` and the notes of a violated row of `sv verify-auto`, and `trace_shortest` of `btor2 verify --fault … --target`
 
 **Audience:** anyone who reads the counterexample of a violated `sv verify-auto` row or its `witness-unavailable` notes, runs `sv verify-auto` under a wall-clock budget, or reads the attack of `btor2 verify --fault … --target`.
 
