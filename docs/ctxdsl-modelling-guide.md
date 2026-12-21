@@ -225,8 +225,9 @@ becomes **Controllable**. Two automata sharing a label then both claim
 ownership:
 
 ```
-failed to realise context 'T': controllable alphabet element 'label 'tick'
-is controllable in both 'P' and 'Q'' already claimed by another CLTS
+failed to realise context 'T': label(s) controllable in more than one
+automaton: `tick` (`P`, `Q`). A label is controllable in the one automaton
+that decides it: …
 ```
 
 Declaring the block — **even empty** — switches to explicit classification,

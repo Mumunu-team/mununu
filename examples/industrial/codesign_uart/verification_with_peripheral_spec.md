@@ -20,7 +20,7 @@ context containing:
    handshake:
    - `wr_data_byte` moves the peripheral from `Idle` to `Loaded`.
    - `wr_ctrl_tx_start` moves it from `Loaded` to `Transmitting`.
-   - The autonomous `tick` event eventually drops `Transmitting` back
+   - The autonomous `periph_tick` event eventually drops `Transmitting` back
      to `Idle`.
    - **Crucially:** `Transmitting` has *no outgoing* `wr_ctrl_tx_start`
      transition. That absence is the protocol-conformance assertion —
@@ -74,7 +74,7 @@ protocol-conformance evidence.
 ## Soundness posture
 
 The peripheral model is an **over-approximation in the safe direction**:
-the `tick` transition lets the peripheral make autonomous progress at
+the `periph_tick` transition lets the peripheral make autonomous progress at
 any time, modelling "eventually the transmission completes" without a
 specific cycle bound. Any safety property proven under this model
 transfers to any real silicon that conforms to the protocol-spec

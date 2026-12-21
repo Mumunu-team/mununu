@@ -18,6 +18,9 @@ use crate::clts::{
     Transition, TransitionModality, Tristate,
 };
 use crate::composition::controllability::ControllabilityChecker;
+pub use crate::composition::controllability::{
+    ClaimClass, LabelClaim, LabelClaims, join_label_claims, label_claims,
+};
 use crate::composition::transition::TransitionKeyBuilder;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -564,10 +567,6 @@ pub struct CompositionOptions {
     /// joint step before the vector's owner is folded in. See [`synchronisation_vectors`] and
     /// the rendezvous rule in [`compose`].
     pub sync_vectors: Vec<BTreeSet<String>>,
-    /// mununu#570 — refuse a compound action no partner transition can match
-    /// ([`dead_compound_actions`]) instead of warning. Set by CTXDSL realization unless the
-    /// composition declares `allow_dead_vectors;`; the adapter-built compositions keep the warning.
-    pub dead_vectors_are_errors: bool,
 }
 
 impl CompositionOptions {
@@ -577,14 +576,7 @@ impl CompositionOptions {
         Self {
             semantics,
             sync_vectors: Vec::new(),
-            dead_vectors_are_errors: false,
         }
-    }
-
-    /// mununu#570 — refuse dead compound actions instead of warning (see the field).
-    pub fn with_dead_vectors_as_errors(mut self, deny: bool) -> Self {
-        self.dead_vectors_are_errors = deny;
-        self
     }
 
     /// mununu#589 — the composition's synchronisation vectors, collected over every member it
@@ -617,6 +609,72 @@ pub fn synchronisation_vectors(
         }
     }
     out
+}
+
+/// The multi-label transitions one automaton of a composition wrote: its synchronisation
+/// vectors, with the automaton's name and alphabet (what a step of a product is projected onto
+/// to see which of them it took).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenVectors {
+    pub owner: String,
+    pub alphabet: BTreeSet<String>,
+    pub vectors: BTreeSet<BTreeSet<String>>,
+}
+
+impl WrittenVectors {
+    pub fn of(owner: &str, clts: &Clts<DefaultStateIdx, DefaultLabelIdx>) -> Self {
+        Self {
+            owner: owner.to_string(),
+            alphabet: collect_alphabet(clts),
+            vectors: synchronisation_vectors(clts),
+        }
+    }
+}
+
+/// mununu#1351 — the synchronisation vectors that fire on NO step of `product`, each with the
+/// automaton that wrote it, in the order of `written` and then of the label sets.
+///
+/// A member takes the vector `V` on a product step exactly when the step's labels, projected
+/// onto that member's alphabet, are `V`: members synchronise on every label they share, so the
+/// projection is the label set of the member's own transition. `product` is the composition of
+/// every member, built by a reachability search from its initial states, so its steps are the
+/// reachable ones and the answer does not depend on the order the members were folded in.
+///
+/// This is the rule the founder set for mununu#1351 (2026-12-21): a vector is dead when it
+/// fires on no reachable step of the whole composition — because no partner offers the
+/// matching joint action, because the partner offers it only from a state it never reaches,
+/// or because the vector's own source state is never reached. The pairwise check of
+/// mununu#570 ([`dead_compound_actions`]) read the two operands of one fold and so refused or
+/// accepted one model depending on the members' names.
+pub fn vectors_that_never_fire(
+    written: &[WrittenVectors],
+    product: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+) -> Vec<(String, BTreeSet<String>)> {
+    let mut steps: BTreeSet<BTreeSet<String>> = BTreeSet::new();
+    for s in product.states() {
+        for t in product.outgoing(s).iter() {
+            steps.insert(
+                t.labels()
+                    .iter()
+                    .filter_map(|id| product.label_payload(*id))
+                    .flat_map(|p| p.iter().cloned())
+                    .collect(),
+            );
+        }
+    }
+    let mut dead = Vec::new();
+    for member in written {
+        let taken: BTreeSet<BTreeSet<String>> = steps
+            .iter()
+            .map(|step| step.intersection(&member.alphabet).cloned().collect())
+            .collect();
+        for vector in &member.vectors {
+            if !taken.contains(vector) {
+                dead.push((member.owner.clone(), vector.clone()));
+            }
+        }
+    }
+    dead
 }
 
 /// mununu#589 — is `union` (two edges' labels, no label in common) a piece of one of the
@@ -832,32 +890,12 @@ pub fn compose_with_notes(
         }
     }
 
-    // mununu#570 — a compound action no partner transition can match can NEVER fire, and its
-    // automaton is frozen at that state. Warn at composition time; this is a static check over
-    // the two label sets, with no state-space exploration.
+    // mununu#570 — a compound action no partner transition can match can never fire, and its
+    // automaton is frozen at that state. Between two operands this is a static check over the
+    // two label sets, reported as a note. It refuses nothing: a composition of several members
+    // decides what is dead on its final product ([`vectors_that_never_fire`], mununu#1351),
+    // because on an intermediate product the answer depends on which pair was folded first.
     let dead = dead_compound_actions(left, right, &shared_alphabet);
-    if options.dead_vectors_are_errors && !dead.is_empty() {
-        let listed = dead
-            .iter()
-            .map(|d| {
-                format!(
-                    "{{{}}} (shared with the partner: {{{}}})",
-                    d.labels.join(", "),
-                    d.shared_projection.join(", ")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(crate::clts::CltsError::CompositionError(format!(
-            "[mununu#570] compound action(s) {listed} can never fire: no transition in the \
-             partner automaton projects to the same set over the shared alphabet, so the \
-             automaton freezes where it would take one. A multi-label transition is a \
-             SYNCHRONISATION VECTOR — it fires on the whole set together. Write independent \
-             alternatives as `on label a | label b`, give the partner the matching joint action, \
-             or declare `allow_dead_vectors;` in the composition if the action is meant to be \
-             disabled."
-        )));
-    }
     // mununu#1106 item 5 — the dead action reaches the result as a note, not the log alone.
     for side in dead {
         notes.push(CompositionNote::DeadCompoundAction {

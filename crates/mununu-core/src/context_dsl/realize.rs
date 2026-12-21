@@ -1456,6 +1456,12 @@ fn compose_and_register(
     // Process compositions in topological order. Already-realized compositions
     // are stored in `realized` so later compositions can reference them.
     let mut realized: HashMap<String, Clts<DefaultStateIdx, DefaultLabelIdx>> = HashMap::new();
+    // What a composition used as a member of another brings with it, which its product does
+    // not carry: the labels its members claim (mununu#1354) and the synchronisation vectors
+    // they wrote (mununu#1351).
+    let mut realized_claims: HashMap<String, crate::composition::LabelClaims> = HashMap::new();
+    let mut realized_vectors: HashMap<String, Vec<crate::composition::WrittenVectors>> =
+        HashMap::new();
 
     for comp_name in &sorted_names {
         let composition = comp_by_name[comp_name.as_str()];
@@ -1495,8 +1501,7 @@ fn compose_and_register(
             }
         }
         let options = CompositionOptions::new(semantics)
-            .with_sync_vectors(sync_vectors.into_iter().collect())
-            .with_dead_vectors_as_errors(!composition.allow_dead_vectors);
+            .with_sync_vectors(sync_vectors.into_iter().collect());
 
         // Members can be base automata (from context) or previously realized compositions.
         let mut member_clts: Vec<Clts<DefaultStateIdx, DefaultLabelIdx>> =
@@ -1515,6 +1520,29 @@ fn compose_and_register(
                     .clone(),
             );
         }
+
+        // mununu#1354 — a label is controllable or internal in at most one member. Checked
+        // here over all the members at once, before any fold: a product does not carry its
+        // members' claims, so the pairwise check of each fold refused or accepted one model
+        // depending on which pair met first.
+        let mut written: Vec<crate::composition::WrittenVectors> = Vec::new();
+        let mut member_claims = Vec::with_capacity(member_names.len());
+        for (member_name, member) in member_names.iter().zip(&member_clts) {
+            match realized_claims.get(member_name) {
+                Some(claims) => member_claims.push(claims.clone()),
+                None => member_claims.push(crate::composition::label_claims(member_name, member)),
+            }
+            match realized_vectors.get(member_name) {
+                Some(vectors) => written.extend(vectors.iter().cloned()),
+                None => written.push(crate::composition::WrittenVectors::of(member_name, member)),
+            }
+        }
+        let claims = crate::composition::join_label_claims(member_claims).map_err(|e| {
+            RealizationError::InvalidComposition {
+                name: composition_name.clone(),
+                reason: e.to_string(),
+            }
+        })?;
 
         // An asynchronous composition folds its members group by group: members that share no
         // label (directly, through other members, or through a synchronisation vector) never
@@ -1560,6 +1588,14 @@ fn compose_and_register(
                 reason: format!("failed to compose automata: {}", e),
             })?;
             for note in &fold_notes {
+                // mununu#1351 — what is dead is decided once, on the final product (below):
+                // a fold's own reading of it depends on which pair was folded first.
+                if matches!(
+                    note,
+                    crate::composition::CompositionNote::DeadCompoundAction { .. }
+                ) {
+                    continue;
+                }
                 let text = note.render(&left.0, &right.0);
                 tracing::warn!(composition = %composition_name, "{text}");
                 notes.push(format!("composition `{composition_name}`: {text}"));
@@ -1596,6 +1632,49 @@ fn compose_and_register(
             });
         };
 
+        // mununu#1351 — a synchronisation vector that fires on no reachable step of the whole
+        // composition: refused, or noted under `allow_dead_vectors;`. Read on the final
+        // product, so the members' order and names do not move the answer.
+        let dead = crate::composition::vectors_that_never_fire(&written, &composed_clts);
+        if !dead.is_empty() {
+            let listed = dead
+                .iter()
+                .map(|(owner, vector)| {
+                    format!(
+                        "{{{}}} of `{owner}`",
+                        vector.iter().cloned().collect::<Vec<_>>().join(", ")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            if !composition.allow_dead_vectors {
+                return Err(RealizationError::InvalidComposition {
+                    name: composition_name,
+                    reason: format!(
+                        "[mununu#570] compound action(s) {listed} can never fire: no reachable \
+                         step of the composition takes the whole set together, so the automaton \
+                         that wrote it never moves where it would take it. A multi-label \
+                         transition is a SYNCHRONISATION VECTOR — it fires on the whole set \
+                         together, with every member that carries one of its labels. Write \
+                         independent alternatives as `on label a | label b`; or give the partner \
+                         the matching joint action on a state it reaches; or, if the action is \
+                         meant to be disabled in this composition, declare `allow_dead_vectors;` \
+                         in it."
+                    ),
+                });
+            }
+            let text = format!(
+                "[mununu#570] compound action(s) {listed} never fire in this composition: no \
+                 reachable step takes the whole set together (`allow_dead_vectors;` let the \
+                 composition through). A multi-label transition is a SYNCHRONISATION VECTOR — \
+                 it fires on the whole set together, not on any one label."
+            );
+            tracing::warn!(composition = %composition_name, "{text}");
+            notes.push(format!("composition `{composition_name}`: {text}"));
+        }
+
+        realized_claims.insert(composition_name.clone(), claims);
+        realized_vectors.insert(composition_name.clone(), written);
         realized.insert(composition_name, composed_clts);
     }
 
@@ -4157,7 +4236,8 @@ context dead {
         assert_eq!(dead.len(), 1, "{:?}", realized.notes);
         assert!(
             dead[0].starts_with(
-                "composition `Sys`: [mununu#570] compound action {a, b} can never fire in `Owner` ∥ `Partner`"
+                "composition `Sys`: [mununu#570] compound action(s) {a, b} of `Owner` never fire in \
+                 this composition"
             ),
             "{}",
             dead[0]
@@ -4479,19 +4559,25 @@ context V {
                     let doc = parse(&src).expect("parses");
                     let realized = match realize(&doc, &[]) {
                         Ok(realized) => realized,
-                        // The vector `{go, y}` can never fire (A never offers `y`): where the
-                        // fold shows it, mununu#570 refuses the model unless it opts in. A
-                        // refusal is not a run that fires `go`; the opt-in run is checked below.
+                        // The vector `{go, y}` can never fire (A never offers `y`): mununu#570
+                        // refuses the model unless it opts in, and since mununu#1351 it does so
+                        // in every naming and listing (it was 12 of 36, the two namings that
+                        // folded A with C first). A refusal is not a run that fires `go`; the
+                        // opt-in run is checked below.
                         Err(err) if opt.is_empty() && err.to_string().contains("mununu#570") => {
-                            // Measured 2026-12-18: 12 of 36, the two namings that fold A with C
-                            // first (the names decide the order, the listing does not). Before
-                            // the fix those two fired `go`. That the refusal follows the fold
-                            // order is the class's open row.
                             assert!(case.contains("vector"), "{case}: {err}");
+                            assert!(
+                                err.to_string().contains(&format!("{{go, y}} of `{nb}`")),
+                                "{case} [{members}]: {err}"
+                            );
                             continue;
                         }
                         Err(err) => panic!("{case} [{members}] {opt}: {err}"),
                     };
+                    assert!(
+                        !(opt.is_empty() && case.contains("vector")),
+                        "{case} [{members}]: a dead vector is refused in every order"
+                    );
                     let p = realized.context.clts("P").expect("the product");
                     let go_fires = p.states().any(|s| {
                         p.outgoing(s).iter().any(|t| {
@@ -4538,21 +4624,16 @@ context V {
                 "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
             ),
         ];
-        // (semantics, case index) → (whether `go` fires, how many of the 6 namings answer),
-        // measured 2026-12-18. The two namings that do not answer are the mununu#570 refusal of
-        // mununu#1351 (synchronous, superset: A ∥ C collapses `x`/`y` and `go` into one joint
-        // step B cannot match). Under synchronous the control does not fire `go` in any naming
-        // that answers (measured, the same in each).
+        // (semantics, case index) → whether `go` fires. Every naming answers: these models
+        // write no vector, so nothing can be a dead one. Until mununu#1351 two of the six
+        // namings were refused under synchronous and superset in the first case and the
+        // control (A ∥ C collapsed `x`/`y` and `go` into one joint step, and the pairwise
+        // check read that step as a vector B cannot match). Under synchronous the control
+        // does not fire `go` in any naming (measured 2026-12-18, the same in each).
         let expected = |semantics: &str, case: usize| -> (bool, usize) {
             match (semantics, case) {
-                ("synchronous", 0) => (false, 4),
-                ("synchronous", 1) => (false, 6),
-                ("synchronous", _) => (false, 4),
-                ("asynchronous", 2) => (true, 6),
-                ("asynchronous", _) => (false, 6),
-                ("superset", 0) => (false, 4),
-                ("superset", 1) => (false, 6),
-                (_, _) => (true, 4),
+                ("asynchronous", 2) | ("superset", 2) => (true, 6),
+                (_, _) => (false, 6),
             }
         };
         let namings: [[&str; 3]; 6] = [
@@ -4581,13 +4662,6 @@ context V {
                     );
                     let realized = match realize(&parse(&src).expect("parses"), &[]) {
                         Ok(realized) => realized,
-                        // The order-dependent mununu#570 refusal is mununu#1351; a refusal is
-                        // not a run that fires `go`. Measured 2026-12-18: synchronous and
-                        // superset refuse the first case and the control in the two namings
-                        // that fold A with C first (A ∥ C collapses `x` and `go` into one joint
-                        // step B cannot match; the shared set was `{x, go}` before this fix
-                        // too); asynchronous refuses none of these three.
-                        Err(e) if e.to_string().contains("mununu#570") => continue,
                         Err(e) => panic!("{semantics} {case} A={na}: {e}"),
                     };
                     let p = realized.context.clts("P").expect("the product");
@@ -4608,8 +4682,260 @@ context V {
                 }
                 assert_eq!(
                     answered, want_answered,
-                    "{semantics}, {case}: the namings that answer (the rest are mununu#1351)"
+                    "{semantics}, {case}: every naming answers"
                 );
+            }
+        }
+    }
+
+    /// Every listing of three roles under every assignment of three names: 36 sources.
+    fn every_naming_and_listing(
+        source: impl Fn([&str; 3], &str) -> String,
+    ) -> Vec<(String, String)> {
+        let perms: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let names = ["Ka", "Kb", "Kc"];
+        let mut out = Vec::new();
+        for naming in perms {
+            let roles = [names[naming[0]], names[naming[1]], names[naming[2]]];
+            for listing in perms {
+                let members = listing.map(|i| roles[i]).join(", ");
+                out.push((
+                    format!("roles {roles:?}, members [{members}]"),
+                    source(roles, &members),
+                ));
+            }
+        }
+        out
+    }
+
+    /// mununu#1354 — a label is controllable or internal in at most one member, and the
+    /// answer does not move with the members' names or order. What varies is how the members
+    /// class one shared label `x`; each row is run in the 36 namings and listings, and every
+    /// one of them gives the row's answer.
+    ///
+    /// Two claims of one class were already refused, for the whole document, before any
+    /// composition is read (`DuplicateLabelOwnership`). A mixed pair — internal in one member,
+    /// controllable in another — was accepted, and the product's class for the label was
+    /// whatever the class join of the folds gave. The rule (the founder's, 2026-12-21): any
+    /// second claim is refused, checked over all the members at once.
+    #[test]
+    fn x1354_a_label_has_one_owner_in_every_fold_order() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Want {
+            Composes,
+            /// Refused by the document's own pass: two claims of one class.
+            SameClass,
+            /// Refused by the composition's join: one claim of each class.
+            Mixed,
+        }
+        let rows: [([&str; 3], Want); 9] = [
+            (["internal", "controllable", "uncontrollable"], Want::Mixed),
+            (["internal", "uncontrollable", "controllable"], Want::Mixed),
+            (["controllable", "internal", "uncontrollable"], Want::Mixed),
+            (
+                ["internal", "controllable", "controllable"],
+                Want::SameClass,
+            ),
+            (
+                ["controllable", "uncontrollable", "controllable"],
+                Want::SameClass,
+            ),
+            (["internal", "uncontrollable", "internal"], Want::SameClass),
+            (
+                ["controllable", "uncontrollable", "uncontrollable"],
+                Want::Composes,
+            ),
+            (
+                ["internal", "uncontrollable", "uncontrollable"],
+                Want::Composes,
+            ),
+            (
+                ["uncontrollable", "uncontrollable", "uncontrollable"],
+                Want::Composes,
+            ),
+        ];
+        for (classes, want) in rows {
+            for (what, src) in every_naming_and_listing(|roles, members| {
+                let automaton = |name: &str, class: &str, state: &str| {
+                    let block = match class {
+                        "controllable" => "controllable { label x; }",
+                        "internal" => "controllable { } internal { label x; }",
+                        _ => "controllable { }",
+                    };
+                    format!(
+                        "automaton {name} {{ alphabet {{ label x; }} {block} \
+                         states {{ state {state} initial; }} \
+                         transitions {{ transition {state} -> {state} on label x; }} }}"
+                    )
+                };
+                format!(
+                    "context R {{ automata {{ {} {} {} }} \
+                     composition {{ asynchronous P {{ members [{members}]; }} }} }}",
+                    automaton(roles[0], classes[0], "L0"),
+                    automaton(roles[1], classes[1], "R0"),
+                    automaton(roles[2], classes[2], "M0"),
+                )
+            }) {
+                let outcome = realize(&parse(&src).expect("parses"), &[])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                match (want, outcome) {
+                    (Want::Composes, Ok(())) => {}
+                    (Want::SameClass, Err(e)) => {
+                        assert!(e.contains("'x' claimed by both"), "{classes:?} {what}: {e}");
+                    }
+                    (Want::Mixed, Err(e)) => {
+                        assert!(
+                            e.contains(
+                                "claimed by more than one automaton: `x` (controllable in `K"
+                            ) && e.contains(", internal in `K")
+                                && e.contains("`controllable { … }` or `internal { … }` block"),
+                            "{classes:?} {what}: {e}"
+                        );
+                    }
+                    (want, got) => panic!("{classes:?} {what}: expected {want:?}, got {got:?}"),
+                }
+            }
+        }
+    }
+
+    /// mununu#1354 — a composition used as a member brings its members' claims: its product
+    /// does not carry them (a label `Inner`'s `L` hides and `R` takes is uncontrollable in
+    /// `Inner`), so without them a claim by a member of the outer composition met no first one.
+    #[test]
+    fn x1354_a_nested_composition_brings_the_claims_of_its_members() {
+        let src = |m_block: &str| {
+            format!(
+                "context R {{ automata {{ \
+                 automaton L {{ alphabet {{ label x; }} controllable {{ }} internal {{ label x; }} \
+                   states {{ state L0 initial; }} transitions {{ transition L0 -> L0 on label x; }} }} \
+                 automaton R {{ alphabet {{ label x; }} controllable {{ }} \
+                   states {{ state R0 initial; }} transitions {{ transition R0 -> R0 on label x; }} }} \
+                 automaton M {{ alphabet {{ label x; }} {m_block} \
+                   states {{ state M0 initial; }} transitions {{ transition M0 -> M0 on label x; }} }} \
+                 }} composition {{ asynchronous Inner {{ members [L, R]; }} \
+                 asynchronous Outer {{ members [Inner, M]; }} }} }}"
+            )
+        };
+        let err = realize(
+            &parse(&src("controllable { label x; }")).expect("parses"),
+            &[],
+        )
+        .map(|_| ())
+        .expect_err("a second claim under a nested member is refused");
+        let err = err.to_string();
+        assert!(
+            err.contains("`x` (controllable in `M`, internal in `L`)"),
+            "{err}"
+        );
+        realize(&parse(&src("controllable { }")).expect("parses"), &[])
+            .expect("one owner under a nested member composes");
+    }
+
+    /// mununu#1351 — a synchronisation vector that fires on no reachable step of the whole
+    /// composition is refused in every naming and listing, and under `allow_dead_vectors;` it
+    /// is one note in every one of them. What varies is why the vector is dead; the last two
+    /// rows are vectors that do fire, and are never refused.
+    ///
+    /// Before: the check ran on the two operands of each fold. The issue's model (the first
+    /// row) was refused in 12 of the 36 and answered in 24.
+    #[test]
+    fn x1351_a_vector_that_never_fires_is_refused_in_every_fold_order() {
+        // (why, A's transitions, B's transitions, C's transitions, the dead vector or none)
+        let rows: [(&str, &str, &str, &str, Option<&str>); 5] = [
+            (
+                "the partner offers a piece only from a state it never reaches",
+                "transition A0 -> A0 on label tick; transition A1 -> A1 on label y;",
+                "transition B0 -> B1 on {label go, label y}; transition B1 -> B1 on label go;",
+                "transition C0 -> C0 on label go;",
+                Some("{go, y}"),
+            ),
+            (
+                "no partner has the joint action, only its pieces one at a time",
+                "transition A0 -> A0 on label y;",
+                "transition B0 -> B1 on {label go, label y}; transition B1 -> B1 on label go;",
+                "transition C0 -> C0 on label tick;",
+                None,
+            ),
+            (
+                "the vector's own source state is never reached",
+                "transition A0 -> A0 on label y;",
+                "transition B0 -> B0 on label tick; transition B1 -> B1 on {label go, label y};",
+                "transition C0 -> C0 on label go;",
+                Some("{go, y}"),
+            ),
+            (
+                "control: both partners offer their piece where they are",
+                "transition A0 -> A0 on label y;",
+                "transition B0 -> B1 on {label go, label y}; transition B1 -> B1 on label go;",
+                "transition C0 -> C0 on label go;",
+                None,
+            ),
+            (
+                "control: no vector is written",
+                "transition A0 -> A0 on label y;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+                "transition C0 -> C0 on label go;",
+                None,
+            ),
+        ];
+        for (why, a_edges, b_edges, c_edges, dead) in rows {
+            for opt in ["", "allow_dead_vectors;"] {
+                for (what, src) in every_naming_and_listing(|roles, members| {
+                    format!(
+                        "context R {{ automata {{ \
+                         automaton {} {{ controllable {{ }} \
+                           states {{ state A0 initial; state A1; }} transitions {{ {a_edges} }} }} \
+                         automaton {} {{ controllable {{ }} \
+                           states {{ state B0 initial; state B1; }} transitions {{ {b_edges} }} }} \
+                         automaton {} {{ controllable {{ }} \
+                           states {{ state C0 initial; }} transitions {{ {c_edges} }} }} \
+                         }} composition {{ asynchronous P {{ members [{members}]; {opt} }} }} }}",
+                        roles[0], roles[1], roles[2]
+                    )
+                }) {
+                    let outcome = realize(&parse(&src).expect("parses"), &[]);
+                    match (dead, opt.is_empty(), outcome) {
+                        (Some(vector), true, Err(e)) => {
+                            let e = e.to_string();
+                            assert!(
+                                e.contains("[mununu#570]")
+                                    && e.contains(&format!("{vector} of `K")),
+                                "{why}, {what}: {e}"
+                            );
+                            assert!(e.contains("`allow_dead_vectors;`"), "{why}, {what}: {e}");
+                        }
+                        (Some(vector), false, Ok(realized)) => {
+                            let notes: Vec<_> = realized
+                                .notes
+                                .iter()
+                                .filter(|n| n.contains("[mununu#570]"))
+                                .collect();
+                            assert_eq!(notes.len(), 1, "{why}, {what}: {:?}", realized.notes);
+                            assert!(
+                                notes[0].contains(&format!("{vector} of `K")),
+                                "{}",
+                                notes[0]
+                            );
+                        }
+                        (None, _, Ok(realized)) => assert!(
+                            realized.notes.iter().all(|n| !n.contains("[mununu#570]")),
+                            "{why}, {what}: {:?}",
+                            realized.notes
+                        ),
+                        (want, _, got) => panic!(
+                            "{why}, {what}, `{opt}`: dead vector expected {want:?}, got {:?}",
+                            got.map(|r| r.notes).map_err(|e| e.to_string())
+                        ),
+                    }
+                }
             }
         }
     }
