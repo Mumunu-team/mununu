@@ -1000,7 +1000,12 @@ fn btor2_verify_handler_impl(request: Btor2VerifyRequest) -> ApiResult<Json<Btor
             trace_by: o.trace_by.map(str::to_string),
             trace_shortest: o.trace_shortest,
             trace_not_shortest_reason: o.trace_not_shortest_reason,
-            trace_unavailable_reason: o.trace_unavailable_reason,
+            // mununu#1259 — a miss at the depth bound closes with the request's own field.
+            trace_unavailable_reason: crate::adapter::btor2::witness::close_bound_miss(
+                o.trace_unavailable_reason,
+                o.trace_unavailable_at_bound,
+                Some("the request's `witness_max_k`"),
+            ),
             trace_replay_failed: o.trace_replay_failed.iter().map(Into::into).collect(),
         }));
     }
@@ -1073,7 +1078,12 @@ fn btor2_verify_handler_impl(request: Btor2VerifyRequest) -> ApiResult<Json<Btor
     let trace_by = witness.as_ref().and_then(|w| w.by.map(str::to_string));
     let trace_shortest = witness.as_ref().and_then(|w| w.shortest);
     let trace_unavailable_within_k = witness.as_ref().and_then(|w| w.unavailable_within_k);
-    let trace_unavailable_reason = witness.and_then(|w| w.unavailable_reason);
+    // mununu#1259 — a miss at the depth bound closes with the request's own field.
+    let trace_unavailable_reason = crate::adapter::btor2::witness::close_bound_miss(
+        witness.and_then(|w| w.unavailable_reason),
+        trace_unavailable_within_k.is_some(),
+        Some("the request's `witness_max_k`"),
+    );
     // mununu#1143 — listed with or without `witness`: the owned IC3 replays inside the engine.
     let trace_replay_failed = crate::api::models::TraceReplayFailureView::list(&outcome);
     Ok(Json(Btor2VerifyResponse {

@@ -54,6 +54,9 @@ pub struct FaultReachOutcome {
     /// mununu#1045 — on `violated` without a witness: why (each member's miss, the bound, the
     /// budget). `None` otherwise.
     pub trace_unavailable_reason: Option<String>,
+    /// mununu#1259 — the path search ended at its depth bound (`witness_max_k`): the surface
+    /// that set the depth closes `trace_unavailable_reason` with its own setting.
+    pub trace_unavailable_at_bound: bool,
     /// mununu#1175 — the members whose path to the target the concrete simulator did not
     /// confirm (the reach portfolio's `trace_replay_failed`); the verdict is unchanged. Empty
     /// when every path found was confirmed.
@@ -70,6 +73,7 @@ struct AttackPath {
     shortest: Option<bool>,
     not_shortest_reason: Option<String>,
     unavailable_reason: Option<String>,
+    unavailable_at_bound: bool,
 }
 
 /// Decide whether an attacker with the posture `spec` reaches `target` (a boolean atom such as
@@ -134,7 +138,10 @@ pub fn verify_fault_reach(
                         decided_by.extend(miss.contradicted_by.iter().copied());
                         attack.unavailable_reason = Some(miss.to_string());
                     }
-                    Err(miss) => attack.unavailable_reason = Some(miss.to_string()),
+                    Err(miss) => {
+                        attack.unavailable_at_bound = miss.stage == "bound";
+                        attack.unavailable_reason = Some(miss.to_string());
+                    }
                 }
             }
             Ok(FaultReachOutcome {
@@ -148,6 +155,7 @@ pub fn verify_fault_reach(
                 trace_shortest: attack.shortest,
                 trace_not_shortest_reason: attack.not_shortest_reason,
                 trace_unavailable_reason: attack.unavailable_reason,
+                trace_unavailable_at_bound: attack.unavailable_at_bound,
                 trace_replay_failed: outcome.unconfirmed(),
             })
         }
@@ -200,7 +208,10 @@ pub fn verify_fault_reach(
                             // What the member established: this branch does not re-derive.
                             attack.shortest = w.shortest;
                         }
-                        None => attack.unavailable_reason = w.unavailable_reason,
+                        None => {
+                            attack.unavailable_at_bound = w.unavailable_within_k.is_some();
+                            attack.unavailable_reason = w.unavailable_reason;
+                        }
                     }
                 }
             }
@@ -215,6 +226,7 @@ pub fn verify_fault_reach(
                 trace_shortest: attack.shortest,
                 trace_not_shortest_reason: None,
                 trace_unavailable_reason: attack.unavailable_reason,
+                trace_unavailable_at_bound: attack.unavailable_at_bound,
                 trace_replay_failed: outcome.unconfirmed(),
             })
         }

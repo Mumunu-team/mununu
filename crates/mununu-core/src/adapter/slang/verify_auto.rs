@@ -2075,29 +2075,16 @@ fn safety_path_under_slice(
     reset_pinned: bool,
     slice_ms: Option<u64>,
 ) -> Result<crate::adapter::reach_rescue::SafetyPath, crate::adapter::reach_rescue::WitnessMiss> {
-    use crate::adapter::run_budget::{Budget, SetBy, cancelled, current, enter};
+    use crate::adapter::run_budget::{Budget, SetBy, current, enter};
     let slice = Budget::child(&current(), slice_ms, SetBy::RescueSliceEnv);
     let _guard = enter(&slice);
-    let found = crate::adapter::reach_rescue::safety_witness_by(
+    crate::adapter::reach_rescue::safety_witness_by(
         design_btor2,
         formula,
         reset_pinned,
         SAFETY_WITNESS_MAX_K,
-    );
-    match found {
-        Err(mut miss) if miss.stage == "search" && slice.expired() => {
-            let close = if cancelled() {
-                "the run was cancelled".to_string()
-            } else {
-                slice.set_by().remedy()
-            };
-            if !miss.reason.ends_with(&close) {
-                miss.reason = format!("{}; {close}", miss.reason);
-            }
-            Err(miss)
-        }
-        found => found,
-    }
+    )
+    .map_err(|miss| miss.closed_at(&slice))
 }
 
 /// mununu#710 — the path of every violated safety row that shipped without one, whichever
@@ -2635,6 +2622,32 @@ fn attach_repair_candidates(
     index: &crate::adapter::slang::extract::Declarations,
     reset_pinned: bool,
 ) {
+    attach_repair_candidates_within(
+        report,
+        model_btor2,
+        index,
+        reset_pinned,
+        crate::adapter::run_budget::rescue_slice_ms(),
+    );
+}
+
+/// [`attach_repair_candidates`] with the slice each row's queries run under (mununu#1260). A
+/// row has up to 64 registers to query, each query unrolled to the path's length, and its
+/// verdict is fixed: under the run's budget alone the first row on a long path could take what
+/// was left of the run, and every later row had its queries stopped at once. Each row now has
+/// a child of the rescue slice (`slice_ms`; `None` when the user disabled the slice, and then
+/// the run's budget alone bounds it). A row stopped there is `partial`, and its reason closes
+/// with the setting of the limit that bound it.
+///
+/// engine: native BMC (owned, z3 QF_BV, one query per candidate register and frame, unrolled
+/// to the path's length); role: display — the registers a repair would touch, no verdict.
+fn attach_repair_candidates_within(
+    report: &mut AutoVerifyReport,
+    model_btor2: &str,
+    index: &crate::adapter::slang::extract::Declarations,
+    reset_pinned: bool,
+    slice_ms: Option<u64>,
+) {
     use crate::trace::{RepairCandidate, RepairStatus, is_monitor_cell};
     let status = |status: &str, reason: Option<String>| RepairStatus {
         status: status.to_string(),
@@ -2736,7 +2749,9 @@ fn attach_repair_candidates(
             repairs.push((p.name.clone(), rep));
             continue;
         }
-        let loc = crate::adapter::btor2::repair::localize(&file, &c.inputs, &candidates);
+        let (loc, stop) = under_slice_naming_its_stop(slice_ms, || {
+            crate::adapter::btor2::repair::localize(&file, &c.inputs, &candidates)
+        });
         for f in &loc.found {
             let shown = aliases
                 .get(&f.register)
@@ -2782,14 +2797,18 @@ fn attach_repair_candidates(
             status(
                 "partial",
                 Some(format!(
-                    "{} of {} queries could not run: {}",
+                    "{} of {} queries could not run: {}{}",
                     loc.errors.len(),
                     loc.queried,
                     loc.errors
                         .iter()
                         .map(|(r, e)| format!("{r}: {e}"))
                         .collect::<Vec<_>>()
-                        .join("; ")
+                        .join("; "),
+                    // The row's own limit ended them: the setting that moves it, once.
+                    stop.as_deref()
+                        .map(|s| format!("; {s}"))
+                        .unwrap_or_default()
                 )),
             )
         } else if rep.candidates.is_empty() {
@@ -6533,8 +6552,26 @@ fn check_antecedent_vacuity(
     reset_pinned: bool,
     rows: &[(String, String)],
 ) {
+    check_antecedent_vacuity_within(
+        report,
+        model_btor2,
+        reset_pinned,
+        rows,
+        crate::adapter::run_budget::rescue_slice_ms(),
+    );
+}
+
+/// [`check_antecedent_vacuity`] with the slice each row's question runs under. A question that
+/// stops at the slice leaves the row's HOLDS as it is and an `antecedent-check-inconclusive`
+/// note that closes with the setting of the limit that bound it (mununu#1264).
+fn check_antecedent_vacuity_within(
+    report: &mut AutoVerifyReport,
+    model_btor2: &str,
+    reset_pinned: bool,
+    rows: &[(String, String)],
+    slice_ms: Option<u64>,
+) {
     use crate::adapter::reach_rescue::{RescueVerdict, reach_portfolio_rescue_diagnosed};
-    let slice_ms = crate::adapter::run_budget::rescue_slice_ms();
     let mut notes = Vec::new();
     for (name, atom) in rows {
         let Some(idx) = report
@@ -6558,8 +6595,7 @@ fn check_antecedent_vacuity(
         let Ok(f) = crate::mu_calculus::parser::parse(&dual) else {
             continue;
         };
-        let mut expired = false;
-        let rescued = under_rescue_slice(slice_ms, &mut expired, || {
+        let (rescued, stop) = under_slice_naming_its_stop(slice_ms, || {
             reach_portfolio_rescue_diagnosed(model_btor2, &f, reset_pinned)
         });
         match rescued {
@@ -6607,10 +6643,16 @@ fn check_antecedent_vacuity(
                          is reachable ({}).",
                         other.describe(),
                     ),
-                    detail: "The reach portfolio neither proved the flag never rises nor found a path \
-                             raising it within the rescue slice; the row's HOLDS is neither shown \
-                             vacuous nor non-vacuous."
-                        .into(),
+                    detail: format!(
+                        "The reach portfolio neither proved the flag never rises nor found a path \
+                         raising it; the row's HOLDS is neither shown vacuous nor non-vacuous. {}.",
+                        match &stop {
+                            Some(stop) => format!("The question stopped at its time limit: {stop}"),
+                            None => "It ended undecided before its time limit, so more time \
+                                     alone is not expected to decide it"
+                                .to_string(),
+                        }
+                    ),
                     items: vec![atom.clone()],
                     property: Some(name.clone()),
                 });
@@ -8908,6 +8950,7 @@ pub(crate) fn escalate_bottom_with_slice(
                         prop.decided_by = Some(TRAP_CERTIFICATE_DECIDED_BY.to_string());
                         prop.counterexample = cert.witness.clone().map(safety_counterexample);
                         notes.push(trap_certificate_note(&prop.name, &good, cert));
+                        notes.extend(trap_path_notes(&prop.name, cert));
                         handled = true;
                     } else if !trap.withheld_by.is_empty() {
                         notes.push(trap_certificate_withheld_note(&prop.name, &good, &trap));
@@ -9781,6 +9824,31 @@ fn attribute_portfolio_contradiction(
     });
 }
 
+/// mununu#1260, mununu#1264 — `step` under a child of this thread's budget bounded by the rescue
+/// slice, with what a report says when the step ended at that limit: the closing clause of the
+/// setting that bound it ([`crate::adapter::run_budget::SetBy::remedy`] of the child, so a
+/// shorter outer deadline names its own setter), or that the run was cancelled. `None` when the
+/// limit was not reached.
+fn under_slice_naming_its_stop<T>(
+    slice_ms: Option<u64>,
+    step: impl FnOnce() -> T,
+) -> (T, Option<String>) {
+    use crate::adapter::run_budget::{Budget, SetBy, cancelled, current, enter};
+    let slice = Budget::child(&current(), slice_ms, SetBy::RescueSliceEnv);
+    let out = {
+        let _guard = enter(&slice);
+        step()
+    };
+    let stop = slice.expired().then(|| {
+        if cancelled() {
+            "the run was cancelled".to_string()
+        } else {
+            slice.set_by().remedy()
+        }
+    });
+    (out, stop)
+}
+
 fn under_rescue_slice<T>(
     slice_ms: Option<u64>,
     slice_expired: &mut bool,
@@ -9795,6 +9863,34 @@ fn under_rescue_slice<T>(
     let out = step();
     *slice_expired |= slice.expired();
     out
+}
+
+/// mununu#1261 — what a trap row says about its path, as a safety row does: a
+/// `witness-unavailable` note when the certificate ships none (the stage and the reason of the
+/// path search; the certificate's check budget is mununu's own and the reason says so), a
+/// `witness-not-shortest` note when the path is a member's and not established the first one.
+/// Nothing for a first path. Both reached only the log. Pure: the seam `sv verify-auto` reads.
+fn trap_path_notes(
+    name: &str,
+    cert: &crate::adapter::trap_certificate::TrapCertificate,
+) -> Vec<VerificationNote> {
+    let mut notes = Vec::new();
+    if let Some(miss) = &cert.witness_miss {
+        notes.push(witness_miss_note(
+            name,
+            Some(TRAP_CERTIFICATE_DECIDED_BY),
+            miss,
+        ));
+    }
+    if let (Some(path), Some((by, why))) = (&cert.witness, &cert.witness_not_shortest) {
+        notes.push(witness_not_shortest_note(
+            name,
+            by,
+            path.states.len().saturating_sub(1),
+            why,
+        ));
+    }
+    notes
 }
 
 /// `decided_by` of an `AG EF` row refuted by a trap certificate.
@@ -10901,6 +10997,8 @@ mod tests {
             reach_engines: vec!["ic3"],
             reach_unconfirmed,
             witness: None,
+            witness_miss: None,
+            witness_not_shortest: None,
         };
         let line = "ic3: the path it found was not confirmed on the concrete simulator (a \
                     130-bit cell); no other member found a path, so this result rests on it alone";
@@ -16020,6 +16118,202 @@ module uart_tx(); endmodule"#;
         assert!(path.trace.states.len() >= 3, "{:?}", path.trace);
     }
 
+    /// mununu#1261 — the miss of a path search closes with whose limit ended it, for every
+    /// setter of that limit (mununu's own check budget of the trap certificate among them: it
+    /// says no setting moves it); a cancelled run names none; a miss at another stage, and a
+    /// search that ended before its limit, are left as they are.
+    #[test]
+    fn x1261_a_search_miss_closes_with_the_setter_of_the_limit_that_ended_it() {
+        use crate::adapter::reach_rescue::WitnessMiss;
+        use crate::adapter::run_budget::{Budget, SetBy};
+        let miss = |stage: &'static str| WitnessMiss {
+            stage,
+            reason: "every path finder stopped".to_string(),
+            contradicted_by: Vec::new(),
+        };
+        for set_by in SetBy::ALL {
+            let spent = Budget::child(&Budget::unbounded(), Some(0), set_by);
+            let closed = miss("search").closed_at(&spent);
+            assert!(
+                closed.reason.ends_with(&set_by.remedy()),
+                "{set_by:?}: {closed}"
+            );
+            // Closing twice says it once.
+            let again = closed.clone().closed_at(&spent);
+            assert_eq!(again, closed, "{set_by:?}");
+            for stage in ["bound", "shape", "monitor", "parse"] {
+                assert_eq!(
+                    miss(stage).closed_at(&spent),
+                    miss(stage),
+                    "{set_by:?} {stage}"
+                );
+            }
+            let open = Budget::child(&Budget::unbounded(), Some(600_000), set_by);
+            assert_eq!(
+                miss("search").closed_at(&open),
+                miss("search"),
+                "{set_by:?}"
+            );
+        }
+    }
+
+    /// mununu#1261 — the path of a trap row: a certificate with no path says why in a
+    /// `witness-unavailable` note that names the trap certificate as the decider; one whose
+    /// path is a member's and not the first says so in `witness-not-shortest`; a first path
+    /// says nothing. Before, a log line each.
+    #[test]
+    fn x1261_a_trap_row_says_why_it_has_no_path_or_that_it_is_not_the_first() {
+        use crate::adapter::btor2::native_bmc::BmcTrace;
+        use crate::adapter::btor2::predicate_expr::CmpOp;
+        use crate::adapter::reach_rescue::WitnessMiss;
+        use crate::adapter::trap_certificate::{TrapCertificate, TrapSource};
+        let _ = CmpOp::Eq;
+        let cert = |witness: Option<BmcTrace>,
+                    witness_miss: Option<WitnessMiss>,
+                    witness_not_shortest: Option<(&'static str, String)>| {
+            TrapCertificate {
+                signal: "st".to_string(),
+                value: 3,
+                source: TrapSource::Domain,
+                closure_engines: vec!["native"],
+                reach_engines: vec!["ic3"],
+                reach_unconfirmed: Vec::new(),
+                witness,
+                witness_miss,
+                witness_not_shortest,
+            }
+        };
+        let path = BmcTrace {
+            states: vec![Vec::new(); 5],
+            inputs: vec![Vec::new(); 5],
+        };
+        // Every stage the path search can miss at.
+        for stage in ["search", "bound", "shape", "monitor"] {
+            let miss = WitnessMiss {
+                stage,
+                reason: format!("the {stage} reason"),
+                contradicted_by: Vec::new(),
+            };
+            let notes = trap_path_notes("p", &cert(None, Some(miss), None));
+            assert_eq!(notes.len(), 1, "{stage}");
+            assert_eq!(notes[0].kind, "witness-unavailable", "{stage}");
+            assert_eq!(notes[0].items, vec![stage.to_string()]);
+            assert_eq!(notes[0].property.as_deref(), Some("p"));
+            assert!(
+                notes[0].detail.contains(TRAP_CERTIFICATE_DECIDED_BY),
+                "{stage}"
+            );
+            assert!(
+                notes[0].detail.contains(&format!("the {stage} reason")),
+                "{stage}"
+            );
+        }
+        let notes = trap_path_notes(
+            "p",
+            &cert(
+                Some(path.clone()),
+                None,
+                Some(("ric3", "why not".to_string())),
+            ),
+        );
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, "witness-not-shortest");
+        assert_eq!(notes[0].items, vec!["ric3".to_string()]);
+        assert!(notes[0].summary.contains("4 cycles") && notes[0].summary.contains("why not"));
+        assert!(trap_path_notes("p", &cert(Some(path), None, None)).is_empty());
+    }
+
+    /// mununu#1259 — a path search that ended at its depth bound. On `sv verify-auto` the
+    /// depth is a constant of mununu's, so the note says no setting moves it and names no flag
+    /// (it named `--witness-max-k`, which this verb does not take); the verbs that set the
+    /// depth close with their own setting; a miss at another stage gains nothing.
+    #[test]
+    fn x1259_a_miss_at_the_depth_bound_names_the_setting_of_its_surface_or_says_there_is_none() {
+        use crate::adapter::btor2::witness::{bound_miss_close, close_bound_miss};
+        use crate::adapter::reach_rescue::WitnessMiss;
+        let miss = |stage: &'static str| WitnessMiss {
+            stage,
+            reason: "native BMC found no path to `bad` within 60 cycles".to_string(),
+            contradicted_by: Vec::new(),
+        };
+        let own = bound_miss_close(None);
+        let note = witness_miss_note("p", Some("exact-symbolic"), &miss("bound"));
+        for text in [&note.summary, &note.detail] {
+            assert!(text.contains(&own), "{text}");
+            assert!(
+                !text.contains("--"),
+                "no flag on a verb without one: {text}"
+            );
+        }
+        for stage in ["search", "shape", "monitor", "parse", "budget", "no-path"] {
+            let note = witness_miss_note("p", None, &miss(stage));
+            assert!(!note.detail.contains(&own), "{stage}: {}", note.detail);
+        }
+        // The surfaces that set the depth.
+        for setting in ["`--witness-max-k`", "the request's `witness_max_k`"] {
+            let closed = close_bound_miss(Some("deeper".to_string()), true, Some(setting));
+            assert_eq!(
+                closed,
+                Some(format!("deeper; raise {setting} to search deeper"))
+            );
+        }
+        assert_eq!(
+            close_bound_miss(Some("spent".to_string()), false, Some("`--witness-max-k`")),
+            Some("spent".to_string())
+        );
+        assert_eq!(close_bound_miss(None, true, None), None);
+    }
+
+    /// mununu#1260 — `--localize` under a slice per row. With no time, each row's queries stop
+    /// at its own slice: the row is `partial` and its reason closes with the slice's setting,
+    /// once; the row after it is worked on under a slice of its own and says the same. With
+    /// time, both rows finish. Before, the pass ran under the run's budget alone.
+    #[test]
+    fn x1260_each_localised_row_runs_under_its_own_slice_and_a_stop_names_the_setting() {
+        use crate::adapter::run_budget::SetBy;
+        let no_index: crate::adapter::slang::extract::Declarations =
+            Err("this test has no source index".to_string());
+        let localised = |slice_ms: Option<u64>| {
+            let mut report = AutoVerifyReport::default();
+            report.properties.push(violated_weak_until_row("first"));
+            report.properties.push(violated_weak_until_row("second"));
+            attach_safety_witnesses(&mut report, TWO_BIT_PULSES, false);
+            assert!(report.properties.iter().all(|p| p.counterexample.is_some()));
+            attach_repair_candidates_within(
+                &mut report,
+                TWO_BIT_PULSES,
+                &no_index,
+                false,
+                slice_ms,
+            );
+            report
+        };
+        let stopped = localised(Some(0));
+        let remedy = SetBy::RescueSliceEnv.remedy();
+        for row in ["first", "second"] {
+            let status = stopped
+                .repair(row)
+                .and_then(|r| r.status.clone())
+                .unwrap_or_else(|| panic!("`{row}` has a status"));
+            assert_eq!(status.status, "partial", "{row}: {status:?}");
+            let reason = status.reason.unwrap_or_default();
+            assert!(reason.ends_with(&remedy), "{row}: {reason}");
+            assert_eq!(reason.matches(&remedy).count(), 1, "{row}: {reason}");
+        }
+        let finished = localised(Some(60_000));
+        for row in ["first", "second"] {
+            let status = finished.repair(row).and_then(|r| r.status.clone()).unwrap();
+            assert!(
+                matches!(status.status.as_str(), "done" | "none"),
+                "{row}: {status:?}"
+            );
+            assert!(
+                !status.reason.unwrap_or_default().contains(&remedy),
+                "{row}: a row that finished names no limit"
+            );
+        }
+    }
+
     /// The note for a path that is a counterexample and not established the first one: its own
     /// kind (a reader of `witness-unavailable` must not take it for a missing path), the row,
     /// the member whose path it is, and the reason as given.
@@ -17261,7 +17555,7 @@ module uart_tx(); endmodule"#;
         );
         assert!(model_x.contains("mununu_fault_en_0"), "{model_x}");
         // the vacuity post-pass: a HOLDS row on each model
-        let row = |model: &str| {
+        let row_within = |model: &str, slice: Option<u64>| {
             AutoVerifyReport {
                 routing_misses: Vec::new(),
                 assumptions: Default::default(),
@@ -17288,10 +17582,44 @@ module uart_tx(); endmodule"#;
                 lift_ms: None,
             }
             .pipe(|mut r| {
-                check_antecedent_vacuity(&mut r, model, false, &applied0.sec_cm_rows);
+                match slice {
+                    None => check_antecedent_vacuity(&mut r, model, false, &applied0.sec_cm_rows),
+                    Some(ms) => check_antecedent_vacuity_within(
+                        &mut r,
+                        model,
+                        false,
+                        &applied0.sec_cm_rows,
+                        Some(ms),
+                    ),
+                }
                 r
             })
         };
+        let row = |model: &str| row_within(model, None);
+        // mununu#1264 — the question stopped at its slice: the row's HOLDS stands, nothing is
+        // called vacuous, and the one note says the question stopped and closes with the
+        // setting of the limit (it said "within the rescue slice" and named no variable).
+        let stopped = row_within(&model1, Some(0));
+        assert!(matches!(
+            stopped.properties[0].outcome,
+            VerifyOutcome::Holds
+        ));
+        assert_eq!(stopped.properties[0].vacuity, None);
+        let about: Vec<_> = stopped
+            .notes
+            .iter()
+            .filter(|n| n.kind.starts_with("antecedent-"))
+            .collect();
+        assert_eq!(about.len(), 1, "{:?}", stopped.notes);
+        assert_eq!(about[0].kind, "antecedent-check-inconclusive");
+        assert!(
+            about[0].detail.contains(&format!(
+                "stopped at its time limit: {}",
+                crate::adapter::run_budget::SetBy::RescueSliceEnv.remedy()
+            )),
+            "{}",
+            about[0].detail
+        );
         let before = row(&model0);
         assert_eq!(
             before.properties[0].vacuity.as_ref().map(|v| v.kind),
