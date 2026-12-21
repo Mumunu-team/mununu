@@ -1,6 +1,6 @@
 # Consumer briefing: the remaining work after a verdict has its own limit, and its stops are in the report (2026-12)
 
-> Source of truth: [`trap_path_notes`](../../crates/mununu-core/src/adapter/slang/verify_auto.rs#L9873) + [`bound_miss_close`](../../crates/mununu-core/src/adapter/btor2/witness.rs#L1163) — surface: CLI+API — the notes and `trace.localization` of `sv verify-auto`, and `trace_unavailable_reason` of `btor2 verify`
+> Source of truth: [`trap_path_notes`](../../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`bound_miss_close`](../../crates/mununu-core/src/adapter/btor2/witness.rs) — surface: CLI+API — the notes and `trace.localization` of `sv verify-auto`, and `trace_unavailable_reason` of `btor2 verify`
 
 **Audience:** anyone who reads the notes of `sv verify-auto`, uses `--localize` or a fault posture, or reads `trace_unavailable_reason` of `btor2 verify`.
 
@@ -36,7 +36,7 @@ A program that matched the old texts: the text of `trace_unavailable_reason` at 
 - **Fixes:** #1259, #1260, #1261, #1264, all found by reading while fixing #1257. None was measured on a design before the fix.
 - **Class:** `post-verdict-work-budget` in [`docs/defect-classes.md`](../defect-classes.md); its table has no open row left.
 - **Tests:** `x1261_a_search_miss_closes_with_the_setter_of_the_limit_that_ended_it`, `x1261_a_trap_row_says_why_it_has_no_path_or_that_it_is_not_the_first`, `x1259_a_miss_at_the_depth_bound_names_the_setting_of_its_surface_or_says_there_is_none`, `x1260_each_localised_row_runs_under_its_own_slice_and_a_stop_names_the_setting`, the stopped case of `the_sec_cm_posture_selects_the_compared_cells_and_the_vacuity_check_reads_both_models`; `policy::post_verdict_work_is_bounded_1257` has no open row.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 141 passed, 0 failed, 0 CRASHED — head 3d543ff3 (the code; this line was added after it)
 
 ## Not covered here
 
