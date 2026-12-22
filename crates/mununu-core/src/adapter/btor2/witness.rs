@@ -1144,7 +1144,7 @@ fn search_witness_with(
         Ok((BmcOutcome::NoCexWithin { k }, _)) => {
             notes.push(format!(
                 "native BMC found no path to `bad` within {k} cycles; the counterexample the \
-                 verdict rests on is deeper (raise --witness-max-k)"
+                 verdict rests on is deeper"
             ));
             none(notes.join("; "), Some(k), contradicted)
         }
@@ -1152,6 +1152,33 @@ fn search_witness_with(
             notes.push(format!("native BMC stopped: {e}"));
             none(notes.join("; "), None, contradicted)
         }
+    }
+}
+
+/// mununu#1259 — the closing clause of a path search that ended at its depth bound
+/// ([`ShippedWitness::unavailable_within_k`], a [`crate::adapter::reach_rescue::WitnessMiss`] at
+/// stage `bound`). The search states the fact; the surface that set the depth names its own
+/// setting here (`setting`: the CLI's flag, the request's field), and a caller whose depth is a
+/// constant of mununu's says that no setting moves it. No trailing period.
+pub fn bound_miss_close(setting: Option<&str>) -> String {
+    match setting {
+        Some(setting) => format!("raise {setting} to search deeper"),
+        None => "the depth of this search is mununu's own and no setting changes it (a mununu \
+                 limitation: nothing to change in the design)"
+            .to_string(),
+    }
+}
+
+/// [`bound_miss_close`] appended to the reason of a miss at the depth bound; any other reason
+/// is returned as it is.
+pub fn close_bound_miss(
+    reason: Option<String>,
+    at_bound: bool,
+    setting: Option<&str>,
+) -> Option<String> {
+    match reason {
+        Some(reason) if at_bound => Some(format!("{reason}; {}", bound_miss_close(setting))),
+        other => other,
     }
 }
 

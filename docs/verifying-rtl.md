@@ -940,7 +940,9 @@ that write the register. This is SAT-based design debugging (Smith, Veneris et a
 Jose & Majumdar, 2011) at register granularity, bounded to the trace. **engine:** native BMC
 (in-process Z3, QF_BV), depth = the trace's last frame — where the monitor's `bad` fired; a frame
 beyond it would have free inputs, and a violation they cause is not this one — one query per
-register in the property's cone and per override budget, which is why it is opt-in.
+register in the property's cone and per override budget, which is why it is opt-in. Each row's
+queries run under a limit of their own, `MUNUNU_RESCUE_SLICE_MS` (60 s by default; `0` leaves the
+run's budget alone to bound them): a row stopped there is `partial`, and its reason names the setting.
 
 **Candidates, never causes.** A register upstream of the property can repair by steering the design
 elsewhere: on the fixture above, forcing the stall counter to its limit at reset trips the fault arm
@@ -1661,7 +1663,8 @@ posture note.
 whether its flag can rise at all: `EF (X && !X__past)` on the reach portfolio under the rescue slice.
 Proved unreachable ⇒ the row carries `vacuity.kind = "antecedent-unreachable"` and a `vacuous-guarantee`
 note; reachable ⇒ an Info `antecedent-reachable` note naming the deciding engines; inconclusive ⇒
-nothing. `--fault-model sec-cm:0` is the instrument on the un-faulted model: on OpenTitan's lifts the
+an Info `antecedent-check-inconclusive` note that says whether the question stopped at its time
+limit (and then names the setting, `MUNUNU_RESCUE_SLICE_MS` by default) or ended undecided before it. `--fault-model sec-cm:0` is the instrument on the un-faulted model: on OpenTitan's lifts the
 FSM fault flags are synthesis constants (`prim_sparse_fsm_flop.unused_err_o`, see the `edn` README), so
 those rows read vacuous there and non-vacuous only once the posture mints a corruption they detect
 through the `default:` arm. Measured on `edn` (2026-10-23, `e2e_opentitan_ip_edn_sec_cm_posture`): under `sec-cm:0` all 15 rows

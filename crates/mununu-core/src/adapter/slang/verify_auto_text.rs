@@ -181,14 +181,25 @@ pub(super) fn witness_miss_note(
     decided_by: Option<&str>,
     miss: &crate::adapter::reach_rescue::WitnessMiss,
 ) -> VerificationNote {
+    // mununu#1259 — on this verb the depth of the search is a constant of mununu's, so a miss
+    // at the bound says no setting moves it (the search's own text named a flag of another
+    // verb).
+    let at_bound = if miss.stage == "bound" {
+        format!(
+            "; {}",
+            crate::adapter::btor2::witness::bound_miss_close(None)
+        )
+    } else {
+        String::new()
+    };
     VerificationNote {
         kind: "witness-unavailable".to_string(),
         level: NoteLevel::Info,
-        summary: format!("{name}: no counterexample path shipped — {miss}"),
+        summary: format!("{name}: no counterexample path shipped — {miss}{at_bound}"),
         detail: format!(
-            "the verdict stands (decided by {}); the path finders declined at stage `{}`: {}. A \
-             VIOLATED without a path is still a VIOLATED; the path is the explanation, not the \
-             evidence.",
+            "the verdict stands (decided by {}); the path finders declined at stage `{}`: \
+             {}{at_bound}. A VIOLATED without a path is still a VIOLATED; the path is the \
+             explanation, not the evidence.",
             decided_by.unwrap_or("unknown"),
             miss.stage,
             miss.reason
