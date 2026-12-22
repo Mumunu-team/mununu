@@ -2277,10 +2277,19 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
         return;
     }
     let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
+    // A register behind a reset the run did not declare has no value alias (mununu#1346), and
+    // is still that register: the name the register-facing verbs list it under.
+    let listed = crate::adapter::btor2::parser::canonical_register_names(&file);
     // The registers by the names the design gives them (an unnamed state by its node id).
     let named = |nids: &mut dyn Iterator<Item = crate::adapter::btor2::ast::Nid>| -> Vec<String> {
         let mut names: Vec<String> = nids
-            .map(|n| symbols.get(&n).cloned().unwrap_or_else(|| format!("n{n}")))
+            .map(|n| {
+                symbols
+                    .get(&n)
+                    .or_else(|| listed.get(&n))
+                    .cloned()
+                    .unwrap_or_else(|| format!("n{n}"))
+            })
             .collect();
         names.sort();
         names.dedup();
@@ -19954,6 +19963,110 @@ module uart_tx(); endmodule"#;
         );
         assert!(matches!(a_stays, VerifyOutcome::Holds), "{a_stays:?}");
         assert!(matches!(a_step, VerifyOutcome::Holds), "{a_step:?}");
+    }
+
+    /// mununu#1346 — two asynchronous resets, one declared. `b` is cleared by `clr_n`, which the
+    /// run does not declare, so `clr_n` is a free input and `b` is 0 in every cycle it is low.
+    /// `a_three` (`… && !clr_n |-> b == 3`) is false of the design and `a_zero` (the same
+    /// antecedent, `b == 0`) is true of it. On the parent `b` was read as the bare register
+    /// because another reset was declared: the explicit engine returned HOLDS for `a_three` and
+    /// VIOLATED for `a_zero`, and the exact engine's VIOLATED for `a_three` was withheld as an
+    /// engine contradiction by its own path search. Every engine now agrees; with both resets
+    /// declared the antecedent is unreachable and both rows hold.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1346_a_register_behind_an_undeclared_reset_is_read_through_its_mux() {
+        const DESIGN: &str = "module two_resets (input logic clk, input logic rst_n,
+                              input logic clr_n, output logic armed, output logic [3:0] b);
+                                always_ff @(posedge clk or negedge rst_n)
+                                  if (!rst_n) armed <= 1'b0;
+                                  else        armed <= 1'b1;
+                                always_ff @(posedge clk or negedge clr_n)
+                                  if (!clr_n) b <= 4'd0;
+                                  else        b <= 4'd3;
+                                a_three: assert property (@(posedge clk)
+                                  (armed && $past(clr_n) && !clr_n) |-> b == 4'd3);
+                                a_zero: assert property (@(posedge clk)
+                                  (armed && $past(clr_n) && !clr_n) |-> b == 4'd0);
+                              endmodule
+";
+        let sources = vec![("two_resets.sv".to_string(), DESIGN.to_string())];
+        let yopts = YosysOptions {
+            top: Some("two_resets".to_string()),
+            ..Default::default()
+        };
+        let run = |exact_symbolic: bool, symbolic_engine: bool, resets: &[(&str, u64)]| {
+            let opts = VerifyAutoOptions {
+                exact_symbolic,
+                symbolic_engine,
+                resets: resets.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+                ..Default::default()
+            };
+            let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
+            let row = |label: &str| {
+                report
+                    .properties
+                    .iter()
+                    .find(|p| p.label.as_deref() == Some(label))
+                    .unwrap_or_else(|| panic!("no `{label}`"))
+                    .clone()
+            };
+            let rows = (row("a_three"), row("a_zero"));
+            eprintln!(
+                "  exact={exact_symbolic} symbolic={symbolic_engine} {resets:?}: {:?} / {:?}",
+                rows.0.outcome, rows.1.outcome
+            );
+            rows
+        };
+        // (exact-symbolic, symbolic): the full-state engine, the symbolic cube, the explicit cube.
+        for (exact, symbolic) in [(true, false), (false, true), (false, false)] {
+            // One reset declared, and none: `clr_n` is free in both.
+            for resets in [&[("rst_n", 1)][..], &[][..]] {
+                let at = format!("exact = {exact}, symbolic = {symbolic}, resets = {resets:?}");
+                let (a_three, a_zero) = run(exact, symbolic, resets);
+                assert!(
+                    !matches!(a_three.outcome, VerifyOutcome::Holds),
+                    "{at}: `b` is 0 while clr_n is low: {:?}",
+                    a_three.outcome
+                );
+                assert!(
+                    !matches!(a_zero.outcome, VerifyOutcome::Violated { .. }),
+                    "{at}: {:?}",
+                    a_zero.outcome
+                );
+                for row in [&a_three, &a_zero] {
+                    assert!(
+                        !matches!(
+                            row.bottom_reason,
+                            Some(BottomReason::EngineContradiction { .. })
+                        ),
+                        "{at}: {:?}",
+                        row.bottom_reason
+                    );
+                }
+                if exact {
+                    assert!(
+                        matches!(a_three.outcome, VerifyOutcome::Violated { .. }),
+                        "{at}: {:?} ({:?})",
+                        a_three.outcome,
+                        a_three.bottom_reason
+                    );
+                    assert!(
+                        matches!(a_zero.outcome, VerifyOutcome::Holds),
+                        "{at}: {:?}",
+                        a_zero.outcome
+                    );
+                }
+            }
+            let (a_three, a_zero) = run(exact, symbolic, &[("rst_n", 1), ("clr_n", 1)]);
+            for row in [&a_three, &a_zero] {
+                assert!(
+                    !matches!(row.outcome, VerifyOutcome::Violated { .. }),
+                    "exact = {exact}, symbolic = {symbolic}, both declared: {:?}",
+                    row.outcome
+                );
+            }
+        }
     }
 
     /// mununu#1339 — the reset is what the user declares. A design with two reset-like inputs:

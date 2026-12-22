@@ -6347,7 +6347,13 @@ mod tests {
     fn p1a_select_guard_discovery_sees_through_resetmux_uext() {
         // (a) DISCOVERY: the index (`16 ite …`, unsymboled) resolves to `u.key` via the
         //     `17 uext 5 16 0 u.key` observable-copy see-through; array is the `$mem` state.
-        let file = crate::adapter::btor2::parser::parse(AGR_SMALL_MEM).expect("parse");
+        //     The reset is held inactive, as a run that declares it leaves the model: behind a
+        //     reset still free the index is a function of that input, not `u.key` (mununu#1346).
+        let (pinned, _) = crate::adapter::btor2::pin::pin_inputs_to_constants(
+            AGR_SMALL_MEM,
+            &[("rst_n".to_string(), 1)],
+        );
+        let file = crate::adapter::btor2::parser::parse(&pinned).expect("parse");
         let atoms = select_guard_atoms(&file);
         assert!(
             atoms.contains(&("u.mem".to_string(), "u.key".to_string(), 3)),

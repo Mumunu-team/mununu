@@ -907,6 +907,32 @@ mod tests {
         mu_parser::parse(s).unwrap_or_else(|e| panic!("parse `{s}`: {e:?}"))
     }
 
+    /// REPRODUCER (mununu#1346) — a register behind an asynchronous reset the run did not
+    /// declare is read through its mux. The model is the one `sv verify-auto --reset rst_n=low`
+    /// ran on a design with two resets (taken with `MUNUNU_SHADOW_BTOR2_DUMP`): `rst_n` is
+    /// pinned, `clr_n` is a free input, and `b = clr_n ? b_q : 0` (node 12). With `clr_n` low
+    /// `b` is 0 whatever `b_q` holds, so `… && !clr_n |-> b == 3` is violated two steps from
+    /// reset and `… |-> b == 0` holds. On the parent the monitor read `b` as `b_q`: the path
+    /// search proved the first one's `bad` unreachable (the exact engine's VIOLATED became an
+    /// engine contradiction, and the explicit engine's HOLDS shipped) and found a path for the
+    /// second.
+    #[test]
+    fn x1346_a_register_behind_an_undeclared_reset_is_read_through_its_mux() {
+        const TWO_RESETS: &str = "1 sort bitvec 1\n2 input 1 clk\n3 input 1 clr_n\n4 one 1 rst_n\n5 const 1 0\n6 state 1\n7 ite 1 4 6 5\n8 output 7 armed\n9 sort bitvec 4\n10 const 9 0000\n11 state 9\n12 ite 9 3 11 10\n13 output 12 b\n14 const 1 1\n15 ite 1 4 14 5\n16 next 1 6 15\n17 const 9 0011\n18 ite 9 3 17 10\n19 next 9 11 18\n20 constd 1 0\n21 init 1 6 20\n22 zero 1\n23 state 1 clr_n__past\n24 next 1 23 3\n25 init 1 23 22\n";
+        let row = |consequent: &str| {
+            parse(&format!(
+                "nu X. (((!((armed && clr_n__past) && (!(clr_n)))) || ({consequent})) && [] X)"
+            ))
+        };
+        let path = safety_witness_by(TWO_RESETS, &row("b == 3"), true, 8)
+            .unwrap_or_else(|miss| panic!("false of the design: {} — {}", miss.stage, miss.reason));
+        assert_eq!(path.trace.states.len(), 2, "reset, then clr_n falls");
+        let miss = safety_witness_by(TWO_RESETS, &row("b == 0"), true, 8)
+            .err()
+            .expect("true of the design: no path");
+        assert_eq!(miss.stage, "unreachable", "{}", miss.reason);
+    }
+
     /// REPRODUCER (mununu#1288) — a counterexample deeper than the bounded search's depth ships as
     /// its carrier found it. The model is the one `sv verify-auto` ran on a 7-bit counter with
     /// an enable input and the assertion `!q_o[6]` (taken with `MUNUNU_SHADOW_BTOR2_DUMP`,
