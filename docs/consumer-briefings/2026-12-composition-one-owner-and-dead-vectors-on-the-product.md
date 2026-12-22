@@ -40,7 +40,7 @@ No verdict of a model that was answered before and is answered now changes.
 - **Class:** `composition-alphabet` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1354_a_label_has_one_owner_in_every_fold_order` (nine class combinations × 36 namings and listings), `x1354_a_nested_composition_brings_the_claims_of_its_members`, `x1351_a_vector_that_never_fires_is_refused_in_every_fold_order` (five reasons × 36 × with and without `allow_dead_vectors;`), and the tightened `x1350_*` tests.
 - **Measured:** the 48 CTXDSL files under `examples/` that hold a composition, realized with 0.5.12 (19f3ffce) and with this branch's working-tree build (box, 2026-12-21). No file is newly refused for a dead vector. One is newly refused for a mixed claim: `examples/industrial/codesign_uart/verification_with_peripheral_spec.ctxdsl`, where `tick` was controllable in the firmware and internal in the peripheral, so the two synchronised and the peripheral could only make progress while the firmware polled, against the example's own soundness note. The peripheral's label is now `periph_tick`; the example's three composition formulas give the same 7 of 7 states as before. Two files fail to realize on both builds for an unrelated reason (a formula naming an unregistered predicate), listed under mununu#1307.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 141 passed, 0 failed, 0 CRASHED — head b3a34bee (`make e2e` in `mununu-sva`, `main` e8fb41d5 merged in).
 
 ## Not covered here
 
