@@ -553,7 +553,7 @@ Import an external format (XState, SystemVerilog, TLSF, AIGER, BTOR2, Promela, C
 | `additional_sources` | `FileContent[]` | No | Extra SV source files to compile alongside the primary input (Yosys path). Each entry: `{name, content}`. |
 | `predicates` | `PredicateSpecRequest[]` | No | Predicate set for the controllability-aware predicate-cube lift. Each entry: `{name, register, value}`. When non-empty (with `controllable_inputs`) and `format` produces BTOR2, the predicate-cube lift runs and a KMTS is returned. Mirrors `--predicate [NAME:]REG == VALUE`. |
 | `controllable` | `string[]` | No | Names of BTOR2 input symbols the controller drives. Mirrors `--controllable`. Enables the controllability-aware lift when combined with `predicates`. |
-| `sv_source_path` | `string \| null` | No | Filesystem path to the original SV source. With a `simulate_reset` sidecar block and a discoverable Verilator, runs a short reset simulation. Mirrors `--sv-source`. |
+| `sv_source_path` | `string \| null` | No | Filesystem path to the original SV source. With a `simulate_reset` sidecar block and a discoverable Verilator, runs a short reset simulation. When the sidecar declares the block and this field is absent, the response's `warnings` say the simulation did not run. The command line has no equivalent: `--sv-source` of `btor2 cegar` does not run the simulation (mununu#1263). |
 | `sidecar_path` | `string \| null` | No | Filesystem path to the sidecar JSON, used to resolve relative `vcd_traces` entries. Mirrors `--sidecar`. |
 
 **PredicateSpecRequest**

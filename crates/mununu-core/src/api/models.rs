@@ -312,8 +312,8 @@ pub struct ContextImportRequest {
 
     /// R-S2b.6 / P3 (§Phase 11 slot-3 close follow-up, 2026-06-12)
     /// — filesystem path to the original SystemVerilog source for
-    /// the BTOR2 input. Mirrors the CLI's `--sv-source <PATH>`
-    /// flag. When set AND the supplied `sidecar` declares a
+    /// the BTOR2 input. The command line has no peer (its
+    /// `--sv-source` was retired, mununu#1263). When set AND the supplied `sidecar` declares a
     /// `simulate_reset` block AND a Verilator binary is
     /// discoverable on the server, the BTOR2 bit-blaster runs a
     /// short concrete reset simulation and feeds post-reset

@@ -899,6 +899,13 @@ pub fn cegar_refine_loop(
     // mununu#1106 — the last lift's initial cubes, for `violation_at_reset`.
     let mut last_initial_cubes = crate::adapter::btor2::kmts_lift::InitialCubes::default();
     let mut warnings: Vec<crate::adapter::AdapterWarning> = Vec::new();
+    if let Some(message) = sidecar_reset_simulation_not_read(adapter_options) {
+        warnings.push(crate::adapter::AdapterWarning {
+            kind: crate::adapter::WarningKind::UnsupportedConstruct,
+            message,
+            location: None,
+        });
+    }
 
     // B.1 increment 3c (2026-06-26) — sidecar compound predicates. Read any
     // `compound_predicates` from the SvAnnotation sidecar, append each as a
@@ -2175,6 +2182,31 @@ fn walk_state_cells_proposing(
         }
     }
     out
+}
+
+/// mununu#1263 — what a predicate-cube refinement run says when its sidecar declares
+/// `simulate_reset`: the block is read by the bit-blaster's value-list seeding only, and
+/// neither cube lift (explicit, symbolic) passes there. Measured 2026-12-22: `btor2 cegar`
+/// with the block, its `--sv-source` flag (since retired) and no Verilator printed nothing,
+/// where the bit-blaster warns that Verilator is missing. `None` with no sidecar, no block, or a sidecar that does not
+/// parse (refused where a user's sidecar is taken, mununu#1267).
+///
+/// SOUNDNESS: a seed only adds values to a register's value list (a finer partition for the
+/// bit-blaster); the cube engines take their partition from the predicates, so nothing a
+/// verdict rests on is dropped. Pinned by
+/// `x1263_a_cube_run_says_that_the_reset_simulation_is_not_read`.
+pub fn sidecar_reset_simulation_not_read(options: &AdapterOptions) -> Option<String> {
+    let json = options.sidecar_json.as_ref()?;
+    let ann = serde_json::from_str::<crate::adapter::systemverilog::annotation::SvAnnotation>(json)
+        .ok()?;
+    ann.simulate_reset.as_ref()?;
+    Some(
+        "the sidecar declares `simulate_reset`, and no reset simulation runs here: the \
+         predicate-cube engines do not seed a register's value list from a simulation (a \
+         mununu limitation: nothing to change in the design or the sidecar). No verdict \
+         depends on the seed."
+            .to_string(),
+    )
 }
 
 /// B.1 increment 3c (2026-06-26) — read `compound_predicates` from the
@@ -4530,6 +4562,65 @@ mod tests {
             "default `true` formula MUST produce no warnings; got: {:?}",
             trace.warnings
         );
+    }
+
+    /// mununu#1263 — a sidecar's `simulate_reset` block on a predicate-cube run: said once
+    /// in the trace's warnings; no block, no sidecar and a sidecar that does not parse say
+    /// nothing here (the last is refused where the user's sidecar is taken).
+    #[test]
+    fn x1263_a_cube_run_says_that_the_reset_simulation_is_not_read() {
+        let with_block = serde_json::json!({
+            "module": "m",
+            "simulate_reset": {
+                "clock_signal": "clk", "reset_signal": "rst", "reset_asserted": 1,
+                "hold_cycles": 1, "observe_registers": ["reg_a"]
+            }
+        })
+        .to_string();
+        let options = |sidecar: Option<&str>| AdapterOptions {
+            sidecar_json: sidecar.map(str::to_string),
+            ..Default::default()
+        };
+        for (sidecar, said) in [
+            (Some(with_block.as_str()), true),
+            (Some(r#"{ "module": "m" }"#), false),
+            (Some("{ simulate_reset"), false),
+            (None, false),
+        ] {
+            assert_eq!(
+                sidecar_reset_simulation_not_read(&options(sidecar)).is_some(),
+                said,
+                "{sidecar:?}"
+            );
+        }
+        let formula = parser::parse("true").expect("formula parses");
+        let initial = vec![PredicateSpec {
+            name: "p".into(),
+            register: "reg_a".into(),
+            value: 0,
+        }];
+        let trace = cegar_refine_loop(
+            &formula,
+            SMALL_BTOR2,
+            initial,
+            &Environment::new(2),
+            &options(Some(&with_block)),
+            &CegarOptions::default(),
+        )
+        .expect("cegar succeeds");
+        let said: Vec<&str> = trace
+            .warnings
+            .iter()
+            .map(|w| w.message.as_str())
+            .filter(|m| m.contains("simulate_reset"))
+            .collect();
+        assert_eq!(said.len(), 1, "{:?}", trace.warnings);
+        assert!(
+            said[0].contains("no reset simulation runs here"),
+            "{}",
+            said[0]
+        );
+        assert!(said[0].contains("a mununu limitation"), "{}", said[0]);
     }
 
     #[test]

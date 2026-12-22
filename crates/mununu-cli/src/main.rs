@@ -1063,20 +1063,6 @@ struct Btor2CegarArgs {
     /// Example: `--controllable ctrl_g0 --controllable ctrl_g1`.
     #[arg(long = "controllable", value_name = "INPUT")]
     controllable_inputs: Vec<String>,
-    /// R-S2b.6 (§Phase 9 §9.1, 2026-06-12) — path to the original
-    /// SystemVerilog source for the BTOR2 input. When set AND
-    /// the sidecar declares a `simulate_reset` block AND a
-    /// Verilator binary is discoverable, the BTOR2 bit-blaster
-    /// runs a short concrete reset simulation through Verilator
-    /// and feeds the post-reset register valuations into the
-    /// EnumValues discriminator lists (§Phase 9 R-S2b strategy).
-    /// Verilator-absent / sidecar-omits-simulate_reset / SV-path-
-    /// missing all fall through silently with an explanatory
-    /// AdapterWarning — the feature is opt-in per sidecar.
-    ///
-    /// Example: `--sv-source designs/uart_tx.sv`.
-    #[arg(long = "sv-source", value_name = "PATH")]
-    sv_source: Option<PathBuf>,
     /// R-S6.6 (§Phase 9 §9.1, 2026-06-12) — path to a sidecar
     /// JSON file (`.mununu.json`). When set, the file's contents
     /// override the synthetic sidecar built from `--init-values`,
@@ -4819,7 +4805,6 @@ fn btor2_cegar(args: Btor2CegarArgs) -> Result<(), String> {
             may_edge_inference: args.may_edge_inference,
             config_values: &args.init_values,
             controllable_inputs: &args.controllable_inputs,
-            sv_source: args.sv_source.as_deref(),
             sidecar: args.sidecar.as_deref(),
             emit_ctxdsl: args.emit_ctxdsl.as_deref(),
             json: args.json,
@@ -4835,23 +4820,10 @@ fn btor2_cegar(args: Btor2CegarArgs) -> Result<(), String> {
 fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
     use mununu_core::adapter::sv_verify::{LiftReader, Lifted};
 
-    // The reset simulation a sidecar may ask for reads the design's primary file from disk.
-    // `--design-dir` names no file, and the simulation would be skipped without a word
-    // (mununu#1263), so the combination is refused with what to pass instead.
-    if args.lift.file.is_none()
-        && let Some(sidecar) = &args.sidecar
-        && sidecar_asks_for_reset_simulation(sidecar)?
-    {
-        return Err(format!(
-            "sv cegar: the sidecar '{}' asks for a reset simulation (`simulate_reset`), which \
-             reads the design's primary file, and --design-dir names none. Give the primary file \
-             as SV_FILE with --search-path <DIR> for the other sources (and --include-dir <DIR> \
-             for include fragments) in place of --design-dir, or take `simulate_reset` out of \
-             the sidecar.",
-            sidecar.display()
-        ));
-    }
-
+    // mununu#1263 — an earlier refusal stood here (a sidecar with `simulate_reset` under
+    // `--design-dir`), on the premise that the reset simulation reads the primary file on this
+    // verb. Measured 2026-12-22: it does not run on a predicate-cube run at all, and the run
+    // now says so in its warnings (`cegar::sidecar_reset_simulation_not_read`).
     let primary_source_path = args.lift.file.as_ref().map(|p| p.display().to_string());
     // SV → single flattened BTOR2 (the predicate-cube lift wants one transition system, not the
     // per-module split), through the carrier of every lifting `sv` verb: the route's own call.
@@ -4880,8 +4852,6 @@ fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
             may_edge_inference: args.may_edge_inference,
             config_values: &args.init_values,
             controllable_inputs: &args.controllable_inputs,
-            // The SV input itself is the reset-simulation source.
-            sv_source: args.lift.file.as_deref(),
             sidecar: args.sidecar.as_deref(),
             emit_ctxdsl: args.emit_ctxdsl.as_deref(),
             json: args.json,
@@ -4889,16 +4859,6 @@ fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
             lift_notes: &lift_notes,
         },
     )
-}
-
-/// Whether the sidecar at `path` declares a `simulate_reset` block, read as the bit-blaster
-/// reads it. A sidecar that does not parse runs no reset simulation there, so it is not one that
-/// asks for it; a file that cannot be read is an error here as it is in the run.
-fn sidecar_asks_for_reset_simulation(path: &Path) -> Result<bool, String> {
-    use mununu_core::adapter::systemverilog::annotation::SvAnnotation;
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read sidecar '{}': {e}", path.display()))?;
-    Ok(serde_json::from_str::<SvAnnotation>(&content).is_ok_and(|a| a.simulate_reset.is_some()))
 }
 
 /// XL.6a — `mununu sv extract-sva`: run the slang SVA front-end over an SV
@@ -5860,7 +5820,6 @@ struct CegarCliParams<'a> {
     may_edge_inference: MayEdgeInferenceArg,
     config_values: &'a [String],
     controllable_inputs: &'a [String],
-    sv_source: Option<&'a Path>,
     sidecar: Option<&'a Path>,
     emit_ctxdsl: Option<&'a Path>,
     json: bool,
@@ -5923,12 +5882,18 @@ fn run_symbolic_cegar_cli(
     if let Some(p) = sidecar {
         let sidecar_content = std::fs::read_to_string(p)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", p.display()))?;
-        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+        mununu_core::adapter::systemverilog::annotation::refuse_unusable_sidecar(
             &sidecar_content,
             &p.display().to_string(),
         )?;
         options.sidecar_json = Some(sidecar_content);
     }
+    // mununu#1263 — the explicit loop carries this in its trace's warnings; the symbolic
+    // result has none, so the runner reports it.
+    let warnings: Vec<String> =
+        mununu_core::adapter::btor2::cegar::sidecar_reset_simulation_not_read(&options)
+            .into_iter()
+            .collect();
     // R-F5.5b — the symbolic CEGAR loop (WP refinement on ⊥, rebuilding the BDD
     // relation each iteration; no per-cube-pair SMT). `--max-iterations 0` gives
     // the single-shot behaviour.
@@ -5974,6 +5939,7 @@ fn run_symbolic_cegar_cli(
                 "unknown_cells": b,
             },
             "outcome": outcome,
+            "warnings": warnings,
         });
         attach_lift_notes(&mut summary, lift_notes)?;
         print_json_summary(&summary)?;
@@ -5987,6 +5953,12 @@ fn run_symbolic_cegar_cli(
         println!("  feasible cubes:       {}", v.cube_verdicts.len());
         println!("  verdict cells:        T={t} F={f} ⊥={b}");
         println!("  outcome:              {outcome}");
+        if !warnings.is_empty() {
+            println!("  warnings:");
+            for w in &warnings {
+                println!("    - {w}");
+            }
+        }
         print_lift_note_lines(lift_notes);
     }
     Ok(())
@@ -6142,16 +6114,8 @@ fn run_cegar_cli(
     // inputs into env / ctrl classes + emit per-combo dual-label
     // transitions with the appropriate `LabelControllability` tags.
     adapter_options.controllable_inputs = params.controllable_inputs.to_vec();
-    // R-S2b.6 / P1 (§Phase 11 slot-3 close follow-up, 2026-06-12)
-    // — thread the `--sv-source` CLI flag value into
-    // `AdapterOptions::sv_source_path`, which the bit-blaster's
-    // `apply_simulate_reset_seeding` orchestration reads to
-    // trigger the Verilator reset simulation when the sidecar
-    // declares a `simulate_reset` block. Closes the parity gap
-    // surfaced by the slot-3 close cadence checkpoint at
-    // .claude/reviews/slot-3-close-cadence-2026-06-12.md (R-S2b.6
-    // unreachable from CLI before this wire-in).
-    adapter_options.sv_source_path = params.sv_source.map(|p| p.to_path_buf());
+    // mununu#1263 — no source path is set here: the reset simulation is a step of the
+    // bit-blasting import, which no predicate-cube run reaches, and `--sv-source` was retired.
 
     // R-S6.6 / P2 (§Phase 11 slot-3 close follow-up, 2026-06-12)
     // — thread the `--sidecar` CLI flag into
@@ -6170,7 +6134,7 @@ fn run_cegar_cli(
     if let Some(sidecar_path) = params.sidecar {
         let sidecar_content = std::fs::read_to_string(sidecar_path)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", sidecar_path.display()))?;
-        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+        mununu_core::adapter::systemverilog::annotation::refuse_unusable_sidecar(
             &sidecar_content,
             &sidecar_path.display().to_string(),
         )?;
@@ -11941,102 +11905,39 @@ mod sv_cegar_lift_args_tests {
         assert!(Cli::try_parse_from(&neither).is_err());
     }
 
-    /// A sidecar that asks for a reset simulation, and the same one without the block.
-    const WITH_RESET_SIMULATION: &str = r#"{
-        "module": "top",
-        "simulate_reset": {
-            "clock_signal": "clk",
-            "reset_signal": "rst",
-            "reset_asserted": 1,
-            "hold_cycles": 1
-        }
-    }"#;
-    const WITHOUT_RESET_SIMULATION: &str = r#"{ "module": "top" }"#;
-
-    /// The block is found as the run finds it: present, absent, and (a sidecar that does not
-    /// parse starts no reset simulation in the run) not present in a file that is not a sidecar.
-    /// A file that cannot be read is an error.
+    /// mununu#1263 — a sidecar with a `simulate_reset` block under `--design-dir` is not
+    /// refused for the block: no reset simulation runs on `sv cegar`, so nothing needs the
+    /// primary file. (The directory is empty, so the run fails at the lift, for that reason.)
     #[test]
-    fn a_sidecar_asks_for_a_reset_simulation_exactly_when_it_carries_the_block() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        for (name, content, asks) in [
-            ("with.json", WITH_RESET_SIMULATION, true),
-            ("without.json", WITHOUT_RESET_SIMULATION, false),
-            ("not-a-sidecar.json", "{ simulate_reset", false),
-        ] {
-            let path = tmp.path().join(name);
-            std::fs::write(&path, content).expect("write the sidecar");
-            assert_eq!(sidecar_asks_for_reset_simulation(&path), Ok(asks), "{name}");
-        }
-        assert!(sidecar_asks_for_reset_simulation(&tmp.path().join("absent.json")).is_err());
-    }
-
-    /// mununu#1190 — the reset simulation reads the design's primary file, and `--design-dir`
-    /// names none: the run would skip it without a word (mununu#1263), so the combination is
-    /// refused before the lift, and every flag the refusal names is one `sv cegar` takes. The
-    /// same command with a sidecar that asks for no simulation is not refused for it.
-    #[test]
-    fn a_reset_simulation_sidecar_under_design_dir_is_refused_with_flags_of_the_verb() {
+    fn a_reset_simulation_sidecar_under_design_dir_is_not_refused_for_the_block() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("rtl");
         std::fs::create_dir(&dir).expect("create the design directory");
-        let run = |sidecar_name: &str, content: &str| {
-            let sidecar = tmp.path().join(sidecar_name);
-            std::fs::write(&sidecar, content).expect("write the sidecar");
-            sv_cegar(sv_cegar_args(&[
-                "mununu",
-                "sv",
-                "cegar",
-                "--design-dir",
-                dir.to_str().expect("a UTF-8 temporary path"),
-                "--top",
-                "top",
-                "--formula",
-                "nu X. < true > X",
-                "--predicate",
-                "r == 0",
-                "--sidecar",
-                sidecar.to_str().expect("a UTF-8 temporary path"),
-            ]))
-        };
-
-        let refusal = run("with.json", WITH_RESET_SIMULATION)
-            .expect_err("the combination is refused before the lift");
+        let sidecar = tmp.path().join("with.json");
+        std::fs::write(
+            &sidecar,
+            r#"{ "module": "top", "simulate_reset": { "clock_signal": "clk",
+                 "reset_signal": "rst", "reset_asserted": 1, "hold_cycles": 1 } }"#,
+        )
+        .expect("write the sidecar");
+        let run = sv_cegar(sv_cegar_args(&[
+            "mununu",
+            "sv",
+            "cegar",
+            "--design-dir",
+            dir.to_str().expect("a UTF-8 temporary path"),
+            "--top",
+            "top",
+            "--formula",
+            "nu X. < true > X",
+            "--predicate",
+            "r == 0",
+            "--sidecar",
+            sidecar.to_str().expect("a UTF-8 temporary path"),
+        ]));
         assert!(
-            refusal.contains("simulate_reset"),
-            "the refusal names the sidecar's key: {refusal}"
-        );
-        let cli = Cli::command();
-        let verb = cli
-            .find_subcommand("sv")
-            .and_then(|sv| sv.find_subcommand("cegar"))
-            .expect("`sv cegar`");
-        let taken = long_flags(verb);
-        let named: Vec<String> = refusal
-            .split_whitespace()
-            .filter_map(|word| word.strip_prefix("--"))
-            .map(|flag| {
-                flag.chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-                    .collect::<String>()
-            })
-            .collect();
-        assert!(
-            named.len() >= 2,
-            "the refusal names what to pass instead: {refusal}"
-        );
-        for flag in &named {
-            assert!(
-                taken.contains(flag),
-                "`sv cegar` has no --{flag}: {refusal}"
-            );
-        }
-
-        // The directory is empty, so this run fails too, at the lift: for another reason.
-        let other = run("without.json", WITHOUT_RESET_SIMULATION);
-        assert!(
-            !matches!(&other, Err(e) if e.contains("simulate_reset")),
-            "a sidecar with no reset simulation is not refused for one: {other:?}"
+            !matches!(&run, Err(e) if e.contains("simulate_reset")),
+            "not refused for the block: {run:?}"
         );
     }
 }
