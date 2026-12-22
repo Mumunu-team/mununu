@@ -928,8 +928,8 @@ mod tests {
             .unwrap_or_else(|miss| panic!("false of the design: {} — {}", miss.stage, miss.reason));
         assert_eq!(path.trace.states.len(), 2, "reset, then clr_n falls");
         let miss = safety_witness_by(TWO_RESETS, &row("b == 0"), true, 8)
-            .err()
-            .expect("true of the design: no path");
+            .map(|path| path.trace.states.len())
+            .expect_err("true of the design: no path");
         assert_eq!(miss.stage, "unreachable", "{}", miss.reason);
     }
 
