@@ -33,7 +33,7 @@
 - **Fixes:** #1307, #1308.
 - **Class:** `shipped-example-unloaded` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `every_shipped_example_model_loads`, `x1307_a_property_with_no_target_is_over_the_whole_system`, `x1307_a_parallel_machine_translates_the_same_way_every_time_over_its_composition`, `x1307_an_unknown_predicate_lists_the_states_named_like_it`.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 141 passed, 0 failed, 0 CRASHED — head 64008845 (`make e2e` in `mununu-sva`, `main` e8fb41d5 merged in).
 
 ## Not covered here
 
