@@ -32,7 +32,7 @@
 - **Fixes:** #1368, found while measuring #1346 (the design that raised the alarm; its own fix is separate).
 - **Class:** `alarm-is-final` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1368_a_row_one_member_alarmed_on_stays_an_alarm_in_the_merge`, `x1368_decided_rows_lists_an_alarmed_row`, `x1368_replan_merged_leaves_an_alarmed_row_alone`.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 142 passed, 0 failed, 0 CRASHED — head 5f01db39 (`make e2e` in `mununu-sva`, `main` merged in)
 
 ## Not covered here
 
