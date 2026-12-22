@@ -500,7 +500,7 @@ The reports that state a stop at a time limit:
 | the staging directory kept by `MUNUNU_KEEP_YOSYS_TMP` | the lift does not use the cache: the tools run, nothing is read or stored, and the bypass is logged at `warn` with the variable's name | mununu#1232 |
 | the script printed by `MUNUNU_DEBUG_YOSYS_SCRIPT` | the same | mununu#1232 |
 | a test of the cache outcome itself (hit, miss) | it owns its cache directory and unsets the two variables, so a developer's shell cannot turn its hit into a bypass | mununu#1232 |
-| a test that two lifts of one design agree run to run (`e2e_lifted_register_names_carry_no_per_run_temp_path`) | open: under the sweep's cache the second lift is the first one, served again | mununu#1233 |
+| a test that two lifts of one design agree run to run (`e2e_lifted_register_names_carry_no_per_run_temp_path`) | the test takes `MUNUNU_LIFT_CACHE_DIR` out of its own process and asserts that both lifts report the cache as off, so the two sides are two tool runs | mununu#1233 |
 | what mununu computes from the raw outputs (clock domains, the multi-clock refusal, black-box names, port directions) | recomputed on a hit; correct by construction | N0.2 (2026-11-03) |
 | a failed lift | never stored, so never served: the store follows a successful tool run | N0.2 (2026-11-03); a lift missing a snapshot is an error since mununu#957 |
 | how long a lift took | some `e2e_` tests print it; none asserts on it | not a defect |
@@ -777,3 +777,18 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | the examples that are not models (SystemVerilog, verify projects, extraction specs, scripts) | not loaded by the test: open | — |
 
 **Enumerating test:** `every_shipped_example_model_loads` (`mununu-cli/tests/cli_session.rs`) over every model file; the seams are `x1307_a_property_with_no_target_is_over_the_whole_system` (`adapter/emit.rs`, every shape of source), `x1307_a_parallel_machine_translates_the_same_way_every_time_over_its_composition` (`adapter/xstate/mod.rs`, 24 translations of the shipped machine) and `x1307_an_unknown_predicate_lists_the_states_named_like_it` (`context_dsl/realize.rs`).
+
+### `alarm-is-final`
+
+**What varies:** what runs on a row after an engine-contradiction alarm was raised on it. The alarm says two engines gave opposite definite verdicts, so one of them is unsound on the design; anything that runs the row again and adopts the answer picks a side. The cases were enumerated from the code that reads an undecided row of an `sv verify-auto` report: `merge_portfolio_reports`, `planner::decided_rows`, the rescue loop every re-plan reaches (`escalate_bottom_with_slice`) and `adapter/resume.rs`.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| two members disagree in the merge | the merged row is `unknown` with the alarm; the `portfolio-soundness-alarm` note names both sides | the merge's own guard (before the catalogue) |
+| one member alarmed on its own row (its path search refuted its verdict, mununu#1076) and another member returned a definite verdict | the merged row is that alarm; the other verdict is named in the detail as not adopted | mununu#1368 |
+| the next sequential member | does not run the row (it is in the skip set, as a decided row is) | mununu#1368 |
+| the re-plan's rescue on the merged report | leaves the row alone | mununu#1368 |
+| a resumed run (`--resume-from`) | a property whose records disagree is not resumed on either side | the resume itself (roadmap J3, 2026-11) |
+| a single-engine run | the row ships as the alarm; nothing else runs | mununu#1076 |
+
+**Enumerating test:** `x1368_a_row_one_member_alarmed_on_stays_an_alarm_in_the_merge` (`tests/portfolio_merge_walls_j4b.rs`) runs the merge over which member alarmed (first, later), what the other returned (holds, violated, nothing) and both portfolio modes, with `x1368_a_row_undecided_for_another_reason_takes_the_next_members_verdict` as its control. The seams: `planner::tests::x1368_decided_rows_lists_an_alarmed_row` and `x1368_replan_merged_leaves_an_alarmed_row_alone` (`adapter/slang/verify_auto.rs`), which has the rescue decide the row beside the alarmed one.

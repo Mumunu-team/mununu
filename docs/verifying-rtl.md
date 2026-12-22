@@ -718,7 +718,7 @@ found a path too`; on a contradiction, `… and <members> proved there is none`)
 --target` has `trace_replay_failed` on its summary. A member
 of that second search that PROVES `bad` unreachable is a contradiction, not a note (mununu#1076): the verdict becomes
 `unknown` with `contradiction: true`, that member joins `unreachable_by` beside `reachable_by`, no trace ships, and
-`trace_unavailable_reason` says so; a `sv verify-auto` row goes to `unknown` with `bottom_reason: engine-contradiction`.
+`trace_unavailable_reason` says so; a `sv verify-auto` row goes to `unknown` with `bottom_reason: engine-contradiction`. That alarm is the row's verdict for the run: no later portfolio member and no rescue runs the row, and a verdict another member returned for it is named in the reason, not adopted (mununu#1368).
 
 ### Replaying a counterexample under Verilator: `--emit-testbench` (2026-10-24)
 
