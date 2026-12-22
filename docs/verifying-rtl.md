@@ -2763,8 +2763,18 @@ a bit-swapped struct port (`esc_rx_o = {resp_p, resp_n}` over the flop `{resp_nq
 inverted output (`out_n = ~q`), a register's own next-value function (`cnt_d`) — and every engine then
 read the raw register for that name: a false HOLDS on `AG(out_n == 0)` is the reproducer
 (`x711_an_inverted_alias_is_not_read_as_its_register`). A name now reaches a register only through a
-`uext` / `sext` by 0, a passthrough output or the async-reset mux; any other named node is evaluated
-as itself.
+`uext` / `sext` by 0, a passthrough output or the async-reset mux of a reset the run holds (its
+condition is a constant in the model); any other named node is evaluated as itself.
+
+**A register behind a reset the run did not declare** (mununu#1346). An asynchronous reset is lifted
+as a mux on the register's value, `b = clr_n ? b_q : 0`. Declared, the reset is a constant and `b` is
+`b_q`. Not declared, it is a free input, and `b` is read as that mux on every engine: 0 in every
+cycle `clr_n` is low, whatever the register holds. Before this fix, declaring any *other* reset made
+the readers take `b` for the bare register (a false HOLDS on `… && !clr_n |-> b == 3`,
+`e2e_x1346_a_register_behind_an_undeclared_reset_is_read_through_its_mux`); a mux of the same shape
+on any other free input (`o = bypass_i ? '0 : q`) was read the same way. Two things follow for such
+a register: a counterexample lists no value for it (the row's `slice_status` names it), and the
+register-facing verbs (`sv mutate --list`, `check-fsm`, a fault target) still address it as `b`.
 
 **Comparison conversions are applied** (fixed 2026-10-15, mununu#702). The atom lowering compared
 the operands with slang's conversions stripped: `r == 8'(s)` read the raw 4-bit `s` (its sign

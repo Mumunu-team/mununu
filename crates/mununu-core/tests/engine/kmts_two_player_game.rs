@@ -145,6 +145,23 @@ fn kmts_coarse_predicate_decides_unreachable_target() {
 
 const EDN: &str = include_str!("../fixtures/wall_classes/edn_boot_sm.btor");
 const OTBN: &str = include_str!("../fixtures/wall_classes/otbn_start_stop_fsm.btor");
+
+/// The fixture with `rst_ni` held inactive, and its start state left as the fixture has it.
+/// Behind a reset still free a register's name is the reset mux, a function of that input, and
+/// not the register (mununu#1346).
+fn reset_held(btor2: &str) -> String {
+    let (held, pinned) = mununu_core::adapter::btor2::pin::pin_inputs_to_constants(
+        btor2,
+        &[("rst_ni".to_string(), 1)],
+    );
+    assert_eq!(pinned, ["rst_ni=1"], "the fixture has the reset input");
+    held
+}
+
+/// The inputs a model with `rst_ni` held still has: a held reset is no input.
+fn inputs_left(all: &'static [&'static str]) -> Vec<&'static str> {
+    all.iter().copied().filter(|n| *n != "rst_ni").collect()
+}
 const EDN_ALL: &[&str] = &[
     "auto_req_mode_i",
     "boot_req_mode_i",
@@ -196,15 +213,25 @@ fn assert_sound(kmts: Trit, exact: ExactVerdict, ctx: &str) {
 #[test]
 #[allow(clippy::type_complexity)] // the case row is local + self-documenting
 fn kmts_two_player_is_sound_on_real_rtl() {
+    let edn = reset_held(EDN);
+    let edn_all = inputs_left(EDN_ALL);
+    let otbn = reset_held(OTBN);
+    let otbn_all = inputs_left(OTBN_ALL);
     let cases: &[(&str, &str, &str, &[&str], &[&str])] = &[
         (
             "edn",
-            EDN,
+            edn.as_str(),
             "state_q == 44",
-            EDN_ALL,
+            edn_all.as_slice(),
             &["boot_req_mode_i", "edn_enable_i"],
         ),
-        ("otbn", OTBN, "state_q == 119", OTBN_ALL, &["start_i"]),
+        (
+            "otbn",
+            otbn.as_str(),
+            "state_q == 119",
+            otbn_all.as_slice(),
+            &["start_i"],
+        ),
     ];
     for (name, btor, target, all, mode) in cases {
         let f = parser::parse(&format!("mu X. (({target}) || <(ctrl = controllable)> X)")).unwrap();
@@ -256,19 +283,27 @@ fn game_cegar_decides_the_coarse_chain() {
 /// the ack). This is the KMTS backend giving usable industrial verdicts, not just sound ⊥.
 #[test]
 fn game_cegar_decides_edn_both_partitions() {
+    let edn = reset_held(EDN);
+    let edn_all = inputs_left(EDN_ALL);
     let f = parser::parse("mu X. ((state_q == 44) || <(ctrl = controllable)> X)").unwrap();
     let p = preds(&[("state_q == 44", "state_q == 44")]);
     let mode: &[&str] = &["boot_req_mode_i", "edn_enable_i"];
     for (label, ctrl, want_kmts, want_exact) in [
-        ("all", EDN_ALL, Trit::True, ExactVerdict::Holds),
+        ("all", edn_all.as_slice(), Trit::True, ExactVerdict::Holds),
         ("mode", mode, Trit::False, ExactVerdict::Violated),
     ] {
-        let (v, _) =
-            kmts_two_player_verdict_cegar(EDN, &f, &p, ctrl, MustSemantics::ForallExists, 64)
-                .unwrap();
+        let (v, _) = kmts_two_player_verdict_cegar(
+            edn.as_str(),
+            &f,
+            &p,
+            ctrl,
+            MustSemantics::ForallExists,
+            64,
+        )
+        .unwrap();
         assert_eq!(v, want_kmts, "edn/{label}: CEGAR verdict");
         assert_eq!(
-            exact_two_player_verdict(EDN, &f, ctrl).unwrap(),
+            exact_two_player_verdict(edn.as_str(), &f, ctrl).unwrap(),
             want_exact,
             "edn/{label}: exact oracle"
         );

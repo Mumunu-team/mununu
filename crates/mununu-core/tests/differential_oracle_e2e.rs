@@ -2652,11 +2652,14 @@ fn e2e_lifted_register_names_carry_no_per_run_temp_path() {
     )
     .expect("the edn lift overrides apply");
     // The names a report shows: `verify_auto` flattens the symbols (`flat_symbol_names`) and the
-    // parser's `collect_symbols` reads them off the state lines.
+    // parser's register-naming reader (`canonical_register_names`) reads them off the state
+    // lines. Not `collect_symbols`: since mununu#1346 that one reads values only, and edn's
+    // registers sit behind an asynchronous reset this test does not declare, so it names 5 of
+    // them.
     let state_names = |btor2: &str| -> Vec<String> {
         let flat = mununu_core::adapter::btor2::parser::flat_symbol_names(btor2);
         let file = mununu_core::adapter::btor2::parser::parse(&flat).expect("the lift parses");
-        let symbols = mununu_core::adapter::btor2::parser::collect_symbols(&file);
+        let symbols = mununu_core::adapter::btor2::parser::canonical_register_names(&file);
         // `<nid> state <sort> …` lines, by nid; their names from the parser's symbol table.
         let mut names: Vec<(i64, String)> = flat
             .lines()

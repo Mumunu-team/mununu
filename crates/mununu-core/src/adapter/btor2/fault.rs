@@ -734,7 +734,7 @@ fn state_width(file: &Btor2File, nid: Nid) -> Option<u32> {
 /// A register by any value-identical spelling, else by its canonical `--list` name
 /// (`mutate::resolve_state_nid`'s rule).
 pub(crate) fn resolve_register(file: &Btor2File, name: &str) -> Option<Nid> {
-    if let Some(nid) = parser::resolve_state_alias(file, name, true) {
+    if let Some(nid) = parser::resolve_register_behind(file, name) {
         return Some(nid);
     }
     parser::canonical_register_names(file)

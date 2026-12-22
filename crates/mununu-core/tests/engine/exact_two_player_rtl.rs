@@ -29,6 +29,23 @@ use mununu_core::mu_calculus::parser;
 const EDN: &str = include_str!("../fixtures/wall_classes/edn_boot_sm.btor");
 const OTBN: &str = include_str!("../fixtures/wall_classes/otbn_start_stop_fsm.btor");
 
+/// The fixture with `rst_ni` held inactive, and its start state left as the fixture has it.
+/// Behind a reset still free a register's name is the reset mux, a function of that input, and
+/// not the register (mununu#1346).
+fn reset_held(btor2: &str) -> String {
+    let (held, pinned) = mununu_core::adapter::btor2::pin::pin_inputs_to_constants(
+        btor2,
+        &[("rst_ni".to_string(), 1)],
+    );
+    assert_eq!(pinned, ["rst_ni=1"], "the fixture has the reset input");
+    held
+}
+
+/// The inputs a model with `rst_ni` held still has: a held reset is no input.
+fn inputs_left(all: &'static [&'static str]) -> Vec<&'static str> {
+    all.iter().copied().filter(|n| *n != "rst_ni").collect()
+}
+
 // Every primary input of each fixture — the "all controllable" partition (⇒ single-agent reduction).
 const EDN_ALL: &[&str] = &[
     "auto_req_mode_i",
@@ -58,10 +75,11 @@ const OTBN_ALL: &[&str] = &[
 /// reduces to `diamond_pre` when the environment owns nothing, on real RTL.
 #[test]
 fn edn_all_controllable_reduces_to_one_player() {
+    let edn = reset_held(EDN);
     let two_player = parser::parse("mu X. ((state_q == 44) || <(ctrl = controllable)> X)").unwrap();
     let one_player = parser::parse("mu X. ((state_q == 44) || <> X)").unwrap();
-    let tp = exact_two_player_verdict(EDN, &two_player, EDN_ALL).unwrap();
-    let op = exact_symbolic_verdict(EDN, &one_player).unwrap();
+    let tp = exact_two_player_verdict(&edn, &two_player, &inputs_left(EDN_ALL)).unwrap();
+    let op = exact_symbolic_verdict(&edn, &one_player).unwrap();
     assert_eq!(
         tp,
         ExactVerdict::Holds,
@@ -94,11 +112,18 @@ fn edn_boot_completion_needs_an_environment_assumption() {
 /// diamond reachability (both HOLD).
 #[test]
 fn otbn_all_controllable_reduces_to_one_player() {
+    // The reset declared, as a run does: held inactive, the start state the reset's. From an
+    // arbitrary start (the fixture has no `init`) a locked state never reaches Running.
+    let otbn = mununu_core::adapter::btor2::reset_init::hold_declared_resets(
+        OTBN,
+        &[("rst_ni".to_string(), 1)],
+    )
+    .expect("the declared reset is held");
     let two_player =
         parser::parse("mu X. ((state_q == 119) || <(ctrl = controllable)> X)").unwrap();
     let one_player = parser::parse("mu X. ((state_q == 119) || <> X)").unwrap();
-    let tp = exact_two_player_verdict(OTBN, &two_player, OTBN_ALL).unwrap();
-    let op = exact_symbolic_verdict(OTBN, &one_player).unwrap();
+    let tp = exact_two_player_verdict(&otbn, &two_player, &inputs_left(OTBN_ALL)).unwrap();
+    let op = exact_symbolic_verdict(&otbn, &one_player).unwrap();
     assert_eq!(
         tp,
         ExactVerdict::Holds,

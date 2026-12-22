@@ -313,6 +313,18 @@ const AES_CTR: &str = include_str!("fixtures/wall_classes/aes_ctr_fsm.btor");
 // (progress) — no constant hold works. Free-input `AG EF(state_q==44)` HOLDS (∃ the positional path).
 const EDN_BOOT: &str = include_str!("fixtures/wall_classes/edn_boot_sm.btor");
 
+/// The fixture with `rst_ni` held inactive, and its start state left as the fixture has it.
+/// Behind a reset still free a register's name is the reset mux, a function of that input, and
+/// not the register (mununu#1346).
+fn reset_held(btor2: &str) -> String {
+    let (held, pinned) = mununu_core::adapter::btor2::pin::pin_inputs_to_constants(
+        btor2,
+        &[("rst_ni".to_string(), 1)],
+    );
+    assert_eq!(pinned, ["rst_ni=1"], "the fixture has the reset input");
+    held
+}
+
 // RTL — the OpenTitan CSRNG app-command state machine, extracted (verbatim FSM transitions) to
 // examples/recoverability/csrng_main_sm_fsm.sv and lifted (name-preserving, distinct from the anonymous
 // CSRNG fixture above). This is edn's MONOTONE A/B CONTROL: reaching MainSmCmdVld (state_q==16) is a
@@ -1434,9 +1446,10 @@ fn rom_ctrl_witness_play_exhibits_positional_ack_strategy() {
 /// progress). The map also covers the whole reachable region (every control state gets a discipline).
 #[test]
 fn edn_full_positional_strategy_maps_boot_req_per_state() {
+    let edn_boot = reset_held(EDN_BOOT);
     use mununu_core::adapter::btor2::symbolic_bitblast::exact_env_positional_strategy;
     let strategy =
-        exact_env_positional_strategy(EDN_BOOT, "state_q == 44").expect("a strategy exists");
+        exact_env_positional_strategy(&edn_boot, "state_q == 44").expect("a strategy exists");
     let forced = |v: u128, sig: &str| -> Option<u128> {
         strategy
             .entries
@@ -1475,8 +1488,16 @@ fn edn_full_positional_strategy_maps_boot_req_per_state() {
 /// MIN-RANK (fastest-progress) moves, so the UrndRefresh row is not muddied by the wipe-round register.
 #[test]
 fn otbn_full_positional_strategy_maps_ack_per_state() {
+    // The reset declared, as a run does: held inactive, the start state the reset's (the fixture
+    // has no `init`, and from an arbitrary start the rows of a control state mix its other
+    // registers' values).
+    let otbn_start_stop = mununu_core::adapter::btor2::reset_init::hold_declared_resets(
+        OTBN_START_STOP,
+        &[("rst_ni".to_string(), 1)],
+    )
+    .expect("the declared reset is held");
     use mununu_core::adapter::btor2::symbolic_bitblast::exact_env_positional_strategy;
-    let strategy = exact_env_positional_strategy(OTBN_START_STOP, "state_q == 119")
+    let strategy = exact_env_positional_strategy(&otbn_start_stop, "state_q == 119")
         .expect("a strategy exists");
     let forced = |v: u128, sig: &str| -> Option<u128> {
         strategy
@@ -1509,9 +1530,10 @@ fn otbn_full_positional_strategy_maps_ack_per_state() {
 /// on a second security FSM.
 #[test]
 fn rom_ctrl_full_positional_strategy_maps_ack_per_state() {
+    let rom_ctrl_fsm = reset_held(ROM_CTRL_FSM);
     use mununu_core::adapter::btor2::symbolic_bitblast::exact_env_positional_strategy;
     let strategy =
-        exact_env_positional_strategy(ROM_CTRL_FSM, "state_q == 518").expect("a strategy exists");
+        exact_env_positional_strategy(&rom_ctrl_fsm, "state_q == 518").expect("a strategy exists");
     let forced = |v: u128, sig: &str| -> Option<u128> {
         strategy
             .entries
