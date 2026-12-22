@@ -2611,9 +2611,19 @@ endmodule
 /// differed between any two runs of the same design. The lift now runs yosys inside the staging
 /// directory and names the file bare, so the names are `…$func$preprocessed.sv:3983$4411.$result`
 /// on every run. Two lifts, byte-identical state names, none with the temp path.
+///
+/// mununu#1233 — the two lifts are two tool runs. `make e2e` sets a lift cache that lives in
+/// the target volume between sweeps, and under it this test compared one stored lift with
+/// itself: no tool ran after the first sweep, so nothing a later build did to the names could
+/// fail it. The test takes the cache out of its own process (the sweep runs one test per
+/// process; in a shared process the other tests lift without a cache, which costs them time
+/// and changes no result) and asserts that each lift says no cache served it.
 #[test]
 #[ignore = "requires slang + Yosys (use the mununu-sva docker image); run with --ignored --nocapture"]
 fn e2e_lifted_register_names_carry_no_per_run_temp_path() {
+    // SAFETY: a test process; the variable is read by the lift on each call, and no other
+    // thread of this test writes the environment.
+    unsafe { std::env::remove_var(mununu_core::adapter::yosys::lift_cache::LIFT_CACHE_DIR_ENV) };
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/verify/ip_opentitan_edn/source");
     let read = |f: &str| {
@@ -2673,6 +2683,13 @@ fn e2e_lifted_register_names_carry_no_per_run_temp_path() {
         let lifted =
             mununu_core::adapter::yosys::sv_to_btor2_with_blackboxes(&primary, &with_stubs)
                 .expect("the edn IP lifts with the flop stubs");
+        for (step, outcome) in [("bare", &bare.lift_cache), ("stubbed", &lifted.lift_cache)] {
+            assert_eq!(
+                *outcome,
+                mununu_core::adapter::yosys::lift_cache::LiftCacheOutcome::Off,
+                "{label}, {step}: the lift was not a tool run of this build"
+            );
+        }
         eprintln!(
             "{label}: {} modules black-boxed before the stubs, {} stubs, {} BTOR2 lines",
             bare.blackboxed_modules.len(),

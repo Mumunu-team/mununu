@@ -1593,11 +1593,14 @@ mod tests {
                 QueryStop::Cancelled,
                 "the stop is the cancel: {why:?}"
             ),
-            // cvc5 finished the query inside the grace — then nothing was cancelled, and the
-            // test cannot say more on this host; it is not a failure of the mechanism.
-            Ok(_) => assert!(
-                took < crate::adapter::MEMBER_CANCEL_GRACE * 2,
-                "finished: {took:?}"
+            // mununu#1238 — cvc5 answered by itself (it gives up on this interpolant in about
+            // 0.4 s in the image), so nothing was cancelled and this run says nothing about the
+            // kill. It is not held to a bound of its own: twice the grace left 0.1 s over
+            // cvc5's own time, a race on a loaded host with a correct runner. The claim that
+            // does not depend on the solver's speed is the stand-in that never answers.
+            Ok(_) => eprintln!(
+                "NOTE: cvc5 finished in {took:?} before the kill; the cancel is pinned by the \
+                 stand-in test, not here"
             ),
         }
         assert!(
