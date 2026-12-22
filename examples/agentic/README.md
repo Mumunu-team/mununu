@@ -28,7 +28,7 @@ mununu context synth examples/agentic/support_pipeline.xstate.json \
     --formula no_tool_over_budget --automaton support_pipeline_system
 ```
 
-The XState adapter appends `_system` to the automaton name when the machine has parallel regions, so the automaton here is `support_pipeline_system`, not `support_pipeline`.
+The XState adapter appends `_system` to the automaton name when the machine has parallel regions, so the automaton here is `support_pipeline_system`, not `support_pipeline`. A state is named by its path, joined with underscores: the `over_limit` state of the `budget` region of `system` is `system_budget_over_limit`, and that is the name a formula uses for it. A property with no target of its own is checked on the composition.
 
 ### MCP Tool Authorization (Native CTXDSL)
 
@@ -48,8 +48,14 @@ mununu context eval examples/agentic/mcp_auth.ctxdsl \
 `handoff_protocol.ctxdsl` — Supervisor + AgentA + AgentB composition (`handoff_system`).
 
 ```bash
+# The agents can work and hand off: without these, mutex would say nothing
 mununu context eval examples/agentic/handoff_protocol.ctxdsl \
-    --formula mutex --automaton handoff_system
+    --formula agent_a_can_work --automaton handoff_system
+mununu context eval examples/agentic/handoff_protocol.ctxdsl \
+    --formula handoff_can_happen --automaton handoff_system
+# --sanity lists unreachable states and labels that never fire (none here)
+mununu context eval examples/agentic/handoff_protocol.ctxdsl \
+    --formula mutex --automaton handoff_system --sanity
 mununu context eval examples/agentic/handoff_protocol.ctxdsl \
     --formula supervisor_completes --automaton handoff_system
 mununu context eval examples/agentic/handoff_protocol.ctxdsl \

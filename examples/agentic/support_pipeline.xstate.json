@@ -58,7 +58,7 @@
         "properties": [
             {
                 "name": "no_tool_over_budget",
-                "formula": "nu X. ((!over_limit || (![TOOL_CALL] false)) && ([] X))",
+                "formula": "nu X. ((!system_budget_over_limit || ([TOOL_CALL] false)) && ([] X))",
                 "role": "guarantee"
             },
             {

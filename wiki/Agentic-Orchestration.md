@@ -65,7 +65,7 @@ Model an agent workflow as an XState statechart with `__mununu` annotations, imp
     "uncontrollable": ["TICKET_IN", "RESOLVED", "HUMAN_RESOLVED", "LIMIT_HIT", "BUDGET_RESET"],
     "properties": [{
       "name": "no_tool_over_budget",
-      "formula": "nu X. ((!over_limit || ([TOOL_CALL] false)) && ([] X))",
+      "formula": "nu X. ((!system_budget_over_limit || ([TOOL_CALL] false)) && ([] X))",
       "role": "guarantee"
     }]
   }
@@ -149,7 +149,7 @@ Model a supervisor + specialist agent handoff system. Verify mutual exclusion, t
 
 ```ctxdsl
 context handoff_protocol {
-    // Supervisor: 4 states (Idle, Dispatching, Waiting, Recovering)
+    // Supervisor: 6 states (Idle, Dispatching, SendingA, SendingB, Waiting, Recovering)
     // AgentA, AgentB: 3 states each (Idle_i, Working_i, HandingOff_i)
     // Composed asynchronously
 
@@ -174,7 +174,7 @@ context handoff_protocol {
 }
 ```
 
-Full examples: `examples/agentic/handoff_protocol.ctxdsl`
+Full example: `examples/agentic/handoff_protocol.ctxdsl`. It also carries three reachability formulas (`agent_a_can_work`, `agent_b_can_work`, `handoff_can_happen`): `mutex` holds on a model whose agents never leave idle, so the example shows that they do. `--sanity` on `context eval` lists unreachable states and labels that never fire.
 
 ## Property Templates
 
@@ -225,7 +225,7 @@ Mununu does **not** ship native Rust parsers for CrewAI, LangGraph, or A2A JSON 
 
 ### Path 1: XState JSON (recommended for graph-shaped workflows)
 
-Author the workflow as an XState v5 statechart with a `__mununu` block declaring controllable / uncontrollable events and properties. The XState adapter handles parallel regions and translates them to a synchronous composition.
+Author the workflow as an XState v5 statechart with a `__mununu` block declaring controllable / uncontrollable events and properties. The XState adapter handles parallel regions and translates them to a synchronous composition. A state is named by its path joined with underscores (`system_budget_over_limit` for the `over_limit` state of the `budget` region of `system`), and a property with no target of its own is checked on the composition.
 
 ```bash
 mununu context synth examples/agentic/support_pipeline.xstate.json \

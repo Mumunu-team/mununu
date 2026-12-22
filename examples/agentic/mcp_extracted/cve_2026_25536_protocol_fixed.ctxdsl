@@ -57,6 +57,10 @@ context cve_2026_25536_protocol {
                 state None initial;
                 state PointsToA;
                 state NotifyCorrect;
+                // Declared and never entered: the formulas below name it, as they do
+                // on the vulnerable model, and a formula can only name a state the
+                // model has.
+                state NotifyLeaked;
             }
             transitions {
                 transition None -> PointsToA on label ev_connect_A;
@@ -67,6 +71,7 @@ context cve_2026_25536_protocol {
                 transition None -> None on label noop;
                 transition PointsToA -> PointsToA on label noop;
                 transition NotifyCorrect -> NotifyCorrect on label noop;
+                transition NotifyLeaked -> NotifyLeaked on label noop;
             }
         }
     }

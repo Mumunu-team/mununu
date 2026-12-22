@@ -1340,3 +1340,125 @@ fn sv_cegar_lifts_the_design_its_lift_arguments_describe() -> Result<(), Box<dyn
     );
     Ok(())
 }
+
+/// mununu#1307 / mununu#1308 — the shipped models that are not a document on their own, each
+/// with why: `(path under examples/, reason)`. Every other `.ctxdsl` and `.xstate.json` under
+/// `examples/` loads with `mununu context summarize <file>`. An entry that loads fails the
+/// test, so the list cannot outlive the reason it gives.
+const NOT_A_DOCUMENT_ON_ITS_OWN: &[(&str, &str)] = &[
+    (
+        "counters/counters_properties.ctxdsl",
+        "a sidecar of counters.ctxdsl: it is loaded with `--sidecar`",
+    ),
+    (
+        "industrial/codesign_uart/extract_verify_recipe/verify.template.ctxdsl",
+        "a template whose placeholders the recipe fills",
+    ),
+    (
+        "verify/rv5_4core_parameterised/core_pipeline.ctxdsl",
+        "a parameterised template the verify project instantiates",
+    ),
+    (
+        "industrial/codesign_nrf52_twim_i2c/firmware.ctxdsl",
+        "extractor output from before the emitter wrote `label` in a controllable block; \
+         regenerating needs a clang the extractor reads (mununu#1361)",
+    ),
+    (
+        "industrial/codesign_nrf52_twim_i2c/firmware_buggy.ctxdsl",
+        "the same (mununu#1361)",
+    ),
+];
+
+/// The model files under `dir`, as paths relative to `root` with `/` between components.
+fn model_files_under(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            model_files_under(root, &path, out);
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.ends_with(".ctxdsl") || name.ends_with(".xstate.json") {
+            let relative: Vec<String> = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            out.push(relative.join("/"));
+        }
+    }
+}
+
+/// mununu#1307 / mununu#1308 — every model the repository ships loads. Four did not, and no
+/// test read any of them: an XState example whose formula named a state by a name the adapter
+/// does not give it (and was refused or accepted depending on a hashed order), two "fixed"
+/// models whose formulas named a state the fix had removed, and the two files of mununu#1361.
+/// Each file is loaded three times: a refusal that comes and goes is a failure too.
+#[test]
+fn every_shipped_example_model_loads() -> Result<(), Box<dyn Error>> {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples")
+        .canonicalize()?;
+    let mut models = Vec::new();
+    for entry in fs::read_dir(&examples)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Two directories are not part of the repository (`.gitignore`): private corpora a
+        // developer's checkout may hold.
+        if entry.path().is_dir() && !matches!(name.as_str(), "syntcomp" | "scalable") {
+            model_files_under(&examples, &entry.path(), &mut models);
+        }
+    }
+    models.sort();
+    assert!(
+        models.len() > 80,
+        "{} models found under examples/ — the walk broke",
+        models.len()
+    );
+
+    let mut wrong = Vec::new();
+    let mut listed_and_met = 0usize;
+    for model in &models {
+        let listed = NOT_A_DOCUMENT_ON_ITS_OWN
+            .iter()
+            .find(|(path, _)| path == model);
+        let runs = if listed.is_some() { 1 } else { 3 };
+        for _ in 0..runs {
+            let output = assert_cmd::cargo::cargo_bin_cmd!("mununu")
+                .arg("--quiet")
+                .arg("context")
+                .arg("summarize")
+                .arg(examples.join(model))
+                .output()?;
+            match (listed, output.status.success()) {
+                (None, true) => {}
+                (Some(_), false) => listed_and_met += 1,
+                (None, false) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let last = stderr.lines().last().unwrap_or("").to_string();
+                    wrong.push(format!("  {model}: does not load: {last}"));
+                    break;
+                }
+                (Some((_, why)), true) => wrong.push(format!(
+                    "  {model}: loads, and is listed as not a document on its own ({why}) — \
+                     take it off the list"
+                )),
+            }
+        }
+    }
+    assert_eq!(
+        listed_and_met,
+        NOT_A_DOCUMENT_ON_ITS_OWN.len(),
+        "a listed file was not found under examples/ (moved or removed): {models:#?}"
+    );
+    assert!(
+        wrong.is_empty(),
+        "shipped example models and `mununu context summarize` disagree:\n{}\nFix the model, \
+         or list it in NOT_A_DOCUMENT_ON_ITS_OWN with why it is not loaded alone.",
+        wrong.join("\n")
+    );
+    Ok(())
+}

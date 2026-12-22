@@ -69,7 +69,7 @@ mununu context eval examples/counters/counters.ctxdsl \
 ```bash
 # Evaluate using a property template (no need to write mu-calculus)
 mununu context eval examples/agentic/handoff_protocol.ctxdsl \
-    --template no_deadlock --automaton HandoffSupervisor
+    --template no_deadlock --automaton Supervisor
 
 # Template with arguments
 mununu context eval examples/agentic/mcp_auth.ctxdsl \

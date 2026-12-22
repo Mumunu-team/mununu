@@ -18,7 +18,7 @@ use super::{
 };
 use ast::{ContextValue, MununuAnnotations, XStateMachine};
 use flatten::FlatRegion;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// XState adapter implementing [`FormatAdapter`].
 pub struct XStateAdapter;
@@ -197,17 +197,21 @@ fn build_automaton_from_region(
         region.transitions.iter().map(|t| t.event.clone()).collect();
 
     // Classify controllability — only claim labels not yet claimed by another automaton
-    let controllable_labels: Vec<String> = region_events
+    // In name order (mununu#1307): the set is hashed, and the block it becomes is text.
+    let mut controllable_labels: Vec<String> = region_events
         .iter()
         .filter(|e| controllable.contains(e.as_str()) && !claimed_controllable.contains(e.as_str()))
         .cloned()
         .collect();
+    controllable_labels.sort();
     for label in &controllable_labels {
         claimed_controllable.insert(label.clone());
     }
 
-    // Warn about events with no controllability classification
-    for event in &region_events {
+    // Warn about events with no controllability classification, in name order
+    let mut unclassified: Vec<&String> = region_events.iter().collect();
+    unclassified.sort();
+    for event in unclassified {
         if !controllable.contains(event) && !uncontrollable.contains(event) {
             warnings.push(AdapterWarning {
                 kind: WarningKind::NeutralControllability,
@@ -557,7 +561,7 @@ fn count_events(machine: &XStateMachine) -> usize {
 }
 
 fn collect_events_recursive(
-    states: &HashMap<String, ast::XStateNode>,
+    states: &std::collections::BTreeMap<String, ast::XStateNode>,
     events: &mut HashSet<String>,
 ) {
     for node in states.values() {
@@ -620,6 +624,37 @@ mod tests {
     fn translate_json(json: &str) -> AdapterOutput {
         let options = AdapterOptions::default();
         XStateAdapter::translate(json, &options).expect("translation should succeed")
+    }
+
+    /// mununu#1307 — the shipped parallel machine. Its translation is the same text on every
+    /// call (the regions and states came out of hashed maps, in a different order from run to
+    /// run), the regions are automata in name order, and each property is over the composition,
+    /// where the controller has always been synthesised — not over whichever region came first.
+    #[test]
+    fn x1307_a_parallel_machine_translates_the_same_way_every_time_over_its_composition() {
+        let json = include_str!("../../../../../examples/agentic/support_pipeline.xstate.json");
+        let texts: std::collections::BTreeSet<String> =
+            (0..24).map(|_| translate_json(json).ctxdsl).collect();
+        assert_eq!(texts.len(), 1, "one source, {} translations", texts.len());
+        let ctxdsl = texts.into_iter().next().expect("one translation");
+
+        let budget = ctxdsl
+            .find("automaton system_budget")
+            .expect("the budget region");
+        let triage = ctxdsl
+            .find("automaton system_triage")
+            .expect("the triage region");
+        assert!(budget < triage, "regions in name order:\n{ctxdsl}");
+
+        let targets: Vec<&str> = ctxdsl
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("over "))
+            .collect();
+        assert_eq!(
+            targets, ["over support_pipeline_system;"; 2],
+            "both properties are about the whole machine:\n{ctxdsl}"
+        );
     }
 
     #[test]

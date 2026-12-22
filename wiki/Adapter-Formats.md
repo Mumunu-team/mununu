@@ -44,7 +44,8 @@ Imports XState v5 JSON machine definitions. Supports simple, compound (hierarchi
 
 - Simple states with event transitions
 - Compound (nested) states — flattened with underscore-joined names
-- Parallel states — each region becomes a separate automaton in synchronous composition
+- Parallel states — each region becomes a separate automaton in synchronous composition, in name order
+- A property of the `__mununu` block is checked on that composition (on the one automaton when there are no parallel regions); a formula names a state by its flattened name (`system_budget_over_limit`)
 - Guards on transitions
 - Context variables (boolean, bounded integer) as variable automata
 - `__mununu` annotations for controllability and properties

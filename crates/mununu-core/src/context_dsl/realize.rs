@@ -1,5 +1,5 @@
 use crate::adapter::templates::{TemplateRef, TemplateRegistry};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde_json::Value;
 use thiserror::Error;
@@ -542,12 +542,16 @@ pub enum RealizationError {
     #[error("unknown state '{state}' referenced by predicate in automaton '{automaton}'")]
     UnknownPredicateState { automaton: String, state: String },
     #[error(
-        "formula '{formula}' references predicate '{predicate}' that is not registered for any target automaton (typo? Defined predicates for '{automaton}': [{available}])"
+        "formula '{formula}' references predicate '{predicate}' that is not registered for any target automaton (typo? Defined predicates for '{automaton}': [{available}]){near_states}"
     )]
     UnknownPredicate {
         formula: String,
         predicate: String,
         automaton: String,
+        /// mununu#1307 — empty, or a sentence listing the states of the targets whose name
+        /// holds the predicate's: a state is a predicate under its whole name, and a model
+        /// imported from another format names its states by their path.
+        near_states: String,
         available: String,
     },
     #[error("invalid composition '{name}': {reason}")]
@@ -2026,6 +2030,56 @@ fn realize_inner(
     Ok(realized)
 }
 
+/// mununu#1307 — the candidates an unknown predicate is most likely a short form of: the states
+/// of the target automata and of their members whose name holds `predicate` as a whole word
+/// (`over_limit` in `system_budget_over_limit`). Sorted, at most eight; empty when none.
+fn states_named_like(realized: &RealizedContext, targets: &[String], predicate: &str) -> String {
+    let mut automata: BTreeSet<&str> = BTreeSet::new();
+    for target in targets {
+        automata.insert(target);
+        if let Some(members) = realized.composition_members.get(target) {
+            automata.extend(members.iter().map(String::as_str));
+        }
+    }
+    let wanted = predicate.to_ascii_lowercase();
+    let mut near: BTreeSet<String> = BTreeSet::new();
+    for automaton in automata {
+        let Some(clts) = realized.context.clts(automaton) else {
+            continue;
+        };
+        for state in clts.states() {
+            let Some(name) = clts.state_name(state) else {
+                continue;
+            };
+            // A product state is its members' names joined by `|`; the members are listed.
+            if name.contains('|') {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            let as_a_word = lower
+                .split('_')
+                .collect::<Vec<_>>()
+                .windows(wanted.split('_').count())
+                .any(|w| w.join("_") == wanted);
+            if as_a_word {
+                near.insert(name.to_string());
+            }
+        }
+    }
+    if near.is_empty() {
+        return String::new();
+    }
+    let more = near.len().saturating_sub(8);
+    let mut listed: Vec<String> = near.into_iter().take(8).map(|s| format!("`{s}`")).collect();
+    if more > 0 {
+        listed.push(format!("and {more} more"));
+    }
+    format!(
+        ". A state is a predicate under its whole name; states whose name holds `{predicate}`: {}",
+        listed.join(", ")
+    )
+}
+
 /// Heuristic: returns true when `name` looks like a plain identifier (the
 /// pattern most likely to be a typo of a state or predicate name) and false
 /// when it looks like a structured/valuation/expression predicate (which is
@@ -2200,10 +2254,12 @@ fn validate_formula_predicates(realized: &RealizedContext) -> Result<(), Realiza
                 } else {
                     available.join(", ")
                 };
+                let near_states = states_named_like(realized, &target_automata, predicate);
                 return Err(RealizationError::UnknownPredicate {
                     formula: formula.name.clone(),
                     predicate: predicate.clone(),
                     automaton,
+                    near_states,
                     available: truncated,
                 });
             }
@@ -3831,6 +3887,63 @@ mod tests {
             !clts_valuations_are_numeric(&clts),
             "a non-numeric design valuation must keep the gate closed"
         );
+    }
+
+    /// mununu#1307 — a predicate that is no state and no predicate is refused with the states
+    /// it is most likely short for: the states of the target and of its members whose name
+    /// holds it as a whole word. A name that is part of no state lists none.
+    #[test]
+    fn x1307_an_unknown_predicate_lists_the_states_named_like_it() {
+        let source = |predicate: &str| {
+            format!(
+                r#"context c {{
+    alphabet {{ label hit; label reset; }}
+    automata {{
+        automaton system_budget {{
+            controllable {{ }}
+            states {{ state system_budget_under_limit initial; state system_budget_over_limit; }}
+            transitions {{
+                transition system_budget_under_limit -> system_budget_over_limit on label hit;
+                transition system_budget_over_limit -> system_budget_under_limit on label reset;
+            }}
+        }}
+        automaton system_triage {{
+            controllable {{ }}
+            states {{ state system_triage_waiting initial; state system_triage_over_limit_seen; }}
+            transitions {{
+                transition system_triage_waiting -> system_triage_over_limit_seen on label hit;
+                transition system_triage_over_limit_seen -> system_triage_waiting on label reset;
+            }}
+        }}
+    }}
+    composition {{ synchronous whole {{ members [system_budget, system_triage]; }} }}
+    mu_formulas {{ formula f {{ over whole; body = nu X. ((!{predicate}) && ([] X)); }} }}
+}}"#
+            )
+        };
+        let refusal = |predicate: &str| -> String {
+            let doc = parse(&source(predicate)).expect("parses");
+            match realize(&doc, &[]) {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("`{predicate}` names nothing in the model"),
+            }
+        };
+        let short = refusal("over_limit");
+        assert!(
+            short.contains(
+                "states whose name holds `over_limit`: `system_budget_over_limit`, \
+                 `system_triage_over_limit_seen`"
+            ),
+            "{short}"
+        );
+        // Part of a word is not the word, and a name in no state lists nothing.
+        for unrelated in ["limit_see", "nowhere"] {
+            let text = refusal(unrelated);
+            assert!(!text.contains("states whose name holds"), "{text}");
+        }
+        // The whole name is a predicate: the document realizes.
+        let doc = parse(&source("system_budget_over_limit")).expect("parses");
+        assert!(realize(&doc, &[]).is_ok());
     }
 
     #[test]

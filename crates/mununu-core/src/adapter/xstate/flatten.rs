@@ -10,7 +10,7 @@
 //! - **Final states**: become absorbing (no outgoing transitions).
 
 use super::ast::{TransitionConfig, XStateNode};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// A flattened state with its fully-qualified name.
 #[derive(Debug, Clone)]
@@ -48,7 +48,7 @@ pub struct FlattenResult {
 
 /// Flatten a top-level XState machine's states into `FlatRegion`s.
 pub fn flatten_machine(
-    states: &HashMap<String, XStateNode>,
+    states: &BTreeMap<String, XStateNode>,
     initial: Option<&str>,
     machine_id: &str,
 ) -> FlattenResult {
@@ -140,7 +140,7 @@ fn flatten_compound(
 
 /// Flatten parallel regions: each child of the parallel node becomes its own region.
 fn flatten_parallel(
-    children: &HashMap<String, XStateNode>,
+    children: &BTreeMap<String, XStateNode>,
     parallel_name: &str,
     regions: &mut Vec<FlatRegion>,
 ) {
@@ -263,7 +263,7 @@ fn collect_transitions_prefixed(
 fn collect_transitions_for_all_children(
     parent: &XStateNode,
     prefix: &str,
-    children: &HashMap<String, XStateNode>,
+    children: &BTreeMap<String, XStateNode>,
     out: &mut Vec<FlatTransition>,
 ) {
     for (event, config) in &parent.on {
@@ -300,7 +300,7 @@ fn collect_transitions_for_all_children(
 /// the compound state's initial child.
 fn resolve_compound_targets(
     _flat_states: &[FlatState],
-    original_states: &HashMap<String, XStateNode>,
+    original_states: &BTreeMap<String, XStateNode>,
     transitions: &mut [FlatTransition],
 ) {
     for t in transitions.iter_mut() {
