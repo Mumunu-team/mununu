@@ -685,7 +685,7 @@ fn emit_explicit(ir: &AdapterIR) -> Result<String, AdapterError> {
     }
 
     // Emit properties
-    emit_properties_explicit(&mut w, &ir.properties, &ir.automata);
+    emit_properties_explicit(&mut w, &ir.properties, &ir.automata, &ir.compositions);
 
     // Emit controller
     if let Some(ctrl) = &ir.controller {
@@ -998,21 +998,35 @@ fn ltl_to_game_mu_inner(
     }
 }
 
+/// mununu#1307 — what a property with no `over` of its own is about: the system as a whole. That
+/// is the composition when the source has one (the last one declared: a later composition can
+/// only be built over the earlier ones), and the one automaton otherwise. It was the first
+/// automaton in every case, so a property of a machine with parallel regions was checked on
+/// one region, the composition's states were no predicate of its target, and the controller —
+/// which has always taken the composition — was synthesised on a different model than the
+/// property was checked on.
+fn default_property_target(automata: &[AutomatonSpec], compositions: &[CompositionSpec]) -> String {
+    let composition = compositions.last().map(|c| match c {
+        CompositionSpec::Synchronous { name, .. } | CompositionSpec::Asynchronous { name, .. } => {
+            name
+        }
+    });
+    composition
+        .or(automata.first().map(|a| &a.name))
+        .map_or_else(|| "System".to_string(), |name| sanitize(name))
+}
+
 /// Emit properties for explicit automaton encoding.
 fn emit_properties_explicit(
     w: &mut DslWriter,
     properties: &[PropertySpec],
     automata: &[AutomatonSpec],
+    compositions: &[CompositionSpec],
 ) {
     if properties.is_empty() {
         return;
     }
-
-    // Default "over" target: first automaton name
-    let default_over = automata
-        .first()
-        .map(|a| sanitize(&a.name))
-        .unwrap_or_else(|| "System".to_string());
+    let default_over = default_property_target(automata, compositions);
 
     w.write_line("mu_formulas {");
     w.indent();
@@ -1163,6 +1177,61 @@ mod tests {
         // Turn state group
         assert!(result.contains("group turn ="));
         assert_eq!(emit_result.state_count, 8);
+    }
+
+    /// mununu#1307 — what a property with no target is over, for each shape of source: no
+    /// automaton, one automaton, automata with a composition (the composition, not the first
+    /// automaton), and compositions over compositions (the last one declared).
+    #[test]
+    fn x1307_a_property_with_no_target_is_over_the_whole_system() {
+        let automaton = |name: &str| AutomatonSpec {
+            name: name.to_string(),
+            states: Vec::new(),
+            transitions: Vec::new(),
+            controllable_labels: Vec::new(),
+            internal_labels: Vec::new(),
+        };
+        let sync = |name: &str, members: &[&str]| CompositionSpec::Synchronous {
+            name: name.to_string(),
+            members: members.iter().map(|m| m.to_string()).collect(),
+        };
+        let asynchronous = |name: &str, members: &[&str]| CompositionSpec::Asynchronous {
+            name: name.to_string(),
+            members: members.iter().map(|m| m.to_string()).collect(),
+        };
+        let two = [automaton("first"), automaton("second")];
+        for (case, automata, compositions, want) in [
+            ("no automaton", &[][..], Vec::new(), "System"),
+            ("one automaton", &two[..1], Vec::new(), "first"),
+            ("automata, no composition", &two[..], Vec::new(), "first"),
+            (
+                "a synchronous composition",
+                &two[..],
+                vec![sync("whole", &["first", "second"])],
+                "whole",
+            ),
+            (
+                "an asynchronous composition",
+                &two[..],
+                vec![asynchronous("whole", &["first", "second"])],
+                "whole",
+            ),
+            (
+                "a composition over a composition",
+                &two[..],
+                vec![
+                    sync("inner", &["first", "second"]),
+                    asynchronous("outer", &["inner"]),
+                ],
+                "outer",
+            ),
+        ] {
+            assert_eq!(
+                default_property_target(automata, &compositions),
+                want,
+                "{case}"
+            );
+        }
     }
 
     #[test]

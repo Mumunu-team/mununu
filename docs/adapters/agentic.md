@@ -10,7 +10,7 @@ Files under [`examples/agentic/`](../../examples/agentic/) — `mcp_auth.ctxdsl`
 
 ## 2. XState JSON via the existing adapter
 
-Files like `examples/agentic/support_pipeline.xstate.json` use the standard `__mununu` block to declare controllable / uncontrollable events and properties. The XState adapter handles parallel regions and translates them to a synchronous composition.
+Files like `examples/agentic/support_pipeline.xstate.json` use the standard `__mununu` block to declare controllable / uncontrollable events and properties. The XState adapter handles parallel regions and translates them to a synchronous composition; a property with no target of its own is checked on that composition, and a formula names a state by its path joined with underscores (`system_budget_over_limit`).
 
 ## 3. CrewAI JSON via the native CrewAI adapter
 

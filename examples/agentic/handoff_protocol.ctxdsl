@@ -10,29 +10,49 @@
 //     or is recovered
 //   - Recovery: agent failure triggers supervisor recovery path
 //   - No infinite delegation: handoffs eventually lead to completion
+//
+// How the three automata meet. A label that two automata both have is one
+// joint step: it fires only when each of them can take it. So every label an
+// agent shares with the supervisor is a rendezvous, and an agent that must not
+// block a step it only watches has a self-loop on it (IdleA on activate_B).
+// A label only one automaton has is that automaton's own step.
+//
+//   - The supervisor decides with its own controllable labels (pick_A, pick_B,
+//     retry, noop). The effect of a decision is a separate shared label
+//     (activate_A, activate_B), which no controller withholds once decided.
+//   - Each agent reports with its own labels (complete_A, fail_A, ...), so the
+//     supervisor knows which agent finished and the other agent is not asked.
+//   - A handoff is the working agent's step and the supervisor's at once: the
+//     supervisor goes straight to activating the other agent.
+//   - A timeout is the supervisor's clock. It returns every agent to idle,
+//     whatever it was doing: otherwise a timed-out agent would still be
+//     working when the retry activates the other one.
 
 context handoff_protocol {
     alphabet {
+        label task_arrive;
+        label pick_A;
+        label pick_B;
         label activate_A;
         label activate_B;
+        label complete_A;
+        label complete_B;
+        label fail_A;
+        label fail_B;
         label handoff_to_A;
         label handoff_to_B;
-        label return_to_sup;
-        label retry;
-        label task_arrive;
-        label task_complete;
-        label agent_fail;
         label timeout;
+        label retry;
         label noop;
     }
 
     automata {
-        // Supervisor: dispatches tasks, monitors agents, recovers on failure
-        // Controllable labels owned here: activate_A, activate_B, retry, noop
+        // Supervisor: dispatches tasks, monitors agents, recovers on failure.
+        // Its decisions are the controllable labels; all four are its own.
         automaton Supervisor {
             controllable {
-                label activate_A;
-                label activate_B;
+                label pick_A;
+                label pick_B;
                 label retry;
                 label noop;
             }
@@ -40,6 +60,8 @@ context handoff_protocol {
             states {
                 state Idle initial;
                 state Dispatching;
+                state SendingA;
+                state SendingB;
                 state Waiting;
                 state Recovering;
             }
@@ -49,15 +71,23 @@ context handoff_protocol {
                 transition Idle -> Dispatching on label task_arrive;
                 transition Idle -> Idle on label noop;
 
-                // Supervisor dispatches to specialist A or B
-                transition Dispatching -> Waiting on label activate_A;
-                transition Dispatching -> Waiting on label activate_B;
+                // The decision, then its effect on the chosen agent
+                transition Dispatching -> SendingA on label pick_A;
+                transition Dispatching -> SendingB on label pick_B;
+                transition SendingA -> Waiting on label activate_A;
+                transition SendingB -> Waiting on label activate_B;
 
                 // Task completed successfully
-                transition Waiting -> Idle on label task_complete;
+                transition Waiting -> Idle on label complete_A;
+                transition Waiting -> Idle on label complete_B;
+
+                // The working agent hands the task to the other one
+                transition Waiting -> SendingB on label handoff_to_B;
+                transition Waiting -> SendingA on label handoff_to_A;
 
                 // Agent fails or times out
-                transition Waiting -> Recovering on label agent_fail;
+                transition Waiting -> Recovering on label fail_A;
+                transition Waiting -> Recovering on label fail_B;
                 transition Waiting -> Recovering on label timeout;
 
                 // Supervisor retries dispatch
@@ -67,11 +97,11 @@ context handoff_protocol {
         }
 
         // Agent A: specialist that can work on tasks or hand off to B
-        // Controllable labels owned here: handoff_to_B
         automaton AgentA {
-            controllable {
-                label handoff_to_B;
-            }
+            // An agent decides nothing the controller could withhold. The empty
+            // block says so: an automaton with no `controllable` block claims
+            // every label it uses.
+            controllable { }
 
             states {
                 state IdleA initial;
@@ -80,28 +110,31 @@ context handoff_protocol {
             }
 
             transitions {
-                // Activated by supervisor
+                // Activated by supervisor; watches B being activated
                 transition IdleA -> WorkingA on label activate_A;
-                transition IdleA -> IdleA on label noop;
+                transition IdleA -> IdleA on label activate_B;
 
                 // Working: complete, hand off, or fail
-                transition WorkingA -> IdleA on label task_complete;
+                transition WorkingA -> IdleA on label complete_A;
                 transition WorkingA -> HandingOffA on label handoff_to_B;
-                transition WorkingA -> IdleA on label agent_fail;
-                transition WorkingA -> WorkingA on label noop;
+                transition WorkingA -> IdleA on label fail_A;
 
                 // Handoff resolves when B is activated
                 transition HandingOffA -> IdleA on label activate_B;
-                transition HandingOffA -> HandingOffA on label noop;
+
+                // The supervisor's timeout returns the agent to idle
+                transition WorkingA -> IdleA on label timeout;
+                transition HandingOffA -> IdleA on label timeout;
+                transition IdleA -> IdleA on label timeout;
             }
         }
 
         // Agent B: specialist that can work on tasks or hand off to A
-        // Controllable labels owned here: handoff_to_A
         automaton AgentB {
-            controllable {
-                label handoff_to_A;
-            }
+            // An agent decides nothing the controller could withhold. The empty
+            // block says so: an automaton with no `controllable` block claims
+            // every label it uses.
+            controllable { }
 
             states {
                 state IdleB initial;
@@ -110,19 +143,22 @@ context handoff_protocol {
             }
 
             transitions {
-                // Activated by supervisor
+                // Activated by supervisor; watches A being activated
                 transition IdleB -> WorkingB on label activate_B;
-                transition IdleB -> IdleB on label noop;
+                transition IdleB -> IdleB on label activate_A;
 
                 // Working: complete, hand off, or fail
-                transition WorkingB -> IdleB on label task_complete;
+                transition WorkingB -> IdleB on label complete_B;
                 transition WorkingB -> HandingOffB on label handoff_to_A;
-                transition WorkingB -> IdleB on label agent_fail;
-                transition WorkingB -> WorkingB on label noop;
+                transition WorkingB -> IdleB on label fail_B;
 
                 // Handoff resolves when A is activated
                 transition HandingOffB -> IdleB on label activate_A;
-                transition HandingOffB -> HandingOffB on label noop;
+
+                // The supervisor's timeout returns the agent to idle
+                transition WorkingB -> IdleB on label timeout;
+                transition HandingOffB -> IdleB on label timeout;
+                transition IdleB -> IdleB on label timeout;
             }
         }
     }
@@ -134,6 +170,22 @@ context handoff_protocol {
     }
 
     mu_formulas {
+        // Not vacuous: each agent can be put to work, and a handoff can happen.
+        // Without these three, mutex below would hold on a model whose agents
+        // never leave idle.
+        formula agent_a_can_work {
+            over handoff_system;
+            body = mu X. (WorkingA || <> X);
+        }
+        formula agent_b_can_work {
+            over handoff_system;
+            body = mu X. (WorkingB || <> X);
+        }
+        formula handoff_can_happen {
+            over handoff_system;
+            body = mu X. (HandingOffA || <> X);
+        }
+
         // Safety: mutual exclusion — at most one agent working at a time.
         // State predicates WorkingA and WorkingB project from agent members.
         formula mutex {

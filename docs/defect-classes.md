@@ -759,3 +759,21 @@ The seams:
 - `x1350_hide_and_minimize_keep_an_alphabet_label_no_step_carries` (`composition/hide.rs`).
 
 End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_reaches` (`mununu-cli/tests/cli_session.rs`).
+
+### `shipped-example-unloaded`
+
+**What varies:** the model files the repository ships under `examples/` (`.ctxdsl`, `.xstate.json`), and for a model translated from another format, what the adapter makes of the names and the targets its author wrote. A shipped example is a claim that the command beside it in a README works. Until mununu#1307 no test loaded any of them.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| every shipped model | loads with `mununu context summarize`, three times each (a refusal that comes and goes fails too); the files that are not a document on their own are listed with why, and a listed file that loads fails the test | mununu#1307 |
+| a property of a source with a composition and no target of its own (XState with parallel regions, Promela with more than one process, an extraction spec whose formula has no `over`) | over the composition: the last one declared. It was over the first automaton the adapter emitted, so a property of the whole machine was checked on one region, and the controller, which has always taken the composition, was synthesised on another model. The CrewAI adapter emits a composition and no property; TLSF, AIGER and BTOR2 emit one automaton | mununu#1307 |
+| the order of an XState machine's regions, states and controllable labels | name order. They came out of hashed maps: the emitted text, the first automaton and so the default target above changed from run to run, and the shipped example was refused in about one run in three | mununu#1307 |
+| a formula that names a state by its own name in the source (`over_limit`) where the adapter names it by its path (`system_budget_over_limit`) | refused, as any unknown predicate is, and the refusal lists the states of the target and of its members whose name holds the predicate as a whole word. The shipped XState example used the short name (and an inverted modality); it uses the path name now | mununu#1307 |
+| a "fixed" model whose formulas name the state the fix removed (the two `cve_2026_25536_*_fixed` models) | the state is declared and nothing leads to it, so the same formulas read on both variants: the isolation property holds at the initial state of the fixed model and fails on the vulnerable one | mununu#1307 |
+| a composed model whose members never leave their initial state, so a safety property holds on nothing it talks about (`handoff_protocol.ctxdsl`: a label in three alphabets that two members could never take together) | rewritten so each agent works and hands off; three reachability formulas ship beside `mutex`, and `context eval --sanity` on the composition is clean. The verdict of a formula over unreachable states is not flagged by `context eval` without `--sanity` | mununu#1308 |
+| committed extractor output older than the emitter (`codesign_nrf52_twim_i2c/firmware*.ctxdsl`) | does not parse: open, listed in the test with the issue | mununu#1361 (open) |
+| the composition of an XState machine's parallel regions | synchronous, as documented; a statechart moves one region at a time. Open: a rule to decide | mununu#1362 (open) |
+| the examples that are not models (SystemVerilog, verify projects, extraction specs, scripts) | not loaded by the test: open | — |
+
+**Enumerating test:** `every_shipped_example_model_loads` (`mununu-cli/tests/cli_session.rs`) over every model file; the seams are `x1307_a_property_with_no_target_is_over_the_whole_system` (`adapter/emit.rs`, every shape of source), `x1307_a_parallel_machine_translates_the_same_way_every_time_over_its_composition` (`adapter/xstate/mod.rs`, 24 translations of the shipped machine) and `x1307_an_unknown_predicate_lists_the_states_named_like_it` (`context_dsl/realize.rs`).
