@@ -676,6 +676,25 @@ pub struct WitnessMiss {
 }
 
 impl WitnessMiss {
+    /// mununu#1257, mununu#1261 — a `search`-stage miss of a search that ran under `limit` and
+    /// ended there closes with whose limit it was: the setting of the deadline that bound it
+    /// ([`crate::adapter::run_budget::SetBy::remedy`]; mununu's own says no setting moves it), or
+    /// that the run was cancelled. Any other miss, and a search that ended before the limit,
+    /// is returned as it is. The one place the path search's callers get this clause from.
+    pub fn closed_at(mut self, limit: &crate::adapter::run_budget::Budget) -> Self {
+        if self.stage == "search" && limit.expired() {
+            let close = if crate::adapter::run_budget::cancelled() {
+                "the run was cancelled".to_string()
+            } else {
+                limit.set_by().remedy()
+            };
+            if !self.reason.ends_with(&close) {
+                self.reason = format!("{}; {close}", self.reason);
+            }
+        }
+        self
+    }
+
     fn shape(reason: &str) -> Self {
         Self {
             stage: "shape",

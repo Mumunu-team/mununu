@@ -151,6 +151,13 @@ pub struct TrapCertificate {
     /// The shallowest reset → `T` path native BMC found (`None` when `T` is deeper than the bound;
     /// the certificate stands on the portfolio's reach verdict then).
     pub witness: Option<BmcTrace>,
+    /// mununu#1261 — why no path to the trap ships (`witness` is `None`): the stage and the
+    /// reason of the path search, closing with whose limit stopped it when the certificate's
+    /// own check budget did. The certificate stands without a path.
+    pub witness_miss: Option<crate::adapter::reach_rescue::WitnessMiss>,
+    /// mununu#1261 — with a path that is not established the first one: the member whose path
+    /// it is and why no shorter one was looked for or found.
+    pub witness_not_shortest: Option<(&'static str, String)>,
 }
 
 /// The result of a search over one row's candidates.
@@ -434,29 +441,36 @@ fn check_candidate(
             }
             Err(why) => return (CandidateOutcome::Declined(why.to_string()), None),
         };
-    // The certificate stands without a path; a declined finder is said in the log (the report's
-    // channel for it is the verify-auto note — mununu#803 "not covered").
-    let witness = under_check_budget(|| {
-        Some(crate::adapter::reach_rescue::safety_witness(
-            btor2,
-            &dual,
-            reset_pinned,
-            WITNESS_MAX_K,
-        ))
-    });
-    let witness = match witness {
+    // The certificate stands without a path. mununu#1261 — the miss, and a path that is not
+    // established the first one, are returned with the certificate for the caller's report
+    // (they reached only the log).
+    let check = run_budget::Budget::child(
+        &run_budget::current(),
+        Some(TRAP_CHECK_MS),
+        run_budget::SetBy::Mununu,
+    );
+    let found = {
+        let _guard = run_budget::enter(&check);
+        crate::adapter::reach_rescue::safety_witness_by(btor2, &dual, reset_pinned, WITNESS_MAX_K)
+    };
+    let (witness, witness_miss, witness_not_shortest) = match found {
         // mununu#1076 — a carrier of the path search proved the trap unreachable under the
         // certificate's own reachability: the certificate does not stand on a contradiction.
-        Some(Err(miss)) if miss.proved_unreachable() => {
+        Err(miss) if miss.proved_unreachable() => {
             tracing::error!(%miss, signal, "trap certificate: the path search contradicted it");
             return (CandidateOutcome::Contradiction, None);
         }
-        Some(Err(miss)) => {
+        Err(miss) => {
+            // A search the check budget ended says whose limit that is: mununu's own unless a
+            // shorter outer deadline bound it, and then that deadline's setting.
+            let miss = miss.closed_at(&check);
             tracing::warn!(%miss, signal, "trap certificate: no path to the trap shipped");
-            None
+            (None, Some(miss), None)
         }
-        Some(Ok(trace)) => Some(trace),
-        None => None,
+        Ok(path) => {
+            let not_shortest = path.not_shortest.map(|why| (path.by, why));
+            (Some(path.trace), None, not_shortest)
+        }
     };
     (
         CandidateOutcome::Certified,
@@ -468,6 +482,8 @@ fn check_candidate(
             reach_engines,
             reach_unconfirmed,
             witness,
+            witness_miss,
+            witness_not_shortest,
         }),
     )
 }

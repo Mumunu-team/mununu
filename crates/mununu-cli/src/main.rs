@@ -4524,7 +4524,11 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
             "trace_by": o.trace_by,
             "trace_shortest": o.trace_shortest,
             "trace_not_shortest_reason": o.trace_not_shortest_reason,
-            "trace_unavailable_reason": o.trace_unavailable_reason,
+            "trace_unavailable_reason": mununu_core::adapter::btor2::witness::close_bound_miss(
+                o.trace_unavailable_reason,
+                o.trace_unavailable_at_bound,
+                Some("`--witness-max-k`"),
+            ),
             "trace_replay_failed": o
                 .trace_replay_failed
                 .iter()
@@ -4718,7 +4722,12 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
     // mununu#1057 — whether the carrier refuted every shorter depth (the API's field).
     let trace_shortest = witness.as_ref().and_then(|w| w.shortest);
     let trace_unavailable_within_k = witness.as_ref().and_then(|w| w.unavailable_within_k);
-    let trace_unavailable_reason = witness.and_then(|w| w.unavailable_reason);
+    // mununu#1259 — a miss at the depth bound closes with this verb's own flag.
+    let trace_unavailable_reason = mununu_core::adapter::btor2::witness::close_bound_miss(
+        witness.and_then(|w| w.unavailable_reason),
+        trace_unavailable_within_k.is_some(),
+        Some("`--witness-max-k`"),
+    );
     // mununu#1143 — listed with or without `--witness`: the owned IC3 replays inside the engine.
     let trace_replay_failed = mununu_core::api::models::TraceReplayFailureView::list(&outcome);
 
