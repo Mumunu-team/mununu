@@ -885,7 +885,8 @@ pub(super) fn build_notes(
                      state so the verdict can become definite. Sound regardless of K: a wrong bound \
                      only leaves the property at ⊥, never mis-verdicts. (config-inferred) bounds come \
                      from a counter's comparison against a pinned config threshold; (user-supplied) \
-                     from --counter-bound / counter_bounds."
+                     from --counter-bound on `sv verify-auto` or the request's \
+                     `counter_bounds`."
                 .into(),
             items: counter_bounds.to_vec(),
             property: None,

@@ -539,11 +539,19 @@ The reports that state a stop at a time limit:
 | a verb after "on" that the CLI does not have (`sv verify-liveness-all`, merged into another verb at 0.5) | a finding; the scope dropped it without a word, and the clock refusal named one | mununu#1203 |
 | a scoped sentence the source wraps inside a verb name or inside "verbs that take it" | read as the unwrapped sentence; the scan kept the newline and the indentation of the continuation and missed both (two include-directory messages were findings for it before the fix shipped) | mununu#1203 |
 | a verb of the scan's own table that the CLI does not have (`sv verify`) | the test fails on it; four rows listed one and were skipped for it | mununu#1203 |
-| a verb that reaches a module and is missing from the scan's hand-kept row | open, mununu#1253 (`sv emit-btor2-per-module` was one; added by hand) | — |
-| a verb named after an "on" that is not the flag's scope | open, mununu#1254 (no message has the shape; recorded before it has an instance) | — |
+| a verb that reaches a module and is missing from the scan's hand-kept row | every verb the scan reads from the CLI is in a row or in `REACHES_NONE` with a reason, so a new verb fails until its dispatch is read. Re-reading the dispatch added `sv mutate` (the whole of verify-auto), `btor2 verify-liveness` (an AIGER input), `context synth` and the three other `context` verbs that take `--adapter`; eight messages named a flag `sv mutate` does not take and now say "on `sv verify-auto`" | mununu#1253 |
+| a verb that reaches one function of a module (the verbs that take `--reset` call `parse_reset_declarations` of `verify_auto.rs`) | open: a row is a whole file, and listing these verbs there would hold every message of the file to them. Read by hand on 2026-12-21: its messages name `--reset`, which each of those verbs takes, and `--no-gate-reset` only on the branch those callers never ask for | — |
+| a verb the scan cannot read from the CLI (a unit or struct variant: `server`, `mcp`, `library list`, `licence status`) | open: none lifts or decides a design, so none reaches a row today | — |
+| a verb named after an "on" that is not the flag's scope ("`--refine` depends on what `sv lint` reported") | the scope is the "on" a verb follows directly ("on `<verb>`", "on the `<group>` verbs"); any other is prose and the mention is bare | mununu#1254 |
 | a `#[cfg(test)]` module with a visibility (`pub(crate) mod x1324_tests`, whose fixtures a sibling module's tests read) | blanked like `mod` and `pub mod`; it was scanned as product code and its `#[ignore = "… --ignored"]` reported as a flag of no verb | mununu#1324 |
 
-**Enumerating test:** `x1144_a_mid_file_test_module_is_skipped_and_the_code_after_it_kept`, `the_scan_skips_every_test_module_and_keeps_the_code_between_them` (`mod`, `pub mod`, `pub(crate) mod`) and each gate's extended control; for the scope of a flag, `a_flag_named_on_a_verb_group_is_on_every_verb_of_the_group_that_reaches` and `a_verb_the_cli_does_not_have_is_a_finding`.
+| a test module behind a feature (`#[cfg(all(test, feature = "…"))] mod`) | blanked; `not(test)` and `any(test, …)` stay product code | mununu#1226 |
+| `#[cfg(test)] mod tests;` followed by a product item | the declaration ends at its `;`; the old reader took the next braced item as the module and dropped it | mununu#1226 |
+| the attribute quoted in a comment, a string or a raw string | gates nothing | mununu#1226 |
+| a raw string (`r"…"`, `r#"…"#`, with `b` / `c`), a block comment, a character literal wider than one byte | read by one lexer (`source_scan::lex`) that every reader of the directory goes through; a raw string holding a quote used to end the literal early and swap code and text until the quotes paired again | mununu#1220 |
+| a file that is a test module as a whole (`tests.rs` beside `#[cfg(test)] mod tests;`) | left out of every walk of a source directory (`rust_files_under`) | mununu#1220 |
+
+**Enumerating test:** `x1144_a_mid_file_test_module_is_skipped_and_the_code_after_it_kept`, `the_scan_skips_every_test_module_and_keeps_the_code_between_them` (`mod`, `pub mod`, `pub(crate) mod`) and each gate's extended control; for the scope of a flag, `a_flag_named_on_a_verb_group_is_on_every_verb_of_the_group_that_reaches`, `a_verb_the_cli_does_not_have_is_a_finding` and `x1254_a_verb_after_an_on_that_is_not_the_scope_of_the_flag_is_prose`; for the table, `x1253_every_verb_of_the_cli_has_a_place_in_the_reach_table`; for the reader, `x1226_a_test_module_is_skipped_under_every_visibility_and_nothing_else_is`, `x1226_the_attribute_in_a_comment_or_a_literal_starts_no_skip`, `x1220_every_literal_form_is_read_whole_and_says_whether_it_is_raw` and `x1220_a_file_declared_under_the_test_attribute_is_test_only`.
 
 ### `prose-anchored-test`
 
@@ -562,11 +570,11 @@ The reports that state a stop at a time limit:
 | Case | Behaviour | Landed |
 |---|---|---|
 | the `\` lost and the lines joined (a scripted edit, a conflict resolved by hand): the next line's indentation stays inside the sentence | refused by the gate: no string literal of the non-test code under `crates/*/src` holds a run of six or more spaces between two characters of one output line. Text laid out in columns on purpose is listed by file and item, and an entry that matches nothing fails the gate | mununu#1209 (seven literals in four files) |
-| the `\` lost and the line break kept: the message breaks in mid-sentence and the next line is indented | no site on 2026-11-23 at `b7b997d5` (no ordinary literal of the non-test code holds a line break; raw strings do, on purpose). Not gated: the gates' scanner reads a raw string as an ordinary one | open: mununu#1220 |
+| the `\` lost and the line break kept: the message breaks in mid-sentence and the next line is indented | refused by the gate: no ordinary literal of the non-test code holds a line break the source wrote. Text laid out over lines as a whole is a raw string, which the rule does not read (one site was an ordinary literal, the `$shiftx` techmap; it is a raw string now, byte for byte the same text) | mununu#1220 |
 | the space before the `\` lost: two words glued | no site on the same date and commit: every wrap with no space before it opens the literal, follows an emitted `\n`, or follows `/`, `-` or a placeholder. Not gated, because such a wrap is legitimate | — |
 | a run after an emitted `\n`, at either end of a literal, or in a test module | an indentation or padding the program means: passed by construction | the control test |
 
-**Enumerating test:** `no_message_keeps_the_indentation_of_a_wrapped_source_line` (`tests/policy`), over every source file of every crate; its control is `the_scan_tells_a_lost_continuation_from_a_line_the_program_indents`.
+**Enumerating test:** `no_message_keeps_the_indentation_of_a_wrapped_source_line` (`tests/policy`), over every source file of every crate; its control is `the_scan_tells_a_lost_continuation_from_a_line_the_program_indents`; for the kept line break, `x1220_no_ordinary_literal_holds_a_line_break_the_source_wrote` and its control `x1220_the_scan_tells_a_lost_backslash_from_a_continuation_and_a_raw_string`.
 
 ### `trace-minimality-across-members`
 

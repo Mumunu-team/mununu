@@ -64,6 +64,12 @@ const REACH: &[(&str, &[&str])] = &[
             "sv cdc-lint",
             "sv mutate",
             "verify",
+            // mununu#1253 — the `context` verbs that take `--adapter` translate the same formats
+            // through the CLI's loader before they read the model.
+            "context summarize",
+            "context predicates",
+            "context eval",
+            "context synth",
         ],
     ),
     (
@@ -115,14 +121,130 @@ const REACH: &[(&str, &[&str])] = &[
             "sv verify-auto",
         ],
     ),
-    ("src/adapter/slang/verify_auto.rs", &["sv verify-auto"]),
-    // The report text `verify_auto.rs` produces, moved out of it: the same callers, the same verb.
-    ("src/adapter/slang/verify_auto_text.rs", &["sv verify-auto"]),
-    ("src/adapter/xstate/mod.rs", &["verify"]),
-    ("src/adapter/tlsf/parser.rs", &["verify"]),
+    // mununu#1253 — re-read from the dispatch on 2026-12-21: `sv mutate` runs the whole of
+    // verify-auto on each mutant. The verbs that take `--reset` reach one function of the
+    // module, `parse_reset_declarations`; a row is a whole file, so they are not listed (the
+    // open row "a verb that reaches one function of a module" in `docs/defect-classes.md`).
+    (
+        "src/adapter/slang/verify_auto.rs",
+        &["sv verify-auto", "sv mutate"],
+    ),
+    // The report text `verify_auto.rs` produces, moved out of it: the callers of its report.
+    (
+        "src/adapter/slang/verify_auto_text.rs",
+        &["sv verify-auto", "sv mutate"],
+    ),
+    // mununu#1253 — the `context` verbs that take `--adapter` translate the same formats through
+    // the CLI's loader before they read the model.
+    (
+        "src/adapter/xstate/mod.rs",
+        &[
+            "verify",
+            "context summarize",
+            "context predicates",
+            "context eval",
+            "context synth",
+        ],
+    ),
+    (
+        "src/adapter/tlsf/parser.rs",
+        &[
+            "verify",
+            "context summarize",
+            "context predicates",
+            "context eval",
+            "context synth",
+        ],
+    ),
+    // `btor2 verify-liveness` reads an AIGER file with justice constraints through the CLI's
+    // `read_btor2_or_aiger`.
     (
         "src/adapter/aiger/parser.rs",
-        &["verify", "btor2 from-aiger"],
+        &[
+            "verify",
+            "btor2 from-aiger",
+            "btor2 verify-liveness",
+            "context summarize",
+            "context predicates",
+            "context eval",
+            "context synth",
+        ],
+    ),
+];
+
+/// mununu#1253 — the verbs that reach none of the modules of [`REACH`], each with why. With
+/// [`REACH`] it covers the CLI: a verb in neither fails
+/// `every_verb_of_the_cli_has_a_place_in_the_reach_table`, so a new verb is a decision — a row,
+/// or a reason here — and never a default. The table does not prove a row complete (that would
+/// need the call graph); it removes the case where nobody was asked. The verbs are the ones
+/// [`verb_flags`] reads — a variant with an argument struct; `server`, `mcp`, `library list`
+/// and `licence status` are written otherwise and serve or read no design.
+const REACHES_NONE: &[(&str, &str)] = &[
+    ("context merge", "reads and writes CTXDSL; lifts no design"),
+    ("context graph", "renders a CTXDSL model; lifts no design"),
+    (
+        "extraction validate",
+        "checks an extraction spec against its schema",
+    ),
+    (
+        "extraction check",
+        "checks an extraction spec against its sources",
+    ),
+    ("contract validate", "reads a contract file"),
+    ("contract gaps", "reads contract files"),
+    (
+        "contract discover",
+        "reads the corpus index and contract files",
+    ),
+    (
+        "contract sidecars",
+        "reads contract files and writes sidecars",
+    ),
+    ("contract query", "reads contract files"),
+    ("contract review", "reads contract files"),
+    ("codesign couple", "reads a register map and CTXDSL models"),
+    (
+        "codesign emit-chaotic-stub",
+        "writes a CTXDSL stub from a register map",
+    ),
+    (
+        "codesign verify",
+        "composes CTXDSL models and evaluates a formula on them",
+    ),
+    ("codesign import-svd", "reads an SVD file"),
+    (
+        "codesign extract-c",
+        "reads C source through the extraction framework",
+    ),
+    (
+        "codesign emit-cmsis-header",
+        "writes a C header from a register map",
+    ),
+    (
+        "codesign reconcile-labels",
+        "reads CTXDSL models and a register map",
+    ),
+    (
+        "memory check",
+        "reads the verify configuration's memory postures",
+    ),
+    ("templates", "lists the built-in CTXDSL templates"),
+    ("library emit", "writes a bundled model"),
+    (
+        "internal-engine-eval",
+        "a child process of the exact engine: the parent verb's flags apply",
+    ),
+    (
+        "sv validate",
+        "checks a sidecar against its schema; lifts nothing",
+    ),
+    (
+        "sv extract-sva",
+        "lists the SVA of a design through slang; lifts nothing through yosys",
+    ),
+    (
+        "btor2 discover",
+        "parses a BTOR2 file and proposes predicates; runs no engine of the table",
     ),
 ];
 
@@ -380,13 +502,31 @@ fn flag_mentions(lit: &str) -> Vec<(String, Option<String>, String)> {
     out
 }
 
-/// The verbs (or verb groups) a clause names after "on": the backticked tokens that are verbs.
+/// mununu#1254 — the part of a clause that names where the flag is, when the clause has one: the
+/// text after the first "on" that a verb follows directly — "on `<verb>`" or "on the `<group>`
+/// verbs", the two forms the messages use ("`--top` on `sv lint`", "`--timeout-ms` scales the
+/// allowance on the `btor2` verbs"). Any other "on" is prose ("`--refine` depends on what `sv
+/// lint` reported"): a verb named later in such a clause is not the flag's scope, and the
+/// clause is read as a bare mention, checked on every verb that reaches the module.
+fn scope_text(tail: &str) -> Option<&str> {
+    let mut from = 0;
+    while let Some(found) = tail[from..].find(" on ") {
+        let after = &tail[from + found + 4..];
+        if after.starts_with('`') || after.starts_with("the `") {
+            return Some(after);
+        }
+        from += found + 4;
+    }
+    None
+}
+
+/// The verbs (or verb groups) a clause names as the flag's scope: the backticked tokens after
+/// the flag's own "on" ([`scope_text`]) that are verbs.
 fn scope_of(tail: &str, verbs: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
-    let Some(at) = tail.find(" on ") else {
+    let Some(mut rest) = scope_text(tail) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    let mut rest = &tail[at + 4..];
     while let Some(start) = rest.find('`') {
         let after = &rest[start + 1..];
         let Some(end) = after.find('`') else { break };
@@ -406,10 +546,10 @@ fn verbs_named_that_the_cli_lacks(
     tail: &str,
     verbs: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<String> {
-    let Some(at) = tail.find(" on ") else {
+    let Some(scope) = scope_text(tail) else {
         return Vec::new();
     };
-    tail[at + 4..]
+    scope
         .split('`')
         .skip(1)
         .step_by(2)
@@ -926,5 +1066,117 @@ fn a_verb_the_cli_does_not_have_is_a_finding() {
             check_literal(clean, &["sv verify-auto"], &verbs).is_empty(),
             "{clean}"
         );
+    }
+}
+
+/// mununu#1254 — the scope of a flag is the "on" that follows the flag, and no other. The
+/// sentence of the issue names a verb after an "on" that is prose: read the old way the flag
+/// was checked on `sv lint` alone; it is a bare mention, checked on every verb that reaches.
+#[test]
+fn x1254_a_verb_after_an_on_that_is_not_the_scope_of_the_flag_is_prose() {
+    let root = repo_root();
+    let verbs = verb_flags(&root);
+    let scope = |sentence: &str| -> Vec<Vec<String>> {
+        flag_mentions(sentence)
+            .into_iter()
+            .map(|(_, _, tail)| scope_of(&tail, &verbs))
+            .collect()
+    };
+    let none: Vec<String> = Vec::new();
+    // Each form the messages use for a scope, and the verbs it names.
+    for (sentence, want) in [
+        (
+            "pass `--top` on `sv verify-auto` to name the root module of the design",
+            vec!["sv verify-auto"],
+        ),
+        (
+            "pass --top on `sv verify-auto` or `sv lint` to name the root module",
+            vec!["sv verify-auto", "sv lint"],
+        ),
+        (
+            "`--timeout-ms` scales the nominal allowance on the `btor2` verbs that take it",
+            vec!["btor2"],
+        ),
+        (
+            "`--engine exact-symbolic` on `btor2 verify` reads the memory itself",
+            vec!["btor2 verify"],
+        ),
+    ] {
+        let want: Vec<String> = want.into_iter().map(str::to_string).collect();
+        assert_eq!(scope(sentence)[0], want, "{sentence}");
+    }
+    // An "on" no verb follows directly: the verb named after it is not a scope.
+    for sentence in [
+        "`--refine` depends on what `sv lint` reported for the design before it",
+        "--refine depends on what `sv lint` reported for the design before it",
+        "`--refine` is read on every run that `sv lint` has seen the design of",
+    ] {
+        assert_eq!(scope(sentence)[0], none, "{sentence}");
+    }
+    // What the check then does with such a sentence, on a flag `sv verify-auto` takes and
+    // `sv discover` does not (asserted by the test above). Read the old way, the first was a
+    // false finding on `sv discover` and the second passed.
+    let names_a_verb_without_it = "`--merge-clock-domains` depends on what `sv discover` \
+                                   reported for the design before it";
+    assert_eq!(
+        check_literal(names_a_verb_without_it, &["sv verify-auto"], &verbs),
+        vec![],
+        "the flag is on the one verb that reaches the message: nothing to find"
+    );
+    let names_a_verb_with_it = "`--merge-clock-domains` depends on what `sv verify-auto` \
+                                reported for the design before it";
+    assert_eq!(
+        check_literal(
+            names_a_verb_with_it,
+            &["sv verify-auto", "sv discover"],
+            &verbs
+        ),
+        vec![Finding {
+            flag: "--merge-clock-domains".into(),
+            not_on: vec!["sv discover".into()],
+        }],
+        "a verb that reaches the message and lacks the flag is found"
+    );
+}
+
+/// mununu#1253 — every verb of the CLI is in a row of [`REACH`] or in [`REACHES_NONE`] with a
+/// reason, and in one of the two only. A verb added to the CLI fails here until someone reads
+/// its dispatch and decides which modules it reaches.
+#[test]
+fn x1253_every_verb_of_the_cli_has_a_place_in_the_reach_table() {
+    let verbs = verb_flags(&repo_root());
+    assert!(verbs.len() > 40, "{} verbs read from the CLI", verbs.len());
+    let reaching: BTreeSet<&str> = REACH.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+    let none: BTreeSet<&str> = REACHES_NONE.iter().map(|(v, _)| *v).collect();
+    assert_eq!(
+        none.len(),
+        REACHES_NONE.len(),
+        "REACHES_NONE names a verb twice"
+    );
+
+    let undecided: Vec<&str> = verbs
+        .keys()
+        .map(String::as_str)
+        .filter(|v| !reaching.contains(v) && !none.contains(v))
+        .collect();
+    assert!(
+        undecided.is_empty(),
+        "verb(s) of the CLI in no row of REACH and not in REACHES_NONE: {undecided:?}. Read the \
+         verb's dispatch in crates/mununu-cli/src/main.rs: add it to the row of every module of \
+         REACH it can reach, or to REACHES_NONE with why it reaches none. Until then a message \
+         of a module it reaches can name a flag it does not take, and the scan passes."
+    );
+    let both: Vec<&&str> = none.intersection(&reaching).collect();
+    assert!(
+        both.is_empty(),
+        "verb(s) in a row of REACH and in REACHES_NONE: {both:?}"
+    );
+    let gone: Vec<&&str> = none.iter().filter(|v| !verbs.contains_key(**v)).collect();
+    assert!(
+        gone.is_empty(),
+        "REACHES_NONE lists verb(s) the CLI does not have: {gone:?}"
+    );
+    for (verb, why) in REACHES_NONE {
+        assert!(why.len() >= 12, "`{verb}` has no reason: {why:?}");
     }
 }
