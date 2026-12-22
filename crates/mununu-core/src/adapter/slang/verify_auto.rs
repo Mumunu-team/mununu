@@ -339,6 +339,17 @@ impl PortfolioAttribution {
 }
 
 impl PropertyVerdict {
+    /// mununu#1368 — the row carries an engine-contradiction alarm: two engines gave opposite
+    /// definite verdicts on it, so one of them is unsound here. The alarm is the row's final
+    /// word in this run: no later portfolio member, re-plan or rescue runs it, and the merge
+    /// adopts no other member's verdict for it (any of those would pick a side).
+    pub fn is_alarmed(&self) -> bool {
+        matches!(
+            self.bottom_reason,
+            Some(BottomReason::EngineContradiction { .. })
+        )
+    }
+
     /// The row's counterexample as every surface shows it: a [`crate::trace::Trace`] with the
     /// design's names, the verifier's cells under `monitor`, the injections that fire on
     /// `faults`, and no clock or added input ([`crate::trace::TraceNames::tidy`]). `None` when the
@@ -5119,6 +5130,38 @@ pub fn merge_portfolio_reports(
             .iter()
             .any(|(_, p)| outcome_definite(&p.outcome) == Some(false));
 
+        // mununu#1368 — a member that withheld its own row as an engine contradiction (its
+        // cross-check refuted its verdict, mununu#1076) has an alarm, not a ⊥: the row ships as
+        // that alarm whatever the other members say. Before this the alarm counted as
+        // "undecided" and the next member's HOLDS shipped under it.
+        if let Some((label, alarmed)) = candidates.iter().find(|(_, p)| p.is_alarmed()) {
+            let others: Vec<String> = candidates
+                .iter()
+                .filter(|(l, _)| l != label)
+                .filter_map(|(l, p)| {
+                    outcome_definite(&p.outcome).map(|holds| {
+                        format!("{} from {l}", if holds { "holds" } else { "violated" })
+                    })
+                })
+                .collect();
+            let mut detail = match &alarmed.bottom_reason {
+                Some(BottomReason::EngineContradiction { detail }) => detail.clone(),
+                _ => prop.name.clone(),
+            };
+            if !others.is_empty() {
+                detail.push_str(&format!(
+                    "; not adopted over the alarm: {}",
+                    others.join(", ")
+                ));
+            }
+            contradictions.push(format!("{}: raised by {label}: {detail}", prop.name));
+            prop.outcome = VerifyOutcome::Unknown { unknown_cells: 0 };
+            prop.bottom_reason = Some(BottomReason::EngineContradiction { detail });
+            prop.counterexample = None;
+            prop.decided_by = None;
+            continue;
+        }
+
         if has_true && has_false {
             // CONTRADICTION — one engine is unsound on this design. Degrade to ⊥, loudly.
             let trues: Vec<&str> = candidates
@@ -8702,6 +8745,12 @@ pub(crate) fn escalate_bottom_with_slice(
         if matches!(prop.bottom_reason, Some(BottomReason::NotAttempted)) {
             continue;
         }
+        // mununu#1368 — an alarmed row is not undecided: a rescue is one more engine, and its
+        // verdict would pick a side of a contradiction. Here for the same reason as the row
+        // above: every re-plan reaches this loop.
+        if prop.is_alarmed() {
+            continue;
+        }
         // mununu#490 — same ceiling guard as the main per-property loop: if the
         // process is out of memory, abstaining here is strictly safer than starting
         // an escalation that may abort mid-BDD-blast. The main loop's Unknown
@@ -10674,6 +10723,61 @@ mod tests {
                 .all(|n| n.property.as_deref() != Some("not_selected")),
             "no note names the row that was not attempted: {:?}",
             merged.notes.iter().map(|n| &n.kind).collect::<Vec<_>>()
+        );
+    }
+
+    /// mununu#1368 — a row that carries an engine-contradiction alarm is not undecided: the
+    /// re-plan's rescue, which decides its sibling on the same design, leaves it as it is. A
+    /// rescue is one more engine, and its HOLDS over the alarm is what shipped before.
+    #[test]
+    fn x1368_replan_merged_leaves_an_alarmed_row_alone() {
+        const DESIGN: &str =
+            "1 sort bitvec 4\n2 state 1 big\n3 zero 1\n4 init 1 2 3\n5 next 1 2 2\n";
+        let row = |name: &str, reason: BottomReason| PropertyVerdict {
+            name: name.to_string(),
+            label: None,
+            kind: crate::adapter::slang::translate::SvaKind::Assert,
+            formula: "nu X. ((big == 0) && [] X)".to_string(),
+            outcome: VerifyOutcome::Unknown { unknown_cells: 0 },
+            seeded_predicates: Vec::new(),
+            counterexample: None,
+            bottom_reason: Some(reason),
+            decided_by: None,
+            vacuity: None,
+            portfolio: None,
+        };
+        let alarm = "Violated@[exact-symbolic] vs Holds@[ic3]";
+        let mut merged = AutoVerifyReport {
+            properties: vec![
+                row(
+                    "alarmed",
+                    BottomReason::EngineContradiction {
+                        detail: alarm.to_string(),
+                    },
+                ),
+                row("open", BottomReason::UnclassifiedBottom),
+            ],
+            ..Default::default()
+        };
+        replan_merged(&mut merged, DESIGN, &[], &VerifyAutoOptions::default());
+        let alarmed = &merged.properties[0];
+        assert!(
+            matches!(alarmed.outcome, VerifyOutcome::Unknown { .. }),
+            "{:?}",
+            alarmed.outcome
+        );
+        assert!(
+            matches!(&alarmed.bottom_reason, Some(BottomReason::EngineContradiction { detail }) if detail == alarm),
+            "{:?}",
+            alarmed.bottom_reason
+        );
+        assert!(alarmed.decided_by.is_none(), "{:?}", alarmed.decided_by);
+        // The control: the same rescue decides the row beside it, so the alarmed row was left
+        // alone by choice and not because nothing ran.
+        assert!(
+            matches!(merged.properties[1].outcome, VerifyOutcome::Holds),
+            "{:?}",
+            merged.properties[1].outcome
         );
     }
 
