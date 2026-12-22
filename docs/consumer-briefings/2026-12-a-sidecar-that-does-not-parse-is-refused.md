@@ -35,7 +35,7 @@
 - **Fixes:** #1267 and #1263 (the silence, and the flag that did nothing: retired by the founder's rule of 2026-12-22).
 - **Class:** `sidecar-read-as-nothing` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1267_every_taker_of_a_user_sidecar_refuses_one_that_does_not_parse`, `x1267_a_sidecar_that_does_not_parse_is_refused_where_the_command_line_takes_it`, `x1267_context_import_refuses_a_sidecar_its_engine_cannot_parse`, `x1267_a_project_sidecar_that_does_not_parse_fails_its_source`, `x1263_btor2_cegar_says_that_a_sidecars_reset_simulation_is_not_read`, `r_s2b_6_translate_says_the_reset_simulation_did_not_run_without_a_source`.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 143 passed, 0 failed, 0 CRASHED — head d463843c (`make e2e` in `mununu-sva`, `main` merged in)
 
 ## Not covered here
 
