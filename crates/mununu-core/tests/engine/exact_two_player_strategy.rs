@@ -259,3 +259,26 @@ fn the_strategy_and_the_verdict_agree_when_only_some_initial_states_win() {
         "the strategy must agree with the verdict: {s:?}"
     );
 }
+
+/// mununu#1370 — what varies is where a reachable state sits against the attractor of `good`:
+/// in it (rank 0), a step or more away (rank k), or nowhere (it cannot reach `good`). `st` goes
+/// 0 → 1 → 2 on `go`, and 0 → 3 on `trip`; 2 and 3 hold. With `good = st == 2` the trap 3 is
+/// reachable and cannot win. It used to be listed with rank 0 and no forced input, the same row
+/// as the goal.
+#[test]
+fn x1370_a_reachable_state_that_cannot_reach_the_goal_has_no_row() {
+    const TRAP: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 go\n4 input 1 trip\n5 zero 2\n\
+                        6 one 2\n7 constd 2 2\n8 constd 2 3\n9 state 2 st\n10 init 2 9 5\n\
+                        11 eq 1 9 5\n12 eq 1 9 6\n13 ite 2 3 6 5\n14 ite 2 4 8 13\n\
+                        15 ite 2 12 7 9\n16 ite 2 11 14 15\n17 next 2 9 16\n";
+    let strategy = exact_env_positional_strategy(TRAP, "st == 2").expect("a strategy exists");
+    let rows: Vec<(u128, u32)> = strategy
+        .entries
+        .iter()
+        .map(|e| (e.state_value, e.rank))
+        .collect();
+    assert_eq!(rows, [(2, 0), (1, 1), (0, 2)], "{:?}", strategy.entries);
+    let start = &strategy.entries[2];
+    assert_eq!(start.forced_inputs.get("go"), Some(&1), "{start:?}");
+    assert_eq!(start.forced_inputs.get("trip"), Some(&0), "{start:?}");
+}
