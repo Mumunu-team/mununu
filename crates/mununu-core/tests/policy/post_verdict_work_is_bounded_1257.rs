@@ -40,6 +40,7 @@ const REPORT_PARAM: &str = "report: &mut AutoVerifyReport";
 const BUDGET_MARKERS: &[&str] = &[
     "safety_path_under_slice(",
     "under_rescue_slice(",
+    "under_slice_naming_its_stop(",
     "Budget::child(",
 ];
 
@@ -89,7 +90,14 @@ const PASSES: &[(&str, Time)] = &[
     ("note_free_start_values", Time::NoSearch),
     ("note_x_constants", Time::NoSearch),
     ("withhold_violated_over_free_leaves", Time::NoSearch),
-    ("attach_repair_candidates", Time::Open("mununu#1260")),
+    (
+        "attach_repair_candidates",
+        Time::Through(&["attach_repair_candidates_within"]),
+    ),
+    (
+        "attach_repair_candidates_within",
+        Time::Bounded("under_slice_naming_its_stop("),
+    ),
     ("attach_involves", Time::NoSearch),
     ("drop_stale_bottom_reasons", Time::NoSearch),
     ("refresh_abstraction_posture", Time::NoSearch),
@@ -101,7 +109,11 @@ const PASSES: &[(&str, Time)] = &[
     ("fill_pinned", Time::NoSearch),
     (
         "check_antecedent_vacuity",
-        Time::Bounded("under_rescue_slice("),
+        Time::Through(&["check_antecedent_vacuity_within"]),
+    ),
+    (
+        "check_antecedent_vacuity_within",
+        Time::Bounded("under_slice_naming_its_stop("),
     ),
     (
         "finish_fault_posture",
