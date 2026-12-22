@@ -234,7 +234,7 @@ pub enum CltsError {
     /// The chosen identifier storage type cannot encode the requested value.
     #[error("{kind} identifier overflow (value {value})")]
     IdOverflow { kind: &'static str, value: usize },
-    /// Composition error: controllable or internal actions are shared between automata.
+    /// Composition error: a label is claimed (controllable or internal) by more than one automaton.
     #[error("composition error: {0}")]
     CompositionError(String),
 }

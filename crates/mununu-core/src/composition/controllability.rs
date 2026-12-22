@@ -4,69 +4,138 @@
 //! - validates mutual exclusivity of controllable/internal actions across CLTSs, and
 //! - inspects composed transitions for uncontrollable labels.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::clts::{
     Clts, CltsError, CltsResult, DefaultLabelIdx, DefaultStateIdx, LabelId, Transition,
 };
+
+/// How an automaton claims a label: it decides the label (controllable) or hides it (internal).
+/// A label a member merely takes is uncontrollable there, and is no claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimClass {
+    Controllable,
+    Internal,
+}
+
+impl ClaimClass {
+    fn word(self) -> &'static str {
+        match self {
+            ClaimClass::Controllable => "controllable",
+            ClaimClass::Internal => "internal",
+        }
+    }
+}
+
+/// The automaton that claims a label, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelClaim {
+    pub owner: String,
+    pub class: ClaimClass,
+}
+
+/// The labels a composition's members claim, by label name.
+pub type LabelClaims = BTreeMap<String, LabelClaim>;
+
+/// The labels `clts` claims: its controllable and its internal alphabet, under the name
+/// `owner`.
+pub fn label_claims(owner: &str, clts: &Clts<DefaultStateIdx, DefaultLabelIdx>) -> LabelClaims {
+    let mut claims = LabelClaims::new();
+    for (alphabet, class) in [
+        (clts.controllable_alphabet(), ClaimClass::Controllable),
+        (clts.internal_alphabet(), ClaimClass::Internal),
+    ] {
+        for name in ControllabilityChecker::collect_label_names(clts, alphabet) {
+            claims.insert(
+                name,
+                LabelClaim {
+                    owner: owner.to_string(),
+                    class,
+                },
+            );
+        }
+    }
+    claims
+}
+
+/// mununu#1354 — the rule of a composition's label classes, over ALL its members at once: a
+/// label is controllable or internal in at most one member, and every other member takes it
+/// as uncontrollable. A second claim is refused whatever its class: two controllable, two
+/// internal, or one of each.
+///
+/// The pairwise check this replaces compared the two operands of each fold. A product does
+/// not carry its members' claims (a label one member decides and another takes is
+/// uncontrollable in the product, mununu#592; one a member hides stays internal), so whether
+/// a second claim met the first depended on which pair was folded first — on the members'
+/// order and, on the `verify` path, on their names. The claims are joined here before any
+/// fold, so the answer is the same in every order; a composition used as a member brings the
+/// claims of its own members.
+///
+/// Returns the joined claims (for a composition that is itself a member of another), or the
+/// refusal naming every label claimed twice with both claimants.
+pub fn join_label_claims(
+    members: impl IntoIterator<Item = LabelClaims>,
+) -> CltsResult<LabelClaims> {
+    let mut joined = LabelClaims::new();
+    let mut twice: BTreeMap<String, Vec<LabelClaim>> = BTreeMap::new();
+    for claims in members {
+        for (label, claim) in claims {
+            match joined.get(&label) {
+                None => {
+                    joined.insert(label, claim);
+                }
+                // One automaton listed twice claims nothing twice.
+                Some(first) if first.owner == claim.owner => {}
+                Some(first) => {
+                    let all = twice.entry(label).or_insert_with(|| vec![first.clone()]);
+                    if !all.contains(&claim) {
+                        all.push(claim);
+                    }
+                }
+            }
+        }
+    }
+    if twice.is_empty() {
+        return Ok(joined);
+    }
+    let listed = twice
+        .iter()
+        .map(|(label, claims)| {
+            let mut by: Vec<String> = claims
+                .iter()
+                .map(|c| format!("{} in `{}`", c.class.word(), c.owner))
+                .collect();
+            by.sort();
+            format!("`{label}` ({})", by.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(CltsError::CompositionError(format!(
+        "label(s) claimed by more than one automaton: {listed}. A label belongs to the one \
+         automaton that decides it or hides it: keep it in that automaton's `controllable {{ … }}` \
+         or `internal {{ … }}` block, and remove it from those blocks in every other member, \
+         which then takes it as uncontrollable."
+    )))
+}
 
 /// Helper for validating controllability constraints during composition.
 #[derive(Debug, Default)]
 pub(crate) struct ControllabilityChecker;
 
 impl ControllabilityChecker {
-    /// Validates that controllable and internal actions are mutually exclusive between automata.
-    ///
-    /// Rule: When composing CLTSs, controllable and internal actions must be mutually exclusive.
-    /// No two automata taking part in a composition should share controllable or internal actions.
-    /// Uncontrollable actions (e.g., input signals) can be shared, as they are controlled by the
-    /// environment.
+    /// The rule of [`join_label_claims`] for the two operands of one [`super::compose`] call:
+    /// a label is controllable or internal in at most one of them. A composition of more
+    /// members joins the claims of all of them before it folds (CTXDSL realization), because
+    /// a product does not carry its members' claims.
     pub(crate) fn validate_composition(
         left: &Clts<DefaultStateIdx, DefaultLabelIdx>,
         right: &Clts<DefaultStateIdx, DefaultLabelIdx>,
     ) -> CltsResult<()> {
-        // Collect controllable label names from both CLTSs.
-        let left_controllable_names = Self::collect_label_names(left, left.controllable_alphabet());
-        let right_controllable_names =
-            Self::collect_label_names(right, right.controllable_alphabet());
-
-        // Check for shared controllable actions (by name).
-        let shared_controllable: Vec<String> = left_controllable_names
-            .intersection(&right_controllable_names)
-            .cloned()
-            .collect();
-
-        if !shared_controllable.is_empty() {
-            return Err(CltsError::CompositionError(format!(
-                "controllable actions shared between automata: {}. A controllable action \
-                 belongs to the one automaton that decides it: keep it in that automaton's \
-                 `controllable {{ … }}` block and let the others take it as uncontrollable. \
-                 In a composition of three or more automata the two may not be neighbours in \
-                 the member list.",
-                shared_controllable.join(", ")
-            )));
-        }
-
-        // Collect internal label names from both CLTSs.
-        let left_internal_names = Self::collect_label_names(left, left.internal_alphabet());
-        let right_internal_names = Self::collect_label_names(right, right.internal_alphabet());
-
-        // Check for shared internal actions (by name).
-        let shared_internal: Vec<String> = left_internal_names
-            .intersection(&right_internal_names)
-            .cloned()
-            .collect();
-
-        if !shared_internal.is_empty() {
-            return Err(CltsError::CompositionError(format!(
-                "internal actions shared between automata: {}. An internal action belongs \
-                 to one automaton: rename one copy, or declare it in that automaton's \
-                 `internal {{ … }}` block only.",
-                shared_internal.join(", ")
-            )));
-        }
-
-        Ok(())
+        join_label_claims([
+            label_claims("the left operand", left),
+            label_claims("the right operand", right),
+        ])
+        .map(|_| ())
     }
 
     /// Collects the concrete label names for all labels in `alphabet`.

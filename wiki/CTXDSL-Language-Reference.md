@@ -268,8 +268,10 @@ Prefer the braced form. A comma reads like "or" to most people, and that misread
 harmless: under composition a compound action pairs only with a partner transition whose
 shared-alphabet projection is **set-identical**, so a compound nobody can match makes the
 automaton freeze. A real 7-automaton model collapsed to one reachable state that way, with a
-safety property holding vacuously (mununu#570). Realizing a composition that contains one is an
-error naming the vector and the partner; a composition that means to disable the action declares it:
+safety property holding vacuously (mununu#570). Realizing a composition in which one
+fires on no reachable step is an error naming the vector and the automaton that wrote it, whatever
+the automata are called or the order they are listed in (mununu#1351); a composition that means to
+disable the action declares it:
 
 ```
 synchronous Sys { members [Owner, Partner]; allow_dead_vectors; }
@@ -342,7 +344,7 @@ composition {
 }
 ```
 
-After `members`, a composition may carry options, one statement each: `allow_dead_vectors;` keeps a compound action no partner can match as a warning instead of an error, and `fairness weak;` (asynchronous only) reads `ltl` bodies over the composition's fair paths.
+After `members`, a composition may carry options, one statement each: `allow_dead_vectors;` keeps a compound action that never fires in the composition as a warning instead of an error, and `fairness weak;` (asynchronous only) reads `ltl` bodies over the composition's fair paths.
 
 When using parameterized automata, member references can include an index to select a specific instance:
 
