@@ -7714,6 +7714,9 @@ pub struct StrategyEntry {
     pub forced_inputs: BTreeMap<String, u128>,
 }
 
+/// mununu#1370 — a reachable state that cannot reach `good` (so `AG EF good` is false there) has
+/// no row.
+///
 /// P2.5-E — synthesize the full positional environment strategy for `AG EF good` (see
 /// [`PositionalStrategy`]). `None` when `good` is not a resolvable `REG op VALUE` state atom over a state
 /// register, the model can't be built (over-cap / array / input-atom), or `good` is unreachable from the
@@ -8777,13 +8780,19 @@ impl BddBitBlaster {
             if !visited.insert(s.clone()) {
                 continue;
             }
-            let k = self.rank_of(&s, &layers)?;
             for ns in self.concrete_successors(&exact, &s)? {
                 if !visited.contains(&ns) {
                     frontier.push(ns);
                 }
             }
-            reached.push((s, k));
+            // mununu#1370 — only a state that can reach `good` carries a row. A reachable state
+            // in no attractor layer (a trap: an error or locked state, once the reset is held)
+            // used to get `rank_of`'s 0 and read as a state already in `good`; through the
+            // per-value minimum it also erased the real row of its control state.
+            if self.in_layer(&self.state_minterm(&s)?, &winning)? {
+                let k = self.rank_of(&s, &layers)?;
+                reached.push((s, k));
+            }
         }
         // The min rank per state-register value (its shortest distance to `good`).
         let min_rank = min_rank_by_value(&reached, reg_name);
