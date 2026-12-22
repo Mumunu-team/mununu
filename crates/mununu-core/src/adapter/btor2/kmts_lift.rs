@@ -4815,7 +4815,12 @@ mod tests {
     #[test]
     fn r2_step5_bdd_postimage_matches_the_smt_postimage_cell_for_cell() {
         use std::collections::{BTreeMap, HashMap};
-        const I2C: &str = include_str!("../../../tests/fixtures/wall_classes/i2c_scl_padoen.btor");
+        // The asynchronous reset held inactive, as a run that declares it leaves the model: a
+        // register behind a reset still free is not a state cell by name (mununu#1346).
+        let (i2c, _) = crate::adapter::btor2::pin::pin_inputs_to_constants(
+            include_str!("../../../tests/fixtures/wall_classes/i2c_scl_padoen.btor"),
+            &[("arst_i".to_string(), 1)],
+        );
         const HELD_AND_FREE: &str = "1 sort bitvec 1\n2 state 1 reg_a\n3 state 1 reg_b\n4 zero 1\n\
                                      5 init 1 2 4\n6 init 1 3 4\n7 next 1 2 4\n8 input 1 in\n\
                                      9 next 1 3 8\n";
@@ -4846,7 +4851,7 @@ mod tests {
                 vec![spec("a", "reg_a", 1), spec("b", "reg_b", 1)],
                 HashMap::new(),
             ),
-            ("i2c |P|=6", I2C, i2c_preds, HashMap::new()),
+            ("i2c |P|=6", i2c.as_str(), i2c_preds, HashMap::new()),
             // An out-of-range literal: `reg_b == 2` on a 1-bit register is an always-false atom.
             // The SMT lowering used to MASK the literal to the width (`reg_b == 0`, a different
             // atom) while the BDD backend, the simulator and the exact engine never did; this row
@@ -4909,7 +4914,12 @@ mod tests {
     fn hyper_must_from_the_exact_may_map_equals_the_solver_proved_hyper_must() {
         use crate::adapter::sts_ir::{BtorSts, SmtEncode};
         use std::collections::HashMap;
-        const I2C: &str = include_str!("../../../tests/fixtures/wall_classes/i2c_scl_padoen.btor");
+        // The asynchronous reset held inactive, as a run that declares it leaves the model: a
+        // register behind a reset still free is not a state cell by name (mununu#1346).
+        let (i2c, _) = crate::adapter::btor2::pin::pin_inputs_to_constants(
+            include_str!("../../../tests/fixtures/wall_classes/i2c_scl_padoen.btor"),
+            &[("arst_i".to_string(), 1)],
+        );
         const HELD_AND_FREE: &str = "1 sort bitvec 1\n2 state 1 reg_a\n3 state 1 reg_b\n4 zero 1\n\
                                      5 init 1 2 4\n6 init 1 3 4\n7 next 1 2 4\n8 input 1 in\n\
                                      9 next 1 3 8\n";
@@ -4940,7 +4950,7 @@ mod tests {
                 vec![spec("a", "reg_a", 1), spec("b", "reg_b", 1)],
                 HashMap::new(),
             ),
-            ("i2c |P|=6", I2C, i2c_preds, HashMap::new()),
+            ("i2c |P|=6", i2c.as_str(), i2c_preds, HashMap::new()),
         ];
         for (label, btor2, mut preds, compound) in cases {
             let file = crate::adapter::btor2::parser::parse(btor2).expect("parse");

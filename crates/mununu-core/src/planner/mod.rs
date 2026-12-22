@@ -218,11 +218,13 @@ pub(crate) fn member_options(
 /// 256 s → 1 092 s once the cube's SMT image ran on rows the exact engine decides). Trade-off,
 /// recorded: the runtime contradiction alarm of the merge no longer fires in sequential mode on a
 /// row a member skipped; the parallel mode and the census stay the differential check.
+/// mununu#1368 — and the rows a member alarmed on (an engine contradiction): the alarm is the
+/// row's verdict for the run, so the next member leaves them alone too.
 pub(crate) fn decided_rows(report: &AutoVerifyReport) -> std::collections::HashSet<String> {
     report
         .properties
         .iter()
-        .filter(|p| outcome_definite(&p.outcome).is_some())
+        .filter(|p| outcome_definite(&p.outcome).is_some() || p.is_alarmed())
         .map(|p| p.name.clone())
         .collect()
 }
@@ -1007,6 +1009,43 @@ mod tests {
             "{d:?}"
         );
         let _ = BottomReason::NotAttempted; // the variant the skipped rows carry
+    }
+
+    /// mununu#1368 — a row a member alarmed on (an engine contradiction) is settled for the run:
+    /// the next sequential member leaves it alone, as it does a definite row. An `Unknown` with
+    /// any other reason is still everyone's to try.
+    #[test]
+    fn x1368_decided_rows_lists_an_alarmed_row() {
+        use super::decided_rows;
+        use crate::adapter::slang::verify_auto::{BottomReason, PropertyVerdict};
+        let row = |name: &str, reason: BottomReason| PropertyVerdict {
+            name: name.to_string(),
+            label: None,
+            kind: crate::adapter::slang::translate::SvaKind::Assert,
+            formula: "nu X. ((q == 0) && [] X)".to_string(),
+            outcome: VerifyOutcome::Unknown { unknown_cells: 0 },
+            seeded_predicates: Vec::new(),
+            counterexample: None,
+            bottom_reason: Some(reason),
+            decided_by: None,
+            vacuity: None,
+            portfolio: None,
+        };
+        let rep = AutoVerifyReport {
+            properties: vec![
+                row(
+                    "alarmed",
+                    BottomReason::EngineContradiction {
+                        detail: "Violated@[exact-symbolic] vs Holds@[ic3]".to_string(),
+                    },
+                ),
+                row("budget", BottomReason::BudgetExpired),
+                row("open", BottomReason::UnclassifiedBottom),
+            ],
+            ..Default::default()
+        };
+        let d = decided_rows(&rep);
+        assert_eq!(d, ["alarmed".to_string()].into_iter().collect(), "{d:?}");
     }
 
     #[test]

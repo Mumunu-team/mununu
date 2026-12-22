@@ -6803,11 +6803,13 @@ impl ExactSession {
                         anonymous_cuts.join("`, `")
                     )
                 };
+                let reset_note = undeclared_reset_note(&file, reg);
                 return Err(format!(
                     "exact MC: atom `{reg}` is combinationally driven by primary input(s) {inputs}. \
                      The exact-symbolic engine leaves inputs free/quantified, so a temporal \
                      property whose antecedent depends on inputs decouples the antecedent from \
-                     its consequent and would report an unsound verdict. {remedy}{anon_note}"
+                     its consequent and would report an unsound verdict. {remedy}{anon_note}\
+                     {reset_note}"
                 ));
             }
         }
@@ -7714,6 +7716,27 @@ pub struct StrategyEntry {
     pub forced_inputs: BTreeMap<String, u128>,
 }
 
+/// mununu#1346 — the sentence a refusal of an atom adds when the atom is a register behind the
+/// mux of a free input: with a reset not declared, `q` is `rst_n ? q_reg : resetval`, a function
+/// of `rst_n`. Empty otherwise. It names the input and what to do with it, and no flag: the
+/// verbs that reach these refusals declare a reset under different names.
+fn undeclared_reset_note(file: &Btor2File, name: &str) -> String {
+    let inputs = crate::adapter::btor2::parser::free_inputs_muxing_a_register(file, name);
+    if inputs.is_empty() {
+        return String::new();
+    }
+    let listed = inputs
+        .iter()
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        " `{name}` is a register read through a mux on {listed}: if that is a reset of the \
+         design, declare it as one for this run. A declared reset is held inactive, and \
+         `{name}` is then the register itself."
+    )
+}
+
 /// mununu#1370 — a reachable state that cannot reach `good` (so `AG EF good` is false there) has
 /// no row.
 ///
@@ -7925,7 +7948,10 @@ pub fn exact_two_player_strategy(
         controllable.iter().map(|s| s.to_string()).collect();
     bb.two_player_strategy(&file, &good_bdd, &reg, &ctrl)?
         .ok_or_else(|| {
-            format!("exact two-player strategy: `{reg}` is not a state register in the design")
+            format!(
+                "exact two-player strategy: `{reg}` is not a state register in the design{}",
+                undeclared_reset_note(&file, &reg)
+            )
         })
 }
 

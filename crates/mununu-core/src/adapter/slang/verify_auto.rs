@@ -339,6 +339,17 @@ impl PortfolioAttribution {
 }
 
 impl PropertyVerdict {
+    /// mununu#1368 — the row carries an engine-contradiction alarm: two engines gave opposite
+    /// definite verdicts on it, so one of them is unsound here. The alarm is the row's final
+    /// word in this run: no later portfolio member, re-plan or rescue runs it, and the merge
+    /// adopts no other member's verdict for it (any of those would pick a side).
+    pub fn is_alarmed(&self) -> bool {
+        matches!(
+            self.bottom_reason,
+            Some(BottomReason::EngineContradiction { .. })
+        )
+    }
+
     /// The row's counterexample as every surface shows it: a [`crate::trace::Trace`] with the
     /// design's names, the verifier's cells under `monitor`, the injections that fire on
     /// `faults`, and no clock or added input ([`crate::trace::TraceNames::tidy`]). `None` when the
@@ -2277,10 +2288,19 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
         return;
     }
     let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
+    // A register behind a reset the run did not declare has no value alias (mununu#1346), and
+    // is still that register: the name the register-facing verbs list it under.
+    let listed = crate::adapter::btor2::parser::canonical_register_names(&file);
     // The registers by the names the design gives them (an unnamed state by its node id).
     let named = |nids: &mut dyn Iterator<Item = crate::adapter::btor2::ast::Nid>| -> Vec<String> {
         let mut names: Vec<String> = nids
-            .map(|n| symbols.get(&n).cloned().unwrap_or_else(|| format!("n{n}")))
+            .map(|n| {
+                symbols
+                    .get(&n)
+                    .or_else(|| listed.get(&n))
+                    .cloned()
+                    .unwrap_or_else(|| format!("n{n}"))
+            })
             .collect();
         names.sort();
         names.dedup();
@@ -5109,6 +5129,38 @@ pub fn merge_portfolio_reports(
         let has_false = candidates
             .iter()
             .any(|(_, p)| outcome_definite(&p.outcome) == Some(false));
+
+        // mununu#1368 — a member that withheld its own row as an engine contradiction (its
+        // cross-check refuted its verdict, mununu#1076) has an alarm, not a ⊥: the row ships as
+        // that alarm whatever the other members say. Before this the alarm counted as
+        // "undecided" and the next member's HOLDS shipped under it.
+        if let Some((label, alarmed)) = candidates.iter().find(|(_, p)| p.is_alarmed()) {
+            let others: Vec<String> = candidates
+                .iter()
+                .filter(|(l, _)| l != label)
+                .filter_map(|(l, p)| {
+                    outcome_definite(&p.outcome).map(|holds| {
+                        format!("{} from {l}", if holds { "holds" } else { "violated" })
+                    })
+                })
+                .collect();
+            let mut detail = match &alarmed.bottom_reason {
+                Some(BottomReason::EngineContradiction { detail }) => detail.clone(),
+                _ => prop.name.clone(),
+            };
+            if !others.is_empty() {
+                detail.push_str(&format!(
+                    "; not adopted over the alarm: {}",
+                    others.join(", ")
+                ));
+            }
+            contradictions.push(format!("{}: raised by {label}: {detail}", prop.name));
+            prop.outcome = VerifyOutcome::Unknown { unknown_cells: 0 };
+            prop.bottom_reason = Some(BottomReason::EngineContradiction { detail });
+            prop.counterexample = None;
+            prop.decided_by = None;
+            continue;
+        }
 
         if has_true && has_false {
             // CONTRADICTION — one engine is unsound on this design. Degrade to ⊥, loudly.
@@ -8693,6 +8745,12 @@ pub(crate) fn escalate_bottom_with_slice(
         if matches!(prop.bottom_reason, Some(BottomReason::NotAttempted)) {
             continue;
         }
+        // mununu#1368 — an alarmed row is not undecided: a rescue is one more engine, and its
+        // verdict would pick a side of a contradiction. Here for the same reason as the row
+        // above: every re-plan reaches this loop.
+        if prop.is_alarmed() {
+            continue;
+        }
         // mununu#490 — same ceiling guard as the main per-property loop: if the
         // process is out of memory, abstaining here is strictly safer than starting
         // an escalation that may abort mid-BDD-blast. The main loop's Unknown
@@ -10665,6 +10723,61 @@ mod tests {
                 .all(|n| n.property.as_deref() != Some("not_selected")),
             "no note names the row that was not attempted: {:?}",
             merged.notes.iter().map(|n| &n.kind).collect::<Vec<_>>()
+        );
+    }
+
+    /// mununu#1368 — a row that carries an engine-contradiction alarm is not undecided: the
+    /// re-plan's rescue, which decides its sibling on the same design, leaves it as it is. A
+    /// rescue is one more engine, and its HOLDS over the alarm is what shipped before.
+    #[test]
+    fn x1368_replan_merged_leaves_an_alarmed_row_alone() {
+        const DESIGN: &str =
+            "1 sort bitvec 4\n2 state 1 big\n3 zero 1\n4 init 1 2 3\n5 next 1 2 2\n";
+        let row = |name: &str, reason: BottomReason| PropertyVerdict {
+            name: name.to_string(),
+            label: None,
+            kind: crate::adapter::slang::translate::SvaKind::Assert,
+            formula: "nu X. ((big == 0) && [] X)".to_string(),
+            outcome: VerifyOutcome::Unknown { unknown_cells: 0 },
+            seeded_predicates: Vec::new(),
+            counterexample: None,
+            bottom_reason: Some(reason),
+            decided_by: None,
+            vacuity: None,
+            portfolio: None,
+        };
+        let alarm = "Violated@[exact-symbolic] vs Holds@[ic3]";
+        let mut merged = AutoVerifyReport {
+            properties: vec![
+                row(
+                    "alarmed",
+                    BottomReason::EngineContradiction {
+                        detail: alarm.to_string(),
+                    },
+                ),
+                row("open", BottomReason::UnclassifiedBottom),
+            ],
+            ..Default::default()
+        };
+        replan_merged(&mut merged, DESIGN, &[], &VerifyAutoOptions::default());
+        let alarmed = &merged.properties[0];
+        assert!(
+            matches!(alarmed.outcome, VerifyOutcome::Unknown { .. }),
+            "{:?}",
+            alarmed.outcome
+        );
+        assert!(
+            matches!(&alarmed.bottom_reason, Some(BottomReason::EngineContradiction { detail }) if detail == alarm),
+            "{:?}",
+            alarmed.bottom_reason
+        );
+        assert!(alarmed.decided_by.is_none(), "{:?}", alarmed.decided_by);
+        // The control: the same rescue decides the row beside it, so the alarmed row was left
+        // alone by choice and not because nothing ran.
+        assert!(
+            matches!(merged.properties[1].outcome, VerifyOutcome::Holds),
+            "{:?}",
+            merged.properties[1].outcome
         );
     }
 
@@ -19954,6 +20067,110 @@ module uart_tx(); endmodule"#;
         );
         assert!(matches!(a_stays, VerifyOutcome::Holds), "{a_stays:?}");
         assert!(matches!(a_step, VerifyOutcome::Holds), "{a_step:?}");
+    }
+
+    /// mununu#1346 — two asynchronous resets, one declared. `b` is cleared by `clr_n`, which the
+    /// run does not declare, so `clr_n` is a free input and `b` is 0 in every cycle it is low.
+    /// `a_three` (`… && !clr_n |-> b == 3`) is false of the design and `a_zero` (the same
+    /// antecedent, `b == 0`) is true of it. On the parent `b` was read as the bare register
+    /// because another reset was declared: the explicit engine returned HOLDS for `a_three` and
+    /// VIOLATED for `a_zero`, and the exact engine's VIOLATED for `a_three` was withheld as an
+    /// engine contradiction by its own path search. Every engine now agrees; with both resets
+    /// declared the antecedent is unreachable and both rows hold.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1346_a_register_behind_an_undeclared_reset_is_read_through_its_mux() {
+        const DESIGN: &str = "module two_resets (input logic clk, input logic rst_n,
+                              input logic clr_n, output logic armed, output logic [3:0] b);
+                                always_ff @(posedge clk or negedge rst_n)
+                                  if (!rst_n) armed <= 1'b0;
+                                  else        armed <= 1'b1;
+                                always_ff @(posedge clk or negedge clr_n)
+                                  if (!clr_n) b <= 4'd0;
+                                  else        b <= 4'd3;
+                                a_three: assert property (@(posedge clk)
+                                  (armed && $past(clr_n) && !clr_n) |-> b == 4'd3);
+                                a_zero: assert property (@(posedge clk)
+                                  (armed && $past(clr_n) && !clr_n) |-> b == 4'd0);
+                              endmodule
+";
+        let sources = vec![("two_resets.sv".to_string(), DESIGN.to_string())];
+        let yopts = YosysOptions {
+            top: Some("two_resets".to_string()),
+            ..Default::default()
+        };
+        let run = |exact_symbolic: bool, symbolic_engine: bool, resets: &[(&str, u64)]| {
+            let opts = VerifyAutoOptions {
+                exact_symbolic,
+                symbolic_engine,
+                resets: resets.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+                ..Default::default()
+            };
+            let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
+            let row = |label: &str| {
+                report
+                    .properties
+                    .iter()
+                    .find(|p| p.label.as_deref() == Some(label))
+                    .unwrap_or_else(|| panic!("no `{label}`"))
+                    .clone()
+            };
+            let rows = (row("a_three"), row("a_zero"));
+            eprintln!(
+                "  exact={exact_symbolic} symbolic={symbolic_engine} {resets:?}: {:?} / {:?}",
+                rows.0.outcome, rows.1.outcome
+            );
+            rows
+        };
+        // (exact-symbolic, symbolic): the full-state engine, the symbolic cube, the explicit cube.
+        for (exact, symbolic) in [(true, false), (false, true), (false, false)] {
+            // One reset declared, and none: `clr_n` is free in both.
+            for resets in [&[("rst_n", 1)][..], &[][..]] {
+                let at = format!("exact = {exact}, symbolic = {symbolic}, resets = {resets:?}");
+                let (a_three, a_zero) = run(exact, symbolic, resets);
+                assert!(
+                    !matches!(a_three.outcome, VerifyOutcome::Holds),
+                    "{at}: `b` is 0 while clr_n is low: {:?}",
+                    a_three.outcome
+                );
+                assert!(
+                    !matches!(a_zero.outcome, VerifyOutcome::Violated { .. }),
+                    "{at}: {:?}",
+                    a_zero.outcome
+                );
+                for row in [&a_three, &a_zero] {
+                    assert!(
+                        !matches!(
+                            row.bottom_reason,
+                            Some(BottomReason::EngineContradiction { .. })
+                        ),
+                        "{at}: {:?}",
+                        row.bottom_reason
+                    );
+                }
+                if exact {
+                    assert!(
+                        matches!(a_three.outcome, VerifyOutcome::Violated { .. }),
+                        "{at}: {:?} ({:?})",
+                        a_three.outcome,
+                        a_three.bottom_reason
+                    );
+                    assert!(
+                        matches!(a_zero.outcome, VerifyOutcome::Holds),
+                        "{at}: {:?}",
+                        a_zero.outcome
+                    );
+                }
+            }
+            let (a_three, a_zero) = run(exact, symbolic, &[("rst_n", 1), ("clr_n", 1)]);
+            for row in [&a_three, &a_zero] {
+                assert!(
+                    !matches!(row.outcome, VerifyOutcome::Violated { .. }),
+                    "exact = {exact}, symbolic = {symbolic}, both declared: {:?}",
+                    row.outcome
+                );
+            }
+        }
     }
 
     /// mununu#1339 — the reset is what the user declares. A design with two reset-like inputs:
