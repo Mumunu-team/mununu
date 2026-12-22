@@ -44,10 +44,10 @@ Imports XState v5 JSON machine definitions. Supports simple, compound (hierarchi
 
 - Simple states with event transitions
 - Compound (nested) states — flattened with underscore-joined names
-- Parallel states — each region becomes a separate automaton in synchronous composition, in name order
+- Parallel states — each region becomes a separate automaton, in name order, and the regions are composed by interleaving (`asynchronous`): one event per step, the regions with a transition on it move together and the others stay. A region with no transition on an event another region names ignores it (a self-loop in the model). Until mununu#1362 the composition was synchronous, every region moving at every step
 - A property of the `__mununu` block is checked on that composition (on the one automaton when there are no parallel regions); a formula names a state by its flattened name (`system_budget_over_limit`)
 - Guards on transitions
-- Context variables (boolean, bounded integer) as variable automata
+- Context variables (boolean, bounded integer) as variable automata. `assign` actions are not read (mununu#1375), so a variable may change to any value of its range at any step and no controller chooses it; the translation says so in a warning. A guard binds to a variable by its name: `"guard": "ready_true"` reads the variable `ready`
 - `__mununu` annotations for controllability and properties
 
 ### Controllability
