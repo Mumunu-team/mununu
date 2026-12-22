@@ -3593,16 +3593,14 @@ fn enumerate_and_blast(
     // R-S2b.6 (§Phase 9 §9.1) — Verilator reset-simulation seeding.
     // Fires when the sidecar declares a `simulate_reset` block AND
     // the caller provided `AdapterOptions::sv_source_path` AND a
-    // Verilator binary is discoverable. On any precondition failing
-    // (no sidecar, no SV path, sidecar parse error, no simulate_reset
-    // block), the labeled-break exits the block cheaply — falls
-    // through silently. See `apply_simulate_reset_seeding` for the
-    // full graceful-fallback contract once the simulation does run.
+    // Verilator binary is discoverable. With no sidecar or no
+    // `simulate_reset` block there is nothing asked and nothing said.
+    // A block that was asked for and cannot run is said (mununu#1263):
+    // no source path here, no Verilator in `apply_simulate_reset_seeding`.
+    // A sidecar that does not parse was reported by `build_cell_domains`
+    // above, and is refused where a user's sidecar is taken (mununu#1267).
     'simulate_reset_seed: {
         let Some(json) = &options.sidecar_json else {
-            break 'simulate_reset_seed;
-        };
-        let Some(sv_path) = &options.sv_source_path else {
             break 'simulate_reset_seed;
         };
         let Ok(ann) =
@@ -3611,6 +3609,14 @@ fn enumerate_and_blast(
             break 'simulate_reset_seed;
         };
         let Some(sim_decl) = &ann.simulate_reset else {
+            break 'simulate_reset_seed;
+        };
+        let Some(sv_path) = &options.sv_source_path else {
+            warnings.push(AdapterWarning {
+                kind: WarningKind::UnsupportedConstruct,
+                message: SIMULATE_RESET_WITHOUT_A_SOURCE.to_string(),
+                location: None,
+            });
             break 'simulate_reset_seed;
         };
         let sim_config = sim_decl.to_reset_sim_config(ann.module.clone());
@@ -4507,6 +4513,21 @@ struct InputMeta {
     /// liveness/recovery properties and masking stuck-state bugs.
     is_reset: Option<bool>,
 }
+
+/// mununu#1263 — what a run says when its sidecar declares `simulate_reset` and no path of the
+/// SystemVerilog source reached the lift. It names the one setting that reaches this step (the
+/// API's import request); `btor2 cegar` had a `--sv-source` flag, retired because that verb's
+/// lift does not pass here (`cegar::sidecar_reset_simulation_not_read`).
+///
+/// SOUNDNESS: a seed adds values to a register's value list and removes no behaviour (see
+/// `apply_simulate_reset_seeding`), so the model without it is the coarser one, not a wrong
+/// one; pinned by `r_s2b_6_translate_says_the_reset_simulation_did_not_run_without_a_source`.
+const SIMULATE_RESET_WITHOUT_A_SOURCE: &str = "adapter/btor2: the sidecar declares \
+     `simulate_reset`, and the reset-simulation did not run: it needs the path of the \
+     SystemVerilog source, and this run was given none. The import request of the HTTP API \
+     takes it as `sv_source_path`; a model loaded from a file by the command line has no \
+     setting for it (a mununu limitation). The registers' value lists are not seeded from a \
+     simulation: the model is coarser, and no verdict is wrong for it.";
 
 /// Parse `options.sidecar_json` (when present) and resolve each
 /// state-cell symbol against its `signals[]` entries via the shared
@@ -11872,10 +11893,11 @@ mod tests {
         );
     }
 
+    /// mununu#1263 — the ways the `simulate_reset` step is left without a simulation, and
+    /// what each says: a block with no source path is said, with the setting to pass; no
+    /// block and no sidecar asked for nothing and say nothing.
     #[test]
-    fn r_s2b_6_translate_no_op_when_sv_source_path_missing() {
-        // simulate_reset present but sv_source_path=None → must
-        // skip silently (no SV to feed Verilator).
+    fn r_s2b_6_translate_says_the_reset_simulation_did_not_run_without_a_source() {
         let src = r#"
 1 sort bitvec 1
 2 zero 1
@@ -11883,7 +11905,7 @@ mod tests {
 4 init 1 3 2
 5 next 1 3 3
 "#;
-        let sidecar = serde_json::json!({
+        let with_block = serde_json::json!({
             "$schema": "mununu_sv_annotation_v1",
             "module": "test",
             "simulate_reset": {
@@ -11893,20 +11915,32 @@ mod tests {
                 "hold_cycles": 1,
                 "observe_registers": ["q"]
             }
-        });
-        let opts = AdapterOptions {
-            sidecar_json: Some(sidecar.to_string()),
-            // sv_source_path intentionally omitted.
-            ..Default::default()
+        })
+        .to_string();
+        let without_block =
+            serde_json::json!({ "$schema": "mununu_sv_annotation_v1", "module": "test" })
+                .to_string();
+        let said = |sidecar: Option<String>| -> Vec<String> {
+            let opts = AdapterOptions {
+                sidecar_json: sidecar,
+                // sv_source_path intentionally omitted.
+                ..Default::default()
+            };
+            translate(src, &opts)
+                .expect("translate")
+                .warnings
+                .into_iter()
+                .map(|w| w.message)
+                .filter(|m| m.contains("reset-simulation"))
+                .collect()
         };
-        let out = translate(src, &opts).expect("translate");
-        assert!(
-            !out.warnings
-                .iter()
-                .any(|w| w.message.contains("reset-simulation")),
-            "no reset-simulation warning when sv_source_path is absent; got: {:?}",
-            out.warnings.iter().map(|w| &w.message).collect::<Vec<_>>()
-        );
+        let asked = said(Some(with_block));
+        assert_eq!(asked.len(), 1, "said once: {asked:?}");
+        for part in ["did not run", "sv_source_path", "no verdict is wrong"] {
+            assert!(asked[0].contains(part), "{part} in: {}", asked[0]);
+        }
+        assert_eq!(said(Some(without_block)), Vec::<String>::new());
+        assert_eq!(said(None), Vec::<String>::new());
     }
 
     #[test]

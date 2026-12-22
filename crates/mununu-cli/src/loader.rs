@@ -118,10 +118,12 @@ pub(crate) fn load_with_adapter_mode_extra(
         let mut o = opts.clone();
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             let candidate = path.with_file_name(format!("{stem}.mununu.json"));
-            if candidate.exists()
-                && let Ok(content) = fs::read_to_string(&candidate)
-            {
-                mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+            if candidate.exists() {
+                // mununu#1267 — a sidecar that is there and cannot be read is said, not skipped.
+                let content = fs::read_to_string(&candidate).map_err(|e| {
+                    format!("failed to read the sidecar '{}': {e}", candidate.display())
+                })?;
+                mununu_core::adapter::systemverilog::annotation::refuse_unusable_sidecar(
                     &content,
                     &candidate.display().to_string(),
                 )?;
@@ -198,18 +200,22 @@ pub(crate) fn load_with_adapter_mode_extra(
             // (2026-06-17): both entry points must produce an identical
             // abstraction for the same `.mununu.json`; the widening logic
             // used to live inline here only, so the verify path diverged.
-            // Silently skips when no sidecar exists / it does not parse.
+            // Skips when no sidecar exists; one that does not parse is refused (mununu#1267).
             let mut widened_sidecar_json: Option<String> = None;
             {
                 {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                         let candidate = path.with_file_name(format!("{stem}.mununu.json"));
-                        if candidate.exists()
-                            && let Ok(content) = fs::read_to_string(&candidate)
-                        {
-                            // mununu#1215 — a sidecar with the removed `init_policy` key is
-                            // refused here too: this loader does not run the sidecar lint.
-                            mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+                        if candidate.exists() {
+                            // mununu#1267 — a sidecar that is there and cannot be read is
+                            // said, not skipped.
+                            let content = fs::read_to_string(&candidate).map_err(|e| {
+                                format!("failed to read the sidecar '{}': {e}", candidate.display())
+                            })?;
+                            // mununu#1215, mununu#1267 — a sidecar with the removed
+                            // `init_policy` key, or one that does not parse, is refused here
+                            // too: this loader does not run the sidecar lint.
+                            mununu_core::adapter::systemverilog::annotation::refuse_unusable_sidecar(
                                 &content,
                                 &candidate.display().to_string(),
                             )?;

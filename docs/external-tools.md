@@ -301,9 +301,18 @@ seeding are absent and said so (the missing-tool behaviour below). Unmeasured on
 1. `MUNUNU_VERILATOR_PATH` env var (explicit override).
 2. `verilator` on `$PATH`.
 
+### Where the reset simulation runs
+The simulation is a step of the bit-blasting import, and it needs the path of the
+SystemVerilog source. One surface gives it one: the import request of the HTTP API
+(`POST /api/v1/context/import`, field `sv_source_path`). A model loaded from a file by the
+command line has no setting for the path, and the predicate-cube verbs (`btor2 cegar`,
+`sv cegar`) do not run the simulation at all (measured 2026-12-22, mununu#1263; the
+`--sv-source` flag `btor2 cegar` had for it never had an effect and was removed). Each of these says so in the warnings of its report when the
+sidecar declares `simulate_reset`; a sidecar without the block says nothing.
+
 ### Missing-tool behaviour
 When a sidecar requests `simulate_reset` but Verilator isn't found, mununu falls back
-gracefully to the other Phase-9 seeding strategies (BTOR2 `init` lines, etc.) — the
+to the other seeding strategies (BTOR2 `init` lines, etc.) and says so in a warning — the
 verdict is still computed, just without the simulation-derived seeds.
 
 ---

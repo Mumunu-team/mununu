@@ -1462,3 +1462,108 @@ fn every_shipped_example_model_loads() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+const HOLD_BTOR2: &str = "1 sort bitvec 3\n2 state 1 cnt\n3 next 1 2 2\n";
+
+/// mununu#1267 — a sidecar that does not parse, at each place the command line takes one:
+/// `--sidecar` of `btor2 cegar` on its two engines, and the `<stem>.mununu.json` a loading
+/// verb picks up beside a BTOR2 model. Every reader in the engine took such a text as
+/// "nothing declared" and the run went on without a word; each place now refuses it with the
+/// file and the place of the error. (The loader's other place, beside an SV source, needs
+/// yosys and is held by the policy test `x1267_every_taker_of_a_user_sidecar_…`.)
+#[test]
+fn x1267_a_sidecar_that_does_not_parse_is_refused_where_the_command_line_takes_it()
+-> Result<(), Box<dyn Error>> {
+    const BAD: &str = "{ \"module\": \"m\",\n  \"signals\": [ { \"name\": \"cnt\", \"bounded_init\": \"three\" } ] }";
+    let temp = tempdir()?;
+    let model = temp.path().join("hold.btor2");
+    fs::write(&model, HOLD_BTOR2)?;
+    let given = temp.path().join("given.json");
+    fs::write(&given, BAD)?;
+
+    for engine in ["explicit", "symbolic"] {
+        assert_cmd::cargo::cargo_bin_cmd!("mununu")
+            .current_dir(temp.path())
+            .args(["--quiet", "btor2", "cegar", "hold.btor2"])
+            .args(["--formula", "nu X. ((cnt == 3) && [] X)"])
+            .args(["--predicate", "cnt == 3", "--engine", engine])
+            .args(["--sidecar", "given.json"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("`given.json` does not parse"))
+            .stderr(predicate::str::contains("line 2"));
+    }
+
+    // With no sidecar beside it the model loads; with the malformed one it is refused.
+    let summarize = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.current_dir(temp.path())
+            .args(["--quiet", "context", "summarize", "hold.btor2"]);
+        cmd
+    };
+    summarize().assert().success();
+    fs::write(temp.path().join("hold.mununu.json"), BAD)?;
+    summarize()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("hold.mununu.json` does not parse"))
+        .stderr(predicate::str::contains("line 2"));
+    Ok(())
+}
+
+/// mununu#1263 — a sidecar's `simulate_reset` block on `btor2 cegar`: no reset simulation
+/// runs on a predicate-cube run, and the report of each engine says so once. A sidecar without
+/// the block says nothing about it. `--sv-source`, which the verb had for that simulation and
+/// which never had an effect, is retired: an unknown argument (exit 64).
+#[test]
+fn x1263_btor2_cegar_says_that_a_sidecars_reset_simulation_is_not_read()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    fs::write(temp.path().join("hold.btor2"), HOLD_BTOR2)?;
+    fs::write(
+        temp.path().join("asks.json"),
+        r#"{ "module": "m", "simulate_reset": { "clock_signal": "clk", "reset_signal": "rst",
+             "reset_asserted": 1, "hold_cycles": 1 } }"#,
+    )?;
+    fs::write(temp.path().join("plain.json"), r#"{ "module": "m" }"#)?;
+    fs::write(temp.path().join("m.sv"), "module m; endmodule\n")?;
+
+    let run = |engine: &str, sidecar: &str| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.current_dir(temp.path())
+            .args(["--quiet", "btor2", "cegar", "hold.btor2", "--json"])
+            .args(["--formula", "nu X. ((cnt == 3) && [] X)"])
+            .args(["--predicate", "cnt == 3", "--engine", engine])
+            .args(["--sidecar", sidecar]);
+        cmd
+    };
+    let warnings = |engine: &str, sidecar: &str| -> Result<Vec<String>, Box<dyn Error>> {
+        let output = run(engine, sidecar).output()?;
+        assert!(output.status.success(), "{engine} {sidecar}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        Ok(report["warnings"]
+            .as_array()
+            .ok_or("the report has a `warnings` list")?
+            .iter()
+            .filter_map(|w| w.as_str())
+            .filter(|w| w.contains("simulate_reset"))
+            .map(str::to_string)
+            .collect())
+    };
+    for engine in ["explicit", "symbolic"] {
+        let said = warnings(engine, "asks.json")?;
+        assert_eq!(said.len(), 1, "{engine}: {said:?}");
+        assert!(
+            said[0].contains("no reset simulation runs here"),
+            "{}",
+            said[0]
+        );
+        assert_eq!(warnings(engine, "plain.json")?, Vec::<String>::new());
+        run(engine, "asks.json")
+            .args(["--sv-source", "m.sv"])
+            .assert()
+            .code(64)
+            .stderr(predicate::str::contains("--sv-source"));
+    }
+    Ok(())
+}
