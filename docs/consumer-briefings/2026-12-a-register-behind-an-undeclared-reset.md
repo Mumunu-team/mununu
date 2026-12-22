@@ -33,7 +33,7 @@
 - **Fixes:** #1346 (found in the cross-review of #1337; the wrong verdicts were measured on 2026-12-22).
 - **Class:** `reset-declaration` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1346_a_value_alias_follows_a_mux_only_on_a_constant_condition`, `x1346_a_register_behind_an_undeclared_reset_is_read_through_its_mux`, `e2e_x1346_a_register_behind_an_undeclared_reset_is_read_through_its_mux`.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 143 passed, 0 failed, 0 CRASHED — head a3e41763 (`make e2e` in `mununu-sva`, `main` merged in)
 
 ## Not covered here
 
