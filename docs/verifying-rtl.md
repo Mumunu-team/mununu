@@ -598,6 +598,8 @@ mununu --quiet sv verify-auto design.sv --source design_sva.sv --top design --re
 }
 ```
 
+**A run with no property does not lift the design.** When the design holds no assertion the run can turn into a property, it stops before the lift: `diagnostics.not_lifted` holds the reason, a `design-not-lifted` note says what was not reached, and there is no register count and no `abstraction-posture`. Exit 0 from such a run does not mean the design lifts; `sv lint` lifts it.
+
 **`properties[]` is the verdict record. Notes are commentary — never count them.** A note is prose written for a human reading a terminal; `properties[]` is the answer. Concretely: read `outcome` per property, and take the ⊥ figure from `unknown_cells` (or `false_cells` / `skip_reason`) rather than parsing the `detail` sentence that contains it.
 
 ```bash
@@ -2989,6 +2991,14 @@ supported form** — here, by naming the tracking signal. Two shapes are never
 flagged: an address that is not a register (no moving register to mis-pair
 with), and a register held constant (`a_q <= a_q`, or no `next` at all — it can
 never disagree with `q`).
+
+**One correct form is still reported** (mununu#1171): a valid-gated head, such as
+a registered-output FIFO whose valid bit is low in every cycle after the address
+moves and whose data is read only under that bit. The data is never consumed
+stale there, but the rule looks for a register that tracks the address and does
+not read how the data is consumed. Every finding of the rule ends its `detail`
+with this exception, so a consumer can waive the finding for that signal on the
+tool's word. `sv lint` has no flag to waive a finding.
 
 **Aliases are resolved** (mununu#506). A register's identity rarely survives on
 its raw `state` line: `async2sync` lifts an async reset into a mux, so what the

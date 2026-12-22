@@ -540,6 +540,10 @@ fn try_ranking_recoverability(
 /// (rather than only a per-property symptom like "atom over non-state signal").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelDiagnostics {
+    /// mununu#1235 — `Some(reason)` when the run stopped before the lift (it had no property to
+    /// check): no model exists, every other field of this struct is at its default, and the
+    /// report claims nothing about whether the design lifts. `None` for a lifted design.
+    pub not_lifted: Option<String>,
     /// Number of `state` register lines in the lifted (augmented) BTOR2. A
     /// suspiciously low / zero count is a strong signal that an FSM or other
     /// state was cut (see [`Self::blackboxed_modules`]) — properties over the
@@ -1633,6 +1637,9 @@ fn substitute_config_in_formula(formula: &str, config: &[(String, u64)]) -> Stri
     out
 }
 
+/// mununu#1235 — why a run with no property did not lift (`ModelDiagnostics::not_lifted`).
+pub const NOT_LIFTED_NO_PROPERTY: &str = "the design holds no assertion this run could turn into a property, so it stopped before the lift";
+
 /// H.J — build the human-facing provenance notes from a completed run's
 /// diagnostics + the abstraction posture + the coverage tally + any config
 /// concretizations applied. Pure (no toolchain) so it is unit-testable; called
@@ -1649,6 +1656,9 @@ pub(super) enum NotePosture {
     /// may-relation (AR-S2 retired the sampling-may fallback + its A.4 ⊥-guard),
     /// so a definite HOLDS on a safety property is sound by over-approximation.
     Cube,
+    /// mununu#1235 — no model was built: the run had no property and stopped before the lift.
+    /// There is no abstraction to describe, and the note says the design was not lifted.
+    NotLifted,
 }
 
 /// mununu#459 — partition user `--pin` pins into (applied, unusable).
@@ -6061,12 +6071,10 @@ pub(crate) fn prepare_model(
         ..Default::default()
     };
     if extraction.translated.is_empty() {
-        // No properties: the posture note is informational; reflect the engine.
-        let posture = if opts.exact_symbolic {
-            NotePosture::Exact
-        } else {
-            NotePosture::Cube
-        };
+        // mununu#1235 — no property, so no lift: the report says so in place of a posture and
+        // a register count for a model that was never built.
+        let posture = NotePosture::NotLifted;
+        report.diagnostics.not_lifted = Some(NOT_LIFTED_NO_PROPERTY.to_string());
         report.notes = build_notes(
             &report,
             must_edge_posture_label(opts.must_edge_inference, opts.must_edge_auto),
@@ -16819,6 +16827,44 @@ module uart_tx(); endmodule"#;
         assert_eq!(bounds.get("cnt_q"), Some(&7));
         // No config pinned ⇒ no inferred bounds.
         assert!(config_inferred_counter_bounds(&translated, &[]).is_empty());
+    }
+
+    /// mununu#1235 — a run that did not lift describes no model: no posture note, no sentence
+    /// about what a verdict transfers to, and one note that says the design was not lifted and
+    /// names a verb that lifts it. A lifted run has the posture note and not this one.
+    #[test]
+    fn x1235_a_run_that_did_not_lift_describes_no_model() {
+        let mut report = AutoVerifyReport::default();
+        report.diagnostics.not_lifted = Some(NOT_LIFTED_NO_PROPERTY.to_string());
+        let notes = build_notes(&report, "none", &[], &[], &[], &[], &NotePosture::NotLifted);
+        let kinds: Vec<&str> = notes.iter().map(|n| n.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["coverage-summary", "design-not-lifted"],
+            "{notes:?}"
+        );
+        let not_lifted = &notes[1];
+        assert_eq!(not_lifted.level, NoteLevel::ScopeCaveat);
+        assert!(
+            not_lifted.detail.contains("`sv lint`"),
+            "{}",
+            not_lifted.detail
+        );
+        for note in &notes {
+            assert!(
+                !note.detail.contains("transfers") && !note.detail.contains("abstraction-posture"),
+                "{}: {}",
+                note.kind,
+                note.detail
+            );
+        }
+
+        for posture in [NotePosture::Exact, NotePosture::Cube] {
+            let lifted = AutoVerifyReport::default();
+            let notes = build_notes(&lifted, "none", &[], &[], &[], &[], &posture);
+            assert!(notes.iter().any(|n| n.kind == "abstraction-posture"));
+            assert!(notes.iter().all(|n| n.kind != "design-not-lifted"));
+        }
     }
 
     /// mununu#1202 — under merged clocks `coverage-summary` and `abstraction-posture` point at

@@ -1,6 +1,6 @@
 # Consumer briefing: a composition carries its members' whole alphabet through every fold (2026-12)
 
-> Source of truth: [`compose_with_notes`](../../crates/mununu-core/src/composition/mod.rs#L794) — surface: CLI+API+UI — every verb that composes automata: `mununu context eval` / `summarize` / `--sanity`, `mununu verify`, the per-module composition of an `sv-yosys` source (`multi_module = true`), and their HTTP routes
+> Source of truth: [`compose_with_notes`](../../crates/mununu-core/src/composition/mod.rs) — surface: CLI+API+UI — every verb that composes automata: `mununu context eval` / `summarize` / `--sanity`, `mununu verify`, the per-module composition of an `sv-yosys` source (`multi_module = true`), and their HTTP routes
 
 **Audience:** anyone who reads a verdict, a sanity report or a mutant table on a composition of three or more automata.
 

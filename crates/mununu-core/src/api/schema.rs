@@ -330,6 +330,7 @@ mod tests {
             ],
             unsupported: vec![("u0".into(), "unsupported binary op: BinaryAnd".into())],
             diagnostics: ModelDiagnostics {
+                not_lifted: None,
                 state_register_count: 2,
                 blackboxed_modules: vec!["m".into()],
                 gated_resets: vec!["rst_n=1".into()],

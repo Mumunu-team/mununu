@@ -3014,6 +3014,7 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
                 })
                 .collect(),
             diagnostics: ModelDiagnosticsView {
+                not_lifted: report.diagnostics.not_lifted.clone(),
                 state_register_count: report.diagnostics.state_register_count,
                 blackboxed_modules: report.diagnostics.blackboxed_modules.clone(),
                 gated_resets: report.diagnostics.gated_resets.clone(),
@@ -3283,7 +3284,12 @@ pub struct SourceMapView {
 /// [`crate::adapter::slang::verify_auto::ModelDiagnostics`]).
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ModelDiagnosticsView {
-    /// Number of state register lines in the lifted model.
+    /// mununu#1235 — present when the run stopped before the lift (no property to check), with
+    /// the reason: no model exists, `state_register_count` is not a count of anything, and the
+    /// report says nothing about whether the design lifts. Absent for a lifted design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_lifted: Option<String>,
+    /// Number of state register lines in the lifted model (0 when `not_lifted` is present).
     pub state_register_count: usize,
     /// Modules instantiated without a body, cut to free inputs (registers they
     /// drive are not modeled as state). Empty for a self-contained design.

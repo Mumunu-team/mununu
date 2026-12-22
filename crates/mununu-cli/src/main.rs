@@ -5424,10 +5424,14 @@ fn render_verify_auto_text(
         },
         report.unsupported.len()
     );
-    println!(
-        "  model: {} state register(s)",
-        report.diagnostics.state_register_count
-    );
+    // mununu#1235 — a run that did not lift has no model to count the registers of.
+    match &report.diagnostics.not_lifted {
+        Some(reason) => println!("  model: none ({reason})"),
+        None => println!(
+            "  model: {} state register(s)",
+            report.diagnostics.state_register_count
+        ),
+    }
     // 2026-10-29 — the source map's status, once: a trace's `cells:` legend is absent for a reason.
     if let Some(reason) = &report.diagnostics.trace_names.source_map {
         let status = if report.diagnostics.trace_names.sources.is_empty() {

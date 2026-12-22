@@ -941,6 +941,16 @@ fn smt_confirms_tracking(
     })
 }
 
+/// mununu#1171 — what the moving-address rule does not read, said in every finding of it: the
+/// rule looks for a register that tracks the address, not at how the data is consumed. A
+/// registered-output FIFO whose valid bit covers the cycle after the head moves is correct and
+/// is still reported.
+pub const VALID_GATED_READ_EXCEPTION: &str = "The rule does not read how the data is consumed. \
+    Known exception: when a valid bit is low in every cycle after the address moves and the \
+    data is read only under that valid bit (a valid-gated FIFO head), the data is never \
+    consumed stale and this finding does not apply. The rule cannot check that (a mununu \
+    limitation, nothing to change in the design): waive the finding for that signal.";
+
 /// mununu#496 — flag a **registered array read whose address register can change
 /// in the same cycle its data is consumed**, with nothing recording which address
 /// the current data corresponds to.
@@ -1139,7 +1149,7 @@ fn lint_registered_array_read_moving_address(btor2: &str) -> Result<Vec<SvLintFi
                  alongside it — so `{data}` and the live `{address}` are a pair that never \
                  coexisted. Register the address alongside the data — add a register that \
                  captures `{address}` in the same cycle as the read — and consume that instead \
-                 of the live `{address}`."
+                 of the live `{address}`. {VALID_GATED_READ_EXCEPTION}"
             ),
         });
     }
@@ -1449,6 +1459,23 @@ mod tests {
             "`a_d <= a_q + 1` alongside `q <= mem[a_q + 1]` records the correspondence; \
              flagging it would be a false positive on correct RTL: {f:?}"
         );
+    }
+
+    /// mununu#1171 — the finding says what the rule does not read (how the data is consumed)
+    /// and names the one form where it does not apply, so a consumer waives a valid-gated head
+    /// on the tool's word. The exception names no flag: `sv lint` has none to waive a finding.
+    #[test]
+    fn x1171_the_moving_address_finding_names_the_valid_gated_exception() {
+        let f = lint_registered_array_read_moving_address(SLANG_REGISTERED_READ_MOVING_ADDR)
+            .expect("lint");
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(
+            f[0].detail.ends_with(VALID_GATED_READ_EXCEPTION),
+            "{}",
+            f[0].detail
+        );
+        assert!(VALID_GATED_READ_EXCEPTION.contains("a mununu limitation"));
+        assert!(!VALID_GATED_READ_EXCEPTION.contains("--"));
     }
 
     #[test]

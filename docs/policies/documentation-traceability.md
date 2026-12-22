@@ -14,7 +14,7 @@ Every documentation page or section that describes a feature, flag, endpoint, fi
 > Source of truth: [`<symbol or path>`](<relative path>#L<line>) — surface: CLI | API | UI | (CLI+API+UI)
 ```
 
-The path is a real file in this workspace; line numbers are optional. A single-surface tag needs an inline justification (`surface: CLI-only — <reason>`).
+The path is a real file in this workspace; line numbers are optional. A dated record — a consumer briefing under `docs/consumer-briefings/` — anchors to the symbol and its file with **no line number** (mununu#1168): a briefing is written once and not kept current, and a line in a file that changes daily is wrong within days (86 such anchors had to be re-pointed in one pass, and four more had drifted a week later). The symbol must still exist in the file. A single-surface tag needs an inline justification (`surface: CLI-only — <reason>`).
 
 **Not covered.** Pedagogical sections (`> Concept: <one-line>`); planning or vision documents (`> Status: planning` at the top of the file); the restored history under `docs/archive/` (`> Status: historical`, kept only for the references that cite it); tutorial prose that anchors to the example file it walks through.
 

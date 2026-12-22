@@ -7993,6 +7993,51 @@ endmodule
         );
     }
 
+    /// mununu#1235 — a design the lift refuses, with its one assertion taken out: the run has no
+    /// property and stops before the lift. The response says so (`diagnostics.not_lifted`, a
+    /// `design-not-lifted` note) and describes no model: no posture note. With the assertion
+    /// the same design is refused by the lift, so the first answer is not "this design lifts".
+    #[test]
+    #[ignore = "requires yosys-slang (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1235_a_run_with_no_property_says_the_design_was_not_lifted() {
+        let no_property: String = TWO_CLOCKS
+            .lines()
+            .filter(|line| !line.contains("assert property"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(no_property, TWO_CLOCKS, "the assertion was taken out");
+
+        let answer = body(sv_verify_auto_handler_impl(request(
+            &lift_of(&no_property, false),
+            json!({}),
+        )))
+        .expect("a run with no property is not refused: it does not reach the lift");
+        assert_eq!(answer["properties"].as_array().map(Vec::len), Some(0));
+        let reason = answer["diagnostics"]["not_lifted"]
+            .as_str()
+            .unwrap_or_else(|| panic!("diagnostics says the design was not lifted: {answer:#}"));
+        assert_eq!(
+            reason,
+            crate::adapter::slang::verify_auto::NOT_LIFTED_NO_PROPERTY
+        );
+        let kinds: Vec<&str> = answer["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .filter_map(|n| n["kind"].as_str())
+            .collect();
+        assert!(kinds.contains(&"design-not-lifted"), "{kinds:?}");
+        assert!(!kinds.contains(&"abstraction-posture"), "{kinds:?}");
+
+        // The control: with its assertion the design reaches the lift, which refuses it.
+        let refusal = body(sv_verify_auto_handler_impl(request(
+            &lift_of(TWO_CLOCKS, false),
+            json!({}),
+        )))
+        .expect_err("two clock domains without the opt-in");
+        assert!(refusal.contains("2 clock domains"), "{refusal}");
+    }
+
     /// The refusal the opt-in answers is unchanged on every route of the table: without the
     /// opt-in each refuses the two-clock design, counting the domains and naming the flag its
     /// own request takes (`lift.merge_clock_domains`).

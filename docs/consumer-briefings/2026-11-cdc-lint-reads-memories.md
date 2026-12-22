@@ -1,6 +1,6 @@
 # Consumer briefing: `sv cdc-lint` reads memories — a write port captures, a stored word is a source (mununu#1230, 2026-11)
 
-> Source of truth: [`cdc_lint`](../../crates/mununu-core/src/adapter/cdc_lint.rs#L202) — surface: CLI+API — `mununu sv cdc-lint` / `POST /api/v1/sv/cdc-lint`
+> Source of truth: [`cdc_lint`](../../crates/mununu-core/src/adapter/cdc_lint.rs) — surface: CLI+API — `mununu sv cdc-lint` / `POST /api/v1/sv/cdc-lint`
 
 **Audience:** anyone who runs `sv cdc-lint` on a design with a memory (an array written in a clocked block) and more than one clock, and above all anyone holding a `holds` from it on such a design: an asynchronous FIFO, a register file written from another domain, a RAM whose address or enable comes from another clock.
 

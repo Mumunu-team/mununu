@@ -594,6 +594,13 @@
           },
           "type": "array"
         },
+        "not_lifted": {
+          "description": "mununu#1235 — present when the run stopped before the lift (no property to check), with the reason: no model exists, `state_register_count` is not a count of anything, and the report says nothing about whether the design lifts. Absent for a lifted design.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "source_map": {
           "allOf": [
             {
@@ -603,7 +610,7 @@
           "description": "Whether the rows' traces carry RTL source lines, and why not when they do not (2026-10-29)."
         },
         "state_register_count": {
-          "description": "Number of state register lines in the lifted model.",
+          "description": "Number of state register lines in the lifted model (0 when `not_lifted` is present).",
           "format": "uint",
           "minimum": 0.0,
           "type": "integer"
