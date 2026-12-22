@@ -37,7 +37,7 @@
 - **Fixes:** #1362.
 - **Class:** `shipped-example-unloaded` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1362_a_region_ignores_a_shared_event_it_has_no_transition_on`, `x1362_a_context_variable_is_free_and_not_the_controllers`, `x1362_xstate_parallel_regions_interleave_and_ignore_an_event_they_do_not_take`.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 143 passed, 0 failed, 0 CRASHED — head b951edbc
 
 ## Not covered here
 
