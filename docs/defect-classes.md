@@ -511,6 +511,27 @@ The reports that state a stop at a time limit:
 
 **Enumerating test:** `adapter::yosys::lift_cache_tests::x1232_every_variable_that_shows_a_tool_run_bypasses_the_lift_cache` runs over `TOOL_RUN_OBSERVERS`, the one table the lift consults, and needs no tool; `e2e_x1232_a_lift_that_shows_its_tool_run_runs_the_tools_on_a_warm_cache` is the same through the real lift in the image. A variable that shows what a tool run did belongs in that table. The detector that found the class is `e2e_the_lift_runs_under_a_staging_root_with_a_space`, which failed on every sweep after the first in a volume (the nightly of 2026-11-23).
 
+### `sidecar-read-as-nothing`
+
+**What varies:** where a `.mununu.json` sidecar is taken from the user, and what of it the run that follows reads. The sidecar reaches the engine as text and each reader parses it again; a reader that cannot use what it finds returns its "nothing declared" value. So a sidecar can be given and count for nothing, and the report is the one of a run without it. The takers were enumerated from where a user's text becomes the options' sidecar (the list the policy test holds), the readers of `simulate_reset` from the code that names the key.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| text that does not deserialize (not JSON, the wrong shape, one value of the wrong type), `--sidecar` of `btor2 cegar` and `sv cegar`, both engines | refused before the run, naming the file and the line and column (was: every reader took it as absent; exit 0, `warnings: []`) | mununu#1267 |
+| the same, the `<stem>.mununu.json` a loading verb picks up beside a BTOR2 or SystemVerilog model | refused the same way; a sidecar that is there and cannot be read is an error too (was: skipped) | mununu#1267 |
+| the same, the `sidecar` of the API's import request, for the formats whose engine reads it (`btor2`, `sv-yosys`, and those the filename selects under `auto`) | `400` with the same message | mununu#1267 |
+| the same, the `sidecar` a `verify project` source names | the source fails with the same message (was: linted for key names, then read as absent) | mununu#1267 |
+| the same, the memory declarations of a design with memory cells | already refused by the reader itself | mununu#803 |
+| the same, `sv validate` and `sv discover`'s merge | already an error: they deserialize it themselves | — |
+| a `sidecar` in an import request of a format that does not read it (`xstate`, `crewai`, …) | not read, nothing said: open | — |
+| a `simulate_reset` block, the bit-blasting import with no source path (the API's import request without `sv_source_path`; a model the command line loads from a file) | a warning in the report: the simulation did not run, and the one setting that gives the path (was: nothing) | mununu#1263 |
+| the same, no Verilator found | already a warning | R-S2b.6 |
+| the same, a predicate-cube run (`btor2 cegar`, `sv cegar`; explicit and symbolic) | a warning in the report: no reset simulation runs on these verbs (was: nothing). `--sv-source` of `btor2 cegar`, whose help said the simulation ran, is removed: the flag is now an unknown argument | mununu#1263 |
+| the same, `sv cegar --design-dir` | no longer refused: the refusal of mununu#1190 rested on the simulation reading the primary file on that verb, and it does not run there | mununu#1263 |
+| the other keys a predicate-cube run does not read (per-signal abstractions, value lists) | not reported key by key: open | — |
+
+**Enumerating test:** `x1267_every_taker_of_a_user_sidecar_refuses_one_that_does_not_parse` (policy: every place that takes a sidecar refuses one that does not parse, from the same list as the removed key of mununu#1215); `x1267_a_sidecar_that_does_not_parse_is_refused_where_the_command_line_takes_it` and `x1267_context_import_refuses_a_sidecar_its_engine_cannot_parse` and `x1267_a_project_sidecar_that_does_not_parse_fails_its_source` run the places; `x1263_btor2_cegar_says_that_a_sidecars_reset_simulation_is_not_read` runs both engines with and without the flag.
+
 ### `os-dependent-test-expectation`
 
 **What varies:** what a test assumes about the host that only the Linux gate satisfies.

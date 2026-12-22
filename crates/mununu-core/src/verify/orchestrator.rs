@@ -1137,6 +1137,18 @@ fn dispatch_sv_yosys(
                 adapter: "sv-yosys".to_string(),
                 message,
             })?;
+            // mununu#1267 — the lint leaves a text that does not parse to "the real
+            // deserialize"; on this path that is the engine's readers, each of which reads
+            // such a text as "nothing declared". Refused here, as on the CLI and the API.
+            crate::adapter::systemverilog::annotation::refuse_unparsable_sidecar(
+                &raw,
+                &path.display().to_string(),
+            )
+            .map_err(|message| VerifyError::AdapterTranslationFailed {
+                source_id: source_id.to_string(),
+                adapter: "sv-yosys".to_string(),
+                message,
+            })?;
             for w in &lint_warnings {
                 tracing::warn!(source_id, "{w}");
             }
@@ -3006,6 +3018,62 @@ over = "S"
         assert_eq!(s.true_cells + s.false_cells, v.initial_states.len());
         assert_eq!(s.unknown_cells, 0, "bit-blast verify path has no ⊥");
         assert_eq!(s.false_cells, 0, "satisfied ⇒ no violating initial state");
+    }
+
+    /// mununu#1267 — the sidecar a project source names is refused when it does not parse.
+    /// The lint only reads key names, and every reader after it took such a text as "nothing
+    /// declared": with `predicates` in it, the source would have gone down the bit-blast
+    /// route with no word that the cube route was asked for. The refusal comes before the
+    /// lift, so the test needs no yosys.
+    #[test]
+    fn x1267_a_project_sidecar_that_does_not_parse_fails_its_source() {
+        let temp = tempdir().unwrap();
+        write_ctxdsl_source(
+            temp.path(),
+            "cube_ctr.sv",
+            "module cube_ctr (input logic clk);\nendmodule\n",
+        );
+        write_ctxdsl_source(
+            temp.path(),
+            "cube_ctr.mununu.json",
+            "{ \"module\": \"cube_ctr\",\n  \"predicates\": [ { \"name\": \"cnt_zero\", \"register\": \"cnt\", \"value\": \"zero\" } ] }",
+        );
+        let toml_src = r#"
+[project]
+name = "CubeCtr"
+
+[[sources]]
+id = "ctr"
+adapter = "sv-yosys"
+files = ["cube_ctr.sv"]
+
+[sources.options]
+sidecar = "cube_ctr.mununu.json"
+
+[composition]
+semantics = "synchronous"
+members = ["ctr"]
+name = "Sys"
+
+[[properties]]
+name = "init_is_zero"
+formula = "cnt_zero"
+over = "cube_ctr"
+"#;
+        let config = VerifyConfig::from_toml(toml_src).expect("parse manifest");
+        let err = verify_project(&config, temp.path())
+            .expect_err("a sidecar no reader can parse fails the source");
+        let VerifyError::AdapterTranslationFailed {
+            source_id, message, ..
+        } = &err
+        else {
+            panic!("the source's own failure, got {err:?}");
+        };
+        assert_eq!(source_id, "ctr");
+        assert!(
+            message.contains("cube_ctr.mununu.json` does not parse") && message.contains("line 2"),
+            "{message}"
+        );
     }
 
     /// IR-track P3.3 — a sidecar with `predicates` routes the SV source

@@ -608,7 +608,23 @@ fn context_import_handler_impl(
     } else {
         None
     };
-    let result = match by_extension.unwrap_or(request.format.as_str()) {
+    let format = by_extension.unwrap_or(request.format.as_str());
+    // mununu#1267 — the two routes whose engine reads the sidecar as a `.mununu.json` refuse
+    // one that does not parse: every reader would take it as "nothing declared". The other
+    // formats do not read this field as that schema.
+    if matches!(format, "btor2" | "btor" | "sv-yosys" | "yosys")
+        && let Some(sidecar) = request.sidecar.as_deref()
+    {
+        crate::adapter::systemverilog::annotation::refuse_unparsable_sidecar(
+            sidecar,
+            "the request's `sidecar`",
+        )
+        .map_err(|message| ApiError::BadRequest {
+            message,
+            details: None,
+        })?;
+    }
+    let result = match format {
         "tlsf" => crate::adapter::tlsf::TlsfAdapter::translate(&request.content, &options),
         "aiger" => crate::adapter::aiger::AigerAdapter::translate(&request.content, &options),
         "btor2" | "btor" => {
@@ -5123,6 +5139,69 @@ members = ["x"]
         // CrewAI currently rides the XState SourceFormat variant until
         // `SourceFormat::Crewai` lands.
         assert_eq!(out.source_format, "XState");
+    }
+
+    /// mununu#1267, mununu#1263 — the import route and a `.mununu.json` sidecar. What varies
+    /// is the format the request resolves to: the two whose engine reads the sidecar refuse
+    /// one that does not parse (by name, and by the filename's extension under `auto`); a
+    /// format that does not read the field as that schema is not refused for it. A sidecar
+    /// that parses and asks for a reset simulation with no `sv_source_path` gets the warning
+    /// in the response.
+    #[tokio::test]
+    async fn x1267_context_import_refuses_a_sidecar_its_engine_cannot_parse() {
+        const HOLD: &str = "1 sort bitvec 3\n2 state 1 cnt\n3 next 1 2 2\n";
+        const BAD: &str =
+            r#"{ "module": "m", "signals": [ { "name": "cnt", "bounded_init": "three" } ] }"#;
+        let request = |format: &str, filename: Option<&str>, content: &str, sidecar: &str| {
+            ContextImportRequest {
+                content: content.to_string(),
+                format: format.to_string(),
+                filename: filename.map(str::to_string),
+                sidecar: Some(sidecar.to_string()),
+                ..Default::default()
+            }
+        };
+        for (format, filename, content) in [
+            ("btor2", None, HOLD),
+            ("btor", None, HOLD),
+            ("auto", Some("hold.btor2"), HOLD),
+            ("sv-yosys", None, "module m; endmodule"),
+            ("yosys", None, "module m; endmodule"),
+        ] {
+            let err = context_import_handler(Json(request(format, filename, content, BAD)))
+                .await
+                .expect_err("a sidecar no reader can parse is refused");
+            let ApiError::BadRequest { message, .. } = err else {
+                panic!("{format}: a bad request, got {err:?}");
+            };
+            assert!(
+                message.contains("the request's `sidecar`") && message.contains("does not parse"),
+                "{format}: {message}"
+            );
+        }
+
+        let crew = r#"{ "process": "sequential", "agents": [{ "role": "Solo" }],
+                        "tasks": [{ "agent": "Solo" }] }"#;
+        let Json(_taken) = context_import_handler(Json(request("crewai", None, crew, BAD)))
+            .await
+            .expect("a format that does not read the sidecar is not refused for it");
+
+        let asks = r#"{ "module": "m", "simulate_reset": { "clock_signal": "clk",
+                        "reset_signal": "rst", "reset_asserted": 1, "hold_cycles": 1 } }"#;
+        let Json(out) = context_import_handler(Json(request("btor2", None, HOLD, asks)))
+            .await
+            .expect("a sidecar that parses is taken");
+        let said: Vec<&String> = out
+            .warnings
+            .iter()
+            .filter(|w| w.contains("simulate_reset"))
+            .collect();
+        assert_eq!(said.len(), 1, "{:?}", out.warnings);
+        assert!(
+            said[0].contains("did not run") && said[0].contains("sv_source_path"),
+            "{}",
+            said[0]
+        );
     }
 
     #[tokio::test]
