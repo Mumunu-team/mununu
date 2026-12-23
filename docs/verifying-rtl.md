@@ -2209,6 +2209,32 @@ verdict within the rescue slice) the row is `unknown` with
 liveness rescue's `VIOLATED` is withheld the same way. Rows of any other shape, and every row of
 a run with no `GF` assumption, are untouched.
 
+### A recoverability row neither step decided: `recoverability-not-decided` (mununu#1319)
+
+> Source of truth: [`BottomReason::RecoverabilityNotDecided`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`trap_certificate::search_trap`](../crates/mununu-core/src/adapter/trap_certificate.rs) — surface: (CLI+API)
+
+An `AG EF (REG == VALUE)` row the first pass leaves undecided gets two more steps. The first looks
+for a trap certificate: a value of the target's register that is reachable and closed under every
+transition, which refutes the property. The second is the recoverability check (the exact engine
+when the reset is held, then the predicate-cube ladder). When neither decides, the row is
+`unknown` with `bottom_reason.kind = "recoverability-not-decided"`, and `detail` says what each
+step did:
+
+- **The trap search was not run** because the target register's cone reads a free leaf (an
+  undriven net, a cut point, a black-boxed output). `detail` names the leaves. Vendor the module,
+  drop the cut point or provide the driver, and the search runs.
+- **The trap search ran and certified nothing**, or had no candidate value to try. The
+  `trap-certificate-search` note lists each candidate.
+- **The recoverability check returned no verdict**, with the obstacle the cone walk found (a
+  counter with no certified descent, wide state the target's value depends on), or **stopped on an
+  error**, with the error.
+
+`determinism` is `unestablished`: the trap step's answer is the model's, but the check can abstain
+on a per-query solver timeout. A wall-clock stop of either step is `budget-expired`, where more
+time is the response. A reason set before the re-plan (an engine that did not complete, a
+contradiction) stays. Before mununu#1319 this row read `unclassified-bottom`, with a note that
+guessed a resource abstain. The lanes that still read so are listed in mununu#1391.
+
 ### An init-less register is free at cycle 0 on every path: `unestablished-initial-cubes` (mununu#579, #609)
 
 > Source of truth: [`BottomReason::UnestablishedInitialCubes`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`kmts_lift::initial_cube_indices`](../crates/mununu-core/src/adapter/btor2/kmts_lift.rs) — surface: (CLI+API)

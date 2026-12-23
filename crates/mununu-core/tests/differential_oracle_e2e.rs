@@ -2047,6 +2047,75 @@ const TRAP_FSM_SV: &str = r#"module trapfsm (
 endmodule
 "#;
 
+/// `st` returns to 0 only when the 32-bit `data` equals a key while `en_i` is high; `data` is
+/// multiplied and added to an input at each step. The SystemVerilog twin of `wide_recovery` in
+/// `verify_auto.rs`'s tests.
+const WIDE_RECOVERY_SV: &str = r#"module widerec (
+  input  logic        clk_i,
+  input  logic [31:0] din_i,
+  input  logic        en_i,
+  output logic [1:0]  st_o
+);
+  logic [31:0] data = 32'd0;
+  logic [1:0]  st   = 2'd0;
+  always_ff @(posedge clk_i) begin
+    data <= data * 32'd3 + din_i;
+    st   <= (data == 32'h12345678 && en_i) ? 2'd0 : 2'd1;
+  end
+  assign st_o = st;
+endmodule
+"#;
+
+/// mununu#1319 — through the lift: an `AG EF` row the predicate-cube engine leaves undecided,
+/// that no trap certificate refutes and the recoverability check returns no verdict on, ships
+/// `unknown` with `bottom_reason` = `recoverability-not-decided`, and the reason says what the
+/// two steps did. It read `unclassified-bottom`.
+#[test]
+#[ignore = "requires the mununu-sva image (slang + yosys); run by the e2e sweep"]
+fn e2e_x1319_an_ag_ef_row_neither_recoverability_step_decides_carries_the_reason() {
+    use mununu_core::adapter::slang::verify_auto::BottomReason;
+    let src = format!(
+        "// @mununu_guarantee nu Y. ((mu X. ((st == 0) or <> X)) and [] Y)\n{WIDE_RECOVERY_SV}"
+    );
+    let report = verify_auto(
+        &[("widerec.sv".to_string(), src)],
+        &YosysOptions {
+            top: Some("widerec".to_string()),
+            ..Default::default()
+        },
+        &VerifyAutoOptions::default(),
+    )
+    .expect("verify_auto");
+    let prop = report.properties.first().expect("one property");
+    assert!(
+        matches!(prop.outcome, VerifyOutcome::Unknown { .. }),
+        "{:?} (decided by {:?})",
+        prop.outcome,
+        prop.decided_by
+    );
+    let reason = prop
+        .bottom_reason
+        .as_ref()
+        .expect("an unknown row has a reason");
+    assert!(
+        matches!(reason, BottomReason::RecoverabilityNotDecided { .. }),
+        "{reason:?}"
+    );
+    let line = reason.one_line();
+    assert!(
+        line.contains("No trap certificate") && line.contains("returned no verdict"),
+        "{line}"
+    );
+    assert!(
+        !report
+            .notes
+            .iter()
+            .any(|n| n.kind == "bottom-reason" && n.summary.contains("not classified")),
+        "{:?}",
+        report.notes.iter().map(|n| &n.summary).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 #[ignore = "requires the mununu-sva image (slang + yosys + verilator); run by the e2e sweep"]
 fn e2e_p3_verilator_replays_ag_ef_trap_counterexample() {
