@@ -37,7 +37,7 @@
 - **Class:** `clock-net-driver` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1256_the_cycle_model_is_two_edge_steps_composed`, `x1256_the_both_edges_decision_covers_every_shape`, `x1256_a_property_off_the_rising_edge_is_withheld_on_a_lift_with_one_step_per_period`, `x1256_a_both_edges_bench_raises_then_drives_the_fall_inputs_then_lowers`, and in the image `e2e_x1256_a_design_on_both_edges_of_one_clock_is_verified`, `e2e_x1324_every_sv_route_reads_an_inverted_copy_as_the_other_edge_of_its_clock`.
 - **RTL check:** the VIOLATED of `r == q` on `r <= q ^ e` (falling edge) was replayed under Verilator 5.055 in `mununu-sva` on 2026-12-23: the bench matches the trace (0 of 4 checks disagree) and Verilator reports the assertion failed. The HOLDS verdicts are the model's.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 144 passed, 0 failed, 0 CRASHED — head f2f24583
 
 ## Not covered here
 
