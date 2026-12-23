@@ -3553,6 +3553,15 @@ fn handle_verify(args: VerifyArgs) -> Result<(), String> {
                     verdict = r.verdict,
                     file = r.file,
                 );
+                if let Some(reason) = &r.reason {
+                    println!("      reason: {reason}");
+                }
+            }
+        }
+        if !report.safety_cube_notes.is_empty() {
+            println!("  safety-cube notes ({}):", report.safety_cube_notes.len());
+            for n in &report.safety_cube_notes {
+                println!("    {} [{}]: {}", n.source_id, n.kind, n.summary);
             }
         }
     }
