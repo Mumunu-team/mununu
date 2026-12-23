@@ -447,7 +447,9 @@ fn x1362_xstate_parallel_regions_interleave_and_ignore_an_event_they_do_not_take
             false,
         ),
     ];
-    // `a0` takes `E` to `a2` when `ready` is true; `ready` starts false.
+    // `a0` takes `E` to `a2` when `ready` is true; `ready` starts false and `ARM` assigns it
+    // true (mununu#1375: a variable is written by the machine's `assign` actions only, so the
+    // step that makes the guard true is the machine's own event).
     let guarded = [
         (
             "e_guard_false_moves_b_alone",
@@ -457,7 +459,7 @@ fn x1362_xstate_parallel_regions_interleave_and_ignore_an_event_they_do_not_take
         ("e_guard_false_does_not_move_a", "<E> sys_a_a2", false),
         (
             "e_guard_true_moves_both",
-            "<set_ready_true> <E> (sys_a_a2 && sys_b_b1)",
+            "<ARM> <E> (sys_a_a2 && sys_b_b1)",
             true,
         ),
     ];
@@ -466,7 +468,8 @@ fn x1362_xstate_parallel_regions_interleave_and_ignore_an_event_they_do_not_take
         (
             "guarded.xstate.json",
             r#""context": { "ready": false },"#,
-            r#""GO": "a1", "E": { "target": "a2", "guard": "ready_true" }"#,
+            r#""GO": "a1", "E": { "target": "a2", "guard": "ready_true" },
+               "ARM": { "actions": [{ "type": "assign", "params": { "ready": true } }] }"#,
             &guarded[..],
         ),
     ];
