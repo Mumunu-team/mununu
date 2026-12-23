@@ -3015,7 +3015,24 @@ fn cone_hash(slice: &crate::adapter::btor2::ast::Btor2File, formula: &str) -> St
     )
 }
 
+/// A row with a definite verdict carries no `bottom_reason` (the field's own contract: "`None`
+/// for a definite outcome"). A member that abstained leaves its reason on the row, and the
+/// member, the merge or the re-plan arm that decides the row afterwards sets only the verdict —
+/// so a `violated` or a `holds` shipped with `budget-expired` under it, and
+/// [`definite_shaped_properties`] left the row out of the report's contradiction check, which
+/// reads only rows with no reason. Cleared here, at the point every path passes through before
+/// that check, and not in each arm that decides a row. A `skipped` row is not a definite verdict
+/// and keeps what it carries.
+fn clear_bottom_reason_of_decided_rows(report: &mut AutoVerifyReport) {
+    for p in report.properties.iter_mut() {
+        if outcome_definite(&p.outcome).is_some() {
+            p.bottom_reason = None;
+        }
+    }
+}
+
 fn drop_stale_bottom_reasons(report: &mut AutoVerifyReport) {
+    clear_bottom_reason_of_decided_rows(report);
     let decided: std::collections::HashSet<&str> = report
         .properties
         .iter()
@@ -8557,6 +8574,7 @@ pub(crate) fn verify_auto_impl(
     }
     // mununu#579 — last of the verdict post-passes: everything above may still CHANGE a verdict, and
     // a self-contradiction must be judged on the verdicts the report actually ships.
+    clear_bottom_reason_of_decided_rows(&mut report);
     flag_self_contradictory_verdicts(&mut report);
     // mununu#599 — and, on the verdicts that survive, say at each recoverability guarantee what
     // the rest of the report says about its vacuity.
@@ -14268,6 +14286,87 @@ mod tests {
             decided_by: None,
             vacuity: None,
             portfolio: None,
+        }
+    }
+
+    /// A row a later member, the merge or a re-plan arm decided keeps no reason from the member
+    /// that abstained on it; a row that is still `unknown`, and a `skipped` one, keep theirs.
+    /// Every outcome the report can carry is a row here.
+    #[test]
+    fn a_decided_row_ships_no_bottom_reason_and_an_undecided_one_keeps_it() {
+        let outcomes = [
+            (VerifyOutcome::Holds, false),
+            (VerifyOutcome::Violated { false_cells: 1 }, false),
+            (VerifyOutcome::Unknown { unknown_cells: 0 }, true),
+            (
+                VerifyOutcome::Skipped {
+                    reason: "over the cap".into(),
+                },
+                true,
+            ),
+        ];
+        for (outcome, keeps) in outcomes {
+            // Exhaustive on purpose: a new outcome must be given a row above.
+            match outcome {
+                VerifyOutcome::Holds
+                | VerifyOutcome::Violated { .. }
+                | VerifyOutcome::Unknown { .. }
+                | VerifyOutcome::Skipped { .. } => {}
+            }
+            let label = outcome.label();
+            let mut row = pv("p", "nu X. ((cnt <= 1) && [] X)", outcome);
+            row.bottom_reason = Some(BottomReason::BudgetExpired);
+            let mut report = AutoVerifyReport {
+                properties: vec![row],
+                notes: vec![bottom_reason_note("p", BottomReason::BudgetExpired)],
+                ..Default::default()
+            };
+            drop_stale_bottom_reasons(&mut report);
+            assert_eq!(
+                report.properties[0].bottom_reason.is_some(),
+                keeps,
+                "a `{label}` row after the pass: {:?}",
+                report.properties[0].bottom_reason
+            );
+        }
+    }
+
+    /// The report's contradiction check reads only rows with no reason, so a decided row that
+    /// still carried a member's `budget-expired` was left out of it: `AG(cnt <= 1)` violated
+    /// beside `EF(cnt > 1)` violated shipped as two verdicts. With the reason cleared before
+    /// the check, both rows are withheld.
+    #[test]
+    fn a_decided_row_that_carried_a_members_reason_is_still_checked_for_contradiction() {
+        let mut ag = pv(
+            "ag",
+            "nu X. ((cnt <= 1) && [] X)",
+            VerifyOutcome::Violated { false_cells: 1 },
+        );
+        ag.bottom_reason = Some(BottomReason::BudgetExpired);
+        let ef = pv(
+            "ef",
+            "mu Z. ((cnt > 1) || <> Z)",
+            VerifyOutcome::Violated { false_cells: 1 },
+        );
+        let mut report = AutoVerifyReport {
+            properties: vec![ag, ef],
+            ..Default::default()
+        };
+        // The order of the merge and of the merged re-plan.
+        drop_stale_bottom_reasons(&mut report);
+        flag_self_contradictory_verdicts(&mut report);
+        for p in &report.properties {
+            assert!(
+                matches!(p.outcome, VerifyOutcome::Unknown { .. })
+                    && matches!(
+                        p.bottom_reason,
+                        Some(BottomReason::ReportSelfContradiction { .. })
+                    ),
+                "`{}` is withheld as a contradiction: {} / {:?}",
+                p.name,
+                p.outcome.label(),
+                p.bottom_reason
+            );
         }
     }
 
