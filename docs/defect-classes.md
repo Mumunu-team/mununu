@@ -870,3 +870,23 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | a skipped row the exact engine decides | `exact-skip-rescue` quotes the row's reason and carries the property; it used to say "(no atoms)" for every row | mununu#1333 |
 
 **Enumerating test:** `x1162_a_skipped_row_is_explained_by_its_own_abstention` (exhaustive over `AbstentionKind`); `rescue_skipped_via_exact_decides_atomless_no_deadlock` for the rescue's note.
+
+### `property-clocking-event`
+
+**What varies:** the clocking event of a property against the edge the model has a state at. The rule (the founder's, 2026-12-23, on mununu#1378): a property is checked only when its event is an edge the model has a state at; otherwise it is refused with the reason, never read at the model's step. The events were enumerated from the translator's `EventEdge`, the models from the clock scan's domains.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| the event is the edge the design's storage is on (rising on rising, falling on falling) | checked | already correct; falling on falling was checked by accident, the edge was not read |
+| the other edge of the design's clock, on a single-edge design | refused with the event and the design's edge; it was checked at the design's edge with nothing said | mununu#1378 |
+| the falling edge written as the rising edge of an inverted copy (`posedge clk_n`, `clk_n = ~clk`) | an event on the copy is compared through the names the scan recorded: `@(posedge clk_n)` and `@(negedge clk)` are checked, `@(posedge clk)` refused | mununu#1378 |
+| a design on both edges of one clock (one step per clock period) | only a rising edge is checked | mununu#1256 |
+| `@(edge s)`, `@(s)`, an event list | refused on every design with storage | mununu#1378 (on a both-edges design: mununu#1256) |
+| a design with no storage | every event is checked: nothing samples on a clock | by design |
+| both edges of one clock under `--merge-clock-domains` | both edges are the lockstep model's, with the merged-domains caveat | by design |
+| a property with no clocking event of its own | checked | by design |
+| a signal the scan does not name (a bound checker's port, a hierarchical name) | taken for the design's clock and compared by edge alone | open: mununu#1387 |
+| a signal that is no clock of the design | read at the model's step | open: mununu#1387 |
+| `sv extract-sva` (no verdict) | lists the formula without the event | unchanged |
+
+**Enumerating test:** `x1378_a_property_is_checked_only_on_an_edge_the_model_has_a_state_at` (every `EventEdge` against every model shape); `x1378_a_row_off_the_model_edge_is_withheld_with_the_event_and_the_reason`; in the image `e2e_x1378_a_property_on_the_other_edge_of_a_single_edge_design_is_refused` and `e2e_x1256_a_design_on_both_edges_of_one_clock_is_verified`.
