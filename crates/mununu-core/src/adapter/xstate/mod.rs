@@ -4,12 +4,15 @@
 //! explicit-automaton encoding path. Supports:
 //! - Simple, compound (hierarchical), and parallel states
 //! - Events as labeled transitions with optional guards
-//! - Context variables as variable automata (Promela pattern); `assign` actions are not
-//!   read, so a variable is free (mununu#1375)
+//! - Context variables with a finite range, driven by the machine's `assign` actions
+//!   (mununu#1375, [`assign`]): folded into the one region that assigns or tests the
+//!   variable, its own automaton behind shared `set_` labels when several regions do, and
+//!   free (any value at any step) when a write cannot be read
 //! - The regions of a parallel state, and the variable automata, in one interleaving
 //!   composition: one event per step (mununu#1362)
 //! - Mununu annotations for controllability and properties
 
+pub mod assign;
 pub mod ast;
 pub mod emit_controller;
 pub mod flatten;
@@ -109,9 +112,15 @@ fn to_ir(
     // claimed by exactly one automaton).
     let mut claimed_controllable: HashSet<String> = HashSet::new();
     let mut automata = Vec::new();
-    for region in &flat.regions {
+    // mununu#1375 — how each context variable is modelled, from every write and test of it.
+    let domains = assign::domains(machine, annotations, options);
+    let modes = assign::modes(machine, &flat.regions, &domains);
+    for (index, region) in flat.regions.iter().enumerate() {
         let aut = build_automaton_from_region(
             region,
+            index,
+            &domains,
+            &modes,
             &controllable_events,
             &uncontrollable_events,
             &mut claimed_controllable,
@@ -122,7 +131,14 @@ fn to_ir(
     ignore_shared_events_where_a_region_has_no_transition(&mut automata);
 
     // Build variable automata for bounded context variables
-    build_variable_automata(machine, annotations, options, &mut automata, warnings);
+    build_variable_automata(
+        machine,
+        &flat.regions,
+        &domains,
+        &modes,
+        &mut automata,
+        warnings,
+    );
 
     // Build compositions (if multiple regions from parallel states).
     //
@@ -166,43 +182,115 @@ fn to_ir(
 }
 
 /// Build an `AutomatonSpec` from a flattened region.
+///
+/// mununu#1375 — the variables folded into this region ([`assign::Mode::Folded`]) multiply its
+/// states: `<state>_<var>_<value>` for every value, with the valuation on the state so that a
+/// formula's `<var>_<value>` and the bare `<state>` both still name the states they did. A
+/// transition exists from the valuations its guard holds at (a guard on a folded variable is
+/// no label any more), and goes to the valuation its `assign`s leave. An `assign` to a shared
+/// variable is a `set_<var>_<value>` label on the transition.
+#[allow(clippy::too_many_arguments)]
 fn build_automaton_from_region(
     region: &FlatRegion,
+    index: usize,
+    domains: &std::collections::BTreeMap<String, assign::Domain>,
+    modes: &std::collections::BTreeMap<String, assign::Mode>,
     controllable: &HashSet<String>,
     uncontrollable: &HashSet<String>,
     claimed_controllable: &mut HashSet<String>,
     warnings: &mut Vec<AdapterWarning>,
 ) -> AutomatonSpec {
-    let states: Vec<StateSpec> = region
-        .states
+    use std::collections::BTreeMap;
+    // The folded variables, in name order, and every valuation of them (one empty valuation
+    // when there is none: the region is then built exactly as before).
+    let folded: Vec<&String> = modes
         .iter()
-        .map(|s| StateSpec {
-            name: s.name.clone(),
-            is_initial: s.is_initial,
-            valuations: None,
-            three_valued: None,
-        })
+        .filter(|(_, m)| **m == assign::Mode::Folded(index))
+        .map(|(v, _)| v)
         .collect();
+    let mut valuations: Vec<BTreeMap<String, String>> = vec![BTreeMap::new()];
+    for var in &folded {
+        let values = domains
+            .get(*var)
+            .map(|d| d.values.as_slice())
+            .unwrap_or(&[]);
+        valuations = valuations
+            .into_iter()
+            .flat_map(|rho| {
+                values.iter().map(move |value| {
+                    let mut next = rho.clone();
+                    next.insert((*var).clone(), value.clone());
+                    next
+                })
+            })
+            .collect();
+    }
+    let name_at = |state: &str, rho: &BTreeMap<String, String>| -> String {
+        let mut name = state.to_string();
+        for (var, value) in rho {
+            name.push_str(&format!("_{var}_{value}"));
+        }
+        name
+    };
+    let starts_at = |rho: &BTreeMap<String, String>| {
+        rho.iter()
+            .all(|(var, value)| domains.get(var).is_some_and(|d| d.initial == *value))
+    };
 
-    let transitions: Vec<TransitionSpec> = region
-        .transitions
-        .iter()
-        .map(|t| {
+    let mut states: Vec<StateSpec> = Vec::new();
+    for s in &region.states {
+        for rho in &valuations {
+            states.push(StateSpec {
+                name: name_at(&s.name, rho),
+                is_initial: s.is_initial && starts_at(rho),
+                valuations: (!rho.is_empty()).then(|| rho.clone()),
+                three_valued: None,
+            });
+        }
+    }
+
+    let mut transitions: Vec<TransitionSpec> = Vec::new();
+    for t in &region.transitions {
+        let bound = t
+            .guard
+            .as_deref()
+            .and_then(|g| assign::guard_binding(g, domains))
+            .filter(|(var, _)| folded.contains(&var));
+        let writes = assign::writes_of(&t.actions, domains);
+        for rho in &valuations {
             let mut labels = vec![t.event.clone()];
-            // If there's a guard, add it as a label for synchronization
-            if let Some(guard) = &t.guard {
-                labels.push(format!("test_{guard}"));
+            match (&t.guard, &bound) {
+                // A guard on a folded variable: the transition exists only where it holds.
+                (_, Some((var, value))) => {
+                    if rho.get(var) != Some(value) {
+                        continue;
+                    }
+                }
+                // Any other guard is a label for synchronisation, as before.
+                (Some(guard), None) => labels.push(format!("test_{guard}")),
+                (None, None) => {}
             }
-            TransitionSpec {
-                source: t.source.clone(),
-                target: t.target.clone(),
+            let mut next = rho.clone();
+            for (var, value) in &writes.constants {
+                match modes.get(var) {
+                    Some(assign::Mode::Folded(r)) if *r == index => {
+                        next.insert(var.clone(), value.clone());
+                    }
+                    Some(assign::Mode::Shared(_)) => labels.push(format!("set_{var}_{value}")),
+                    // A free variable's writes are not modelled: it takes any value anyway.
+                    _ => {}
+                }
+            }
+            transitions.push(TransitionSpec {
+                source: name_at(&t.source, rho),
+                target: name_at(&t.target, &next),
                 labels,
                 modality: crate::context_dsl::ast::TransitionModalitySpec::Sharp,
 
                 additional_targets: Vec::new(),
-            }
-        })
-        .collect();
+            });
+        }
+    }
 
     // Collect all events used in this region
     let region_events: HashSet<String> =
@@ -253,7 +341,8 @@ fn build_automaton_from_region(
 ///
 /// SOUNDNESS: for a state whose transitions on the event are all unguarded the self-loop is
 /// absent (the region moves, it does not ignore). Where every transition on the event carries
-/// a guard, the guard is an opaque name here and may be false, so the self-loop is added
+/// a guard that is a label (an opaque name, or a test of a variable that is not folded into
+/// the region, mununu#1375), the guard may be false, so the self-loop is added
 /// beside the guarded transitions: an over-approximation of the machine's steps (the region
 /// may be modelled as ignoring an event it would have taken). Sound for a safety property;
 /// pinned by `x1362_a_region_ignores_a_shared_event_it_has_no_transition_on`.
@@ -276,8 +365,12 @@ fn ignore_shared_events_where_a_region_has_no_transition(regions: &mut [Automato
             .filter(|e| named_by.get(*e).copied().unwrap_or(0) > 1)
         {
             for state in &region.states {
+                // Unguarded: the event with no `test_` label beside it (a `set_` label of a
+                // shared variable is an effect, not a condition).
                 let takes_it_unguarded = region.transitions.iter().any(|t| {
-                    t.source == state.name && t.labels.len() == 1 && t.labels[0] == *event
+                    t.source == state.name
+                        && t.labels.first() == Some(event)
+                        && !t.labels[1..].iter().any(|l| l.starts_with("test_"))
                 });
                 if !takes_it_unguarded {
                     ignored.push(TransitionSpec {
@@ -294,57 +387,38 @@ fn ignore_shared_events_where_a_region_has_no_transition(regions: &mut [Automato
     }
 }
 
-/// Build variable automata for bounded context variables.
+/// Build the automata of the context variables that are not folded into a region, and say
+/// what the model does with each variable it cannot carry exactly (mununu#1375).
 fn build_variable_automata(
     machine: &XStateMachine,
-    annotations: Option<&MununuAnnotations>,
-    options: &AdapterOptions,
+    regions: &[FlatRegion],
+    domains: &std::collections::BTreeMap<String, assign::Domain>,
+    modes: &std::collections::BTreeMap<String, assign::Mode>,
     automata: &mut Vec<AutomatonSpec>,
     warnings: &mut Vec<AdapterWarning>,
 ) {
     for (var_name, value) in &machine.context {
-        match value {
-            ContextValue::Bool(initial) => {
-                automata.push(create_bool_variable_automaton(var_name, *initial));
-                warnings.push(free_variable_warning(var_name));
-            }
-            ContextValue::Number(initial) => {
-                // Look for bounds in annotations or options
-                let bounds = annotations
-                    .and_then(|a| a.bounds.get(var_name))
-                    .copied()
-                    .or_else(|| options.variable_bounds.get(var_name).copied());
-
-                match bounds {
-                    Some((lo, hi)) => {
-                        let init_i = *initial as i64;
-                        automata.push(create_int_variable_automaton(var_name, lo, hi, init_i));
-                        warnings.push(free_variable_warning(var_name));
-                    }
-                    None => {
-                        // mununu#1106 item 4 — the remedy names the one route that exists (the
-                        // `__mununu.bounds` annotation; no CLI verb or API field sets
-                        // `AdapterOptions::variable_bounds` for XState) and says what skipping
-                        // does: the variable is absent from the model. XState guards are opaque
-                        // names (`test_<guard>` labels), so transitions keep firing as if the
-                        // guard could hold; a property that reads the variable has nothing to
-                        // bind to.
-                        warnings.push(AdapterWarning {
-                            kind: WarningKind::ApproximateTranslation,
-                            message: format!(
-                                "context variable '{var_name}' is numeric with no bounds, so it is \
-                                 left out of the model: transitions guarded on it still fire (a \
-                                 guard is an opaque name here), and no property can read it. Give \
-                                 it a range in the machine's annotation block: \"__mununu\": {{ \
-                                 \"bounds\": {{ \"{var_name}\": [lo, hi] }} }}"
-                            ),
-                            location: None,
-                        });
-                    }
-                }
-            }
-            ContextValue::String(_) => {
-                warnings.push(AdapterWarning {
+        let Some(domain) = domains.get(var_name) else {
+            match value {
+                // mununu#1106 item 4 — the remedy names the one route that exists (the
+                // `__mununu.bounds` annotation; no CLI verb or API field sets
+                // `AdapterOptions::variable_bounds` for XState) and says what skipping
+                // does: the variable is absent from the model. Its guards are opaque
+                // names (`test_<guard>` labels), so transitions keep firing as if the
+                // guard could hold; a property that reads the variable has nothing to
+                // bind to.
+                ContextValue::Number(_) => warnings.push(AdapterWarning {
+                    kind: WarningKind::ApproximateTranslation,
+                    message: format!(
+                        "context variable '{var_name}' is numeric with no bounds, so it is \
+                         left out of the model: transitions guarded on it still fire (a \
+                         guard is an opaque name here), and no property can read it. Give \
+                         it a range in the machine's annotation block: \"__mununu\": {{ \
+                         \"bounds\": {{ \"{var_name}\": [lo, hi] }} }}"
+                    ),
+                    location: None,
+                }),
+                ContextValue::String(_) => warnings.push(AdapterWarning {
                     kind: WarningKind::UnsupportedConstruct,
                     message: crate::adapter::owner::mununu_limitation(
                         &format!(
@@ -354,22 +428,171 @@ fn build_variable_automata(
                         None,
                     ),
                     location: None,
+                }),
+                // A boolean always has a range.
+                ContextValue::Bool(_) => {}
+            }
+            continue;
+        };
+        match modes.get(var_name) {
+            // Part of a region's states: no automaton of its own.
+            Some(assign::Mode::Folded(_)) => {}
+            Some(assign::Mode::Constant) => {
+                automata.push(driven_variable_automaton(var_name, domain, &[]));
+            }
+            Some(assign::Mode::Shared(by)) => {
+                let uses = shared_variable_uses(var_name, regions, domains);
+                automata.push(driven_variable_automaton(var_name, domain, &uses));
+                let names: Vec<&str> = by
+                    .iter()
+                    .filter_map(|i| regions.get(*i).map(|r| r.name.as_str()))
+                    .collect();
+                warnings.push(shared_variable_warning(var_name, &names));
+            }
+            Some(assign::Mode::Free(why)) => {
+                automata.push(match value {
+                    ContextValue::Bool(initial) => {
+                        create_bool_variable_automaton(var_name, *initial)
+                    }
+                    _ => free_int_variable_automaton(var_name, domain),
                 });
+                warnings.push(free_variable_warning(var_name, why));
+            }
+            // `modes` has every key of `domains`; a variable with a range and no mode would be
+            // a defect of `assign::modes`, and free is the sound reading of it.
+            None => {
+                automata.push(free_int_variable_automaton(var_name, domain));
+                warnings.push(free_variable_warning(var_name, "its writes were not read"));
             }
         }
     }
 }
 
-/// mununu#1362 — what the model does with a context variable. The adapter does not read the
-/// machine's `assign` actions, so nothing in a region drives the variable: in the interleaving
-/// composition its `set_` labels fire on their own, at any step.
+/// The free automaton of a variable with the values of `domain` (an integer's bounds).
+fn free_int_variable_automaton(name: &str, domain: &assign::Domain) -> AutomatonSpec {
+    let as_int = |s: &String| s.parse::<i64>().unwrap_or(0);
+    let lo = domain.values.first().map(as_int).unwrap_or(0);
+    let hi = domain.values.last().map(as_int).unwrap_or(0);
+    create_int_variable_automaton(name, lo, hi, as_int(&domain.initial))
+}
+
+/// How one region transition uses a shared variable: the value its guard tests, if its guard
+/// is a test of the variable, and the value it assigns.
+type SharedUse = (Option<String>, String);
+
+/// Every (tested value, assigned value) pair the regions' transitions use on `var`.
+fn shared_variable_uses(
+    var: &str,
+    regions: &[FlatRegion],
+    domains: &std::collections::BTreeMap<String, assign::Domain>,
+) -> Vec<SharedUse> {
+    let mut uses: std::collections::BTreeSet<SharedUse> = std::collections::BTreeSet::new();
+    for region in regions {
+        for t in &region.transitions {
+            let Some(set) = assign::writes_of(&t.actions, domains).constants.remove(var) else {
+                continue;
+            };
+            let tested = t
+                .guard
+                .as_deref()
+                .and_then(|g| assign::guard_binding(g, domains))
+                .filter(|(v, _)| v == var)
+                .map(|(_, value)| value);
+            uses.insert((tested, set));
+        }
+    }
+    uses.into_iter().collect()
+}
+
+/// mununu#1375 — the automaton of a variable the machine drives and no single region owns:
+/// one state per value, a `test_` self-loop per value, and the writes the regions make —
+/// `set_<var>_<b>` from every value for an unguarded write, and one joint
+/// `test_<var>_<a>, set_<var>_<b>` step from `a` to `b` for a write under a test of the same
+/// variable (a region transition that carries both labels pairs only with a step that is
+/// both). With no use the variable is constant. No `set_` label fires on its own: each is on
+/// a region's transition, so the composition takes it only with that transition.
+fn driven_variable_automaton(
+    name: &str,
+    domain: &assign::Domain,
+    uses: &[SharedUse],
+) -> AutomatonSpec {
+    let state = |value: &str| format!("{name}_{value}");
+    let step = |source: &str, target: &str, labels: Vec<String>| TransitionSpec {
+        source: state(source),
+        target: state(target),
+        labels,
+        modality: crate::context_dsl::ast::TransitionModalitySpec::Sharp,
+        additional_targets: Vec::new(),
+    };
+    let mut transitions = Vec::new();
+    for (tested, set) in uses {
+        match tested {
+            None => {
+                for source in &domain.values {
+                    transitions.push(step(source, set, vec![format!("set_{name}_{set}")]));
+                }
+            }
+            Some(tested) => transitions.push(step(
+                tested,
+                set,
+                vec![format!("test_{name}_{tested}"), format!("set_{name}_{set}")],
+            )),
+        }
+    }
+    let mut tests = Vec::new();
+    for value in &domain.values {
+        let label = format!("test_{name}_{value}");
+        transitions.push(step(value, value, vec![label.clone()]));
+        tests.push(label);
+    }
+    AutomatonSpec {
+        name: format!("Var_{name}"),
+        states: domain
+            .values
+            .iter()
+            .map(|value| StateSpec {
+                name: state(value),
+                is_initial: *value == domain.initial,
+                valuations: None,
+                three_valued: None,
+            })
+            .collect(),
+        transitions,
+        // As for a free variable: the `test_` labels are this automaton's, the `set_` labels
+        // nobody's.
+        controllable_labels: tests,
+        internal_labels: vec![],
+    }
+}
+
+/// mununu#1375 — a variable more than one region assigns or tests is exact, and its writes
+/// cost the controller the events that make them.
+fn shared_variable_warning(name: &str, regions: &[&str]) -> AdapterWarning {
+    AdapterWarning {
+        kind: WarningKind::ApproximateTranslation,
+        message: format!(
+            "context variable '{name}' is assigned or tested by more than one region ({}), so \
+             it is an automaton of its own and each `assign` to it is a `set_{name}_<value>` \
+             label shared with that automaton. Its values are exact. A step that carries a \
+             label two automata share is not a controller's to withhold, so an event that \
+             assigns '{name}' is uncontrollable in the composition whatever its annotation: \
+             a controller that exists is valid, and \"no controller\" may be due to this.",
+            regions.join(", ")
+        ),
+        location: None,
+    }
+}
+
+/// What the model does with a context variable it cannot follow: `why` is the write the
+/// adapter could not read ([`assign::Mode::Free`]). In the interleaving composition the
+/// variable's `set_` labels fire on their own, at any step.
 ///
 /// SOUNDNESS: an over-approximation of the variable's values. The `set_` labels are
 /// uncontrollable, so a synthesised controller cannot choose the value and must win for every
 /// one; a property that holds on every path holds for the machine, and a violation may use a
 /// value the machine never assigns. Pinned by
-/// `x1362_a_context_variable_is_free_and_not_the_controllers`.
-fn free_variable_warning(name: &str) -> AdapterWarning {
+/// `x1375_every_way_a_variable_is_written_has_a_mode`.
+fn free_variable_warning(name: &str, why: &str) -> AdapterWarning {
     AdapterWarning {
         kind: WarningKind::ApproximateTranslation,
         message: format!(
@@ -378,8 +601,7 @@ fn free_variable_warning(name: &str) -> AdapterWarning {
             crate::adapter::owner::mununu_limitation(
                 &format!(
                     "context variable '{name}' is modelled as free (it may change to any value \
-                     of its range at any step, and no controller chooses it): the machine's \
-                     `assign` actions are not read"
+                     of its range at any step, and no controller chooses it): {why}"
                 ),
                 None,
             )
@@ -921,14 +1143,16 @@ mod tests {
         );
     }
 
-    /// mununu#1362 — a context variable under the interleaving composition: its `set_` labels
-    /// fire on their own (no `assign` is read), so they are not the controller's, for a boolean
-    /// and for a bounded integer; the `test_` labels stay controllable; and the translation
-    /// says the variable is free.
+    /// mununu#1362, mununu#1375 — a context variable the adapter cannot follow (here: the
+    /// machine has a named action, which may assign anything) is free under the interleaving
+    /// composition: its `set_` labels fire on their own, so they are not the controller's, for
+    /// a boolean and for a bounded integer; the `test_` labels stay controllable; and the
+    /// translation says the variable is free and why.
     #[test]
     fn x1362_a_context_variable_is_free_and_not_the_controllers() {
         let json = r#"{ "id": "m", "initial": "a0", "context": { "ready": false, "n": 0 },
-            "states": { "a0": { "on": { "GO": { "target": "a1", "guard": "ready_true" } } },
+            "states": { "a0": { "on": { "GO": { "target": "a1", "guard": "ready_true",
+                                                  "actions": ["notify"] } } },
                         "a1": {} },
             "__mununu": { "controllable": ["GO"], "bounds": { "n": [0, 2] } } }"#;
         let output = translate_json(json);
@@ -968,10 +1192,231 @@ mod tests {
                 .collect();
             assert_eq!(said.len(), 1, "{name}: {:?}", output.warnings);
             assert!(
-                said[0].message.contains("mununu limitation"),
+                said[0].message.contains("mununu limitation")
+                    && said[0].message.contains("(`notify`)"),
                 "{}",
                 said[0].message
             );
         }
+    }
+
+    /// mununu#1375 — every way a machine writes or tests a context variable, and how the
+    /// variable is modelled for each: folded into the one region that touches it, shared when
+    /// two regions do, constant when nothing does, and free — with the reason — whenever a
+    /// write cannot be read.
+    #[test]
+    fn x1375_every_way_a_variable_is_written_has_a_mode() {
+        use assign::Mode;
+        let one_region = |on: &str, extra: &str| {
+            format!(
+                r#"{{ "id": "m", "initial": "a0", "context": {{ "f": false, "n": 0 }},
+                    "states": {{ "a0": {{ {extra} "on": {{ {on} }} }}, "a1": {{}} }},
+                    "__mununu": {{ "bounds": {{ "n": [0, 2] }} }} }}"#
+            )
+        };
+        let two_regions = r#"{ "id": "m", "initial": "sys", "context": { "f": false, "n": 0 },
+            "states": { "sys": { "type": "parallel", "states": {
+              "a": { "initial": "a0", "states": { "a0": { "on": {
+                  "UP": { "actions": [{ "type": "assign", "params": { "f": true } }] } } } } },
+              "b": { "initial": "b0", "states": { "b0": { "on": {
+                  "DOWN": { "target": "b0", "guard": "f_true",
+                            "actions": [{ "type": "assign", "params": { "f": false } }] } } } } }
+            } } },
+            "__mununu": { "bounds": { "n": [0, 2] } } }"#
+            .to_string();
+        let assign_f = |value: &str| {
+            format!(
+                r#""GO": {{ "target": "a1", "actions": [{{ "type": "assign", "params": {{ "f": {value} }} }}] }}"#
+            )
+        };
+        // (what the machine does, the machine, the mode of `f`: `Err` = free, with a word of
+        // the reason)
+        let cases: Vec<(&str, String, Result<Mode, &str>)> = vec![
+            (
+                "a constant assign",
+                one_region(&assign_f("true"), ""),
+                Ok(Mode::Folded(0)),
+            ),
+            (
+                "a guard only",
+                one_region(r#""GO": { "target": "a1", "guard": "f_true" }"#, ""),
+                Ok(Mode::Folded(0)),
+            ),
+            (
+                "nothing",
+                one_region(r#""GO": "a1""#, ""),
+                Ok(Mode::Constant),
+            ),
+            ("two regions", two_regions, Ok(Mode::Shared(vec![0, 1]))),
+            (
+                "a value that is not a constant",
+                one_region(&assign_f(r#""!f""#), ""),
+                Err("not a constant of its range"),
+            ),
+            (
+                "a constant outside the range",
+                one_region(&assign_f("7"), ""),
+                Err("not a constant of its range"),
+            ),
+            (
+                "a named action",
+                one_region(r#""GO": { "target": "a1", "actions": ["notify"] }"#, ""),
+                Err("(`notify`)"),
+            ),
+            (
+                "a structured action that is not an assign",
+                one_region(
+                    r#""GO": { "target": "a1", "actions": [{ "type": "log", "params": {} }] }"#,
+                    "",
+                ),
+                Err("(`log`)"),
+            ),
+            (
+                "an assign on entry",
+                one_region(
+                    r#""GO": "a1""#,
+                    r#""entry": [{ "type": "assign", "params": { "f": true } }],"#,
+                ),
+                Err("`entry` or `exit`"),
+            ),
+        ];
+        for (what, json, expected) in cases {
+            let machine: XStateMachine =
+                serde_json::from_str(&json).unwrap_or_else(|e| panic!("{what}: {e}\n{json}"));
+            let flat = flatten::flatten_machine(&machine.states, machine.initial.as_deref(), "m");
+            let domains = assign::domains(
+                &machine,
+                machine.mununu.as_ref(),
+                &AdapterOptions::default(),
+            );
+            let modes = assign::modes(&machine, &flat.regions, &domains);
+            match (&modes["f"], expected) {
+                (got, Ok(mode)) => assert_eq!(*got, mode, "{what}"),
+                (Mode::Free(why), Err(word)) => assert!(why.contains(word), "{what}: {why}"),
+                (got, Err(_)) => panic!("{what}: {got:?} is not free"),
+            }
+            // The translation realises in every mode, and says so when a variable is free.
+            let output = translate_json(&json);
+            let doc = crate::context_dsl::parse(&output.ctxdsl)
+                .unwrap_or_else(|e| panic!("{what}: {e}\n{}", output.ctxdsl));
+            crate::context_dsl::realize_context(&doc, &[])
+                .unwrap_or_else(|e| panic!("{what}: {e}\n{}", output.ctxdsl));
+            let free = matches!(modes["f"], Mode::Free(_));
+            assert_eq!(
+                output
+                    .warnings
+                    .iter()
+                    .any(|w| w.message.contains("'f' is modelled as free")),
+                free,
+                "{what}: {:?}",
+                output.warnings
+            );
+            assert_eq!(
+                output.ctxdsl.contains("automaton Var_f "),
+                !matches!(modes["f"], Mode::Folded(_)),
+                "{what}:\n{}",
+                output.ctxdsl
+            );
+        }
+    }
+
+    /// mununu#1375 — a folded variable: the region's states are `<state>_<var>_<value>`, an
+    /// `assign` with no target moves between the values in place, a guard on the variable is
+    /// a transition that exists only where it holds (no `test_` label), and the event that
+    /// assigns stays in the region's `controllable` block.
+    #[test]
+    fn x1375_a_variable_one_region_drives_is_folded_into_its_states() {
+        let json = r#"{ "id": "door", "initial": "closed", "context": { "locked": true },
+            "states": {
+              "closed": { "on": {
+                  "UNLOCK": { "actions": [{ "type": "assign", "params": { "locked": false } }] },
+                  "OPEN": { "target": "open", "guard": "locked_false" } } },
+              "open": { "on": { "CLOSE": "closed" } } },
+            "__mununu": { "controllable": ["UNLOCK", "CLOSE"], "uncontrollable": ["OPEN"] } }"#;
+        let output = translate_json(json);
+        let ctxdsl = &output.ctxdsl;
+        for line in [
+            "state closed_locked_true initial;",
+            "state closed_locked_false;",
+            "transition closed_locked_true -> closed_locked_false on label UNLOCK;",
+            "transition closed_locked_false -> closed_locked_false on label UNLOCK;",
+            "transition closed_locked_false -> open_locked_false on label OPEN;",
+            "transition open_locked_true -> closed_locked_true on label CLOSE;",
+        ] {
+            assert!(
+                ctxdsl
+                    .lines()
+                    .any(|l| l.trim().starts_with(line.trim_end_matches(';'))),
+                "{line}:\n{ctxdsl}"
+            );
+        }
+        assert!(
+            !ctxdsl.contains("closed_locked_true -> open"),
+            "the guard holds only where `locked` is false:\n{ctxdsl}"
+        );
+        for absent in ["Var_locked", "test_locked", "set_locked", "asynchronous"] {
+            assert!(!ctxdsl.contains(absent), "{absent}:\n{ctxdsl}");
+        }
+        assert!(
+            ctxdsl.contains("label UNLOCK;")
+                && output
+                    .warnings
+                    .iter()
+                    .all(|w| !w.message.contains("locked")),
+            "{:?}\n{ctxdsl}",
+            output.warnings
+        );
+    }
+
+    /// mununu#1375 — a variable two regions drive is its own automaton: each `assign` is a
+    /// `set_` label on the assigning transition, a write under a test of the same variable is
+    /// one joint step of the variable, no `set_` label the regions do not use exists (so none
+    /// fires on its own), and the translation says what that costs a controller.
+    #[test]
+    fn x1375_a_variable_two_regions_drive_is_shared_through_set_labels() {
+        let json = r#"{ "id": "m", "initial": "sys", "context": { "f": false },
+            "states": { "sys": { "type": "parallel", "states": {
+              "a": { "initial": "a0", "states": { "a0": { "on": {
+                  "UP": { "actions": [{ "type": "assign", "params": { "f": true } }] } } } } },
+              "b": { "initial": "b0", "states": { "b0": { "on": {
+                  "DOWN": { "target": "b0", "guard": "f_true",
+                            "actions": [{ "type": "assign", "params": { "f": false } }] } } } } }
+            } } },
+            "__mununu": { "controllable": ["UP"], "uncontrollable": ["DOWN"] } }"#;
+        let output = translate_json(json);
+        let ctxdsl = &output.ctxdsl;
+        let doc = crate::context_dsl::parse(ctxdsl).expect("the translation parses");
+        crate::context_dsl::realize_context(&doc, &[])
+            .unwrap_or_else(|e| panic!("it realises (no dead vector): {e}\n{ctxdsl}"));
+        for line in [
+            "transition sys_a_a0 -> sys_a_a0 on label UP, label set_f_true;",
+            "transition sys_b_b0 -> sys_b_b0 on label DOWN, label test_f_true, label set_f_false;",
+            "transition f_false -> f_true on label set_f_true;",
+            "transition f_true -> f_true on label set_f_true;",
+            "transition f_true -> f_false on label test_f_true, label set_f_false;",
+        ] {
+            assert!(ctxdsl.contains(line), "{line}:\n{ctxdsl}");
+        }
+        assert!(
+            !ctxdsl.contains("on label set_f_false;"),
+            "`set_f_false` exists only under the test it is written with:\n{ctxdsl}"
+        );
+        let said: Vec<&AdapterWarning> = output
+            .warnings
+            .iter()
+            .filter(|w| {
+                w.message
+                    .contains("'f' is assigned or tested by more than one region")
+            })
+            .collect();
+        assert_eq!(said.len(), 1, "{:?}", output.warnings);
+        assert!(
+            said[0].message.contains("sys_a, sys_b")
+                && said[0]
+                    .message
+                    .contains("uncontrollable in the composition"),
+            "{}",
+            said[0].message
+        );
     }
 }

@@ -607,3 +607,82 @@ fn xstate_traffic_light_round_trip() {
         "Controller should have an initial state"
     );
 }
+
+// ---------------------------------------------------------------------------
+// mununu#1375: `assign` actions drive a context variable
+// ---------------------------------------------------------------------------
+
+/// A door that opens only when it is unlocked, and locks or unlocks in place. `locked` is
+/// assigned and tested by the one region, so it is folded into the region's states.
+const DOOR: &str = r#"{
+    "id": "door",
+    "initial": "closed",
+    "context": { "locked": true },
+    "states": {
+        "closed": {
+            "on": {
+                "UNLOCK": { "actions": [{ "type": "assign", "params": { "locked": false } }] },
+                "LOCK": { "actions": [{ "type": "assign", "params": { "locked": true } }] },
+                "OPEN": { "target": "open", "guard": "locked_false" }
+            }
+        },
+        "open": { "on": { "CLOSE": "closed" } }
+    },
+    "__mununu": {
+        "controllable": ["UNLOCK", "LOCK", "CLOSE"],
+        "uncontrollable": ["OPEN"],
+        "properties": [
+            { "name": "never_open_locked",
+              "formula": "nu X. ((!(open && locked_true)) && [] X)", "role": "guarantee" },
+            { "name": "never_open",
+              "formula": "nu X. ((!open) && [] X)", "role": "guarantee" },
+            { "name": "keep_closed",
+              "formula": "nu X. ((!open) && [ (ctrl = controllable) ] X)", "role": "guarantee" }
+        ]
+    }
+}"#;
+
+/// mununu#1375 — end to end on the door. The variable moves only where the machine assigns
+/// it: the door is never open and locked (with the variable free, as before, `locked` could
+/// become true while the door was open, and the property was violated from every state). The
+/// formulas still name the machine's state (`open`) and the variable's value (`locked_true`).
+/// And the event that assigns is still the controller's: under the system box a controller
+/// that keeps the door closed exists from the locked door (it withholds `UNLOCK`; `OPEN` is
+/// the environment's and is enabled only once the door is unlocked). With `UNLOCK` behind a
+/// shared `set_` label that step would be uncontrollable and no such controller would exist.
+#[test]
+fn xstate_assign_drives_a_folded_variable_and_its_event_stays_the_controllers() {
+    let (output, realized) = translate_and_realize(DOOR);
+    assert!(
+        output
+            .warnings
+            .iter()
+            .all(|w| !w.message.contains("modelled as free")),
+        "{:?}",
+        output.warnings
+    );
+    let env = realized.environment_for("door");
+    let holds_on = |name: &str| {
+        let formula = realized.formulas.get(name).expect("the formula exists");
+        let result = realized
+            .context
+            .evaluate_mu("door", &formula.formula, &env, None)
+            .expect("evaluates");
+        (result.count_ones(), result.len())
+    };
+    // closed x {locked, unlocked}, open x {locked, unlocked}; `open, locked` is the one state
+    // the property excludes, and no other state reaches it.
+    assert_eq!(holds_on("never_open_locked"), (3, 4));
+    // Every state can reach an open door (unlock, then open), or is one.
+    assert_eq!(holds_on("never_open"), (0, 4));
+    // Only the locked, closed door is a state the controller wins from.
+    assert_eq!(holds_on("keep_closed"), (1, 4));
+    for name in ["never_open_locked", "keep_closed"] {
+        let formula = realized.formulas.get(name).expect("the formula exists");
+        let synth = realized
+            .context
+            .synthesise_controller("door", &formula.formula, &env, None)
+            .expect("synthesis runs");
+        assert!(synth.realizable, "{name}: the controller owns UNLOCK");
+    }
+}

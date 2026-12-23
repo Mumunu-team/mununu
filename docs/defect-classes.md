@@ -806,7 +806,7 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | the same, an event two regions name, in a state where a region takes it unguarded | the regions that take it move together | mununu#1362 |
 | the same, in a state where a region has no transition on it | the region ignores it (a self-loop), so the other regions still take it; with no region taking it the step changes nothing | mununu#1362 |
 | the same, in a state where a region takes it only under a guard | the guarded transition, and the self-loop beside it: the guard is a name here and may be false (an over-approximation) | mununu#1362 |
-| a context variable of an XState machine | free: `assign` actions are not read, its `set_` labels fire on their own and are uncontrollable, and the translation warns. Reading `assign`: open | mununu#1362, mununu#1375 (open) |
+| a context variable of an XState machine | driven by the machine's `assign` actions; free, with the reason, only where a write cannot be read — the class `context-variable-write` | mununu#1362, mununu#1375 |
 | the examples that are not models (SystemVerilog, verify projects, extraction specs, scripts) | not loaded by the test: open | — |
 
 **Enumerating test:** `every_shipped_example_model_loads` (`mununu-cli/tests/cli_session.rs`) over every model file; the seams are `x1307_a_property_with_no_target_is_over_the_whole_system` (`adapter/emit.rs`, every shape of source), `x1362_a_region_ignores_a_shared_event_it_has_no_transition_on` and `x1362_a_context_variable_is_free_and_not_the_controllers` (`adapter/xstate/mod.rs`, the cases of an event in a state), `x1362_xstate_parallel_regions_interleave_and_ignore_an_event_they_do_not_take` (`cli_session.rs`, the steps of the realised model), `x1307_a_parallel_machine_translates_the_same_way_every_time_over_its_composition` (`adapter/xstate/mod.rs`, 24 translations of the shipped machine) and `x1307_an_unknown_predicate_lists_the_states_named_like_it` (`context_dsl/realize.rs`).
@@ -890,6 +890,28 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | `sv extract-sva` (no verdict) | lists the formula without the event | unchanged |
 
 **Enumerating test:** `x1378_a_property_is_checked_only_on_an_edge_the_model_has_a_state_at` (every `EventEdge` against every model shape); `x1378_a_row_off_the_model_edge_is_withheld_with_the_event_and_the_reason`; in the image `e2e_x1378_a_property_on_the_other_edge_of_a_single_edge_design_is_refused` and `e2e_x1256_a_design_on_both_edges_of_one_clock_is_verified`.
+
+### `context-variable-write`
+
+**What varies:** how an XState machine writes or tests a context variable with a finite range, and so how the variable is modelled (`adapter/xstate/assign.rs`, `Mode`). The writes were enumerated from the action forms the AST has (`ActionConfig`: a named action, a structured action) and the three places an action list can sit (a transition, `entry`, `exit`).
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| an `assign` of a constant of the range on a transition, or a guard named `<variable>_<value>`, in one region | folded into that region: states `<state>_<variable>_<value>`, the guard a transition that exists only where it holds, no shared label, the assigning event still the controller's | mununu#1375 |
+| the same in more than one region | an automaton of its own behind shared `set_` labels; exact values, and the translation warns that an assigning event is uncontrollable in the composition (the one-owner rule, mununu#1354) | mununu#1375 |
+| a write under a test of the same shared variable | one joint `test_`, `set_` step of the variable's automaton | mununu#1375 |
+| nothing assigns or tests the variable | its own automaton, constant | mununu#1375 |
+| a transition with `actions` and no `target` | stays in its state and runs them; it was dropped whole | mununu#1375 |
+| an `assign` whose value is not a constant of the range (an expression, a string, a number outside the bounds) | that variable is free, with the reason | mununu#1375 |
+| an `assign` in `entry` or `exit` | that variable is free, with the reason (entry and exit actions are not modelled) | mununu#1375 |
+| a named action, or a structured action that is not `assign`, anywhere | every variable is free, with the action's name: it may be an `assign` in the machine's implementation | mununu#1375 |
+| a numeric variable with no bounds, a string variable | left out of the model, with a warning | mununu#1106 |
+| a guard named anything else (`isReady`) | an opaque label, as before | open (noted on mununu#1375) |
+| several guarded branches of one event | each enabled where its own guard holds; a later branch is not disabled by an earlier one's guard (over-approximation of first-match) | by design, documented |
+
+**Readers of the change** (a folded region's state names changed): formulas (a bare state name matches by prefix, `<variable>_<value>` through the state's valuation: `xstate_assign_drives_a_folded_variable_and_its_event_stays_the_controllers`); the controller emitted as XState JSON (`--output-format xstate`) lists the folded names as its states; the shipped example machines declare no context and translate as before.
+
+**Enumerating test:** `x1375_every_way_a_variable_is_written_has_a_mode`; `x1375_a_variable_one_region_drives_is_folded_into_its_states`; `x1375_a_variable_two_regions_drive_is_shared_through_set_labels`; `x1362_a_context_variable_is_free_and_not_the_controllers` for the free reading.
 
 ### `bottom-reason-attribution`
 

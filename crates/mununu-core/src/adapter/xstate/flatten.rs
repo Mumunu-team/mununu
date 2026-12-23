@@ -9,7 +9,7 @@
 //!   the regions are composed by interleaving (mununu#1362).
 //! - **Final states**: become absorbing (no outgoing transitions).
 
-use super::ast::{TransitionConfig, XStateNode};
+use super::ast::{ActionConfig, TransitionConfig, XStateNode};
 use std::collections::BTreeMap;
 
 /// A flattened state with its fully-qualified name.
@@ -27,6 +27,39 @@ pub struct FlatTransition {
     pub target: String,
     pub event: String,
     pub guard: Option<String>,
+    /// The transition's actions, as written (mununu#1375): the adapter reads the `assign`s.
+    pub actions: Vec<ActionConfig>,
+}
+
+/// One branch of an event's transition config: where it goes, under which guard, doing what.
+struct Branch {
+    /// `None` for a branch with no `target`: the state does not change.
+    target: Option<String>,
+    guard: Option<String>,
+    actions: Vec<ActionConfig>,
+}
+
+/// The branches of one event, in the order the machine lists them. A branch with no target
+/// and no action changes nothing and is left out, as before; one with no target and an action
+/// stays in its state and runs the action (mununu#1375: `"INC": { "actions": [assign] }` was
+/// dropped whole).
+fn branches(config: &TransitionConfig) -> Vec<Branch> {
+    let of = |gt: &super::ast::GuardedTransition| {
+        (gt.target.is_some() || !gt.actions.is_empty()).then(|| Branch {
+            target: gt.target.clone(),
+            guard: gt.guard.clone(),
+            actions: gt.actions.clone(),
+        })
+    };
+    match config {
+        TransitionConfig::Simple(target) => vec![Branch {
+            target: Some(target.clone()),
+            guard: None,
+            actions: Vec::new(),
+        }],
+        TransitionConfig::Guarded(gt) => of(gt).into_iter().collect(),
+        TransitionConfig::Array(arr) => arr.iter().filter_map(of).collect(),
+    }
 }
 
 /// A flat region — one automaton's worth of states and transitions.
@@ -182,37 +215,14 @@ fn flatten_parallel(
 /// Collect transitions from a simple state node.
 fn collect_transitions(node: &XStateNode, source: &str, out: &mut Vec<FlatTransition>) {
     for (event, config) in &node.on {
-        match config {
-            TransitionConfig::Simple(target) => {
-                out.push(FlatTransition {
-                    source: source.to_string(),
-                    target: target.clone(),
-                    event: event.clone(),
-                    guard: None,
-                });
-            }
-            TransitionConfig::Guarded(gt) => {
-                if let Some(target) = &gt.target {
-                    out.push(FlatTransition {
-                        source: source.to_string(),
-                        target: target.clone(),
-                        event: event.clone(),
-                        guard: gt.guard.clone(),
-                    });
-                }
-            }
-            TransitionConfig::Array(arr) => {
-                for gt in arr {
-                    if let Some(target) = &gt.target {
-                        out.push(FlatTransition {
-                            source: source.to_string(),
-                            target: target.clone(),
-                            event: event.clone(),
-                            guard: gt.guard.clone(),
-                        });
-                    }
-                }
-            }
+        for b in branches(config) {
+            out.push(FlatTransition {
+                source: source.to_string(),
+                target: b.target.unwrap_or_else(|| source.to_string()),
+                event: event.clone(),
+                guard: b.guard,
+                actions: b.actions,
+            });
         }
     }
 }
@@ -225,35 +235,20 @@ fn collect_transitions_prefixed(
     out: &mut Vec<FlatTransition>,
 ) {
     for (event, config) in &node.on {
-        let targets = match config {
-            TransitionConfig::Simple(t) => vec![(t.clone(), None)],
-            TransitionConfig::Guarded(gt) => {
-                if let Some(t) = &gt.target {
-                    vec![(t.clone(), gt.guard.clone())]
-                } else {
-                    vec![]
-                }
-            }
-            TransitionConfig::Array(arr) => arr
-                .iter()
-                .filter_map(|gt| gt.target.as_ref().map(|t| (t.clone(), gt.guard.clone())))
-                .collect(),
-        };
-
-        for (raw_target, guard) in targets {
-            // If target doesn't contain a dot or prefix, it's relative to the same parent
-            let resolved_target = if raw_target.contains('.') {
+        for b in branches(config) {
+            let resolved_target = match b.target {
+                None => full_source.to_string(),
                 // Dot-separated path: convert to underscore
-                raw_target.replace('.', "_")
-            } else {
-                // Simple name: prefix with parent
-                format!("{prefix}_{raw_target}")
+                Some(raw) if raw.contains('.') => raw.replace('.', "_"),
+                // Simple name: relative to the same parent
+                Some(raw) => format!("{prefix}_{raw}"),
             };
             out.push(FlatTransition {
                 source: full_source.to_string(),
                 target: resolved_target,
                 event: event.clone(),
-                guard,
+                guard: b.guard,
+                actions: b.actions,
             });
         }
     }
@@ -267,29 +262,15 @@ fn collect_transitions_for_all_children(
     out: &mut Vec<FlatTransition>,
 ) {
     for (event, config) in &parent.on {
-        let targets = match config {
-            TransitionConfig::Simple(t) => vec![(t.clone(), None)],
-            TransitionConfig::Guarded(gt) => {
-                if let Some(t) = &gt.target {
-                    vec![(t.clone(), gt.guard.clone())]
-                } else {
-                    vec![]
-                }
-            }
-            TransitionConfig::Array(arr) => arr
-                .iter()
-                .filter_map(|gt| gt.target.as_ref().map(|t| (t.clone(), gt.guard.clone())))
-                .collect(),
-        };
-
-        for (raw_target, guard) in &targets {
+        for b in branches(config) {
             for child_name in children.keys() {
                 let full_source = format!("{prefix}_{child_name}");
                 out.push(FlatTransition {
+                    target: b.target.clone().unwrap_or_else(|| full_source.clone()),
                     source: full_source,
-                    target: raw_target.clone(),
                     event: event.clone(),
-                    guard: guard.clone(),
+                    guard: b.guard.clone(),
+                    actions: b.actions.clone(),
                 });
             }
         }
