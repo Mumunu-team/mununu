@@ -169,6 +169,54 @@ impl AbsVerdict {
     }
 }
 
+/// mununu#1224 — the bounded checks that did not answer. Before a spurious abstract
+/// counterexample is refined, a bounded-reachability check looks for a concrete one; when that
+/// check ends in an error (the encoding refused, a budget or resource stop) it has said nothing
+/// about the counterexample, and the engine refines without it. That is sound — `Unsafe` still
+/// needs a concrete counterexample and `Safe` the re-verified invariant — but the abstention
+/// that follows used to name the refinement alone. Each such error is kept here, and
+/// [`UnconfirmedChecks::explain`] puts it on the abstention.
+#[derive(Default)]
+struct UnconfirmedChecks(std::sync::Mutex<Vec<String>>);
+
+impl UnconfirmedChecks {
+    /// The list. A mutex because the z3 scope the passes run in asks for `Sync`; a poisoned
+    /// one still holds the errors recorded so far.
+    fn errors(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn record(&self, error: &crate::adapter::btor2::native_bmc::BmcError) {
+        self.errors().push(error.to_string());
+    }
+
+    /// A definite verdict is returned as it is; an abstention says, after its own reason, that
+    /// the check which confirms an abstract counterexample did not answer, how often, and the
+    /// first error.
+    fn explain(&self, verdict: AbsVerdict) -> AbsVerdict {
+        let errors = self.errors();
+        let (Some(first), AbsVerdict::Unknown { reason, refinement }) = (errors.first(), &verdict)
+        else {
+            return verdict;
+        };
+        let times = match errors.len() {
+            1 => "once".to_string(),
+            n => format!("{n} times"),
+        };
+        AbsVerdict::Unknown {
+            reason: format!(
+                "{reason}; before that, the bounded check that looks for a concrete \
+                 counterexample behind an abstract one did not answer ({times}; first: {first}), \
+                 so the abstract counterexample was neither confirmed nor ruled out and the \
+                 refinement ran without that check"
+            ),
+            refinement: *refinement,
+        }
+    }
+}
+
 /// The predicates a refinement step gave, and the gap of each of its queries that gave none.
 struct Refinement {
     predicates: Vec<PredicateExpr>,
@@ -189,10 +237,22 @@ pub fn verify_safety_abs(
 ) -> AbsVerdict {
     // Seed predicates from the `bad` cone's comparison atoms + the reset values of
     // the named state cells — the cheap, always-available starting abstraction.
+    let unconfirmed = UnconfirmedChecks::default();
+    let verdict = verify_safety_abs_loop(file, max_refine, max_cubes, timeout_ms, &unconfirmed);
+    unconfirmed.explain(verdict)
+}
+
+fn verify_safety_abs_loop(
+    file: &Btor2File,
+    max_refine: u32,
+    max_cubes: usize,
+    timeout_ms: u32,
+    unconfirmed: &UnconfirmedChecks,
+) -> AbsVerdict {
     let mut preds = seed_predicates(file);
 
     for _round in 0..max_refine {
-        match one_pass(file, &preds, max_cubes, timeout_ms) {
+        match one_pass(file, &preds, max_cubes, timeout_ms, unconfirmed) {
             PassResult::Safe => {
                 return AbsVerdict::Safe {
                     predicates: preds.len(),
@@ -254,6 +314,7 @@ fn one_pass(
     preds: &[PredicateExpr],
     max_cubes: usize,
     timeout_ms: u32,
+    unconfirmed: &UnconfirmedChecks,
 ) -> PassResult {
     let cfg = z3::Config::new();
     z3::with_z3_config(&cfg, || {
@@ -481,7 +542,8 @@ fn one_pass(
         match bmc_bad_reachable(file, (path_len + 2).max(4)) {
             Ok(BmcOutcome::Violated { depth }) => return PassResult::Unsafe { depth },
             Ok(BmcOutcome::NoCexWithin { .. }) => {} // spurious → refine
-            Err(_) => {}                             // fall through to refinement
+            // The check said nothing; refine without it and keep its error (mununu#1224).
+            Err(e) => unconfirmed.record(&e),
         }
 
         // Spurious abstract counterexample → refine. First try the shared
@@ -708,9 +770,21 @@ pub fn verify_safety_ic3(
     max_refine: u32,
     timeout_ms: u32,
 ) -> AbsVerdict {
+    let unconfirmed = UnconfirmedChecks::default();
+    let verdict = verify_safety_ic3_loop(file, max_frames, max_refine, timeout_ms, &unconfirmed);
+    unconfirmed.explain(verdict)
+}
+
+fn verify_safety_ic3_loop(
+    file: &Btor2File,
+    max_frames: usize,
+    max_refine: u32,
+    timeout_ms: u32,
+    unconfirmed: &UnconfirmedChecks,
+) -> AbsVerdict {
     let mut preds = seed_predicates(file);
     for _ in 0..max_refine {
-        match ic3_pass(file, &preds, max_frames, timeout_ms) {
+        match ic3_pass(file, &preds, max_frames, timeout_ms, unconfirmed) {
             Ic3Pass::Safe => {
                 return AbsVerdict::Safe {
                     predicates: preds.len(),
@@ -755,6 +829,7 @@ fn ic3_pass(
     preds: &[PredicateExpr],
     max_frames: usize,
     timeout_ms: u32,
+    unconfirmed: &UnconfirmedChecks,
 ) -> Ic3Pass {
     let props = extract_props(file);
     let cfg = z3::Config::new();
@@ -829,7 +904,16 @@ fn ic3_pass(
                             None => return Ic3Pass::Unknown(sat_without_model("bad-predecessor")),
                         };
                         let cti = extract_cube(&model, &scope.pred_cur);
-                        match rec_block(file, &scope, &mut frames, cti, k, &mk, timeout_ms) {
+                        match rec_block(
+                            file,
+                            &scope,
+                            &mut frames,
+                            cti,
+                            k,
+                            &mk,
+                            timeout_ms,
+                            unconfirmed,
+                        ) {
                             BlockResult::Blocked => continue,
                             BlockResult::Unsafe { depth } => {
                                 return Ic3Pass::Unsafe { depth };
@@ -901,6 +985,7 @@ fn rec_block(
     lvl: usize,
     mk: &dyn Fn() -> z3::Solver,
     timeout_ms: u32,
+    unconfirmed: &UnconfirmedChecks,
 ) -> BlockResult {
     // Obligations processed lowest-level-first. Bounded so a runaway obligation
     // chain abstains rather than hangs.
@@ -926,9 +1011,15 @@ fn rec_block(
         let (j, c) = obligations.remove(idx);
         if j == 0 {
             // Abstract CEX reaches Init. Concrete check bounds by the ladder depth.
-            match bmc_bad_reachable(file, (frames.len() as u32 + 2).max(4)) {
+            let checked = bmc_bad_reachable(file, (frames.len() as u32 + 2).max(4));
+            match checked {
                 Ok(BmcOutcome::Violated { depth }) => return BlockResult::Unsafe { depth },
-                _ => {
+                Ok(BmcOutcome::NoCexWithin { .. }) | Err(_) => {
+                    // An error of the check said nothing; refine without it and keep the
+                    // error (mununu#1224).
+                    if let Err(e) = &checked {
+                        unconfirmed.record(e);
+                    }
                     // Spurious. First try the cheap single-step refinement.
                     let source = cube_to_predicate_list(scope, &c);
                     let bad_atoms = bad_target_atoms(file);
@@ -1468,6 +1559,71 @@ mod tests {
         let _env = crate::adapter::env_var::override_for_test("MUNUNU_CVC5_PATH", &fake);
         let file = parser::parse(STEP_BY_TWO).expect("parse");
         verify_safety_ic3(&file, 32, 8, 5_000)
+    }
+
+    /// mununu#1224 — an error of the bounded check that confirms an abstract counterexample
+    /// reaches the abstention's reason, for every way that check can end in an error; a
+    /// definite verdict is returned as it is, and so is an abstention with no such error.
+    #[test]
+    fn x1224_an_unanswered_bounded_check_is_named_in_the_abstention() {
+        use crate::adapter::btor2::native_bmc::BmcError;
+        use crate::adapter::sidecar::predicate_image::btor2_encode::EncodeError;
+        let errors = [
+            BmcError::Encode(EncodeError::ConstantOutOfRange { nid: 3 }),
+            BmcError::NoBadProperty,
+            BmcError::BudgetExpired { k: 2 },
+            BmcError::ResourceLimit { k: 2, units: 10 },
+        ];
+        for e in &errors {
+            // Exhaustive on purpose: a new way to end in an error must be given a row above.
+            match e {
+                BmcError::Encode(_)
+                | BmcError::NoBadProperty
+                | BmcError::BudgetExpired { .. }
+                | BmcError::ResourceLimit { .. } => {}
+            }
+            let seen = UnconfirmedChecks::default();
+            seen.record(e);
+            let AbsVerdict::Unknown { reason, refinement } =
+                seen.explain(AbsVerdict::barren(BarrenStep::NoPredicate, &[]))
+            else {
+                panic!("an abstention stays an abstention");
+            };
+            assert_eq!(refinement, None, "the refinement's own kind is kept");
+            assert!(
+                reason.contains(&e.to_string())
+                    && reason.contains("did not answer (once")
+                    && reason.contains("neither confirmed nor ruled out"),
+                "the reason names the check's error: {reason}"
+            );
+            assert!(
+                reason.starts_with("the spurious abstract counterexample could not be ruled out"),
+                "after the abstention's own reason: {reason}"
+            );
+            for definite in [
+                AbsVerdict::Safe { predicates: 2 },
+                AbsVerdict::Unsafe { depth: 1 },
+            ] {
+                assert_eq!(seen.explain(definite.clone()), definite);
+            }
+        }
+        let twice = UnconfirmedChecks::default();
+        twice.record(&errors[2]);
+        twice.record(&errors[3]);
+        let AbsVerdict::Unknown { reason, .. } = twice.explain(AbsVerdict::unknown("stalled"))
+        else {
+            panic!("an abstention stays an abstention");
+        };
+        assert!(
+            reason.contains("2 times; first: native BMC: the wall-clock budget expired"),
+            "counts the checks and quotes the first: {reason}"
+        );
+        let none = UnconfirmedChecks::default();
+        assert_eq!(
+            none.explain(AbsVerdict::unknown("stalled")),
+            AbsVerdict::unknown("stalled"),
+            "nothing is added when every check answered"
+        );
     }
 
     /// REPRODUCER (mununu#1188) — a cvc5 that stops at the query limit on every interpolation
