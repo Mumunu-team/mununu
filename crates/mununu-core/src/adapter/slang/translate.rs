@@ -306,12 +306,11 @@ pub struct TranslationReport {
     /// turns each into a per-property `two-state-fold` scope note, because a property that guards
     /// against X then holds trivially and must not read as an X-propagation check.
     pub two_state_folds: Vec<TranslationCaveat>,
-    /// mununu#1256 — the translated assertions clocked on something other than the rising edge
-    /// of a signal (`@(negedge clk)`, `@(edge clk)`, `@(clk)`, an event list), with the event as
-    /// written. The clock is stripped from the formula either way; on a design lifted with one
-    /// step per clock period verify-auto withholds these rows, whose sampling instant is not a
-    /// state of that model. On every other design the list is not read yet (mununu#1378).
-    pub off_rising_edge: Vec<TranslationCaveat>,
+    /// mununu#1256, mununu#1378 — the clocking event of each translated assertion that wrote
+    /// one (`@(posedge clk)`, `@(negedge clk)`, `@(edge clk)`, `@(clk)`, an event list). The
+    /// clock is stripped from the formula; verify-auto compares the event with the edge the
+    /// model has a state at and withholds a row that samples at another instant.
+    pub clocking_events: Vec<ClockingEvent>,
     /// Unbounded sequences (`##[m:$] b`) read with the STRONG semantics. IEEE 1800-2017 makes a
     /// sequence in an `assert` weak by default, and a weak `##[1:$] b` is satisfied by every
     /// infinite trace — vacuous. Authors who write it mean "eventually", so the translator reads it
@@ -379,6 +378,33 @@ impl ImmediateAssertionSite {
 pub struct MintedExpression {
     pub name: String,
     pub expr: ExprIr,
+}
+
+/// The clocking event an assertion wrote ([`TranslationReport::clocking_events`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockingEvent {
+    /// The assertion's report name (`<module>_sva_<n>`), the same key a verdict carries.
+    pub assertion: String,
+    pub edge: EventEdge,
+    /// The signal of a one-signal event, by its last name; `None` when slang gave none.
+    pub signal: Option<String>,
+    /// The event as the source wrote it, for a message.
+    pub written: String,
+}
+
+/// What a clocking event waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventEdge {
+    /// `@(posedge s)`.
+    Rising,
+    /// `@(negedge s)`.
+    Falling,
+    /// `@(edge s)`: both edges.
+    Either,
+    /// `@(s)`: any change.
+    Level,
+    /// Not one signal event (an event list).
+    NotOneSignal,
 }
 
 /// A per-assertion caveat the translator recorded: a 2-state fold
@@ -683,10 +709,12 @@ pub fn translate_ast_json_with_source(
                         construct,
                     });
                 }
-                for construct in collect_clocks_off_the_rising_edge(spec) {
-                    report.off_rising_edge.push(TranslationCaveat {
+                for (edge, signal, written) in collect_clocking_events(spec) {
+                    report.clocking_events.push(ClockingEvent {
                         assertion: name.clone(),
-                        construct,
+                        edge,
+                        signal,
+                        written,
                     });
                 }
                 for construct in collect_implicit_strong_readings(spec) {
@@ -1927,12 +1955,11 @@ fn collect_slice_signals(node: &Value, out: &mut Vec<SliceSignal>) {
     }
 }
 
-/// mununu#1256 — the clocking events of a spec that are not the rising edge of one signal, as
-/// written (deduped): `@(negedge clk)`, `@(edge clk)`, `@(clk)`, or `an event list` for a
-/// clocking that is not one signal event. Empty for `@(posedge clk)` and for a spec with no
-/// clocking event of its own.
-fn collect_clocks_off_the_rising_edge(node: &Value) -> Vec<String> {
-    fn walk(n: &Value, out: &mut Vec<String>) {
+/// mununu#1256, mununu#1378 — the clocking events of a spec, as written (deduped):
+/// `@(posedge clk)`, `@(negedge clk)`, `@(edge clk)`, `@(clk)`, or `an event list` for a
+/// clocking that is not one signal event. Empty for a spec with no clocking event of its own.
+fn collect_clocking_events(node: &Value) -> Vec<(EventEdge, Option<String>, String)> {
+    fn walk(n: &Value, out: &mut Vec<(EventEdge, Option<String>, String)>) {
         match n {
             Value::Object(m) => {
                 if m.get("kind").and_then(Value::as_str) == Some("Clocking")
@@ -1943,25 +1970,29 @@ fn collect_clocks_off_the_rising_edge(node: &Value) -> Vec<String> {
                         .and_then(|e| e.get("symbol"))
                         .and_then(Value::as_str)
                         .and_then(|s| s.split_whitespace().last())
-                        .unwrap_or("…");
-                    let event = match (
+                        .map(str::to_string);
+                    let shown = signal.as_deref().unwrap_or("…");
+                    let (edge, written) = match (
                         clocking.get("kind").and_then(Value::as_str),
                         clocking.get("edge").and_then(Value::as_str),
                     ) {
-                        (Some("SignalEvent"), Some("PosEdge")) => None,
+                        (Some("SignalEvent"), Some("PosEdge")) => {
+                            (EventEdge::Rising, format!("@(posedge {shown})"))
+                        }
                         (Some("SignalEvent"), Some("NegEdge")) => {
-                            Some(format!("@(negedge {signal})"))
+                            (EventEdge::Falling, format!("@(negedge {shown})"))
                         }
                         (Some("SignalEvent"), Some("BothEdges")) => {
-                            Some(format!("@(edge {signal})"))
+                            (EventEdge::Either, format!("@(edge {shown})"))
                         }
-                        (Some("SignalEvent"), _) => Some(format!("@({signal})")),
-                        _ => Some("an event list".to_string()),
+                        (Some("SignalEvent"), _) => (EventEdge::Level, format!("@({shown})")),
+                        _ => (EventEdge::NotOneSignal, "an event list".to_string()),
                     };
-                    if let Some(event) = event
-                        && !out.contains(&event)
-                    {
-                        out.push(event);
+                    let signal = (edge != EventEdge::NotOneSignal)
+                        .then_some(signal)
+                        .flatten();
+                    if !out.iter().any(|(_, _, w)| *w == written) {
+                        out.push((edge, signal, written));
                     }
                 }
                 m.values().for_each(|v| walk(v, out));
@@ -6996,34 +7027,39 @@ mod tests {
         );
     }
 
-    /// mununu#1256 — the translator records a clocking event that is not the rising edge of a
-    /// signal, per assertion and as written; `@(posedge clk)` records nothing. The cases of the
-    /// event: rising edge, falling edge, either edge, a level change, and a clocking that is
-    /// not one signal event.
+    /// mununu#1256, mununu#1378 — the translator records each assertion's clocking event: its
+    /// edge, its signal and the event as written. The cases of the event: rising edge, falling
+    /// edge, either edge, a level change, and a clocking that is not one signal event.
     #[test]
-    fn x1256_a_clock_off_the_rising_edge_is_recorded_per_assertion() {
+    fn x1378_the_clocking_event_is_recorded_per_assertion() {
         let tier1 = include_str!("testdata/tier1.ast.json");
         let plain = translate_ast_json(tier1).expect("the fixture parses");
-        assert!(
-            plain.off_rising_edge.is_empty(),
-            "{:?}",
-            plain.off_rising_edge
-        );
         assert!(!plain.translated.is_empty());
-        for (edge, written) in [
-            (r#""edge": "NegEdge""#, "@(negedge clk)"),
-            (r#""edge": "BothEdges""#, "@(edge clk)"),
-            (r#""edge": "None""#, "@(clk)"),
+        assert!(!plain.clocking_events.is_empty());
+        for e in &plain.clocking_events {
+            assert_eq!(
+                (e.edge, e.signal.as_deref(), e.written.as_str()),
+                (EventEdge::Rising, Some("clk"), "@(posedge clk)"),
+                "{e:?}"
+            );
+        }
+        for (edge, expected, written) in [
+            (r#""edge": "NegEdge""#, EventEdge::Falling, "@(negedge clk)"),
+            (r#""edge": "BothEdges""#, EventEdge::Either, "@(edge clk)"),
+            (r#""edge": "None""#, EventEdge::Level, "@(clk)"),
         ] {
             let report = translate_ast_json(&tier1.replacen(r#""edge": "PosEdge""#, edge, 1))
                 .expect("the fixture parses");
-            assert_eq!(report.off_rising_edge.len(), 1, "{edge}");
-            assert_eq!(report.off_rising_edge[0].construct, written);
+            let off: Vec<&ClockingEvent> = report
+                .clocking_events
+                .iter()
+                .filter(|e| e.edge != EventEdge::Rising)
+                .collect();
+            assert_eq!(off.len(), 1, "{edge}");
+            assert_eq!((off[0].edge, off[0].written.as_str()), (expected, written));
+            assert_eq!(off[0].signal.as_deref(), Some("clk"));
             assert!(
-                report
-                    .translated
-                    .iter()
-                    .any(|t| t.name == report.off_rising_edge[0].assertion),
+                report.translated.iter().any(|t| t.name == off[0].assertion),
                 "{edge}: the row is still translated; the reader decides"
             );
         }
@@ -7032,8 +7068,8 @@ mod tests {
         )
         .expect("json");
         assert_eq!(
-            collect_clocks_off_the_rising_edge(&spec),
-            vec!["an event list"]
+            collect_clocking_events(&spec),
+            vec![(EventEdge::NotOneSignal, None, "an event list".to_string())]
         );
     }
 

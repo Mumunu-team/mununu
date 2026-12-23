@@ -1342,8 +1342,8 @@ What a reader of the report needs to know:
   raises the clock, drives them, lowers the clock and then compares.
 - **A property clocked on the falling edge is not checked.** `@(negedge clk)`, `@(edge clk)` and
   `@(clk)` sample between the two edges, which is not a state of this model. The row is listed
-  with the assertions that were not checked, with the reason (mununu#1378). On a single-edge
-  design the clocking event of a property is not read at all yet (the same issue).
+  with the assertions that were not checked, with the reason. The rule for every design is
+  [The clocking event of a property](#the-clocking-event-of-a-property-mununu1378).
 - **What is still refused**, as both edges of the clock and with the reason: another clock domain
   beside the two edges; a memory with a write port or a clocked read port, or a latch, in such a
   design; and the module-by-module lift (`sv emit-btor2-per-module`, `verify project` with
@@ -1355,6 +1355,34 @@ What a reader of the report needs to know:
   BTOR2 has a comment line that says it).
 - **The lift runs yosys twice** for such a design, and the lift cache neither stores nor serves
   its model (`--merge-clock-domains` lifts the same sources to another one).
+
+### The clocking event of a property (mununu#1378)
+
+> Source of truth: [`sampling_of`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) — surface: (CLI+API)
+
+The model has one state per edge the design's storage is on, and a formula has no clock: the
+clocking event of a property is removed when it is translated. So `sv verify-auto` checks a
+property **only when its clocking event is an edge the model has a state at**, and refuses it
+otherwise. A refused property is listed with the assertions that were not checked, with its event
+and the design's edge; it gets no verdict, and it is never read at the model's step instead.
+
+| the design's storage | checked | refused |
+|---|---|---|
+| on the rising edge of `clk` | `@(posedge clk)` | `@(negedge clk)` |
+| on the falling edge of `clk` | `@(negedge clk)` | `@(posedge clk)` |
+| on the falling edge, written `posedge clk_n` with `clk_n = ~clk` | `@(posedge clk_n)`, `@(negedge clk)` | `@(posedge clk)`, `@(negedge clk_n)` |
+| on both edges of `clk` (one step per clock period) | `@(posedge clk)` | `@(negedge clk)` |
+| none (a combinational design) | every event | — |
+
+`@(edge clk)`, `@(clk)` and an event list are refused on every design that has storage. Before
+mununu#1378 a falling-edge property on a rising-edge design was checked at the rising edge with
+nothing said.
+
+Two limits. The event's signal is compared **by name** with the names the design clocks its
+storage on; a signal that is none of them (the clock port of a bound checker, a hierarchical
+name) is taken for the design's clock and compared by its edge alone. And a property clocked on a
+signal that is not a clock of the design at all is therefore still read at the model's step
+(mununu#1387).
 
 ### What the lift decided besides the model: `lift_notes` (mununu#1189)
 
