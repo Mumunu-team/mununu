@@ -74,10 +74,11 @@ use super::verify_auto_text::{
     coverage_summary_note, defer_transfer_claims_to_the_caveats, disable_never_enabled_note,
     dropped_immediate_notes, escalation_stopped_note, exact_abandoned_note, exact_skip_rescue_note,
     fair_cycle_rescue_note, gate_reset_ignored_note, isolated_engine_died_note,
-    isolated_engine_stopped_note, liveness_rescue_note, reachability_rescue_note,
-    recoverability_bot_reason_note, recoverability_rescue_note, rescue_note, strong_reading_notes,
-    trap_certificate_search_note, trap_certificate_withheld_note, two_state_fold_notes,
-    unseedable_skip_reason, witness_miss_note, witness_not_shortest_note,
+    isolated_engine_stopped_note, isolation_unavailable_note, liveness_rescue_note,
+    reachability_rescue_note, recoverability_bot_reason_note, recoverability_rescue_note,
+    rescue_note, strong_reading_notes, trap_certificate_search_note,
+    trap_certificate_withheld_note, two_state_fold_notes, unseedable_skip_reason,
+    witness_miss_note, witness_not_shortest_note,
 };
 pub(crate) use super::verify_auto_text::{
     clock_root_notes, lift_clock_notes, merged_clock_domains_note, row_not_run_reason,
@@ -7213,20 +7214,27 @@ fn dump_prepared_model(btor2: &str, properties: &[(String, String)], fault_model
 }
 
 /// mununu#1196 — what a row becomes when the isolated `exact-symbolic` child came back with
-/// `iso`: its outcome, the reason on the row, and the note. `None` = isolation could not be
-/// attempted, and the row runs in process. One exhaustive `match`, so a new way for the child
-/// to end cannot be added without saying what the row reports.
+/// `iso`: its outcome, the reason on the row, and the note. `Err(note)` = isolation could not
+/// be attempted and the row runs in process; the note says why and that the run has no
+/// containment for this property (mununu#1222 — it used to be nothing). One exhaustive
+/// `match`, so a new way for the child to end cannot be added without saying what the row
+/// reports.
 fn isolated_row(
     name: &str,
     iso: &crate::adapter::engine_isolate::Isolated,
-) -> Option<(
-    VerifyOutcome,
-    Option<BottomReason>,
-    Option<VerificationNote>,
-)> {
+) -> Result<
+    (
+        VerifyOutcome,
+        Option<BottomReason>,
+        Option<VerificationNote>,
+    ),
+    Box<VerificationNote>,
+> {
     use crate::adapter::engine_isolate::Isolated;
-    Some(match iso {
-        Isolated::Unavailable(_) => return None,
+    Ok(match iso {
+        Isolated::Unavailable(why) => {
+            return Err(Box::new(isolation_unavailable_note(name, why)));
+        }
         Isolated::Holds => (VerifyOutcome::Holds, None, None),
         // No witness under isolation — the child returns a verdict, not a counterexample.
         // Recorded in `engine_isolate`'s docs; a consumer gating on `properties[].outcome` is
@@ -7296,7 +7304,6 @@ mod isolated_row_tests {
                 Some(stopped),
             ),
             (Isolated::Stopped(IsolatedStop::RunCancelled), Some(stopped)),
-            (Isolated::Unavailable("no self path".into()), None),
         ];
         for (iso, expected) in &cases {
             // Exhaustive on purpose: a new outcome, or a new stop, does not compile here until
@@ -7310,7 +7317,7 @@ mod isolated_row_tests {
                 | Isolated::Stopped(IsolatedStop::BudgetSpent { .. })
                 | Isolated::Stopped(IsolatedStop::RunCancelled) => {}
             }
-            let got = isolated_row("p_live", iso);
+            let got = isolated_row("p_live", iso).ok();
             let shape: Option<Row> = got.as_ref().map(|(outcome, bottom, note)| {
                 (
                     outcome.label(),
@@ -7331,6 +7338,53 @@ mod isolated_row_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod isolation_unavailable_tests {
+    use super::*;
+    use crate::adapter::engine_isolate::{Isolated, Unavailable};
+
+    /// mununu#1222 — every reason isolation cannot be attempted leaves the row to the
+    /// in-process engine WITH a note: on the property, naming the reason, saying the engine
+    /// ran in this process without containment, and offering no flag.
+    #[test]
+    fn x1222_every_reason_isolation_is_unavailable_reaches_the_report_as_a_note() {
+        let reasons = [
+            Unavailable::NoSelfPath("os error 2".into()),
+            Unavailable::NoScratchDir {
+                dir: "/scratch/x".into(),
+                error: "os error 13".into(),
+            },
+            Unavailable::ModelNotWritten("os error 28".into()),
+            Unavailable::ChildNotStarted("os error 11".into()),
+        ];
+        let mut summaries = std::collections::BTreeSet::new();
+        for why in reasons {
+            // Exhaustive on purpose: a new reason does not compile here until it is above.
+            let os_error = match &why {
+                Unavailable::NoSelfPath(e)
+                | Unavailable::ModelNotWritten(e)
+                | Unavailable::ChildNotStarted(e) => e.clone(),
+                Unavailable::NoScratchDir { error, .. } => error.clone(),
+            };
+            let note = isolated_row("p_live", &Isolated::Unavailable(why.clone()))
+                .expect_err("an unavailable isolation has no row of its own");
+            assert_eq!(note.kind, "engine-isolation", "{why:?}");
+            assert_eq!(note.property.as_deref(), Some("p_live"), "{why:?}");
+            assert!(note.summary.contains(&why.reason()), "{why:?}");
+            assert!(note.summary.contains(&os_error), "{why:?}");
+            assert!(
+                note.summary.contains("in this process")
+                    && note.summary.contains("without containment"),
+                "{why:?}: {}",
+                note.summary
+            );
+            assert!(!note.detail.contains("--"), "no flag exists for this");
+            summaries.insert(note.summary.clone());
+        }
+        assert_eq!(summaries.len(), 4, "the four reasons read differently");
     }
 }
 
@@ -7887,9 +7941,24 @@ pub(crate) fn verify_auto_impl(
             // lane runs (62%) to that abort.
             if crate::adapter::engine_isolate::enabled() {
                 let iso = crate::adapter::engine_isolate::exact_symbolic(&btor2, &formula_str);
-                // `None` (isolation could not be attempted) falls THROUGH to the in-process
-                // path: that is our problem and not a reason to abstain on the property.
-                if let Some((outcome, bottom_reason, note)) = isolated_row(&t.name, &iso) {
+                // `Err` (isolation could not be attempted) falls THROUGH to the in-process
+                // path: that is our problem and not a reason to abstain on the property. The
+                // note goes on the report and into the breadcrumb BEFORE that engine starts
+                // (mununu#1222): if it ends the process, the breadcrumb is what is left.
+                let row = match isolated_row(&t.name, &iso) {
+                    Ok(row) => Some(row),
+                    Err(note) => {
+                        breadcrumb.record_note(
+                            report.properties.len(),
+                            &t.name,
+                            "isolation-unavailable",
+                            &note.summary,
+                        );
+                        report.notes.push(*note);
+                        None
+                    }
+                };
+                if let Some((outcome, bottom_reason, note)) = row {
                     report.notes.extend(note);
                     report.properties.push(PropertyVerdict {
                         name: t.name.clone(),

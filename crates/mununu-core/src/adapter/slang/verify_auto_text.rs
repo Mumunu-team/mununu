@@ -2067,6 +2067,35 @@ pub(super) fn isolated_engine_died_note(name: &str, why: &str) -> VerificationNo
     }
 }
 
+/// mununu#1222 — isolation was asked for and could not be attempted, so the engine runs in
+/// this process with no containment. Written BEFORE the in-process engine starts: if that
+/// engine then ends the process, this is the only trace of why the run had no containment.
+pub(super) fn isolation_unavailable_note(
+    name: &str,
+    why: &crate::adapter::engine_isolate::Unavailable,
+) -> VerificationNote {
+    VerificationNote {
+        kind: "engine-isolation".to_string(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "`{name}`: `exact-symbolic` could not be run in a child process — {}. It ran in \
+             this process instead, without containment.",
+            why.reason()
+        ),
+        detail: format!(
+            "`{}` is set, which asks for the engine to run in a child process so that an \
+             engine crash costs one property and not the run. The child could not be set up \
+             for this property, so the engine ran in process: its verdict is as good as any \
+             other, but had it crashed the whole run would have ended with no report. This is \
+             a condition of the machine and not of the design: the temporary directory \
+             (`TMPDIR`) must be writable and the process must be allowed to start a child.",
+            crate::adapter::engine_isolate::ISOLATE_ENV
+        ),
+        items: Vec::new(),
+        property: Some(name.to_string()),
+    }
+}
+
 /// mununu#1196 — the parent ended the isolated child before it answered: on the time the
 /// property had left, or because the run was cancelled. Kind `time-budget-exceeded`, the kind
 /// the in-process engine's budget stop has ([`exact_abandoned_note`]); the engine did not
