@@ -2533,6 +2533,7 @@ fn attach_testbenches(
         clock: &clock,
         reset: reset.as_ref().map(|(n, a)| (n.as_str(), *a)),
         sources: &sources,
+        both_edges: report.one_step_per_clock_period(),
     };
     // mununu#1176 — whether a bench can be generated at all is a property of the request's
     // names, asked once; a row with a path to replay then carries the reason where it would
@@ -7427,8 +7428,9 @@ endmodule
 
     /// mununu#1324 — the change of meaning swept through every reader of the clock domains, on
     /// the real lift: a flop on an inverted copy of the input is the input's other edge. By
-    /// default every route refuses the design as both edges of `clk_a`, in words that offer no
-    /// flag; `sv/cdc-lint`, which never refuses, lists the copy under the input with how it was
+    /// default every route lifts the design with one step per clock period and says so in a
+    /// `clock-both-edges` note (mununu#1256; before it, every route refused the design as both
+    /// edges of `clk_a`); `sv/cdc-lint` lists the copy under the input with how it was
     /// written and reports no crossing between the two flops. Under `merge_clock_domains` every
     /// route's first lift note is the caveat that neither verdict transfers, with the copy's
     /// entry among its items; `sv/verify-auto`'s own `notes` say the same. Before this change
@@ -7441,27 +7443,34 @@ endmodule
             "clk_a (negedge, 1 cell, written as `posedge clk_b`: an inverted copy of `clk_a`)";
         let design = inverted_copy_design();
         let lift = lift_of(&design, false);
-        let mut refusals: Vec<(&str, String)> = every_route(&lift)
+        // mununu#1256 — both edges of `clk_a` and no other clock: every route lifts the design
+        // with one step per clock period and says so in an informational note; none merges.
+        let note_of = |route: &str, notes: &Value| -> Value {
+            let notes = notes.as_array().cloned().unwrap_or_default();
+            assert!(
+                !notes.iter().any(|n| n["kind"] == "clock-domains-merged"),
+                "{route}: a merge reported without the opt-in: {notes:?}"
+            );
+            notes
+                .into_iter()
+                .find(|n| n["kind"] == "clock-both-edges")
+                .unwrap_or_else(|| panic!("{route}: no `clock-both-edges` note"))
+        };
+        let mut period_notes: Vec<(&str, Value)> = every_response(&lift)
             .into_iter()
-            .map(|(route, answer)| {
-                (
-                    route,
-                    answer.err().unwrap_or_else(|| {
-                        panic!("{route}: lifted both edges of `clk_a` by default")
-                    }),
-                )
-            })
+            .map(|(route, response)| (route, note_of(route, &response["lift_notes"])))
             .collect();
         let auto = body(sv_verify_auto_handler_impl(request(&lift, json!({}))))
-            .expect_err("sv/verify-auto: lifted both edges of `clk_a` by default");
-        refusals.push(("sv/verify-auto", auto));
-        for (route, refusal) in &refusals {
+            .unwrap_or_else(|refusal| panic!("sv/verify-auto: {refusal}"));
+        period_notes.push(("sv/verify-auto", note_of("sv/verify-auto", &auto["notes"])));
+        for (route, note) in &period_notes {
+            assert_eq!(note["level"], "info", "{route}: {note:#}");
+            assert_eq!(note["items"][0], "clk_a", "{route}: {note:#}");
             assert!(
-                refusal.contains("both edges of `clk_a`")
-                    && refusal.contains(ENTRY)
-                    && refusal.contains("a limit of the technique")
-                    && !refusal.contains("--merge-clock-domains"),
-                "{route}: {refusal}"
+                note["summary"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("one model step is one period of the clock")),
+                "{route}: {note:#}"
             );
         }
         let cdc = |merge: bool| -> Value {

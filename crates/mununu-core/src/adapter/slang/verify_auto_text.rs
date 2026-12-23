@@ -339,6 +339,17 @@ pub(crate) fn clock_root_notes(
             // another kind's remedy. `(kind, what the clock is, why, items[1], remedy)`.
             let (kind, what, why, cell, remedy) = match &d.root {
                 ClockRoot::Input | ClockRoot::Derived(_) => return None,
+                ClockRoot::InputBothEdges {
+                    falling_cells,
+                    fall_inputs,
+                } => {
+                    return Some(both_edges_note(
+                        &d.net,
+                        d.cells,
+                        *falling_cells,
+                        fall_inputs,
+                    ));
+                }
                 ClockRoot::BlackBox(t) => (
                     "clock-rooted-at-black-box",
                     format!(
@@ -419,6 +430,65 @@ pub(crate) fn clock_root_notes(
             })
         })
         .collect()
+}
+
+/// The `kind` of [`both_edges_note`].
+pub(crate) const CLOCK_BOTH_EDGES: &str = "clock-both-edges";
+
+/// mununu#1256 — the note of a lift with one step per clock period: what a step is, where the
+/// model is sampled, and the second copy of the inputs the falling-edge cells read. `items`:
+/// the clock, the cells on the rising edge, the cells on the falling edge, then each
+/// `name$fall` input. Not a caveat: nothing is abstracted
+/// ([`crate::adapter::btor2::both_edges`]); a property sampled on the falling edge is withheld
+/// on its own row.
+pub(crate) fn both_edges_note(
+    clock: &str,
+    rising_cells: usize,
+    falling_cells: usize,
+    fall_inputs: &[String],
+) -> VerificationNote {
+    use crate::adapter::btor2::both_edges::FALL_SUFFIX;
+    let copies: Vec<String> = fall_inputs
+        .iter()
+        .map(|i| format!("{i}{FALL_SUFFIX}"))
+        .collect();
+    VerificationNote {
+        kind: CLOCK_BOTH_EDGES.into(),
+        level: NoteLevel::Info,
+        summary: format!(
+            "the design clocks {rising_cells} storage cell(s) on the rising edge of `{clock}` \
+             and {falling_cells} on its falling edge; one model step is one period of the clock"
+        ),
+        detail: format!(
+            "Each step is the rising edge followed by the falling edge, and the model is read \
+             at the instant before each rising edge, where a property clocked on the rising \
+             edge samples; `{clock}` starts low and rises first. A cycle of a trace or of a \
+             bound is one period.{} A property clocked on the falling edge is not sampled at \
+             those instants and its row says so.",
+            if copies.is_empty() {
+                " No input is read by a falling-edge cell.".to_string()
+            } else {
+                format!(
+                    " An input a falling-edge cell reads has a second, free copy for its value \
+                     when the clock falls: {}.",
+                    copies
+                        .iter()
+                        .map(|c| format!("`{c}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        ),
+        items: [
+            clock.to_string(),
+            rising_cells.to_string(),
+            falling_cells.to_string(),
+        ]
+        .into_iter()
+        .chain(copies)
+        .collect(),
+        property: None,
+    }
 }
 
 /// mununu#1202 — what a verdict on a lockstep model is worth, by the shapes that were merged.
@@ -561,11 +631,13 @@ impl MergedClockShape {
                  design does not have, so a VIOLATED may be one of those, and it lacks runs the \
                  design has, so a HOLDS says nothing of them. For a clock with no driver in the \
                  model, lift the body that drives it; for a constant clock, drive it; for both \
-                 edges of one clock, or a gate on the other edge of its clock, there is no flag \
-                 of this verb that helps — a limit of the technique (one step cannot carry two \
-                 edges that never coincide) — so verify the cells of each edge as a design of \
-                 their own, or move the cells of one edge onto the other with the gating as a \
-                 clock enable (`if (en) q <= d;` on the root clock)."
+                 edges of one clock with no other clock beside it, leave \
+                 `--merge-clock-domains` out: the design is then lifted with one step per clock \
+                 period, the two edges in order, and its verdicts are about the design; for a \
+                 gate on the other edge of its clock there is no flag of this verb that helps — \
+                 a limit of the technique (one step cannot carry two edges that never \
+                 coincide) — so move the gate's cells onto the clock with the gating as a clock \
+                 enable (`if (en) q <= d;` on the root clock)."
             }
         }
     }

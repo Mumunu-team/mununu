@@ -1188,17 +1188,18 @@ the inner gate's output, never to the clock behind it, and a `$mux`, a `$xor`, a
 gate whose clock input is not a clock of the list records no phase. A copy through anything else
 (`clk ^ pol`, a mux of clocks, a gate: its own `derived` root on its output; a black box, a cut:
 its own net) is never keyed onto an input's edge: the parity is read only along inverters and
-buffers, never guessed. Both edges of one input are refused by default in their own
-words, and the refusal offers no flag — a limit of the technique (mununu#1256): one global step
-cannot carry two edges that never fall at the same instant:
+buffers, never guessed. Both edges of one input — and no other clock — are lifted
+exactly, with one model step per clock period (mununu#1256; the next section). Where the lift
+cannot do that the design is refused in its own words, and the refusal offers no flag:
 
 ```text
-adapter/yosys: the design clocks storage cells on both edges of `clk` (clk (posedge, 1 cell); clk (negedge, 1 cell, written as `posedge clk_n`: an inverted copy of `clk`)); the model has one implicit clock that steps once per edge, and the two edges of one clock never fall at the same instant, so no model on one step carries both — a limit of the technique, which no flag of this verb changes (mununu#1256). Verify the cells of each edge as a design of their own, or move the cells of one edge onto the other. Clock domains: …
+adapter/yosys: the design clocks storage cells on both edges of `clk_a` (clk_a (posedge, 1 cell); clk_a (negedge, 1 cell, written as `posedge clk_an`: an inverted copy of `clk_a`)). The two edges of one clock never fall at the same instant, so the model needs one step per clock period with the two edges in order, and this design has another clock domain beside them, which a model of one period of this clock does not place — a mununu limitation (nothing to change in the design; no flag of this verb changes it; mununu#1256). Clock domains: …
 ```
 
-Under `--merge-clock-domains` such a design lifts with the caveat that neither verdict transfers
-(the last row above), and the caveat's detail says the same: there is no flag that helps, verify
-the cells of each edge as a design of their own. `sv cdc-lint` reads a copy the same way: a path
+Under `--merge-clock-domains` such a design still lifts in lockstep, with the caveat that neither
+verdict transfers (the last row above); the caveat's detail says to leave the flag out when the
+two edges are the design's only clock domains.
+`sv cdc-lint` reads a copy the same way: a path
 from a flop on `posedge clk_a` to one on `posedge clk_an` is a same-clock path, not a crossing,
 and a crossing into a flop on another input beside it stays a crossing. Before 2026-12-12 the
 copy was an independent input clock: the merged model's VIOLATED was claimed to be a run of the
@@ -1298,6 +1299,62 @@ deleted stub's output lifted as a silent root clock. Before 2026-11-22 a flop on
 was in no domain (it lifted on the model's clock and was counted nowhere), a net on several cell
 outputs or on a stub's `inout` took the last cell read as its root, and a stub that only read an
 undriven clock was named as its driver (mununu#1180).
+
+### Both edges of one clock: one step per clock period, `clock-both-edges` (mununu#1256)
+
+> Source of truth: [`compose_clock_cycle`](../crates/mununu-core/src/adapter/btor2/both_edges.rs#L62) · [`both_edges_lift`](../crates/mununu-core/src/adapter/yosys/mod.rs#L1605) — surface: (CLI+API)
+
+A design with storage cells on `posedge clk` and on `negedge clk` (written directly, or as
+`posedge clk_n` with `clk_n = ~clk`) is one clock and no crossing. Every `sv` verb that lifts the
+flattened design models it exactly, with **one model step per clock period**: the rising edge,
+then the falling edge.
+
+```systemverilog
+module both_edges2(input clk, input d, output reg q, output reg r);
+  initial q = 1'b0;
+  initial r = 1'b0;
+  always @(posedge clk) q <= d;
+  always @(negedge clk) r <= q;
+  a_follow: assert property (@(posedge clk) r == q);
+endmodule
+```
+
+```text
+$ mununu sv verify-auto both_edges2.sv --top both_edges2
+  [assert] both_edges2_sva_0: HOLDS
+  ℹ [clock-both-edges] the design clocks 1 storage cell(s) on the rising edge of `clk` and 1 on its falling edge; one model step is one period of the clock
+```
+
+Before 2026-12-23 the design was refused; under `--merge-clock-domains` it lifted in lockstep,
+where this property is VIOLATED on a run the design does not have.
+
+What a reader of the report needs to know:
+
+- **Where the model is read.** A state is the design at the instant before a rising edge — where
+  a property clocked on `@(posedge clk)` samples. `$past`, `|=>`, `##N`, every bound and every
+  trace count clock periods, as on a single-edge design. In the model `clk` is the constant 0
+  (its level at those instants); the clock starts low and rises first, which is how the replay
+  bench drives it.
+- **Inputs when the clock falls.** An input a falling-edge cell reads has a second, free copy,
+  `name$fall`: its value when the clock falls, which nothing ties to its value when the clock
+  rose. The note lists the copies (`items` after the clock and the two cell counts). A
+  counterexample shows them among a step's inputs, and the replay bench (`--emit-testbench`)
+  raises the clock, drives them, lowers the clock and then compares.
+- **A property clocked on the falling edge is not checked.** `@(negedge clk)`, `@(edge clk)` and
+  `@(clk)` sample between the two edges, which is not a state of this model. The row is listed
+  with the assertions that were not checked, with the reason (mununu#1378). On a single-edge
+  design the clocking event of a property is not read at all yet (the same issue).
+- **What is still refused**, as both edges of the clock and with the reason: another clock domain
+  beside the two edges; a memory with a write port or a clocked read port, or a latch, in such a
+  design; and the module-by-module lift (`sv emit-btor2-per-module`, `verify project` with
+  `multi_module = true`).
+- **Every verb says it.** `sv verify-auto` has the note in `notes`, the other verbs in
+  `lift_notes`, `sv verify-auto --plan-only` as a `note [info] clock-both-edges:` line, and
+  `sv discover` on standard error. `POST /translate` with `sv-yosys` and `context import` return
+  the same one-step-per-period model; whether their answer carries the note was not checked (the
+  BTOR2 has a comment line that says it).
+- **The lift runs yosys twice** for such a design, and the lift cache neither stores nor serves
+  its model (`--merge-clock-domains` lifts the same sources to another one).
 
 ### What the lift decided besides the model: `lift_notes` (mununu#1189)
 

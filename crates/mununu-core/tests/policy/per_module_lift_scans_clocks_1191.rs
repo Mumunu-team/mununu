@@ -97,6 +97,10 @@ const RUNS: &[(&str, usize, &str)] = &[
         2,
         "refuse_merged_clock_domains",
     ),
+    // mununu#1256 — the second run of the flattened lift for a design on both edges of one
+    // clock: the same script with every flop enabled on its own edge, which writes the model
+    // the two edges are composed from. Its snapshot must show the domains of the first run.
+    ("lift_one_step_per_period", 1, "both_edges_refusal"),
     // The composed design's clock scan: a script that writes no model.
     (
         "scan_composed_design_clocks",
