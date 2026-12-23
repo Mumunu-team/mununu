@@ -1514,6 +1514,15 @@ pub(crate) fn skip_over_cap_notes(
         // than at admission: name the cone's state-bit width and the width lever (`--param`).
         // This is the state-bit-count analogue of the skip-diameter-bound note. Matches both the
         // cube-path oom() string and the exact-build string (both contain "arena exhausted").
+        // mununu#1162 — the note follows the abstention the row HAS (its reason, read by the
+        // engine's own classifier), not what the cone's structure suggests: a row that stopped
+        // on the arena-safety bound at fixpoint step 11 was told its 5-bit counter had run it
+        // out of iterations.
+        let kind = crate::adapter::btor2::symbolic_bitblast::abstention_kind(reason);
+        if skip_note_for(kind) == SkipNote::ArenaBound {
+            notes.push(arena_bound_skip_note(&prop.name));
+            continue;
+        }
         if reason.contains("arena exhausted") {
             // mununu#577 — `0` here used to mean two different things: "the cone really is
             // zero bits" and "the width could not be established". The note now only claims a
@@ -1544,7 +1553,9 @@ pub(crate) fn skip_over_cap_notes(
             // proxy can tell (it covers registers that step themselves, up or down, by any step,
             // mununu#929 — a non-counter diameter is honestly out of its reach); otherwise leave
             // it to the existing Skip provenance (atom-less cube, unsupported op).
-            if let Some(w) = facts.cone_counter_diameter_log2(&atoms) {
+            if skip_note_for(kind) == SkipNote::Diameter
+                && let Some(w) = facts.cone_counter_diameter_log2(&atoms)
+            {
                 notes.push(diameter_bound_skip_note(&prop.name, w));
             }
             continue;
@@ -1604,6 +1615,62 @@ pub(crate) fn skip_over_cap_notes(
         });
     }
     notes
+}
+
+/// Which of the notes that EXPLAIN an abstention a skipped row's own abstention allows
+/// (mununu#1162). The other skip notes describe the cone and are chosen from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SkipNote {
+    /// `skip-diameter-bound`: the row stopped on the iteration budget.
+    Diameter,
+    /// `skip-arena-bound`: the row stopped on the arena-safety bound.
+    ArenaBound,
+    /// Neither: the row's reason is another one, and neither note may explain it.
+    Neither,
+}
+
+/// One exhaustive `match`, so a new kind of abstention cannot be added without saying which
+/// explanation, if any, it may be given.
+pub(super) fn skip_note_for(
+    kind: crate::adapter::btor2::symbolic_bitblast::AbstentionKind,
+) -> SkipNote {
+    use crate::adapter::btor2::symbolic_bitblast::AbstentionKind as K;
+    match kind {
+        K::IterationBudget => SkipNote::Diameter,
+        K::ArenaSafety => SkipNote::ArenaBound,
+        K::BitCap
+        | K::Latency
+        | K::Deadline
+        | K::Cancelled
+        | K::RefusedInputAtom
+        | K::ReachDeclined
+        | K::ArenaOverflow
+        | K::Other => SkipNote::Neither,
+    }
+}
+
+/// mununu#1162 — the row stopped on the exact engine's arena-safety bound: say so, with the
+/// setting that moves it. The row's own reason carries the node counts.
+pub(super) fn arena_bound_skip_note(name: &str) -> VerificationNote {
+    VerificationNote {
+        kind: "skip-arena-bound".into(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "`{name}`: Skipped — the exact engine stopped on its BDD arena-safety bound (the \
+             diagram came near the node arena), not on the bit cap or the iteration budget."
+        ),
+        detail: format!(
+            "The exact engine stops before a fixpoint step that could exhaust its BDD node \
+             arena. This is a limit of the run's resources, not a statement about the \
+             property: the row's reason gives the node counts and the step. `{}` raises the \
+             arena; `--param NAME=VALUE` re-elaborates the design with a smaller width so the \
+             diagram is smaller (the verdict is then for that value); `--engine explicit` \
+             skips the exact engine.",
+            "MUNUNU_BDD_ARENA_NODES"
+        ),
+        items: Vec::new(),
+        property: Some(name.to_string()),
+    }
 }
 
 /// P2.2c — the diameter-proxy Skip note: a property Skipped with its cone UNDER the bit cap, whose
@@ -1674,24 +1741,31 @@ pub(super) fn bitblast_oom_skip_note(name: &str, cone_bits: Option<u32>) -> Veri
     }
 }
 
-/// Provenance note for a cube-Skipped property the exact engine rescued (lever b).
-pub(super) fn exact_skip_rescue_note(name: &str, verdict: &str) -> VerificationNote {
+/// Provenance note for a Skipped property the exact engine rescued (lever b). `skip_reason`
+/// is the reason the row carried when the rescue took it (mununu#1333: the summary used to
+/// say "(no atoms)" for every row, and an atom-less formula does not reach the rescue at all
+/// since mununu#722).
+pub(super) fn exact_skip_rescue_note(
+    name: &str,
+    skip_reason: &str,
+    verdict: &str,
+) -> VerificationNote {
     VerificationNote {
         kind: "exact-skip-rescue".into(),
         level: NoteLevel::Info,
         summary: format!(
-            "`{name}`: the predicate cube could not seed the property (no atoms); the \
-             full-state exact-symbolic engine decided it {verdict}"
+            "`{name}`: the property was skipped ({skip_reason}); the full-state \
+             exact-symbolic engine decided it {verdict}"
         ),
-        detail: "An atom-less modal property (e.g. no-deadlock `nu X.(<> true && [] X)`) has \
-                 no state-cell / combinational atom for the cube to build a dimension from, so \
-                 the cube reports Skipped. The exact engine bit-blasts the design and decides \
-                 it directly. Sound: the exact engine is the differential oracle — under \
-                 reset-gating a definite verdict transfers to the RTL; the property is upgraded \
-                 only on a definite Holds/Violated."
+        detail: "A property is skipped when the engine that ran on it could not take it: \
+                 the reason in the summary is that engine's own. The exact engine bit-blasts \
+                 the design and decides the property directly. Sound: the exact engine is the \
+                 differential oracle — under reset-gating a definite verdict \
+                 transfers to the RTL; the property is upgraded only on a definite \
+                 Holds/Violated."
             .into(),
         items: Vec::new(),
-        property: None,
+        property: Some(name.to_string()),
     }
 }
 
