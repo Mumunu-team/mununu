@@ -32,7 +32,7 @@
 - **Fixes:** #1378, with the rule the founder gave on it (2026-12-23).
 - **Class:** `property-clocking-event` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1378_a_property_is_checked_only_on_an_edge_the_model_has_a_state_at`, `x1378_a_row_off_the_model_edge_is_withheld_with_the_event_and_the_reason`, `e2e_x1378_a_property_on_the_other_edge_of_a_single_edge_design_is_refused`.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 145 passed, 0 failed, 0 CRASHED — head e8d36887
 
 ## Not covered here
 
