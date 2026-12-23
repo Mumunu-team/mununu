@@ -32,7 +32,7 @@
 - **Class:** `reason-on-a-decided-row` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `a_decided_row_ships_no_bottom_reason_and_an_undecided_one_keeps_it`, `a_decided_row_that_carried_a_members_reason_is_still_checked_for_contradiction`.
 - **Measured:** the reproducer of #1161 in `mununu-sva` with a 60 s property budget: before, `VIOLATED` and `HOLDS` rows with `bottom-reason [budget-expired]` under them; after, none.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 144 passed, 0 failed, 0 CRASHED — head 73e0f9b2
 
 ## Not covered here
 
