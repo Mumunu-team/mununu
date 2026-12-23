@@ -440,6 +440,35 @@ mod tests {
         assert!(plan.disagreed.is_empty());
     }
 
+    /// mununu#1222 — the seam with the breadcrumb's note record: a run killed after the note
+    /// and before the verdict leaves the row undecided (it is re-run), and a note followed by
+    /// its verdict resumes with the verdict.
+    #[test]
+    fn x1222_a_note_record_is_an_undecided_row_until_its_verdict_follows() {
+        let note = |property: &str| {
+            crate::adapter::partial_json::breadcrumb_note_line(
+                0,
+                property,
+                "isolation-unavailable",
+                "ran in process",
+                Some(B),
+                Some(R),
+            )
+        };
+        let text = [
+            note("p0"),
+            rec("p0", "holds", "main", Some(B)),
+            note("p1"),
+            String::new(),
+        ]
+        .join("\n");
+        let plan = parse_breadcrumb(&text, Some(B), R).expect("resumable");
+        assert_eq!(plan.resumed.len(), 1, "{plan:?}");
+        assert_eq!(plan.resumed["p0"].outcome, VerifyOutcome::Holds);
+        assert_eq!(plan.undecided, vec!["p1"]);
+        assert!(plan.disagreed.is_empty());
+    }
+
     /// Two members disagreeing is the merge's contradiction alarm; a resume must not pick a side.
     #[test]
     fn a_property_whose_records_disagree_is_rerun_not_resumed() {
