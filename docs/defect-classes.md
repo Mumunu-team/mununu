@@ -822,3 +822,19 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | a single-engine run | the row ships as the alarm; nothing else runs | mununu#1076 |
 
 **Enumerating test:** `x1368_a_row_one_member_alarmed_on_stays_an_alarm_in_the_merge` (`tests/portfolio_merge_walls_j4b.rs`) runs the merge over which member alarmed (first, later), what the other returned (holds, violated, nothing) and both portfolio modes, with `x1368_a_row_undecided_for_another_reason_takes_the_next_members_verdict` as its control. The seams: `planner::tests::x1368_decided_rows_lists_an_alarmed_row` and `x1368_replan_merged_leaves_an_alarmed_row_alone` (`adapter/slang/verify_auto.rs`), which has the rescue decide the row beside the alarmed one.
+
+### `reason-on-a-decided-row`
+
+**What varies:** what decides a row of an `sv verify-auto` report after an engine abstained on it and left its reason there. The field `bottom_reason` means "why this row is undecided"; every site that sets it also sets the row to `unknown`, and the sites that decide a row afterwards set only the verdict. The cases were enumerated from the callers of `flag_self_contradictory_verdicts`, the check that reads the field.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| a later portfolio member decides the row (the merge) | the reason is cleared in `drop_stale_bottom_reasons`, before the contradiction check | mununu#1380 |
+| the re-plan on the merged report decides it | the same pass, after the re-plan | mununu#1380 |
+| a single-engine run whose own re-plan or exact rescue of a skipped row decides it | cleared before that run's contradiction check | mununu#1380 |
+| a resumed row (`--resume-from`) | the resume clears the reason itself when it adopts a verdict | already correct (roadmap J3) |
+| a row decided by the fair-cycle step after a withheld violation | cleared at that step; now also by the shared pass | mununu#1073 |
+| a row still `unknown`, a `skipped` row | keeps its reason | by design |
+| the HTTP response | carries the report's field as it is, so the shared pass covers it; an undecided row with no reason still gets `unclassified-bottom` | mununu#1380 |
+
+**Enumerating test:** `a_decided_row_ships_no_bottom_reason_and_an_undecided_one_keeps_it` (every outcome a row can have); `a_decided_row_that_carried_a_members_reason_is_still_checked_for_contradiction` for the check that reads the field.
