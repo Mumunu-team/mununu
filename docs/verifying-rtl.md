@@ -1543,6 +1543,21 @@ rather than crashing the run — the other properties still report. Shrink a wid
 parameter (`--param BW_WIDTH=4`) so the counters fit, or fall back to
 `--engine explicit`. This is a size threshold, not a malformed input.
 
+**Each of these notes explains the abstention the row has** (mununu#1162). The reason on a
+skipped row is the engine's own; the note beside it is chosen from that reason, not from what
+the cone looks like:
+
+| the row's reason | the note |
+|---|---|
+| the exact engine stopped on its iteration budget, and the cone holds a counter of 12 bits or more | `skip-diameter-bound` |
+| the exact engine stopped on its arena-safety bound | `skip-arena-bound`, which names `MUNUNU_BDD_ARENA_NODES`, `--param` and `--engine explicit` |
+| the BDD arena was exhausted | `skip-bitblast-oom` |
+| the cone is over the bit cap | `skip-over-cap-reason` |
+| any other reason | none of these; the reason on the row stands alone |
+
+A skipped row the exact engine then decides carries an `exact-skip-rescue` note whose summary
+quotes the reason the row was skipped for (mununu#1333).
+
 The exact engine has **four** independent budgets, and an abstention **names which
 one it hit and the knob to raise** — `BIT CAP` (`MUNUNU_BDD_MAX_BITS`), `NODE`
 budget (`MUNUNU_BDD_ARENA_NODES`, which scales the OxiDD arena), `ITERATION`

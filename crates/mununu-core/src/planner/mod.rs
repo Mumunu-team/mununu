@@ -1301,7 +1301,13 @@ mod tests {
 10 next 1 3 9
 11 init 1 3 4
 ";
-        let report = skipped_report("p_drain", "nu Y.((mu X.(cnt == 0 || <> X)) && [] Y)");
+        let mut report = skipped_report("p_drain", "nu Y.((mu X.(cnt == 0 || <> X)) && [] Y)");
+        // mununu#1162 — the note explains the abstention the row has: the iteration budget.
+        report.properties[0].outcome = VerifyOutcome::Skipped {
+            reason: "exact symbolic MC: symbolic bit-blaster: abstained on the ITERATION budget \
+                     (1048577 > 1048576)"
+                .into(),
+        };
         let notes = crate::adapter::slang::verify_auto::skip_over_cap_notes(&report, btor2);
         assert_eq!(notes.len(), 1, "the diameter-bound note fires: {notes:?}");
         assert_eq!(notes[0].kind, "skip-diameter-bound");
