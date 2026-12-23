@@ -67,11 +67,46 @@ pub(crate) enum Isolated {
     /// Isolation could not be attempted (no self path, spawn failed, temp write failed). Distinct
     /// from `Died` on purpose: a consumer must be able to tell "the engine crashed" from "we could
     /// not run the engine", because the first is a finding and the second is our problem.
-    Unavailable(String),
+    Unavailable(Unavailable),
     /// mununu#1196 — the PARENT ended the child before it answered. Distinct from `Died` on
     /// purpose: the engine did not crash, it ran out of the time it was given, and the two need
     /// opposite responses (report a defect / give it more budget).
     Stopped(IsolatedStop),
+}
+
+/// mununu#1222 — why isolation could not be attempted. One variant per place the attempt can
+/// stop before a child exists, so the report's note is written from a closed list and a test
+/// can walk it. Each carries the operating system's error text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unavailable {
+    /// The program could not find the path of its own executable.
+    NoSelfPath(String),
+    /// The scratch directory for the model file could not be created.
+    NoScratchDir { dir: String, error: String },
+    /// The model file could not be written.
+    ModelNotWritten(String),
+    /// The child process could not be started or waited on.
+    ChildNotStarted(String),
+}
+
+impl Unavailable {
+    /// The reason in the user's words, for the report's note.
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Unavailable::NoSelfPath(e) => {
+                format!("the program could not find the path of its own executable ({e})")
+            }
+            Unavailable::NoScratchDir { dir, error } => {
+                format!("the scratch directory `{dir}` could not be created ({error})")
+            }
+            Unavailable::ModelNotWritten(e) => {
+                format!("the model file for the child could not be written ({e})")
+            }
+            Unavailable::ChildNotStarted(e) => {
+                format!("the child process could not be started ({e})")
+            }
+        }
+    }
 }
 
 /// Why the parent ended an isolated child.
@@ -104,7 +139,7 @@ pub const CHILD_VERB: &str = "internal-engine-eval";
 pub(crate) fn exact_symbolic(btor2: &str, formula_src: &str) -> Isolated {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
-        Err(e) => return Isolated::Unavailable(format!("cannot locate self: {e}")),
+        Err(e) => return Isolated::Unavailable(Unavailable::NoSelfPath(e.to_string())),
     };
     exact_symbolic_with_exe(&exe, btor2, formula_src)
 }
@@ -138,7 +173,10 @@ pub(crate) fn exact_symbolic_with_exe(
     // also what a consumer can keep for a reproducer if the child dies.
     let dir = std::env::temp_dir().join(format!("mununu-isolate-{}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        return Isolated::Unavailable(format!("cannot create {}: {e}", dir.display()));
+        return Isolated::Unavailable(Unavailable::NoScratchDir {
+            dir: dir.display().to_string(),
+            error: e.to_string(),
+        });
     }
     // One file per CALL (mununu#1221). The name used to be the same for every evaluation of the
     // process, so two at once (two requests on one server) shared it: a child could read the
@@ -148,7 +186,7 @@ pub(crate) fn exact_symbolic_with_exe(
     let model = dir.join(format!("model-{call}.btor2"));
     match std::fs::File::create(&model).and_then(|mut f| f.write_all(btor2.as_bytes())) {
         Ok(()) => {}
-        Err(e) => return Isolated::Unavailable(format!("cannot write the model: {e}")),
+        Err(e) => return Isolated::Unavailable(Unavailable::ModelNotWritten(e.to_string())),
     }
 
     let mut cmd = std::process::Command::new(exe);
@@ -176,7 +214,7 @@ pub(crate) fn exact_symbolic_with_exe(
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
             return Isolated::Stopped(IsolatedStop::RunCancelled);
         }
-        Err(e) => return Isolated::Unavailable(format!("cannot run the engine child: {e}")),
+        Err(e) => return Isolated::Unavailable(Unavailable::ChildNotStarted(e.to_string())),
     };
 
     let line = stdout.lines().rev().find(|l| l.starts_with("VERDICT "));
@@ -551,7 +589,7 @@ mod tests {
     #[test]
     fn died_and_unavailable_are_distinct_outcomes() {
         let died = Isolated::Died("signal 11".into());
-        let unavail = Isolated::Unavailable("cannot locate self".into());
+        let unavail = Isolated::Unavailable(Unavailable::NoSelfPath("no such file".into()));
         assert_ne!(died, unavail);
     }
 }

@@ -838,3 +838,17 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | the HTTP response | carries the report's field as it is, so the shared pass covers it; an undecided row with no reason still gets `unclassified-bottom` | mununu#1380 |
 
 **Enumerating test:** `a_decided_row_ships_no_bottom_reason_and_an_undecided_one_keeps_it` (every outcome a row can have); `a_decided_row_that_carried_a_members_reason_is_still_checked_for_contradiction` for the check that reads the field.
+
+### `isolation-not-attempted`
+
+**What varies:** why the child process of `MUNUNU_ISOLATE_ENGINES` could not be set up for a property. In every case the engine runs in process, which is right (the reason is the machine's, not the property's); what each case owes is a note on the property, in the report and in the breadcrumb, before that engine starts. The cases are the variants of `engine_isolate::Unavailable`, which is every `return` of the isolation layer that precedes a child.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| the program cannot find the path of its own executable | an `engine-isolation` note on the property with the reason, and a breadcrumb record with `phase: isolation-unavailable` | mununu#1222 |
+| the scratch directory cannot be created | the same | mununu#1222 |
+| the model file cannot be written | the same | mununu#1222 |
+| the child cannot be started or waited on (any error but a cancelled run) | the same | mununu#1222 |
+| the run was cancelled, or the property's budget is spent, before the child starts | not this class: the row is `unknown` with `budget-expired` and no engine runs | mununu#1196 |
+
+**Enumerating test:** `x1222_every_reason_isolation_is_unavailable_reaches_the_report_as_a_note` (exhaustive over the enum); `x1222_a_note_record_precedes_the_verdict_record_and_does_not_replace_it` for the breadcrumb.
