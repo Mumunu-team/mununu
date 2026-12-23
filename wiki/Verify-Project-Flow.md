@@ -194,7 +194,7 @@ Set `[project] safety_cube = true` to additionally run the KMTS 3-valued safety 
 
 An `sv-yosys` source **declares its resets** in its options, `options = { top = "fsm", resets = ["rst_ni=low"] }` (each entry `"signal=low"` or `"signal=high"`, the level at which the reset is active): the assertions are then checked from the state the reset leaves, with the reset held inactive, and the source's model (the bit-blast lift the formulas are evaluated on) holds it and starts from it the same way (mununu#1349). With no `resets` nothing is inferred, the reset is a free input and uninitialised registers start at any value (mununu#1339). A `resets` that cannot be read (not an array of strings, or a level other than `low` / `high`) is a validation error that says what to write.
 
-A best-effort pass — an unreadable file, an absent toolchain, a design with no obligation or a `resets` option that cannot be read is skipped, with a warning in the server's log and nothing in the report.
+A best-effort pass: it never fails the run. A source it cannot run on — an unreadable file, an absent toolchain, a design with no obligation, a `resets` option that cannot be read — has one row in `safety_cube_results` with `verdict: "skipped"` and the `reason`. An `unknown` or `skipped` assertion row carries its `reason` too, and the notes of an `sv-yosys` source's run (the start values left free, a `disable iff` that is never off, the lift's decisions) are in `safety_cube_notes`; read a verdict of that source with them.
 
 ```toml
 [project]
@@ -224,6 +224,7 @@ pub struct VerifyReport {
     pub property_verdicts: Vec<PropertyVerdict>,
     pub counterexample_max_steps: usize,       // the witness cap this run used (mununu#594; 20 by default)
     pub safety_cube_results: Vec<SafetyCubeResult>, // opt-in `[project] safety_cube`; empty otherwise
+    pub safety_cube_notes: Vec<SafetyCubeNote>, // the notes of that pass's runs; omitted when empty
 }
 
 pub struct SafetyCubeResult {
@@ -231,6 +232,15 @@ pub struct SafetyCubeResult {
     pub file: String,
     pub property: Option<String>,              // SVA assertion name (sv-yosys); None for btor2
     pub verdict: String,                       // "holds" | "violated" | "unknown" | "skipped"
+    pub reason: Option<String>,                // why the row is unknown or skipped; omitted otherwise
+}
+
+pub struct SafetyCubeNote {
+    pub source_id: String,
+    pub kind: String,                          // as in the `sv verify-auto` report
+    pub summary: String,
+    pub detail: String,
+    pub property: Option<String>,              // the assertion the note is about, when one
 }
 
 pub struct PropertyVerdict {

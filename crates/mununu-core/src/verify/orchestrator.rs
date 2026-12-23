@@ -62,8 +62,8 @@ use crate::verify::binding::{AlphabetBinding, apply_renamings_to_ctxdsl};
 use crate::verify::config::{PropertySection, VerifyConfig};
 use crate::verify::register_map_rewriter::derive_sv_renamings_from_register_map;
 use crate::verify::report::{
-    CompositionInfo, PropertyFormulaSource, PropertyVerdict, SafetyCubeResult, SourceSummary,
-    TraceStep, TraceTermination, TraceWitness, VerifyError, VerifyReport,
+    CompositionInfo, PropertyFormulaSource, PropertyVerdict, SafetyCubeNote, SafetyCubeResult,
+    SourceSummary, TraceStep, TraceTermination, TraceWitness, VerifyError, VerifyReport,
 };
 
 // ---------------------------------------------------------------------------
@@ -198,10 +198,10 @@ pub fn verify_project(config: &VerifyConfig, base_dir: &Path) -> Result<VerifyRe
     // automaton). Composition + property evaluation both require ≥1 automaton, so return
     // the cube results directly instead of failing on an empty composition.
     if source_ctxdsls.is_empty() {
-        let safety_cube_results = if config.project.safety_cube {
+        let cube = if config.project.safety_cube {
             run_safety_cube_pass(config, base_dir)
         } else {
-            Vec::new()
+            SafetyCubePass::default()
         };
         return Ok(VerifyReport {
             project: config.project.name.clone(),
@@ -213,7 +213,8 @@ pub fn verify_project(config: &VerifyConfig, base_dir: &Path) -> Result<VerifyRe
             },
             property_verdicts: Vec::new(),
             counterexample_max_steps: counterexample_max_steps(config),
-            safety_cube_results,
+            safety_cube_results: cube.results,
+            safety_cube_notes: cube.notes,
         });
     }
 
@@ -387,10 +388,10 @@ pub fn verify_project(config: &VerifyConfig, base_dir: &Path) -> Result<VerifyRe
 
     // 9. Opt-in KMTS safety-cube pass (`safety_cube = true`): run `AG ¬bad` (cube +
     //    emergent-K discovery) on each `btor2` source carrying a `bad` obligation.
-    let safety_cube_results = if config.project.safety_cube {
+    let cube = if config.project.safety_cube {
         run_safety_cube_pass(config, base_dir)
     } else {
-        Vec::new()
+        SafetyCubePass::default()
     };
 
     Ok(VerifyReport {
@@ -399,7 +400,8 @@ pub fn verify_project(config: &VerifyConfig, base_dir: &Path) -> Result<VerifyRe
         composition: composition_info,
         property_verdicts,
         counterexample_max_steps: max_steps,
-        safety_cube_results,
+        safety_cube_results: cube.results,
+        safety_cube_notes: cube.notes,
     })
 }
 
@@ -431,55 +433,101 @@ fn counterexample_max_steps(config: &VerifyConfig) -> usize {
 /// Best-effort and side-channel to property evaluation: an unreadable file, an absent
 /// tool, a lift failure, or a `bad`-less design is skipped (a failed run is logged; the report
 /// does not say it, mununu#1343), so the pass never aborts the run. Parameterised sources (`count >= 2`) are not expanded here.
-fn run_safety_cube_pass(config: &VerifyConfig, base_dir: &Path) -> Vec<SafetyCubeResult> {
-    let mut out = Vec::new();
+fn run_safety_cube_pass(config: &VerifyConfig, base_dir: &Path) -> SafetyCubePass {
+    let mut out = SafetyCubePass::default();
     for src in &config.sources {
         match src.adapter.as_str() {
             "btor2" => {
                 for file in &src.files {
-                    let Ok(content) = std::fs::read_to_string(base_dir.join(file)) else {
-                        continue;
-                    };
-                    // `Err` = no `bad` node / parse error → skip (opt-in best-effort).
-                    if let Ok(verdict) =
-                        crate::adapter::recoverability::verify_safety_scalable(&content)
-                    {
-                        out.push(SafetyCubeResult {
-                            source_id: src.id.clone(),
-                            file: file.display().to_string(),
-                            property: None,
-                            verdict: verdict.as_str().to_string(),
-                        });
-                    }
+                    out.results
+                        .push(btor2_safety_cube_result(src, file, base_dir));
                 }
             }
-            "sv-yosys" | "yosys" => {
-                out.extend(sv_safety_cube_results(src, base_dir));
-            }
+            "sv-yosys" | "yosys" => sv_safety_cube_results(src, base_dir, &mut out),
+            // Another adapter's source has no `bad` obligation and no SVA: not this pass's.
             _ => continue,
         }
     }
     out
 }
 
-/// Run the slang SVA front-end + cube ([`verify_auto`]) on one `sv-yosys` source and map
-/// its per-assertion outcomes to [`SafetyCubeResult`]s. Best-effort: an unreadable file or
-/// an absent/failed toolchain (slang / sv2v / yosys) yields an empty vec.
+/// What the safety-cube pass adds to the report.
+#[derive(Debug, Default)]
+struct SafetyCubePass {
+    results: Vec<SafetyCubeResult>,
+    notes: Vec<SafetyCubeNote>,
+}
+
+/// The row of a source the pass could not run on (mununu#1225, mununu#1343): `skipped`, with
+/// the reason. It used to be no row and a line in the log.
+fn skipped_cube_source(source_id: &str, file: &Path, reason: String) -> SafetyCubeResult {
+    SafetyCubeResult {
+        source_id: source_id.to_string(),
+        file: file.display().to_string(),
+        property: None,
+        verdict: "skipped".to_string(),
+        reason: Some(reason),
+    }
+}
+
+/// The cube's row for one file of a `btor2` source: its verdict with the cube's own reason,
+/// or a `skipped` row when the file cannot be read or is not a design with a `bad` property.
+fn btor2_safety_cube_result(
+    src: &crate::verify::config::SourceSection,
+    file: &Path,
+    base_dir: &Path,
+) -> SafetyCubeResult {
+    let content = match std::fs::read_to_string(base_dir.join(file)) {
+        Ok(content) => content,
+        Err(e) => {
+            return skipped_cube_source(&src.id, file, format!("the file could not be read: {e}"));
+        }
+    };
+    match crate::adapter::recoverability::verify_safety_cube(&content) {
+        Ok((verdict, reason)) => SafetyCubeResult {
+            source_id: src.id.clone(),
+            file: file.display().to_string(),
+            property: None,
+            verdict: verdict.as_str().to_string(),
+            reason,
+        },
+        Err(e) => skipped_cube_source(&src.id, file, e),
+    }
+}
+
+/// Run the slang SVA front-end + cube ([`verify_auto`]) on one `sv-yosys` source and add its
+/// per-assertion outcomes, each with the reason on its row, and the run's notes
+/// (mununu#1343). A source that cannot be run (an unreadable file, an unreadable `resets`,
+/// an absent or failed toolchain, no assertion) adds one `skipped` row with the reason.
 fn sv_safety_cube_results(
     src: &crate::verify::config::SourceSection,
     base_dir: &Path,
-) -> Vec<SafetyCubeResult> {
+    out: &mut SafetyCubePass,
+) {
     use crate::adapter::slang::verify_auto::{VerifyAutoOptions, VerifyOutcome};
     use crate::planner::verify_auto;
 
     let Some(primary) = src.files.first() else {
-        return Vec::new();
+        out.results.push(skipped_cube_source(
+            &src.id,
+            Path::new(""),
+            "the source lists no file".to_string(),
+        ));
+        return;
     };
     // Stage every declared file as an in-memory SV source (name, content).
     let mut sources: Vec<(String, String)> = Vec::with_capacity(src.files.len());
     for f in &src.files {
-        let Ok(body) = std::fs::read_to_string(base_dir.join(f)) else {
-            return Vec::new();
+        let body = match std::fs::read_to_string(base_dir.join(f)) {
+            Ok(body) => body,
+            Err(e) => {
+                out.results.push(skipped_cube_source(
+                    &src.id,
+                    f,
+                    format!("the file could not be read: {e}"),
+                ));
+                return;
+            }
         };
         let name = f
             .file_name()
@@ -507,37 +555,56 @@ fn sv_safety_cube_results(
         Ok(resets) => resets,
         Err(message) => {
             tracing::warn!(source = %src.id, %message, "sv-yosys source: unreadable `resets`");
-            return Vec::new();
+            out.results.push(skipped_cube_source(
+                &src.id,
+                primary,
+                format!("the source's `resets` option could not be read: {message}"),
+            ));
+            return;
         }
     };
     let opts = VerifyAutoOptions {
         resets,
         ..Default::default()
     };
-    // slang absent / lift failure / no SVA → Err or empty → skip.
     let report = match verify_auto(&sources, &yopts, &opts) {
         Ok(report) => report,
         Err(e) => {
             tracing::warn!(source = %src.id, message = %e.message, "sv-yosys source: no verdicts");
-            return Vec::new();
+            out.results
+                .push(skipped_cube_source(&src.id, primary, e.message));
+            return;
         }
     };
-    report
-        .properties
-        .iter()
-        .map(|p| SafetyCubeResult {
+    if report.properties.is_empty() {
+        out.results.push(skipped_cube_source(
+            &src.id,
+            primary,
+            "the source has no assertion the run could check".to_string(),
+        ));
+    }
+    out.results
+        .extend(report.properties.iter().map(|p| SafetyCubeResult {
             source_id: src.id.clone(),
             file: primary.display().to_string(),
             property: Some(p.name.clone()),
-            verdict: match p.outcome {
-                VerifyOutcome::Holds => "holds",
-                VerifyOutcome::Violated { .. } => "violated",
-                VerifyOutcome::Unknown { .. } => "unknown",
-                VerifyOutcome::Skipped { .. } => "skipped",
-            }
-            .to_string(),
-        })
-        .collect()
+            verdict: p.outcome.label().to_string(),
+            reason: match &p.outcome {
+                VerifyOutcome::Skipped { reason } => Some(reason.clone()),
+                VerifyOutcome::Unknown { .. } => {
+                    p.bottom_reason.as_ref().map(|r| r.tag().to_string())
+                }
+                VerifyOutcome::Holds | VerifyOutcome::Violated { .. } => None,
+            },
+        }));
+    out.notes
+        .extend(report.notes.iter().map(|n| SafetyCubeNote {
+            source_id: src.id.clone(),
+            kind: n.kind.clone(),
+            summary: n.summary.clone(),
+            detail: n.detail.clone(),
+            property: n.property.clone(),
+        }));
 }
 
 // ---------------------------------------------------------------------------
@@ -2498,13 +2565,42 @@ name = "System"
             r.verdict, "holds",
             "the one-hot state invariant HOLDS (slang SVA → cube): {r:?}"
         );
+        // mununu#1343 — a decided row has no reason, and the run's notes reach the report
+        // under the source's id.
+        assert_eq!(r.reason, None, "{r:?}");
+        assert!(
+            report
+                .safety_cube_notes
+                .iter()
+                .any(|n| n.source_id == "fsm" && !n.summary.is_empty()),
+            "the run's notes are on the report: {:?}",
+            report.safety_cube_notes
+        );
+        // A source the run refuses (its declared reset is no input of the design) has one
+        // `skipped` row with the refusal, where it had no row.
+        let refused = toml_src.replace("rst_ni=low", "no_such_input=low");
+        let config = VerifyConfig::from_toml(&refused).unwrap();
+        let pass = run_safety_cube_pass(&config, temp.path());
+        assert_eq!(pass.results.len(), 1, "{:?}", pass.results);
+        let row = &pass.results[0];
+        assert_eq!(
+            (row.source_id.as_str(), row.verdict.as_str(), &row.property),
+            ("fsm", "skipped", &None),
+            "{row:?}"
+        );
+        assert!(
+            row.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no_such_input")),
+            "{row:?}"
+        );
     }
 
     #[test]
-    fn safety_cube_pass_skips_non_btor2_and_bad_less_sources() {
+    fn safety_cube_pass_gives_a_skipped_row_with_a_reason_to_a_source_it_cannot_run() {
         let temp = tempdir().unwrap();
-        // A non-`btor2` adapter is skipped; a `btor2` source with NO `bad` node returns
-        // `Err` from the cube and is silently skipped ⇒ zero results either way.
+        // A `btor2` source with NO `bad` node, and one whose file is missing: each has one
+        // `skipped` row with its reason (mununu#1225 — they used to have no row).
         let no_bad = "1 sort bitvec 8\n2 state 1 a\n3 zero 1\n4 init 1 2 3\n5 next 1 2 2\n";
         std::fs::write(temp.path().join("nobad.btor2"), no_bad).unwrap();
         let toml_src = r#"
@@ -2517,16 +2613,39 @@ id = "nobad"
 adapter = "btor2"
 files = ["nobad.btor2"]
 
+[[sources]]
+id = "absent"
+adapter = "btor2"
+files = ["absent.btor2"]
+
 [composition]
 semantics = "asynchronous"
 members = ["nobad"]
 name = "System"
 "#;
         let config = VerifyConfig::from_toml(toml_src).unwrap();
-        let results = run_safety_cube_pass(&config, temp.path());
+        let pass = run_safety_cube_pass(&config, temp.path());
+        let rows: Vec<(&str, &str, Option<&str>)> = pass
+            .results
+            .iter()
+            .map(|r| {
+                (
+                    r.source_id.as_str(),
+                    r.verdict.as_str(),
+                    r.reason.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!((rows[0].0, rows[0].1), ("nobad", "skipped"));
         assert!(
-            results.is_empty(),
-            "a btor2 source with no `bad` obligation is skipped"
+            rows[0].2.is_some_and(|r| r.contains("no `bad` property")),
+            "{rows:?}"
+        );
+        assert_eq!((rows[1].0, rows[1].1), ("absent", "skipped"));
+        assert!(
+            rows[1].2.is_some_and(|r| r.contains("could not be read")),
+            "{rows:?}"
         );
     }
 

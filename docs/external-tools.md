@@ -231,7 +231,7 @@ Without cvc5 each user says so where its result is read, and the run goes on wit
 
 - The portfolio lists the `interp` member under `refused` with the reason; the other members still decide.
 - `btor2 verify --engine ic3` reports in `detail` that the interpolation query did not run, and why. It does not call that a grammar ceiling: those words are kept for a refinement whose every query was answered (mununu#1188).
-- `btor2 verify --engine cube`, on a run that reaches its last-resort predicate discovery, reports in `detail` that the discovery's query did not run. On a definite verdict the note says the verdict does not depend on the discovery.
+- `btor2 verify --engine cube`, on a run that reaches its last-resort predicate discovery, reports in `detail` that the discovery's query did not run. On a definite verdict the note says the verdict does not depend on the discovery. An `unknown` of the cube's own (an error of its refinement loop, a violation withheld on a design with `constraint` lines, an abstraction that does not decide the property at the start states) comes first in `detail`, and the discovery's note is added to it (mununu#1225).
 
 ### Version requirements
 
