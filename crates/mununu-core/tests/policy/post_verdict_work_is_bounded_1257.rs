@@ -100,6 +100,7 @@ const PASSES: &[(&str, Time)] = &[
     ),
     ("attach_involves", Time::NoSearch),
     ("drop_stale_bottom_reasons", Time::NoSearch),
+    ("clear_bottom_reason_of_decided_rows", Time::NoSearch),
     ("refresh_abstraction_posture", Time::NoSearch),
     (
         "replan_merged",
