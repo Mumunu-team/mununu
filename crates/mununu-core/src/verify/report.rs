@@ -39,6 +39,28 @@ pub struct VerifyReport {
     /// otherwise. See [`crate::verify::config::ProjectSection::safety_cube`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub safety_cube_results: Vec<SafetyCubeResult>,
+    /// The notes of the safety-cube pass's runs (mununu#1343): for an `sv-yosys` source, the
+    /// notes the same run prints under `sv verify-auto` — the start values it left free, a
+    /// `disable iff` that is never off, the lift's decisions. A verdict in
+    /// [`Self::safety_cube_results`] is read with them. Empty when the pass is off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub safety_cube_notes: Vec<SafetyCubeNote>,
+}
+
+/// One note of a safety-cube run, with the source it belongs to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafetyCubeNote {
+    /// `[[sources]].id` the note is about.
+    pub source_id: String,
+    /// The note's category, as in the `sv verify-auto` report (`free-start-values`, …).
+    pub kind: String,
+    /// One line.
+    pub summary: String,
+    /// The explanation.
+    pub detail: String,
+    /// The assertion the note is about, when it is about one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property: Option<String>,
 }
 
 /// One safety-cube result from the opt-in `safety_cube` pass.
@@ -59,8 +81,15 @@ pub struct SafetyCubeResult {
     pub property: Option<String>,
     /// The verdict string — `"holds"` | `"violated"` | `"unknown"` (a `btor2` source's
     /// `verify_safety_scalable` verdict, or an `sv-yosys` property's `verify_auto`
-    /// outcome, which additionally uses `"skipped"` for a non-cube-bindable atom).
+    /// outcome, which additionally uses `"skipped"` for a non-cube-bindable atom). A source
+    /// the pass could not run on has one row with `"skipped"` and no `property`
+    /// (mununu#1225, mununu#1343: it used to have no row).
     pub verdict: String,
+    /// Why the row is `"unknown"` or `"skipped"`: the cube's own reason, the reason on the
+    /// `sv verify-auto` row, or why the source could not be run. Absent on a definite row
+    /// unless the engine has something to say about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Per-source diagnostic information.

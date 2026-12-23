@@ -3705,6 +3705,57 @@ fn discovery_stop_detail(
     ))
 }
 
+/// mununu#1225 — why the cube returns `unknown` for a reason of its own (the discovery's stop
+/// is [`discovery_stop_detail`]'s). One variant per `unknown` the cube's safety path can end
+/// on, so the report's `detail` is written from a closed list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CubeUnknown {
+    /// The refinement loop returned an error; the text is the loop's.
+    LoopError(String),
+    /// The cube found a violation and it was withheld: the design has `constraint` lines.
+    ViolatedWithheldUnderConstraints,
+    /// The loop ended and the abstraction does not decide the property at the start states.
+    UndecidedAtStart,
+}
+
+/// The sentence of the report's `detail` for a [`CubeUnknown`], with what `btor2 verify`
+/// offers instead.
+fn cube_unknown_detail(why: &CubeUnknown) -> String {
+    let what = match why {
+        CubeUnknown::LoopError(e) => format!(
+            "the cube's refinement loop stopped on an error before it reached a verdict ({e})"
+        ),
+        CubeUnknown::ViolatedWithheldUnderConstraints => {
+            "the cube found a violation on its abstraction and withheld it: the design has \
+             `constraint` lines, and the cube does not check the path it found against them, \
+             so the path may be one the constraints exclude"
+                .to_string()
+        }
+        CubeUnknown::UndecidedAtStart => {
+            "the cube's refinement ended with an abstraction that does not decide the \
+             property at the design's start states"
+                .to_string()
+        }
+    };
+    format!("{what}; {CUBE_OTHER_ENGINES}")
+}
+
+/// The cube's `detail`: its own reason for an `unknown` first, then the discovery's stop.
+fn cube_detail(
+    why: Option<&CubeUnknown>,
+    discovery_stopped: Option<&crate::adapter::btor2::refine::RefineGap>,
+    verdict: PropertyVerdict,
+) -> Option<String> {
+    let parts: Vec<String> = [
+        why.map(cube_unknown_detail),
+        discovery_stop_detail(discovery_stopped, verdict),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(". Also: "))
+}
+
 pub fn verify_safety_scalable(btor2_content: &str) -> Result<PropertyVerdict, String> {
     verify_safety_cube(btor2_content).map(|(verdict, _)| verdict)
 }
@@ -3902,11 +3953,17 @@ pub fn verify_safety_cube(
         &cegar_opts,
     ) {
         Ok(t) => t,
-        Err(_) => {
+        // SOUNDNESS: an error of the loop (an SMT failure, the cube cap, a lift refusal) is an
+        // abstention, never a verdict; the error is the reason on the report (mununu#1225).
+        Err(e) => {
             let verdict = PropertyVerdict::Unknown;
             return Ok((
                 verdict,
-                discovery_stop_detail(discovery_stopped.as_ref(), verdict),
+                cube_detail(
+                    Some(&CubeUnknown::LoopError(e.to_string())),
+                    discovery_stopped.as_ref(),
+                    verdict,
+                ),
             ));
         }
     };
@@ -3970,15 +4027,32 @@ pub fn verify_safety_cube(
     );
     // SOUNDNESS: with `constraint` lines the cube's must-path may violate an assumption, so a
     // `Violated` is not trustworthy — downgrade to `Unknown`. `Holds` stays (over-approx is sound).
-    let verdict = if has_constraints && verdict == PropertyVerdict::Violated {
-        PropertyVerdict::Unknown
-    } else {
-        verdict
-    };
+    // The withheld violation and the undecided start both say so on the report (mununu#1225).
+    let (verdict, why) = cube_verdict_under_constraints(verdict, has_constraints);
     Ok((
         verdict,
-        discovery_stop_detail(discovery_stopped.as_ref(), verdict),
+        cube_detail(why.as_ref(), discovery_stopped.as_ref(), verdict),
     ))
+}
+
+/// The cube's verdict at the start states, read under the design's `constraint` lines, with
+/// the reason when the result is `unknown`. A pure function of the two, so one test walks
+/// every pair.
+fn cube_verdict_under_constraints(
+    at_start: PropertyVerdict,
+    has_constraints: bool,
+) -> (PropertyVerdict, Option<CubeUnknown>) {
+    match (at_start, has_constraints) {
+        (PropertyVerdict::Violated, true) => (
+            PropertyVerdict::Unknown,
+            Some(CubeUnknown::ViolatedWithheldUnderConstraints),
+        ),
+        (PropertyVerdict::Unknown, _) => (
+            PropertyVerdict::Unknown,
+            Some(CubeUnknown::UndecidedAtStart),
+        ),
+        (v, _) => (v, None),
+    }
 }
 
 #[cfg(test)]
@@ -4573,6 +4647,70 @@ mod tests {
         assert_eq!(
             verify_safety_scalable(pinned).unwrap(),
             PropertyVerdict::Holds
+        );
+    }
+
+    /// mununu#1225 — every `unknown` the cube's safety path ends on has a reason in `detail`,
+    /// and a definite verdict has none of the cube's own. Walks every verdict under both
+    /// readings of "the design has `constraint` lines".
+    #[test]
+    fn x1225_every_unknown_of_the_safety_cube_has_a_reason() {
+        let all = [
+            PropertyVerdict::Holds,
+            PropertyVerdict::Violated,
+            PropertyVerdict::Unknown,
+            PropertyVerdict::Skipped,
+        ];
+        for at_start in all {
+            // Exhaustive on purpose: a new verdict does not compile here until it is above.
+            match at_start {
+                PropertyVerdict::Holds
+                | PropertyVerdict::Violated
+                | PropertyVerdict::Unknown
+                | PropertyVerdict::Skipped => {}
+            }
+            for has_constraints in [false, true] {
+                let (verdict, why) = cube_verdict_under_constraints(at_start, has_constraints);
+                let detail = cube_detail(why.as_ref(), None, verdict);
+                let case = format!("{at_start:?}, constraints: {has_constraints}");
+                if verdict == PropertyVerdict::Unknown {
+                    let detail = detail.unwrap_or_else(|| panic!("no reason: {case}"));
+                    assert!(detail.contains("--engine portfolio"), "{case}: {detail}");
+                    let withheld = at_start == PropertyVerdict::Violated;
+                    assert_eq!(detail.contains("withheld"), withheld, "{case}: {detail}");
+                    assert_eq!(
+                        detail.contains("`constraint`"),
+                        withheld,
+                        "{case}: {detail}"
+                    );
+                } else {
+                    assert_eq!(verdict, at_start, "{case}");
+                    assert_eq!(detail, None, "{case}");
+                }
+            }
+        }
+        // The third reason, the loop's error, carries the error's own text.
+        let detail = cube_unknown_detail(&CubeUnknown::LoopError("cube cap reached".into()));
+        assert!(detail.contains("cube cap reached") && detail.contains("--engine portfolio"));
+    }
+
+    /// mununu#1225 — end to end through the cube: a design whose only violation breaks a
+    /// `constraint` line is `unknown`, and the report says a violation was withheld.
+    #[test]
+    fn x1225_a_violation_withheld_under_a_constraint_says_so() {
+        // `x` is free at the start and holds its value; `bad` is `x == 3`; the constraint
+        // says `x != 3`. Without the constraint line the cube answers VIOLATED.
+        let unconstrained = "1 sort bitvec 1\n2 sort bitvec 2\n3 state 2 x\n4 next 2 3 3\n5 constd 2 3\n6 eq 1 3 5\n7 bad 6\n";
+        let (v, detail) = verify_safety_cube(unconstrained).expect("cube runs");
+        assert_eq!(v, PropertyVerdict::Violated);
+        assert_eq!(detail, None);
+        let constrained = format!("{unconstrained}8 not 1 6\n9 constraint 8\n");
+        let (v, detail) = verify_safety_cube(&constrained).expect("cube runs");
+        assert_eq!(v, PropertyVerdict::Unknown);
+        let detail = detail.expect("the withheld violation has a reason");
+        assert!(
+            detail.contains("withheld") && detail.contains("`constraint`"),
+            "{detail}"
         );
     }
 
