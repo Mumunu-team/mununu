@@ -1008,11 +1008,22 @@ const MERGE_ROWS: &[MergeRow] = &[
 /// `Err` when the output is not what the row's command prints (not JSON, a field of another
 /// type).
 fn reports_a_merge(report: MergeReport, stdout: &str) -> Result<bool, String> {
+    reports_a_note(report, stdout, MERGED_KIND, CAVEAT_LEVEL)
+}
+
+/// Whether `stdout` carries a lift note of `kind` at `level`, read where the row's command
+/// carries its lift notes; for `sv cdc-lint` (no notes of this kind: its report is the domains)
+/// it is whether more than one domain is listed.
+fn reports_a_note(
+    report: MergeReport,
+    stdout: &str,
+    kind: &str,
+    level: &str,
+) -> Result<bool, String> {
     let json = || -> Result<serde_json::Value, String> {
         serde_json::from_str(stdout).map_err(|e| format!("stdout is not JSON ({e})"))
     };
-    let is_the_caveat =
-        |n: &serde_json::Value| n["kind"] == MERGED_KIND && n["level"] == CAVEAT_LEVEL;
+    let is_the_caveat = |n: &serde_json::Value| n["kind"] == kind && n["level"] == level;
     let notes_under = |key: &str| -> Result<Option<Vec<serde_json::Value>>, String> {
         match json()?.get(key) {
             None => Ok(None),
@@ -1032,7 +1043,7 @@ fn reports_a_merge(report: MergeReport, stdout: &str) -> Result<bool, String> {
             Ok(notes.iter().any(is_the_caveat))
         }
         MergeReport::PlanText => {
-            let head = format!("note [{CAVEAT_LEVEL}] {MERGED_KIND}:");
+            let head = format!("note [{level}] {kind}:");
             Ok(stdout.lines().any(|l| l.trim_start().starts_with(&head)))
         }
         MergeReport::Domains => {
@@ -1180,8 +1191,9 @@ fn inverted_copy_design() -> String {
 /// mununu#1324 — over the binary, one row per `sv` verb and mode (the table above, so
 /// `sv verify-liveness` and `sv cegar` are called as verbs): a flop on an inverted copy of the
 /// input is the input's other edge. Without `--merge-clock-domains` every verb but `cdc-lint`
-/// refuses the design as both edges of `clk_a`, in words that offer no flag; `cdc-lint` never
-/// refuses and lists the copy under the input. With the flag every verb reports the merge, and
+/// lifts the design with one step per clock period and says so in a `clock-both-edges` note
+/// (mununu#1256; before it they refused the design as both edges of `clk_a`); `cdc-lint`
+/// lists the copy under the input. With the flag every verb reports the merge, and
 /// what it prints says neither verdict transfers. Before this change the verbs refused "2 clock
 /// domains" offering the flag, and under it said a VIOLATED was a run where they tick together.
 #[test]
@@ -1215,19 +1227,22 @@ fn every_sv_verb_reads_an_inverted_copy_as_the_other_edge_of_its_clock()
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let verdict: Result<(), String> = if !merge && row.verb != "cdc-lint" {
-                if output.status.success() {
-                    Err("lifted both edges of `clk_a` by default".to_string())
-                } else if !stderr.contains("both edges of `clk_a`")
-                    || !stderr.contains("written as `posedge clk_b`: an inverted copy of `clk_a`")
-                    || !stderr.contains("a limit of the technique")
-                {
-                    Err(format!(
-                        "the refusal does not name both edges of `clk_a`: {stderr}"
-                    ))
-                } else if stderr.contains("--merge-clock-domains") {
-                    Err(format!("the refusal offers the flag: {stderr}"))
+                // mununu#1256 — both edges of `clk_a` and no other clock: lifted with one step
+                // per clock period, said in an informational note, and nothing merged.
+                if !output.status.success() {
+                    Err(format!("exit {:?}: {stderr}", output.status.code()))
                 } else {
-                    Ok(())
+                    match (
+                        reports_a_note(row.report, &stdout, "clock-both-edges", "info"),
+                        reports_a_merge(row.report, &stdout),
+                    ) {
+                        (Ok(true), Ok(false)) => Ok(()),
+                        (Ok(false), _) => Err(format!("no `clock-both-edges` note: {stdout}")),
+                        (_, Ok(true)) => {
+                            Err(format!("a merge reported without the flag: {stdout}"))
+                        }
+                        (Err(e), _) | (_, Err(e)) => Err(e),
+                    }
                 }
             } else if !output.status.success() {
                 Err(format!("exit {:?}: {stderr}", output.status.code()))

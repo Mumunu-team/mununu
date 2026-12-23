@@ -1148,6 +1148,17 @@ pub(crate) fn finish_assumptions(report: &mut AutoVerifyReport) {
     refresh_coverage_summary(report);
 }
 
+impl AutoVerifyReport {
+    /// mununu#1256 — whether the model has one step per clock period (a design with storage
+    /// cells on both edges of one clock): read off the `clock-both-edges` note, which every
+    /// such lift carries. The counterexample bench drives the clock by it.
+    pub fn one_step_per_clock_period(&self) -> bool {
+        self.notes
+            .iter()
+            .any(|n| n.kind == crate::adapter::slang::verify_auto_text::CLOCK_BOTH_EDGES)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AutoVerifyReport {
     /// Phase 4 — what the run did with the design's `assume` statements.
@@ -2259,6 +2270,61 @@ const FREE_START_NAMES_LISTED: usize = 32;
 
 /// mununu#1283 — say which registers start FREE, and which `VIOLATED` rows can start from one.
 ///
+/// mununu#1256 — on a lift with one step per clock period (a design on both edges of one
+/// clock), a property clocked on anything but a rising edge is withheld: the model is read at
+/// the instant before each rising edge, and such a property samples at another instant, which
+/// is not a state of the model. The row leaves the translated list before any engine or
+/// monitor reads it and is reported with the assertions that were not checked, with the
+/// reason. On every other lift nothing moves (mununu#1378 is that case).
+///
+/// SOUNDNESS: withholding gives no verdict; what stays is sampled where the model is read
+/// ([`crate::adapter::btor2::both_edges`]). Pinned by
+/// `x1256_a_property_off_the_rising_edge_is_withheld_on_a_lift_with_one_step_per_period`.
+fn withhold_rows_off_the_rising_edge(
+    extraction: &mut crate::adapter::slang::translate::TranslationReport,
+    unsupported: &mut Vec<(String, String)>,
+    clock_domains: &[crate::adapter::yosys::ClockDomain],
+) {
+    let Some(clock) = clock_domains.iter().find_map(|d| {
+        matches!(
+            d.root,
+            crate::adapter::yosys::ClockRoot::InputBothEdges { .. }
+        )
+        .then_some(d.net.as_str())
+    }) else {
+        return;
+    };
+    let off: Vec<(String, String)> = extraction
+        .off_rising_edge
+        .iter()
+        .map(|c| (c.assertion.clone(), c.construct.clone()))
+        .collect();
+    extraction.translated.retain(|t| {
+        let events: Vec<&str> = off
+            .iter()
+            .filter(|(a, _)| *a == t.name)
+            .map(|(_, e)| e.as_str())
+            .collect();
+        if events.is_empty() {
+            return true;
+        }
+        unsupported.push((
+            t.name.clone(),
+            crate::adapter::owner::mununu_limitation(
+                &format!(
+                    "the property is clocked on `{}`, and the design has storage cells on both \
+                     edges of `{clock}`: its model is read at the instant before each rising \
+                     edge, where this property does not sample, so the property was not checked \
+                     (mununu#1378)",
+                    events.join("`, `")
+                ),
+                None,
+            ),
+        ));
+        false
+    });
+}
+
 /// A state cell with no `init` line is free at cycle 0: the design neither initialises it nor
 /// gives it a value under the reset that was pinned, so every value is a start state. That is
 /// the model's reading of an uninitialised register, and both verdicts over it are definite: a
@@ -3067,7 +3133,12 @@ pub(crate) fn clock_notes_of_report(report: &AutoVerifyReport) -> Vec<Verificati
             report
                 .notes
                 .iter()
-                .filter(|n| CLOCK_ROOT_NOTE_KINDS.contains(&n.kind.as_str()))
+                // mununu#1256 — and the note of a lift with one step per clock period, which
+                // is no caveat (`is_clock_note` does not count it) and is carried all the same.
+                .filter(|n| {
+                    CLOCK_ROOT_NOTE_KINDS.contains(&n.kind.as_str())
+                        || n.kind == crate::adapter::slang::verify_auto_text::CLOCK_BOTH_EDGES
+                })
                 .cloned(),
         )
         .collect()
@@ -6174,6 +6245,7 @@ pub(crate) fn prepare_model(
     // box, a cut net, no driver) is a note the reader sees; the rebuild below keeps it (a kind
     // it does not regenerate).
     report.notes.extend(clock_root_notes(&clock_domains));
+    withhold_rows_off_the_rising_edge(&mut extraction, &mut report.unsupported, &clock_domains);
     report.diagnostics.blackboxed_modules = blackboxed_modules;
     report.diagnostics.auto_provided_stubs = auto_provided_stubs;
     report.diagnostics.x_constants = crate::adapter::lift_decisions::x_constants(&btor2);
@@ -20173,6 +20245,169 @@ module uart_tx(); endmodule"#;
         }
     }
 
+    /// mununu#1256 — a design with storage cells on both edges of one clock is verified on a
+    /// model with one step per clock period, on every engine. Three designs: the issue's
+    /// (`r` follows `q` half a period later: `r == q` before every rising edge HOLDS; refused
+    /// before, VIOLATED in lockstep); a falling-edge cell that reads an input (`r <= q ^ e`:
+    /// `r == q` is VIOLATED through the input's value when the clock falls, `$past(d) == q`
+    /// HOLDS, and the property clocked on the falling edge is withheld with the reason); the
+    /// falling edge written as `posedge` of an inverted copy, over a 2-bit counter (`c != 3` is
+    /// VIOLATED, three periods deep). The VIOLATED of the second design was replayed under
+    /// Verilator on 2026-12-23 (`--emit-testbench --replay`: match, 0 of 4 checks disagree,
+    /// `Assertion failed in TOP.fall_in.a_bad`); here the verdicts are the model's.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1256_a_design_on_both_edges_of_one_clock_is_verified() {
+        const FOLLOW: &str = "module both_edges2(input clk, input d, output reg q, output reg r);
+  initial q = 1'b0;
+  initial r = 1'b0;
+  always @(posedge clk) q <= d;
+  always @(negedge clk) r <= q;
+  a_follow: assert property (@(posedge clk) r == q);
+endmodule
+";
+        const FALL_IN: &str =
+            "module fall_in(input clk, input d, input e, output reg q, output reg r);
+  initial q = 1'b0;
+  initial r = 1'b0;
+  always @(posedge clk) q <= d;
+  always @(negedge clk) r <= q ^ e;
+  a_bad: assert property (@(posedge clk) r == q);
+  a_ok: assert property (@(posedge clk) $past(d) == q);
+  a_neg: assert property (@(negedge clk) r == q);
+endmodule
+";
+        const INV_COPY: &str =
+            "module inv_copy(input clk, input d, output reg q, output reg [1:0] c);
+  wire clk_n = ~clk;
+  initial q = 1'b0;
+  initial c = 2'd0;
+  always @(posedge clk) q <= d;
+  always @(posedge clk_n) c <= c + {1'b0, q};
+  a_bound: assert property (@(posedge clk) c != 2'd3);
+endmodule
+";
+        // (design, top, [(label, holds)], labels withheld, `$fall` copies in the note)
+        type Case = (
+            &'static str,
+            &'static str,
+            &'static [(&'static str, bool)],
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: [Case; 3] = [
+            (FOLLOW, "both_edges2", &[("a_follow", true)], &[], &[]),
+            (
+                FALL_IN,
+                "fall_in",
+                &[("a_bad", false), ("a_ok", true)],
+                &["a_neg"],
+                &["e$fall"],
+            ),
+            (INV_COPY, "inv_copy", &[("a_bound", false)], &[], &[]),
+        ];
+        for (design, top, rows, withheld, copies) in cases {
+            let sources = vec![(format!("{top}.sv"), design.to_string())];
+            let yopts = YosysOptions {
+                top: Some(top.to_string()),
+                ..Default::default()
+            };
+            // (exact-symbolic, symbolic): the full-state engine, the symbolic cube, the explicit cube.
+            for (exact, symbolic) in [(true, false), (false, true), (false, false)] {
+                let at = format!("{top}, exact = {exact}, symbolic = {symbolic}");
+                let opts = VerifyAutoOptions {
+                    exact_symbolic: exact,
+                    symbolic_engine: symbolic,
+                    ..Default::default()
+                };
+                let report =
+                    verify_auto(&sources, &yopts, &opts).unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert!(
+                    report.one_step_per_clock_period(),
+                    "{at}: {:?}",
+                    report.notes
+                );
+                let note = report
+                    .notes
+                    .iter()
+                    .find(|n| n.kind == "clock-both-edges")
+                    .expect("the note");
+                assert_eq!(note.items[0], "clk", "{at}");
+                assert_eq!(&note.items[3..], copies, "{at}: {:?}", note.items);
+                assert!(
+                    !report
+                        .notes
+                        .iter()
+                        .any(|n| n.kind == "clock-domains-merged"),
+                    "{at}: nothing was merged"
+                );
+                for (label, holds) in rows {
+                    let row = report
+                        .properties
+                        .iter()
+                        .find(|p| p.label.as_deref() == Some(label))
+                        .unwrap_or_else(|| panic!("{at}: no `{label}`"));
+                    eprintln!("  {at}: {label}: {:?}", row.outcome);
+                    // No engine gives the opposite verdict; the exact one gives this one.
+                    let opposite = if *holds {
+                        matches!(row.outcome, VerifyOutcome::Violated { .. })
+                    } else {
+                        matches!(row.outcome, VerifyOutcome::Holds)
+                    };
+                    assert!(!opposite, "{at}: {label}: {:?}", row.outcome);
+                    if exact {
+                        let definite = if *holds {
+                            matches!(row.outcome, VerifyOutcome::Holds)
+                        } else {
+                            matches!(row.outcome, VerifyOutcome::Violated { .. })
+                        };
+                        assert!(
+                            definite,
+                            "{at}: {label}: {:?} ({:?})",
+                            row.outcome, row.bottom_reason
+                        );
+                    }
+                }
+                assert_eq!(
+                    report.unsupported.len(),
+                    withheld.len(),
+                    "{at}: {:?}",
+                    report.unsupported
+                );
+                for (_, reason) in &report.unsupported {
+                    assert!(
+                        reason.contains("`@(negedge clk)`") && reason.contains("was not checked"),
+                        "{at}: {reason}"
+                    );
+                }
+                assert_eq!(report.properties.len(), rows.len(), "{at}");
+            }
+        }
+        // Under the opt-in the lockstep model is kept, with its caveat: the issue's property is
+        // VIOLATED there, which is not a run of the design.
+        let sources = vec![("both_edges2.sv".to_string(), FOLLOW.to_string())];
+        let merged = verify_auto(
+            &sources,
+            &YosysOptions {
+                top: Some("both_edges2".to_string()),
+                merge_clock_domains: true,
+                ..Default::default()
+            },
+            &VerifyAutoOptions {
+                exact_symbolic: true,
+                ..Default::default()
+            },
+        )
+        .expect("the opt-in lifts");
+        assert!(!merged.one_step_per_clock_period());
+        assert!(
+            merged
+                .notes
+                .iter()
+                .any(|n| n.kind == "clock-domains-merged")
+        );
+    }
+
     /// mununu#1339 — the reset is what the user declares. A design with two reset-like inputs:
     /// `q` is cleared by `rst_ni` (asynchronous) and by `sw_rst_i` (synchronous), and counts up
     /// to 3 otherwise. `a_hold: q != 0 |=> q != 0` fails only through a software reset.
@@ -26352,6 +26587,20 @@ mod clock_root_note_tests {
     use super::*;
     use crate::adapter::yosys::{ClockDomain, ClockRoot};
 
+    fn translated_row(
+        name: &str,
+        formula: &str,
+    ) -> crate::adapter::slang::translate::TranslatedAssertion {
+        crate::adapter::slang::translate::TranslatedAssertion {
+            name: name.into(),
+            label: None,
+            kind: SvaKind::Assert,
+            formula: formula.into(),
+            recoverability_companion: None,
+            written: None,
+        }
+    }
+
     fn domain(net: &str, root: ClockRoot) -> ClockDomain {
         ClockDomain {
             net: net.into(),
@@ -26367,6 +26616,111 @@ mod clock_root_note_tests {
     /// each shape the lift accepts only under the opt-in gives the `clock-domains-merged`
     /// caveat, a free-source root gives its own note beside it, and one domain on an input
     /// clock gives nothing. One row per `ClockRoot` kind, plus the two-domain shape.
+    ///
+    /// mununu#1256 — a lift with one step per clock period says so in one informational note,
+    /// through the function every verb's report calls, names the `$fall` copies, and gives no
+    /// merged caveat; the report's reader (`one_step_per_clock_period`) is true exactly then.
+    #[test]
+    fn x1256_a_lift_with_one_step_per_period_says_so_in_a_note() {
+        let mut composed = domain(
+            "clk",
+            ClockRoot::InputBothEdges {
+                falling_cells: 2,
+                fall_inputs: vec!["e".into()],
+            },
+        );
+        composed.cells = 3;
+        let notes = lift_clock_notes(std::slice::from_ref(&composed));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
+        assert_eq!(note.kind, "clock-both-edges");
+        assert_eq!(note.level, NoteLevel::Info);
+        assert_eq!(note.items, vec!["clk", "3", "2", "e$fall"]);
+        for needle in [
+            "one period",
+            "`e$fall`",
+            "starts low",
+            "falling edge is not sampled",
+        ] {
+            assert!(
+                format!("{} {}", note.summary, note.detail).contains(needle),
+                "{needle}: {note:?}"
+            );
+        }
+        assert!(merged_clock_domain_descriptions(&[composed.clone()]).is_empty());
+        let mut report = AutoVerifyReport::default();
+        assert!(!report.one_step_per_clock_period());
+        report.notes.extend(clock_root_notes(&[composed]));
+        assert!(report.one_step_per_clock_period());
+        // A verb whose report is built from this one (`sv plan`, `sv mutate`) carries the note,
+        // and it is not a clock caveat: a cut's claim is not withdrawn for it.
+        let carried = clock_notes_of_report(&report);
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].kind, "clock-both-edges");
+        assert!(!crate::adapter::lift_decisions::is_clock_note(
+            &carried[0].kind
+        ));
+    }
+
+    /// mununu#1256 — on a lift with one step per clock period a row clocked off the rising edge
+    /// leaves the translated list and is reported unchecked with the event and the reason; a
+    /// row on the rising edge stays; on any other lift nothing moves.
+    #[test]
+    fn x1256_a_property_off_the_rising_edge_is_withheld_on_a_lift_with_one_step_per_period() {
+        use crate::adapter::slang::translate::{TranslationCaveat, TranslationReport};
+        let extraction = || TranslationReport {
+            translated: vec![
+                translated_row("m_sva_0", "nu X. ((r == q) && [] X)"),
+                translated_row("m_sva_1", "nu X. ((r == q) && [] X)"),
+            ],
+            off_rising_edge: vec![TranslationCaveat {
+                assertion: "m_sva_1".into(),
+                construct: "@(negedge clk)".into(),
+            }],
+            ..Default::default()
+        };
+        let composed = domain(
+            "clk",
+            ClockRoot::InputBothEdges {
+                falling_cells: 1,
+                fall_inputs: vec![],
+            },
+        );
+        let mut ex = extraction();
+        let mut unsupported = Vec::new();
+        withhold_rows_off_the_rising_edge(&mut ex, &mut unsupported, &[composed]);
+        assert_eq!(
+            ex.translated
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m_sva_0"]
+        );
+        assert_eq!(unsupported.len(), 1);
+        assert_eq!(unsupported[0].0, "m_sva_1");
+        for needle in [
+            "`@(negedge clk)`",
+            "both edges of `clk`",
+            "was not checked",
+            "a mununu limitation",
+        ] {
+            assert!(
+                unsupported[0].1.contains(needle),
+                "{needle}: {}",
+                unsupported[0].1
+            );
+        }
+        let mut ex = extraction();
+        let mut unsupported = Vec::new();
+        withhold_rows_off_the_rising_edge(
+            &mut ex,
+            &mut unsupported,
+            &[domain("clk", ClockRoot::Input)],
+        );
+        assert_eq!(ex.translated.len(), 2);
+        assert!(unsupported.is_empty());
+    }
+
     #[test]
     fn x1181_every_merged_shape_has_the_caveat_and_every_free_root_its_note() {
         fn kinds(domains: &[ClockDomain]) -> Vec<String> {
@@ -26386,6 +26740,9 @@ mod clock_root_note_tests {
         fn expected_root_note(root: &ClockRoot) -> Option<&'static str> {
             match root {
                 ClockRoot::Input | ClockRoot::Derived(_) => None,
+                // mununu#1256 — not a caveat and never under the opt-in: its own test,
+                // `x1256_a_lift_with_one_step_per_period_says_so_in_a_note`.
+                ClockRoot::InputBothEdges { .. } => Some("clock-both-edges"),
                 ClockRoot::BlackBox(_) | ClockRoot::BlackBoxPort(_) | ClockRoot::Cut => {
                     Some("clock-rooted-at-black-box")
                 }

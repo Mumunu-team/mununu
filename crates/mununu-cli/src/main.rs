@@ -10505,6 +10505,7 @@ fn emit_replay_testbenches(
         clock: &clock,
         reset: reset.as_ref().map(|(n, a)| (n.as_str(), *a)),
         sources: &paths,
+        both_edges: report.one_step_per_clock_period(),
     };
     // mununu#1176 — whether a bench can be generated at all depends on the design's names, not
     // on a trace: asked once, and told on every row that has a path to replay. The lift stages

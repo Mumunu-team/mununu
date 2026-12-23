@@ -140,7 +140,9 @@ pub(crate) fn clock_root_notes(domains: &[ClockDomain]) -> Vec<String> {
         .iter()
         .filter_map(|d| {
             let what = match &d.root {
-                ClockRoot::Input | ClockRoot::Derived(_) => return None,
+                ClockRoot::Input | ClockRoot::InputBothEdges { .. } | ClockRoot::Derived(_) => {
+                    return None;
+                }
                 ClockRoot::Constant { value, register } => {
                     return Some(format!(
                         "the clock of `{register}` is tied to constant {value} ({} storage \

@@ -1477,6 +1477,10 @@ mod tests {
         fn expected(root: &ClockRoot) -> Shape {
             match root {
                 ClockRoot::Input => Shape::IndependentInputs,
+                // mununu#1256 — the one domain of a lift with one step per clock period:
+                // never in a merged list (the opt-in lifts the two edges in lockstep
+                // instead), so it has no row below.
+                ClockRoot::InputBothEdges { .. } => Shape::IndependentInputs,
                 ClockRoot::Derived(_) => Shape::Derived,
                 ClockRoot::Undriven
                 | ClockRoot::Constant { .. }

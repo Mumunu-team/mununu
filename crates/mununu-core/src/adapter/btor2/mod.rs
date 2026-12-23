@@ -28,6 +28,7 @@ pub mod ast;
 pub mod bad_monitor;
 pub mod bit_blast;
 pub mod bit_interaction;
+pub mod both_edges;
 pub mod bv;
 pub mod cegar;
 pub mod cex_value;
