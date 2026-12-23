@@ -404,6 +404,92 @@ context two {
 // `mununu verify` — the general N-source verification CLI (A2.5).
 // ---------------------------------------------------------------------------
 
+/// mununu#1362 — the regions of an XState parallel state interleave: one event per step, the
+/// regions with a transition on it move together and the others stay. Checked on the model
+/// `context eval` realises, by the steps it has from the initial state `(a0, b0)`:
+/// `GO` moves `a` alone; `E`, which `a` names only in `a1`, moves `b` alone; after `GO`, `E`
+/// moves both, and never one of the two. A machine with a guarded transition and a context
+/// variable realises too. Before the change the composition was synchronous: this machine had
+/// one reachable state, and the guarded one was refused as a dead synchronisation vector.
+#[test]
+fn x1362_xstate_parallel_regions_interleave_and_ignore_an_event_they_do_not_take()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let machine = |context: &str, a0_on: &str, properties: &[(&str, &str)]| {
+        let properties: Vec<String> = properties
+            .iter()
+            .map(|(name, formula)| {
+                format!(r#"{{ "name": "{name}", "formula": "{formula}", "role": "guarantee" }}"#)
+            })
+            .collect();
+        format!(
+            r#"{{ "id": "m", "initial": "sys", {context}
+              "states": {{ "sys": {{ "type": "parallel", "states": {{
+                "a": {{ "initial": "a0", "states": {{
+                    "a0": {{ "on": {{ {a0_on} }} }},
+                    "a1": {{ "on": {{ "E": "a2" }} }},
+                    "a2": {{}} }} }},
+                "b": {{ "initial": "b0", "states": {{
+                    "b0": {{ "on": {{ "E": "b1" }} }},
+                    "b1": {{}} }} }} }} }} }},
+              "__mununu": {{ "uncontrollable": ["GO", "E"], "properties": [{}] }} }}"#,
+            properties.join(", ")
+        )
+    };
+    // (property, formula, holds at the initial state)
+    let plain = [
+        ("go_moves_a_alone", "<GO> (sys_a_a1 && sys_b_b0)", true),
+        ("e_moves_b_alone", "<E> (sys_a_a0 && sys_b_b1)", true),
+        ("then_e_moves_both", "<GO> <E> (sys_a_a2 && sys_b_b1)", true),
+        (
+            "then_e_never_moves_one",
+            "<GO> <E> ((sys_a_a2 && sys_b_b0) || (sys_a_a1 && sys_b_b1))",
+            false,
+        ),
+    ];
+    // `a0` takes `E` to `a2` when `ready` is true; `ready` starts false.
+    let guarded = [
+        (
+            "e_guard_false_moves_b_alone",
+            "<E> (sys_a_a0 && sys_b_b1)",
+            true,
+        ),
+        ("e_guard_false_does_not_move_a", "<E> sys_a_a2", false),
+        (
+            "e_guard_true_moves_both",
+            "<set_ready_true> <E> (sys_a_a2 && sys_b_b1)",
+            true,
+        ),
+    ];
+    let files = [
+        ("plain.xstate.json", "", r#""GO": "a1""#, &plain[..]),
+        (
+            "guarded.xstate.json",
+            r#""context": { "ready": false },"#,
+            r#""GO": "a1", "E": { "target": "a2", "guard": "ready_true" }"#,
+            &guarded[..],
+        ),
+    ];
+    for (file, context, a0_on, rows) in files {
+        let properties: Vec<(&str, &str)> = rows.iter().map(|(n, f, _)| (*n, *f)).collect();
+        fs::write(temp.path().join(file), machine(context, a0_on, &properties))?;
+        for (name, _, holds) in rows {
+            // Exit 2 is the verb's "does not hold at the initial state".
+            let (verdict, code) = if *holds { ("1/1", 0) } else { ("0/1", 2) };
+            assert_cmd::cargo::cargo_bin_cmd!("mununu")
+                .current_dir(temp.path())
+                .args(["--quiet", "context", "eval", file])
+                .args(["--automaton", "m_system", "--formula", name])
+                .assert()
+                .code(code)
+                .stdout(predicate::str::contains(format!(
+                    "Initial states satisfying: {verdict}"
+                )));
+        }
+    }
+    Ok(())
+}
+
 fn write_two_source_verify_project(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let light_ctxdsl = r#"
 context Light {

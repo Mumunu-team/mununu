@@ -225,7 +225,7 @@ Mununu does **not** ship native Rust parsers for CrewAI, LangGraph, or A2A JSON 
 
 ### Path 1: XState JSON (recommended for graph-shaped workflows)
 
-Author the workflow as an XState v5 statechart with a `__mununu` block declaring controllable / uncontrollable events and properties. The XState adapter handles parallel regions and translates them to a synchronous composition. A state is named by its path joined with underscores (`system_budget_over_limit` for the `over_limit` state of the `budget` region of `system`), and a property with no target of its own is checked on the composition.
+Author the workflow as an XState v5 statechart with a `__mununu` block declaring controllable / uncontrollable events and properties. The XState adapter handles parallel regions and composes them by interleaving (one event per step; the regions that take it move together, the others stay). A state is named by its path joined with underscores (`system_budget_over_limit` for the `over_limit` state of the `budget` region of `system`), and a property with no target of its own is checked on the composition.
 
 ```bash
 mununu context synth examples/agentic/support_pipeline.xstate.json \

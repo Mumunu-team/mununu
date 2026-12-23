@@ -4,7 +4,10 @@
 //! explicit-automaton encoding path. Supports:
 //! - Simple, compound (hierarchical), and parallel states
 //! - Events as labeled transitions with optional guards
-//! - Context variables as variable automata (Promela pattern)
+//! - Context variables as variable automata (Promela pattern); `assign` actions are not
+//!   read, so a variable is free (mununu#1375)
+//! - The regions of a parallel state, and the variable automata, in one interleaving
+//!   composition: one event per step (mununu#1362)
 //! - Mununu annotations for controllability and properties
 
 pub mod ast;
@@ -116,14 +119,23 @@ fn to_ir(
         );
         automata.push(aut);
     }
+    ignore_shared_events_where_a_region_has_no_transition(&mut automata);
 
     // Build variable automata for bounded context variables
     build_variable_automata(machine, annotations, options, &mut automata, warnings);
 
-    // Build compositions (if multiple regions from parallel states)
+    // Build compositions (if multiple regions from parallel states).
+    //
+    // mununu#1362 — the regions of a parallel state interleave: a statechart takes one event
+    // at a time, the regions that have a transition on it move together and the others stay.
+    // That is the asynchronous composition (a label two members share fires in both, a label
+    // one member owns moves that member alone). The synchronous one, which this adapter
+    // emitted before, moves every member at every step: two regions with no event in common
+    // had only joint steps, and a region waiting for an event the other did not offer froze
+    // the whole machine.
     let compositions = if automata.len() > 1 {
         let members: Vec<String> = automata.iter().map(|a| a.name.clone()).collect();
-        vec![CompositionSpec::Synchronous {
+        vec![CompositionSpec::Asynchronous {
             name: format!("{machine_id}_system"),
             members,
         }]
@@ -232,6 +244,56 @@ fn build_automaton_from_region(
     }
 }
 
+/// mununu#1362 — a statechart region that has no transition on an event in its current state
+/// ignores the event; the other regions still take it. In the composition a label two members
+/// share fires only when both can take it, so a region that names the event somewhere and not
+/// in this state would block it for every region. Each such state gets a self-loop on the
+/// event. Only events more than one region names need it: an event one region owns moves that
+/// region alone already.
+///
+/// SOUNDNESS: for a state whose transitions on the event are all unguarded the self-loop is
+/// absent (the region moves, it does not ignore). Where every transition on the event carries
+/// a guard, the guard is an opaque name here and may be false, so the self-loop is added
+/// beside the guarded transitions: an over-approximation of the machine's steps (the region
+/// may be modelled as ignoring an event it would have taken). Sound for a safety property;
+/// pinned by `x1362_a_region_ignores_a_shared_event_it_has_no_transition_on`.
+fn ignore_shared_events_where_a_region_has_no_transition(regions: &mut [AutomatonSpec]) {
+    use std::collections::{BTreeMap, BTreeSet};
+    // The event of a region transition is its first label; a guard follows as `test_<guard>`.
+    let event_of = |t: &TransitionSpec| t.labels.first().cloned();
+    let mut named_by: BTreeMap<String, usize> = BTreeMap::new();
+    for region in regions.iter() {
+        let events: BTreeSet<String> = region.transitions.iter().filter_map(event_of).collect();
+        for event in events {
+            *named_by.entry(event).or_default() += 1;
+        }
+    }
+    for region in regions.iter_mut() {
+        let events: BTreeSet<String> = region.transitions.iter().filter_map(event_of).collect();
+        let mut ignored = Vec::new();
+        for event in events
+            .iter()
+            .filter(|e| named_by.get(*e).copied().unwrap_or(0) > 1)
+        {
+            for state in &region.states {
+                let takes_it_unguarded = region.transitions.iter().any(|t| {
+                    t.source == state.name && t.labels.len() == 1 && t.labels[0] == *event
+                });
+                if !takes_it_unguarded {
+                    ignored.push(TransitionSpec {
+                        source: state.name.clone(),
+                        target: state.name.clone(),
+                        labels: vec![event.clone()],
+                        modality: crate::context_dsl::ast::TransitionModalitySpec::Sharp,
+                        additional_targets: Vec::new(),
+                    });
+                }
+            }
+        }
+        region.transitions.extend(ignored);
+    }
+}
+
 /// Build variable automata for bounded context variables.
 fn build_variable_automata(
     machine: &XStateMachine,
@@ -244,6 +306,7 @@ fn build_variable_automata(
         match value {
             ContextValue::Bool(initial) => {
                 automata.push(create_bool_variable_automaton(var_name, *initial));
+                warnings.push(free_variable_warning(var_name));
             }
             ContextValue::Number(initial) => {
                 // Look for bounds in annotations or options
@@ -256,6 +319,7 @@ fn build_variable_automata(
                     Some((lo, hi)) => {
                         let init_i = *initial as i64;
                         automata.push(create_int_variable_automaton(var_name, lo, hi, init_i));
+                        warnings.push(free_variable_warning(var_name));
                     }
                     None => {
                         // mununu#1106 item 4 — the remedy names the one route that exists (the
@@ -293,6 +357,34 @@ fn build_variable_automata(
                 });
             }
         }
+    }
+}
+
+/// mununu#1362 — what the model does with a context variable. The adapter does not read the
+/// machine's `assign` actions, so nothing in a region drives the variable: in the interleaving
+/// composition its `set_` labels fire on their own, at any step.
+///
+/// SOUNDNESS: an over-approximation of the variable's values. The `set_` labels are
+/// uncontrollable, so a synthesised controller cannot choose the value and must win for every
+/// one; a property that holds on every path holds for the machine, and a violation may use a
+/// value the machine never assigns. Pinned by
+/// `x1362_a_context_variable_is_free_and_not_the_controllers`.
+fn free_variable_warning(name: &str) -> AdapterWarning {
+    AdapterWarning {
+        kind: WarningKind::ApproximateTranslation,
+        message: format!(
+            "{}. A property that holds on every path holds for the machine; a violation may \
+             rest on a value the machine never assigns.",
+            crate::adapter::owner::mununu_limitation(
+                &format!(
+                    "context variable '{name}' is modelled as free (it may change to any value \
+                     of its range at any step, and no controller chooses it): the machine's \
+                     `assign` actions are not read"
+                ),
+                None,
+            )
+        ),
+        location: None,
     }
 }
 
@@ -373,7 +465,12 @@ fn create_bool_variable_automaton(name: &str, initial: bool) -> AutomatonSpec {
                 additional_targets: Vec::new(),
             },
         ],
-        controllable_labels: vec![set_true, set_false, test_true, test_false],
+        // SOUNDNESS (mununu#1362): the `set_` labels are left uncontrollable, see
+        // `free_variable_warning`. The `test_` labels are declared as before; a region that
+        // carries one on a guarded transition does not claim it, so in the composition it is
+        // uncontrollable (the mununu#592 note says so on every run) and a guarded event is
+        // not the controller's to withhold: the conservative side for a controller.
+        controllable_labels: vec![test_true, test_false],
         internal_labels: vec![],
     }
 }
@@ -396,8 +493,8 @@ fn create_int_variable_automaton(name: &str, lo: i64, hi: i64, initial: i64) -> 
 
     // set transitions: from any state to target value
     for v in lo..=hi {
+        // Uncontrollable, as for a boolean variable (`free_variable_warning`).
         let label = format!("set_{name}_{v}");
-        ctrl_labels.push(label.clone());
         for src in lo..=hi {
             transitions.push(TransitionSpec {
                 source: format!("{name}_{src}"),
@@ -605,7 +702,8 @@ mod tests {
             "{}",
             w.message
         );
-        // Control: with the annotation the variable is modelled and no such warning is raised.
+        // Control: with the annotation the variable is modelled and no such warning is raised
+        // (it gets the free-variable one of mununu#1362 instead).
         let json = r#"{
             "id": "m",
             "initial": "s0",
@@ -615,7 +713,9 @@ mod tests {
         }"#;
         let out = XStateAdapter::translate(json, &AdapterOptions::default()).expect("translates");
         assert!(
-            !out.warnings.iter().any(|w| w.message.contains("'count'")),
+            !out.warnings
+                .iter()
+                .any(|w| w.message.contains("left out of the model")),
             "{:?}",
             out.warnings
         );
@@ -750,7 +850,12 @@ mod tests {
         }"#;
 
         let output = translate_json(json);
-        // Should produce CTXDSL with two automata and a synchronous composition
+        // Two automata and their interleaving composition (mununu#1362).
+        assert!(
+            output.ctxdsl.contains("asynchronous app_system"),
+            "{}",
+            output.ctxdsl
+        );
         let doc = crate::context_dsl::parse(&output.ctxdsl).unwrap();
         let realized = crate::context_dsl::realize_context(&doc, &[]).unwrap();
 
@@ -760,5 +865,113 @@ mod tests {
 
         // Composition should exist
         assert!(realized.context.clts("app_system").is_some());
+    }
+
+    /// mununu#1362 — the regions of a parallel state interleave, and a region with no
+    /// transition on an event another region names ignores it (a self-loop), so the event is
+    /// not blocked for the other region. The cases, by the shape of the event in a state:
+    /// named by one region only (no self-loop: it moves that region alone); shared and taken
+    /// unguarded (no self-loop); shared and not taken (self-loop); shared and taken only under
+    /// a guard (the guarded transition and a self-loop beside it, the over-approximation).
+    #[test]
+    fn x1362_a_region_ignores_a_shared_event_it_has_no_transition_on() {
+        let json = r#"{ "id": "m", "initial": "sys", "states": { "sys": { "type": "parallel",
+            "states": {
+              "a": { "initial": "a0", "states": {
+                  "a0": { "on": { "GO": "a1" } },
+                  "a1": { "on": { "E": "a2" } },
+                  "a2": { "on": { "E": { "target": "a0", "guard": "again" } } } } },
+              "b": { "initial": "b0", "states": {
+                  "b0": { "on": { "E": "b1" } },
+                  "b1": {} } } } } },
+            "__mununu": { "uncontrollable": ["GO", "E"] } }"#;
+        let ctxdsl = translate_json(json).ctxdsl;
+        assert!(ctxdsl.contains("asynchronous m_system"), "{ctxdsl}");
+        let loops = |state: &str, label: &str| {
+            ctxdsl
+                .lines()
+                .filter(|l| {
+                    let l = l.trim();
+                    l.starts_with(&format!("transition {state} -> {state} on "))
+                        && l.ends_with(&format!("label {label};"))
+                })
+                .count()
+        };
+        // (state, event, self-loops expected)
+        let cases = [
+            ("sys_a_a0", "GO", 0), // one region names GO: it moves that region alone
+            ("sys_a_a1", "GO", 0),
+            ("sys_b_b0", "GO", 0),
+            ("sys_a_a0", "E", 1), // shared, not taken here: ignored
+            ("sys_a_a1", "E", 0), // shared, taken unguarded
+            ("sys_a_a2", "E", 1), // shared, taken only under a guard: may be ignored
+            ("sys_b_b0", "E", 0),
+            ("sys_b_b1", "E", 1),
+        ];
+        for (state, event, expected) in cases {
+            assert_eq!(
+                loops(state, event),
+                expected,
+                "{state} on {event}:\n{ctxdsl}"
+            );
+        }
+        assert!(
+            ctxdsl.contains("transition sys_a_a2 -> sys_a_a0 on label E, label test_again;"),
+            "the guarded transition stays:\n{ctxdsl}"
+        );
+    }
+
+    /// mununu#1362 — a context variable under the interleaving composition: its `set_` labels
+    /// fire on their own (no `assign` is read), so they are not the controller's, for a boolean
+    /// and for a bounded integer; the `test_` labels stay controllable; and the translation
+    /// says the variable is free.
+    #[test]
+    fn x1362_a_context_variable_is_free_and_not_the_controllers() {
+        let json = r#"{ "id": "m", "initial": "a0", "context": { "ready": false, "n": 0 },
+            "states": { "a0": { "on": { "GO": { "target": "a1", "guard": "ready_true" } } },
+                        "a1": {} },
+            "__mununu": { "controllable": ["GO"], "bounds": { "n": [0, 2] } } }"#;
+        let output = translate_json(json);
+        let doc = crate::context_dsl::parse(&output.ctxdsl).expect("the translation parses");
+        crate::context_dsl::realize_context(&doc, &[]).expect("it realises");
+        // The `controllable { … }` block of one automaton, as text.
+        let controllable_block = |automaton: &str| -> String {
+            let from = output
+                .ctxdsl
+                .find(&format!("automaton {automaton} "))
+                .unwrap_or_else(|| panic!("automaton {automaton}:\n{}", output.ctxdsl));
+            let body = &output.ctxdsl[from..];
+            let start = body.find("controllable {").expect("a controllable block");
+            let end = start + body[start..].find('}').expect("the block closes");
+            body[start..end].to_string()
+        };
+        for (automaton, set, test) in [
+            ("Var_ready", "set_ready_true", "test_ready_true"),
+            ("Var_n", "set_n_1", "test_n_1"),
+        ] {
+            let block = controllable_block(automaton);
+            assert!(
+                !block.contains("set_"),
+                "{set} is the controller's: {block}"
+            );
+            assert!(block.contains(&format!("label {test};")), "{test}: {block}");
+            assert!(
+                output.ctxdsl.contains(&format!("label {set};")),
+                "{set} is a label"
+            );
+        }
+        for name in ["ready", "n"] {
+            let said: Vec<&AdapterWarning> = output
+                .warnings
+                .iter()
+                .filter(|w| w.message.contains(&format!("'{name}' is modelled as free")))
+                .collect();
+            assert_eq!(said.len(), 1, "{name}: {:?}", output.warnings);
+            assert!(
+                said[0].message.contains("mununu limitation"),
+                "{}",
+                said[0].message
+            );
+        }
     }
 }

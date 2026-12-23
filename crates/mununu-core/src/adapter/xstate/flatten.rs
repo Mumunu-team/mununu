@@ -5,8 +5,8 @@
 //!
 //! - **Compound states**: children are flattened with parent prefix.
 //!   Transitions targeting the parent redirect to its `initial` child.
-//! - **Parallel states**: each region becomes a separate `FlatRegion`
-//!   for synchronous composition.
+//! - **Parallel states**: each region becomes a separate `FlatRegion`;
+//!   the regions are composed by interleaving (mununu#1362).
 //! - **Final states**: become absorbing (no outgoing transitions).
 
 use super::ast::{TransitionConfig, XStateNode};
