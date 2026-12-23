@@ -856,6 +856,21 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 
 **Enumerating test:** `x1222_every_reason_isolation_is_unavailable_reaches_the_report_as_a_note` (exhaustive over the enum); `x1222_a_note_record_precedes_the_verdict_record_and_does_not_replace_it` for the breadcrumb.
 
+### `note-explains-another-cause`
+
+**What varies:** the reason a skipped `sv verify-auto` row carries, against the note that explains the skip. A note written from the cone's structure, or with a fixed sentence, names a cause the row may not have; the row's reason is the engine's own and the note follows it. The reasons were enumerated from `AbstentionKind` (the exact engine's classifier of its own messages) and from the one place the rescue of a skipped row writes its note.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| the row stopped on the iteration budget, a counter of 12 bits or more in the cone | `skip-diameter-bound` | already correct |
+| the row stopped on the arena-safety bound | `skip-arena-bound` with the setting that moves it; it used to get `skip-diameter-bound` when the cone held a counter | mununu#1162 |
+| the arena was exhausted | `skip-bitblast-oom` | already correct (mununu#462) |
+| the cone is over the bit cap | `skip-over-cap-reason` | already correct |
+| a latency bound, a deadline, a cancellation, a refused input atom, a declined reach restriction, any reason the classifier does not know (a cube skip) | no explaining note; it used to get `skip-diameter-bound` when the cone held a counter | mununu#1162 |
+| a skipped row the exact engine decides | `exact-skip-rescue` quotes the row's reason and carries the property; it used to say "(no atoms)" for every row | mununu#1333 |
+
+**Enumerating test:** `x1162_a_skipped_row_is_explained_by_its_own_abstention` (exhaustive over `AbstentionKind`); `rescue_skipped_via_exact_decides_atomless_no_deadlock` for the rescue's note.
+
 ### `property-clocking-event`
 
 **What varies:** the clocking event of a property against the edge the model has a state at. The rule (the founder's, 2026-12-23, on mununu#1378): a property is checked only when its event is an edge the model has a state at; otherwise it is refused with the reason, never read at the model's step. The events were enumerated from the translator's `EventEdge`, the models from the clock scan's domains.

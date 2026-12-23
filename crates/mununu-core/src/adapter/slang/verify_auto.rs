@@ -9941,12 +9941,17 @@ pub(crate) fn rescue_skipped_via_exact(
         };
         let stage = ladder.stage;
         let witness_miss = ladder.witness_miss.clone();
+        // mununu#1333 — the reason the row was skipped for, taken before the verdict replaces it.
+        let skip_reason = match &prop.outcome {
+            VerifyOutcome::Skipped { reason } => reason.clone(),
+            _ => String::new(),
+        };
         match ladder.result {
             Ok((ExactVerdict::Holds, _)) => {
                 prop.outcome = VerifyOutcome::Holds;
                 prop.counterexample = None;
                 prop.decided_by = Some(stage.to_string());
-                notes.push(exact_skip_rescue_note(&prop.name, "HOLDS"));
+                notes.push(exact_skip_rescue_note(&prop.name, &skip_reason, "HOLDS"));
             }
             Ok((ExactVerdict::Violated, witness)) => {
                 prop.outcome = VerifyOutcome::Violated { false_cells: 1 };
@@ -9954,7 +9959,7 @@ pub(crate) fn rescue_skipped_via_exact(
                     .map(|w| exact_counterexample_from_lasso(w, &cell_widths_of(design_btor2)))
                     .or_else(|| ef_unreachable_counterexample(&formula));
                 prop.decided_by = Some(stage.to_string());
-                notes.push(exact_skip_rescue_note(&prop.name, "VIOLATED"));
+                notes.push(exact_skip_rescue_note(&prop.name, &skip_reason, "VIOLATED"));
                 // mununu#808 follow-up — the omitted lasso's reason reaches the report.
                 if prop.counterexample.is_none()
                     && let Some(reason) = witness_miss
@@ -12085,6 +12090,89 @@ mod tests {
         }
     }
 
+    /// mununu#1162 — a skipped row is given the explanation its own abstention allows, for
+    /// every kind of abstention the exact engine has: the diameter note only on the iteration
+    /// budget, the arena note only on the arena-safety bound, neither otherwise. The design
+    /// has a 16-bit counter in the property's cone, so the structure alone would suggest the
+    /// diameter note on every row (which is what it used to get).
+    #[test]
+    fn x1162_a_skipped_row_is_explained_by_its_own_abstention() {
+        use crate::adapter::btor2::symbolic_bitblast::{AbstentionKind as K, abstention_kind};
+        use crate::adapter::slang::verify_auto_text::{SkipNote, skip_note_for};
+        const COUNTER16: &str = "1 sort bitvec 16\n2 sort bitvec 1\n3 zero 1\n4 one 1\n\
+                                 5 state 1 cnt\n6 init 1 5 3\n7 add 1 5 4\n8 next 1 5 7\n";
+        let reasons = [
+            "symbolic bit-blaster: abstained on the BIT CAP",
+            "symbolic bit-blaster: abstained on the ARENA-SAFETY bound (61920610 of 53687091 \
+             ALLOCATED BDD nodes) at fixpoint step 11",
+            "symbolic bit-blaster: abstained on the ITERATION budget (1048577 > 1048576)",
+            "symbolic bit-blaster: abstained on the fixpoint LATENCY bound (…)",
+            "symbolic bit-blaster: abstained on the OPT-IN WALL-CLOCK budget",
+            "symbolic bit-blaster: cancelled by the caller",
+            "exact MC: atom `x` is combinationally driven by primary input(s) `a`.",
+            "reach: declined",
+            "symbolic bit-blaster: arena overflow",
+            "atom(s) over non-state signals (combinational/IO — not cube-bindable): mode > 1",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for reason in reasons {
+            let kind = abstention_kind(reason);
+            // Exhaustive on purpose: a new kind does not compile here until it has a reason above.
+            match kind {
+                K::BitCap
+                | K::ArenaSafety
+                | K::IterationBudget
+                | K::Latency
+                | K::Deadline
+                | K::Cancelled
+                | K::RefusedInputAtom
+                | K::ReachDeclined
+                | K::ArenaOverflow
+                | K::Other => {}
+            }
+            seen.insert(kind);
+            let report = AutoVerifyReport {
+                properties: vec![PropertyVerdict {
+                    name: "p".to_string(),
+                    label: None,
+                    kind: crate::adapter::slang::translate::SvaKind::Assert,
+                    formula: "nu X. ((cnt == 3) && [] X)".to_string(),
+                    outcome: VerifyOutcome::Skipped {
+                        reason: reason.to_string(),
+                    },
+                    seeded_predicates: Vec::new(),
+                    counterexample: None,
+                    bottom_reason: None,
+                    decided_by: None,
+                    vacuity: None,
+                    portfolio: None,
+                }],
+                ..Default::default()
+            };
+            let kinds: Vec<String> = skip_over_cap_notes(&report, COUNTER16)
+                .into_iter()
+                .map(|n| n.kind)
+                .collect();
+            let has = |k: &str| kinds.iter().any(|x| x == k);
+            let expected = skip_note_for(kind);
+            assert_eq!(
+                has("skip-diameter-bound"),
+                expected == SkipNote::Diameter,
+                "{kind:?}: {kinds:?}"
+            );
+            assert_eq!(
+                has("skip-arena-bound"),
+                expected == SkipNote::ArenaBound,
+                "{kind:?}: {kinds:?}"
+            );
+        }
+        assert_eq!(
+            seen.len(),
+            10,
+            "one reason per kind of abstention: {seen:?}"
+        );
+    }
+
     #[test]
     fn rescue_skipped_via_exact_decides_atomless_no_deadlock() {
         const COUNTER: &str = "1 sort bitvec 2\n2 sort bitvec 1\n3 zero 1\n4 one 1\n\
@@ -12118,10 +12206,19 @@ mod tests {
             "the cube-Skipped atom-less no-deadlock property should be rescued to HOLDS, got {:?}",
             report.properties[0].outcome
         );
+        // mununu#1333 — the note says the reason the row was skipped for, and is on the row.
+        let note = notes
+            .iter()
+            .find(|n| n.kind == "exact-skip-rescue")
+            .expect("an exact-skip-rescue provenance note is recorded");
         assert!(
-            notes.iter().any(|n| n.kind == "exact-skip-rescue"),
-            "an exact-skip-rescue provenance note should be recorded"
+            note.summary
+                .contains("no state-cell / combinational predicate atoms to seed the cube"),
+            "{}",
+            note.summary
         );
+        assert!(!note.summary.contains("(no atoms)"), "{}", note.summary);
+        assert_eq!(note.property.as_deref(), Some("no_deadlock"));
         // J4d — the row pays for its own rescue attempt: the third pass used to charge nobody
         // (207 of the 233 s a real run could not attribute after J4c were this pass).
         assert!(
@@ -17373,7 +17470,7 @@ module uart_tx(); endmodule"#;
             }
             report
                 .notes
-                .push(exact_skip_rescue_note("no_deadlock", "HOLDS"));
+                .push(exact_skip_rescue_note("no_deadlock", "no atoms", "HOLDS"));
             let notes = build_notes(&report, "none", &[], &[], &[], &[], &NotePosture::Cube);
             let rescue = notes
                 .iter()
@@ -17430,7 +17527,7 @@ module uart_tx(); endmodule"#;
         let kept_claims = |report: &mut AutoVerifyReport| {
             report
                 .notes
-                .push(exact_skip_rescue_note("no_deadlock", "HOLDS"));
+                .push(exact_skip_rescue_note("no_deadlock", "no atoms", "HOLDS"));
             report
                 .notes
                 .push(note("violated-from-free-start", NoteLevel::ScopeCaveat));
