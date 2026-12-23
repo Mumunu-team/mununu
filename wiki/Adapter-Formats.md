@@ -47,8 +47,38 @@ Imports XState v5 JSON machine definitions. Supports simple, compound (hierarchi
 - Parallel states — each region becomes a separate automaton, in name order, and the regions are composed by interleaving (`asynchronous`): one event per step, the regions with a transition on it move together and the others stay. A region with no transition on an event another region names ignores it (a self-loop in the model). Until mununu#1362 the composition was synchronous, every region moving at every step
 - A property of the `__mununu` block is checked on that composition (on the one automaton when there are no parallel regions); a formula names a state by its flattened name (`system_budget_over_limit`)
 - Guards on transitions
-- Context variables (boolean, bounded integer) as variable automata. `assign` actions are not read (mununu#1375), so a variable may change to any value of its range at any step and no controller chooses it; the translation says so in a warning. A guard binds to a variable by its name: `"guard": "ready_true"` reads the variable `ready`
+- Context variables (boolean, bounded integer), driven by the machine's `assign` actions (mununu#1375) — see [Context variables and `assign`](#context-variables-and-assign). A guard binds to a variable by its name: `"guard": "ready_true"` reads the variable `ready`
 - `__mununu` annotations for controllability and properties
+
+### Context variables and `assign`
+
+> Source of truth: [`assign::modes`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/xstate/assign.rs) — surface: CLI+API.
+
+A boolean context variable, or a numeric one with `bounds`, is part of the model. An action of the form `{ "type": "assign", "params": { "locked": false } }` on a transition sets it; a transition with `actions` and no `target` stays in its state and runs them. How the variable is modelled depends on who assigns or tests it:
+
+| the machine | the model |
+|---|---|
+| one region assigns or tests the variable | the variable is **folded into that region**: its states are `<state>_<variable>_<value>` (`closed_locked_true`), an `assign` moves between them, and a guard on the variable is a transition that exists only where it holds. An event that assigns stays the controller's |
+| more than one region assigns or tests it | the variable is an automaton of its own (`Var_<variable>`) and each `assign` is a `set_<variable>_<value>` label on the assigning transition. Its values are exact, but a step that carries a label two automata share is uncontrollable in the composition, so an event that assigns the variable cannot be withheld by a controller. The translation says so in a warning |
+| nothing assigns or tests it | an automaton of its own, constant at its initial value |
+| some write cannot be read (see Limitations) | **free**: the variable may change to any value of its range at any step and no controller chooses it. A property that holds on every path holds for the machine; a violation may rest on a value the machine never assigns. The translation says why in a warning |
+
+A formula names a folded state as before: `open` is every state of `open` whatever the variable, and `locked_true` is every state where `locked` is true.
+
+```json
+{
+  "id": "door", "initial": "closed", "context": { "locked": true },
+  "states": {
+    "closed": { "on": {
+      "UNLOCK": { "actions": [{ "type": "assign", "params": { "locked": false } }] },
+      "OPEN": { "target": "open", "guard": "locked_false" } } },
+    "open": { "on": { "CLOSE": "closed" } }
+  },
+  "__mununu": { "controllable": ["UNLOCK", "CLOSE"], "uncontrollable": ["OPEN"] }
+}
+```
+
+When an event lists several guarded branches, a later branch stays enabled where an earlier one's guard holds (the model takes either): an over-approximation of the machine's first-match rule.
 
 ### Controllability
 
@@ -73,7 +103,7 @@ Events not classified default to **uncontrollable** (conservative).
 
 - History states (shallow/deep) are not supported
 - Delayed transitions (`after`) are not supported
-- Arbitrary JavaScript actions are ignored — only `assign` with simple values is modeled
+- Only `assign` with constant values on a transition is modelled. Any other action (a named action, a structured action of another type, an `assign` on `entry` or `exit`, an `assign` whose value is an expression) cannot be read, and the variables it may write are then free — see below
 - String context variables are not supported
 - Hierarchy is lost in round-trip (output is flat)
 
