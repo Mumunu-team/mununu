@@ -33,7 +33,7 @@
 - **Class:** `bottom-reason-attribution` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1391_a_row_no_step_searches_on_names_why`, `x1391_a_response_row_the_portfolio_decides_nothing_on_names_the_members`, `x1391_the_rescue_not_run_reason_crosses_the_api_with_its_cause`, `e2e_x1391_a_row_no_step_of_the_replan_searches_on_carries_the_cause`.
 - **Not measured on a consumer's design.** The issue was read from the code; the evidence is small models that reach each lane.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 148 passed, 0 failed, 0 CRASHED — head 74d3c509 (`make e2e` in `mununu-sva`, on `main` 48d589fb).
 
 ## Not covered here
 
