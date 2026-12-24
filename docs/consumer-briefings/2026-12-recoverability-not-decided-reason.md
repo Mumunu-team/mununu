@@ -34,7 +34,7 @@
 - **Class:** `bottom-reason-attribution` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1319_a_recoverability_row_neither_step_decides_names_what_each_step_did`, `x1319_every_step_answer_has_its_sentence_and_a_budget_stop_keeps_its_reason`, `x1319_the_recoverability_reason_crosses_the_api_with_its_tag_and_leaves`.
 - **Not re-measured on the design of the issue** (OpenTitan edn): since #1303's fix that row is decided. The evidence is three small models that reach the same lane.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 146 passed, 0 failed, 0 CRASHED — head 4b89d07d
 
 ## Not covered here
 
