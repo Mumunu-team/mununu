@@ -33,7 +33,7 @@
 - **Fixes:** #1387, by the rule of #1378 (a property is checked only when its clocking event is an edge the model has a state at).
 - **Class:** `property-clocking-event` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1387_the_signal_of_an_event_is_resolved_to_a_clock_net_or_the_row_is_refused`, `x1387_every_name_of_a_clock_net_is_listed_with_its_edge`, `x1378_a_property_is_checked_only_on_an_edge_the_model_has_a_state_at`, `e2e_x1387_the_signal_of_a_clocking_event_is_resolved_to_a_net_of_the_design`.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 147 passed, 0 failed, 0 CRASHED — head 074a52b0 (`make e2e` in `mununu-sva`, on `main` 61aa0b52).
 
 ## Not covered here
 
