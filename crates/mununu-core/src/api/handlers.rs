@@ -7782,6 +7782,51 @@ module top #(parameter int LIMIT = 2)
 endmodule
 ";
 
+    /// REPRODUCER of mununu#1217, on the real lift, through every route. A cut point that names
+    /// no net of the design — a name of nothing, a bit-select of a net (a cut is a whole net),
+    /// a name outside the net grammar — is refused by every `sv` route, with the name and the
+    /// request field. Fails on the parent, where each route lifted the design with nothing cut
+    /// there and listed the name in its `control-slice` note. The name of a net (`busy`) is
+    /// the row of `e2e_x1189_every_sv_route_reports_the_cuts_and_the_parameters_of_its_lift`.
+    #[test]
+    #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1217_every_sv_route_refuses_a_cut_point_that_names_no_net() {
+        for (cut, says) in [
+            ("bsy", "`bsy` (no net of the design ends in that name)"),
+            ("st[0]", "`st[0]` (nets of that name: `st`)"),
+            ("busy;x", "the cut point `busy;x` is not accepted"),
+        ] {
+            let lift = json!({"source": CUT_DESIGN, "top": "top", "cutpoints": ["busy", cut]});
+            let mut answers = every_route(&lift);
+            answers.push((
+                "sv/verify-auto",
+                body(sv_verify_auto_handler_impl(request(&lift, json!({})))),
+            ));
+            let cdc_request: SvCdcLintRequest = request(&lift, json!({}));
+            answers.push((
+                "sv/cdc-lint",
+                sv_lift_of(&cdc_request.lift)
+                    .map_err(refusal_text)
+                    .and_then(|lift| crate::adapter::sv_verify::sv_cdc_lint(&lift, &[]))
+                    .map(|report| {
+                        serde_json::to_value(SvCdcLintResponse::from(&report))
+                            .expect("a lint serialises")
+                    }),
+            ));
+            for (route, answer) in answers {
+                match answer {
+                    Ok(response) => {
+                        panic!("{route} × `{cut}`: lifted with nothing cut there: {response:#}")
+                    }
+                    Err(refusal) => assert!(
+                        refusal.contains(says) && refusal.contains("`lift.cutpoints`"),
+                        "{route} × `{cut}`: {refusal}"
+                    ),
+                }
+            }
+        }
+    }
+
     /// REPRODUCER of mununu#1189 and the decision × route table on the real lift. A lift that
     /// cut a module, was asked to cut a net and was given a parameter says so in the response
     /// of every route: three notes in `lift_notes`, each with what it applies to. Fails on the
@@ -7793,16 +7838,20 @@ endmodule
     #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
     fn e2e_x1189_every_sv_route_reports_the_cuts_and_the_parameters_of_its_lift() {
         use crate::adapter::lift_decisions::{
-            BLACKBOX_CUT, CONTROL_SLICE, EVERY_RUN_AND_MORE, LiftDecisions, LiftReader,
-            PARAMETER_OVERRIDE, cdc_lint_lift_lines,
+            BLACKBOX_CUT, CONTROL_SLICE, EVERY_RUN_AND_MORE, LIFT_OVERRIDE, LiftDecisions,
+            LiftReader, PARAMETER_OVERRIDE, cdc_lint_lift_lines,
         };
+        // mununu#1214 — and it replaces the text of `top.sv` for the lift (by the same text:
+        // the report says a source was replaced, whatever the replacement is).
         let lift = json!({
             "source": CUT_DESIGN,
             "top": "top",
             "params": ["LIMIT=2"],
             "cutpoints": ["busy"],
+            "lift_overrides": [{"name": "top.sv", "content": CUT_DESIGN}],
         });
         let want = [
+            (LIFT_OVERRIDE, "scope-caveat", "top.sv"),
             (PARAMETER_OVERRIDE, "scope-caveat", "LIMIT=2"),
             (CONTROL_SLICE, "soundness-caveat", "busy"),
             (BLACKBOX_CUT, "soundness-caveat", "vendor_cell"),
@@ -7834,9 +7883,16 @@ endmodule
         silent.retain(|(_, kinds)| !kinds.is_empty());
         assert!(
             silent.is_empty(),
-            "these routes lifted a model with free nets and a set parameter, and their response \
-             does not carry one note of each of these kinds with the level and the item it \
-             applies to: {silent:?}"
+            "these routes lifted a model with free nets, a set parameter and a replaced source, \
+             and their response does not carry one note of each of these kinds with the level \
+             and the item it applies to: {silent:?}"
+        );
+        // mununu#1214 — `sv/verify-auto` also carries the names as a typed field.
+        assert_eq!(
+            auto["diagnostics"]["replaced_sources"],
+            json!(["top.sv"]),
+            "{:#}",
+            auto["diagnostics"]
         );
 
         // The seam from the verb to its reader: on this one-clock design each route's two cut
@@ -7881,10 +7937,11 @@ endmodule
         let lines = cdc_lint_lift_lines(&LiftDecisions {
             cut_modules: &["vendor_cell".to_string()],
             cut_points: &["busy".to_string()],
+            replaced_sources: &["top.sv".to_string()],
             params: &[("LIMIT".to_string(), "2".to_string())],
             ..Default::default()
         });
-        assert_eq!(lines.len(), 3, "one line per decision");
+        assert_eq!(lines.len(), 4, "one line per decision");
         for line in lines {
             assert!(
                 cdc["notes"]

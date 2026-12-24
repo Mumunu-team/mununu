@@ -210,6 +210,11 @@ pub struct YosysOptions {
     /// interpolated into the Yosys `-p` script (no injection). Default:
     /// empty (no cut points).
     pub cutpoint_signals: Vec<String>,
+    /// mununu#1214 — the sources whose text the request replaced for the lift, by name
+    /// (`--lift-override`, `lift.lift_overrides`). Set by
+    /// `slang::verify_auto::apply_lift_overrides`, which also puts the replacement texts in
+    /// place; the lift reads it only to report it (`lift_decisions`). Default: empty.
+    pub replaced_sources: Vec<String>,
     /// When `true`, a design whose flops sit in more than one clock domain (distinct clock nets,
     /// or both edges of one net) is lifted anyway, every domain stepping on the one implicit
     /// clock of the BTOR2 model. **SOUNDNESS:** the domains only ever tick together, so a
@@ -745,6 +750,13 @@ fn artifacts_from_cached(
     // opt-in too (its `clock-domains-merged` note is written from these domains). Only the
     // flattened netlist is read again here, by the scan itself; `LiftCache::lookup` is what
     // checks both snapshots of an entry.
+    // mununu#1217 — a stored lift is checked like a fresh one: an entry written before the
+    // check holds the design with nothing cut at a name of no net.
+    refuse_cut_points_on_no_net(
+        &hit.hier_json,
+        &yopts.cutpoint_signals,
+        Path::new(STAGED_HIER_JSON),
+    )?;
     let clock_domains = clock_domains_with_hierarchy(&hit.flat_netlist_json, &hit.hier_json)
         .map_err(|damage| AdapterError {
             kind: AdapterErrorKind::ParseError,
@@ -1235,6 +1247,9 @@ fn run_sv_flatten_btor2_concrete(
     // matched clock-shaped input NAMES (`clk`, `clk_i`, …) and `clk_src`/`clk_dst` passed.
     let (hier_json, flat_netlist_json, mut clock_domains) =
         scan_lifted_clocks(&plan.hier_json_path, &clock_json_path(&plan.btor_path))?;
+    // mununu#1217 — before anything is returned (or cached): every report of this lift lists
+    // the cut points as cut.
+    refuse_cut_points_on_no_net(&hier_json, &yopts.cutpoint_signals, &plan.hier_json_path)?;
     // mununu#1256 — both edges of one input clock and nothing else: a second run of the script
     // that succeeded, with every flop enabled on its clock's level before its edge, and the
     // two edges composed into one step per period. The domains become the one such a model has.
@@ -4010,6 +4025,22 @@ fn translate_sv_per_module_impl(
 ) -> Result<PerModuleLift, AdapterError> {
     // mununu#1181 / mununu#1191 — both entries return models and nothing about the lift.
     refuse_merge_without_domains(yopts)?;
+    // mununu#1217 — no script of this lift has a cut pass: a cut point here was dropped unsaid.
+    if !yopts.cutpoint_signals.is_empty() {
+        return Err(AdapterError {
+            kind: AdapterErrorKind::UnsupportedConstruct,
+            message: crate::adapter::owner::mununu_limitation(
+                &format!(
+                    "adapter/yosys: the per-module lift cuts no net, and {} cut point(s) were \
+                     given ({})",
+                    yopts.cutpoint_signals.len(),
+                    yopts.cutpoint_signals.join(", ")
+                ),
+                Some("the flattened lift of the same design takes them"),
+            ),
+            location: None,
+        });
+    }
     let yosys = locate_yosys()?;
     let plugin = slang_plugin_arg();
     let tmp = TempDir::new("mununu-yosys-per-module")?;
@@ -6215,6 +6246,20 @@ pub(crate) fn validate_lift_inputs(yopts: &YosysOptions) -> Result<(), AdapterEr
             ));
         }
     }
+    // mununu#1217 — a cut point is refused like the script's other names: skipped instead, it
+    // was still reported as cut.
+    for name in &yopts.cutpoint_signals {
+        if !is_valid_net_name(name) {
+            return Err(refuse_lift_input(
+                "the cut point",
+                name,
+                "a net name (letters, digits, `_`, `$`, `.`, `[`, `]`, `:`, starting with a \
+                 letter or `_`)",
+                "name the net as the design declares it, with its path under the top module \
+                 (`--cutpoint` on the `sv` verbs that take it, `lift.cutpoints` on the API)",
+            ));
+        }
+    }
     for (name, _) in &yopts.additional_sources {
         if !is_valid_source_name(name) {
             return Err(refuse_lift_input(
@@ -6281,23 +6326,133 @@ fn per_module_output_dir(dir: &Path) -> Result<PathBuf, AdapterError> {
     })
 }
 
-/// Emit the explicit control-slice cut-point pass: `cutpoint w:<sig> …; ` (empty
-/// when no valid signals). Placed after `proc`/`write_json` and before `flatten`
-/// so the named nets still exist unprefixed; `cutpoint` replaces each net's driver
-/// with a free `$anyseq`, and cone-of-influence then drops the (now-dead) datapath
-/// fanin. Invalid names ([`is_valid_net_name`]) are skipped — a skipped cut point
-/// only leaves the cone wider (the property may be `Skipped`), never a wrong verdict.
+/// Emit the explicit control-slice cut-point pass: `cutpoint w:<sig> …; ` (empty with no
+/// signal). Placed after `proc`/`write_json` and before `flatten` so the named nets still exist
+/// unprefixed; `cutpoint` replaces each net's driver with a free `$anyseq`, and cone-of-influence
+/// then drops the (now-dead) datapath fanin.
+///
+/// mununu#1217 — a `w:` selection is a glob after its exact match, and `[` `]` open a character
+/// class in it: measured, `w:g[0].t` cut the net `g[0].t` AND a net `g0.t`. The brackets are
+/// escaped, so a name selects the net of that name and no other ([`cut_points_on_no_net`] reads
+/// the names the same way). A name outside [`is_valid_net_name`] never gets here
+/// ([`validate_lift_inputs`] refuses it); the filter stays as the script's own injection gate.
 fn emit_cutpoints(signals: &[String]) -> String {
     let sel: Vec<String> = signals
         .iter()
         .filter(|s| is_valid_net_name(s))
-        .map(|s| format!("w:{s}"))
+        .map(|s| format!("w:{}", s.replace('[', "\\[").replace(']', "\\]")))
         .collect();
     if sel.is_empty() {
         String::new()
     } else {
         format!("cutpoint {}; ", sel.join(" "))
     }
+}
+
+/// The most net names a refused cut point is answered with.
+const CUT_POINT_CANDIDATES_LISTED: usize = 8;
+
+/// mununu#1217 — the cut points that name no net of the design the script cut in, each with the
+/// nets it may have meant. `hier_json` is the snapshot the script writes just before its
+/// `cutpoint` pass, so its `netnames` are the names that pass selects from; a module yosys does
+/// not select from (a black box, the stub of a missing module) is left out. Measured: `cutpoint`
+/// on a selection that matches nothing succeeds and cuts nothing.
+///
+/// The candidates of a name are the nets whose last path segment is the name's (a net inside an
+/// instance or a generate block is `g[0].u.mid`, not `mid`), and the net itself when the name is
+/// one with a bit-select behind it (a cut takes a whole net). Sorted; `Err` only for a snapshot
+/// that is no netlist, which [`read_lift_snapshot`] refused already.
+pub(crate) fn cut_points_on_no_net(
+    hier_json: &str,
+    cut_points: &[String],
+) -> Result<Vec<(String, Vec<String>)>, SnapshotDamage> {
+    if cut_points.is_empty() {
+        return Ok(Vec::new());
+    }
+    let modules = snapshot_modules(hier_json)?;
+    let mut nets = std::collections::BTreeSet::new();
+    for body in modules.values() {
+        let unselected = body
+            .get("attributes")
+            .and_then(|a| a.as_object())
+            .is_some_and(|a| {
+                ["blackbox", "whitebox", MISSING_MODULE_ATTR]
+                    .iter()
+                    .any(|k| a.contains_key(*k))
+            });
+        if unselected {
+            continue;
+        }
+        if let Some(names) = body.get("netnames").and_then(|n| n.as_object()) {
+            nets.extend(names.keys().map(String::as_str));
+        }
+    }
+    let leaf = |name: &str| -> String {
+        let whole = match name.rfind('[') {
+            Some(at) if name.ends_with(']') => &name[..at],
+            _ => name,
+        };
+        whole.rsplit('.').next().unwrap_or(whole).to_string()
+    };
+    Ok(cut_points
+        .iter()
+        .filter(|name| !nets.contains(name.as_str()))
+        .map(|name| {
+            let wanted = leaf(name);
+            let candidates = nets
+                .iter()
+                .filter(|net| is_valid_net_name(net) && leaf(net) == wanted)
+                .map(|net| net.to_string())
+                .collect();
+            (name.clone(), candidates)
+        })
+        .collect())
+}
+
+/// mununu#1217 — the refusal of a lift whose cut points name no net: the model would be the
+/// design with nothing cut there, under a report that lists the cut.
+fn refuse_cut_points_on_no_net(
+    hier_json: &str,
+    cut_points: &[String],
+    snapshot: &Path,
+) -> Result<(), AdapterError> {
+    let unmatched = cut_points_on_no_net(hier_json, cut_points)
+        .map_err(|damage| lift_snapshot_error(snapshot, "hierarchy", &damage.to_string()))?;
+    if unmatched.is_empty() {
+        return Ok(());
+    }
+    let each: Vec<String> = unmatched
+        .iter()
+        .map(|(name, candidates)| {
+            if candidates.is_empty() {
+                format!("`{name}` (no net of the design ends in that name)")
+            } else {
+                let shown: Vec<String> = candidates
+                    .iter()
+                    .take(CUT_POINT_CANDIDATES_LISTED)
+                    .map(|c| format!("`{c}`"))
+                    .collect();
+                let more = candidates.len().saturating_sub(shown.len());
+                let more = if more == 0 {
+                    String::new()
+                } else {
+                    format!(" and {more} more")
+                };
+                format!("`{name}` (nets of that name: {}{more})", shown.join(", "))
+            }
+        })
+        .collect();
+    Err(AdapterError {
+        kind: AdapterErrorKind::ParseError,
+        message: format!(
+            "adapter/yosys: {} cut point(s) name no net of the design, so nothing would be cut \
+             there: {}. A cut point is a whole net, named with its path under the top module \
+             (`--cutpoint` on the `sv` verbs that take it, `lift.cutpoints` on the API).",
+            unmatched.len(),
+            each.join("; ")
+        ),
+        location: None,
+    })
 }
 
 /// The `read_slang` command of a lift: every source in ONE read (slang elaborates the whole
@@ -8403,6 +8558,23 @@ endmodule
             .is_err(),
             "a hit is refused by default as a fresh lift is"
         );
+        // mununu#1217 — and so is a hit whose cut point names no net of the stored snapshot
+        // (an entry an earlier build stored): the same refusal as on a fresh lift.
+        let err = artifacts_from_cached(
+            hit(r#"{"modules": {"top": {"cells": {}, "netnames": {"a_net": {"bits": [2]}}}}}"#),
+            &YosysOptions {
+                cutpoint_signals: vec!["no_such_net".to_string()],
+                ..reported.clone()
+            },
+            MergeOptIn::Offered,
+        )
+        .err()
+        .expect("a hit with a cut point of no net is refused");
+        assert!(
+            err.message.contains("`no_such_net` (no net of the design"),
+            "{}",
+            err.message
+        );
     }
 
     /// mununu#1180 — which stub the scan names never follows the order of the cells: the same
@@ -9950,12 +10122,95 @@ endmodule
             emit_cutpoints(&["must_refresh".to_string(), "precharge_done".to_string()]),
             "cutpoint w:must_refresh w:precharge_done; "
         );
-        // Invalid names are dropped; a lone invalid name yields the empty (no-op) pass.
+        // The script's own gate: such a name is refused before any script is built
+        // (`x1217_a_cut_point_outside_the_net_grammar_is_refused`), and never interpolated.
         assert_eq!(emit_cutpoints(&["bad;name".to_string()]), "");
+        // mununu#1217 — a bracket is the name's own, not a glob's character class.
         assert_eq!(
-            emit_cutpoints(&["bad;name".to_string(), "ok_net".to_string()]),
-            "cutpoint w:ok_net; "
+            emit_cutpoints(&["g[0].t".to_string()]),
+            "cutpoint w:g\\[0\\].t; "
         );
+    }
+
+    /// mununu#1217 — a cut point outside the net grammar was skipped by the script and listed
+    /// as cut by every report. It is refused with the script's other names, before any tool is
+    /// located.
+    #[test]
+    fn x1217_a_cut_point_outside_the_net_grammar_is_refused() {
+        for bad in ["bad;name", "", "3net", "a b", "w*"] {
+            let yopts = YosysOptions {
+                cutpoint_signals: vec!["ok_net".to_string(), bad.to_string()],
+                ..Default::default()
+            };
+            let err = validate_lift_inputs(&yopts).expect_err("a refusal");
+            assert!(
+                err.message.contains(&format!("the cut point `{bad}`"))
+                    && err.message.contains("`--cutpoint`")
+                    && err.message.contains("`lift.cutpoints`"),
+                "{bad:?}: {}",
+                err.message
+            );
+        }
+        let good = YosysOptions {
+            cutpoint_signals: vec!["u_dp.sum".to_string(), "g[0].t".to_string()],
+            ..Default::default()
+        };
+        assert!(validate_lift_inputs(&good).is_ok());
+    }
+
+    /// mununu#1217 — the names a cut can go wrong on, against one snapshot: a net (cut), a name
+    /// of no net, a net inside an instance asked for by its last segment, a bit-select of a net,
+    /// and a net of a module yosys does not select from.
+    #[test]
+    fn x1217_every_cut_point_that_names_no_net_is_found_with_what_it_may_have_meant() {
+        let snapshot = r#"{"modules": {
+            "top": {"attributes": {"top": 1}, "cells": {}, "netnames": {
+                "w": {"hide_name": 0, "bits": [2, 3]},
+                "g[0].t": {"hide_name": 0, "bits": [4]},
+                "g[0].u.mid": {"hide_name": 0, "bits": [5]},
+                "g[1].u.mid": {"hide_name": 0, "bits": [6]},
+                "$auto$1": {"hide_name": 1, "bits": [7]}}},
+            "stub": {"attributes": {"blackbox": 1}, "cells": {}, "netnames": {
+                "inside": {"hide_name": 0, "bits": [2]}}}}}"#;
+        let ask = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+            cut_points_on_no_net(snapshot, &names).expect("a netlist")
+        };
+        assert!(ask(&[]).is_empty());
+        assert!(ask(&["w", "g[0].t", "g[1].u.mid"]).is_empty());
+        assert_eq!(ask(&["nosuch"]), vec![("nosuch".to_string(), vec![])]);
+        assert_eq!(
+            ask(&["w", "mid"]),
+            vec![(
+                "mid".to_string(),
+                vec!["g[0].u.mid".to_string(), "g[1].u.mid".to_string()]
+            )]
+        );
+        assert_eq!(
+            ask(&["w[1:0]"]),
+            vec![("w[1:0]".to_string(), vec!["w".to_string()])]
+        );
+        assert_eq!(ask(&["inside"]), vec![("inside".to_string(), vec![])]);
+
+        let err = refuse_cut_points_on_no_net(
+            snapshot,
+            &["w".to_string(), "mid".to_string(), "nosuch".to_string()],
+            Path::new("hier.json"),
+        )
+        .expect_err("a refusal");
+        assert!(
+            err.message.contains("2 cut point(s) name no net")
+                && err
+                    .message
+                    .contains("`mid` (nets of that name: `g[0].u.mid`, `g[1].u.mid`)")
+                && err
+                    .message
+                    .contains("`nosuch` (no net of the design ends in that name)")
+                && err.message.contains("`--cutpoint`"),
+            "{}",
+            err.message
+        );
+        assert!(refuse_cut_points_on_no_net(snapshot, &["w".to_string()], Path::new("h")).is_ok());
     }
 
     /// The missing-module stub's deletion sits between the hierarchy snapshot (which names the

@@ -601,6 +601,14 @@
             "null"
           ]
         },
+        "replaced_sources": {
+          "default": [],
+          "description": "mununu#1214 — the sources the lift read another text for (`lift.lift_overrides`), by name: the model is of the design with those texts in place. Also the items of the `lift-override` note.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "source_map": {
           "allOf": [
             {

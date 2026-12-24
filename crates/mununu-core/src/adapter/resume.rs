@@ -296,6 +296,9 @@ pub fn run_fingerprint(
         primary_source_path,
         frontend,
         per_module_btor,
+        // mununu#1214 — the names of the replaced sources: the replacements are fingerprinted
+        // with the request (`lift_overrides` below).
+        replaced_sources: _,
         // Where per-module BTOR2 files are written: an output location, not a verdict input.
         per_module_output_dir: _,
         cutpoint_signals,

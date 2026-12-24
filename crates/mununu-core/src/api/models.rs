@@ -1334,7 +1334,7 @@ pub struct Btor2VerifyLivenessResponse {
     /// On the `sv` routes: what the lift decided besides the model (mununu#1181, mununu#1189), as
     /// typed notes — `clock-domains-merged` and one note per clock with no driver the model can
     /// follow, when `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with
-    /// no body, whose outputs are free; `control-slice` for the cut points requested;
+    /// no body, whose outputs are free; `control-slice` for the nets cut; `lift-override` for the sources replaced;
     /// `parameter-override` for the parameters set; `flop-stub` for a flop primitive the lift
     /// supplied a model for; `lift-retry` when the lift ran its script twice. Each says what it
     /// means for this result. Empty — and omitted — when the lift made none of these decisions, and
@@ -1472,7 +1472,7 @@ pub struct Btor2VerifyRecoverabilityResponse {
     /// On the `sv` routes: what the lift decided besides the model (mununu#1181, mununu#1189), as
     /// typed notes — `clock-domains-merged` and one note per clock with no driver the model can
     /// follow, when `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with
-    /// no body, whose outputs are free; `control-slice` for the cut points requested;
+    /// no body, whose outputs are free; `control-slice` for the nets cut; `lift-override` for the sources replaced;
     /// `parameter-override` for the parameters set; `flop-stub` for a flop primitive the lift
     /// supplied a model for; `lift-retry` when the lift ran its script twice. Each says what it
     /// means for this result. Empty — and omitted — when the lift made none of these decisions, and
@@ -1555,7 +1555,7 @@ pub struct Btor2CheckFsmResponse {
     /// On the `sv` routes: what the lift decided besides the model (mununu#1181, mununu#1189), as
     /// typed notes — `clock-domains-merged` and one note per clock with no driver the model can
     /// follow, when `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with
-    /// no body, whose outputs are free; `control-slice` for the cut points requested;
+    /// no body, whose outputs are free; `control-slice` for the nets cut; `lift-override` for the sources replaced;
     /// `parameter-override` for the parameters set; `flop-stub` for a flop primitive the lift
     /// supplied a model for; `lift-retry` when the lift ran its script twice. Each says what it
     /// means for this result. Empty — and omitted — when the lift made none of these decisions, and
@@ -2103,7 +2103,7 @@ pub struct SvLintResponse {
     /// What the lift decided besides the model (mununu#1181, mununu#1189), as typed notes —
     /// `clock-domains-merged` and one note per clock with no driver the model can follow, when
     /// `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with no body, whose
-    /// outputs are free; `control-slice` for the cut points requested; `parameter-override` for the
+    /// outputs are free; `control-slice` for the nets cut; `lift-override` for the sources replaced; `parameter-override` for the
     /// parameters set; `flop-stub` for a flop primitive the lift supplied a model for; `lift-retry`
     /// when the lift ran its script twice. Each says what it means for this result. Empty — and
     /// omitted — when the lift made none of these decisions.
@@ -2224,7 +2224,7 @@ pub struct SvMutateResponse {
     /// What the lift decided besides the model (mununu#1181, mununu#1189), as typed notes —
     /// `clock-domains-merged` and one note per clock with no driver the model can follow, when
     /// `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with no body, whose
-    /// outputs are free; `control-slice` for the cut points requested; `parameter-override` for the
+    /// outputs are free; `control-slice` for the nets cut; `lift-override` for the sources replaced; `parameter-override` for the
     /// parameters set; `flop-stub` for a flop primitive the lift supplied a model for; `lift-retry`
     /// when the lift ran its script twice. Each says what it means for this result. Also the
     /// notes about the request itself: `gate-reset-ignored` when the request carried the
@@ -2351,7 +2351,7 @@ pub struct SvPlanResponse {
     /// What the lift decided besides the model (mununu#1181, mununu#1189), as typed notes —
     /// `clock-domains-merged` and one note per clock with no driver the model can follow, when
     /// `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with no body, whose
-    /// outputs are free; `control-slice` for the cut points requested; `parameter-override` for the
+    /// outputs are free; `control-slice` for the nets cut; `lift-override` for the sources replaced; `parameter-override` for the
     /// parameters set; `flop-stub` for a flop primitive the lift supplied a model for; `lift-retry`
     /// when the lift ran its script twice. Each says what it means for this result. Empty — and
     /// omitted — when the lift made none of these decisions.
@@ -3054,6 +3054,7 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
                 merged_clock_domains: report.diagnostics.merged_clock_domains.clone(),
                 config_values: report.diagnostics.applied_config_values.clone(),
                 cutpoints: report.diagnostics.cutpoint_signals.clone(),
+                replaced_sources: report.diagnostics.replaced_sources.clone(),
                 fault_model: report.diagnostics.fault_model.clone(),
                 source_map: {
                     let names = &report.diagnostics.trace_names;
@@ -3147,7 +3148,7 @@ pub struct SvVerifyRecoverabilityReport {
     /// What the lift decided besides the model (mununu#1181, mununu#1189), as typed notes —
     /// `clock-domains-merged` and one note per clock with no driver the model can follow, when
     /// `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with no body, whose
-    /// outputs are free; `control-slice` for the cut points requested; `parameter-override` for the
+    /// outputs are free; `control-slice` for the nets cut; `lift-override` for the sources replaced; `parameter-override` for the
     /// parameters set; `flop-stub` for a flop primitive the lift supplied a model for; `lift-retry`
     /// when the lift ran its script twice. Each says what it means for this result. Empty — and
     /// omitted — when the lift made none of these decisions.
@@ -3178,7 +3179,7 @@ pub struct SvVerifyLivenessReport {
     /// What the lift decided besides the model (mununu#1181, mununu#1189), as typed notes —
     /// `clock-domains-merged` and one note per clock with no driver the model can follow, when
     /// `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with no body, whose
-    /// outputs are free; `control-slice` for the cut points requested; `parameter-override` for the
+    /// outputs are free; `control-slice` for the nets cut; `lift-override` for the sources replaced; `parameter-override` for the
     /// parameters set; `flop-stub` for a flop primitive the lift supplied a model for; `lift-retry`
     /// when the lift ran its script twice. Each says what it means for this result. Empty — and
     /// omitted — when the lift made none of these decisions.
@@ -3201,7 +3202,7 @@ pub struct SvVerifyLivenessAllReport {
     /// What the lift decided besides the model (mununu#1181, mununu#1189), as typed notes —
     /// `clock-domains-merged` and one note per clock with no driver the model can follow, when
     /// `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with no body, whose
-    /// outputs are free; `control-slice` for the cut points requested; `parameter-override` for the
+    /// outputs are free; `control-slice` for the nets cut; `lift-override` for the sources replaced; `parameter-override` for the
     /// parameters set; `flop-stub` for a flop primitive the lift supplied a model for; `lift-retry`
     /// when the lift ran its script twice. Each says what it means for this result. Empty — and
     /// omitted — when the lift made none of these decisions.
@@ -3355,6 +3356,11 @@ pub struct ModelDiagnosticsView {
     /// verdicts were reached under.
     #[serde(default)]
     pub cutpoints: Vec<String>,
+    /// mununu#1214 — the sources the lift read another text for (`lift.lift_overrides`), by
+    /// name: the model is of the design with those texts in place. Also the items of the
+    /// `lift-override` note.
+    #[serde(default)]
+    pub replaced_sources: Vec<String>,
     /// The fault-injection posture this run was under (`faults` / `fault_model`), as one label;
     /// `null` without one. A verdict under a posture is a claim about the design WITH an
     /// adversary at the listed sites, so the scope ships with it.
@@ -3864,7 +3870,7 @@ pub struct Btor2CegarResponse {
     /// On the `sv` routes: what the lift decided besides the model (mununu#1181, mununu#1189), as
     /// typed notes — `clock-domains-merged` and one note per clock with no driver the model can
     /// follow, when `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with
-    /// no body, whose outputs are free; `control-slice` for the cut points requested;
+    /// no body, whose outputs are free; `control-slice` for the nets cut; `lift-override` for the sources replaced;
     /// `parameter-override` for the parameters set; `flop-stub` for a flop primitive the lift
     /// supplied a model for; `lift-retry` when the lift ran its script twice. Each says what it
     /// means for this result. Empty — and omitted — when the lift made none of these decisions, and

@@ -1129,6 +1129,10 @@ mununu sv verify-auto prim_esc_sender.sv --top prim_esc_sender \
   --lift-override prim_assert_standard_macros.svh=/dev/null
 ```
 
+Every report of a run with an override says so: the `lift-override` note lists the replaced
+sources (in `notes` on `sv verify-auto`, in `lift_notes` on the other verbs), and
+`sv verify-auto` has them in `diagnostics.replaced_sources`.
+
 Blank every header the real macro set stages that the shim does not include (the `/dev/null`
 line): staged, it re-defines the `ASSERT` macros the shim compiles out and the lift fails as
 before. Prefer the real-macro lift when it succeeds — assertion-side logic (OpenTitan's
@@ -1415,8 +1419,9 @@ verb that lifts has them in `lift_notes`, after the clock notes of the section a
 | note kind | level | when | `items` |
 |---|---|---|---|
 | `lift-retry` | `info` | the lift ran its yosys script a second time (the BTOR backend's "topological loop", under [The server host needs the SV toolchain](#1-the-server-host-needs-the-sv-toolchain)) | none; the reason is in the summary |
+| `lift-override` | `scope-caveat` | the request replaced sources for the lift (`--lift-override`, API `lift.lift_overrides`) | the names of the replaced sources |
 | `parameter-override` | `scope-caveat` | the request set module parameters (`--param`, API `lift.params`) | one `NAME=VALUE` each |
-| `control-slice` | `soundness-caveat` (a `scope-caveat` before 0.5.12, mununu#1219) | the request asked for cut points (`--cutpoint`, API `lift.cutpoints`) | the nets asked for |
+| `control-slice` | `soundness-caveat` (a `scope-caveat` before 0.5.12, mununu#1219) | the request cut nets (`--cutpoint`, API `lift.cutpoints`) | the nets cut |
 | `flop-stub` | `info` | a flop primitive the sources do not define was lifted with a behavioural model (`sv verify-auto`'s lift, which the plan and `sv mutate` share) | the primitives |
 | `blackbox-cut` | `soundness-caveat` | the sources hold no body for a module the design instantiates | the modules |
 
@@ -1459,11 +1464,18 @@ The `parameter-override`, `lift-retry` and `flop-stub` notes are the same text o
 a net the lift cut is unclocked in the netlist the lint walks, so a crossing through a cut point
 or through a module with no body is not seen.
 
-The `control-slice` note lists the nets the request *asked* to cut. The lift does not report
-which names it applied: a name outside the net grammar is skipped without a message, on every
-verb, `sv verify-auto` included (mununu#1217, open).
+The `control-slice` note lists the nets the lift cut, which are the ones the request named: a
+cut point that names no net of the design is refused, on every verb, before any result
+(mununu#1217). That is a name outside the net grammar, a name no net has, and a bit-select of a
+net (a cut takes a whole net). The refusal lists the nets whose last path segment is the name:
+a net inside an instance or a generate block is named with its path under the top module
+(`g[0].u.mid`, not `mid`). A bracket in a name is the name's own; before, `g[0].t` also cut a
+net named `g0.t`.
 
-Still not in any report: the sources a `--lift-override` replaced (mununu#1214).
+The `lift-override` note lists the sources the lift read another text for (mununu#1214). The
+model is of the design with those texts in place, and the report cannot tell a replaced
+assertion-macro file from replaced RTL, so the note makes no claim that the design is the same.
+`sv verify-auto` also carries the names in `diagnostics.replaced_sources`.
 
 The operations that load the design as a model say the same decisions in lines, one per
 decision, each starting with the note's kind (`blackbox-cut: …`, `x-read-as-free: …`,
