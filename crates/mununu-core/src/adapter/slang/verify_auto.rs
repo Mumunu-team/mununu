@@ -2473,15 +2473,23 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
     // A register behind a reset the run did not declare has no value alias (mununu#1346), and
     // is still that register: the name the register-facing verbs list it under.
     let listed = crate::adapter::btor2::parser::canonical_register_names(&file);
-    // The registers by the names the design gives them (an unnamed state by its node id).
+    // mununu#1320 — a cell the lift gave no name (a latch's storage) by the signals that read
+    // it, never by its node id: the remedy below is one on the RTL.
+    let unnamed = crate::adapter::btor2::reset_init::storage_read_by(
+        &file,
+        free.iter()
+            .copied()
+            .filter(|n| !symbols.contains_key(n) && !listed.contains_key(n)),
+    );
+    // The registers by the names the design gives them.
     let named = |nids: &mut dyn Iterator<Item = crate::adapter::btor2::ast::Nid>| -> Vec<String> {
         let mut names: Vec<String> = nids
-            .map(|n| {
+            .filter_map(|n| {
                 symbols
                     .get(&n)
                     .or_else(|| listed.get(&n))
+                    .or_else(|| unnamed.get(&n))
                     .cloned()
-                    .unwrap_or_else(|| format!("n{n}"))
             })
             .collect();
         names.sort();
@@ -15689,6 +15697,59 @@ mod tests {
             assert!(
                 !text.contains("sidecar") && !text.contains("--"),
                 "no flag or sidecar sets a start value on this verb: {text}"
+            );
+        }
+    }
+
+    /// mununu#1320 — a storage cell the lift gave no name (a latch: yosys names the net its mux
+    /// drives, not the state) is named in the start-value notes by the signals that read it,
+    /// on both paths that list such cells (`sv verify-auto`'s notes and the other verbs'
+    /// `free_start_registers`). It was `n6`, a BTOR2 node id, under a remedy that says to reset
+    /// "the register". One model with each way a cell gets its name: its own symbol (`cnt`),
+    /// an output over its mux (`q`), a named net over its mux (`l`), and nothing.
+    #[test]
+    fn x1320_an_unnamed_storage_cell_is_named_by_what_reads_it_never_by_a_node_id() {
+        const LATCHES: &str = "1 sort bitvec 1\n2 input 1 d\n3 input 1 en\n\
+             4 state 1 cnt\n5 next 1 4 2\n\
+             6 state 1\n12 ite 1 3 2 6\n13 output 12 q\n14 next 1 6 12\n\
+             19 state 1\n20 ite 1 3 2 19\n21 uext 1 20 0 l\n22 next 1 19 20\n\
+             30 state 1\n31 not 1 30\n32 next 1 30 31\n";
+        let want = [
+            "cnt",
+            "unnamed storage read by l",
+            "unnamed storage read by q",
+            "unnamed storage that no named signal reads",
+        ];
+        let is_a_node_id = |name: &String| {
+            name.strip_prefix('n')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let mut report = start_value_report(&[("ag", "nu X. ((q == 1) && [] X)", true)], &[]);
+        note_free_start_values(&mut report, LATCHES);
+        let items_of = |kind: &str| -> Vec<String> {
+            report
+                .notes
+                .iter()
+                .find(|n| n.kind == kind)
+                .unwrap_or_else(|| panic!("no `{kind}` note"))
+                .items
+                .clone()
+        };
+        assert_eq!(items_of("free-start-values"), want);
+        assert_eq!(
+            items_of("violated-from-free-start"),
+            ["unnamed storage read by q"]
+        );
+        let other_verbs = crate::adapter::btor2::reset_init::free_start_registers(LATCHES);
+        assert_eq!(other_verbs, want);
+        for note in &report.notes {
+            assert!(
+                !note.items.iter().any(is_a_node_id)
+                    && !note
+                        .detail
+                        .split([' ', ',', ':'])
+                        .any(|w| is_a_node_id(&w.to_string())),
+                "{note:#?}"
             );
         }
     }

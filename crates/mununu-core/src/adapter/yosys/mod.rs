@@ -2832,16 +2832,29 @@ fn clock_json_path(btor_out: &Path) -> PathBuf {
     btor_out.with_file_name("clocks.json")
 }
 
-/// Bit id → a net name for one module of a yosys `write_json` netlist, public names preferred
-/// over `hide_name` ones; a bit of a multi-bit net is `name[i]`.
+/// Bit id → a net name for one module of a yosys `write_json` netlist; a bit of a multi-bit net
+/// is `name[i]`.
+///
+/// mununu#1231 — a bit with several names (after `flatten`, a top-level clock port and the
+/// clock port of each instance it feeds) is named as the user wrote it at the top: a public
+/// name before a `hide_name` one, then a port of the module, then a name with no instance
+/// path, then the shorter, then the first in name order. Before, between two public names the
+/// first one read stayed, and a clock `zclk` came out as `a_first.ck` in the multi-clock
+/// refusal, the `clock-domains-merged` note and `sv cdc-lint`. A total order, so the choice
+/// does not depend on the order the snapshot lists the names in.
 pub(crate) fn net_names(body: &serde_json::Value) -> HashMap<i64, String> {
-    let mut names: HashMap<i64, (bool, String)> = HashMap::new();
+    let ports = body.get("ports").and_then(|p| p.as_object());
+    // Hidden, not a port, under an instance, length: smaller is better.
+    type Rank = (bool, bool, bool, usize);
+    let mut names: HashMap<i64, (Rank, String)> = HashMap::new();
     if let Some(nets) = body.get("netnames").and_then(|n| n.as_object()) {
         for (name, net) in nets {
             let hidden = net.get("hide_name").and_then(|h| h.as_i64()) == Some(1);
             let Some(bits) = net.get("bits").and_then(|b| b.as_array()) else {
                 continue;
             };
+            let not_a_port = !ports.is_some_and(|p| p.contains_key(name));
+            let under_an_instance = name.contains('.');
             for (i, bit) in bits.iter().enumerate() {
                 let Some(id) = bit.as_i64() else { continue };
                 let label = if bits.len() == 1 {
@@ -2849,12 +2862,13 @@ pub(crate) fn net_names(body: &serde_json::Value) -> HashMap<i64, String> {
                 } else {
                     format!("{name}[{i}]")
                 };
+                let rank = (hidden, not_a_port, under_an_instance, label.len());
                 let better = match names.get(&id) {
                     None => true,
-                    Some((was_hidden, _)) => *was_hidden && !hidden,
+                    Some((was, old)) => (rank, &label) < (*was, old),
                 };
                 if better {
-                    names.insert(id, (hidden, label));
+                    names.insert(id, (rank, label));
                 }
             }
         }
@@ -4036,7 +4050,7 @@ fn translate_sv_per_module_impl(
                     yopts.cutpoint_signals.len(),
                     yopts.cutpoint_signals.join(", ")
                 ),
-                Some("the flattened lift of the same design takes them"),
+                Some(usage.flattened_instead()),
             ),
             location: None,
         });
@@ -4081,6 +4095,7 @@ fn translate_sv_per_module_impl(
         &yosys,
         &discovery_script,
         PER_MODULE_YOSYS_TIMEOUT,
+        usage,
         plugin.as_deref(),
         &hier_json_path.with_file_name("yosys-discovery.log"),
         tmp.path(),
@@ -4214,6 +4229,7 @@ fn translate_sv_per_module_impl(
             &yosys,
             &script,
             PER_MODULE_YOSYS_TIMEOUT,
+            usage,
             plugin.as_deref(),
             &tmp.path().join(staged_instance_file(index, "yosys.log")),
             tmp.path(),
@@ -4350,13 +4366,31 @@ fn translate_sv_per_module_impl(
 /// How the per-module lift's models are used by the entry that asked for them. It decides what
 /// the clock scan of one module refuses ([`refuse_module_clocks`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PerModuleUse {
+pub(crate) enum PerModuleUse {
     /// [`translate_sv_per_module`]: each model is returned as a design of its own.
     Standalone,
     /// [`translate_sv_per_module_with_connectivity`]: the models are composed along the top's
     /// connectivity, and the clocks of the design they are composed into are scanned once,
     /// before any module is lifted ([`scan_composed_design_clocks`]).
     Composed,
+}
+
+impl PerModuleUse {
+    /// mununu#1251 — what a message of the per-module lift says to do instead, in the names of
+    /// the surface that asked for the lift: the CLI verb `sv emit-btor2-per-module`
+    /// ([`Self::Standalone`]) has no option that changes the lift, so it names the verbs that
+    /// lift flattened; a `verify` project source with `multi_module = true` ([`Self::Composed`])
+    /// has the option itself. Neither names the other's, or anything that is not on a surface.
+    pub(crate) fn flattened_instead(self) -> &'static str {
+        match self {
+            PerModuleUse::Standalone => {
+                "`sv verify-auto` and `sv lint` lift the same design flattened, as one module"
+            }
+            PerModuleUse::Composed => {
+                "`multi_module = false` on the source lifts the design flattened, as one module"
+            }
+        }
+    }
 }
 
 /// The two snapshots of [`scan_composed_design_clocks`], relative to the staging directory. The
@@ -4394,6 +4428,8 @@ fn scan_composed_design_clocks(
         yosys,
         &script,
         PER_MODULE_YOSYS_TIMEOUT,
+        // Only the composed use scans the design's clocks and lifts the top shell.
+        PerModuleUse::Composed,
         plugin,
         &staging.join("design-scan.yosys.log"),
         staging,
@@ -4793,6 +4829,8 @@ fn lift_top_shell(
         yosys,
         &script,
         PER_MODULE_YOSYS_TIMEOUT,
+        // Only the composed use scans the design's clocks and lifts the top shell.
+        PerModuleUse::Composed,
         plugin,
         &staging.join(staged_shell_file("yosys.log")),
         staging,
@@ -4968,6 +5006,7 @@ fn run_yosys(
     yosys: &Path,
     script: &str,
     timeout: Duration,
+    usage: PerModuleUse,
     plugin: Option<&str>,
     log: &Path,
     cwd: &Path,
@@ -4986,7 +5025,7 @@ fn run_yosys(
             location: None,
         }
     })?;
-    yosys_run_outcome_to_result(outcome, script, timeout, &yosys_log_errors(log))
+    yosys_run_outcome_to_result(outcome, script, timeout, usage, &yosys_log_errors(log))
 }
 
 /// Map a [`crate::adapter::run_with_timeout`] outcome to a result: `None`
@@ -5019,20 +5058,24 @@ fn yosys_run_outcome_to_result(
     outcome: Option<(std::process::ExitStatus, String, String)>,
     script: &str,
     timeout: Duration,
+    usage: PerModuleUse,
     log_errors: &str,
 ) -> Result<(), AdapterError> {
-    // Timed out — killed. Per-module emission targets small fixtures; a large
-    // design can thrash past the cap. Surface an actionable error, not a hang.
+    // Timed out — killed. The per-module lift is built for small designs; a large one can run
+    // past the limit. mununu#1251 — the limit is a constant, and the message says so; what
+    // to do instead is in the names of the surface that asked ([`PerModuleUse::flattened_instead`]).
     let Some((status, stdout, stderr)) = outcome else {
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
-            message: format!(
-                "adapter/yosys: a per-module yosys invocation exceeded {}s and was killed. \
-                 Per-module BTOR2 emission runs one full yosys elaboration PER submodule and is \
-                 built for SMALL multi-module fixtures; a large design can exhaust time or memory. \
-                 For a large design use the whole-design path (`mununu sv verify-auto`, or a single \
-                 `write_btor`) instead of `sv emit-btor2-per-module`.",
-                timeout.as_secs()
+            message: crate::adapter::owner::mununu_limitation(
+                &format!(
+                    "adapter/yosys: one yosys run of the per-module lift took longer than {} s \
+                     and was stopped. The limit is fixed: no flag, source option or variable \
+                     moves it. The per-module lift runs yosys once per module instance and is \
+                     built for small multi-module designs",
+                    timeout.as_secs()
+                ),
+                Some(usage.flattened_instead()),
             ),
             location: None,
         });
@@ -9022,28 +9065,123 @@ endmodule
         assert_eq!(strip_port_net_types(src), src);
     }
 
+    /// mununu#1231 — the name of a net with several: the top-level port the user wrote, not
+    /// the alias that sorts first. One row per shape of the choice; the last is the bit of a
+    /// bus, whose port name wins over a shorter internal alias.
     #[test]
-    fn per_module_yosys_timeout_is_an_actionable_error() {
-        // A timed-out (killed) per-module yosys call must surface an ACTIONABLE
-        // scope error — naming the cap, the small-fixture scope, and the
-        // whole-design alternative — not hang and not a bare "failure".
-        let err = yosys_run_outcome_to_result(None, "write_btor …", Duration::from_secs(60), "")
-            .expect_err("a timeout must be an error");
-        assert_eq!(err.kind, AdapterErrorKind::ParseError);
+    fn x1231_a_net_with_several_names_is_named_by_the_top_level_port() {
+        let module = |ports: &str, nets: &str| -> serde_json::Value {
+            serde_json::from_str(&format!(
+                r#"{{"ports": {{{ports}}}, "cells": {{}}, "netnames": {{{nets}}}}}"#
+            ))
+            .expect("a module")
+        };
+        let net = |name: &str, hide: u8, bits: &str| {
+            format!(r#""{name}": {{"hide_name": {hide}, "bits": [{bits}]}}"#)
+        };
+        for (what, ports, nets, bit, want) in [
+            (
+                "a port beside an instance's port that sorts first (the issue's design)",
+                r#""zclk": {"direction": "input", "bits": [2]}"#,
+                [net("a_first.ck", 0, "2"), net("zclk", 0, "2")].join(", "),
+                2,
+                "zclk",
+            ),
+            (
+                "no port: a name with no instance path before one with",
+                "",
+                [net("a.ck", 0, "3"), net("gated", 0, "3")].join(", "),
+                3,
+                "gated",
+            ),
+            (
+                "two names under instances: the shorter, then name order",
+                "",
+                [
+                    net("u_b.clk", 0, "4"),
+                    net("u_a.clk", 0, "4"),
+                    net("u_long.clk_i", 0, "4"),
+                ]
+                .join(", "),
+                4,
+                "u_a.clk",
+            ),
+            (
+                "a public name before a hidden one, whatever their shape",
+                "",
+                [net("$auto$1", 1, "5"), net("u_a.q", 0, "5")].join(", "),
+                5,
+                "u_a.q",
+            ),
+            (
+                "a bit of a port bus before a shorter internal alias",
+                r#""clocks": {"direction": "input", "bits": [6, 7]}"#,
+                [net("c1", 0, "7"), net("clocks", 0, "6, 7")].join(", "),
+                7,
+                "clocks[1]",
+            ),
+        ] {
+            let names = net_names(&module(ports, &nets));
+            assert_eq!(names.get(&bit).map(String::as_str), Some(want), "{what}");
+        }
+    }
+
+    /// mununu#1251 — the per-module lift's "do this instead", by the surface that asked: each
+    /// names something that surface has, and nothing of the other's. Asked of the function the
+    /// messages are built from, and of the messages that carry it, never of their prose.
+    #[test]
+    fn x1251_a_per_module_lift_message_names_a_fix_of_the_surface_that_asked() {
+        // What only one surface has, and what no surface has.
+        let only = |usage: PerModuleUse| match usage {
+            PerModuleUse::Standalone => "`sv verify-auto`",
+            PerModuleUse::Composed => "`multi_module = false`",
+        };
+        let on_no_surface = ["translate_sv", "write_btor", "emit-btor2-per-module"];
+        let uses = [PerModuleUse::Standalone, PerModuleUse::Composed];
+        for usage in uses {
+            let other = uses.into_iter().find(|u| *u != usage).expect("two uses");
+            let timeout =
+                yosys_run_outcome_to_result(None, "a script", Duration::from_secs(60), usage, "")
+                    .expect_err("a run that was stopped is an error")
+                    .message;
+            let cut = translate_sv_per_module_impl(
+                "module top; endmodule",
+                &AdapterOptions::default(),
+                &YosysOptions {
+                    cutpoint_signals: vec!["a_net".to_string()],
+                    ..Default::default()
+                },
+                usage,
+            )
+            .err()
+            .expect("the per-module lift takes no cut point")
+            .message;
+            for (what, message) in [
+                ("instead", usage.flattened_instead().to_string()),
+                ("the time limit", timeout.clone()),
+                ("a cut point", cut),
+            ] {
+                assert!(
+                    message.contains(only(usage)) && !message.contains(only(other)),
+                    "{usage:?} × {what}: {message}"
+                );
+                for name in on_no_surface {
+                    assert!(!message.contains(name), "{usage:?} × {what}: {message}");
+                }
+            }
+            // The limit is a constant: the message gives it and says nothing moves it.
+            assert!(
+                timeout.contains("60 s") && timeout.contains("The limit is fixed"),
+                "{timeout}"
+            );
+        }
+        // The composition has one surface, and its message for a top with nothing to compose
+        // carries that surface's fix.
+        let nothing = super::multi_module::nothing_to_compose();
         assert!(
-            err.message.contains("exceeded 60s"),
-            "names the cap: {}",
-            err.message
-        );
-        assert!(
-            err.message.contains("multi-module fixtures"),
-            "names the scope: {}",
-            err.message
-        );
-        assert!(
-            err.message.contains("verify-auto"),
-            "points at the whole-design path: {}",
-            err.message
+            nothing.contains(PerModuleUse::Composed.flattened_instead())
+                && !on_no_surface.iter().any(|name| nothing.contains(name)),
+            "{nothing}"
         );
     }
 
@@ -12422,6 +12560,7 @@ endmodule
             &yosys,
             &script,
             std::time::Duration::from_secs(300),
+            PerModuleUse::Composed,
             slang_plugin_arg().as_deref(),
             &tmp.path().join(staged_shell_file("yosys.log")),
             tmp.path(),
@@ -12546,6 +12685,7 @@ endmodule
                 &yosys,
                 &script,
                 Duration::from_secs(120),
+                PerModuleUse::Standalone,
                 plugin.as_deref(),
                 &dir.path().join("yosys.log"),
                 dir.path(),
