@@ -628,6 +628,10 @@ pub struct ModelDiagnostics {
     /// an over-approximation that shapes every verdict in the report, and it was reachable
     /// only as `control-slice` note prose.
     pub cutpoint_signals: Vec<String>,
+    /// mununu#1214 — the sources the lift read another text for (`--lift-override`,
+    /// `lift.lift_overrides`), by name: the model every row is computed on is of the design
+    /// with those texts in place. Also the `lift-override` note's items.
+    pub replaced_sources: Vec<String>,
     /// The fault-injection posture this run was under (`--fault` / `--fault-model`), as one
     /// label; `None` when none. The sites are in [`Self::fault_sites`].
     pub fault_model: Option<String>,
@@ -5739,6 +5743,9 @@ pub(crate) struct PreLift {
     pub dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
     /// mununu#1338 — the lift's memory range tally (`SvLiftResult::memory_range`).
     pub memory_range: Option<crate::adapter::btor2::memory_range::MemoryRangeGuards>,
+    /// mununu#1214 — the sources this lift read another text for
+    /// (`ModelDiagnostics::replaced_sources`).
+    pub replaced_sources: Vec<String>,
 }
 
 /// Run the SV → BTOR2 lift (yosys) with the `auto_stub_flops` re-lift. Pure function of
@@ -5907,6 +5914,7 @@ pub(crate) fn lift_sv(
         backend_retry: lift.backend_retry,
         dead_free_cells: lift.dead_free_cells,
         memory_range: lift.memory_range,
+        replaced_sources: yosys_opts.replaced_sources.clone(),
         trace_names: crate::trace::TraceNames {
             aliases: crate::adapter::yosys::trace_aliases(&lift.flat_netlist_json),
             clocks: lift.clock_domains.iter().map(|d| d.net.clone()).collect(),
@@ -5971,6 +5979,8 @@ pub fn apply_lift_overrides(
                  source for the lift; it does not add one)"
             )));
         }
+        // mununu#1214 — every name that gets here replaced a source: the reports list it.
+        yopts.replaced_sources.push(name.clone());
     }
     Ok((primary, yopts))
 }
@@ -6358,7 +6368,9 @@ pub(crate) fn prepare_model(
         trace_names,
         dead_free_cells,
         memory_range,
+        replaced_sources,
     } = lift_sv(sources, yosys_opts, opts)?;
+    report.diagnostics.replaced_sources = replaced_sources;
     // mununu#1315, mununu#1338 — the lift ran its model passes (`yosys::lift_model_passes`,
     // every `sv` verb's lift does, mununu#1328); their tallies reach the report.
     report.diagnostics.dead_free_cells = dead_free_cells;
@@ -18967,6 +18979,7 @@ module uart_tx(); endmodule"#;
             diagnostics: ModelDiagnostics {
                 blackboxed_modules: vec!["vendor_ram".into()],
                 auto_provided_stubs: vec!["prim_flop".into()],
+                replaced_sources: vec!["prim_assert.sv".into()],
                 lift_retry: Some("the backend refused the first script".into()),
                 x_constants: Some(crate::adapter::lift_decisions::XConstants {
                     count: 1,
@@ -19011,11 +19024,12 @@ module uart_tx(); endmodule"#;
                 .map(|n| n.items.clone())
                 .collect()
         };
-        let want: [Vec<String>; 8] = [
+        let want: [Vec<String>; 9] = [
             Vec::new(),
             vec!["u_dec.o".to_string()],
             Vec::new(),
             vec!["mem".to_string()],
+            vec!["prim_assert.sv".to_string()],
             vec!["WIDTH=8".to_string()],
             vec!["busy".to_string()],
             vec!["prim_flop".to_string()],
@@ -20393,10 +20407,27 @@ module uart_tx(); endmodule"#;
             y.additional_sources,
             ov(&[("prim_assert.sv", "SHIM"), ("pkg.sv", "PKG")])
         );
+        // mununu#1214 — the options the lift runs with name what was replaced: every verb's
+        // notes are built from them (`LiftDecisions::of_lift`), and `sv verify-auto` carries
+        // them to its diagnostics (`lift_sv`).
+        assert_eq!(y.replaced_sources, vec!["prim_assert.sv".to_string()]);
+        let lines = crate::adapter::lift_decisions::cdc_lint_lift_lines(
+            &crate::adapter::lift_decisions::LiftDecisions {
+                replaced_sources: &y.replaced_sources,
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(lines.as_slice(), [line] if line.contains("prim_assert.sv")),
+            "{lines:?}"
+        );
+        let (_, untouched) = apply_lift_overrides("top.sv", "TOP", &yopts, &[]).unwrap();
+        assert!(untouched.replaced_sources.is_empty());
         // The primary itself.
-        let (primary, _) =
+        let (primary, y) =
             apply_lift_overrides("top.sv", "TOP", &yopts, &ov(&[("top.sv", "TOP2")])).unwrap();
         assert_eq!(primary, "TOP2");
+        assert_eq!(y.replaced_sources, vec!["top.sv".to_string()]);
         // A typo must not silently lift the real file; neither may a duplicate.
         let e = apply_lift_overrides("top.sv", "TOP", &yopts, &ov(&[("prim_asert.sv", "X")]))
             .unwrap_err();

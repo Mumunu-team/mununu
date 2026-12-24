@@ -346,6 +346,7 @@ mod tests {
                 ],
                 applied_config_values: vec!["cfg=7".into()],
                 cutpoint_signals: vec!["fits".into()],
+                replaced_sources: vec!["prim_assert.sv".into()],
                 fault_model: Some("fault: a (≤1, warm-up 10)".into()),
                 written_formulas: vec![(
                     "ann_guarantee_0".into(),

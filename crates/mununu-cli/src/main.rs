@@ -2599,11 +2599,13 @@ struct SvLiftArgs {
     params: Vec<String>,
     /// Replace a source for the LIFT only, `NAME=PATH` (repeatable): an assertion-macro shim or a
     /// synthesis variant. `sv verify-auto` still extracts its SVA from the original sources. A
-    /// name that matches no source is an error. API: `lift.lift_overrides`.
+    /// name that matches no source is an error; the report lists the replaced sources in a
+    /// `lift-override` note. API: `lift.lift_overrides`.
     #[arg(long = "lift-override", value_name = "NAME=PATH")]
     lift_override: Vec<String>,
     /// Control-slice cut point (repeatable): the named net becomes a free input, an
-    /// over-approximation that drops its fan-in cone. API: `lift.cutpoints`.
+    /// over-approximation that drops its fan-in cone. Name the whole net with its path under
+    /// the top module (`g[0].u.mid`); a name no net has is an error. API: `lift.cutpoints`.
     #[arg(long = "cutpoint", value_name = "SIGNAL")]
     cutpoint: Vec<String>,
 }

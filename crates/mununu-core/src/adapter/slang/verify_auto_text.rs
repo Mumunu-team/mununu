@@ -848,6 +848,14 @@ pub(super) fn build_notes(
         });
     }
 
+    // mununu#1214 — the sources the lift read another text for (ScopeCaveat). The note is the
+    // one every other `sv` verb puts in its `lift_notes`.
+    if !d.replaced_sources.is_empty() {
+        notes.push(crate::adapter::lift_decisions::lift_override_note(
+            &d.replaced_sources,
+        ));
+    }
+
     // Parameter overrides (ScopeCaveat) — present only when the user passed `--param` /
     // `params`. The note is the one every other `sv` verb puts in its `lift_notes`
     // (mununu#1189).

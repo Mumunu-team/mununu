@@ -33,6 +33,8 @@ use crate::adapter::yosys::{SvLiftResult, YosysOptions};
 
 /// The note kind of a lift whose yosys script ran twice.
 pub(crate) const LIFT_RETRY: &str = "lift-retry";
+/// The note kind of the sources the lift read another text for (mununu#1214).
+pub(crate) const LIFT_OVERRIDE: &str = "lift-override";
 /// The note kind of a parameter set before elaboration.
 pub(crate) const PARAMETER_OVERRIDE: &str = "parameter-override";
 /// The note kind of a net the request cut to a free value.
@@ -62,11 +64,12 @@ pub(crate) const FREE_START_NAMES_LISTED: usize = 32;
 
 /// The kinds of the lift's decisions, in the order a report lists them.
 #[cfg(test)]
-pub(crate) const LIFT_DECISION_KINDS: [&str; 8] = [
+pub(crate) const LIFT_DECISION_KINDS: [&str; 9] = [
     LIFT_RETRY,
     X_READ_AS_FREE,
     dead_free_cells::X_NOT_OBSERVABLE,
     memory_range::MEMORY_PAST_THE_END,
+    LIFT_OVERRIDE,
     PARAMETER_OVERRIDE,
     CONTROL_SLICE,
     FLOP_STUB,
@@ -380,9 +383,13 @@ pub(crate) struct LiftDecisions<'a> {
     pub clock_notes: Vec<VerificationNote>,
     /// Modules instantiated with no body: their outputs are free.
     pub cut_modules: &'a [String],
-    /// Nets the request asked the lift to cut to a free value (`--cutpoint`, `lift.cutpoints`).
-    /// The lift does not say which names matched a net, so the notes speak of the request.
+    /// Nets the lift cut to a free value (`--cutpoint`, `lift.cutpoints`). Every one is a net
+    /// of the design and was cut: the lift refuses a name that is none (mununu#1217).
     pub cut_points: &'a [String],
+    /// mununu#1214 — the sources the lift read another text for (`--lift-override`,
+    /// `lift.lift_overrides`), by name. Every one replaced a source: a name that matches none
+    /// is a lift error.
+    pub replaced_sources: &'a [String],
     /// Parameters the request set before elaboration, `(NAME | MODULE.NAME, VALUE)`.
     pub params: &'a [(String, String)],
     /// Why the yosys script ran a second time, when it did.
@@ -408,6 +415,7 @@ impl<'a> LiftDecisions<'a> {
             clock_notes: lift_clock_notes(&lifted.clock_domains),
             cut_modules: &lifted.blackboxed_modules,
             cut_points: &yopts.cutpoint_signals,
+            replaced_sources: &yopts.replaced_sources,
             params: &yopts.params,
             retry: lifted.backend_retry.as_deref(),
             // This lift supplies no stub: a primitive with no definition is a lift error here.
@@ -427,6 +435,9 @@ impl<'a> LiftDecisions<'a> {
             clock_notes: clock_notes_of_report(report),
             cut_modules: &report.diagnostics.blackboxed_modules,
             cut_points: &yopts.cutpoint_signals,
+            // The report's own: `sv verify-auto` applies the overrides inside its lift, so the
+            // options a caller holds are the ones from before them.
+            replaced_sources: &report.diagnostics.replaced_sources,
             params: &yopts.params,
             retry: report.diagnostics.lift_retry.as_deref(),
             stubs: &report.diagnostics.auto_provided_stubs,
@@ -701,6 +712,33 @@ pub(crate) fn parameter_override_note(params: &[(String, String)]) -> Verificati
     }
 }
 
+/// mununu#1214 — the `lift-override` note (ScopeCaveat): the lift read another text for these
+/// sources, so the model is of the design with those texts in place. One wording for every
+/// verb, `sv verify-auto` included. Nothing holds a replacement to the use it is meant for (a
+/// synthesis shim for an assertion-macro file), so the note makes no claim that the design is
+/// the same.
+pub(crate) fn lift_override_note(replaced: &[String]) -> VerificationNote {
+    VerificationNote {
+        kind: LIFT_OVERRIDE.into(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "{} source(s) replaced for the lift — every result here is for the design with \
+             the replacement texts in place.",
+            replaced.len()
+        ),
+        detail: "The request gave another text for each listed source, and the lift read that \
+                 text and not the source's own, so the model is of the design as the \
+                 replacements describe it. Properties written in the sources (embedded \
+                 assertions) are still read from the sources' own text. A replacement that \
+                 changes only what the lift cannot read (an assertion-macro file) leaves the \
+                 design the same; one that changes RTL does not, and this report cannot tell \
+                 the two apart."
+            .into(),
+        items: replaced.to_vec(),
+        property: None,
+    }
+}
+
 /// The `flop-stub` note (Info): a flop primitive the sources do not define was lifted with a
 /// behavioural model of the same primitive, so the register it holds is in the model. One wording
 /// for every verb, `sv verify-auto` included.
@@ -806,6 +844,9 @@ pub(crate) fn lift_decision_notes(
     // mununu#1338 — the unpacked arrays whose accesses past the end are a free read or a
     // dropped write in the model. The pass's fact, so one wording for every reader.
     notes.extend(decisions.memory_range.and_then(memory_range::note));
+    if !decisions.replaced_sources.is_empty() {
+        notes.push(lift_override_note(decisions.replaced_sources));
+    }
     if !decisions.params.is_empty() {
         notes.push(parameter_override_note(decisions.params));
     }
@@ -818,20 +859,20 @@ pub(crate) fn lift_decision_notes(
             level: NoteLevel::SoundnessCaveat,
             summary: if clocked {
                 format!(
-                    "{} cut point(s) requested — a net cut there is a free value in the model, \
-                     and the clocks of the model are not the design's (the clock notes): not an \
-                     over-approximation of the design.",
+                    "{} net(s) cut to a free value in the model, and the clocks of the model \
+                     are not the design's (the clock notes): not an over-approximation of the \
+                     design.",
                     decisions.cut_points.len()
                 )
             } else {
                 format!(
-                    "{} cut point(s) requested — a net cut there is a free value in the model, \
-                     an over-approximation of the design.",
+                    "{} net(s) cut to a free value in the model, an over-approximation of the \
+                     design.",
                     decisions.cut_points.len()
                 )
             },
             detail: format!(
-                "The lift was asked to cut the listed nets. A net it cut takes any value on \
+                "The lift cut the listed nets, as the request asked. Each takes any value on \
                  every step of the model, and the logic that drove it is left out. {cut_points}"
             ),
             items: decisions.cut_points.to_vec(),
@@ -922,6 +963,13 @@ pub(crate) fn cdc_lint_lift_lines(decisions: &LiftDecisions<'_>) -> Vec<String> 
             line.summary
         ));
     }
+    if !decisions.replaced_sources.is_empty() {
+        lines.push(format!(
+            "sources replaced for the lift ({}): the netlist the lint walks, and the crossings \
+             listed, are those of the design with the replacement texts in place",
+            decisions.replaced_sources.join(", ")
+        ));
+    }
     if !decisions.params.is_empty() {
         let params: Vec<String> = decisions
             .params
@@ -936,8 +984,8 @@ pub(crate) fn cdc_lint_lift_lines(decisions: &LiftDecisions<'_>) -> Vec<String> 
     }
     if !decisions.cut_points.is_empty() {
         lines.push(format!(
-            "cut points requested ({}): a net the lift cut is unclocked, so crossings through \
-             it are not seen",
+            "nets cut to a free value ({}): a cut net is unclocked, so crossings through it \
+             are not seen",
             decisions.cut_points.join(", ")
         ));
     }
@@ -966,17 +1014,19 @@ mod tests {
         XConstant,
         UnobservableCell,
         MemoryPastTheEnd,
+        SourceReplaced,
         Parameter,
         CutPoint,
         FlopStub,
         CutModule,
     }
 
-    const DECISIONS: [Decision; 8] = [
+    const DECISIONS: [Decision; 9] = [
         Decision::Retry,
         Decision::XConstant,
         Decision::UnobservableCell,
         Decision::MemoryPastTheEnd,
+        Decision::SourceReplaced,
         Decision::Parameter,
         Decision::CutPoint,
         Decision::FlopStub,
@@ -990,6 +1040,7 @@ mod tests {
                 Decision::XConstant => X_READ_AS_FREE,
                 Decision::UnobservableCell => dead_free_cells::X_NOT_OBSERVABLE,
                 Decision::MemoryPastTheEnd => memory_range::MEMORY_PAST_THE_END,
+                Decision::SourceReplaced => LIFT_OVERRIDE,
                 Decision::Parameter => PARAMETER_OVERRIDE,
                 Decision::CutPoint => CONTROL_SLICE,
                 Decision::FlopStub => FLOP_STUB,
@@ -1006,7 +1057,10 @@ mod tests {
                 | Decision::UnobservableCell
                 | Decision::MemoryPastTheEnd => NoteLevel::Info,
                 // The source leaves the value open: every verdict is one about the source.
-                Decision::Parameter | Decision::XConstant => NoteLevel::ScopeCaveat,
+                // mununu#1214 — so is a replaced source: the model is of the design it gives.
+                Decision::Parameter | Decision::XConstant | Decision::SourceReplaced => {
+                    NoteLevel::ScopeCaveat
+                }
                 // mununu#1219 — both cuts leave nets free: one level for both.
                 Decision::CutPoint | Decision::CutModule => NoteLevel::SoundnessCaveat,
             }
@@ -1018,6 +1072,7 @@ mod tests {
                 Decision::MemoryPastTheEnd => names(&["mem"]),
                 Decision::Retry | Decision::UnobservableCell => Vec::new(),
                 Decision::XConstant => names(&["u_fsm.state_d"]),
+                Decision::SourceReplaced => names(&["prim_assert.sv"]),
                 Decision::Parameter => names(&["top.DEPTH=4"]),
                 Decision::CutPoint => names(&["u_dp.sum"]),
                 Decision::FlopStub => names(&["prim_flop"]),
@@ -1034,6 +1089,7 @@ mod tests {
     struct Fixture {
         modules: Vec<String>,
         points: Vec<String>,
+        replaced: Vec<String>,
         params: Vec<(String, String)>,
         retry: Option<String>,
         stubs: Vec<String>,
@@ -1047,6 +1103,7 @@ mod tests {
             Fixture {
                 modules: Vec::new(),
                 points: Vec::new(),
+                replaced: Vec::new(),
                 params: Vec::new(),
                 retry: None,
                 stubs: Vec::new(),
@@ -1087,6 +1144,7 @@ mod tests {
                         ..Default::default()
                     })
                 }
+                Decision::SourceReplaced => f.replaced = names(&["prim_assert.sv"]),
                 Decision::Parameter => f.params = vec![("top.DEPTH".into(), "4".into())],
                 Decision::CutPoint => f.points = names(&["u_dp.sum"]),
                 Decision::FlopStub => f.stubs = names(&["prim_flop"]),
@@ -1101,6 +1159,7 @@ mod tests {
                 let one = Fixture::only(d);
                 f.modules.extend(one.modules);
                 f.points.extend(one.points);
+                f.replaced.extend(one.replaced);
                 f.params.extend(one.params);
                 f.stubs.extend(one.stubs);
                 f.retry = f.retry.or(one.retry);
@@ -1116,6 +1175,7 @@ mod tests {
                 clock_notes,
                 cut_modules: &self.modules,
                 cut_points: &self.points,
+                replaced_sources: &self.replaced,
                 params: &self.params,
                 retry: self.retry.as_deref(),
                 stubs: &self.stubs,
@@ -1194,6 +1254,7 @@ mod tests {
             );
         }
         for decision in [
+            Decision::SourceReplaced,
             Decision::Parameter,
             Decision::Retry,
             Decision::FlopStub,
@@ -1398,6 +1459,7 @@ mod tests {
         report.diagnostics.blackboxed_modules = names(&["vendor_pll"]);
         report.diagnostics.auto_provided_stubs = names(&["prim_flop"]);
         report.diagnostics.lift_retry = Some("the backend reported a loop".into());
+        report.diagnostics.replaced_sources = names(&["prim_assert.sv"]);
         report.diagnostics.x_constants = Some(XConstants {
             count: 1,
             bits: 4,
