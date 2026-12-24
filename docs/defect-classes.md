@@ -885,11 +885,13 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | a design with no storage | every event is checked: nothing samples on a clock | by design |
 | both edges of one clock under `--merge-clock-domains` | both edges are the lockstep model's, with the merged-domains caveat | by design |
 | a property with no clocking event of its own | checked | by design |
-| a signal the scan does not name (a bound checker's port, a hierarchical name) | taken for the design's clock and compared by edge alone | open: mununu#1387 |
-| a signal that is no clock of the design | read at the model's step | open: mununu#1387 |
+| the clock under another name of its net (a checker's port, an instance's port, a copy through inverters and buffers) | resolved to the net through the names the scan reads off the netlist, and compared at that net's edge; a name the scan did not know was compared by edge alone, so on a design with an inverted copy the two edges were swapped | mununu#1387 |
+| a signal that is no clock of the design's storage (a data signal, an expression, a name the flattened design does not have) | refused with that reason; it was read at the model's step | mununu#1387 |
+| a name a clock net and another net of the design both carry, or two clock nets on different edges | refused: the event is known by its last name, which does not say which net | mununu#1387 |
+| two clock nets of one name on the same edge (merged domains) | checked | mununu#1387 |
 | `sv extract-sva` (no verdict) | lists the formula without the event | unchanged |
 
-**Enumerating test:** `x1378_a_property_is_checked_only_on_an_edge_the_model_has_a_state_at` (every `EventEdge` against every model shape); `x1378_a_row_off_the_model_edge_is_withheld_with_the_event_and_the_reason`; in the image `e2e_x1378_a_property_on_the_other_edge_of_a_single_edge_design_is_refused` and `e2e_x1256_a_design_on_both_edges_of_one_clock_is_verified`.
+**Enumerating test:** `x1378_a_property_is_checked_only_on_an_edge_the_model_has_a_state_at` (every `EventEdge` against every model shape); `x1387_the_signal_of_an_event_is_resolved_to_a_clock_net_or_the_row_is_refused` (each way a signal fails to resolve, with its reason); `x1387_every_name_of_a_clock_net_is_listed_with_its_edge` (the producer of the names, on a netlist); in the image `e2e_x1387_the_signal_of_a_clocking_event_is_resolved_to_a_net_of_the_design`; `x1378_a_row_off_the_model_edge_is_withheld_with_the_event_and_the_reason`; in the image `e2e_x1378_a_property_on_the_other_edge_of_a_single_edge_design_is_refused` and `e2e_x1256_a_design_on_both_edges_of_one_clock_is_verified`.
 
 ### `context-variable-write`
 

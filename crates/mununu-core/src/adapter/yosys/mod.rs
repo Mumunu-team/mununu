@@ -1252,7 +1252,21 @@ fn run_sv_flatten_btor2_concrete(
             let model =
                 lift_one_step_per_period(&yosys, &plan, &ran_script, &clock, &clock_domains)?;
             btor2 = model.btor2;
+            // mununu#1387 — the one domain is on the rising edge: a name of the falling
+            // domain keeps its net and says the other edge.
+            let mut names: Vec<ClockName> = clock_domains
+                .iter()
+                .flat_map(|d| {
+                    d.names.iter().map(|n| ClockName {
+                        rising: n.rising == d.posedge,
+                        ..n.clone()
+                    })
+                })
+                .collect();
+            names.sort();
+            names.dedup();
             clock_domains = vec![ClockDomain {
+                names,
                 net: clock,
                 posedge: true,
                 cells: rising_cells,
@@ -2594,6 +2608,27 @@ pub struct ClockDomain {
     /// latch output) is not recorded. Empty for every other root and driver (`$mux`, `$xor`, a
     /// divider flop: the edge of the output is not that of an input).
     pub passes: Vec<String>,
+    /// mununu#1387 — every public name a net of this domain's clock carries in the flattened
+    /// design, by its last component: the clock's own net, a copy of it through inverters and
+    /// buffers, and the same net under the name a module port or an instance gives it
+    /// (`u_chk.clk` is listed as `clk`). A property's clocking event is resolved through this
+    /// list ([`ClockName`]), never by comparing names with [`Self::net`].
+    pub names: Vec<ClockName>,
+}
+
+/// mununu#1387 — one name of a clock net ([`ClockDomain::names`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ClockName {
+    /// The last component of the net's name in the flattened design (`clk` for `u_chk.clk`):
+    /// what a clocking event's signal is known by.
+    pub name: String,
+    /// Whether a RISING edge of this name is the domain's edge. `false` for a name whose
+    /// falling edge is: `clk_n = ~clk` on a domain keyed on the rising edge of `clk`.
+    pub rising: bool,
+    /// Another net of the design carries the same last name and is not on a clock the scan
+    /// lists (a data signal, a bus, a constant, a clock no storage cell is on). The name alone
+    /// then does not say which net an event means.
+    pub shared: bool,
 }
 
 /// mununu#1148 — what drives a clock net, after the walk through inverters and buffers
@@ -3070,9 +3105,13 @@ pub fn clock_domains_with_hierarchy(
         (String, bool),
         std::collections::BTreeSet<(String, bool)>,
     > = Default::default();
+    // mununu#1387 — per body with a storage cell: every public net name by its last component,
+    // with the domain key a cell on its RISING edge would have (`None`: not a one-bit net).
+    let mut named: Vec<(String, Option<(String, bool)>)> = Vec::new();
     for body in modules.values() {
         let names = net_names(body);
         let drivers = clock_drivers(body, &declared);
+        let cells_before: usize = count.values().sum();
         // One storage cell (`storage`: a name to point at) fires on `bit` at `edge`.
         let mut fires_on = |bit: &serde_json::Value, edge: bool, storage: &str| {
             let net = match (bit.as_i64(), bit.as_str()) {
@@ -3236,6 +3275,10 @@ pub fn clock_domains_with_hierarchy(
             let edge = param_bit(cell, "CLK_POLARITY", 0).unwrap_or(true);
             fires_on(bit, edge, &register);
         }
+        // A body no storage cell is in (a stub's declaration) names no net of the model.
+        if count.values().sum::<usize>() > cells_before {
+            named.extend(public_names_with_rising_key(body, &names, &drivers));
+        }
     }
     // mununu#1324 — a phase is kept only on a net the list has a domain on: against that
     // domain's own cells the claim is checkable (`CLOCK_GATES`); against the enable, a latch
@@ -3271,11 +3314,87 @@ pub fn clock_domains_with_hierarchy(
                 .get(&(net.clone(), *posedge))
                 .cloned()
                 .unwrap_or_default(),
+            names: clock_names_of(net, *posedge, &named, &listed),
             net: net.clone(),
             posedge: *posedge,
             cells: *cells,
         })
         .collect())
+}
+
+/// mununu#1387 — every public net name of `body` by its last component, with the domain key a
+/// storage cell on the RISING edge of that net would get from the scan: the source net and the
+/// edge of it for a copy of an input or of a derived clock's output through inverters and
+/// buffers, the net itself otherwise. `None` for a name that is not one bit of one net (a bus,
+/// a constant). Hidden names (`$…`) are not names a user writes and are left out.
+///
+/// SOUNDNESS: the key is the one `fires_on` gives a cell (the same walk, `root_of`), so a name
+/// resolves to a domain exactly when a cell clocked by that net would be counted in it. Pinned
+/// by `x1387_every_name_of_a_clock_net_is_listed_with_its_edge`.
+fn public_names_with_rising_key(
+    body: &serde_json::Value,
+    names: &HashMap<i64, String>,
+    drivers: &ClockDrivers,
+) -> Vec<(String, Option<(String, bool)>)> {
+    let mut out = Vec::new();
+    let Some(nets) = body.get("netnames").and_then(|n| n.as_object()) else {
+        return out;
+    };
+    for (name, net) in nets {
+        if net.get("hide_name").and_then(|h| h.as_i64()) == Some(1) {
+            continue;
+        }
+        let name = name.trim_start_matches('\\');
+        let last = name.rsplit('.').next().unwrap_or(name).to_string();
+        let one_bit = net
+            .get("bits")
+            .and_then(|b| b.as_array())
+            .filter(|b| b.len() == 1)
+            .and_then(|b| b[0].as_i64());
+        let key = one_bit.map(|id| {
+            let name_of = |id: i64| {
+                names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("net#{id}"))
+            };
+            let walk = drivers.root_of(id);
+            match walk.root {
+                ClockRoot::Input | ClockRoot::Derived(_) => (name_of(walk.end), !walk.inverted),
+                _ => (name_of(id), true),
+            }
+        });
+        out.push((last, key));
+    }
+    out
+}
+
+/// mununu#1387 — the names of the domain (`net`, `posedge`) among `named`
+/// ([`public_names_with_rising_key`]); `listed` is every net the scan has a domain on.
+fn clock_names_of(
+    net: &str,
+    posedge: bool,
+    named: &[(String, Option<(String, bool)>)],
+    listed: &std::collections::BTreeSet<&str>,
+) -> Vec<ClockName> {
+    let on_a_listed_clock =
+        |key: &Option<(String, bool)>| matches!(key, Some((n, _)) if listed.contains(n.as_str()));
+    let mut out: Vec<ClockName> = named
+        .iter()
+        .filter_map(|(name, key)| match key {
+            Some((n, rising_is_source_rising)) if n == net => Some(ClockName {
+                name: name.clone(),
+                rising: *rising_is_source_rising == posedge,
+                shared: named
+                    .iter()
+                    .any(|(other, k)| other == name && !on_a_listed_clock(k)),
+            }),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// mununu#1180 — module → (port → `input` / `output` / `inout`) for every module the hierarchy
@@ -6474,6 +6593,88 @@ mod tests {
     /// of its own, rooted at the constant (mununu#1180: it never ticks, so it is not "none");
     /// a `$mem_v2` port counts only when its clock is enabled; a hidden name loses to a public
     /// one.
+    /// mununu#1387 — the scan lists every public name a clock net carries, by its last
+    /// component, with the edge of the name that is the domain's: the clock's own net, an
+    /// inverted copy, the net under an instance's port name. A name a net that is no clock
+    /// also carries is marked, and a net that is no clock is no name of any domain.
+    #[test]
+    fn x1387_every_name_of_a_clock_net_is_listed_with_its_edge() {
+        // `clk` (bit 2), `clk_n = ~clk` (bit 3); a flop on `posedge clk`, one on
+        // `posedge clk_n`. `u_chk.ck` is `clk` through a port, `u_chk.ck_n` is `clk_n`;
+        // `u_x.clk` is a data net named like the clock; `strobe` is data; `u_y.ck` is a bus.
+        let json = r#"{"modules": {
+          "stub": {"ports": {"ck": {"direction": "input", "bits": [2]}}, "cells": {},
+                   "netnames": {"ck": {"hide_name": 0, "bits": [2]}}},
+          "top": {
+            "ports": {"clk": {"direction": "input", "bits": [2]},
+                      "strobe": {"direction": "input", "bits": [4]}},
+            "netnames": {
+                "clk": {"hide_name": 0, "bits": [2]},
+                "clk_n": {"hide_name": 0, "bits": [3]},
+                "u_chk.ck": {"hide_name": 0, "bits": [2]},
+                "u_chk.ck_n": {"hide_name": 0, "bits": [3]},
+                "u_x.clk": {"hide_name": 0, "bits": [4]},
+                "strobe": {"hide_name": 0, "bits": [4]},
+                "u_y.wide": {"hide_name": 0, "bits": [2, 3]},
+                "$auto$1": {"hide_name": 1, "bits": [2]}
+            },
+            "cells": {
+                "inv": {"type": "$not", "parameters": {},
+                        "port_directions": {"A": "input", "Y": "output"},
+                        "connections": {"A": [2], "Y": [3]}},
+                "q1": {"type": "$dff", "parameters": {"CLK_POLARITY": "1"},
+                       "connections": {"CLK": [2], "D": [4], "Q": [6]}},
+                "q2": {"type": "$dff", "parameters": {"CLK_POLARITY": "1"},
+                       "connections": {"CLK": [3], "D": [6], "Q": [7]}}
+            }
+        }}}"#;
+        let d = clock_domains(json);
+        let name = |name: &str, rising: bool, shared: bool| ClockName {
+            name: name.into(),
+            rising,
+            shared,
+        };
+        let of = |posedge: bool| -> &Vec<ClockName> {
+            &d.iter()
+                .find(|d| d.net == "clk" && d.posedge == posedge)
+                .unwrap_or_else(|| panic!("no domain on clk, posedge {posedge}: {d:?}"))
+                .names
+        };
+        // The rising domain: `clk` and `ck` by their rising edge, the inverted names by
+        // their falling one. `clk` is also the data net `u_x.clk`.
+        assert_eq!(
+            of(true),
+            &vec![
+                name("ck", true, false),
+                name("ck_n", false, false),
+                name("clk", true, true),
+                name("clk_n", false, false),
+            ]
+        );
+        // The falling domain (written as `posedge clk_n`): the same nets, the other edges.
+        assert_eq!(
+            of(false),
+            &vec![
+                name("ck", false, false),
+                name("ck_n", true, false),
+                name("clk", false, true),
+                name("clk_n", true, false),
+            ]
+        );
+        // `strobe`, the bus and the hidden name are names of no domain; the stub's own
+        // declaration (a body with no storage cell) adds none and shares none.
+        assert_eq!(d.len(), 2, "{d:?}");
+        for domain in &d {
+            assert!(
+                !domain
+                    .names
+                    .iter()
+                    .any(|n| ["strobe", "wide", "$auto$1"].contains(&n.name.as_str())),
+                "{domain:?}"
+            );
+        }
+    }
+
     #[test]
     fn clock_domains_counts_distinct_clock_nets_and_edges() {
         // Both clocks are top-level inputs (a real `write_json` always carries `ports`;
@@ -6515,6 +6716,7 @@ mod tests {
                     },
                     through: Vec::new(),
                     passes: Vec::new(),
+                    names: Vec::new(),
                 },
                 ClockDomain {
                     net: "clk_a".into(),
@@ -6523,6 +6725,11 @@ mod tests {
                     root: ClockRoot::Input,
                     through: Vec::new(),
                     passes: Vec::new(),
+                    names: vec![ClockName {
+                        name: "clk_a".into(),
+                        rising: false,
+                        shared: false,
+                    }],
                 },
                 ClockDomain {
                     net: "clk_a".into(),
@@ -6531,6 +6738,11 @@ mod tests {
                     root: ClockRoot::Input,
                     through: Vec::new(),
                     passes: Vec::new(),
+                    names: vec![ClockName {
+                        name: "clk_a".into(),
+                        rising: true,
+                        shared: false,
+                    }],
                 },
                 ClockDomain {
                     net: "clk_b".into(),
@@ -6539,6 +6751,11 @@ mod tests {
                     root: ClockRoot::Input,
                     through: Vec::new(),
                     passes: Vec::new(),
+                    names: vec![ClockName {
+                        name: "clk_b".into(),
+                        rising: true,
+                        shared: false,
+                    }],
                 },
             ]
         );
@@ -7648,6 +7865,7 @@ endmodule
             root,
             through: Vec::new(),
             passes: Vec::new(),
+            names: Vec::new(),
         };
         let roots = [
             ClockRoot::Input,
@@ -8287,6 +8505,7 @@ endmodule
                 root: root.clone(),
                 through: Vec::new(),
                 passes: Vec::new(),
+                names: Vec::new(),
             }];
             assert!(domains[0].is_free_source(), "{root:?}");
             assert_eq!(domains[0].derived_from(), None, "{root:?}");
@@ -8495,6 +8714,7 @@ endmodule
             root: ClockRoot::Derived("$and".into()),
             through: Vec::new(),
             passes: Vec::new(),
+            names: Vec::new(),
         }];
         let Err(e) =
             refuse_merged_clock_domains(&gated, &YosysOptions::default(), MergeOptIn::Offered)
@@ -10187,6 +10407,7 @@ endmodule
             root: ClockRoot::Input,
             through: Vec::new(),
             passes: Vec::new(),
+            names: Vec::new(),
         }];
         for usage in [PerModuleUse::Standalone, PerModuleUse::Composed] {
             for domains in [&one_input[..], &[][..]] {
@@ -10204,6 +10425,7 @@ endmodule
             root: ClockRoot::Derived("$and".into()),
             through: Vec::new(),
             passes: Vec::new(),
+            names: Vec::new(),
         });
         assert!(
             refuse_module_clocks("m", "top.u_m", &mixed, &yopts, PerModuleUse::Composed).is_err()
@@ -14658,6 +14880,7 @@ pub(crate) mod x1324_tests {
                 root: ClockRoot::Input,
                 through: Vec::new(),
                 passes: Vec::new(),
+                names: Vec::new(),
             },
             ClockDomain {
                 net: "clk".into(),
@@ -14666,6 +14889,7 @@ pub(crate) mod x1324_tests {
                 root: ClockRoot::Input,
                 through: Vec::new(),
                 passes: Vec::new(),
+                names: Vec::new(),
             },
         ];
         let message = refuse(&direct).expect("refused");
@@ -14691,6 +14915,7 @@ pub(crate) mod x1324_tests {
             root: ClockRoot::Input,
             through: Vec::new(),
             passes: Vec::new(),
+            names: Vec::new(),
         };
         let domains = vec![on(false), on(true)];
         let netlist = |cells: &str| format!(r#"{{"modules":{{"top":{{"cells":{{{cells}}}}}}}}}"#);
@@ -14798,6 +15023,7 @@ pub(crate) mod x1324_tests {
             },
             through: Vec::new(),
             passes: Vec::new(),
+            names: Vec::new(),
         }];
         assert_eq!(
             describe_clock_domains(&composed),
@@ -14944,6 +15170,7 @@ pub(crate) mod x1324_tests {
                     root,
                     through: through.iter().map(|t| t.to_string()).collect(),
                     passes: passes.iter().map(|p| p.to_string()).collect(),
+                    names: Vec::new(),
                 }
             };
         let gate = || ClockRoot::Derived("$and".into());
@@ -15084,6 +15311,7 @@ pub(crate) mod x1324_tests {
                 root: ClockRoot::Derived("$and".into()),
                 through: Vec::new(),
                 passes: passes.into_iter().map(String::from).collect(),
+                names: Vec::new(),
             };
             let clk = ClockDomain {
                 net: "clk".into(),
@@ -15092,6 +15320,7 @@ pub(crate) mod x1324_tests {
                 root: ClockRoot::Input,
                 through: Vec::new(),
                 passes: Vec::new(),
+                names: Vec::new(),
             };
             lists.push((name.into(), described(&[clk, gate.clone()])));
             gate.root = ClockRoot::Derived("$dff".into());

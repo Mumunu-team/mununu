@@ -1378,11 +1378,23 @@ and the design's edge; it gets no verdict, and it is never read at the model's s
 mununu#1378 a falling-edge property on a rising-edge design was checked at the rising edge with
 nothing said.
 
-Two limits. The event's signal is compared **by name** with the names the design clocks its
-storage on; a signal that is none of them (the clock port of a bound checker, a hierarchical
-name) is taken for the design's clock and compared by its edge alone. And a property clocked on a
-signal that is not a clock of the design at all is therefore still read at the model's step
-(mununu#1387).
+**Which signal the event is on (mununu#1387).** The event's signal is resolved to a net of the
+lifted design, through every name a clock net carries there: the clock's own name, a copy of it
+through inverters and buffers, and the name a module port or an instance gives the same net. A
+checker's property clocked on its own port is reported on the net the port is connected to.
+
+| the event's signal | result |
+|---|---|
+| a name of a net the storage is clocked on, at that edge | checked |
+| the same net at the other edge (also through an inverted copy or a port) | refused, with the design's edge |
+| a signal that is no clock of the design's storage (`@(posedge strobe)`), or an expression | refused: "is not a clock of the design's storage" |
+| a name that a clock net and another net of the design both carry (`u_a.clk` a clock, `u_b.clk` data) | refused: the name does not say which net |
+| a name two clock nets carry, on different edges | refused |
+
+The event is known by the last name of its signal, which is why a name shared with a net that is
+no clock is refused. Before mununu#1387 a signal the design does not clock storage on was taken
+for the design's clock: a property on `@(posedge strobe)` was checked at every rising edge of
+`clk`, with nothing said.
 
 ### What the lift decided besides the model: `lift_notes` (mununu#1189)
 

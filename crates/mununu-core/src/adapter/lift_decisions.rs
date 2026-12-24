@@ -1497,6 +1497,7 @@ mod tests {
             root,
             through: Vec::new(),
             passes: Vec::new(),
+            names: Vec::new(),
         };
         let describe = |domains: &[ClockDomain]| -> Vec<String> {
             domains

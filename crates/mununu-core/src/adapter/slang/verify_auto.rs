@@ -2281,25 +2281,31 @@ enum Sampling {
     NotAModelState(String),
 }
 
-/// mununu#1378 — the rule: a property is checked only if its clocking event is an edge the
-/// model has a state at; otherwise it is refused, never read at the model's step.
+/// mununu#1378, mununu#1387 — the rule: a property is checked only if its clocking event is an
+/// edge the model has a state at; otherwise it is refused, never read at the model's step.
 ///
-/// The model's edges are the clock scan's domains: each is the edge of its source net, and
-/// `through` lists the names the design wrote that edge under (`posedge clk_n` for
-/// `clk_n = ~clk`, which is the falling edge of `clk`). The cases:
+/// The model's edges are the clock scan's domains: each is an edge of its source net. The
+/// event's signal is resolved through the names the scan read off the netlist
+/// (`ClockDomain::names`: every public name a clock net carries, with the edge of it that is
+/// the domain's), never by comparing it with a domain's own name. The cases:
 ///
 /// - no storage domain: nothing in the model samples on a clock, so every event reads the
 ///   same states (unchanged);
-/// - a lift with one step per clock period (mununu#1256): only a rising edge;
 /// - an event that is not one edge of one signal (`@(edge s)`, `@(s)`, an event list): never;
-/// - an edge of a signal the scan names: only if some domain is that edge of that signal;
-/// - an edge of a signal the scan does not name (a port of a bound checker, a hierarchical
-///   name): compared by edge alone with the domains' own names. On a design that also has
-///   an inverted copy of the clock this cannot tell which copy the name is, and the row is
-///   checked — the one case left open (see the class entry).
+/// - an edge of a name of a clock net: only if some domain is that edge of that net (on a lift
+///   with one step per clock period, mununu#1256, the one domain is the rising edge);
+/// - a name several nets carry: only if every clock net of that name gives the same answer
+///   and no other net of the design has the name — the event's signal is known by its last
+///   name alone, so otherwise it cannot be told which net it is;
+/// - a signal that is no name of a clock net (a data signal, an expression, a name the
+///   flattened design does not have): never.
 ///
-/// SOUNDNESS: a refusal gives no verdict; what stays is sampled where the model is read.
-/// Pinned by `x1378_a_property_is_checked_only_on_an_edge_the_model_has_a_state_at`.
+/// SOUNDNESS: a refusal gives no verdict; what stays is sampled where the model is read,
+/// because the name resolves to a net a storage cell of the model is clocked on, at that
+/// cell's edge. Holds for the clock's own net, a copy through inverters and buffers, and the
+/// name a port or an instance gives the net. Pinned by
+/// `x1378_a_property_is_checked_only_on_an_edge_the_model_has_a_state_at` and
+/// `x1387_the_signal_of_an_event_is_resolved_to_a_clock_net_or_the_row_is_refused`.
 fn sampling_of(
     event: &crate::adapter::slang::translate::ClockingEvent,
     clock_domains: &[crate::adapter::yosys::ClockDomain],
@@ -2309,21 +2315,17 @@ fn sampling_of(
     if clock_domains.is_empty() {
         return Sampling::AtAModelState;
     }
-    if let Some(d) = clock_domains
-        .iter()
-        .find(|d| matches!(d.root, ClockRoot::InputBothEdges { .. }))
-    {
-        return if event.edge == EventEdge::Rising {
-            Sampling::AtAModelState
-        } else {
-            Sampling::NotAModelState(format!(
+    let model = || {
+        if let Some(d) = clock_domains
+            .iter()
+            .find(|d| matches!(d.root, ClockRoot::InputBothEdges { .. }))
+        {
+            return format!(
                 "the design has storage cells on both edges of `{}`: its model is read at the \
                  instant before each rising edge",
                 d.net
-            ))
-        };
-    }
-    let model = || {
+            );
+        }
         let edges: Vec<String> = clock_domains
             .iter()
             .map(|d| {
@@ -2346,30 +2348,53 @@ fn sampling_of(
             return Sampling::NotAModelState(model());
         }
     };
-    // Every (name, rising) the design wrote a model edge under.
-    let mut names: Vec<(&str, bool)> = Vec::new();
+    let Some(signal) = event.signal.as_deref() else {
+        return Sampling::NotAModelState(format!(
+            "its signal is not one named net, so it cannot be related to a clock; {}",
+            model()
+        ));
+    };
+    // Every clock net that carries the name: is this edge of it an edge the model steps on?
+    let mut at_a_state = 0usize;
+    let mut off = 0usize;
+    let mut shared = false;
     for d in clock_domains {
-        names.push((d.net.as_str(), d.posedge));
-        for written in &d.through {
-            match written.split_once(' ') {
-                Some(("posedge", n)) => names.push((n, true)),
-                Some(("negedge", n)) => names.push((n, false)),
-                _ => {}
+        for n in d.names.iter().filter(|n| n.name == signal) {
+            shared |= n.shared;
+            // The edge of the domain's net this edge of the name is.
+            let net_rising = if rising == n.rising {
+                d.posedge
+            } else {
+                !d.posedge
+            };
+            if clock_domains
+                .iter()
+                .any(|x| x.net == d.net && x.posedge == net_rising)
+            {
+                at_a_state += 1;
+            } else {
+                off += 1;
             }
         }
     }
-    let known = event
-        .signal
-        .as_deref()
-        .filter(|s| names.iter().any(|(n, _)| n == s));
-    let at_a_state = match known {
-        Some(s) => names.iter().any(|(n, r)| *n == s && *r == rising),
-        None => clock_domains.iter().any(|d| d.posedge == rising),
-    };
-    if at_a_state {
-        Sampling::AtAModelState
-    } else {
-        Sampling::NotAModelState(model())
+    match (at_a_state, off, shared) {
+        (0, 0, _) => Sampling::NotAModelState(format!(
+            "`{signal}` is not a clock of the design's storage, nor a copy of one through \
+             inverters and buffers; {}",
+            model()
+        )),
+        (_, _, true) => Sampling::NotAModelState(format!(
+            "several nets of the design are named `{signal}` and not all of them are a clock \
+             of its storage, so the name does not say which one the event is on; {}",
+            model()
+        )),
+        (_, 0, false) => Sampling::AtAModelState,
+        (0, _, false) => Sampling::NotAModelState(model()),
+        (_, _, false) => Sampling::NotAModelState(format!(
+            "several clock nets of the design are named `{signal}` and this edge is an edge of \
+             the model on only some of them; {}",
+            model()
+        )),
     }
 }
 
@@ -21158,6 +21183,133 @@ endmodule
         }
     }
 
+    /// mununu#1387 — the signal of a property's clocking event is resolved to a net of the
+    /// lifted design. A property clocked on a data signal is refused (it was checked at the
+    /// clock's edges). A checker's property clocked on its own port is checked when the port is
+    /// tied to the edge the storage is on, under whatever name, and refused on the other edge
+    /// (on a design with an inverted copy of the clock the two were swapped). The verdicts are
+    /// the model's; none was replayed in a simulator.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1387_the_signal_of_a_clocking_event_is_resolved_to_a_net_of_the_design() {
+        const STROBE: &str = "module on_strobe(input clk, input strobe, input d, output reg q);
+  initial q = 1'b0;
+  always @(posedge clk) q <= d;
+  a_clk: assert property (@(posedge clk) $past(d) == q);
+  a_strobe: assert property (@(posedge strobe) $past(d) == q);
+endmodule
+";
+        // The checker's port `ck` is the design's clock under another name.
+        const PORT: &str = "module chk_port(input ck, input d, input q);
+  a_port: assert property (@(posedge ck) $past(d) == q);
+  a_port_neg: assert property (@(negedge ck) $past(d) == q);
+endmodule
+module on_port(input clk, input d, output reg q);
+  initial q = 1'b0;
+  always @(posedge clk) q <= d;
+  chk_port u_chk(.ck(clk), .d(d), .q(q));
+endmodule
+";
+        // Storage on the falling edge, written as `posedge clk_n`; the checker's port is tied
+        // to the inverted copy, so ITS rising edge is the design's edge.
+        const INVERTED_PORT: &str = "module chk_inv(input ck, input d, input q);
+  a_port: assert property (@(posedge ck) $past(d) == q);
+  a_port_neg: assert property (@(negedge ck) $past(d) == q);
+endmodule
+module on_inv_port(input clk, input d, output reg q);
+  wire clk_n = ~clk;
+  initial q = 1'b0;
+  always @(posedge clk_n) q <= d;
+  chk_inv u_chk(.ck(clk_n), .d(d), .q(q));
+endmodule
+";
+        // (design, top, labels checked (each HOLDS), (event refused, its reason))
+        type Case = (
+            &'static str,
+            &'static str,
+            &'static [&'static str],
+            &'static [(&'static str, &'static str)],
+        );
+        let cases: [Case; 3] = [
+            (
+                STROBE,
+                "on_strobe",
+                &["a_clk"],
+                &[(
+                    "`@(posedge strobe)`",
+                    "`strobe` is not a clock of the design's storage",
+                )],
+            ),
+            (
+                PORT,
+                "on_port",
+                &["a_port"],
+                // The event is reported on the net the port is connected to.
+                &[("`@(negedge clk)`", "the rising edge of `clk`")],
+            ),
+            (
+                INVERTED_PORT,
+                "on_inv_port",
+                &["a_port"],
+                &[("`@(negedge clk_n)`", "the falling edge of `clk`")],
+            ),
+        ];
+        for (design, top, checked, refused) in cases {
+            let sources = vec![(format!("{top}.sv"), design.to_string())];
+            let yopts = YosysOptions {
+                top: Some(top.to_string()),
+                ..Default::default()
+            };
+            let opts = VerifyAutoOptions {
+                exact_symbolic: true,
+                ..Default::default()
+            };
+            let report =
+                verify_auto(&sources, &yopts, &opts).unwrap_or_else(|e| panic!("{top}: {e}"));
+            eprintln!(
+                "  {top}: rows {:?}; unchecked {:?}",
+                report
+                    .properties
+                    .iter()
+                    .map(|p| (p.label.clone(), p.outcome.label()))
+                    .collect::<Vec<_>>(),
+                report.unsupported
+            );
+            assert_eq!(report.properties.len(), checked.len(), "{top}");
+            for label in checked {
+                let row = report
+                    .properties
+                    .iter()
+                    .find(|p| p.label.as_deref() == Some(label))
+                    .unwrap_or_else(|| panic!("{top}: no `{label}`"));
+                assert!(
+                    matches!(row.outcome, VerifyOutcome::Holds),
+                    "{top}: {label}: {:?} ({:?})",
+                    row.outcome,
+                    row.bottom_reason
+                );
+            }
+            assert_eq!(
+                report.unsupported.len(),
+                refused.len(),
+                "{top}: {:?}",
+                report.unsupported
+            );
+            for (event, why) in refused {
+                assert!(
+                    report
+                        .unsupported
+                        .iter()
+                        .any(|(_, reason)| reason.contains(event)
+                            && reason.contains("was not checked")
+                            && reason.contains(why)),
+                    "{top}: {event}: {:?}",
+                    report.unsupported
+                );
+            }
+        }
+    }
+
     /// mununu#1339 — the reset is what the user declares. A design with two reset-like inputs:
     /// `q` is cleared by `rst_ni` (asynchronous) and by `sw_rst_i` (synchronous), and counts up
     /// to 3 otherwise. `a_hold: q != 0 |=> q != 0` fails only through a software reset.
@@ -27359,7 +27511,20 @@ mod clock_root_note_tests {
             root,
             through: Vec::new(),
             passes: Vec::new(),
+            names: clock_names(&[(net, true)]),
         }
+    }
+
+    /// (name, whether its rising edge is the domain's edge), no other net of that name.
+    fn clock_names(names: &[(&str, bool)]) -> Vec<crate::adapter::yosys::ClockName> {
+        names
+            .iter()
+            .map(|(name, rising)| crate::adapter::yosys::ClockName {
+                name: name.to_string(),
+                rising: *rising,
+                shared: false,
+            })
+            .collect()
     }
 
     /// mununu#1181 — what every verb's report says about the clocks of a lift, at its seam:
@@ -27432,23 +27597,67 @@ mod clock_root_note_tests {
             },
         };
         let rising = vec![domain("clk", ClockRoot::Input)];
+        // The domain is the falling edge of `clk`: a rising edge of `clk` is not its edge.
         let falling = vec![ClockDomain {
             posedge: false,
+            names: clock_names(&[("clk", false)]),
             ..domain("clk", ClockRoot::Input)
         }];
+        // The same, written as `posedge clk_n` with `clk_n = ~clk`.
         let falling_as_inverted = vec![ClockDomain {
             posedge: false,
             through: vec!["posedge clk_n".into()],
+            names: clock_names(&[("clk", false), ("clk_n", true)]),
             ..domain("clk", ClockRoot::Input)
         }];
-        let both = vec![domain(
-            "clk",
-            ClockRoot::InputBothEdges {
-                falling_cells: 1,
-                fall_inputs: vec![],
-            },
-        )];
+        let both = vec![ClockDomain {
+            names: clock_names(&[("clk", true), ("clk_n", false)]),
+            ..domain(
+                "clk",
+                ClockRoot::InputBothEdges {
+                    falling_cells: 1,
+                    fall_inputs: vec![],
+                },
+            )
+        }];
         let none: Vec<ClockDomain> = Vec::new();
+        // mununu#1387 — the clock under the name a checker's port gives it (`u_chk.clk_i`).
+        let through_a_port = vec![ClockDomain {
+            names: clock_names(&[("clk", true), ("clk_i", true)]),
+            ..domain("clk", ClockRoot::Input)
+        }];
+        // mununu#1387 — a data net of the design is also named `clk` (under another instance).
+        let shared_with_data = vec![ClockDomain {
+            names: vec![crate::adapter::yosys::ClockName {
+                name: "clk".into(),
+                rising: true,
+                shared: true,
+            }],
+            ..domain("clk_a", ClockRoot::Input)
+        }];
+        // mununu#1387 — two merged clocks, each called `clk` under its instance.
+        let two_agreeing = vec![
+            ClockDomain {
+                names: clock_names(&[("clk", true)]),
+                ..domain("clk_a", ClockRoot::Input)
+            },
+            ClockDomain {
+                names: clock_names(&[("clk", true)]),
+                ..domain("clk_b", ClockRoot::Input)
+            },
+        ];
+        let two_on_different_edges = vec![
+            ClockDomain {
+                names: clock_names(&[("clk", true)]),
+                ..domain("clk_a", ClockRoot::Input)
+            },
+            // `clk` is `clk_b` itself, whose storage is on its falling edge.
+            ClockDomain {
+                posedge: false,
+                names: clock_names(&[("clk", false)]),
+                ..domain("clk_b", ClockRoot::Input)
+            },
+        ];
         let all = [
             EventEdge::Rising,
             EventEdge::Falling,
@@ -27457,7 +27666,7 @@ mod clock_root_note_tests {
             EventEdge::NotOneSignal,
         ];
         // (the model's clock, the event's signal, the edges that are checked)
-        let table: [(&str, &[ClockDomain], &str, &[EventEdge]); 9] = [
+        let table: [(&str, &[ClockDomain], &str, &[EventEdge]); 15] = [
             ("rising", &rising, "clk", &[EventEdge::Rising]),
             ("falling", &falling, "clk", &[EventEdge::Falling]),
             // `posedge clk_n` is the falling edge of `clk`: the edge the model steps on.
@@ -27474,27 +27683,45 @@ mod clock_root_note_tests {
                 &[EventEdge::Falling],
             ),
             ("both edges", &both, "clk", &[EventEdge::Rising]),
-            ("no storage", &none, "clk", &all),
-            // A name the scan does not know (a bound checker's port): by edge alone.
+            // One step per period is read before each RISING edge of `clk`: the falling edge
+            // of its inverted copy.
             (
-                "rising, unknown name",
-                &rising,
-                "chk_clk",
+                "both edges, by the copy",
+                &both,
+                "clk_n",
+                &[EventEdge::Falling],
+            ),
+            ("no storage", &none, "clk", &all),
+            ("no storage, any signal", &none, "strobe", &all),
+            // mununu#1387 — a name of the clock's net through a port: as the clock.
+            (
+                "through a port",
+                &through_a_port,
+                "clk_i",
+                &[EventEdge::Rising],
+            ),
+            // mununu#1387 — a signal that is no clock of the design: never, on any model.
+            ("rising, not a clock", &rising, "strobe", &[]),
+            ("falling, not a clock", &falling, "strobe", &[]),
+            (
+                "inverted copy, not a clock",
+                &falling_as_inverted,
+                "strobe",
+                &[],
+            ),
+            // mununu#1387 — the name does not say which net: never.
+            ("a data net of the same name", &shared_with_data, "clk", &[]),
+            (
+                "two clocks of one name, same edge",
+                &two_agreeing,
+                "clk",
                 &[EventEdge::Rising],
             ),
             (
-                "falling, unknown name",
-                &falling,
-                "chk_clk",
-                &[EventEdge::Falling],
-            ),
-            // The open case: with an inverted copy in the design an unknown name is not told
-            // apart from the copy, and is compared with the source's edge.
-            (
-                "inverted copy, unknown name",
-                &falling_as_inverted,
-                "chk_clk",
-                &[EventEdge::Falling],
+                "two clocks of one name, other edges",
+                &two_on_different_edges,
+                "clk",
+                &[],
             ),
         ];
         for (what, domains, signal, checked) in table {
@@ -27515,6 +27742,92 @@ mod clock_root_note_tests {
                 );
             }
         }
+    }
+
+    /// mununu#1387 — the signal of an event is resolved to a clock net of the design, or the
+    /// row is refused with a reason that says which of the cases it is. Before, a signal the
+    /// scan did not name was taken for the design's clock and compared by edge alone, so a
+    /// property on `@(posedge strobe)` was checked at every rising edge of the clock.
+    #[test]
+    fn x1387_the_signal_of_an_event_is_resolved_to_a_clock_net_or_the_row_is_refused() {
+        use crate::adapter::slang::translate::{ClockingEvent, EventEdge};
+        let event = |signal: Option<&str>| ClockingEvent {
+            assertion: "m_sva_0".into(),
+            edge: EventEdge::Rising,
+            signal: signal.map(str::to_string),
+            written: format!("@(posedge {})", signal.unwrap_or("…")),
+        };
+        let reason = |signal: Option<&str>, domains: &[ClockDomain]| match sampling_of(
+            &event(signal),
+            domains,
+        ) {
+            Sampling::NotAModelState(why) => why,
+            Sampling::AtAModelState => panic!("{signal:?} was checked"),
+        };
+        let clk = [domain("clk", ClockRoot::Input)];
+        assert_eq!(
+            sampling_of(&event(Some("clk")), &clk),
+            Sampling::AtAModelState
+        );
+        // A data signal, and a name the flattened design does not have.
+        let why = reason(Some("strobe"), &clk);
+        assert!(
+            why.contains("`strobe` is not a clock of the design's storage")
+                && why.contains("the rising edge of `clk`"),
+            "{why}"
+        );
+        // An expression (`@(posedge (clk & en))`): slang names no signal.
+        let why = reason(None, &clk);
+        assert!(why.contains("its signal is not one named net"), "{why}");
+        // A data net under another instance carries the clock's name.
+        let shared = [ClockDomain {
+            names: vec![crate::adapter::yosys::ClockName {
+                name: "clk".into(),
+                rising: true,
+                shared: true,
+            }],
+            ..domain("clk", ClockRoot::Input)
+        }];
+        let why = reason(Some("clk"), &shared);
+        assert!(
+            why.contains("several nets of the design are named `clk`"),
+            "{why}"
+        );
+        // Two clock nets of one name on different edges.
+        let two = [
+            ClockDomain {
+                names: clock_names(&[("ck", true)]),
+                ..domain("clk_a", ClockRoot::Input)
+            },
+            ClockDomain {
+                posedge: false,
+                names: clock_names(&[("ck", false)]),
+                ..domain("clk_b", ClockRoot::Input)
+            },
+        ];
+        let why = reason(Some("ck"), &two);
+        assert!(
+            why.contains("several clock nets of the design are named `ck`"),
+            "{why}"
+        );
+        // The reason reaches the row in the user's words, as a mununu limitation.
+        let mut ex = crate::adapter::slang::translate::TranslationReport {
+            translated: vec![translated_row("m_sva_0", "nu X. ((r == q) && [] X)")],
+            clocking_events: vec![event(Some("strobe"))],
+            ..Default::default()
+        };
+        let mut unsupported = Vec::new();
+        withhold_rows_off_the_model_edge(&mut ex, &mut unsupported, &clk);
+        assert!(ex.translated.is_empty());
+        assert!(
+            unsupported[0].1.contains("`@(posedge strobe)`")
+                && unsupported[0]
+                    .1
+                    .contains("not a clock of the design's storage")
+                && unsupported[0].1.contains("was not checked"),
+            "{}",
+            unsupported[0].1
+        );
     }
 
     /// mununu#1378 — the withheld row leaves the translated list and is reported unchecked
