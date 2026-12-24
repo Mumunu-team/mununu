@@ -1595,6 +1595,7 @@ mod tests {
             root,
             through: Vec::new(),
             passes: Vec::new(),
+            names: Vec::new(),
         };
         let notes = clock_root_notes(&[
             d("clk", ClockRoot::Input),
