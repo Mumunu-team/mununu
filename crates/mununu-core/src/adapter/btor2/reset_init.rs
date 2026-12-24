@@ -378,13 +378,107 @@ pub(crate) fn free_start_registers(btor2: &str) -> Vec<String> {
     // The name `check-fsm` reports a register under (its own symbol, or the alias yosys gives
     // its current value); an unnamed cell by its node id.
     let names_of = crate::adapter::btor2::parser::canonical_register_names(&file);
-    let mut names: Vec<String> = free_start_cells(&file)
+    let cells = free_start_cells(&file);
+    let unnamed = storage_read_by(
+        &file,
+        cells.iter().copied().filter(|n| !names_of.contains_key(n)),
+    );
+    let mut names: Vec<String> = cells
         .into_iter()
-        .map(|n| names_of.get(&n).cloned().unwrap_or_else(|| format!("n{n}")))
+        .filter_map(|n| names_of.get(&n).or_else(|| unnamed.get(&n)).cloned())
         .collect();
     names.sort();
     names.dedup();
     names
+}
+
+/// mununu#1320 — how a report names a storage cell the lift gave no name: by the named signals
+/// that read it. yosys writes a flop's register name on its `state` line, and a latch's state
+/// with none: the latch's name is on the net its mux drives (an `output`, or a `uext … 0 NAME`
+/// over the mux). Such a cell was listed as `n6`, its BTOR2 node id, which names nothing in the
+/// design, in notes whose remedy is "reset the register".
+///
+/// For each of `cells`: the first named nets that read it through unnamed logic (a named
+/// operator, a named output, or the named register the net feeds when the net has no name), as
+/// `unnamed storage read by q`; a cell no named signal reads is `unnamed storage that no named
+/// signal reads`. Never a node id. The walk is `lift_decisions::x_constants`' for an `x` cell.
+pub(crate) fn storage_read_by(
+    file: &Btor2File,
+    cells: impl IntoIterator<Item = Nid>,
+) -> HashMap<Nid, String> {
+    /// The most reading signals a cell is described by.
+    const READERS_NAMED: usize = 2;
+    let cells: Vec<Nid> = cells.into_iter().collect();
+    if cells.is_empty() {
+        return HashMap::new();
+    }
+    // Who reads each node: an operator its arguments, a register its `next`, an output its net.
+    let mut readers: HashMap<Nid, Vec<Nid>> = HashMap::new();
+    for l in &file.lines {
+        match &l.node {
+            Node::Op { args, .. } => {
+                for a in args {
+                    readers.entry(a.nid()).or_default().push(l.nid);
+                }
+            }
+            Node::Next { state, value, .. } => {
+                readers.entry(value.nid()).or_default().push(*state);
+            }
+            Node::Output { signal, .. } => readers.entry(signal.nid()).or_default().push(l.nid),
+            _ => {}
+        }
+    }
+    let name_of = |nid: Nid| -> Option<&String> {
+        match file.lookup(nid).map(|l| &l.node) {
+            Some(
+                Node::Op {
+                    symbol: Some(name), ..
+                }
+                | Node::State {
+                    symbol: Some(name), ..
+                }
+                | Node::Output {
+                    symbol: Some(name), ..
+                },
+            ) if !name.starts_with('$') => Some(name),
+            _ => None,
+        }
+    };
+    cells
+        .into_iter()
+        .map(|cell| {
+            let mut found = std::collections::BTreeSet::new();
+            let mut seen = std::collections::HashSet::from([cell]);
+            let mut stack = vec![cell];
+            while let Some(nid) = stack.pop() {
+                let read_by = readers.get(&nid).map(Vec::as_slice).unwrap_or_default();
+                let named: Vec<&String> = read_by.iter().filter_map(|r| name_of(*r)).collect();
+                if !named.is_empty() {
+                    // The net has a name here: that is where to look, and the walk stops.
+                    found.extend(named.into_iter().cloned());
+                    continue;
+                }
+                for reader in read_by {
+                    if seen.insert(*reader) {
+                        stack.push(*reader);
+                    }
+                }
+            }
+            let text = if found.is_empty() {
+                "unnamed storage that no named signal reads".to_string()
+            } else {
+                let more = found.len().saturating_sub(READERS_NAMED);
+                let shown: Vec<String> = found.into_iter().take(READERS_NAMED).collect();
+                let more = if more == 0 {
+                    String::new()
+                } else {
+                    format!(" and {more} more")
+                };
+                format!("unnamed storage read by {}{more}", shown.join(", "))
+            };
+            (cell, text)
+        })
+        .collect()
 }
 
 #[cfg(test)]

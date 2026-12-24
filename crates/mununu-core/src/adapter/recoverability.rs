@@ -2644,6 +2644,17 @@ impl RecoverabilityBotDiagnosis {
     }
 }
 
+/// mununu#1320 — a storage cell the lift gave no name, as the diagnostics name it: by the
+/// signals that read it (`reset_init::storage_read_by`), never by its BTOR2 node id.
+fn unnamed_storage(
+    file: &crate::adapter::btor2::ast::Btor2File,
+    nid: crate::adapter::btor2::ast::Nid,
+) -> String {
+    crate::adapter::btor2::reset_init::storage_read_by(file, [nid])
+        .remove(&nid)
+        .unwrap_or_else(|| "unnamed storage".to_string())
+}
+
 /// See [`RecoverabilityBotDiagnosis`]. `good` is the `REG == VALUE` recovery atom; a parse failure
 /// yields an empty diagnosis (a hint is never load-bearing).
 pub fn diagnose_recoverability_bot(btor2_content: &str, good: &str) -> RecoverabilityBotDiagnosis {
@@ -2737,10 +2748,12 @@ pub fn diagnose_recoverability_bot(btor2_content: &str, good: &str) -> Recoverab
                 }
             }
             // Unnamed lifted counter: unreachable by the name-based ranking pipeline ⇒ uncertified
-            // by construction — surface it by nid so the ⊥ hint is actionable on lifts.
-            None => diag
-                .uncertified_counters
-                .push((format!("nid{}({}-bit)", c.nid, c.width), c.width)),
+            // by construction. mununu#1320 — named by the signals that read it, not by a node
+            // id, which names nothing in the design.
+            None => diag.uncertified_counters.push((
+                format!("{} ({}-bit)", unnamed_storage(&file, c.nid), c.width),
+                c.width,
+            )),
         }
     }
 
@@ -2769,11 +2782,12 @@ pub fn diagnose_recoverability_bot(btor2_content: &str, good: &str) -> Recoverab
         if let Some(w) = crate::adapter::btor2::parser::bv_width(&file, sort)
             && w >= WIDE_MIN_WIDTH
         {
-            // Named: report the symbol; unnamed lifted state: report by nid (the symbol-gate fix).
+            // Named: report the symbol; an unnamed lifted state by the signals that read it
+            // (mununu#1320), with its width.
             let label = symbols
                 .get(nid)
                 .cloned()
-                .unwrap_or_else(|| format!("nid{nid}({w}-bit)"));
+                .unwrap_or_else(|| format!("{} ({w}-bit)", unnamed_storage(&file, *nid)));
             diag.wide_influences.push((label, w));
         }
     }
@@ -6293,7 +6307,8 @@ mod tests {
     /// Actionable-⊥ diagnosis on a YOSYS-LIFT shape — the gating obstacles are UNNAMED internal
     /// registers (as in i2c's `scl_padoen_o` cone: the 16-bit SCL prescaler is unnamed). Pre-fix the
     /// diagnosis was symbol-gated and returned `is_empty()` ("coarse-but-closable") — a false negative.
-    /// The fix must localize the unnamed down-counter + unnamed wide datapath by `nid`.
+    /// The fix must localize the unnamed down-counter + unnamed wide datapath: since mununu#1320
+    /// by the named signal that reads them (`flag`) and their width, not by a node id.
     #[test]
     fn recoverability_bot_diagnosis_localizes_unnamed_lift_obstacles() {
         // flag' = (cnt == 0); cnt is an UNNAMED 8-bit down-counter; data is an UNNAMED 16-bit datapath
@@ -6311,13 +6326,13 @@ mod tests {
         );
         assert_eq!(
             diag.uncertified_counters,
-            vec![("nid5(8-bit)".to_string(), 8)],
-            "the unnamed 8-bit down-counter is reported by nid"
+            vec![("unnamed storage read by flag (8-bit)".to_string(), 8)],
+            "the unnamed 8-bit down-counter is reported by what reads it"
         );
         assert_eq!(
             diag.wide_influences,
-            vec![("nid6(16-bit)".to_string(), 16)],
-            "the unnamed 16-bit datapath the recovery rides is reported by nid"
+            vec![("unnamed storage read by flag (16-bit)".to_string(), 16)],
+            "the unnamed 16-bit datapath the recovery rides is reported by what reads it"
         );
         assert!(diag.hint().contains("ranking certificate"));
     }
@@ -6339,7 +6354,7 @@ mod tests {
         );
         assert_eq!(
             diag.uncertified_counters,
-            vec![("nid4(8-bit)".to_string(), 8)],
+            vec![("unnamed storage read by flag (8-bit)".to_string(), 8)],
             "seeded from `output out`, the walk reaches the unnamed 8-bit down-counter"
         );
     }

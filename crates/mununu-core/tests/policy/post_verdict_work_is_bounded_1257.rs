@@ -52,6 +52,8 @@ const NO_SEARCH_PATHS: &[&str] = &[
     "btor2::model_facts::",
     "btor2::parser::",
     "btor2::reset_init::free_start_cells",
+    // One pass over the lines for the readers, then a walk that visits a node once per cell.
+    "btor2::reset_init::storage_read_by",
     "btor2::symbolic_bitblast::formula_seed_atoms",
     "liveness_rescue::reduce_response_shape",
     "resume::",

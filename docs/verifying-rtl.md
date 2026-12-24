@@ -2048,6 +2048,9 @@ The report says what was free, in two kinds of note:
 
 - `free-start-values`, once per run: how many registers start at any value, their names (the
   first 32, then a count), and whether a reset was pinned.
+  A storage cell the lift gives no name (a latch's state: yosys names the net the latch drives)
+  is listed as `unnamed storage read by q`, by the named signals that read it, so the cell can
+  be found in the RTL (mununu#1320; it was a BTOR2 node id, `n6`).
 - `violated-from-free-start`, once per `violated` row whose cone reads such a register: the
   registers that row reads. `property` names the row, and the note is a scope caveat.
 

@@ -336,6 +336,17 @@ pub struct MultiModuleComposition {
     pub notes: Vec<String>,
 }
 
+/// mununu#1251 — the refusal of a design whose top connects no instance the lift can compose
+/// (a single-module design, or instances of modules with no body alone): there is nothing for
+/// the per-module composition to do, and the fix is the option of the source that asked for it.
+pub(crate) fn nothing_to_compose() -> String {
+    format!(
+        "adapter/yosys multi-module: the top module connects no module instance that can be \
+         lifted, so there is nothing to compose; {}",
+        super::PerModuleUse::Composed.flattened_instead()
+    )
+}
+
 /// R-MM-4d — Compose a multi-module SystemVerilog design into one KMTS.
 ///
 /// Pipeline: yosys per-module BTOR2 with net-driving outputs surfaced +
@@ -368,9 +379,7 @@ pub fn compose_sv_multi_module(
     if connectivity.is_empty() {
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
-            message: "adapter/yosys multi-module: no instance connectivity in the top netlist \
-                      (single-module design? use translate_sv)"
-                .into(),
+            message: nothing_to_compose(),
             location: None,
         });
     }
@@ -513,7 +522,7 @@ pub fn compose_sv_multi_module(
     if instances.is_empty() {
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
-            message: "adapter/yosys multi-module: no liftable instances to compose".into(),
+            message: nothing_to_compose(),
             location: None,
         });
     }
