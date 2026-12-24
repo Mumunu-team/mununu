@@ -33,7 +33,7 @@
 - **Fixes:** #1320, #1231, #1251.
 - **Class:** `lift-decision-report` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1320_an_unnamed_storage_cell_is_named_by_what_reads_it_never_by_a_node_id`, `x1231_a_net_with_several_names_is_named_by_the_top_level_port`, `x1251_a_per_module_lift_message_names_a_fix_of_the_surface_that_asked`; the two `recoverability_bot_diagnosis_…` tests that pinned a node id now pin the reader's name.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 150 passed, 0 failed, 0 CRASHED — head 9bdf4f2e (`make e2e` in `mununu-sva`, on `main` 8f72fd55).
 
 ## Not covered here
 
