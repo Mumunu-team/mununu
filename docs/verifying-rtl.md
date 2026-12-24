@@ -2245,7 +2245,31 @@ step did:
 on a per-query solver timeout. A wall-clock stop of either step is `budget-expired`, where more
 time is the response. A reason set before the re-plan (an engine that did not complete, a
 contradiction) stays. Before mununu#1319 this row read `unclassified-bottom`, with a note that
-guessed a resource abstain. The lanes that still read so are listed in mununu#1391.
+guessed a resource abstain.
+
+### A row no step of the re-plan searched on: `rescue-not-run` (mununu#1391)
+
+> Source of truth: [`BottomReason::RescueNotRun`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`NoRescue`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) — surface: (CLI+API)
+
+A row the first pass leaves undecided goes to the re-plan, which has one step per property
+shape: an `AG` safety property and a plain `EF p` go to the reach portfolio, a response
+`AG (a -> AF b)` to the liveness rescue, an `AG EF (REG == VALUE)` to the two recoverability
+steps. When no step searches on the row, it is `unknown` with
+`bottom_reason.kind = "rescue-not-run"`, and `detail` says which of three it is:
+
+| cause | when | what to do |
+|---|---|---|
+| switched off | the run asked for no re-plan (`--no-rescue`, API `rescue: false`) | run without the option |
+| shape not taken | no step takes the property's shape: an `AG EF` whose target is not one `==` comparison, an `AG (a -> EF b)`, an `AF p`. `detail` lists what the steps take | write the property in one of those forms if it can be; otherwise a mununu limitation |
+| declined | the step takes the shape and could not build its monitor on this design. `detail` carries the step's reason, which names the signal | compare a register, a port or an input the model has |
+
+More time helps in none of the three, and `determinism` is `reproducible`. A safety row in none
+of the rescue's forms keeps `safety-shape-not-reducible`; a non-safety row of a model with no
+state keeps `no-state-model-non-safety`; a wall-clock stop is `budget-expired`.
+
+A response row the liveness rescue searched on and returned nothing for is not this: it carries
+`engine-did-not-complete` for `reach-portfolio`, with the members that refused or stopped, as a
+safety or `EF` row does.
 
 ### An init-less register is free at cycle 0 on every path: `unestablished-initial-cubes` (mununu#579, #609)
 

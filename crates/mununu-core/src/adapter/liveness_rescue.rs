@@ -243,6 +243,36 @@ pub fn response_liveness_rescue_formula(
     Some((verdict, outcome))
 }
 
+/// mununu#1391 — why the monitor [`response_liveness_rescue_formula`] needs could not be built
+/// for a response-shaped `formula` (an atom that binds no signal, typically), in the emitter's
+/// words. `None` when the formula is not a response shape, or when the monitor builds.
+pub fn response_monitor_refusal(
+    design_btor2: &str,
+    formula: &Formula,
+    fairness_atoms: &[Atom],
+    reset_pinned: bool,
+) -> Option<String> {
+    let shape = reduce_response_shape(formula)?;
+    let fair_tuples: Vec<(&str, CmpOp, u128)> = fairness_atoms
+        .iter()
+        .map(|a| (a.signal.as_str(), a.op, a.value))
+        .collect();
+    match emit_l2s_monitor_from_formula(
+        design_btor2,
+        formula,
+        shape.ante,
+        shape.delay,
+        shape.cons,
+        &fair_tuples,
+        reset_pinned,
+    ) {
+        Err(e) => Some(e.message),
+        Ok(monitored) => parser::parse(&monitored)
+            .err()
+            .map(|e| format!("the emitted monitor did not re-parse: {}", e.message)),
+    }
+}
+
 /// Return `(other, box_to_var)` iff exactly one of `l` / `r` is an unconstrained
 /// `[] var` box and the other is not — the unambiguous "`X ∧ [] var`" /
 /// "`X ∨ [] var`" split. `None` if neither or both look like the box recursion.
