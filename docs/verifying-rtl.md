@@ -171,7 +171,14 @@ cap — 40 by default, auto-raised to fit the cone up to 192, and retried once a
 abstains. The JSON says **who decided and why the exact engine stopped** (mununu#682):
 `engine` is `exact`, `exact-reach-restricted` (the same verdict, via the reachable-state
 restriction) or `cube-ladder`; `exact_abstention` is the typed reason when the ladder ran
-(`bit-cap`, `arena-overflow`, `iteration-budget`, `latency`, `arena-safety`, …). Within
+(`bit-cap`, `arena-overflow`, `iteration-budget`, `latency`, `arena-safety`, …). When the
+ladder answers `unknown`, `ladder_stop` says where it stopped (mununu#1384): a target that is
+not an equality, predicates given on a design with wide arithmetic, an error of its refinement
+loop (with the error), more predicates free at the start of a run than it enumerates, or an
+abstraction still undecided at a start state — each with what the request can change, or that
+it is a limit. An input error (a target that is not a register comparison, a model that does
+not parse) is an error with and without `--refine`, `--partition` and
+`--discover-assumptions`. Within
 the cap the deciding width is the cone's *shape*, not its bit count — see
 ["What decides at what width"](#what-decides-at-what-width--the-measured-frontier).
 

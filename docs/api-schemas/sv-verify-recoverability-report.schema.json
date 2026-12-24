@@ -667,6 +667,13 @@
       "description": "The design file as given on the command line.",
       "type": "string"
     },
+    "ladder_stop": {
+      "description": "mununu#1384 — where the cube ladder stopped when the outcome is `unknown` and it was what answered (see the API response of the same name). Absent otherwise.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "lift_notes": {
       "description": "What the lift decided besides the model (mununu#1181, mununu#1189), as typed notes — `clock-domains-merged` and one note per clock with no driver the model can follow, when `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with no body, whose outputs are free; `control-slice` for the cut points requested; `parameter-override` for the parameters set; `flop-stub` for a flop primitive the lift supplied a model for; `lift-retry` when the lift ran its script twice. Each says what it means for this result. Empty — and omitted — when the lift made none of these decisions.",
       "items": {

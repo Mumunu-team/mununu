@@ -961,7 +961,8 @@ fn a_bare_refine_infers_no_reset_axis_on_opentitan_fsms() {
         ("aes_cipher", AES_CIPHER, "aes_cipher_ctrl_cs == 9"),
         ("csrng", CSRNG, "state_q == 55"),
     ] {
-        let (_v, refined) = verify_recoverability_refined(btor2, target, &[], &[], false);
+        let (_v, refined) = verify_recoverability_refined(btor2, target, &[], &[], false)
+            .expect("the refined verb runs");
         assert!(
             refined.config_partition.is_none(),
             "{name}: a bare --refine infers no reset axis: {:?}",
@@ -999,7 +1000,8 @@ fn assumption_discovery_marginal_reach_on_input_gated_trap() {
 16 ite 1 10 13 15
 17 next 1 5 16
 ";
-    let (v, r) = verify_recoverability_refined(EN_TRAP, "st == 0", &[], &[], true);
+    let (v, r) = verify_recoverability_refined(EN_TRAP, "st == 0", &[], &[], true)
+        .expect("the refined verb runs");
     assert_eq!(
         v,
         PropertyVerdict::Violated,
@@ -1015,7 +1017,8 @@ fn assumption_discovery_marginal_reach_on_input_gated_trap() {
 
     // Unconditional trap (STALLER): st=1→3→3 absorbing; the only input hold `go==0` keeps st stuck at
     // IDLE (vacuous — good never left, gate rejects it) and `go==1` leads to the trap ⇒ NO assumption.
-    let (v2, r2) = verify_recoverability_refined(STALLER, "st == 0", &[], &[], true);
+    let (v2, r2) = verify_recoverability_refined(STALLER, "st == 0", &[], &[], true)
+        .expect("the refined verb runs");
     assert_eq!(v2, PropertyVerdict::Violated);
     assert!(
         r2.holds_under.is_empty(),
@@ -1056,7 +1059,8 @@ fn env_strategy_marginal_reach_over_constant_hold() {
 18 ite 1 10 13 17
 19 next 1 4 18
 ";
-    let (v, r) = verify_recoverability_refined(POSITIONAL_TRAP, "st == 0", &[], &[], true);
+    let (v, r) = verify_recoverability_refined(POSITIONAL_TRAP, "st == 0", &[], &[], true)
+        .expect("the refined verb runs");
     assert_eq!(
         v,
         PropertyVerdict::Violated,

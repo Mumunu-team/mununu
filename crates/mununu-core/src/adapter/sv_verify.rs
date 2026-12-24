@@ -427,12 +427,12 @@ pub fn sv_verify_recoverability_refined(
 pub type RefinedRecoverability = (
     PropertyVerdict,
     crate::verdict::VerdictRefinement,
-    Option<crate::adapter::recoverability::RecoverabilityAttribution>,
+    crate::adapter::recoverability::RecoverabilityAttribution,
     Vec<String>,
 );
 
 /// [`sv_verify_recoverability_refined`] that also returns the [`RecoverabilityAttribution`] of
-/// the canonical verdict (`None` only when the target atom did not parse).
+/// the canonical verdict.
 pub fn sv_verify_recoverability_refined_explained(
     lift: &SvLift,
     target: &str,
@@ -457,10 +457,8 @@ pub fn sv_verify_recoverability_refined_explained(
                     extra_predicates,
                     config_specs,
                     discover_assumptions,
-                );
-            if let Some(a) = attribution.as_mut() {
-                a.trace = a.trace.take().map(|t| names.tidy(t));
-            }
+                )?;
+            attribution.trace = attribution.trace.take().map(|t| names.tidy(t));
             Ok(((verdict, refinement, attribution, applied), start))
         },
     )
@@ -1732,6 +1730,44 @@ mod tests {
             !names.contains(&"ones8.v"),
             "the function-arg `ones8.v` must NOT be flagged (mununu#475 item 1): {findings:?}"
         );
+    }
+
+    /// mununu#1384 — through the lift: a register that takes the word a 256-word memory holds
+    /// at a free address. The exact engine does not carry the memory, so the cube ladder
+    /// answers, and on a target that is not an equality it answers `unknown`. The attribution
+    /// says where it stopped, with and without `--refine`.
+    #[test]
+    #[ignore = "requires the mununu-sva image (yosys + slang + z3); run by the e2e sweep"]
+    fn e2e_x1384_an_unknown_of_sv_verify_recoverability_says_where_the_ladder_stopped() {
+        use crate::adapter::recoverability::{LadderStop, RecoverabilityEngine};
+        let lift = lift_of(
+            "module mem_read (input logic clk, input logic we, input logic [7:0] wa,\n\
+             \x20                input logic [7:0] ra, input logic [31:0] d);\n\
+             \x20 logic [31:0] mem [0:255];\n  logic [31:0] st = 32'd0;\n\
+             \x20 always_ff @(posedge clk) begin\n\
+             \x20   if (we) mem[wa] <= d;\n    st <= mem[ra];\n  end\nendmodule\n",
+        );
+        let resets: [(String, u64); 0] = [];
+        let (verdict, attribution, _) =
+            sv_verify_recoverability_explained(&lift, "st != 0", &[], &[], &resets)
+                .expect("the verb runs")
+                .result;
+        assert_eq!(verdict, PropertyVerdict::Unknown);
+        assert_eq!(attribution.engine, RecoverabilityEngine::CubeLadder);
+        assert_eq!(attribution.ladder_stop, Some(LadderStop::TargetNotEquality));
+        let (verdict, _, attribution, _) = sv_verify_recoverability_refined_explained(
+            &lift,
+            "st != 0",
+            &[],
+            &[],
+            false,
+            &[],
+            &resets,
+        )
+        .expect("the refined verb runs")
+        .result;
+        assert_eq!(verdict, PropertyVerdict::Unknown);
+        assert_eq!(attribution.ladder_stop, Some(LadderStop::TargetNotEquality));
     }
 
     // P2 industrial anchor — recoverability on REAL OpenTitan RTL. From every reachable
