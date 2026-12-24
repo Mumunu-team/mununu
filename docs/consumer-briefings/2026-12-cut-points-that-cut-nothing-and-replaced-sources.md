@@ -38,7 +38,7 @@
 - **Class:** `lift-decision-report` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Measured in `mununu-sva` (yosys 0.71, 2026-12-24):** `cutpoint w:<a name no net has>` exits 0 and cuts nothing; `w:w[3:2]` selects nothing; `w:g[0].t` selects `g[0].t` and `g0.t`; with the brackets escaped it selects `g[0].t` alone.
 - **Tests:** `x1217_a_cut_point_outside_the_net_grammar_is_refused`, `x1217_every_cut_point_that_names_no_net_is_found_with_what_it_may_have_meant`, `e2e_x1217_every_sv_route_refuses_a_cut_point_that_names_no_net`; the `SourceReplaced` rows of `x1189_every_reader_reports_every_lift_decision` and `x1189_verify_auto_reports_the_lift_decisions_under_the_shared_kinds`, and the override row of `e2e_x1189_every_sv_route_reports_the_cuts_and_the_parameters_of_its_lift`.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 150 passed, 0 failed, 0 CRASHED — head ebc2aa88 (`make e2e` in `mununu-sva`, on `main` c73e9e07).
 
 ## Not covered here
 
