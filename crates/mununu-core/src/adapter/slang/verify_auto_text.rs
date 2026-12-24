@@ -1264,6 +1264,29 @@ impl super::verify_auto::LadderStep {
     }
 }
 
+impl super::verify_auto::NoRescue {
+    /// Why no step of the re-plan searched on the row, for the row's reason.
+    fn one_line(&self) -> String {
+        match self {
+            Self::SwitchedOff => "the run switched the re-plan off (`--no-rescue` on `sv verify-auto`, API \
+                                  `rescue: false`), so the row stands as the first pass left it. Run \
+                                  without that option and the step for this property's class runs"
+                .to_string(),
+            Self::ShapeNotTaken { takes } => format!(
+                "no step of the re-plan takes a property of this shape: {takes}. More time will \
+                 not help. Write the property in a form a step takes if it can be; otherwise \
+                 this is a mununu limitation and nothing in the design changes it"
+            ),
+            Self::Declined { step, why } => format!(
+                "the {step} takes this property's shape and could not be set up on this design: \
+                 {why}. More time will not help. An atom has to compare a register, a port or \
+                 an input the model has; one already so that still declines is a mununu \
+                 limitation — please report the property"
+            ),
+        }
+    }
+}
+
 impl BottomReason {
     /// One-line rendering for the CLI, carrying the budget name where there is one.
     pub fn one_line(&self) -> String {
@@ -1362,6 +1385,12 @@ impl BottomReason {
                 trap.one_line(),
                 ladder.one_line()
             ),
+            Self::RescueNotRun { cause } => {
+                format!(
+                    "no step of the re-plan searched on this row — {}",
+                    cause.one_line()
+                )
+            }
             Self::UnestablishedInitialCubes {
                 free_dimensions,
                 cap,

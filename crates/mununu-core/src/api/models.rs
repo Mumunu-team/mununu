@@ -3444,6 +3444,7 @@ pub struct BottomReasonView {
     /// | `safety-shape-not-reducible` | the property's SHAPE is outside the forms the rescue lane decides (`detail` lists them) — a bigger budget **cannot** help; write the assertion in one of those forms. One already in them that still declines is a mununu limitation to report |
     /// | `no-state-model-non-safety` | zero state registers; a modelling issue, not an engine cap |
     /// | `recoverability-not-decided` | an `AG EF` row (mununu#1319): no trap certificate refuted it and the recoverability check returned no verdict. `detail` says what each step did — free leaves in the target's cone that kept the trap search from running (vendor the module, drop the cut point or provide the driver), or the obstacle the check met. More time is not the response; a wall-clock stop of either step is `budget-expired` |
+    /// | `rescue-not-run` | no step of the re-plan searched on the row, and `detail` says which of three it is (mununu#1391): the run switched the re-plan off (`--no-rescue`, `rescue: false`) — run without it; no step takes a property of this shape (`detail` lists the shapes) — rewrite the property or accept the unknown; or the step that takes the shape could not be set up on this design (`detail` names the signal). More time does **not** help in any of the three |
     /// | `not-attempted` | filtered out before any engine ran |
     /// | `unclassified-bottom` | cause not established — do **not** treat as distinct-from-abstain |
     ///
@@ -4508,6 +4509,42 @@ mod bottom_reason_view_tests {
             "{}",
             r.detail
         );
+    }
+
+    /// mununu#1391 — the reason of a row no step of the re-plan searched on crosses the API
+    /// boundary under its own tag, for each of its three causes, with the cause in `detail`.
+    #[test]
+    fn x1391_the_rescue_not_run_reason_crosses_the_api_with_its_cause() {
+        use crate::adapter::slang::verify_auto::NoRescue;
+        for (cause, expect) in [
+            (NoRescue::SwitchedOff, "rescue: false"),
+            (
+                NoRescue::ShapeNotTaken {
+                    takes: "the reachability rescue takes `EF p`".to_string(),
+                },
+                "takes `EF p`",
+            ),
+            (
+                NoRescue::Declined {
+                    step: "safety rescue".to_string(),
+                    why: "no signal `nosuch`".to_string(),
+                },
+                "nosuch",
+            ),
+        ] {
+            let report = AutoVerifyReport {
+                properties: vec![bottom_prop(Some(BottomReason::RescueNotRun { cause }))],
+                ..Default::default()
+            };
+            let view = SvVerifyAutoResponse::from(&report);
+            let r = view.properties[0]
+                .bottom_reason
+                .as_ref()
+                .expect("the reason crosses the API boundary");
+            assert_eq!(r.kind, "rescue-not-run");
+            assert_eq!(r.determinism, "reproducible");
+            assert!(r.detail.contains(expect), "{}", r.detail);
+        }
     }
 
     /// `decided_by` must vary PER PROPERTY within a single report.

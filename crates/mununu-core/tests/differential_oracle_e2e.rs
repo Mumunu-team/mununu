@@ -2116,6 +2116,79 @@ fn e2e_x1319_an_ag_ef_row_neither_recoverability_step_decides_carries_the_reason
     );
 }
 
+/// mununu#1391 — through the lift: a row no step of the re-plan searches on ships `unknown`
+/// with `bottom_reason` = `rescue-not-run` and its cause. Two causes on one design: an `AG EF`
+/// whose target is not an equality (no step takes it), and the same recoverability row of
+/// `e2e_x1319_…` with the re-plan switched off. Both read `unclassified-bottom`.
+#[test]
+#[ignore = "requires the mununu-sva image (slang + yosys); run by the e2e sweep"]
+fn e2e_x1391_a_row_no_step_of_the_replan_searches_on_carries_the_cause() {
+    use mununu_core::adapter::slang::verify_auto::{BottomReason, NoRescue};
+    let run = |guarantee: &str, opts: &VerifyAutoOptions| {
+        let src = format!("// @mununu_guarantee {guarantee}\n{WIDE_RECOVERY_SV}");
+        verify_auto(
+            &[("widerec.sv".to_string(), src)],
+            &YosysOptions {
+                top: Some("widerec".to_string()),
+                ..Default::default()
+            },
+            opts,
+        )
+        .expect("verify_auto")
+    };
+    let off = VerifyAutoOptions {
+        rescue_bottom_safety: false,
+        rescue_bottom_liveness: false,
+        rescue_bottom_recoverability: false,
+        ..VerifyAutoOptions::default()
+    };
+    for (case, guarantee, opts, expect) in [
+        (
+            "a target that is not an equality",
+            "nu Y. ((mu X. ((st != 1) or <> X)) and [] Y)",
+            &VerifyAutoOptions::default(),
+            "an operator other than `==`",
+        ),
+        (
+            "the re-plan switched off",
+            "nu Y. ((mu X. ((st == 0) or <> X)) and [] Y)",
+            &off,
+            "--no-rescue",
+        ),
+    ] {
+        let report = run(guarantee, opts);
+        let prop = report.properties.first().expect("one property");
+        assert!(
+            matches!(prop.outcome, VerifyOutcome::Unknown { .. }),
+            "{case}: {:?} (decided by {:?})",
+            prop.outcome,
+            prop.decided_by
+        );
+        let reason = prop
+            .bottom_reason
+            .as_ref()
+            .expect("an unknown row has a reason");
+        let BottomReason::RescueNotRun { cause } = reason else {
+            panic!("{case}: {reason:?}");
+        };
+        assert_eq!(
+            matches!(cause, NoRescue::SwitchedOff),
+            case == "the re-plan switched off",
+            "{case}: {cause:?}"
+        );
+        let line = reason.one_line();
+        assert!(line.contains(expect), "{case}: {line}");
+        assert!(
+            !report
+                .notes
+                .iter()
+                .any(|n| n.kind == "bottom-reason" && n.summary.contains("not classified")),
+            "{case}: {:?}",
+            report.notes.iter().map(|n| &n.summary).collect::<Vec<_>>()
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires the mununu-sva image (slang + yosys + verilator); run by the e2e sweep"]
 fn e2e_p3_verilator_replays_ag_ef_trap_counterexample() {

@@ -5542,6 +5542,7 @@ pub(crate) fn replan_merged(
                     BottomReason::UnclassifiedBottom
                         | BottomReason::SafetyShapeNotReducible
                         | BottomReason::NoStateModelNonSafety
+                        | BottomReason::RescueNotRun { .. }
                 )
             )
         {
@@ -8990,6 +8991,7 @@ pub(crate) fn escalate_bottom_with_slice(
         })
         .collect();
 
+    let stateless_model = design_stateless(design_btor2);
     let mut notes = Vec::new();
     for prop in report.properties.iter_mut() {
         if !matches!(prop.outcome, VerifyOutcome::Unknown { .. }) {
@@ -9068,6 +9070,8 @@ pub(crate) fn escalate_bottom_with_slice(
         // mununu#1319 — what the two recoverability steps did, when both ran and neither decided.
         let mut trap_step: Option<TrapStep> = None;
         let mut ladder_step: Option<LadderStep> = None;
+        // mununu#1391 — why no step searched on the row, when none did.
+        let mut no_rescue: Option<NoRescue> = None;
         let Ok(formula) = mu_parser::parse(&prop.formula) else {
             continue;
         };
@@ -9088,6 +9092,14 @@ pub(crate) fn escalate_bottom_with_slice(
                 let rescued = match rescued {
                     Ok(v) => Some(v),
                     Err(why) => {
+                        // A shape the lane does not reduce keeps `safety-shape-not-reducible`
+                        // (the classifier below); a monitor it could not build is named here.
+                        if !matches!(
+                            why,
+                            crate::adapter::reach_rescue::RescueDecline::ShapeNotReducible
+                        ) {
+                            no_rescue = Some(NoRescue::of_decline("safety rescue", &why));
+                        }
                         notes.push(VerificationNote {
                             kind: "safety-rescue-declined".into(),
                             level: NoteLevel::ScopeCaveat,
@@ -9223,7 +9235,14 @@ pub(crate) fn escalate_bottom_with_slice(
                                 fairness_atoms,
                             ));
                         }
-                        LivenessVerdict::Inconclusive => {}
+                        // mununu#1391 — the members that refused or stopped, by name, as on
+                        // the safety and `EF` lanes.
+                        LivenessVerdict::Inconclusive => attribute_portfolio_abstention(
+                            prop,
+                            &reach,
+                            slice_expired || row_budget.expired(),
+                            &mut notes,
+                        ),
                     }
                 }
                 if !handled
@@ -9257,7 +9276,14 @@ pub(crate) fn escalate_bottom_with_slice(
                             prop.outcome = VerifyOutcome::Violated { false_cells: 0 };
                             notes.push(liveness_rescue_note(&prop.name, "VIOLATED", &engines));
                         }
-                        LivenessVerdict::Inconclusive => {}
+                        // mununu#1391 — the members that refused or stopped, by name, as on
+                        // the safety and `EF` lanes.
+                        LivenessVerdict::Inconclusive => attribute_portfolio_abstention(
+                            prop,
+                            &reach,
+                            slice_expired || row_budget.expired(),
+                            &mut notes,
+                        ),
                     }
                 }
                 if !handled
@@ -9398,6 +9424,9 @@ pub(crate) fn escalate_bottom_with_slice(
                         }
                     }
                 }
+                if !handled && trap_step.is_none() && ladder_step.is_none() {
+                    no_rescue = Some(no_liveness_step(design_btor2, &formula, reset_pinned, opts));
+                }
             }
             // Plan 2 / B2 (2026-10-18) — a plain `EF p` the cube left ⊥ is a reachability question
             // on its DUAL: `AG !p` violated ⇒ `EF p` holds (the portfolio's path reaches `p`),
@@ -9446,24 +9475,50 @@ pub(crate) fn escalate_bottom_with_slice(
                     Ok((RescueVerdict::Contradiction, reach)) => {
                         attribute_portfolio_contradiction(prop, &reach, &mut notes)
                     }
-                    Err(why) => notes.push(VerificationNote {
-                        kind: "reachability-rescue-declined".into(),
-                        level: NoteLevel::ScopeCaveat,
-                        summary: format!(
-                            "`{}`: the reachability-rescue lane declined on the dual — {why}",
-                            prop.name
-                        ),
-                        detail: "A plain `EF p` the cube left ⊥ is decided by the reachability \
+                    Err(why) => {
+                        no_rescue = Some(NoRescue::of_decline("reachability rescue", &why));
+                        notes.push(VerificationNote {
+                            kind: "reachability-rescue-declined".into(),
+                            level: NoteLevel::ScopeCaveat,
+                            summary: format!(
+                                "`{}`: the reachability-rescue lane declined on the dual — {why}",
+                                prop.name
+                            ),
+                            detail:
+                                "A plain `EF p` the cube left ⊥ is decided by the reachability \
                                  portfolio on its dual `AG !p` (a `bad := p` monitor). When the \
                                  dual's monitor cannot be emitted the ⊥ stands; the reason names \
                                  the leaf or shape, not a resource — a bigger budget will not help."
-                            .into(),
-                        items: Vec::new(),
-                        property: Some(prop.name.clone()),
-                    }),
+                                    .into(),
+                            items: Vec::new(),
+                            property: Some(prop.name.clone()),
+                        })
+                    }
                 }
             }
-            _ => {}
+            // mununu#1391 — the rows no arm above takes, each with its cause.
+            PropertyClass::Safety => no_rescue = Some(NoRescue::SwitchedOff),
+            PropertyClass::Reachability => {
+                no_rescue = Some(
+                    if crate::adapter::reach_rescue::reduce_ef_target(&formula).is_none() {
+                        NoRescue::ShapeNotTaken {
+                            takes: "the reachability rescue takes `EF p` with `p` a boolean of \
+                                    comparisons of one register, port or input with a constant"
+                                .to_string(),
+                        }
+                    } else {
+                        NoRescue::SwitchedOff
+                    },
+                );
+            }
+            PropertyClass::Mixed | PropertyClass::Propositional => {
+                no_rescue = Some(NoRescue::ShapeNotTaken {
+                    takes: "the steps take an `AG` safety property, a plain `EF p`, a response \
+                            `AG (a -> AF b)` and a recoverability property \
+                            `AG EF (REGISTER == VALUE)`, and this row is none of them"
+                        .to_string(),
+                });
+            }
         }
         // mununu#1073 — a reopened row the fair-cycle arm decided carries no withheld violation.
         if !matches!(prop.outcome, VerifyOutcome::Unknown { .. })
@@ -9498,6 +9553,18 @@ pub(crate) fn escalate_bottom_with_slice(
             notes.push(bottom_reason_note(&prop.name, reason.clone()));
             prop.bottom_reason = Some(reason);
         }
+        // mununu#1391 — a row no step searched on names why. After the budget attribution, for
+        // the same reason. A non-safety row of a model with no state keeps
+        // `no-state-model-non-safety` (the classifier below): that is the cause a user can act on.
+        if matches!(prop.outcome, VerifyOutcome::Unknown { .. })
+            && prop.bottom_reason.is_none()
+            && let Some(cause) = no_rescue
+            && (formula.property_class() == PropertyClass::Safety || !stateless_model)
+        {
+            let reason = BottomReason::RescueNotRun { cause };
+            notes.push(bottom_reason_note(&prop.name, reason.clone()));
+            prop.bottom_reason = Some(reason);
+        }
         let row_ms = u64::try_from(row_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
         *report
             .property_wall_ms
@@ -9519,7 +9586,6 @@ pub(crate) fn escalate_bottom_with_slice(
     // is degenerate on a stateless model). Prevents ⊥ from a fundamental modelling
     // issue (which calls for a fix) from being confused with ⊥ from a resource cap
     // (which calls for a raise).
-    let stateless_model = design_stateless(design_btor2);
     for prop in report.properties.iter_mut() {
         if !matches!(prop.outcome, VerifyOutcome::Unknown { .. }) {
             continue;
@@ -9728,6 +9794,15 @@ pub enum BottomReason {
         /// What the recoverability ladder returned.
         ladder: LadderStep,
     },
+    /// mununu#1391 — no step of the ⊥ re-plan searched on this row, and the cause is known: the
+    /// run switched the re-plan off, no step takes a property of this shape, or the step that
+    /// takes it could not build its monitor on this design. It was `unclassified-bottom` with a
+    /// note that guessed "a resource abstain". Reproducible — a property of the row, the
+    /// design and the options, not of the clock.
+    RescueNotRun {
+        /// Which of the three it is.
+        cause: NoRescue,
+    },
     /// The property was **never attempted** — filtered out before any engine ran.
     /// mununu#579 — this report contradicts **itself**: two properties of the same model came back
     /// with definite verdicts that cannot both be right.
@@ -9801,6 +9876,96 @@ pub enum LadderStep {
         /// The error.
         error: String,
     },
+}
+
+/// mununu#1391 — why no step of the ⊥ re-plan searched on a row ([`BottomReason::RescueNotRun`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoRescue {
+    /// The run asked for no re-plan (`--no-rescue`, API `rescue: false`).
+    SwitchedOff,
+    /// No step takes a property of this shape.
+    ShapeNotTaken {
+        /// The shapes the steps for this row's class take, and where this row departs.
+        takes: String,
+    },
+    /// The step that takes the row's shape could not be set up on this design.
+    Declined {
+        /// The step, in the report's words (`safety rescue`, `reachability rescue`, …).
+        step: String,
+        /// The step's own reason; it names the leaf or the shape.
+        why: String,
+    },
+}
+
+impl NoRescue {
+    /// From a decline of the reach rescue: a shape it does not reduce, or a monitor it could
+    /// not build.
+    fn of_decline(step: &str, decline: &crate::adapter::reach_rescue::RescueDecline) -> Self {
+        use crate::adapter::reach_rescue::RescueDecline;
+        match decline {
+            RescueDecline::ShapeNotReducible => Self::ShapeNotTaken {
+                takes: format!(
+                    "the {step} takes {}",
+                    crate::adapter::reach_rescue::accepted_safety_shapes()
+                ),
+            },
+            RescueDecline::MonitorEmissionFailed(_)
+            | RescueDecline::MonitoredDesignUnparseable(_) => Self::Declined {
+                step: step.to_string(),
+                why: decline.to_string(),
+            },
+        }
+    }
+}
+
+/// mununu#1391 — why a liveness-class row reached no step of the re-plan: the two steps of the
+/// class are the response rescue (`AG (a -> AF b)`) and the recoverability steps
+/// (`AG EF (REGISTER == VALUE)`). Called only when none of them searched.
+fn no_liveness_step(
+    design_btor2: &str,
+    formula: &crate::mu_calculus::Formula,
+    reset_pinned: bool,
+    opts: &VerifyAutoOptions,
+) -> NoRescue {
+    use crate::adapter::btor2::predicate_expr::CmpOp;
+    use crate::adapter::liveness_rescue::{
+        reduce_ag_ef_target, reduce_response_shape, response_monitor_refusal,
+    };
+    if let Some(good) = reduce_ag_ef_target(formula) {
+        return if !opts.rescue_bottom_recoverability {
+            NoRescue::SwitchedOff
+        } else if good.op != CmpOp::Eq {
+            NoRescue::ShapeNotTaken {
+                takes: format!(
+                    "the recoverability steps take `AG EF (REGISTER == VALUE)`, and this row's target compares `{}` with an operator other than `==`",
+                    good.signal
+                ),
+            }
+        } else {
+            // Both gates passed, so the steps ran: the caller does not ask in that case.
+            NoRescue::ShapeNotTaken {
+                takes: "the recoverability steps take `AG EF (REGISTER == VALUE)`".to_string(),
+            }
+        };
+    }
+    if reduce_response_shape(formula).is_some() {
+        if !opts.rescue_bottom_liveness {
+            return NoRescue::SwitchedOff;
+        }
+        // The fair-cycle monitor is tried first and the plain one second; the row reaches here
+        // when the plain one could not be built either, so its reason is the one that stands.
+        let why = response_monitor_refusal(design_btor2, formula, &[], reset_pinned)
+            .unwrap_or_else(|| "its monitor could not be built".to_string());
+        return NoRescue::Declined {
+            step: "response-liveness rescue".to_string(),
+            why,
+        };
+    }
+    NoRescue::ShapeNotTaken {
+        takes: "the liveness steps take a response `AG (a -> AF b)` (`a |-> s_eventually b`) and a recoverability property `AG EF (REGISTER == VALUE)` with one comparison as its \
+                target, and this row is neither"
+            .to_string(),
+    }
 }
 
 /// mununu#553 ask 2 — would re-running the SAME command on the SAME commit produce this `⊥`
@@ -9897,6 +10062,7 @@ impl BottomReason {
             | Self::ViolationWithoutFairness { .. }
             | Self::UnestablishedInitialCubes { .. }
             | Self::ReportSelfContradiction { .. }
+            | Self::RescueNotRun { .. }
             | Self::NotAttempted => BottomDeterminism::Reproducible,
         }
     }
@@ -9923,6 +10089,7 @@ impl BottomReason {
             }
             Self::ReportSelfContradiction { .. } => "report-self-contradiction",
             Self::RecoverabilityNotDecided { .. } => "recoverability-not-decided",
+            Self::RescueNotRun { .. } => "rescue-not-run",
             Self::NotAttempted => "not-attempted",
         }
     }
@@ -13281,6 +13448,234 @@ mod tests {
                 own[0].summary
             );
         }
+    }
+
+    /// mununu#1391 — a row no step of the re-plan searches on carries the cause as its
+    /// `bottom_reason`, for every arm of `escalate_bottom` that can leave a row without a search:
+    /// the re-plan switched off, a shape no step takes, and a step that could not build its
+    /// monitor (the missing signal is named). Two rows keep the reason they had: a safety shape
+    /// outside the rescue's forms, and a non-safety row of a model with no state. On the parent
+    /// every row of the first group read `unclassified-bottom`.
+    #[test]
+    fn x1391_a_row_no_step_searches_on_names_why() {
+        const DESIGN: &str =
+            "1 sort bitvec 4\n2 state 1 big\n3 zero 1\n4 init 1 2 3\n5 next 1 2 2\n";
+        const NO_STATE: &str = "1 sort bitvec 1\n2 input 1 a\n3 output 2 o\n";
+        #[derive(Debug)]
+        enum Want {
+            Off,
+            Shape(&'static str),
+            Declined(&'static str, &'static str),
+            Tag(&'static str),
+        }
+        let on = VerifyAutoOptions::default();
+        let off = VerifyAutoOptions {
+            rescue_bottom_safety: false,
+            rescue_bottom_liveness: false,
+            rescue_bottom_recoverability: false,
+            ..VerifyAutoOptions::default()
+        };
+        let cases: Vec<(&str, &str, &str, &VerifyAutoOptions, Want)> = vec![
+            (
+                "safety, off",
+                DESIGN,
+                "nu X. ((big == 0) && [] X)",
+                &off,
+                Want::Off,
+            ),
+            (
+                "safety, a signal the model lacks",
+                DESIGN,
+                "nu X. ((nosuch == 0) && [] X)",
+                &on,
+                Want::Declined("safety rescue", "nosuch"),
+            ),
+            (
+                "safety, a shape outside the forms",
+                DESIGN,
+                "nu X. ((<> (big == 0)) && [] X)",
+                &on,
+                Want::Tag("safety-shape-not-reducible"),
+            ),
+            (
+                "EF, off",
+                DESIGN,
+                "mu Z. ((big == 1) || <> Z)",
+                &off,
+                Want::Off,
+            ),
+            (
+                "EF, a signal the model lacks",
+                DESIGN,
+                "mu Z. ((nosuch == 1) || <> Z)",
+                &on,
+                Want::Declined("reachability rescue", "nosuch"),
+            ),
+            (
+                "AF, not a plain EF",
+                DESIGN,
+                "mu Z. ((big == 1) || [] Z)",
+                &on,
+                Want::Shape("reachability rescue takes `EF p`"),
+            ),
+            (
+                "AG EF, off",
+                DESIGN,
+                "nu Y. ((mu X. ((big == 0) || <> X)) && [] Y)",
+                &off,
+                Want::Off,
+            ),
+            (
+                "AG EF, a target that is not an equality",
+                DESIGN,
+                "nu Y. ((mu X. ((big != 1) || <> X)) && [] Y)",
+                &on,
+                Want::Shape("compares `big` with an operator other than `==`"),
+            ),
+            (
+                "response, off",
+                DESIGN,
+                "nu Z. ((!(big == 1) || mu Y. ((big == 2) || [] Y)) && [] Z)",
+                &off,
+                Want::Off,
+            ),
+            (
+                "response, a signal the model lacks",
+                DESIGN,
+                "nu Z. ((!(big == 1) || mu Y. ((nosuch == 2) || [] Y)) && [] Z)",
+                &on,
+                Want::Declined("response-liveness rescue", "nosuch"),
+            ),
+            (
+                "AG (a -> EF b), neither liveness shape",
+                DESIGN,
+                "nu Z. ((!(big == 1) || mu Y. ((big == 2) || <> Y)) && [] Z)",
+                &on,
+                Want::Shape("this row is neither"),
+            ),
+            (
+                "no state, non-safety",
+                NO_STATE,
+                "nu Z. ((!(a == 1) || mu Y. ((a == 0) || <> Y)) && [] Z)",
+                &on,
+                Want::Tag("no-state-model-non-safety"),
+            ),
+        ];
+        for (case, design, formula, opts, want) in cases {
+            let mut report = AutoVerifyReport {
+                properties: vec![recover_row(
+                    "row",
+                    formula,
+                    VerifyOutcome::Unknown { unknown_cells: 1 },
+                )],
+                ..Default::default()
+            };
+            let notes = escalate_bottom(&mut report, design, false, opts, &[]);
+            let row = &report.properties[0];
+            assert!(
+                matches!(row.outcome, VerifyOutcome::Unknown { .. }),
+                "{case}: {:?}",
+                row.outcome
+            );
+            let reason = row
+                .bottom_reason
+                .as_ref()
+                .expect("an unknown row has a reason");
+            let line = reason.one_line();
+            match (&want, reason) {
+                (
+                    Want::Off,
+                    BottomReason::RescueNotRun {
+                        cause: NoRescue::SwitchedOff,
+                    },
+                ) => {
+                    assert!(
+                        line.contains("--no-rescue") && line.contains("rescue: false"),
+                        "{line}"
+                    );
+                }
+                (
+                    Want::Shape(text),
+                    BottomReason::RescueNotRun {
+                        cause: NoRescue::ShapeNotTaken { takes },
+                    },
+                ) => assert!(takes.contains(text), "{case}: {takes}"),
+                (
+                    Want::Declined(step, signal),
+                    BottomReason::RescueNotRun {
+                        cause: NoRescue::Declined { step: got, why },
+                    },
+                ) => {
+                    assert_eq!(got, step, "{case}");
+                    assert!(why.contains(signal), "{case}: {why}");
+                    assert!(line.contains(signal), "{case}: {line}");
+                }
+                (Want::Tag(tag), other) => assert_eq!(other.tag(), *tag, "{case}"),
+                (want, got) => panic!("{case}: wanted {want:?}, got {got:?}"),
+            }
+            if !matches!(want, Want::Tag(_)) {
+                assert_eq!(reason.tag(), "rescue-not-run", "{case}");
+                assert_eq!(
+                    reason.determinism(),
+                    BottomDeterminism::Reproducible,
+                    "{case}"
+                );
+            }
+            let own: Vec<&VerificationNote> =
+                notes.iter().filter(|n| n.kind == "bottom-reason").collect();
+            assert_eq!(own.len(), 1, "{case}: {notes:?}");
+            assert!(
+                !own[0].summary.contains("not classified"),
+                "{case}: {}",
+                own[0].summary
+            );
+        }
+    }
+
+    /// mununu#1391 — a response row the reach portfolio returns inconclusive on within an intact
+    /// budget names the members that refused, as the safety and `EF` lanes do. On the image a
+    /// subprocess member may decide the row; then the verdict is the true one (`q` never leaves
+    /// 0, so a request at `q == 0` is never answered by `q == 1`).
+    #[test]
+    fn x1391_a_response_row_the_portfolio_decides_nothing_on_names_the_members() {
+        let mut report = AutoVerifyReport {
+            properties: vec![recover_row(
+                "answered",
+                "nu Z. ((!(q == 0) || mu Y. ((q == 1) || [] Y)) && [] Z)",
+                VerifyOutcome::Unknown { unknown_cells: 1 },
+            )],
+            ..Default::default()
+        };
+        let notes = escalate_bottom(
+            &mut report,
+            ARRAY_DESIGN,
+            false,
+            &VerifyAutoOptions::default(),
+            &[],
+        );
+        let row = &report.properties[0];
+        if !matches!(row.outcome, VerifyOutcome::Unknown { .. }) {
+            assert_eq!(
+                row.outcome,
+                VerifyOutcome::Violated { false_cells: 0 },
+                "{row:?}"
+            );
+            return;
+        }
+        match &row.bottom_reason {
+            Some(BottomReason::EngineDidNotComplete { engine, detail }) => {
+                assert_eq!(engine, "reach-portfolio");
+                assert!(detail.contains("native"), "{detail}");
+            }
+            other => panic!("expected the portfolio's refusal as the reason, got {other:?}"),
+        }
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.kind == "portfolio-refused" && !n.items.is_empty()),
+            "{:?}",
+            notes.iter().map(|n| &n.kind).collect::<Vec<_>>()
+        );
     }
 
     /// mununu#1319 — every answer of the trap step, read from what the search returned, and

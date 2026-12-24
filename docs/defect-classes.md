@@ -928,8 +928,17 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | any row with a reason set before the re-plan (an engine that did not complete, a contradiction, a memory ceiling) | that reason stays | already correct (mununu#728, `escalate_bottom_keeps_a_budget_expired_reason_through_classification`) |
 | a safety row or an `EF` row the reach portfolio returns inconclusive on | the members that refused or abstained, by name | already correct (`escalate_bottom_attributes_an_instant_inconclusive_to_the_refusing_members`) |
 | a safety row in none of the forms the rescue takes | `safety-shape-not-reducible` | already correct (mununu#492) |
-| a response row the liveness rescue returns inconclusive on | `unclassified-bottom` | open: mununu#1391 |
-| an `EF` row whose rescue declined (`reachability-rescue-declined` note) | `unclassified-bottom` | open: mununu#1391 |
-| an `AG EF` row whose target is not `REG == VALUE`, or whose rescue is switched off | `unclassified-bottom`; no step runs | open: mununu#1391 |
+| a response row the liveness rescue returns inconclusive on (with or without a `GF` assumption) | `engine-did-not-complete` for `reach-portfolio`, the members that refused or stopped by name; it read `unclassified-bottom` | mununu#1391 |
+| an `EF` row whose rescue could not build the monitor of its dual (`reachability-rescue-declined` note) | `rescue-not-run`, cause *declined*, with the rescue's reason (it names the signal); it read `unclassified-bottom` | mununu#1391 |
+| a safety row in one of the rescue's forms whose monitor could not be built (`safety-rescue-declined` note) | `rescue-not-run`, cause *declined*; it read `unclassified-bottom`. Found while enumerating for mununu#1391 | mununu#1391 |
+| a response row whose monitor could not be built (an atom that binds no signal) | `rescue-not-run`, cause *declined*, with the emitter's reason; the reason was dropped | mununu#1391 |
+| an `AG EF` row whose target is one comparison other than `==` | `rescue-not-run`, cause *shape not taken*, naming the signal | mununu#1391 |
+| a liveness-class row that is neither a response nor an `AG EF` of one comparison (`AG (a -> EF b)`, a compound target) | `rescue-not-run`, cause *shape not taken* | mununu#1391 |
+| a reachability-class row that is not a plain `EF p` (`AF p`) | `rescue-not-run`, cause *shape not taken* | mununu#1391 |
+| a row of the mixed or propositional class | `rescue-not-run`, cause *shape not taken* | mununu#1391; no fixture reaches it (read from the code) |
+| any row with the re-plan switched off (`--no-rescue`, API `rescue: false`) | `rescue-not-run`, cause *switched off*, naming the option | mununu#1391 |
+| a non-safety row of a model with no state | `no-state-model-non-safety` stays | already correct (`x1391_a_row_no_step_searches_on_names_why`) |
 
-**Enumerating test:** `x1319_a_recoverability_row_neither_step_decides_names_what_each_step_did` (the three ways the trap step certifies nothing, end to end through the re-plan); `x1319_every_step_answer_has_its_sentence_and_a_budget_stop_keeps_its_reason` (exhaustive over `TrapStep` and `LadderStep`); `x1319_the_recoverability_reason_crosses_the_api_with_its_tag_and_leaves`.
+**Enumerating test:** `x1319_a_recoverability_row_neither_step_decides_names_what_each_step_did` (the three ways the trap step certifies nothing, end to end through the re-plan); `x1319_every_step_answer_has_its_sentence_and_a_budget_stop_keeps_its_reason` (exhaustive over `TrapStep` and `LadderStep`); `x1319_the_recoverability_reason_crosses_the_api_with_its_tag_and_leaves`; `x1391_a_row_no_step_searches_on_names_why` (one row per arm of `escalate_bottom` that can leave a row without a search); `x1391_a_response_row_the_portfolio_decides_nothing_on_names_the_members`; `x1391_the_rescue_not_run_reason_crosses_the_api_with_its_cause`. End to end: `e2e_x1391_a_row_no_step_of_the_replan_searches_on_carries_the_cause`.
+
+**Still `unclassified-bottom`:** a row a step searched on within its budget and returned nothing for, where the step keeps no reason of its own (a safety or `EF` row the portfolio's members decided nothing on is attributed; a formula that does not parse is not). That tag now means what its text says: the cause is not established.
