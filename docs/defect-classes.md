@@ -912,3 +912,22 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 **Readers of the change** (a folded region's state names changed): formulas (a bare state name matches by prefix, `<variable>_<value>` through the state's valuation: `xstate_assign_drives_a_folded_variable_and_its_event_stays_the_controllers`); the controller emitted as XState JSON (`--output-format xstate`) lists the folded names as its states; the shipped example machines declare no context and translate as before.
 
 **Enumerating test:** `x1375_every_way_a_variable_is_written_has_a_mode`; `x1375_a_variable_one_region_drives_is_folded_into_its_states`; `x1375_a_variable_two_regions_drive_is_shared_through_set_labels`; `x1362_a_context_variable_is_free_and_not_the_controllers` for the free reading.
+
+### `bottom-reason-attribution`
+
+**What varies:** the step of the ⊥ re-plan that leaves an `sv verify-auto` row undecided, against the row's `bottom_reason`. A step that knows why it decided nothing puts that in the field; a note alone is not enough, because the field is what the CLI's report, the API and a gate read. The steps were enumerated from the arms of `escalate_bottom`.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| `AG EF`: the trap search withheld on a free leaf (an undriven net, a cut point), the recoverability check returned no verdict | `recoverability-not-decided`, the leaves and the check's obstacle in `detail`; it read `unclassified-bottom` | mununu#1319 |
+| `AG EF`: the trap search ran and certified nothing, or had no candidate; the check returned no verdict | `recoverability-not-decided` with what each step did | mununu#1319 |
+| `AG EF`: the recoverability check stopped on an error | `recoverability-not-decided` with the error's text; the error was dropped and the row said nothing | mununu#1319 |
+| `AG EF`: the trap search or the check stopped on the rescue slice or the row's budget | `budget-expired` | already correct (`x1319_every_step_answer_has_its_sentence_and_a_budget_stop_keeps_its_reason`) |
+| any row with a reason set before the re-plan (an engine that did not complete, a contradiction, a memory ceiling) | that reason stays | already correct (mununu#728, `escalate_bottom_keeps_a_budget_expired_reason_through_classification`) |
+| a safety row or an `EF` row the reach portfolio returns inconclusive on | the members that refused or abstained, by name | already correct (`escalate_bottom_attributes_an_instant_inconclusive_to_the_refusing_members`) |
+| a safety row in none of the forms the rescue takes | `safety-shape-not-reducible` | already correct (mununu#492) |
+| a response row the liveness rescue returns inconclusive on | `unclassified-bottom` | open: mununu#1391 |
+| an `EF` row whose rescue declined (`reachability-rescue-declined` note) | `unclassified-bottom` | open: mununu#1391 |
+| an `AG EF` row whose target is not `REG == VALUE`, or whose rescue is switched off | `unclassified-bottom`; no step runs | open: mununu#1391 |
+
+**Enumerating test:** `x1319_a_recoverability_row_neither_step_decides_names_what_each_step_did` (the three ways the trap step certifies nothing, end to end through the re-plan); `x1319_every_step_answer_has_its_sentence_and_a_budget_stop_keeps_its_reason` (exhaustive over `TrapStep` and `LadderStep`); `x1319_the_recoverability_reason_crosses_the_api_with_its_tag_and_leaves`.

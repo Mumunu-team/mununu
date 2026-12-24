@@ -9040,6 +9040,9 @@ pub(crate) fn escalate_bottom_with_slice(
         crate::adapter::reach_rescue::set_monitor_dump_tag(Some(&prop.name));
         let mut lane: &str = "none";
         let mut slice_expired = false;
+        // mununu#1319 — what the two recoverability steps did, when both ran and neither decided.
+        let mut trap_step: Option<TrapStep> = None;
+        let mut ladder_step: Option<LadderStep> = None;
         let Ok(formula) = mu_parser::parse(&prop.formula) else {
             continue;
         };
@@ -9281,6 +9284,9 @@ pub(crate) fn escalate_bottom_with_slice(
                     // A search the slice cut short may have missed the trap: a residual ⊥ is then
                     // (also) a budget abstention, attributed after the arm like the other lanes'.
                     slice_expired |= trap_slice_expired && trap.certificate.is_none();
+                    if trap.certificate.is_none() {
+                        trap_step = Some(TrapStep::of(&trap));
+                    }
                 }
                 if !handled
                     && opts.rescue_bottom_recoverability
@@ -9317,6 +9323,13 @@ pub(crate) fn escalate_bottom_with_slice(
                         verify_recoverability_scalable(design_btor2, &good_str, &[])
                             .map(|v| (v, RecoverabilityEngine::CubeLadder))
                     };
+                    // mununu#1319 — an error of the ladder was dropped here: the row stayed ⊥ with
+                    // nothing said. It is the row's reason now, in the ladder's own words.
+                    if let Err(error) = &recov {
+                        ladder_step = Some(LadderStep::Failed {
+                            error: error.clone(),
+                        });
+                    }
                     if let Ok((v, engine)) = recov {
                         match v {
                             PropertyVerdict::Holds => {
@@ -9346,8 +9359,17 @@ pub(crate) fn escalate_bottom_with_slice(
                                         &good_str,
                                     );
                                 notes.push(recoverability_bot_reason_note(&prop.name, &diag));
+                                ladder_step = Some(LadderStep::Abstained {
+                                    rung: engine.as_str().to_string(),
+                                    obstacle: diag.hint(),
+                                });
                             }
-                            PropertyVerdict::Skipped => {}
+                            PropertyVerdict::Skipped => {
+                                ladder_step = Some(LadderStep::Abstained {
+                                    rung: engine.as_str().to_string(),
+                                    obstacle: "it reported the target as skipped".to_string(),
+                                });
+                            }
                         }
                     }
                 }
@@ -9435,6 +9457,21 @@ pub(crate) fn escalate_bottom_with_slice(
             && (row_budget.expired() || slice_expired)
         {
             prop.bottom_reason = Some(BottomReason::BudgetExpired);
+        }
+        // mununu#1319 — an `AG EF` row both recoverability steps ran on and left ⊥ names what
+        // each did. After the budget attribution: a wall-clock stop is the more useful reason
+        // (more time may decide the row). A reason set upstream stays (mununu#728), except this
+        // same reason from a member's own re-plan, which this run of the arm has just re-derived.
+        if matches!(prop.outcome, VerifyOutcome::Unknown { .. })
+            && matches!(
+                prop.bottom_reason,
+                None | Some(BottomReason::RecoverabilityNotDecided { .. })
+            )
+            && let (Some(trap), Some(ladder)) = (trap_step, ladder_step)
+        {
+            let reason = BottomReason::RecoverabilityNotDecided { trap, ladder };
+            notes.push(bottom_reason_note(&prop.name, reason.clone()));
+            prop.bottom_reason = Some(reason);
         }
         let row_ms = u64::try_from(row_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
         *report
@@ -9654,6 +9691,18 @@ pub enum BottomReason {
         /// the row) rather than a property of the input.
         host_dependent: bool,
     },
+    /// mununu#1319 — an `AG EF p` (recoverability) row both steps of its re-plan ran on and
+    /// neither decided: no trap certificate refuted it, and the recoverability ladder returned
+    /// no verdict. The field says what each step did. It was `unclassified-bottom` with a note
+    /// that guessed "a resource abstain", while the `trap-certificate-withheld` and the
+    /// ladder's notes on the same report knew the cause. A wall-clock stop of either step is
+    /// [`Self::BudgetExpired`], not this.
+    RecoverabilityNotDecided {
+        /// Why no trap certificate refuted the row.
+        trap: TrapStep,
+        /// What the recoverability ladder returned.
+        ladder: LadderStep,
+    },
     /// The property was **never attempted** — filtered out before any engine ran.
     /// mununu#579 — this report contradicts **itself**: two properties of the same model came back
     /// with definite verdicts that cannot both be right.
@@ -9671,6 +9720,62 @@ pub enum BottomReason {
         detail: String,
     },
     NotAttempted,
+}
+
+/// mununu#1319 — what the trap-certificate step of an `AG EF` row's re-plan did when it
+/// certified nothing ([`BottomReason::RecoverabilityNotDecided`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrapStep {
+    /// The search was not run: the target register's cone reads these free leaves (an undriven
+    /// net, a cut point, a black-boxed output), so a path into a trap could be one the real
+    /// driver never takes.
+    Withheld {
+        /// The free leaves, by name.
+        leaves: Vec<String>,
+    },
+    /// The search ran to its end and none of the candidates is a reachable closed set.
+    NoneCertified {
+        /// How many candidate values it tried.
+        tried: usize,
+    },
+    /// The search had no candidate value to try.
+    NoCandidate,
+}
+
+impl TrapStep {
+    /// Read what the search returned. Called only when it certified nothing.
+    fn of(search: &crate::adapter::trap_certificate::TrapSearch) -> Self {
+        if !search.withheld_by.is_empty() {
+            Self::Withheld {
+                leaves: search.withheld_by.clone(),
+            }
+        } else if search.tried.is_empty() {
+            Self::NoCandidate
+        } else {
+            Self::NoneCertified {
+                tried: search.tried.len(),
+            }
+        }
+    }
+}
+
+/// mununu#1319 — what the recoverability ladder of an `AG EF` row's re-plan returned when it
+/// decided nothing ([`BottomReason::RecoverabilityNotDecided`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LadderStep {
+    /// It ran and returned no verdict.
+    Abstained {
+        /// The rung that answered (`exact`, `cube-ladder`, …).
+        rung: String,
+        /// What stands in the way in the target's cone, as far as the cone walk localizes it
+        /// (the text of the `recoverability-bot-reason` note).
+        obstacle: String,
+    },
+    /// It stopped on an error, with the error's own text.
+    Failed {
+        /// The error.
+        error: String,
+    },
 }
 
 /// mununu#553 ask 2 — would re-running the SAME command on the SAME commit produce this `⊥`
@@ -9743,6 +9848,9 @@ impl BottomReason {
             }
             // Cause not established, so determinism is not either.
             Self::UnclassifiedBottom => BottomDeterminism::Unestablished,
+            // mununu#1319 — the trap step's answer is the model's, but the ladder's abstention
+            // can come from a per-query solver timeout, which is the host's: not established.
+            Self::RecoverabilityNotDecided { .. } => BottomDeterminism::Unestablished,
             // mununu#1085 — the doubt that kept the cube decides: a clock or a resource bound
             // is the host's, an encoding gap is the input's.
             Self::ViolationAtUnestablishedInitialCubes { host_dependent, .. } => {
@@ -9789,6 +9897,7 @@ impl BottomReason {
                 "violation-at-unestablished-initial-cubes"
             }
             Self::ReportSelfContradiction { .. } => "report-self-contradiction",
+            Self::RecoverabilityNotDecided { .. } => "recoverability-not-decided",
             Self::NotAttempted => "not-attempted",
         }
     }
@@ -13060,6 +13169,185 @@ mod tests {
             !search.items.is_empty() && search.items.iter().all(|i| !i.ends_with(": certified")),
             "{search:?}"
         );
+    }
+
+    /// `st` goes to 0 only when the 32-bit `data` equals a key and a one-bit leaf is high;
+    /// `data` is multiplied and added to an input each step. With the reset free the cube ladder
+    /// returns no verdict on `AG EF (st == 0)`. `leaf` is BTOR2 line 18: a named input (the
+    /// environment), an anonymous input (an undriven net) or a state with no `next` (a cut point).
+    fn wide_recovery(leaf: &str) -> String {
+        format!(
+            "1 sort bitvec 2\n2 sort bitvec 1\n3 sort bitvec 32\n4 input 3 din\n\
+             5 state 3 data\n6 state 1 st\n7 zero 1\n8 init 1 6 7\n9 zero 3\n10 init 3 5 9\n\
+             11 constd 3 3\n12 mul 3 5 11\n13 add 3 12 4\n14 next 3 5 13\n\
+             15 constd 3 305419896\n16 eq 2 5 15\n17 one 1\n{leaf}\n19 and 2 16 18\n\
+             20 ite 1 19 7 17\n21 next 1 6 20\n"
+        )
+    }
+
+    /// mununu#1319 — an `AG EF` row its two recoverability steps leave ⊥ carries what each did
+    /// as its `bottom_reason`, for every way the trap step certifies nothing: withheld on an
+    /// undriven net, withheld on a cut point, and a search that ran and certified nothing. The
+    /// free leaf is named in the field. The note that guessed "a resource abstain" is gone, and
+    /// the note of the reason carries the row's name. On the parent each of the three rows read
+    /// `unclassified-bottom`.
+    #[test]
+    fn x1319_a_recoverability_row_neither_step_decides_names_what_each_step_did() {
+        for (case, leaf, expect_leaf) in [
+            ("an undriven net", "18 input 2", Some("input_18")),
+            ("a cut point", "18 state 2 cutp", Some("cutp")),
+            ("a named input", "18 input 2 en", None),
+        ] {
+            let mut report = AutoVerifyReport {
+                properties: vec![recover_row(
+                    "recover_idle",
+                    "nu Y. ((mu X. ((st == 0) || <> X)) && [] Y)",
+                    VerifyOutcome::Unknown { unknown_cells: 1 },
+                )],
+                ..Default::default()
+            };
+            let notes = escalate_bottom(
+                &mut report,
+                &wide_recovery(leaf),
+                false,
+                &VerifyAutoOptions::default(),
+                &[],
+            );
+            let row = &report.properties[0];
+            assert!(
+                matches!(row.outcome, VerifyOutcome::Unknown { .. }),
+                "{case}: {:?}",
+                row.outcome
+            );
+            let Some(BottomReason::RecoverabilityNotDecided { trap, ladder }) = &row.bottom_reason
+            else {
+                panic!("{case}: {:?}", row.bottom_reason);
+            };
+            match expect_leaf {
+                Some(name) => assert_eq!(
+                    trap,
+                    &TrapStep::Withheld {
+                        leaves: vec![name.to_string()]
+                    },
+                    "{case}"
+                ),
+                None => assert!(
+                    matches!(trap, TrapStep::NoneCertified { tried } if *tried > 0),
+                    "{case}: {trap:?}"
+                ),
+            }
+            assert!(
+                matches!(ladder, LadderStep::Abstained { rung, .. } if rung == "cube-ladder"),
+                "{case}: {ladder:?}"
+            );
+            let reason = row.bottom_reason.as_ref().expect("checked above");
+            assert_eq!(reason.tag(), "recoverability-not-decided", "{case}");
+            let line = reason.one_line();
+            if let Some(name) = expect_leaf {
+                assert!(line.contains(name), "{case}: {line}");
+            }
+            let own: Vec<&VerificationNote> =
+                notes.iter().filter(|n| n.kind == "bottom-reason").collect();
+            assert_eq!(own.len(), 1, "{case}: {notes:?}");
+            assert_eq!(own[0].property.as_deref(), Some("recover_idle"), "{case}");
+            assert!(
+                !own[0].summary.contains("not classified"),
+                "{case}: {}",
+                own[0].summary
+            );
+        }
+    }
+
+    /// mununu#1319 — every answer of the trap step, read from what the search returned, and
+    /// every answer of the ladder, has its own sentence in the reason; and a wall-clock stop
+    /// keeps its own reason (more time is the response there, and not here).
+    #[test]
+    fn x1319_every_step_answer_has_its_sentence_and_a_budget_stop_keeps_its_reason() {
+        use crate::adapter::trap_certificate::TrapSearch;
+        let withheld = TrapSearch {
+            certificate: None,
+            tried: Vec::new(),
+            withheld_by: vec!["cutp".to_string()],
+        };
+        assert_eq!(
+            TrapStep::of(&withheld),
+            TrapStep::Withheld {
+                leaves: vec!["cutp".to_string()]
+            }
+        );
+        let none = TrapSearch {
+            certificate: None,
+            tried: Vec::new(),
+            withheld_by: Vec::new(),
+        };
+        assert_eq!(TrapStep::of(&none), TrapStep::NoCandidate);
+        let traps = [
+            (TrapStep::of(&withheld), "cutp"),
+            (TrapStep::NoneCertified { tried: 3 }, "tried 3 candidate"),
+            (TrapStep::NoCandidate, "no candidate value"),
+        ];
+        let ladders = [
+            (
+                LadderStep::Abstained {
+                    rung: "cube-ladder".to_string(),
+                    obstacle: "the recovery value rides wide state".to_string(),
+                },
+                "rides wide state",
+            ),
+            (
+                LadderStep::Failed {
+                    error: "the design did not parse".to_string(),
+                },
+                "stopped on an error: the design did not parse",
+            ),
+        ];
+        for (trap, trap_text) in &traps {
+            // Exhaustive on purpose: a new answer does not compile here until it is above.
+            match trap {
+                TrapStep::Withheld { .. }
+                | TrapStep::NoneCertified { .. }
+                | TrapStep::NoCandidate => {}
+            }
+            for (ladder, ladder_text) in &ladders {
+                match ladder {
+                    LadderStep::Abstained { .. } | LadderStep::Failed { .. } => {}
+                }
+                let line = BottomReason::RecoverabilityNotDecided {
+                    trap: trap.clone(),
+                    ladder: ladder.clone(),
+                }
+                .one_line();
+                assert!(
+                    line.contains(trap_text) && line.contains(ladder_text),
+                    "{trap:?}, {ladder:?}: {line}"
+                );
+            }
+        }
+        // A spent slice: the trap step ran out of time, so the row is a budget stop.
+        let mut report = AutoVerifyReport {
+            properties: vec![recover_row(
+                "recover_idle",
+                "nu Y. ((mu X. ((st == 0) || <> X)) && [] Y)",
+                VerifyOutcome::Unknown { unknown_cells: 1 },
+            )],
+            ..Default::default()
+        };
+        escalate_bottom_with_slice(
+            &mut report,
+            &wide_recovery("18 state 2 cutp"),
+            false,
+            &VerifyAutoOptions::default(),
+            &[],
+            Some(0),
+        );
+        if matches!(report.properties[0].outcome, VerifyOutcome::Unknown { .. }) {
+            assert_eq!(
+                report.properties[0].bottom_reason,
+                Some(BottomReason::BudgetExpired),
+                "{:?}",
+                report.properties[0]
+            );
+        }
     }
 
     /// A spent rescue slice runs no trap check; the row the ladder then leaves ⊥ (here the ladder

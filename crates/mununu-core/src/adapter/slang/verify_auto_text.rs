@@ -1228,6 +1228,42 @@ pub(super) const INIT_REMEDY: &str = "To decide this property, give those regist
      (`--reset SIGNAL=low|high`, API `resets`). `sv verify-auto` cannot \
      take an initial value from the command line or the request today: a mununu limitation.";
 
+impl super::verify_auto::TrapStep {
+    /// What the trap-certificate step did, for the row's reason.
+    fn one_line(&self) -> String {
+        match self {
+            Self::Withheld { leaves } => format!(
+                "the search was not run, because the target register's cone reads {} free \
+                 leaf(s) ({}) — an undriven net, a cut point or a black-boxed output — and a \
+                 path into a trap could be one the real driver never takes. Vendor the module, \
+                 drop the cut point or provide the driver, and the search runs",
+                leaves.len(),
+                named_registers(leaves)
+            ),
+            Self::NoneCertified { tried } => format!(
+                "the search tried {tried} candidate value(s) of the target's register and none \
+                 is a reachable set closed under every transition (the \
+                 `trap-certificate-search` note lists each)"
+            ),
+            Self::NoCandidate => {
+                "the search found no candidate value of the target's register to try".to_string()
+            }
+        }
+    }
+}
+
+impl super::verify_auto::LadderStep {
+    /// What the recoverability ladder returned, for the row's reason.
+    fn one_line(&self) -> String {
+        match self {
+            Self::Abstained { rung, obstacle } => {
+                format!("returned no verdict (`{rung}`): {obstacle}.")
+            }
+            Self::Failed { error } => format!("stopped on an error: {error}."),
+        }
+    }
+}
+
 impl BottomReason {
     /// One-line rendering for the CLI, carrying the budget name where there is one.
     pub fn one_line(&self) -> String {
@@ -1319,6 +1355,12 @@ impl BottomReason {
                  comparisons; `--fairness` on `sv verify-liveness` decides one response \
                  directly (mununu#1073).",
                 assumptions.join(" && ")
+            ),
+            Self::RecoverabilityNotDecided { trap, ladder } => format!(
+                "the recoverability property (`AG EF`) was not decided. No trap certificate \
+                 refuted it: {}. The recoverability check then {}",
+                trap.one_line(),
+                ladder.one_line()
             ),
             Self::UnestablishedInitialCubes {
                 free_dimensions,

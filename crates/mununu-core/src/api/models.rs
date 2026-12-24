@@ -3443,6 +3443,7 @@ pub struct BottomReasonView {
     /// | `violation-at-unestablished-initial-cubes` | 🔴 **a withheld VIOLATED (mununu#1085).** The cube path read the violation ONLY at initial cube(s) its cycle-0 filter kept without a cycle-0 state proved to inhabit them — the query was inconclusive, the run budget had expired, the design or a memory `init` did not encode, or every candidate proved empty and the product was kept. The design may never occupy such a cube at cycle 0, so the violation is withheld. `detail` names each cube and its doubt; branch on **`determinism`**: `host-dependent` (a clock or `MUNUNU_CUBE_SMT_RLIMIT`) means a re-run with more of it may decide the row, `reproducible` means an encoding gap of the input |
     /// | `safety-shape-not-reducible` | the property's SHAPE is outside the forms the rescue lane decides (`detail` lists them) — a bigger budget **cannot** help; write the assertion in one of those forms. One already in them that still declines is a mununu limitation to report |
     /// | `no-state-model-non-safety` | zero state registers; a modelling issue, not an engine cap |
+    /// | `recoverability-not-decided` | an `AG EF` row (mununu#1319): no trap certificate refuted it and the recoverability check returned no verdict. `detail` says what each step did — free leaves in the target's cone that kept the trap search from running (vendor the module, drop the cut point or provide the driver), or the obstacle the check met. More time is not the response; a wall-clock stop of either step is `budget-expired` |
     /// | `not-attempted` | filtered out before any engine ran |
     /// | `unclassified-bottom` | cause not established — do **not** treat as distinct-from-abstain |
     ///
@@ -4476,6 +4477,37 @@ mod bottom_reason_view_tests {
             "the register count must be a FIELD — a consumer must not have to parse `detail`"
         );
         assert_eq!(r.determinism, "reproducible");
+    }
+
+    /// mununu#1319 — the reason of an `AG EF` row neither recoverability step decided crosses the
+    /// API boundary under its own tag, with the free leaves in `detail`.
+    #[test]
+    fn x1319_the_recoverability_reason_crosses_the_api_with_its_tag_and_leaves() {
+        use crate::adapter::slang::verify_auto::{LadderStep, TrapStep};
+        let report = AutoVerifyReport {
+            properties: vec![bottom_prop(Some(BottomReason::RecoverabilityNotDecided {
+                trap: TrapStep::Withheld {
+                    leaves: vec!["u_core.cut_q".to_string()],
+                },
+                ladder: LadderStep::Abstained {
+                    rung: "cube-ladder".to_string(),
+                    obstacle: "no obstacle localized".to_string(),
+                },
+            }))],
+            ..Default::default()
+        };
+        let view = SvVerifyAutoResponse::from(&report);
+        let r = view.properties[0]
+            .bottom_reason
+            .as_ref()
+            .expect("the reason crosses the API boundary");
+        assert_eq!(r.kind, "recoverability-not-decided");
+        assert_eq!(r.determinism, "unestablished");
+        assert!(
+            r.detail.contains("u_core.cut_q") && r.detail.contains("cube-ladder"),
+            "{}",
+            r.detail
+        );
     }
 
     /// `decided_by` must vary PER PROPERTY within a single report.
