@@ -8969,7 +8969,8 @@ pub(crate) fn escalate_bottom_with_slice(
     };
     use crate::adapter::reach_rescue::RescueVerdict;
     use crate::adapter::recoverability::{
-        RecoverabilityEngine, verify_recoverability_attributed, verify_recoverability_scalable,
+        RecoverabilityEngine, verify_recoverability_explained,
+        verify_recoverability_scalable_explained,
     };
     use crate::mu_calculus::{PropertyClass, parser as mu_parser};
     use crate::verdict::PropertyVerdict;
@@ -9360,8 +9361,9 @@ pub(crate) fn escalate_bottom_with_slice(
                     // mununu#656 follow-up — the exact-first pass runs on the REQUEST's exact
                     // options: `--no-input-state` reaches the rescue too, so the differential
                     // switch switches the whole run, not just the main pass.
+                    // mununu#1384 — with where the cube ladder stopped, when it answered nothing.
                     let recov = if reset_pinned {
-                        verify_recoverability_attributed(
+                        verify_recoverability_explained(
                             design_btor2,
                             &good_str,
                             &[],
@@ -9370,9 +9372,15 @@ pub(crate) fn escalate_bottom_with_slice(
                                 ..Default::default()
                             },
                         )
+                        .map(|(v, a)| (v, a.engine, a.ladder_stop))
                     } else {
-                        verify_recoverability_scalable(design_btor2, &good_str, &[])
-                            .map(|v| (v, RecoverabilityEngine::CubeLadder))
+                        verify_recoverability_scalable_explained(
+                            design_btor2,
+                            &good_str,
+                            &[],
+                            crate::adapter::recoverability::default_craig_source(),
+                        )
+                        .map(|(v, stop)| (v, RecoverabilityEngine::CubeLadder, stop))
                     };
                     // mununu#1319 — an error of the ladder was dropped here: the row stayed ⊥ with
                     // nothing said. It is the row's reason now, in the ladder's own words.
@@ -9381,7 +9389,7 @@ pub(crate) fn escalate_bottom_with_slice(
                             error: error.clone(),
                         });
                     }
-                    if let Ok((v, engine)) = recov {
+                    if let Ok((v, engine, ladder_stop)) = recov {
                         match v {
                             PropertyVerdict::Holds => {
                                 prop.outcome = VerifyOutcome::Holds;
@@ -9410,9 +9418,15 @@ pub(crate) fn escalate_bottom_with_slice(
                                         &good_str,
                                     );
                                 notes.push(recoverability_bot_reason_note(&prop.name, &diag));
+                                // The ladder's own stop first (mununu#1384), then what the cone
+                                // walk localizes.
+                                let obstacle = match &ladder_stop {
+                                    Some(stop) => format!("{}; {}", stop.what(), diag.hint()),
+                                    None => diag.hint(),
+                                };
                                 ladder_step = Some(LadderStep::Abstained {
                                     rung: engine.as_str().to_string(),
-                                    obstacle: diag.hint(),
+                                    obstacle,
                                 });
                             }
                             PropertyVerdict::Skipped => {

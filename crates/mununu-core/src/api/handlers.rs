@@ -1465,8 +1465,12 @@ fn btor2_verify_recoverability_handler_impl(
                 &extra,
                 &config_specs,
                 request.discover_assumptions,
-            );
-            (v, Some(r), a)
+            )
+            .map_err(|message| ApiError::BadRequest {
+                message,
+                details: None,
+            })?;
+            (v, Some(r), Some(a))
         } else {
             let (v, a) = verify_recoverability_explained(
                 &content,
@@ -1496,6 +1500,10 @@ fn btor2_verify_recoverability_handler_impl(
             .as_ref()
             .and_then(|a| a.exact_abstention)
             .map(|k| k.label().to_string()),
+        ladder_stop: attribution
+            .as_ref()
+            .and_then(|a| a.ladder_stop.as_ref())
+            .map(|s| s.one_line()),
         // The btor2 model has no lift to name its cells: the default names still move the
         // verifier's cells out of `state`.
         trace: attribution
@@ -1903,7 +1911,7 @@ fn sv_verify_recoverability_handler_impl(
                 message,
                 details: None,
             })?;
-            (lift_notes, v, Some(r), a, p)
+            (lift_notes, v, Some(r), Some(a), p)
         } else {
             let crate::adapter::sv_verify::Lifted {
                 lift_notes,
@@ -1926,6 +1934,10 @@ fn sv_verify_recoverability_handler_impl(
             .as_ref()
             .and_then(|a| a.exact_abstention)
             .map(|k| k.label().to_string()),
+        ladder_stop: attribution
+            .as_ref()
+            .and_then(|a| a.ladder_stop.as_ref())
+            .map(|s| s.one_line()),
         // Tidied in `sv_verify` with the lift's names.
         trace: attribution.and_then(|a| a.trace),
     }))
@@ -6123,6 +6135,51 @@ members = ["x"]
             .await
             .expect_err("a response without `=>` must be rejected");
         assert!(matches!(err, ApiError::BadRequest { .. }));
+    }
+
+    /// mununu#1384 — `ladder_stop` crosses the API when the cube ladder answers `unknown`, with
+    /// and without `refine`; and under `refine` a target that is not a register comparison is the
+    /// bad request it is without it (it was a 200 with `unknown`).
+    #[tokio::test]
+    async fn x1384_the_recoverability_response_says_where_the_ladder_stopped() {
+        const MEM_READ: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 sort array 2 1\n\
+                                4 state 3 mem\n5 zero 1\n6 state 1 st\n7 init 1 6 5\n\
+                                9 next 3 4 4\n10 input 3 seed\n11 init 3 4 10\n\
+                                12 input 2 a\n13 read 1 4 12\n14 next 1 6 13\n";
+        let request = |target: &str, refine: bool| Btor2VerifyRecoverabilityRequest {
+            resets: Vec::new(),
+            content: MEM_READ.to_string(),
+            target: target.to_string(),
+            predicates: Vec::new(),
+            refine,
+            pins: Vec::new(),
+            partitions: Vec::new(),
+            discover_assumptions: false,
+        };
+        for refine in [false, true] {
+            let Json(out) = btor2_verify_recoverability_handler(Json(request("st != 0", refine)))
+                .await
+                .expect("verify-recoverability runs");
+            assert_eq!(out.outcome, "unknown", "refine={refine}: {out:?}");
+            assert_eq!(
+                out.engine.as_deref(),
+                Some("cube-ladder"),
+                "refine={refine}"
+            );
+            let stop = out.ladder_stop.as_deref().unwrap_or_default();
+            assert!(
+                stop.contains("uses another operator"),
+                "refine={refine}: {stop}"
+            );
+            let refused =
+                btor2_verify_recoverability_handler(Json(request("not an atom", refine))).await;
+            assert!(
+                matches!(&refused, Err(ApiError::BadRequest { message, .. })
+                    if message.contains("not a register-comparison atom")),
+                "refine={refine}: {:?}",
+                refused.map(|Json(out)| out.outcome)
+            );
+        }
     }
 
     // The staller's `stuck` state is an absorbing trap ⇒ AG EF (st==0) is VIOLATED

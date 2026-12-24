@@ -1457,6 +1457,14 @@ pub struct Btor2VerifyRecoverabilityResponse {
     /// exact engine decided.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact_abstention: Option<String>,
+    /// mununu#1384 — when the outcome is `unknown` and the cube ladder was what answered: where
+    /// it stopped, in one sentence that names what the request can change or says it is a
+    /// limit (a target that is not an equality, predicates on a design with wide arithmetic, an
+    /// error of the refinement loop with its text, too many predicates free at the start, an
+    /// abstraction undecided at a start state). Absent on a definite outcome and when the exact
+    /// engine answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ladder_stop: Option<String>,
     /// When the exact engine refuted the property: reset → a state from which the target is
     /// unreachable → the cycle the run stays in (`kind: "lasso"`, `loop_start` marks the cycle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3128,6 +3136,10 @@ pub struct SvVerifyRecoverabilityReport {
     /// `arena-overflow`, `iteration-budget`, …). Absent when the exact engine decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_abstention: Option<String>,
+    /// mununu#1384 — where the cube ladder stopped when the outcome is `unknown` and it was
+    /// what answered (see the API response of the same name). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ladder_stop: Option<String>,
     /// When the exact engine refuted the property: reset → a state from which the target is
     /// unreachable → the cycle the run stays in (`kind: "lasso"`, `loop_start` marks the cycle).
     #[serde(default, skip_serializing_if = "Option::is_none")]

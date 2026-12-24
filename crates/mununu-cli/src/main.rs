@@ -4071,10 +4071,10 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
                 &extra,
                 &config_specs,
                 args.discover_assumptions,
-            );
+            )?;
             summary["refinement"] = serde_json::to_value(&refinement)
                 .map_err(|e| format!("serialize refinement: {e}"))?;
-            (verdict, attribution)
+            (verdict, Some(attribution))
         } else {
             let (verdict, attribution) = verify_recoverability_explained(
                 &content,
@@ -4091,6 +4091,9 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         summary["engine"] = serde_json::Value::String(a.engine.as_str().to_string());
         if let Some(kind) = a.exact_abstention {
             summary["exact_abstention"] = serde_json::Value::String(kind.label().to_string());
+        }
+        if let Some(stop) = &a.ladder_stop {
+            summary["ladder_stop"] = serde_json::Value::String(stop.one_line());
         }
         if let Some(trace) = &a.trace {
             summary["trace"] =
@@ -7770,6 +7773,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
         refinement: None,
         engine: None,
         exact_abstention: None,
+        ladder_stop: None,
         trace: None,
         lift_notes: Vec::new(),
     };
@@ -7793,7 +7797,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
             );
             report.pins = applied;
             report.lift_notes = mununu_core::api::models::lift_note_views(&lift_notes);
-            (verdict, attribution)
+            (verdict, Some(attribution))
         } else {
             let mununu_core::adapter::sv_verify::Lifted {
                 lift_notes,
@@ -7807,6 +7811,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
     if let Some(a) = attribution {
         report.engine = Some(a.engine.as_str().to_string());
         report.exact_abstention = a.exact_abstention.map(|k| k.label().to_string());
+        report.ladder_stop = a.ladder_stop.as_ref().map(|s| s.one_line());
         report.trace = a.trace;
     }
 

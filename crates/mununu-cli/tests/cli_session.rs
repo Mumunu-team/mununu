@@ -1671,3 +1671,49 @@ fn x1263_btor2_cegar_says_that_a_sidecars_reset_simulation_is_not_read()
     }
     Ok(())
 }
+
+/// mununu#1384 — `btor2 verify-recoverability`: under `--refine` a target that is not a register
+/// comparison is the error it is without the flag (it printed `"outcome": "unknown"` and exited
+/// by the gate), and an `unknown` the cube ladder answers says where the ladder stopped.
+#[test]
+fn x1384_verify_recoverability_reports_an_input_error_and_the_ladders_stop()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let model = temp.path().join("mem_read.btor2");
+    fs::write(
+        &model,
+        "1 sort bitvec 1\n2 sort bitvec 2\n3 sort array 2 1\n4 state 3 mem\n5 zero 1\n\
+         6 state 1 st\n7 init 1 6 5\n9 next 3 4 4\n10 input 3 seed\n11 init 3 4 10\n\
+         12 input 2 a\n13 read 1 4 12\n14 next 1 6 13\n",
+    )?;
+    let run = |target: &str, refine: bool| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.args(["btor2", "verify-recoverability"])
+            .arg(&model)
+            .args(["--target", target, "--fail-on", "none"]);
+        if refine {
+            cmd.arg("--refine");
+        }
+        cmd
+    };
+    for refine in [false, true] {
+        let failed = run("not an atom", refine).output()?;
+        assert!(!failed.status.success(), "refine={refine}: {failed:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("not a register-comparison atom"),
+            "refine={refine}: {failed:?}"
+        );
+        let output = run("st != 0", refine).output()?;
+        assert!(output.status.success(), "refine={refine}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["outcome"], "unknown", "refine={refine}: {report}");
+        assert_eq!(report["engine"], "cube-ladder", "refine={refine}: {report}");
+        assert!(
+            report["ladder_stop"]
+                .as_str()
+                .is_some_and(|s| s.contains("uses another operator")),
+            "refine={refine}: {report}"
+        );
+    }
+    Ok(())
+}

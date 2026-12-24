@@ -161,7 +161,8 @@ it started such a register at 0; it starts free now, and the refusal is gone.
   clean, typed abstention (`bit-cap`, `arena-overflow`, `iteration-budget`, `latency`, …) *before* or
   during the build — never a wrong verdict — and `sv verify-auto` / `verify-recoverability` escalate
   the property to the [Predicate-Cube CEGAR](Predicate-Cube-CEGAR) legs with their honest `⊥`; the
-  JSON says which engine decided (`engine`) and why the exact one stopped (`exact_abstention`).
+  JSON says which engine decided (`engine`), why the exact one stopped (`exact_abstention`) and,
+  on `verify-recoverability`, where the ladder stopped when it answers `unknown` (`ladder_stop`).
   Within the cap, width is not what walls a run: a multiplier's BDD is exponential at every width
   (under the default arena the exact engine leaves it at 9 bits per operand and the predicate-cube
   ladder decides it to 32), while FSM-plus-timer control logic decides at every width to the 1024-bit

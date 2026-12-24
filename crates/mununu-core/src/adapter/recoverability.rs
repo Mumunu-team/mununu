@@ -1123,6 +1123,93 @@ impl RecoverabilityEngine {
     }
 }
 
+/// mununu#1384 — where the cube ladder stopped when it answered `unknown`. Every way
+/// [`verify_recoverability_scalable_explained`] returns `unknown` is one of these; the
+/// recoverability verbs print [`Self::one_line`] as `ladder_stop`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LadderStop {
+    /// The target is a register comparison with an operator other than `==`: the ladder's
+    /// start-state reading is defined for `==` only.
+    TargetNotEquality,
+    /// The model's arrays were removed and the exact engine returned no verdict on the
+    /// array-free model.
+    ArrayFreeModelUndecided,
+    /// The caller gave predicates and the design has wide arithmetic the ladder keeps
+    /// uninterpreted: it does not start, because a predicate over that arithmetic's result
+    /// could make the abstraction's solver queries run without bound.
+    PredicatesOnWideArithmetic,
+    /// The refinement loop stopped on an error (a solver failure, the cube cap, a lift
+    /// refusal), in the error's own words.
+    RefinementFailed(String),
+    /// More predicates are free at the start of a run than the ladder enumerates.
+    TooManyFreeStartPredicates {
+        /// How many are free.
+        free: usize,
+        /// How many it enumerates.
+        cap: usize,
+    },
+    /// The refinement loop ended and the abstraction is undecided at a start state.
+    UndecidedAtStart,
+}
+
+impl LadderStop {
+    /// What happened, with no remedy: the part every surface that runs the ladder can print
+    /// (`sv verify-auto` puts it in an `AG EF` row's reason).
+    pub fn what(&self) -> String {
+        match self {
+            Self::TargetNotEquality => "the predicate-cube ladder takes a target of the form \
+                 `REGISTER == VALUE` or `REGISTER == REGISTER`, and this target uses another \
+                 operator"
+                .to_string(),
+            Self::ArrayFreeModelUndecided => "the model's memories were replaced by the cells \
+                 the target reads, and the exact engine returned no verdict on the result"
+                .to_string(),
+            Self::PredicatesOnWideArithmetic => "the predicate-cube ladder did not start: the \
+                 request gives predicates and the design has wide arithmetic the ladder keeps \
+                 uninterpreted, and a predicate over its result can make the ladder's solver \
+                 queries run without bound"
+                .to_string(),
+            Self::RefinementFailed(error) => {
+                format!("the predicate-cube ladder's refinement loop stopped on an error: {error}")
+            }
+            Self::TooManyFreeStartPredicates { free, cap } => format!(
+                "{free} of the ladder's predicates are free at the start of a run (they read \
+                 a register with no start value, a memory or a wire), past the {cap} it \
+                 enumerates"
+            ),
+            Self::UndecidedAtStart => "the predicate-cube ladder refined to its end and the \
+                 abstraction is still undecided at a start state"
+                .to_string(),
+        }
+    }
+
+    /// One line for the recoverability verbs' report: [`Self::what`], then what the request
+    /// can change, or that it is a limit.
+    pub fn one_line(&self) -> String {
+        let remedy = match self {
+            Self::TargetNotEquality => {
+                "Write the target as an equality if it can be; otherwise this is a mununu \
+                 limitation."
+            }
+            Self::ArrayFreeModelUndecided | Self::RefinementFailed(_) => {
+                "A mununu limitation: nothing in the design or the request changes it."
+            }
+            Self::PredicatesOnWideArithmetic => {
+                "Run without `--predicate` (API `predicates`); the ladder then seeds its own."
+            }
+            Self::TooManyFreeStartPredicates { .. } => {
+                "Give those registers a reset value and declare the reset (`--reset \
+                 SIGNAL=low|high`, API `resets`)."
+            }
+            Self::UndecidedAtStart => {
+                "A limit of the technique on this design; `--refine` (API `refine`) reports \
+                 what stands in the way in the target's cone."
+            }
+        };
+        format!("{}. {remedy}", self.what())
+    }
+}
+
 /// Who decided a recoverability verdict and, when the exact engine stepped aside first, why.
 /// The recoverability verbs used to drop both: the `RecoverabilityEngine` was computed and
 /// mapped away, and the exact engine's abstention reason went to a `warn!` that `--quiet`
@@ -1137,6 +1224,8 @@ pub struct RecoverabilityAttribution {
     pub exact_abstention: Option<AbstentionKind>,
     /// The exact engine's own abstention message, verbatim, when it abstained.
     pub exact_abstention_reason: Option<String>,
+    /// mununu#1384 — set when the cube ladder answered `unknown`: where it stopped.
+    pub ladder_stop: Option<LadderStop>,
     /// When the exact engine refuted `AG EF good`: its witness, reset → a state from which `good`
     /// is unreachable → the cycle the run stays in, as a raw [`crate::trace::Trace`] (the lift's
     /// cell names). The surface tidies it once with [`crate::trace::TraceNames::tidy`]. `None`
@@ -1210,6 +1299,7 @@ pub fn verify_recoverability_explained(
                 },
                 exact_abstention: None,
                 exact_abstention_reason: None,
+                ladder_stop: None,
                 trace: witness
                     .map(|w| crate::adapter::slang::verify_auto::lasso_trace(w, btor2_content)),
             },
@@ -1229,13 +1319,20 @@ pub fn verify_recoverability_explained(
                 "exact engine abstained on `AG EF {good}`; escalating to the scalable ladder"
             );
             let kind = abstention_kind(&reason);
-            verify_recoverability_scalable(btor2_content, good, extra_predicates).map(|v| {
+            verify_recoverability_scalable_explained(
+                btor2_content,
+                good,
+                extra_predicates,
+                default_craig_source(),
+            )
+            .map(|(v, ladder_stop)| {
                 (
                     v,
                     RecoverabilityAttribution {
                         engine: RecoverabilityEngine::CubeLadder,
                         exact_abstention: Some(kind),
                         exact_abstention_reason: Some(reason),
+                        ladder_stop,
                         trace: None,
                     },
                 )
@@ -1257,40 +1354,41 @@ pub fn verify_recoverability_refined(
     extra_predicates: &[PredicateSpec],
     config_specs: &[(String, Vec<u64>)],
     discover_assumptions_flag: bool,
-) -> (PropertyVerdict, VerdictRefinement) {
-    let (verdict, refinement, _) = verify_recoverability_refined_explained(
+) -> Result<(PropertyVerdict, VerdictRefinement), String> {
+    verify_recoverability_refined_explained(
         btor2_content,
         good,
         extra_predicates,
         config_specs,
         discover_assumptions_flag,
-    );
-    (verdict, refinement)
+    )
+    .map(|(verdict, refinement, _)| (verdict, refinement))
 }
 
 /// [`verify_recoverability_refined`] that also returns the [`RecoverabilityAttribution`] of the
-/// canonical verdict. `None` only when the target atom did not parse (the canonical verdict is
-/// then `Unknown`, as before, and no engine ran).
+/// canonical verdict. mununu#1384 — an error of the plain path (a target that is not a register
+/// comparison, a model that does not parse, an error of the ladder's set-up) is the same error
+/// here; it used to become `Unknown` with no attribution.
 pub fn verify_recoverability_refined_explained(
     btor2_content: &str,
     good: &str,
     extra_predicates: &[PredicateSpec],
     config_specs: &[(String, Vec<u64>)],
     discover_assumptions_flag: bool,
-) -> (
-    PropertyVerdict,
-    VerdictRefinement,
-    Option<RecoverabilityAttribution>,
-) {
-    let (verdict, attribution) = match verify_recoverability_explained(
+) -> Result<
+    (
+        PropertyVerdict,
+        VerdictRefinement,
+        RecoverabilityAttribution,
+    ),
+    String,
+> {
+    let (verdict, attribution) = verify_recoverability_explained(
         btor2_content,
         good,
         extra_predicates,
         &ExactSymbolicOptions::default(),
-    ) {
-        Ok((v, a)) => (v, Some(a)),
-        Err(_) => (PropertyVerdict::Unknown, None),
-    };
+    )?;
     let mut refinement = VerdictRefinement::default();
 
     // Config-partition (capability A) — partition the verdict over the config inputs the caller
@@ -1353,7 +1451,7 @@ pub fn verify_recoverability_refined_explained(
             }
         }
     }
-    (verdict, refinement, attribution)
+    Ok((verdict, refinement, attribution))
 }
 
 /// mununu#1285 — the note a recoverability report owes its reader when some registers of the
@@ -2398,6 +2496,8 @@ pub fn verify_recoverability_spcr_only(
             match crate::adapter::btor2::symbolic_bitblast::exact_symbolic_verdict(&src, &formula) {
                 Ok(v) => Ok(PropertyVerdict::from(v)),
                 // SPCR applied (array dropped) but the array-free cone is still too wide for exact.
+                // The reason is not carried: the one caller is the wall-class matrix, which
+                // reads the verdict column only (mununu#1384, site 3).
                 Err(_) => Ok(PropertyVerdict::Unknown),
             }
         }
@@ -2735,6 +2835,24 @@ pub fn verify_recoverability_scalable_with_source(
     extra_predicates: &[PredicateSpec],
     predicate_source: PredicateSource,
 ) -> Result<PropertyVerdict, String> {
+    verify_recoverability_scalable_explained(
+        btor2_content,
+        good,
+        extra_predicates,
+        predicate_source,
+    )
+    .map(|(verdict, _)| verdict)
+}
+
+/// [`verify_recoverability_scalable_with_source`] that also says where the ladder stopped when
+/// it answers `unknown` (mununu#1384): the one place every `unknown` of the ladder is given its
+/// reason. `Some` exactly when the verdict is `Unknown`.
+pub fn verify_recoverability_scalable_explained(
+    btor2_content: &str,
+    good: &str,
+    extra_predicates: &[PredicateSpec],
+    predicate_source: PredicateSource,
+) -> Result<(PropertyVerdict, Option<LadderStop>), String> {
     // Parse `good` and require a `REG == VALUE` equality atom.
     let good_expr = parse_predicate_expr(good).map_err(|e| {
         format!(
@@ -2757,7 +2875,12 @@ pub fn verify_recoverability_scalable_with_source(
             op: CmpOp::Eq,
             ref rhs,
         } => (vec![lhs.clone(), rhs.clone()], None),
-        _ => return Ok(PropertyVerdict::Unknown),
+        _ => {
+            return Ok((
+                PropertyVerdict::Unknown,
+                Some(LadderStop::TargetNotEquality),
+            ));
+        }
     };
 
     // Parse the design early — needed both for the reset valuation and for the auto-seed candidate
@@ -2785,7 +2908,10 @@ pub fn verify_recoverability_scalable_with_source(
                         &spcr_src, &formula,
                     )
                 {
-                    return Ok(PropertyVerdict::from(v));
+                    let verdict = PropertyVerdict::from(v);
+                    let stop = matches!(verdict, PropertyVerdict::Unknown)
+                        .then_some(LadderStop::ArrayFreeModelUndecided);
+                    return Ok((verdict, stop));
                 }
                 // Cone still too wide for exact even array-free → fall through to the cube on the
                 // array-free design (the guard `pv == K` is now a plain BV predicate; QF_BV must).
@@ -2806,7 +2932,7 @@ pub fn verify_recoverability_scalable_with_source(
         &good_registers,
         good_simple.as_ref().map(|(_, v)| *v),
     ) {
-        return Ok(PropertyVerdict::Holds);
+        return Ok((PropertyVerdict::Holds, None));
     }
 
     // N1 BOOLEAN-GATED-EVENT RANKING RESCUE: a `good` EVENT like `timeout == 1` / `done == 1` carries
@@ -2820,7 +2946,7 @@ pub fn verify_recoverability_scalable_with_source(
         && let Some((counter, threshold)) = counter_gate_of(&file, &sig)
         && ranking_certificate_holds(&file, &[counter], Some(threshold))
     {
-        return Ok(PropertyVerdict::Holds);
+        return Ok((PropertyVerdict::Holds, None));
     }
 
     // b2 COUNTER-ABSTRACTION RESCUE: when `good` is gated (through an FSM) by one or more
@@ -2831,7 +2957,8 @@ pub fn verify_recoverability_scalable_with_source(
     // is trusted (see `verify_recoverability_counter_abstracted`); a non-Holds falls through
     // to the cube, so this is never less sound than the prior behaviour.
     if let Some(v) = verify_recoverability_counter_abstracted(&file, good, &good_registers) {
-        return Ok(v);
+        // Only a `Holds` comes back from it (see its SOUNDNESS note), so there is no stop to name.
+        return Ok((v, None));
     }
 
     // Seed predicates = [good] ++ [good register's OTHER control states] ++ extra. The `good`
@@ -3199,7 +3326,10 @@ pub fn verify_recoverability_scalable_with_source(
         && !crate::adapter::btor2::bit_blast::collect_uf_wrapped_nids(&file, &adapter_options)
             .is_empty()
     {
-        return Ok(PropertyVerdict::Unknown);
+        return Ok((
+            PropertyVerdict::Unknown,
+            Some(LadderStop::PredicatesOnWideArithmetic),
+        ));
     }
 
     // Cube + smt-hyper-must, matching the verify_auto CegarOptions shape.
@@ -3238,8 +3368,13 @@ pub fn verify_recoverability_scalable_with_source(
         Ok(t) => t,
         // SOUNDNESS: a CEGAR error (SMT failure, cube-cap overflow, …) is an honest
         // abstain — never a fabricated verdict, matching the exact verb's
-        // abstain-on-error posture.
-        Err(_) => return Ok(PropertyVerdict::Unknown),
+        // abstain-on-error posture. mununu#1384 — the error is the stop's text; it was dropped.
+        Err(error) => {
+            return Ok((
+                PropertyVerdict::Unknown,
+                Some(LadderStop::RefinementFailed(error.message)),
+            ));
+        }
     };
 
     // The design's initial cube(s): evaluate every FINAL predicate at the reset valuation, in the
@@ -3305,12 +3440,24 @@ pub fn verify_recoverability_scalable_with_source(
             },
         }
     }
-    Ok(reset_cube_verdict(
+    let verdict = reset_cube_verdict(
         |cube| trace.final_verdict.verdict_at(cube),
         init_cube,
         &free_init_bits,
         &free_select_bits,
-    ))
+    );
+    let free = free_init_bits.len() + free_select_bits.len();
+    let stop = matches!(verdict, PropertyVerdict::Unknown).then(|| {
+        if free > MAX_FREE_RESET_BITS {
+            LadderStop::TooManyFreeStartPredicates {
+                free,
+                cap: MAX_FREE_RESET_BITS,
+            }
+        } else {
+            LadderStop::UndecidedAtStart
+        }
+    });
+    Ok((verdict, stop))
 }
 
 /// What the start of a run fixes about one predicate bit of the cube, by the names it reads.
@@ -3418,13 +3565,15 @@ fn start_bit(
 /// across those flavours only a unanimous `True` is trusted — a `False` there may be an initial
 /// array content the design never has, and is read as `Unknown`. Bounded: more than
 /// `MAX_FREE_RESET_BITS` free bits abstain (the 2^k enumeration stays small).
+/// How many predicates free at the start of a run [`reset_cube_verdict`] enumerates.
+const MAX_FREE_RESET_BITS: usize = 4;
+
 fn reset_cube_verdict(
     verdict_at: impl Fn(usize) -> Trit,
     init_cube: usize,
     free_init_bits: &[usize],
     free_select_bits: &[usize],
 ) -> PropertyVerdict {
-    const MAX_FREE_RESET_BITS: usize = 4;
     if free_init_bits.len() + free_select_bits.len() > MAX_FREE_RESET_BITS {
         return PropertyVerdict::Unknown;
     }
@@ -4714,6 +4863,170 @@ mod tests {
         );
     }
 
+    /// A register that takes the value a free memory holds at a free address. The exact engine
+    /// refuses the array, so the recoverability verbs answer from the cube ladder.
+    const X1384_MEM_READ: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 sort array 2 1\n\
+                                  4 state 3 mem\n5 zero 1\n6 state 1 st\n7 init 1 6 5\n\
+                                  9 next 3 4 4\n10 input 3 seed\n11 init 3 4 10\n\
+                                  12 input 2 a\n13 read 1 4 12\n14 next 1 6 13\n";
+
+    /// mununu#1384 — every way the cube ladder answers `unknown` that a model here reaches
+    /// names where it stopped, and a definite answer names nothing. On the parent the function
+    /// returned the verdict alone. The two stops no model here reaches (an error of the
+    /// refinement loop, an array-free model the exact engine leaves undecided) are covered by
+    /// the sentence test below.
+    #[test]
+    fn x1384_every_unknown_of_the_ladder_names_where_it_stopped() {
+        let preds = |reg: &str, n: u64| -> Vec<PredicateSpec> {
+            (1..=n)
+                .map(|v| parse_extra_predicate(&format!("{reg} == {v}")).expect("predicate"))
+                .collect()
+        };
+        // A 4-bit register with no start value that keeps its value.
+        const HELD: &str = "1 sort bitvec 4\n2 state 1 st\n3 next 1 2 2\n";
+        for (case, design, good, extra, want) in [
+            (
+                "a target that is not an equality",
+                RESPONDER,
+                "st != 0",
+                vec![],
+                Some(LadderStop::TargetNotEquality),
+            ),
+            (
+                "predicates on a design with wide arithmetic",
+                TRAP_UF_W48,
+                "ctrl == 0",
+                preds("data", 1),
+                Some(LadderStop::PredicatesOnWideArithmetic),
+            ),
+            (
+                "an abstraction undecided at the start",
+                TRAP_UF_W48,
+                "ctrl == 0",
+                vec![],
+                Some(LadderStop::UndecidedAtStart),
+            ),
+            (
+                "more free start predicates than it enumerates",
+                HELD,
+                "st == 0",
+                preds("st", 6),
+                Some(LadderStop::TooManyFreeStartPredicates { free: 8, cap: 4 }),
+            ),
+            ("a design it decides", RESPONDER, "st == 0", vec![], None),
+        ] {
+            let (verdict, stop) = verify_recoverability_scalable_explained(
+                design,
+                good,
+                &extra,
+                default_craig_source(),
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(stop, want, "{case}");
+            assert_eq!(
+                verdict == PropertyVerdict::Unknown,
+                stop.is_some(),
+                "{case}: a stop exactly on unknown ({verdict:?})"
+            );
+        }
+    }
+
+    /// mununu#1384 — every stop has a sentence that says what happened and then what the
+    /// request can change or that it is a limit; the error of the refinement loop is in it.
+    #[test]
+    fn x1384_every_stop_says_what_happened_and_what_can_be_done() {
+        let stops = [
+            LadderStop::TargetNotEquality,
+            LadderStop::ArrayFreeModelUndecided,
+            LadderStop::PredicatesOnWideArithmetic,
+            LadderStop::RefinementFailed("the solver returned no model".to_string()),
+            LadderStop::TooManyFreeStartPredicates { free: 8, cap: 4 },
+            LadderStop::UndecidedAtStart,
+        ];
+        for stop in &stops {
+            // Exhaustive: a new stop does not compile until it has a row above.
+            match stop {
+                LadderStop::TargetNotEquality
+                | LadderStop::ArrayFreeModelUndecided
+                | LadderStop::PredicatesOnWideArithmetic
+                | LadderStop::RefinementFailed(_)
+                | LadderStop::TooManyFreeStartPredicates { .. }
+                | LadderStop::UndecidedAtStart => {}
+            }
+            let line = stop.one_line();
+            assert!(line.starts_with(&stop.what()), "{line}");
+            assert!(
+                line.contains("limitation") || line.contains("limit of") || line.contains("`--"),
+                "{line}"
+            );
+            assert!(!stop.what().contains("`--"), "{}", stop.what());
+        }
+        assert!(
+            stops[3].one_line().contains("the solver returned no model"),
+            "{}",
+            stops[3].one_line()
+        );
+    }
+
+    /// mununu#1384 — the verb's attribution carries the ladder's stop when the exact engine
+    /// stepped aside and the ladder answered `unknown`, with and without the refine path.
+    #[test]
+    fn x1384_the_attribution_of_an_unknown_carries_the_ladders_stop() {
+        for (good, want) in [
+            ("st != 0", LadderStop::TargetNotEquality),
+            ("st == 0", LadderStop::UndecidedAtStart),
+        ] {
+            let (verdict, attribution) = verify_recoverability_explained(
+                X1384_MEM_READ,
+                good,
+                &[],
+                &ExactSymbolicOptions::default(),
+            )
+            .expect("the verb runs");
+            assert_eq!(verdict, PropertyVerdict::Unknown, "{good}");
+            assert_eq!(
+                attribution.engine,
+                RecoverabilityEngine::CubeLadder,
+                "{good}"
+            );
+            assert!(attribution.exact_abstention_reason.is_some(), "{good}");
+            assert_eq!(attribution.ladder_stop, Some(want.clone()), "{good}");
+            let (verdict, _, attribution) =
+                verify_recoverability_refined_explained(X1384_MEM_READ, good, &[], &[], false)
+                    .expect("the refined verb runs");
+            assert_eq!(verdict, PropertyVerdict::Unknown, "{good} (refined)");
+            assert_eq!(attribution.ladder_stop, Some(want), "{good} (refined)");
+        }
+    }
+
+    /// mununu#1384 — under the refine path an input error is the error the plain path gives:
+    /// a target that is not a register comparison, and a model that does not parse. Both were
+    /// `unknown` with no attribution.
+    #[test]
+    fn x1384_an_input_error_on_the_refine_path_is_the_plain_paths_error() {
+        for (case, model, good) in [
+            (
+                "a target that is not a comparison",
+                RESPONDER,
+                "not an atom",
+            ),
+            (
+                "a model that does not parse",
+                "1 sort bitvec\n2 nonsense 1\n",
+                "st == 0",
+            ),
+        ] {
+            let plain =
+                verify_recoverability_explained(model, good, &[], &ExactSymbolicOptions::default())
+                    .map(|(v, _)| v)
+                    .expect_err(case);
+            let refined = verify_recoverability_refined_explained(model, good, &[], &[], false)
+                .map(|(v, _, _)| v)
+                .expect_err(case);
+            assert_eq!(refined, plain, "{case}");
+        }
+    }
+
     #[test]
     fn reset_cube_verdict_trusts_free_init_flavours_both_ways_and_select_flavours_holds_only() {
         use crate::mu_calculus::Trit;
@@ -5382,7 +5695,8 @@ mod tests {
         const TOGGLE: &str =
             "1 sort bitvec 1\n2 state 1 flag\n3 zero 1\n4 init 1 2 3\n5 not 1 2\n6 next 1 2 5\n";
         let (verdict, refinement) =
-            verify_recoverability_refined(TOGGLE, "flag == 0", &[], &[], false);
+            verify_recoverability_refined(TOGGLE, "flag == 0", &[], &[], false)
+                .expect("the refined verb runs");
         assert_eq!(verdict, PropertyVerdict::Holds);
         assert!(
             refinement.is_empty(),
@@ -5398,7 +5712,8 @@ mod tests {
         const STUCK: &str =
             "1 sort bitvec 1\n2 state 1 flag\n3 zero 1\n4 init 1 2 3\n5 next 1 2 3\n";
         let (verdict, refinement) =
-            verify_recoverability_refined(STUCK, "flag == 1", &[], &[], false);
+            verify_recoverability_refined(STUCK, "flag == 1", &[], &[], false)
+                .expect("the refined verb runs");
         assert_ne!(
             verdict,
             PropertyVerdict::Holds,
@@ -5508,7 +5823,8 @@ mod tests {
             &[],
             &[("mode".to_string(), vec![3])],
             false,
-        );
+        )
+        .expect("the refined verb runs");
         assert_ne!(verdict, PropertyVerdict::Skipped);
         let part = refinement
             .config_partition
@@ -5542,7 +5858,8 @@ mod tests {
     #[test]
     fn x1342_bare_refine_infers_no_reset_axis_and_a_declared_reset_gives_the_operational_verdict() {
         let (verdict, refinement) =
-            verify_recoverability_refined(RESET_DEP, "busy == 0", &[], &[], false);
+            verify_recoverability_refined(RESET_DEP, "busy == 0", &[], &[], false)
+                .expect("the refined verb runs");
         assert_eq!(
             verdict,
             PropertyVerdict::Holds,
@@ -5556,7 +5873,8 @@ mod tests {
 
         let (held, _) = apply_pins(RESET_DEP, &[("rst_n".to_string(), 1)], &[], &[])
             .expect("`rst_n` is an input");
-        let (verdict, _) = verify_recoverability_refined(&held, "busy == 0", &[], &[], false);
+        let (verdict, _) = verify_recoverability_refined(&held, "busy == 0", &[], &[], false)
+            .expect("the refined verb runs");
         assert_eq!(
             verdict,
             PropertyVerdict::Violated,
@@ -5569,7 +5887,8 @@ mod tests {
             &[],
             &[("rst_n".to_string(), vec![0, 1])],
             false,
-        );
+        )
+        .expect("the refined verb runs");
         let part = refinement
             .config_partition
             .expect("a named axis is partitioned over");
@@ -5626,7 +5945,8 @@ mod tests {
     #[test]
     fn refined_verdict_carries_discovered_assumption_without_changing_verdict() {
         let (verdict, refinement) =
-            verify_recoverability_refined(EN_TRAP, "st == 0", &[], &[], true);
+            verify_recoverability_refined(EN_TRAP, "st == 0", &[], &[], true)
+                .expect("the refined verb runs");
         assert_eq!(
             verdict,
             PropertyVerdict::Violated,
@@ -5783,7 +6103,8 @@ mod tests {
     #[test]
     fn refined_verdict_falls_back_to_env_strategy_when_no_constant_hold() {
         let (verdict, refinement) =
-            verify_recoverability_refined(POSITIONAL_TRAP, "st == 0", &[], &[], true);
+            verify_recoverability_refined(POSITIONAL_TRAP, "st == 0", &[], &[], true)
+                .expect("the refined verb runs");
         assert_eq!(
             verdict,
             PropertyVerdict::Violated,
@@ -5826,7 +6147,8 @@ mod tests {
     #[test]
     fn refined_verdict_no_assumption_when_already_holds() {
         let (verdict, refinement) =
-            verify_recoverability_refined(RESET_DEP, "busy == 0", &[], &[], true);
+            verify_recoverability_refined(RESET_DEP, "busy == 0", &[], &[], true)
+                .expect("the refined verb runs");
         assert_eq!(verdict, PropertyVerdict::Holds);
         assert!(
             refinement.holds_under.is_empty(),
@@ -5898,7 +6220,8 @@ mod tests {
             applied.is_empty(),
             "a declared reset is no pin: {applied:?}"
         );
-        let (verdict, refinement) = verify_recoverability_refined(&held, "st == 0", &[], &[], true);
+        let (verdict, refinement) = verify_recoverability_refined(&held, "st == 0", &[], &[], true)
+            .expect("the refined verb runs");
         assert_eq!(
             verdict,
             PropertyVerdict::Violated,
@@ -5927,7 +6250,8 @@ mod tests {
             &[],
             &[("rst".to_string(), vec![0, 1])],
             true,
-        );
+        )
+        .expect("the refined verb runs");
         assert_eq!(
             verdict,
             PropertyVerdict::Holds,
