@@ -34,7 +34,7 @@
 - **Class:** `member-stop-reason` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1384_every_unknown_of_the_ladder_names_where_it_stopped`, `x1384_every_stop_says_what_happened_and_what_can_be_done`, `x1384_the_attribution_of_an_unknown_carries_the_ladders_stop`, `x1384_an_input_error_on_the_refine_path_is_the_plain_paths_error`, `x1384_the_recoverability_response_says_where_the_ladder_stopped`, `x1384_verify_recoverability_reports_an_input_error_and_the_ladders_stop`, `e2e_x1384_an_unknown_of_sv_verify_recoverability_says_where_the_ladder_stopped`.
 - **Two of the six stops are reached by no model in the tests** (an error of the refinement loop, an array-free model the exact engine leaves undecided); their sentences are tested, their paths are not.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 149 passed, 0 failed, 0 CRASHED — head 8f77bf8b (`make e2e` in `mununu-sva`, on `main` 301cde5c).
 
 ## Not covered here
 
