@@ -37,7 +37,7 @@
 - **Since:** mununu#1349 (merged 2026-12-20), bisected in `mununu-sva`.
 - **Tests:** `x1398_an_atom_no_state_carries_a_value_for_is_refused_not_decided` (no tool needed), `x1398_a_property_over_a_name_no_cell_carries_is_refused_on_the_flattened_lift` (the real lift), and the three image tests that had failed since #1349, which now declare their reset.
 - **Image:** every non-ignored test of the workspace, run in `mununu-sva` with the tools required (`cargo test --workspace --all-features`, `MUNUNU_REQUIRE_TOOLS=1`): 0 failed on this change; on `main` (9ada0593) seven fail, all from this cause. These tests skip on the pull-request runner and are not in `make e2e`.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 150 passed, 0 failed, 0 CRASHED — head 95a59a1d (`make e2e` in `mununu-sva`, on `main` 9ada0593).
 
 ## Not covered here
 
