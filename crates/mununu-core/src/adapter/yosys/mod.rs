@@ -2131,7 +2131,12 @@ fn state_cells_of(btor2: &str) -> Result<Vec<SvStateCell>, AdapterError> {
         location: None,
     })?;
     let file = super::btor2::parser::nextless_states_as_inputs(file);
-    let symbols = super::btor2::parser::collect_symbols(&file);
+    // mununu#1398 — the register's name, not a value's: this list is of registers to name in
+    // a sidecar, and no reset is declared to it. Since mununu#1346 the value walk
+    // (`collect_symbols`) does not follow the mux of an undeclared reset, so every register
+    // behind an asynchronous reset was left out of the list with nothing said; the
+    // register-naming walk follows that mux.
+    let symbols = super::btor2::parser::canonical_register_names(&file);
     let mut cells: Vec<SvStateCell> = file
         .lines
         .iter()

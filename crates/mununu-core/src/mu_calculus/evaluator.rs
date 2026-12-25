@@ -3118,11 +3118,35 @@ where
             return Ok((bits.clone(), bits));
         }
 
-        // SOUNDNESS: under-approx — unknown predicate assumed false (empty bitset).
-        // Conservative for universal (box/nu) modalities: if a property holds with
-        // fewer predicates satisfied, it holds with more. Unsound for existential
-        // (diamond/mu) modalities: a predicate that should be true but is missing
-        // could cause a reachable liveness witness to be missed.
+        // mununu#1398 — an atom that reads a variable (`a == 1`) on a model whose states carry
+        // no value at all. The on-demand path above refuses a variable no state carries
+        // (mununu#1106), and is reached only when some state carries one; without it the atom
+        // fell to the fallback below and was false at every state, so `nu X. !(a == 1) && [] X`
+        // HELD on a model that has no `a` (measured: a register behind an asynchronous reset
+        // the project did not declare, whose name the lift puts on the reset mux). The same
+        // refusal, with nothing to list.
+        if !self.env.has_abstract_states()
+            && let Some(guard) = Self::try_parse_guard_expression(name)?
+        {
+            let mut read = Vec::new();
+            guard_variables(&guard, &mut read);
+            read.sort();
+            read.dedup();
+            if !read.is_empty() {
+                return Err(EvaluationError::UndeclaredVariable {
+                    atom: name.to_string(),
+                    variables: read,
+                    declared: Vec::new(),
+                });
+            }
+        }
+
+        // SOUNDNESS: under-approx — a bare name that is no predicate of the model is assumed
+        // false (empty bitset). That is conservative only where the atom occurs positively
+        // under universal modalities; under a negation the same assumption makes the atom's
+        // negation true everywhere. A formula of a CTXDSL document is checked for such names
+        // before it gets here (`realize::validate_formula_predicates`, for a model without
+        // valuations); nothing here pins the other callers (mununu#1398, "not known yet").
         // (The empty bitset is already OOB-clear; no extra masking needed.)
         let empty = self.alloc_bitvec(false)?;
         Ok((empty.clone(), empty))

@@ -96,9 +96,18 @@ included, and hold at **every** state. So is a misspelled name.
 
 Before mununu#1106 both `flag == true` and `flag == false` returned *every*
 state, so a safety property written over a `bool` was vacuous and a
-reachability property spuriously held; now neither evaluates. A bare unknown
-name with no comparison (`nosuchpred`) is no variable expression and falls to
-the documented under-approximation for an unknown predicate: assumed false.
+reachability property spuriously held; now neither evaluates.
+
+Two more cases are refused since mununu#1398, where they were read as false at
+every state (so their negation held everywhere):
+
+- A bare unknown name with no comparison (`nosuchpred`) in a formula of a
+  document is refused when the document is loaded, with the predicates the
+  automaton has. Before, a model whose states carry values let any name
+  through.
+- A comparison (`a == 1`) on a model none of whose states carries a value is
+  refused like the misspelt variable above; the error lists no variable,
+  because there is none.
 
 **Rules.**
 

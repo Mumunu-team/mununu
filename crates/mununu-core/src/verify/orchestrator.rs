@@ -2455,6 +2455,81 @@ over = "System"
 14 bad 13
 ";
 
+    /// REPRODUCER of mununu#1398, without a tool. The model yosys writes for a register behind
+    /// an asynchronous reset (`async2sync`): the storage cell has no name, and the register's
+    /// name `a` is on the mux of the reset over it. With the reset undeclared the explicit
+    /// lift has one unnamed cell and no state carries a value, so the atom `a == 1` names
+    /// nothing. Before, it was false at every state: `never_rises` HELD for a signal that
+    /// follows `go`. Now the project is refused, naming the atom. With the reset declared
+    /// the name is the register's and both properties get the design's verdict.
+    #[test]
+    fn x1398_an_atom_no_state_carries_a_value_for_is_refused_not_decided() {
+        const BEHIND_AN_ASYNC_RESET: &str = "1 sort bitvec 1\n2 input 1 go\n3 input 1 rst\n\
+             4 state 1\n5 zero 1\n6 ite 1 3 5 4\n7 uext 1 6 0 a\n8 ite 1 3 5 2\n9 next 1 4 8\n";
+        let project = r#"
+[project]
+name = "BehindAReset"
+
+[[sources]]
+id = "system"
+adapter = "ctxdsl"
+files = ["model.ctxdsl"]
+
+[alphabet]
+strategy = "direct"
+
+[composition]
+semantics = "synchronous"
+members = ["system"]
+name = "System"
+
+[[properties]]
+name = "can_rise"
+formula = "mu X. ((a == 1) || (<> X))"
+over = "Circuit"
+
+[[properties]]
+name = "never_rises"
+formula = "nu X. ((!(a == 1)) && ([] X))"
+over = "Circuit"
+"#;
+        let run = |resets: Vec<(String, u64)>| {
+            let lifted = crate::adapter::btor2::bit_blast::translate(
+                BEHIND_AN_ASYNC_RESET,
+                &crate::adapter::AdapterOptions {
+                    resets,
+                    ..Default::default()
+                },
+            )
+            .expect("the model lifts");
+            let temp = tempdir().unwrap();
+            std::fs::write(temp.path().join("model.ctxdsl"), &lifted.ctxdsl).unwrap();
+            let config = VerifyConfig::from_toml(project).unwrap();
+            verify_project(&config, temp.path()).map(|report| {
+                report
+                    .property_verdicts
+                    .iter()
+                    .map(|v| (v.name.clone(), v.outcome.clone()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let refusal = match run(Vec::new()) {
+            Ok(verdicts) => panic!("decided on an atom that names nothing: {verdicts:?}"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            refusal.contains("`a == 1`") && refusal.contains("`a`"),
+            "the refusal names the atom and the variable: {refusal}"
+        );
+        assert_eq!(
+            run(vec![("rst".to_string(), 0)]).expect("the declared reset is held"),
+            [
+                ("can_rise".to_string(), "holds".to_string()),
+                ("never_rises".to_string(), "violated".to_string()),
+            ]
+        );
+    }
+
     #[test]
     fn safety_cube_pass_decides_btor2_source_when_enabled() {
         let temp = tempdir().unwrap();

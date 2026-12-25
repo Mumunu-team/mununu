@@ -730,6 +730,32 @@ over = "Circuit"
     manifest
 }
 
+/// The reset every design of these tables has, declared as a `verify` source declares it
+/// (`options.resets`, active high): held inactive, and the registers start at the value it
+/// gives them. Since mununu#1349 nothing is taken from the input's name.
+pub(crate) fn held_reset() -> AdapterOptions {
+    AdapterOptions {
+        resets: vec![("rst".to_string(), 0)],
+        ..Default::default()
+    }
+}
+
+/// Why the verify framework gives no report on the project in `dir`.
+pub(crate) fn refusal(manifest: &str, dir: &std::path::Path) -> String {
+    let config = VerifyConfig::from_toml(manifest).expect("the manifest parses");
+    match verify_project(&config, dir) {
+        Ok(report) => panic!(
+            "a report where a refusal was due: {:?}",
+            report
+                .property_verdicts
+                .iter()
+                .map(|v| (v.name.clone(), v.outcome.clone()))
+                .collect::<Vec<_>>()
+        ),
+        Err(err) => err.to_string(),
+    }
+}
+
 /// Per signal, `(can rise, never rises)` as the verify framework answers on the project in
 /// `dir`.
 pub(crate) fn verdicts(manifest: &str, dir: &std::path::Path, signals: usize) -> Vec<(bool, bool)> {
@@ -775,7 +801,7 @@ fn x1248_the_composition_agrees_with_the_flattened_lift_on_every_row() {
         let flattened_names: Vec<&str> = signals.iter().map(|(_, flat, _)| *flat).collect();
         let flattened = verdicts(
             &project(
-                "adapter = \"sv-yosys\"\nfiles = [\"top.sv\"]\n\n[sources.options]\ntop = \"top\"",
+                "adapter = \"sv-yosys\"\nfiles = [\"top.sv\"]\n\n[sources.options]\ntop = \"top\"\nresets = [\"rst=high\"]",
                 &flattened_names,
             ),
             dir.path(),
@@ -787,7 +813,7 @@ fn x1248_the_composition_agrees_with_the_flattened_lift_on_every_row() {
             per_module_btor: true,
             ..Default::default()
         };
-        let composition = compose_sv_multi_module(&design, &AdapterOptions::default(), &yopts)
+        let composition = compose_sv_multi_module(&design, &held_reset(), &yopts)
             .unwrap_or_else(|err| panic!("{what}: the composition failed: {err}\n{design}"));
         let ctxdsl = clts_to_ctxdsl(&composition.composed, "Circuit", "system")
             .unwrap_or_else(|err| panic!("{what}: the composed model is not emitted: {err}"));

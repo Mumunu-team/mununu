@@ -2273,25 +2273,11 @@ fn validate_formula_predicates(realized: &RealizedContext) -> Result<(), Realiza
                     return true;
                 }
 
-                // Path 3: automaton or any of its composition members has
-                // valuations — the predicate may be a valuation-derived
-                // expression that the evaluator (or
-                // auto_register_state_name_predicates with pattern matching)
-                // can resolve on-demand. Over-permits slightly to avoid
-                // false-reject on valid abstract-state / valuation
-                // expressions.
-                if let Some(clts) = realized.context.clts(automaton)
-                    && clts.has_valuations()
-                {
-                    return true;
-                }
-                if let Some(members) = realized.composition_members.get(automaton)
-                    && members
-                        .iter()
-                        .any(|m| realized.context.clts(m).is_some_and(|c| c.has_valuations()))
-                {
-                    return true;
-                }
+                // (Path 3, retired by mununu#1398: an automaton with valuations used to
+                // permit any name, "so that the evaluator can resolve it on demand". The
+                // evaluator resolves no bare name on demand since mununu#1106 — only an
+                // expression over variables, which this check skips — so the path let a
+                // misspelt predicate through to "assumed false", and its negation held.)
 
                 // Path 4 (IR-track P3.3): a predicate-cube 3-valued
                 // predicate. The cube CTXDSL round-trips per-state Kleene
