@@ -55,7 +55,7 @@ The text output of the CLI prints the note as one more `note [info]` line under 
 - **Closes:** #1262 (filed 2026-11-24 from the review of PR #1272, which carried the class as a field of `sv verify-auto` only and was closed as superseded).
 - **Why a note and not a field:** the note list is the one thing every verb's report already carries from one builder, and a note's `kind` is an open set, so no response type and no schema changes shape.
 - **Tests:** `x1262_the_transfer_class_of_a_merge_is_an_item_a_program_reads` (every clock root the lift can describe and both edges of one clock: the note follows the caveat, its value is one of the three, it says what the caveat's prose says, every value is reached, no merge gives no note).
-- **Measured:** <measured>
+- **Measured:** in the `mununu-sva` image on head 4d496c20 (`main` 7fc56074): `make e2e` 150 passed, 0 failed, 0 CRASHED; every non-ignored workspace test with the tools required, 30 binaries, 0 failed. No verdict changes; the runs are there because an image-only test can pin the note list of a merge.
 
 ## Not covered here
 
