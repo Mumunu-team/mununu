@@ -678,6 +678,24 @@ pub fn to_ir(
     ),
     AdapterError,
 > {
+    to_ir_holding(file, options, &[])
+}
+
+/// [`to_ir`] on a model in which [`translate`] already tied the declared resets `held` to
+/// their inactive value (mununu#1398): they are no input of `file` any more, so the two
+/// messages that speak of the declared resets are told which ones are held.
+fn to_ir_holding(
+    file: &Btor2File,
+    options: &AdapterOptions,
+    held: &[(String, u64)],
+) -> Result<
+    (
+        AdapterIR,
+        Vec<AdapterWarning>,
+        Option<crate::adapter::partition::PartitionSummary>,
+    ),
+    AdapterError,
+> {
     let mut warnings = Vec::new();
 
     // C1.3 (sidecar Phase 1) — warn for sidecar `signals[]` entries whose
@@ -688,7 +706,7 @@ pub fn to_ir(
     warn_unmatched_sidecar_signals(file, options, &mut warnings);
     // mununu#1349 — a declared reset the lift cannot hold is said, against the whole design
     // (before any cone slice drops an input), not dropped.
-    warn_declared_resets_not_held(file, options, &mut warnings)?;
+    warn_declared_resets_not_held(file, options, held, &mut warnings)?;
 
     // R46-1/R46-2 (R.4.6) — cone restriction by SLICING. When the caller
     // (or the per-cluster fallback) requests a cone restriction, replace
@@ -891,7 +909,7 @@ pub fn to_ir(
         // one, this yields K automata + a routing map ("joint busts cap,
         // clusters fit"). Otherwise fall through to the joint cap error.
         if options.cone_restrict_atoms.is_none()
-            && let Some((ir, summary)) = try_per_cluster_blast(file, options, &mut warnings)?
+            && let Some((ir, summary)) = try_per_cluster_blast(file, options, held, &mut warnings)?
         {
             return Ok((ir, warnings, summary));
         }
@@ -930,7 +948,7 @@ pub fn to_ir(
         });
     }
 
-    let blasted = enumerate_and_blast(file, &states, &inputs, options, &mut warnings)?;
+    let blasted = enumerate_and_blast(file, &states, &inputs, options, held, &mut warnings)?;
 
     let context_name = options
         .context_name
@@ -991,6 +1009,7 @@ pub fn to_ir(
 fn try_per_cluster_blast(
     file: &Btor2File,
     options: &AdapterOptions,
+    held: &[(String, u64)],
     warnings: &mut Vec<AdapterWarning>,
 ) -> Result<
     Option<(
@@ -1085,8 +1104,14 @@ fn try_per_cluster_blast(
             return Ok(None);
         }
 
-        let mut blast =
-            enumerate_and_blast(&sliced, &sliced_states, &sliced_inputs, options, warnings)?;
+        let mut blast = enumerate_and_blast(
+            &sliced,
+            &sliced_states,
+            &sliced_inputs,
+            options,
+            held,
+            warnings,
+        )?;
         blast.automaton.name = aut_name;
         automata.push(blast.automaton);
         for sig in blast.signals {
@@ -3393,6 +3418,7 @@ fn enumerate_and_blast(
     states: &[&Line],
     inputs: &[&Line],
     options: &AdapterOptions,
+    held: &[(String, u64)],
     warnings: &mut Vec<AdapterWarning>,
 ) -> Result<BlastOutput, AdapterError> {
     // M.1 Path B (§Phase 11) — start from Yosys's collect_symbols
@@ -3744,6 +3770,7 @@ fn enumerate_and_blast(
         &nondet_init_nids,
         &bounded_init_overrides,
         &input_meta,
+        held,
     ));
     warnings.extend(reset_hold_warning(options));
     warnings.extend(bounded_init_warnings(
@@ -6230,9 +6257,15 @@ fn explicit_lift_resets(
 fn warn_declared_resets_not_held(
     file: &Btor2File,
     options: &AdapterOptions,
+    held: &[(String, u64)],
     warnings: &mut Vec<AdapterWarning>,
 ) -> Result<(), AdapterError> {
-    let declared = declared_explicit_resets(options)?;
+    // mununu#1398 — a reset `translate` already tied to its inactive value is held, and is
+    // no input of this model any more.
+    let declared: Vec<(String, u64)> = declared_explicit_resets(options)?
+        .into_iter()
+        .filter(|(name, _)| !held.iter().any(|(h, _)| h == name))
+        .collect();
     if declared.is_empty() {
         return Ok(());
     }
@@ -6290,6 +6323,7 @@ fn free_start_warning(
     free: &std::collections::HashSet<Nid>,
     bounded: &std::collections::HashMap<Nid, Vec<u128>>,
     input_meta: &[InputMeta],
+    held: &[(String, u64)],
 ) -> Option<AdapterWarning> {
     use crate::adapter::lift_decisions::FREE_START_NAMES_LISTED;
     let mut names: Vec<&str> = state_meta
@@ -6311,11 +6345,15 @@ fn free_start_warning(
         0 => shown,
         more => format!("{shown} and {more} more"),
     };
-    let resets: Vec<&str> = input_meta
-        .iter()
-        .filter(|im| im.is_reset.is_some())
-        .map(|im| im.symbol.as_str())
-        .collect();
+    // The resets held: those `translate` tied to their inactive value before the lift
+    // (mununu#1398), and any still an input of the model `to_ir` was called on directly.
+    let mut resets: Vec<&str> = held.iter().map(|(name, _)| name.as_str()).collect();
+    resets.extend(
+        input_meta
+            .iter()
+            .filter(|im| im.is_reset.is_some())
+            .map(|im| im.symbol.as_str()),
+    );
     let reset = if resets.is_empty() {
         "no reset was declared (the sidecar's `reset_sequence`, or a project source's \
          `options.resets`; nothing is taken from an input's name)"
@@ -7132,10 +7170,22 @@ pub fn translate(content: &str, options: &AdapterOptions) -> Result<AdapterOutpu
     // starts at any value (`enumerate_and_blast`).
     let resets = explicit_lift_resets(&super::parser::parse(content)?, options)?;
     let content = super::reset_init::inject_reset_init(content, &resets)?;
+    // mununu#1398 — each held reset is tied to its inactive value in the model itself, as
+    // every other reader does (`reset_init::hold_declared_resets`), and not only held while
+    // the states are enumerated. yosys writes a register behind an asynchronous reset as an
+    // unnamed cell under a mux of the reset (`async2sync`), with the register's name on the
+    // mux: tied, the mux is its register branch and the name is the register's, so a
+    // property over it reads the cell. Left an input, the name was on no cell.
+    // SOUNDNESS: exact — the lift already gave a held reset its inactive value on every step
+    // (`InputMeta::is_reset`), so the model has the same runs; what changes is which names
+    // its cells carry. Pinned by
+    // `x1398_an_atom_no_state_carries_a_value_for_is_refused_not_decided` (the same design
+    // with and without the declaration).
+    let content = super::pin::pin_inputs_to_constants(&content, &resets).0;
     // A state nothing drives is free at every step (a cut point, an `x` constant of the design,
     // mununu#1216): read here as the input it is, not as a register held at one value.
     let file = super::parser::nextless_states_as_inputs(super::parser::parse(&content)?);
-    let (ir, warnings, partition_summary) = to_ir(&file, options)?;
+    let (ir, warnings, partition_summary) = to_ir_holding(&file, options, &resets)?;
 
     let state_count = ir.automata.first().map(|a| a.states.len()).unwrap_or(0);
     let signal_count = ir.signals.len();

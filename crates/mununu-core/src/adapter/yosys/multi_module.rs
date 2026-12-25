@@ -1178,8 +1178,15 @@ mod tests {
             ..Default::default()
         };
 
-        let comp = compose_sv_multi_module(&top, &AdapterOptions::default(), &yopts)
-            .expect("multi-module composition");
+        // The design's reset, declared (mununu#1349: nothing is taken from the name `rst`).
+        // Undeclared, every register starts at any value and the product is not the one
+        // the bound below is about.
+        let options = AdapterOptions {
+            resets: vec![("rst".to_string(), 0)],
+            ..Default::default()
+        };
+        let comp =
+            compose_sv_multi_module(&top, &options, &yopts).expect("multi-module composition");
 
         // All three instances folded in.
         assert_eq!(comp.instances.len(), 3, "producer + buffer + consumer");
