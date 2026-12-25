@@ -567,7 +567,9 @@ fn x1248_the_instance_s_elaboration_is_lifted_where_the_type_s_default_is_refuse
 /// under the top or below a lifted instance (mununu#1215: measured 2026-12-09 in `mununu-sva`,
 /// yosys 0.68+120, before that refusal the first was left out of the models with nothing said
 /// and the second stopped yosys at `write_btor` with its own text). A hierarchical reference
-/// across a kept boundary stops slang at the discovery read with its own text (mununu#1311).
+/// across a kept boundary stops slang at the discovery read; the lift refuses it in its own
+/// words, as a limit of the technique, with the place and what to do instead (mununu#1311: it
+/// was slang's text and yosys's exit status).
 /// The per-instance script has no `cutpoint -blackbox` on purpose: the cut would be a free
 /// output nobody reports.
 #[test]
@@ -619,12 +621,20 @@ fn x1248_a_bodiless_instance_and_a_hierarchical_reference_are_measured() {
         assert!(!text.contains("Unsupported cell type"), "{place}: {text}");
     }
 
-    // (c) a hierarchical reference across a kept boundary: slang stops the discovery read.
+    // (c) a hierarchical reference across a kept boundary: slang stops the discovery read, and
+    // the lift says whose limit that is, where the reference is and what lifts the design.
     let err = lift(&hierarchical_reference).expect_err("the discovery read does not elaborate");
     let text = err.to_string();
     assert!(
-        text.contains("hierarchical reference across preserved module boundary"),
-        "slang's own text reaches the user (mununu#1311): {text}"
+        text.contains("keeps every module boundary")
+            && text.contains("work.sv:")
+            && text.contains("a limit of the technique")
+            && text.contains("`sv verify-auto`"),
+        "the refusal is the lift's own (mununu#1311): {text}"
+    );
+    assert!(
+        !text.contains("exited with status") && !text.contains("script:"),
+        "not the tool's exit status and script: {text}"
     );
 }
 

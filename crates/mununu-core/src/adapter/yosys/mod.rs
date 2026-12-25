@@ -5054,6 +5054,55 @@ fn lift_timeout_outcome(
     })
 }
 
+/// What slang says when a design reads a signal of an instance by its path
+/// (`seen <= u_c.busy;`) and the read keeps module boundaries (`--keep-hierarchy`, the
+/// per-module lift's discovery pass). Measured 2026-12-09 in `mununu-sva`.
+const KEPT_BOUNDARY_REFERENCE: &str = "hierarchical reference across preserved module boundary";
+
+/// mununu#1311 — where the tool's output reports [`KEPT_BOUNDARY_REFERENCE`]: the
+/// `file:line:column` slang puts before each such error, each once, in the order reported (the
+/// same error is in the tool's stderr and in its log). A line with no place before the error
+/// counts as one with the place unknown.
+fn kept_boundary_references(tool_output: &str) -> Vec<String> {
+    let mut places: Vec<String> = Vec::new();
+    for line in tool_output.lines() {
+        let Some(at) = line.find(KEPT_BOUNDARY_REFERENCE) else {
+            continue;
+        };
+        let place = line[..at]
+            .trim()
+            .trim_end_matches("error:")
+            .trim()
+            .trim_end_matches(':')
+            .to_string();
+        let place = if place.is_empty() {
+            "a place the tool did not give".to_string()
+        } else {
+            place
+        };
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    }
+    places
+}
+
+/// mununu#1311 — the refusal of a design with a hierarchical reference across a module
+/// boundary, on the per-module lift: whose limit it is, where the references are (the staged
+/// primary is `work.sv`), and the fix of the surface that asked.
+fn kept_boundary_refusal(places: &[String], usage: PerModuleUse) -> String {
+    crate::adapter::owner::technique_limit(
+        &format!(
+            "adapter/yosys: the per-module lift keeps every module boundary, and the design \
+             reads a signal of an instance by its hierarchical path across one ({}; `work.sv` \
+             is the first source): each module is lifted on its own, so the read has nothing \
+             to connect to",
+            places.join(", ")
+        ),
+        usage.flattened_instead(),
+    )
+}
+
 fn yosys_run_outcome_to_result(
     outcome: Option<(std::process::ExitStatus, String, String)>,
     script: &str,
@@ -5081,6 +5130,17 @@ fn yosys_run_outcome_to_result(
         });
     };
     if !status.success() {
+        // mununu#1311 — slang's refusal of a reference across a module boundary the lift keeps
+        // is a limit of this lift, said in its words with what to do instead; slang's own
+        // lines named no fix and no owner.
+        let places = kept_boundary_references(&format!("{stderr}\n{log_errors}"));
+        if !places.is_empty() {
+            return Err(AdapterError {
+                kind: AdapterErrorKind::UnsupportedConstruct,
+                message: kept_boundary_refusal(&places, usage),
+                location: None,
+            });
+        }
         let hint = read_slang_hint(&format!("{stderr}\n{log_errors}"));
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
@@ -9126,6 +9186,36 @@ endmodule
         }
     }
 
+    /// mununu#1311 — slang's refusal of a hierarchical reference across a kept module boundary
+    /// is found in the tool's output with its places, each once (stderr and the log carry the
+    /// same line), and the refusal built from them is the lift's own: the limit, the places,
+    /// the fix. Output without the error finds nothing, so every other failure keeps its text.
+    #[test]
+    fn x1311_a_reference_across_a_kept_boundary_is_found_with_its_places() {
+        let output = "work.sv:10:36: error: hierarchical reference across preserved module \
+                      boundary\nERROR: Design elaboration failed; see full log for details\n\n\
+                      yosys log (errors):\nwork.sv:10:36: error: hierarchical reference across \
+                      preserved module boundary\nother.sv:4:9: error: hierarchical reference \
+                      across preserved module boundary\n";
+        assert_eq!(
+            kept_boundary_references(output),
+            ["work.sv:10:36", "other.sv:4:9"]
+        );
+        assert_eq!(
+            kept_boundary_references(KEPT_BOUNDARY_REFERENCE),
+            ["a place the tool did not give"]
+        );
+        assert!(kept_boundary_references("work.sv:3:1: error: unknown module 'x'").is_empty());
+        let refusal =
+            kept_boundary_refusal(&kept_boundary_references(output), PerModuleUse::Composed);
+        assert!(
+            refusal.contains("work.sv:10:36, other.sv:4:9")
+                && refusal.contains("a limit of the technique")
+                && refusal.contains(PerModuleUse::Composed.flattened_instead()),
+            "{refusal}"
+        );
+    }
+
     /// mununu#1251 — the per-module lift's "do this instead", by the surface that asked: each
     /// names something that surface has, and nothing of the other's. Asked of the function the
     /// messages are built from, and of the messages that carry it, never of their prose.
@@ -9156,10 +9246,12 @@ endmodule
             .err()
             .expect("the per-module lift takes no cut point")
             .message;
+            let reference = kept_boundary_refusal(&["work.sv:10:36".to_string()], usage);
             for (what, message) in [
                 ("instead", usage.flattened_instead().to_string()),
                 ("the time limit", timeout.clone()),
                 ("a cut point", cut),
+                ("a hierarchical reference", reference),
             ] {
                 assert!(
                     message.contains(only(usage)) && !message.contains(only(other)),
