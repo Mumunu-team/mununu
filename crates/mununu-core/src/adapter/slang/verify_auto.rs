@@ -81,8 +81,7 @@ use super::verify_auto_text::{
     witness_miss_note, witness_not_shortest_note,
 };
 pub(crate) use super::verify_auto_text::{
-    clock_root_notes, lift_clock_notes, merged_clock_domains_note, row_not_run_reason,
-    skip_over_cap_notes,
+    clock_root_notes, lift_clock_notes, merged_clock_notes, row_not_run_reason, skip_over_cap_notes,
 };
 
 /// mununu#518 — split a design's `state` symbols into **BV-sorted** cells and **array-sorted**
@@ -3268,7 +3267,7 @@ pub(crate) fn merged_clock_domain_descriptions(
 /// `diagnostics.merged_clock_domains` (a skeleton holds the list before its notes are built),
 /// then the root notes the report carries.
 pub(crate) fn clock_notes_of_report(report: &AutoVerifyReport) -> Vec<VerificationNote> {
-    merged_clock_domains_note(&report.diagnostics.merged_clock_domains)
+    merged_clock_notes(&report.diagnostics.merged_clock_domains)
         .into_iter()
         .chain(
             report
@@ -28415,6 +28414,10 @@ mod clock_root_note_tests {
         fn kinds(domains: &[ClockDomain]) -> Vec<String> {
             lift_clock_notes(domains)
                 .into_iter()
+                // mununu#1262 — the class of the merge is the one note of the list that is
+                // no caveat; `x1262_the_transfer_class_of_a_merge_is_an_item_a_program_reads`
+                // holds it to the caveat it follows.
+                .filter(|n| n.kind != crate::adapter::lift_decisions::MERGED_CLOCK_TRANSFER)
                 .map(|n| {
                     assert_eq!(n.level, NoteLevel::SoundnessCaveat, "{}", n.kind);
                     n.kind
@@ -28466,12 +28469,18 @@ mod clock_root_note_tests {
                 "{root:?} beside an input clock"
             );
         }
-        // Two input clocks: the caveat alone, its items the two domains.
+        // Two input clocks: the caveat, its items the two domains, and its class
+        // (mununu#1262) — no root note.
         let two = lift_clock_notes(&[
             domain("clk_a", ClockRoot::Input),
             domain("clk_b", ClockRoot::Input),
         ]);
-        assert_eq!(two.len(), 1, "{two:?}");
+        assert_eq!(two.len(), 2, "{two:?}");
+        assert_eq!(two[1].kind, "merged-clock-transfer");
+        assert_eq!(
+            two[1].items,
+            vec!["violated-if-clocks-coincide".to_string()]
+        );
         assert_eq!(two[0].kind, "clock-domains-merged");
         assert_eq!(
             two[0].items,

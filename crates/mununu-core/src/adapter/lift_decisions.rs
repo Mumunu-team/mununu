@@ -47,6 +47,19 @@ pub(crate) const BLACKBOX_CUT: &str = "blackbox-cut";
 /// The note kind of the clock domains a lift merged onto the model's one clock (mununu#1181).
 pub(crate) const CLOCK_DOMAINS_MERGED: &str = "clock-domains-merged";
 
+/// The note kind that carries, for a program, what the `clock-domains-merged` caveat says in
+/// prose: which verdict of the lockstep model is a statement about the design (mununu#1262).
+/// Its one item is a value of [`MERGED_CLOCK_TRANSFERS`].
+pub(crate) const MERGED_CLOCK_TRANSFER: &str = "merged-clock-transfer";
+
+/// Every value the item of a [`MERGED_CLOCK_TRANSFER`] note takes, strongest claim first. A
+/// HOLDS transfers under none of them.
+pub(crate) const MERGED_CLOCK_TRANSFERS: [&str; 3] = [
+    "violated-if-clocks-coincide",
+    "violated-if-derived-clocks-pass",
+    "neither",
+];
+
 /// The sentence a cut note says only when the lift has no clock note: with the design's own
 /// clocks, a free net leaves the model an over-approximation. A constant, so a test asks whether
 /// a note makes the claim without reading its prose.
@@ -1617,6 +1630,125 @@ mod tests {
             domain("clk_b", false, ClockRoot::Input),
         ]);
         assert_eq!(Shape::of(&two), Shape::IndependentInputs, "{two:?}");
+    }
+
+    /// mununu#1262 — the class of a merge is an item a program reads, on every verb: the clock
+    /// notes of a lift (the one list every verb reports) carry `merged-clock-transfer` right
+    /// after the caveat, its one item is a value of [`MERGED_CLOCK_TRANSFERS`], the value says
+    /// what the caveat's prose says for the same domains, every value is reached, and a lift
+    /// that merged nothing has neither note. What varies is the root of the merged clock.
+    #[test]
+    fn x1262_the_transfer_class_of_a_merge_is_an_item_a_program_reads() {
+        use crate::adapter::slang::verify_auto_text::lift_clock_notes;
+        use crate::adapter::yosys::{ClockDomain, ClockRoot};
+        let domain = |net: &str, posedge: bool, root: ClockRoot| ClockDomain {
+            net: net.to_string(),
+            posedge,
+            cells: 2,
+            root,
+            through: Vec::new(),
+            passes: Vec::new(),
+            names: Vec::new(),
+        };
+        let roots = [
+            ClockRoot::Input,
+            ClockRoot::Derived("$and".into()),
+            ClockRoot::Undriven,
+            ClockRoot::Constant {
+                value: "0".into(),
+                register: "q".into(),
+            },
+            ClockRoot::BlackBox("pll".into()),
+            ClockRoot::BlackBoxPort(names(&["pad"])),
+            ClockRoot::MultiDriven(names(&["$and", "osc"])),
+            ClockRoot::Cut,
+        ];
+        let mut seen: Vec<String> = Vec::new();
+        let mut check = |label: &str, domains: &[ClockDomain]| {
+            let notes = lift_clock_notes(domains);
+            let at = notes
+                .iter()
+                .position(|n| n.kind == CLOCK_DOMAINS_MERGED)
+                .unwrap_or_else(|| panic!("{label}: no caveat in {notes:#?}"));
+            let caveat = &notes[at];
+            let class = notes
+                .get(at + 1)
+                .filter(|n| n.kind == MERGED_CLOCK_TRANSFER)
+                .unwrap_or_else(|| panic!("{label}: the class does not follow the caveat"));
+            assert_eq!(
+                notes
+                    .iter()
+                    .filter(|n| n.kind == MERGED_CLOCK_TRANSFER)
+                    .count(),
+                1,
+                "{label}"
+            );
+            assert_eq!(class.level, NoteLevel::Info, "{label}");
+            assert!(!is_clock_note(&class.kind), "{label}");
+            let [value] = class.items.as_slice() else {
+                panic!("{label}: one item, got {:?}", class.items)
+            };
+            assert!(MERGED_CLOCK_TRANSFERS.contains(&value.as_str()), "{label}");
+            assert!(class.summary.contains(&format!("`{value}`")), "{label}");
+            // The value and the caveat's prose are one statement.
+            assert_eq!(
+                value == "neither",
+                caveat
+                    .summary
+                    .to_lowercase()
+                    .contains("neither verdict transfers"),
+                "{label}: {value} beside {}",
+                caveat.summary
+            );
+            assert_eq!(
+                value == "violated-if-clocks-coincide",
+                caveat
+                    .detail
+                    .contains("A VIOLATED is a run of the design in which"),
+                "{label}: {value} beside {}",
+                caveat.detail
+            );
+            // The detail explains every value a reader can meet.
+            for v in MERGED_CLOCK_TRANSFERS {
+                assert!(class.detail.contains(&format!("`{v}`")), "{label}: {v}");
+            }
+            if !seen.contains(value) {
+                seen.push(value.clone());
+            }
+        };
+        for root in roots {
+            check(
+                &format!("{root:?}"),
+                &[
+                    domain("clk_a", true, ClockRoot::Input),
+                    domain("clk_b", true, root.clone()),
+                ],
+            );
+        }
+        check(
+            "both edges of one clock",
+            &[
+                domain("clk", true, ClockRoot::Input),
+                domain("clk", false, ClockRoot::Input),
+            ],
+        );
+        seen.sort();
+        let mut all: Vec<String> = MERGED_CLOCK_TRANSFERS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        all.sort();
+        assert_eq!(
+            seen, all,
+            "a value no shape reaches, or a shape with no value"
+        );
+        // Nothing merged: neither note.
+        let one = lift_clock_notes(&[domain("clk", true, ClockRoot::Input)]);
+        assert!(
+            !one.iter()
+                .any(|n| n.kind == CLOCK_DOMAINS_MERGED || n.kind == MERGED_CLOCK_TRANSFER),
+            "{one:#?}"
+        );
     }
 
     /// mununu#1285 — every reader has a sentence for a register that starts at any value, the

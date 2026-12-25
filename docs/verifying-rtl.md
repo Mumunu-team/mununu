@@ -1238,10 +1238,27 @@ The report then holds, beside the verb's own fields (the `detail` is cut here):
 ```json
 "lift_notes": [
   { "kind": "clock-domains-merged", "level": "soundness-caveat",
-    "summary": "lift: 2 clock domains merged onto one clock — every verdict assumes they tick together.",
-    "items": ["clk_a (posedge, 1 cell)", "clk_b (posedge, 1 cell)"] }
+    "summary": "lift: 2 clock domains merged onto one clock — the model ticks every clock on every step: a HOLDS does not transfer; a VIOLATED is a run where they tick together.",
+    "items": ["clk_a (posedge, 1 cell)", "clk_b (posedge, 1 cell)"] },
+  { "kind": "merged-clock-transfer", "level": "info",
+    "summary": "lift: what a verdict on the merged clocks says of the design: `violated-if-clocks-coincide`.",
+    "items": ["violated-if-clocks-coincide"] }
 ]
 ```
+
+**For a program: `merged-clock-transfer`** (mununu#1262). The caveat says in prose which verdict
+transfers; the note right after it says the same as one value, the single entry of its `items`,
+on every verb that takes the flag (`notes` on `sv verify-auto`, `lift_notes` elsewhere). A gate
+branches on it instead of matching the caveat's text. A HOLDS transfers under none of the three.
+
+| `items[0]` | a VIOLATED on the merged model | merged shapes |
+|---|---|---|
+| `violated-if-clocks-coincide` | is a run of the design in which the merged clocks tick together | input clocks on different nets |
+| `violated-if-derived-clocks-pass` | is a run of the design only if every derived clock of the list passes its clock onto the listed edge and can stay passing; the lift checks neither | a gated, divided or muxed clock among them, and nothing worse |
+| `neither` | is not known to be a run of the design | a constant clock, a clock with no driver the model can follow, both edges of one clock, a gate on the other edge of its clock |
+
+The note is at level `info`: it adds no caveat of its own, and the notes that defer to the
+caveats of a report name `clock-domains-merged`, not this one.
 
 Until 2026-11-22 only `sv verify-auto` and `sv cdc-lint` reported the merge: the other verbs took
 the flag, lifted the lockstep model and returned a verdict with nothing about it (mununu#1181).

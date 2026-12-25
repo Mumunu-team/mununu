@@ -642,6 +642,22 @@ impl MergedClockShape {
         }
     }
 
+    /// The class as a program reads it: the item of the `merged-clock-transfer` note, a value
+    /// of [`crate::adapter::lift_decisions::MERGED_CLOCK_TRANSFERS`] (mununu#1262).
+    ///
+    /// SOUNDNESS: the slug claims no more than [`Self::worth`] does for the same shape — a
+    /// HOLDS transfers under none, a VIOLATED unconditionally under none. Held to the prose by
+    /// `x1262_the_transfer_class_of_a_merge_is_an_item_a_program_reads`.
+    pub(crate) fn transfers(self) -> &'static str {
+        let [coincide, derived_pass, neither] =
+            crate::adapter::lift_decisions::MERGED_CLOCK_TRANSFERS;
+        match self {
+            MergedClockShape::IndependentInputs => coincide,
+            MergedClockShape::Derived => derived_pass,
+            MergedClockShape::NotARunOfTheDesign => neither,
+        }
+    }
+
     /// The clause the caveat's summary ends with.
     fn in_short(self) -> &'static str {
         match self {
@@ -693,6 +709,47 @@ pub(crate) fn merged_clock_domains_note(merged: &[String]) -> Option<Verificatio
     })
 }
 
+/// mununu#1262 — the `merged-clock-transfer` note beside the caveat: the class of the merge as
+/// one item, so a program branches on a value and not on the caveat's prose. `None` when nothing
+/// was merged. Info, not a second caveat: it withdraws nothing the caveat does not, and the notes
+/// that defer to the caveats of a report name the caveat once. Its text names the value and says
+/// nothing of its own about what a verdict is worth: that sentence has one home, the caveat
+/// (`x1332_every_transfer_sentence_is_in_a_note_that_defers_to_the_caveats`).
+pub(crate) fn merged_clock_transfer_note(merged: &[String]) -> Option<VerificationNote> {
+    if merged.is_empty() {
+        return None;
+    }
+    let transfers = MergedClockShape::of(merged).transfers();
+    Some(VerificationNote {
+        kind: crate::adapter::lift_decisions::MERGED_CLOCK_TRANSFER.into(),
+        level: NoteLevel::Info,
+        summary: format!(
+            "lift: what a verdict on the merged clocks says of the design: `{transfers}`."
+        ),
+        detail: format!(
+            "The class of the `clock-domains-merged` caveat of this report as one value, the \
+             entry of `items`: {}. The caveat says in words what the value means for the \
+             verdicts of this report; a program branches on the value.",
+            crate::adapter::lift_decisions::MERGED_CLOCK_TRANSFERS
+                .map(|v| format!("`{v}`"))
+                .join(", ")
+        ),
+        items: vec![transfers.to_string()],
+        property: None,
+    })
+}
+
+/// The caveat of a merge and its class, in that order: the two notes every report carries for
+/// `--merge-clock-domains`, from the domain descriptions a report keeps. Empty when nothing was
+/// merged. The one place the pair is built (mununu#1262), so no verb carries one without the
+/// other.
+pub(crate) fn merged_clock_notes(merged: &[String]) -> Vec<VerificationNote> {
+    merged_clock_domains_note(merged)
+        .into_iter()
+        .chain(merged_clock_transfer_note(merged))
+        .collect()
+}
+
 /// mununu#1181 — everything a report must say about the clocks of a lift that went through:
 /// the `clock-domains-merged` caveat, then one note per clock the lifted design holds no driver
 /// for ([`clock_root_notes`]). Empty for a design with one domain on a clock the model can
@@ -703,7 +760,7 @@ pub(crate) fn merged_clock_domains_note(merged: &[String]) -> Option<Verificatio
 pub(crate) fn lift_clock_notes(
     domains: &[crate::adapter::yosys::ClockDomain],
 ) -> Vec<VerificationNote> {
-    merged_clock_domains_note(&merged_clock_domain_descriptions(domains))
+    merged_clock_notes(&merged_clock_domain_descriptions(domains))
         .into_iter()
         .chain(clock_root_notes(domains))
         .collect()
@@ -794,7 +851,7 @@ pub(super) fn build_notes(
     // Coverage summary (Info) — the honest at-a-glance tally.
     notes.push(coverage_summary_note(report));
 
-    notes.extend(merged_clock_domains_note(&d.merged_clock_domains));
+    notes.extend(merged_clock_notes(&d.merged_clock_domains));
     // The lift re-ran its yosys script (Info). The note is the one every other `sv` verb puts in
     // its `lift_notes` (mununu#1189).
     notes.extend(
