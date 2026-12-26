@@ -22,6 +22,7 @@ adapter = "sv-yosys"
 
 [sources.options]
 top = "two_cones"
+resets = ["rst_ni=low"]
 
 [alphabet]
 strategy = "direct"

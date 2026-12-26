@@ -687,6 +687,91 @@ pub enum EvaluationError {
     },
 }
 
+/// The variables an atom of a formula reads: for an expression atom (`cnt == 7`, `a < b`) the
+/// names its sides read, sorted, each once; empty for a bare name, which is a predicate and
+/// reads no variable, and for a text that is no expression. The one reading of an atom's
+/// variables: the evaluator binds them to per-state values, and the cone seeding of a `verify`
+/// project (`adapter::partition::coi::property_seed_atoms`) starts from them (mununu#1403).
+pub(crate) fn atom_variables(atom: &str) -> Vec<String> {
+    let mut read = Vec::new();
+    if let Ok(Some(guard)) = try_parse_guard_expression(atom) {
+        guard_variables(&guard, &mut read);
+    }
+    read.sort();
+    read.dedup();
+    read
+}
+
+/// Attempts to parse a predicate name as a guard expression.
+///
+/// Returns Some(GuardExpr) if the predicate appears to be a variable expression,
+/// None otherwise.
+fn try_parse_guard_expression(
+    predicate_name: &str,
+) -> Result<Option<crate::abstraction::expression::GuardExpr>, EvaluationError> {
+    // For now, we use a simple heuristic: check if the predicate name
+    // contains comparison operators that suggest it's a variable expression
+    // In the future, this could be enhanced with a registry or metadata
+
+    // Common patterns: "x > 5", "x >= 0", "x == true", etc.
+    // We'll try to parse it as a guard expression
+    use crate::guard::parse_guard;
+
+    // Try parsing as a guard expression
+    let (_, parsed_guard) = parse_guard(predicate_name);
+
+    // Convert to abstraction GuardExpr
+    let guard_expr = match parsed_guard {
+        crate::guard::GuardExpr::True => {
+            Some(crate::abstraction::expression::GuardExpr::true_guard())
+        }
+        crate::guard::GuardExpr::False => {
+            Some(crate::abstraction::expression::GuardExpr::false_guard())
+        }
+        crate::guard::GuardExpr::Predicate(name) => {
+            // Single identifier - could be a variable name
+            // For now, we'll treat simple identifiers as variable references
+            // In a more sophisticated system, we'd check if it's a declared variable
+            Some(crate::abstraction::expression::GuardExpr::Predicate(name))
+        }
+        crate::guard::GuardExpr::Comparison { left, op, right } => {
+            // This is definitely a variable expression
+            // Parse left and right as expressions
+            let left_expr = parse_expr_string(&left)?;
+            let right_expr = parse_expr_string(&right)?;
+            Some(crate::abstraction::expression::GuardExpr::comparison(
+                left_expr, op, right_expr,
+            ))
+        }
+    };
+
+    Ok(guard_expr)
+}
+
+/// Parses a string expression into an abstraction Expr.
+fn parse_expr_string(
+    expr_str: &str,
+) -> Result<crate::abstraction::expression::Expr, EvaluationError> {
+    use crate::abstraction::expression::Expr;
+
+    let trimmed = expr_str.trim();
+
+    // Try parsing as integer constant
+    if let Ok(val) = trimmed.parse::<i64>() {
+        return Ok(Expr::constant(val));
+    }
+
+    // Try parsing as boolean
+    match trimmed {
+        "true" => return Ok(Expr::bool(true)),
+        "false" => return Ok(Expr::bool(false)),
+        _ => {}
+    }
+
+    // Otherwise treat as variable
+    Ok(Expr::var(trimmed))
+}
+
 /// The variable names a guard expression reads (every `Expr::Var` under it), in order of
 /// appearance, duplicates included — the caller sorts and dedups.
 fn guard_variables(guard: &crate::abstraction::expression::GuardExpr, out: &mut Vec<String>) {
@@ -3244,74 +3329,11 @@ where
         Ok(Some(result))
     }
 
-    /// Attempts to parse a predicate name as a guard expression.
-    ///
-    /// Returns Some(GuardExpr) if the predicate appears to be a variable expression,
-    /// None otherwise.
+    /// The atom `predicate_name` as a guard expression ([`parse_atom_as_guard`]).
     fn try_parse_guard_expression(
         predicate_name: &str,
     ) -> Result<Option<crate::abstraction::expression::GuardExpr>, EvaluationError> {
-        // For now, we use a simple heuristic: check if the predicate name
-        // contains comparison operators that suggest it's a variable expression
-        // In the future, this could be enhanced with a registry or metadata
-
-        // Common patterns: "x > 5", "x >= 0", "x == true", etc.
-        // We'll try to parse it as a guard expression
-        use crate::guard::parse_guard;
-
-        // Try parsing as a guard expression
-        let (_, parsed_guard) = parse_guard(predicate_name);
-
-        // Convert to abstraction GuardExpr
-        let guard_expr = match parsed_guard {
-            crate::guard::GuardExpr::True => {
-                Some(crate::abstraction::expression::GuardExpr::true_guard())
-            }
-            crate::guard::GuardExpr::False => {
-                Some(crate::abstraction::expression::GuardExpr::false_guard())
-            }
-            crate::guard::GuardExpr::Predicate(name) => {
-                // Single identifier - could be a variable name
-                // For now, we'll treat simple identifiers as variable references
-                // In a more sophisticated system, we'd check if it's a declared variable
-                Some(crate::abstraction::expression::GuardExpr::Predicate(name))
-            }
-            crate::guard::GuardExpr::Comparison { left, op, right } => {
-                // This is definitely a variable expression
-                // Parse left and right as expressions
-                let left_expr = Self::parse_expr_string(&left)?;
-                let right_expr = Self::parse_expr_string(&right)?;
-                Some(crate::abstraction::expression::GuardExpr::comparison(
-                    left_expr, op, right_expr,
-                ))
-            }
-        };
-
-        Ok(guard_expr)
-    }
-
-    /// Parses a string expression into an abstraction Expr.
-    fn parse_expr_string(
-        expr_str: &str,
-    ) -> Result<crate::abstraction::expression::Expr, EvaluationError> {
-        use crate::abstraction::expression::Expr;
-
-        let trimmed = expr_str.trim();
-
-        // Try parsing as integer constant
-        if let Ok(val) = trimmed.parse::<i64>() {
-            return Ok(Expr::constant(val));
-        }
-
-        // Try parsing as boolean
-        match trimmed {
-            "true" => return Ok(Expr::bool(true)),
-            "false" => return Ok(Expr::bool(false)),
-            _ => {}
-        }
-
-        // Otherwise treat as variable
-        Ok(Expr::var(trimmed))
+        try_parse_guard_expression(predicate_name)
     }
 
     // -----------------------------------------------------------------------

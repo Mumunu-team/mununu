@@ -38,6 +38,7 @@ adapter = "sv-yosys"
 
 [sources.options]
 top = "csrng_main_sm_pair"
+resets = ["rst_ni=low"]
 
 [alphabet]
 strategy = "direct"

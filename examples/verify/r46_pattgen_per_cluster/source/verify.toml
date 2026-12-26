@@ -7,6 +7,7 @@ adapter = "sv-yosys"
 [sources.options]
 top = "pattgen_harness"
 sidecar = "pattgen_harness.mununu.json"
+resets = ["rst_ni=low"]
 [alphabet]
 strategy = "direct"
 [composition]
