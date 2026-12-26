@@ -23,6 +23,7 @@ adapter = "sv-yosys"
 [sources.options]
 top = "wide7"
 sidecar = "wide7.mununu.json"
+resets = ["rst_ni=low"]
 
 [alphabet]
 strategy = "direct"
