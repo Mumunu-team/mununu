@@ -47,7 +47,7 @@
 - **Class:** `atom-binds-to-nothing` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Engine:** the explicit lift of `verify` (bit-blast enumeration of the design sliced to a cluster's cone, at most 20 state bits per cluster), μ-calculus evaluation on the realised model; role: decider.
 - **Tests:** `x1403_a_cluster_of_a_property_over_a_register_holds_that_register` (the reproducer: yosys's text for `examples/verify/r46_synth_two_cones`, seeds taken by the function the project path uses; fails on the parent commit with the refusal above), `x1403_every_atom_shape_seeds_the_names_it_reads` (a bare name, every comparison, two variables, a boolean literal, a modal guard).
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 150 passed, 0 failed, 0 CRASHED — head d4f62656 (`make e2e` in `mununu-sva`, on `main` 88354e22).
 - **Measured on the real lift:** in `mununu-sva` (2026-12-25, this change on `main` 88354e22), `two_cones.sv` of `examples/verify/r46_synth_two_cones` with `resets = ["rst_ni=low"]` and the two properties over `cnt_a == 2047` / `cnt_b == 2046`: `a_max_reachable: SATISFIED (2048/2048 states, 1/1 initial)` over `Circuit__cl0`, `b_max_reachable: SATISFIED (2048/2048 states, 1/1 initial)` over `Circuit__cl1`; the same project on `main`: the refusal above. `microprogram_plus_sv` prints the three `SATISFIED` lines of its transcript.
 
 ## Not covered here
