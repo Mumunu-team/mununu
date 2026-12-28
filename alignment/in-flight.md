@@ -39,7 +39,7 @@ One line per item: what — branch — files — capability — state — ruling
 
 The maintainer exempted a cleanup of the agent's context files and history from the deep breath, by ruling in the session, after the agent reported that section 2 covers instruction files, memory entries and logs. Each removal is named here, as section 2 asks; nothing else moved.
 
-- `CLAUDE.md` — the table of contents, the agent-and-skill table (the harness lists each with its `description:` at session start) and the incident narratives whose full text `docs/policies/` holds; the `[RULE]` / `[REFERENCE]` / `[CONTEXT]` tags move into the headings; no rule changes. Pull request #1407 from `chore/claude-md-context-prune`.
+- `CLAUDE.md` — the table of contents, the agent-and-skill table (the harness lists each with its `description:` at session start) and the incident narratives whose full text `docs/policies/` holds; the `[RULE]` / `[REFERENCE]` / `[CONTEXT]` tags move into the headings; no rule changes. Merged 2026-12-28 as pull request #1407 (`bf0fa2b8`); worktree and branch removed.
 - The Claude Code project memory index for this repository (`MEMORY.md` under `~/.claude/projects/`) — 54 pointers to merged, released or superseded work moved to its archive index `MEMORY-archive.md`, text unchanged; no memory file deleted or edited. 95 lines → 41.
 - `.claude/plans.premigration/` — the copies strictly older than the live plans in the private repository (every line of each is in the live file) deleted; `roadmap.md` kept, since 68 of its lines are not in the live roadmap.
 - `.claude/reviews/prospector/staging/*/repro/obj_*` — six Verilator build-output directories (5.6 MB) deleted; the sources, Makefiles, logs and VCDs beside them kept.
