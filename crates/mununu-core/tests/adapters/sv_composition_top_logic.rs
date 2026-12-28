@@ -277,31 +277,38 @@ fn x1249_a_port_wider_than_one_bit_between_components_is_refused() {
     }
 }
 
-/// REPRODUCER of mununu#1398 on the real lift. The registers of these designs sit behind an
-/// asynchronous reset, and yosys writes each as an unnamed cell under a mux of the reset, with
-/// the register's name on the mux. With the reset not declared, `a` names no cell of the
-/// flattened model, and a property over it is refused, naming the atom. Fails on the parent,
-/// where `a == 1` was false at every state and `never_rises` HELD for a signal that follows
-/// `go`. The same project with the reset declared is every row of the table above.
+/// mununu#1398 on the real lift, as mununu#1400 left it. The registers of these designs sit
+/// behind an asynchronous reset, and yosys writes each as an unnamed cell under a mux of the
+/// reset, with the register's name on the mux. With the reset not declared, the name is on no
+/// cell of the flattened model.
+///
+/// * A 2-bit name (`cnt`) is refused, naming the atom: the model has no value for it. This is
+///   the refusal of mununu#1398, where `cnt == 1` was false at every state before it.
+/// * A 1-bit name (`a`) was refused the same way until mununu#1400; a 1-bit net a property
+///   reads now has its value in every state, and the verdicts are the design's: `a` follows
+///   `go`, so it can rise. On the parent of mununu#1398 `never_rises` HELD for it.
 #[test]
 fn x1398_a_property_over_a_name_no_cell_carries_is_refused_on_the_flattened_lift() {
     if !crate::support::slang_lift_available() {
         eprintln!("skip: no yosys that reads SystemVerilog");
         return;
     }
-    let design = top("  logic b;\n  child u_b(.clk(clk), .rst(rst), .d(a & b), .q(b));\n");
+    const SOURCE: &str =
+        "adapter = \"sv-yosys\"\nfiles = [\"top.sv\"]\n\n[sources.options]\ntop = \"top\"";
+    let design = top("  logic [1:0] cnt;\n\
+         \x20 always_ff @(posedge clk or posedge rst) if (rst) cnt <= 2'd0; else cnt <= cnt + 2'd1;\n\
+         \x20 logic b;\n  child u_b(.clk(clk), .rst(rst), .d(a & b), .q(b));\n");
     let dir = tempfile::tempdir().expect("a directory");
     std::fs::write(dir.path().join("top.sv"), &design).expect("the design is written");
-    let why = refusal(
-        &project(
-            "adapter = \"sv-yosys\"\nfiles = [\"top.sv\"]\n\n[sources.options]\ntop = \"top\"",
-            &["a"],
-        ),
-        dir.path(),
-    );
+    let why = refusal(&project(SOURCE, &["cnt"]), dir.path());
     assert!(
-        why.contains("`a == 1`") && why.contains("`a`"),
+        why.contains("`cnt == 1`") && why.contains("`cnt`"),
         "the refusal names the atom and the variable: {why}"
+    );
+    assert_eq!(
+        verdicts(&project(SOURCE, &["a"]), dir.path(), 1),
+        vec![(true, false)],
+        "(can rise, never rises) of the 1-bit `a`, reset not declared"
     );
 }
 

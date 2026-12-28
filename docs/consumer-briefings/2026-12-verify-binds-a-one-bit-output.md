@@ -19,6 +19,7 @@
 | `mu X. (done_o || <> X)`, `done_o` a 1-bit output | refused as an unregistered predicate | its verdict |
 | `nu X. ((!(cnt == 3)) || (hit_o == 1)) && [] X` | refused: `hit_o` is a variable no state carries | its verdict |
 | a 1-bit output that is 1 in no state | refused | `VIOLATED` for a reachability over it |
+| `a == 1`, `a` a 1-bit register behind an asynchronous reset the source does not declare (the name is on a net, not on a cell) | refused since mununu#1398 | its verdict, with the reset free |
 | a bare name over an output or register wider than one bit | refused | refused; for a register the message adds the comparison to write |
 | more than 8 surfaced signals in one model | — | the first 8 are given a value, a warning says so, and a property over another is refused |
 
