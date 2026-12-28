@@ -51,7 +51,7 @@ The six projects whose properties read an output (`r46_sysrst_detect_k5`, `r46_g
 - **Class:** `atom-binds-to-nothing` in [`docs/defect-classes.md`](../defect-classes.md); the test over the shipped projects is a row of `shipped-example-unloaded`.
 - **Engine:** the explicit lift of `verify` (bit-blast enumeration of the flattened design, at most 20 state bits, each register state split by the values of at most 8 surfaced 1-bit signals), μ-calculus evaluation on the realised model; role: decider. The surfaced value is exact: each state carries the signal's value under the inputs of the steps that leave it.
 - **Tests:** `x1400_a_one_bit_output_a_property_reads_has_a_value_in_every_state` (the reproducer), `x1400_only_a_one_bit_output_or_net_a_property_reads_is_surfaced_as_a_number`, `x1400_a_bare_atom_over_a_zero_one_variable_reads_as_equal_to_one`, `x1400_a_wider_signal_named_bare_is_refused_with_the_comparison_to_write`, `x1400_a_cluster_carries_the_one_bit_output_its_property_reads`, `x1400_every_shipped_verify_project_gives_its_recorded_verdicts` and its image half `e2e_every_shipped_sv_verify_project_gives_its_recorded_verdicts`.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 151 passed, 0 failed, 0 CRASHED — head c5407c87 (`make e2e` in `mununu-sva`, on `main` 3c993b03; `main` has since gained only mununu#1407, an edit of `CLAUDE.md`).
 - **Measured on the real lift:** in `mununu-sva` (2026-12-26, this change on `main` 3c993b03), `mununu verify --fail-on none` on each of the 33 projects: 31 give the recorded verdicts (the six above `SATISFIED` on every property, among them `reach_det0..4` over `Circuit__cl0..4` and `u0_err_reachable` / `u1_err_reachable` on 14400 of 14400 states), 2 are refused for clang.
 
 ## Not covered here
