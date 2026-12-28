@@ -166,6 +166,18 @@ impl PredicateMetadata {
         }
     }
 
+    /// mununu#1400 — metadata for a bare atom over a one-bit variable, read as `name == 1`.
+    fn variable_is_one(variable: &str) -> Self {
+        Self {
+            guard: format!("{variable} == 1"),
+            expression: GuardExpressionMetadata::Comparison {
+                left: variable.to_string(),
+                op: "==".to_string(),
+                right: "1".to_string(),
+            },
+        }
+    }
+
     fn from_json(value: &Value, formula: &RealizedFormula) -> Self {
         let guard = value
             .get("guard")
@@ -2159,6 +2171,43 @@ fn states_named_like(realized: &RealizedContext, targets: &[String], predicate: 
     )
 }
 
+/// mununu#1400 — empty, or the sentence for an unbound bare atom that names a variable of the
+/// model: a variable whose value is 0 or 1 everywhere is read as a truth (it would have bound),
+/// so this one takes another value, and the way to read it is a comparison. The value shown is
+/// one the model carries.
+fn variable_compared_hint(
+    realized: &RealizedContext,
+    targets: &[String],
+    predicate: &str,
+) -> String {
+    let mut automata: BTreeSet<&str> = BTreeSet::new();
+    for target in targets {
+        automata.insert(target);
+        if let Some(members) = realized.composition_members.get(target) {
+            automata.extend(members.iter().map(String::as_str));
+        }
+    }
+    let other_value = automata.into_iter().find_map(|automaton| {
+        let clts = realized.context.clts(automaton)?;
+        clts.states().find_map(|state| {
+            let value = clts.state_valuation(state)?.get(predicate)?;
+            (value != "0" && value != "1").then(|| value.clone())
+        })
+    });
+    match other_value {
+        None => String::new(),
+        Some(value) if value.parse::<i64>().is_ok() => format!(
+            ". `{predicate}` is a variable of the model that takes values other than 0 and 1, \
+             so it is not read as true or false: compare it with a value, as in \
+             `{predicate} == {value}`"
+        ),
+        Some(value) => format!(
+            ". `{predicate}` is a variable of the model whose values are names, so it is not \
+             read as true or false: name the value, as in `{predicate}_{value}`"
+        ),
+    }
+}
+
 /// Heuristic: returns true when `name` looks like a plain identifier (the
 /// pattern most likely to be a typo of a state or predicate name) and false
 /// when it looks like a structured/valuation/expression predicate (which is
@@ -2319,7 +2368,12 @@ fn validate_formula_predicates(realized: &RealizedContext) -> Result<(), Realiza
                 } else {
                     available.join(", ")
                 };
-                let near_states = states_named_like(realized, &target_automata, predicate);
+                let mut near_states = states_named_like(realized, &target_automata, predicate);
+                near_states.push_str(&variable_compared_hint(
+                    realized,
+                    &target_automata,
+                    predicate,
+                ));
                 return Err(RealizationError::UnknownPredicate {
                     formula: formula.name.clone(),
                     predicate: predicate.clone(),
@@ -2638,10 +2692,27 @@ fn auto_register_state_name_predicates(
                 || (clts.has_valuations()
                     && StateNameMatcher::create_bitset_for_pattern(clts, pred_name).any());
 
-            if matches_any_state && !automaton_predicates.contains(pred_name) {
+            // mununu#1400 — a name no state answers to, that is a variable whose value is 0
+            // or 1 at every state: the atom reads as `name == 1` (a state's name comes first,
+            // so a model that already binds the name keeps its reading).
+            let one_bit = if matches_any_state {
+                None
+            } else {
+                StateNameMatcher::boolean_variable_bits(clts, pred_name)
+            };
+
+            if (matches_any_state || one_bit.is_some()) && !automaton_predicates.contains(pred_name)
+            {
                 automaton_predicates.insert(pred_name.clone());
 
-                let bitset = StateNameMatcher::create_bitset_for_pattern(clts, pred_name);
+                let metadata = if one_bit.is_some() {
+                    PredicateMetadata::variable_is_one(pred_name)
+                } else {
+                    PredicateMetadata::state_name_eq(pred_name)
+                };
+                let bitset = one_bit.unwrap_or_else(|| {
+                    StateNameMatcher::create_bitset_for_pattern(clts, pred_name)
+                });
                 predicate_bitsets
                     .entry(automaton.clone())
                     .or_default()
@@ -2650,10 +2721,7 @@ fn auto_register_state_name_predicates(
                 predicate_metadata
                     .entry(automaton.clone())
                     .or_default()
-                    .insert(
-                        pred_name.clone(),
-                        PredicateMetadata::state_name_eq(pred_name),
-                    );
+                    .insert(pred_name.clone(), metadata);
             }
         }
 
@@ -2681,11 +2749,26 @@ fn auto_register_state_name_predicates(
                             && StateNameMatcher::create_bitset_for_pattern(member_clts, pred_name)
                                 .any());
 
-                    if matches_member && !member_predicates.contains(pred_name) {
+                    // mununu#1400 — as on the automaton itself, above.
+                    let one_bit = if matches_member {
+                        None
+                    } else {
+                        StateNameMatcher::boolean_variable_bits(member_clts, pred_name)
+                    };
+
+                    if (matches_member || one_bit.is_some())
+                        && !member_predicates.contains(pred_name)
+                    {
                         member_predicates.insert(pred_name.clone());
 
-                        let bitset =
-                            StateNameMatcher::create_bitset_for_pattern(member_clts, pred_name);
+                        let metadata = if one_bit.is_some() {
+                            PredicateMetadata::variable_is_one(pred_name)
+                        } else {
+                            PredicateMetadata::state_name_eq(pred_name)
+                        };
+                        let bitset = one_bit.unwrap_or_else(|| {
+                            StateNameMatcher::create_bitset_for_pattern(member_clts, pred_name)
+                        });
                         predicate_bitsets
                             .entry(member_name.clone())
                             .or_default()
@@ -2694,10 +2777,7 @@ fn auto_register_state_name_predicates(
                         predicate_metadata
                             .entry(member_name.clone())
                             .or_default()
-                            .insert(
-                                pred_name.clone(),
-                                PredicateMetadata::state_name_eq(pred_name),
-                            );
+                            .insert(pred_name.clone(), metadata);
                     }
                 }
             }
@@ -4164,6 +4244,145 @@ context tri_formula {
         let clts = realized.context.clts("M").expect("automaton M exists");
         assert!(clts.has_3valued_predicate_named("boot_idle"));
         assert!(!clts.has_3valued_predicate_named("nonexistent"));
+    }
+
+    /// mununu#1400 — a context of one automaton `M` whose states carry `valuations`, and one
+    /// formula `p` over it with the given body. `states` is `(name, valuations)`; the first is
+    /// initial and each steps to the next (the last to itself).
+    fn context_with_valuations(states: &[(&str, &str)], body: &str) -> ContextDoc {
+        let mut declared = String::new();
+        let mut transitions = String::new();
+        for (i, (name, valuations)) in states.iter().enumerate() {
+            let initial = if i == 0 { " initial" } else { "" };
+            declared.push_str(&format!(
+                "state {name}{initial} {{ valuations {{ {valuations} }} }};\n"
+            ));
+            let next = states.get(i + 1).map_or(*name, |(next, _)| *next);
+            transitions.push_str(&format!("transition {name} -> {next} on label tick;\n"));
+        }
+        parse(&format!(
+            "context bare_atom {{\n alphabet {{ label tick; }}\n automata {{\n automaton M {{\n \
+             states {{\n{declared}}}\n transitions {{\n{transitions}}}\n }}\n }}\n \
+             mu_formulas {{\n formula p {{\n over M;\n body = {body};\n }}\n }}\n}}\n"
+        ))
+        .expect("the context parses")
+    }
+
+    /// mununu#1400 — a bare atom that names a variable of the model. One row per kind of
+    /// variable: its value is 0 or 1 at every state (read as `name == 1`, and registered even
+    /// when it is 1 nowhere, so a reachability over it is a verdict and not a refusal); it takes
+    /// another number (refused, with the comparison to write); its values are names (refused,
+    /// with the name to write); a state answers to the name (the state's reading stays); and
+    /// the out-of-bounds sink, which carries no variable, is in no such set.
+    #[test]
+    fn x1400_a_bare_atom_over_a_zero_one_variable_reads_as_equal_to_one() {
+        let bits_of = |states: &[(&str, &str)], atom: &str| -> Result<Vec<bool>, String> {
+            let doc = context_with_valuations(states, atom);
+            let realized = realize(&doc, &[]).map_err(|err| err.to_string())?;
+            let bits = realized
+                .predicate_bitsets
+                .get("M")
+                .and_then(|map| map.get(atom))
+                .expect("a bound atom has its states");
+            Ok(bits.iter().map(|b| *b).collect())
+        };
+
+        // 0 or 1 everywhere, beside a wider variable: the states where it is 1.
+        assert_eq!(
+            bits_of(
+                &[
+                    ("s0", "flag = 0; cnt = 0;"),
+                    ("s1", "flag = 1; cnt = 5;"),
+                    ("s2", "flag = 1; cnt = 7;"),
+                ],
+                "flag"
+            ),
+            Ok(vec![false, true, true])
+        );
+        // 1 nowhere: bound, to no state.
+        assert_eq!(
+            bits_of(&[("s0", "flag = 0;"), ("s1", "flag = 0;")], "flag"),
+            Ok(vec![false, false])
+        );
+        // The out-of-bounds sink carries the marker and no variable.
+        assert_eq!(
+            bits_of(
+                &[("s0", "flag = 1;"), ("sink", "__mununu_oob__ = true;")],
+                "flag"
+            ),
+            Ok(vec![true, false])
+        );
+        // A state answers to the name: the state's reading, whatever the variable says.
+        assert_eq!(
+            bits_of(&[("flag", "flag = 0;"), ("s1", "flag = 1;")], "flag"),
+            Ok(vec![true, false])
+        );
+        // Another number somewhere: not a truth; the message shows the comparison.
+        let wider = bits_of(&[("s0", "cnt = 0;"), ("s1", "cnt = 5;")], "cnt")
+            .expect_err("a variable that is 5 somewhere is not a truth");
+        assert!(
+            wider.contains("references predicate 'cnt'")
+                && wider.contains("takes values other than 0 and 1")
+                && wider.contains("`cnt == 5`"),
+            "{wider}"
+        );
+        // Values that are names: not read here; the message shows the name to write.
+        let named = bits_of(&[("s0", "sel = F;"), ("s1", "sel = T;")], "sel")
+            .expect_err("a `T` / `F` variable is not read as a number");
+        assert!(
+            named.contains("references predicate 'sel'") && named.contains("`sel_F`"),
+            "{named}"
+        );
+        // A name the model does not have: the refusal it always was, with no such sentence.
+        let unknown = bits_of(&[("s0", "flag = 0;")], "flga").expect_err("a misspelt name");
+        assert!(
+            unknown.contains("references predicate 'flga'") && !unknown.contains("variable"),
+            "{unknown}"
+        );
+
+        // A declared `i64` variable of an unrolled automaton is such a variable: `busy` is 0
+        // or 1 in every unrolled state, `n` reaches 2.
+        let unrolled = |atom: &str| {
+            let doc = parse(&format!(
+                r#"
+context unrolled_bare_atom {{
+    alphabet {{ label go; label stop; }}
+    automata {{
+        automaton M {{
+            variables {{ var busy : i64 = 0; var n : i64 = 0; }}
+            states {{ state Idle initial; state Work; }}
+            transitions {{
+                transition Idle -> Work on label go guard n < 2 effects {{ busy = 1; n = n + 1; }};
+                transition Work -> Idle on label stop effects {{ busy = 0; }};
+            }}
+        }}
+    }}
+    mu_formulas {{
+        formula p {{
+            over M;
+            body = mu X. ({atom} || (<> X));
+        }}
+    }}
+}}
+"#
+            ))
+            .expect("the context parses");
+            realize(&doc, &[]).map(|realized| {
+                let clts = realized.context.clts("M").expect("M is realized");
+                let bits = &realized.predicate_bitsets["M"][atom];
+                clts.states()
+                    .filter(|state| bits[state.index()])
+                    .map(|state| clts.state_name(state).unwrap_or("").to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let busy = unrolled("busy").expect("`busy` is 0 or 1 in every state");
+        assert!(
+            !busy.is_empty() && busy.iter().all(|name| name.starts_with("Work")),
+            "the states where `busy` is 1 are the `Work` ones: {busy:?}"
+        );
+        let n = unrolled("n").expect_err("`n` reaches 2").to_string();
+        assert!(n.contains("`n == 2`"), "{n}");
     }
 
     #[test]

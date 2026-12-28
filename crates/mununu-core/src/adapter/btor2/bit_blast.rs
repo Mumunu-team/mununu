@@ -3859,6 +3859,27 @@ fn enumerate_and_blast(
             comb_nids.push((nid, name));
         }
     }
+    // mununu#1400 — a 1-bit output or named net a PROPERTY of the project reads
+    // (`AdapterOptions::property_seeds`) is surfaced the same way, so the atom has a value in
+    // every state. Its value is written `1` / `0`, not `T` / `F`: the model's other values are
+    // numbers and a property compares them as numbers, which realization allows only on a model
+    // whose every value is one.
+    //
+    // SOUNDNESS: exact — each state variant carries the signal's value under the inputs of the
+    // steps that leave it (the split above), so `<name> == 1` and the bare atom `<name>` are
+    // true exactly where the design's signal is 1. Holds for a 1-bit `output` and a 1-bit named
+    // net that is neither a register nor an input; a wider one is not surfaced and its atom
+    // stays unbound (refused). Pinned by
+    // `x1400_a_one_bit_output_a_property_reads_has_a_value_in_every_state`.
+    let mut numeric_surfaced: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (nid, name) in
+        property_read_bit_nids(&options.property_seeds, file, &state_meta, &input_meta)
+    {
+        if !comb_nids.iter().any(|(_, n)| n == &name) {
+            numeric_surfaced.insert(name.clone());
+            comb_nids.push((nid, name));
+        }
+    }
     // Cap the split factor at 2^COMB_SPLIT_CAP variants per register-state.
     if comb_nids.len() > COMB_SPLIT_CAP {
         warnings.push(AdapterWarning {
@@ -4116,6 +4137,7 @@ fn enumerate_and_blast(
                 &cell_domains,
                 &comb_signal_names,
                 &cv_bits,
+                &numeric_surfaced,
             );
             StateSpec {
                 name: split_names[i].clone(),
@@ -5292,6 +5314,54 @@ fn output_port_nids(surface_names: &[String], file: &Btor2File) -> Vec<(Nid, Str
     out
 }
 
+/// mununu#1400 — the 1-bit signals the project's properties read that carry no value of their
+/// own in the model: an `output` port, or a named net, that is neither a register nor an input.
+/// `(value nid, name)` per signal, in the order the properties name them.
+///
+/// Left out, so the atom stays unbound and the property is refused: a name wider than one bit
+/// (the split carries one bit per signal), and an `output` line that reads its signal negated
+/// (the step reads the signal's value, not the line's).
+fn property_read_bit_nids(
+    property_seeds: &[(String, Vec<String>)],
+    file: &Btor2File,
+    state_meta: &[StateMeta],
+    input_meta: &[InputMeta],
+) -> Vec<(Nid, String)> {
+    let mut out: Vec<(Nid, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for name in property_seeds.iter().flat_map(|(_, atoms)| atoms) {
+        if !seen.insert(name.as_str())
+            || state_meta.iter().any(|s| &s.symbol == name)
+            || input_meta.iter().any(|i| &i.symbol == name)
+        {
+            continue;
+        }
+        // The step's own precedence: a named net before an output port.
+        let named_net = file.lines.iter().find_map(|line| match &line.node {
+            Node::Op {
+                symbol: Some(s), ..
+            } if s == name => Some(line.nid),
+            _ => None,
+        });
+        let output = || {
+            file.lines.iter().find_map(|line| match &line.node {
+                Node::Output {
+                    symbol: Some(s),
+                    signal,
+                } if s == name && !signal.is_negated() => Some(signal.nid()),
+                _ => None,
+            })
+        };
+        let Some(nid) = named_net.or_else(output) else {
+            continue;
+        };
+        if super::mutate::nid_width(file, nid) == Some(1) {
+            out.push((nid, name.clone()));
+        }
+    }
+    out
+}
+
 fn build_state_valuations(
     combo: usize,
     meta: &[StateMeta],
@@ -5299,6 +5369,7 @@ fn build_state_valuations(
     cell_domains: &CellDomainMap,
     comb_signal_names: &[String],
     cv_bits: &[bool],
+    numeric_surfaced: &std::collections::HashSet<String>,
 ) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
     for (i, sm) in meta.iter().enumerate() {
@@ -5329,7 +5400,15 @@ fn build_state_valuations(
     // resolves correctly — the per-signal ∃-priority limitation is gone.
     for (j, sig) in comb_signal_names.iter().enumerate() {
         let val = cv_bits.get(j).copied().unwrap_or(false);
-        out.insert(sig.clone(), if val { "T" } else { "F" }.to_string());
+        // mununu#1400 — a signal surfaced because a property of the project reads it is a
+        // number like the registers beside it (see the surfacing site).
+        let text = match (numeric_surfaced.contains(sig), val) {
+            (true, true) => "1",
+            (true, false) => "0",
+            (false, true) => "T",
+            (false, false) => "F",
+        };
+        out.insert(sig.clone(), text.to_string());
     }
     out
 }
@@ -12335,5 +12414,105 @@ mod tests {
                 w.message
             );
         }
+    }
+
+    // mununu#1400 — which names a property reads are given a value by the lift. One name per
+    // kind of thing a BTOR2 file names: a 1-bit output (the state alone; reading an input), a
+    // 1-bit named net, a 2-bit output, an output line that reads its signal negated, the
+    // register, an input, and a name the file does not have.
+    #[test]
+    fn x1400_only_a_one_bit_output_or_net_a_property_reads_is_surfaced_as_a_number() {
+        let src = "1 sort bitvec 1\n2 input 1 clk_i\n3 input 1 en_i\n4 input 1 rst_ni\n\
+                   5 sort bitvec 2\n6 const 5 00\n7 state 5\n8 ite 5 4 7 6\n9 const 5 11\n\
+                   10 eq 1 8 9\n11 output 10 hit_o\n12 and 1 10 3 both_w\n13 output 8 cnt_o\n\
+                   14 output -10 miss_o\n15 uext 5 8 0 cnt\n16 const 5 01\n17 add 5 8 16\n\
+                   18 ite 5 3 17 8\n19 ite 5 4 18 6\n20 next 5 7 19\n";
+        let names = [
+            "hit_o", "both_w", "cnt_o", "miss_o", "cnt", "en_i", "absent",
+        ];
+        let seeds = vec![(
+            "p".to_string(),
+            names.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+        )];
+        let lift = |surface: &[&str]| {
+            translate(
+                src,
+                &AdapterOptions {
+                    resets: vec![("rst_ni".to_string(), 1)],
+                    property_seeds: seeds.clone(),
+                    surface_output_ports: surface.iter().map(|n| n.to_string()).collect(),
+                    ..Default::default()
+                },
+            )
+            .expect("the design lifts")
+            .ctxdsl
+        };
+        let values_of = |ctxdsl: &str, name: &str| -> std::collections::BTreeSet<String> {
+            let key = format!("{name} = ");
+            ctxdsl
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix(&key))
+                .map(|value| value.trim_end_matches(';').to_string())
+                .collect()
+        };
+        let set = |values: &[&str]| -> std::collections::BTreeSet<String> {
+            values.iter().map(|v| v.to_string()).collect()
+        };
+        let ctxdsl = lift(&[]);
+        assert_eq!(values_of(&ctxdsl, "hit_o"), set(&["0", "1"]));
+        assert_eq!(values_of(&ctxdsl, "both_w"), set(&["0", "1"]));
+        assert_eq!(values_of(&ctxdsl, "cnt"), set(&["0", "1", "2", "3"]));
+        for not_surfaced in ["cnt_o", "miss_o", "en_i", "absent"] {
+            assert_eq!(
+                values_of(&ctxdsl, not_surfaced),
+                set(&[]),
+                "`{not_surfaced}` is given no value"
+            );
+        }
+        // `both_w` reads `en_i`: at `cnt == 3` it is 1 on one step and 0 on the other, so that
+        // register state is two states of the model, and no other is.
+        let states = ctxdsl
+            .lines()
+            .filter(|l| l.trim_start().starts_with("state "))
+            .count();
+        assert_eq!(states, 5, "{ctxdsl}");
+        // A port the per-module composition surfaces keeps the letters its driver reads.
+        assert_eq!(values_of(&lift(&["hit_o"]), "hit_o"), set(&["F", "T"]));
+    }
+
+    // mununu#1400 — more signals than the split carries: the first eight a property names are
+    // given a value, the warning says the rest are not, and the ninth has none (a property over
+    // it is refused as unbound; it is never read as false).
+    #[test]
+    fn x1400_a_ninth_signal_a_property_reads_is_given_no_value_and_the_lift_says_so() {
+        let mut src = String::from("1 sort bitvec 1\n2 state 1 q\n3 input 1 d\n4 next 1 2 3\n");
+        let names: Vec<String> = (0..=COMB_SPLIT_CAP).map(|i| format!("o{i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            src.push_str(&format!("{} output 2 {name}\n", 5 + i));
+        }
+        let out = translate(
+            &src,
+            &AdapterOptions {
+                property_seeds: vec![("p".to_string(), names.clone())],
+                ..Default::default()
+            },
+        )
+        .expect("the design lifts");
+        for name in &names[..COMB_SPLIT_CAP] {
+            assert!(out.ctxdsl.contains(&format!("{name} = 1;")), "{name}");
+        }
+        let ninth = &names[COMB_SPLIT_CAP];
+        assert!(
+            !out.ctxdsl.contains(&format!("{ninth} = ")),
+            "{}",
+            out.ctxdsl
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.message.contains(COMB_SPLIT_TRUNCATED)),
+            "{:?}",
+            out.warnings
+        );
     }
 }
