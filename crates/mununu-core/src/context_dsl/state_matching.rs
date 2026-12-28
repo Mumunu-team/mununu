@@ -70,6 +70,40 @@ impl StateNameMatcher {
         bits
     }
 
+    /// mununu#1400 — the states at which the variable `name` is 1, when `name` is a variable of
+    /// the model whose value is `0` or `1` at every state that carries it: a bare atom over a
+    /// one-bit signal reads as `name == 1`. `None` when no state carries `name`, or when it
+    /// takes any other value (a wider signal is compared with a value, never read as a truth).
+    ///
+    /// SOUNDNESS: exact — the bits are the states whose own value of the variable is 1, and
+    /// the out-of-bounds sink carries no variable, so it is in no such set. Holds for a model
+    /// whose values are written as numbers (the BTOR2 lift, a hand-written `valuations` block);
+    /// a value written `T` / `F` is not read here. Pinned by
+    /// `x1400_a_bare_atom_over_a_zero_one_variable_reads_as_equal_to_one`.
+    pub(crate) fn boolean_variable_bits(
+        clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+        name: &str,
+    ) -> Option<BitVec<usize, Lsb0>> {
+        let mut bits = BitVec::repeat(false, clts.state_count());
+        let mut carried = false;
+        for state_id in clts.states() {
+            match clts
+                .state_valuation(state_id)
+                .and_then(|valuation| valuation.get(name))
+                .map(String::as_str)
+            {
+                None => {}
+                Some("1") => {
+                    carried = true;
+                    bits.set(state_id.index(), true);
+                }
+                Some("0") => carried = true,
+                Some(_) => return None,
+            }
+        }
+        carried.then_some(bits)
+    }
+
     /// Clear bits for any state whose CLTS valuation carries the
     /// `__mununu_oob__ → "true"` out-of-bounds sink marker. Adapters set this
     /// marker when an abstract transition would have escaped the abstracted

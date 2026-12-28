@@ -23,6 +23,7 @@ mod emit_valuations_roundtrip;
 #[cfg(feature = "ast-extract")]
 mod extraction_composition_e2e;
 mod past_shadow_input_e2e;
+mod shipped_verify_projects;
 mod support;
 mod sv_composition_top_logic;
 mod sv_per_instance_lift;

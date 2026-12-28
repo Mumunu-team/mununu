@@ -109,6 +109,17 @@ every state (so their negation held everywhere):
   refused like the misspelt variable above; the error lists no variable,
   because there is none.
 
+**A bare name over a 0/1 variable** (mununu#1400,
+[`boolean_variable_bits`](../crates/mununu-core/src/context_dsl/state_matching.rs)). A bare
+atom that is no predicate and no state's name, and that names a variable whose
+value is `0` or `1` at **every** state of the model, reads as `name == 1`:
+with `var busy : i64 = 0;` that only ever holds 0 or 1, `mu X. (busy || <> X)`
+is `mu X. ((busy == 1) || <> X)`. A variable that takes any other value is
+not read as true or false; the atom is refused and the error shows the
+comparison to write (`n == 2`). The reading depends on the values the model
+has, so a counter you later let reach 2 stops binding bare: write the
+comparison when the variable is not a flag.
+
 **Rules.**
 
 - **Use `i64` for every variable that appears in a property.** Write `var

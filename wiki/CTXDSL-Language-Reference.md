@@ -114,7 +114,7 @@ states {
 
 #### Per-state valuations (display metadata)
 
-A state may carry a `valuations { … }` block with structured `key = value;` pairs. Values are integer literals or identifiers. The model checker ignores them; the trace renderer and the graph view print them under the state name as `{key1=val1, key2=val2}`.
+A state may carry a `valuations { … }` block with structured `key = value;` pairs. Values are integer literals or identifiers. The trace renderer and the graph view print them under the state name as `{key1=val1, key2=val2}`. When every value of the automaton is an integer, a formula atom `key == n` is true at the states that carry that value, and a bare atom `key` over a key that is `0` or `1` at every state reads as `key == 1` (mununu#1400); a key with any other value is compared, never read bare.
 
 Use this to hand-author examples that display the same per-state valuations adapter-driven flows (BTOR2, SV-yosys, extraction) inject through the side-channel:
 

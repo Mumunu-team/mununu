@@ -19,15 +19,17 @@ properties by Jaccard similarity yields **two clusters**, each bit-blasting
 a cone strictly smaller than the naive joint cone-of-influence over both:
 
 ```
-clustered-COI: joint cone 5 signals, 2 cluster(s), max cluster cone 3 signals
+clustered-COI: joint cone 4 signals, 2 cluster(s), max cluster cone 2 signals
                (reduces binding cone by 2 vs joint COI)
-verdict u0_err_reachable: SAT 4096/4096
-verdict u1_err_reachable: SAT 4096/4096
+verdict u0_err_reachable: SAT 14400/14400
+verdict u1_err_reachable: SAT 14400/14400
 ```
 
 The verdicts are non-vacuous (each `μ`-reachability property is evaluated
 over the full bit-blast state space and reaches a definite verdict). The
-headline is the **measured cone reduction** (5 → 3) — the M.3
+headline is the **measured cone reduction** (4 → 2; measured 2026-12-26 in `mununu-sva`, with the
+reset declared, which takes it out of both cones; the 14400 states are the 4096 register
+states split by the value of the two error outputs the properties read) — the M.3
 done-criterion: clustered cones reduce state space vs the naive joint COI
 on a real fixture.
 
