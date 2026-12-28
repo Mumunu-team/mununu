@@ -35,6 +35,17 @@ One line per item: what — branch — files — capability — state — ruling
 - 18 local review checkouts (`pr-<n>`, `pr<n>`) — deleted; tips recorded in the private repository.
 - Remote branch `fix/isolated-model-per-call-1221` — deleted; its issue and its pull request #1275 were closed. Tip recorded in the private repository.
 
+## Removed on the maintainer's ruling, 2026-12-28
+
+The maintainer exempted a cleanup of the agent's context files and history from the deep breath, by ruling in the session, after the agent reported that section 2 covers instruction files, memory entries and logs. Each removal is named here, as section 2 asks; nothing else moved.
+
+- `CLAUDE.md` — the table of contents, the agent-and-skill table (the harness lists each with its `description:` at session start) and the incident narratives whose full text `docs/policies/` holds; the `[RULE]` / `[REFERENCE]` / `[CONTEXT]` tags move into the headings; no rule changes. Pull request #1407 from `chore/claude-md-context-prune`.
+- The Claude Code project memory index for this repository (`MEMORY.md` under `~/.claude/projects/`) — 54 pointers to merged, released or superseded work moved to its archive index `MEMORY-archive.md`, text unchanged; no memory file deleted or edited. 95 lines → 41.
+- `.claude/plans.premigration/` — the copies strictly older than the live plans in the private repository (every line of each is in the live file) deleted; `roadmap.md` kept, since 68 of its lines are not in the live roadmap.
+- `.claude/reviews/prospector/staging/*/repro/obj_*` — six Verilator build-output directories (5.6 MB) deleted; the sources, Makefiles, logs and VCDs beside them kept.
+- Local branches `pr1345`, `pr1345-b`, `pr1345-c`, `pr1345-d`, `pr1348` (review checkouts of pull requests #1345 and #1348, merged 2026-12-19 and 2026-12-20) and `feat/reach-first-safety-rows` (contained in `main`) — deleted; tips recorded in the private repository (`docs/ops/deleted-branches-2026-12-28.txt`).
+- Outside the repository: 1,617 one-line session records that another project's headless agent runs had left under `~/.claude/projects/` (2026-12-17 to 12-24) deleted; the `subagents/` and `tool-results/` folders of nine sessions of this repository that were no longer running (86 MB) deleted, their conversation transcripts kept; seven older sessions still open in editor windows left whole.
+
 ## Running jobs
 
 - GitHub Actions for pull request #1276: `CI` and `OS matrix`, started by today's pushes. They may end; nothing is merged on their result.

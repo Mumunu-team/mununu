@@ -29,3 +29,13 @@ proposal: Say what state a repository is in between "copy the files in" and the 
 maintainer: —
 status: proposed
 ```
+
+```
+id: LES-004
+date: 2026-12-28
+scope: portable
+happened: The maintainer asked for a cleanup of the agent's instruction file, memory index, local review records and session history during the deep breath. Section 2 covers instruction files, memory entries, context files and logs, and names a signed closing statement as the way to retire them. The agent reported the conflict; the maintainer exempted the cleanup by ruling in the session, and each removal was recorded in `alignment/in-flight.md`.
+proposal: Say whether the maintainer may name a removal during the deep breath by a ruling recorded in `alignment/in-flight.md`, as section 2's "until the maintainer names it" reads, or only in a signed closing statement; and whether an agent's own session records and the size of its context files are status quo at all, since they bear on how well the agent follows the method.
+maintainer: "do the cleanup no as an exemption from the deep breath authorized by me"
+status: proposed
+```
