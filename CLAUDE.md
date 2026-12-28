@@ -1,44 +1,14 @@
-<!-- last reviewed: 2026-10-14 -->
+<!-- last reviewed: 2026-12-28 -->
 
 # CLAUDE.md — Project Instructions for Claude Code
 
-> **How to read this file.** It is loaded into every Claude Code session in this repo. Sections tagged `[RULE]` are binding — violating them blocks merge. `[REFERENCE]` and `[CONTEXT]` are background. Each rule is stated here in short form; the full text, with the incidents that produced it, lives under `docs/policies/` and is linked from the rule. When a task touches a subsystem documented under `docs/`, follow the link rather than guessing.
+> **How to read this file.** It is loaded into every Claude Code session in this repo. Every section is a binding `[RULE]` — violating it blocks merge — except the five tagged `[CONTEXT]` or `[REFERENCE]` in their heading, which are background. Each rule is stated here in short form; the full text, with the incidents that produced it, lives under `docs/policies/` and is linked from the rule. When a task touches a subsystem documented under `docs/`, follow the link rather than guessing.
 
-## Contents
-
-1. [Project Overview](#project-overview) `[CONTEXT]`
-2. [Workspace Structure](#workspace-structure) `[REFERENCE]`
-3. [CI Requirements](#ci-requirements) `[RULE]`
-4. [Git Identity](#git-identity) `[RULE]`
-5. [Surface Parity](#surface-parity) `[RULE]`
-6. [Soundness Guarantees](#soundness-guarantees) `[RULE]`
-7. [Abstraction Guidelines](#abstraction-guidelines) `[RULE]`
-8. [Documentation Traceability](#documentation-traceability) `[RULE]`
-9. [Claims Integrity](#claims-integrity) `[RULE]`
-10. [Cross-Repo Impact Reporting](#cross-repo-impact-reporting) `[RULE]`
-11. [Reproducers Before Fixes](#reproducers-before-fixes) `[RULE]`
-12. [Adapter / Emitter Capability Use](#adapter--emitter-capability-use) `[RULE]`
-13. [Git Operations & Destructive Commands](#git-operations--destructive-commands) `[RULE]`
-14. [Code Reuse, Dead Code, Performance, Security](#code-reuse-dead-code-performance-security) `[RULE]`
-15. [Test the Layer the Bug Lives In](#test-the-layer-the-bug-lives-in) `[RULE]`
-16. [Failure Paths](#failure-paths) `[RULE]`
-17. [Fix the Class](#fix-the-class) `[RULE]`
-18. [Cross-Host Review](#cross-host-review) `[RULE]`
-19. [Available Agents and Skills](#available-agents-and-skills) `[REFERENCE]`
-20. [Private Files Policy](#private-files-policy) `[RULE]`
-21. [Reasoning & Recommendation Honesty](#reasoning--recommendation-honesty) `[RULE]`
-22. [Falsifier First](#falsifier-first) `[RULE]`
-23. [Engine Specificity in Proposals](#engine-specificity-in-proposals) `[RULE]`
-24. [Reference Docs Index](#reference-docs-index) `[REFERENCE]`
-25. [Environment Variables](#environment-variables) `[REFERENCE]`
-
----
-
-## Project Overview
+## Project Overview `[CONTEXT]`
 
 Mununu is a formal verification tool for analyzing and synthesizing controllers for reactive systems modeled as Compositional Labeled Transition Systems (CLTS). It includes mu-calculus formula evaluation, controller synthesis, LTL pattern support, state variable abstraction, and a DSL (CTXDSL) for specifying concurrent systems. The three-layer model (extraction → adaptation → verification) and the engine roster are in `docs/design/` — start with [`docs/design/engine-routing.md`](docs/design/engine-routing.md) and [`docs/design/sts-ir.md`](docs/design/sts-ir.md).
 
-## Workspace Structure
+## Workspace Structure `[REFERENCE]`
 
 Cargo workspace, three crates:
 
@@ -56,14 +26,14 @@ Edition 2024. Toolchain pinned by `rust-toolchain.toml`; see [`docs/toolchain.md
 Full text and history: [`docs/policies/ci-and-hooks.md`](docs/policies/ci-and-hooks.md).
 
 - **The gate is `make ci`** (`cargo fmt --check` + `cargo clippy -D warnings` + `cargo test --workspace`) — the same command locally, in the pre-commit hook (`./scripts/setup-hooks.sh`) and in GitHub Actions. A CI failure `make ci` cannot reproduce means the contract is broken. Container-exact reproduction: [`docs/dev-container.md`](docs/dev-container.md); finer recipes: [`docs/build-recipes.md`](docs/build-recipes.md).
-- **Required checks on `main`** (2026-11-20): `lint-and-test` and the OS matrix's four jobs (`linux`, `macos`, `windows`, `same tests on every OS`). The OS matrix runs on every PR because a Windows-only failure sat red on `main` for five merges while it ran only after the merge (mununu#1153). A merge needs all of them green on the PR's head; nobody merges past a pending or red one.
-- **The slang-gated `e2e_` tests are `#[ignore]`d** (slang / yosys with `read_slang` are not bundled) and run in the `mununu-sva` image; `make e2e` runs them one test per process, because an abort (stack overflow, arena exhaustion) in a shared libtest process silently skips every later test — that is how 19 failures went unnoticed (mununu#503). An `#[ignore]`d test is either `e2e_`-named in a binary of `scripts/e2e-binaries.txt` (every e2e runner reads it) or its reason starts `manual:`; `tests/policy` fails `make ci` on any other (mununu#952/#953). The image, not the nightly, is the e2e signal until the nightly has a readable history.
+- **Required checks on `main`** (2026-11-20): `lint-and-test` and the OS matrix's four jobs (`linux`, `macos`, `windows`, `same tests on every OS`), all of them on every PR (mununu#1153). A merge needs all of them green on the PR's head; nobody merges past a pending or red one.
+- **The slang-gated `e2e_` tests are `#[ignore]`d** (slang / yosys with `read_slang` are not bundled) and run in the `mununu-sva` image; `make e2e` runs them one test per process, because an abort in a shared libtest process silently skips every later test (mununu#503). An `#[ignore]`d test is either `e2e_`-named in a binary of `scripts/e2e-binaries.txt` (every e2e runner reads it) or its reason starts `manual:`; `tests/policy` fails `make ci` on any other (mununu#952/#953). The image, not the nightly, is the e2e signal.
 - **Tool-gated non-ignored tests are gated by the image, not the PR runner** (mununu#981). The runner has no yosys / cvc5 / btormc / Pono / rIC3, so such tests skip there and report PASS. The nightly runs `cargo nextest run --workspace` inside `mununu-sva` with `MUNUNU_REQUIRE_TOOLS=1`, which turns a skip into a failure. A test whose verdict depends on which engines exist asserts on both hosts and pins its engine-independent half at a seam.
-- **A verdict-changing PR runs the image sweep on its head** (2026-11-22, mununu#1192). A PR that changes a verdict a verb can return (a value, a verdict now withheld or now given, a `bottom_reason`, the model it is computed on) runs `make e2e` in `mununu-sva` on its head with `main` merged in, before it merges, and quotes `Image-sweep: <n> passed, <n> failed, <n> CRASHED — head <sha>` in its description. A later push that touches code needs a new sweep. A recorded verdict the change made stale is updated in the same PR. #1135 merged green with a stale image-only ledger row, and `main`'s sweep was red for two nights.
+- **A verdict-changing PR runs the image sweep on its head** (2026-11-22, mununu#1192). A PR that changes a verdict a verb can return (a value, a verdict now withheld or now given, a `bottom_reason`, the model it is computed on) runs `make e2e` in `mununu-sva` on its head with `main` merged in, before it merges, and quotes `Image-sweep: <n> passed, <n> failed, <n> CRASHED — head <sha>` in its description. A later push that touches code needs a new sweep. A recorded verdict the change made stale is updated in the same PR (mununu#1135).
 - **No release with an open soundness issue** (2026-12-09). The version is not bumped while an issue labelled `soundness` is open. A fix closes one; a change that only refuses the input does not. The check is step 0 of [`docs/release.md`](docs/release.md).
 - **Validate any slang / SVA-touching change in the image, never on the bare host.** The host usually lacks slang and a yosys with `read_slang`, so an SV lift on the bare host fails outright (the error names the fix) rather than lifting vacuously; a host `holds` on SVA is still presumed vacuous until reproduced under `mununu-sva`.
-- **Pre-push workspace check** when a commit touches a `pub` field of a struct with multiple construction sites (`OriginalTransition`, `TransitionSpec`, `SignalAnnotation`, `CegarOptions`, `PredicateCubeLiftOptions`, `ExactSymbolicOptions`, …): `cargo check --workspace --all-features --tests`, `cargo clippy --workspace --all-features --all-targets -- -D warnings`, `cargo fmt --check`, `cargo test --workspace --all-features --doc`. Per-crate checks miss the legacy root bin, workspace-edge crates, fixtures and doctests (three CI-red incidents).
-- **Hook serialisation.** While a pre-commit hook runs, never start a second heavy cargo workload (`--workspace` anything, `make ci`, another `git commit`); per-crate `cargo check|clippy|test -p … <one test>`, `cargo fmt`, file edits and git queries are fine. Two heavy workloads on this host turned 36 tests into 1 h 32 min. The same rule applies to a timing sweep: a test binary beside it stretched a 41 s module to 2,286 s. Do not chain commits; `--no-verify` needs explicit per-commit authorisation.
+- **Pre-push workspace check** when a commit touches a `pub` field of a struct with multiple construction sites (`OriginalTransition`, `TransitionSpec`, `SignalAnnotation`, `CegarOptions`, `PredicateCubeLiftOptions`, `ExactSymbolicOptions`, …): `cargo check --workspace --all-features --tests`, `cargo clippy --workspace --all-features --all-targets -- -D warnings`, `cargo fmt --check`, `cargo test --workspace --all-features --doc`. Per-crate checks miss workspace-edge crates, fixtures and doctests.
+- **Hook serialisation.** While a pre-commit hook runs, never start a second heavy cargo workload (`--workspace` anything, `make ci`, another `git commit`); per-crate `cargo check|clippy|test -p … <one test>`, `cargo fmt`, file edits and git queries are fine. The same rule applies to a timing sweep: nothing heavy runs beside it. Do not chain commits; `--no-verify` needs explicit per-commit authorisation.
 
 ## Git Identity
 
@@ -180,10 +150,10 @@ When a change teaches one layer to produce something new, add a test **at the se
 Full text and incidents: [`docs/policies/failure-paths.md`](docs/policies/failure-paths.md) (2026-10-25, from the trend analysis of 119 issues).
 
 - **Silence is a defect.** Every path on which the tool does less than asked — a dropped input, a refused design, a budget stop, a fallback, a value it cannot carry — reaches the report as a field or a note with its reason. A new `Err(_) => None` / `.ok()` / `let _ =` on a verdict path is a review finding unless the error is re-surfaced where the consumer reads it. `/failure-path-audit` lists the sites.
-- **A crash is a defect of the class.** Engine modules deny `unwrap` (`#![deny(clippy::unwrap_used)]`); an `expect` names an invariant the code itself established, never a value a design or a tool controls; an engine that cannot finish abstains with a reason, never panics or aborts (the eight-issue chain #462 → #730 was fixed one site at a time).
-- **Sweep the siblings.** A fix names every other site with the same pattern and fixes it or adds a test enumerating them; the PR body lists them (#705 → #708, #696 → #709 → #711 → #717).
+- **A crash is a defect of the class.** Engine modules deny `unwrap` (`#![deny(clippy::unwrap_used)]`); an `expect` names an invariant the code itself established, never a value a design or a tool controls; an engine that cannot finish abstains with a reason, never panics or aborts (mununu#462 → #730).
+- **Sweep the siblings.** A fix names every other site with the same pattern and fixes it or adds a test enumerating them; the PR body lists them (mununu#705, #696).
 - **A remedy is something the user can do, or it says there is none** (2026-11-19, mununu#1106). A refusal, abstention or warning names only a fix that exists on the surface that produced it — a flag of *that* verb, a variable in `docs/env-vars.md`, a key the parser takes — in the user's own names: no Rust identifier, `{:?}` output, roadmap step or tier. With no fix, it says which of three it is: a limit of the technique, a mununu limitation (nothing to change in the design), or a mununu defect (please report). An "unknown X" lists the candidates. The PR that adds a remedy follows it once; the commit that retires a mechanism removes the messages that recommend it.
-- **Read the tool's diagnostics before bisecting sources.** `diagnostics.frontend` / `lift_retry` / `bottom_reason` / the notes first, a hand replay of the failing stage second, an input bisect last (the csrng "INC_ASSERT loop" of 2026-10-22 cost a day and was a yosys backend artifact).
+- **Read the tool's diagnostics before bisecting sources.** `diagnostics.frontend` / `lift_retry` / `bottom_reason` / the notes first, a hand replay of the failing stage second, an input bisect last.
 
 ## Fix the Class
 
@@ -191,7 +161,7 @@ Full text and incidents: [`docs/policies/fix-the-class.md`](docs/policies/fix-th
 
 A pull request that fixes a defect declares, in its description, exactly one of `Class: <slug>` (an entry of [`docs/defect-classes.md`](docs/defect-classes.md), which the same PR may add) · `Class: none — <why this is a single site>`. **Before writing the fix:** name what varies (the dimension the failing input is one value of), enumerate its other values from the code that produces them, and say what this code does on each — fixed here, already correct (name the test), refused with a reason, or open (file it). The fix covers the cases; one test enumerates them, exhaustively over the enum when there is one; the catalogue entry is updated by every fix in the class. A reproducer pins one case — it is not the scope of the fix. The `review-gate` status checks the declaration's form; the reviewer checks the case table against the producer.
 
-**A fix that makes the next issue** (2026-12-12: of the last 200 issues 51 were a sibling an earlier fix left or a regression from one; 12 of 25 in the week of 2026-12-07). Five duties, full text in the same policy file:
+**A fix that makes the next issue** (2026-12-12). Five duties, full text in the same policy file:
 
 - **The rule before the fix.** When the fix depends on what the tool is meant to do and no document says it, first look up what the language standard and the established industrial tools of the domain do. Where that practice is settled, follow it: the pull request states the rule and names what was consulted. A departure from settled practice, and any case with no settled practice, stops and asks the maintainer for the rule. The first pull request states it, and the other cases follow from it (six start-value issues were filed one at a time before the rule was written; the reset of a formal run was guessed three ways before the practice of declaring it was followed, mununu#1339).
 - **One place, not one caller.** A behaviour several verbs, engines or readers share is fixed at the point they all pass through, with the fact carried on the shared result; a fix repeated per caller is a finding (mununu#1328).
@@ -203,32 +173,11 @@ A pull request that fixes a defect declares, in its description, exactly one of 
 
 Full text: [`docs/policies/cross-host-review.md`](docs/policies/cross-host-review.md) (2026-11-20: two three-deep fix chains whose review arrived after the merge).
 
-A **sensitive** pull request — at least `min-changed-lines` lines under the prefixes of `scripts/review-sensitive-paths.txt`, or the `soundness` label — merges only after a session on **another machine** has reviewed its current head. The author's session writes `Authored-on: <machine>` in the description; the reviewing session runs `review-orchestrator` on the PR and comments `Cross-review: approve — host <machine>, head <sha>` (or `changes-requested`). `<machine>` is `MUNUNU_MACHINE_NICK`, never a hostname. A push after the review needs a new review. The review line is written after the measurements the pull request owes are in its description, taken on that head by a binary shown to be that head's (2026-12-12: two approvals withdrawn, and one chain that ran the parent's code under the head's revision). A session that starts or finishes a task runs `gh pr list --label needs-cross-review` and reviews the other machine's PRs before new work of its own. Never write a review line for a PR authored on this machine; `Cross-review: waived by the founder — <reason>, head <sha>` only on the founder's instruction in the session. `scripts/pr_review_gate.py --pr N` prints the verdict; the `review-gate` status enforces it.
+A **sensitive** pull request — at least `min-changed-lines` lines under the prefixes of `scripts/review-sensitive-paths.txt`, or the `soundness` label — merges only after a session on **another machine** has reviewed its current head. The author's session writes `Authored-on: <machine>` in the description; the reviewing session runs `review-orchestrator` on the PR and comments `Cross-review: approve — host <machine>, head <sha>` (or `changes-requested`). `<machine>` is `MUNUNU_MACHINE_NICK`, never a hostname. A push after the review needs a new review. The review line is written after the measurements the pull request owes are in its description, taken on that head by a binary shown to be that head's (2026-12-12). A session that starts or finishes a task runs `gh pr list --label needs-cross-review` and reviews the other machine's PRs before new work of its own. Never write a review line for a PR authored on this machine; `Cross-review: waived by the founder — <reason>, head <sha>` only on the founder's instruction in the session. `scripts/pr_review_gate.py --pr N` prints the verdict; the `review-gate` status enforces it.
 
-## Available Agents and Skills
+## Available Agents and Skills `[REFERENCE]`
 
-Under `.claude/skills/**` (invoke as `/<name>`) and `.claude/agents/**` (spawn by name). Invoke them rather than reproducing their logic inline.
-
-| Name | When to invoke |
-|---|---|
-| `/parity-check` | Verifies a capability is wired across CLI + API (+ UI for CTXDSL). Run before calling a feature "done". |
-| `/docs-traceability` | Walks the covered Markdown and verifies every `Source of truth:` anchor. |
-| `/soundness-check` | Flags undocumented evaluation fallbacks (`evaluate* → None` / defaults), a 2-valued model under an alternating property, an engine member outside the differential check, and silent under-use of CLTS / CTXDSL primitives. |
-| `/failure-path-audit` | Lists crash sites (`unwrap`/`expect`/`panic`/unchecked index in engine code) and silent failure paths (`Err → None`, `.ok()`, a cap with no reason) with the abstention or report field each should reach, and remedies a user cannot take (a flag no verb has, internal vocabulary, an "unsupported" with no owner). Run on every change under `adapter/`, and on any change to a user-facing message. |
-| `/design-principles` | KISS / DRY / SOLID / YAGNI review of a target scope. |
-| `/rust-best-practices` | Idiomatic-Rust review: ownership, error handling, API shape. |
-| `/security-audit` | Vulnerabilities, `unsafe`, input handling. |
-| `/test-coverage` | Coverage, test quality, missing scenarios. |
-| `/quality-inventory` | One-shot SLOC / pub-count / nesting / dead-code inventory. |
-| `quality-session` | Metric-driven refactoring session with before/after measurement (not a point-in-time review); per-crate validation per step, one `make ci` at close, defers a target another lane is editing. |
-| `review-orchestrator` | The review pass on a branch, a PR or a subsystem: the mechanical policy gates (Repro trailers, briefings, schema drift, private names, untracked links, test-binary count, test hygiene, cadence), then the skills routed by path, then one report splitting merge-blocking from advisory. Read-only; reads CI instead of starting a build beside a hook. |
-| `repo-maintainer` | The strict long-term maintainer's pass over the whole repository, one lens or one path: interface ergonomics, cohesion, repeated code and text, bloat, claims that are misleading, unsupported or false, and output or documentation that no longer matches the tool. Judges whether a thing should exist and whether what is said about it is true; at most 20 ranked findings, a size ledger compared with its previous report. Read-only. Run at a release, or when the orchestrator's cadence row says one is due. |
-| `domain-adequacy` | Checks a domain profile (agentic, codesign) covers its controllability / composition / label conventions. |
-| `sidecar-auditor` | Audits every sidecar implementation for redundancy and design; analysis and a phased plan, no edits. |
-| `verification-prospector` | Mines literature and corpora for verification targets; maintains the backlog. |
-| `target-executor` | Takes one backlog target end to end (spec / sidecar / CTXDSL, run, report); its Phase 3.5 is the Verilator-under-`mununu-sva` counterexample procedure. |
-
-When extending one, its `description:` and inline guidance follow Documentation Traceability.
+Skills live under `.claude/skills/**` (invoke as `/<name>`), agents under `.claude/agents/**` (spawn by name). The harness lists each with its `description:` at session start, so they are not repeated here; invoke them rather than reproducing their logic inline. Three standing triggers: `/parity-check` before calling a feature "done"; `/failure-path-audit` on every change under `adapter/` and on any change to a user-facing message; `repo-maintainer` at a release, or when the orchestrator's cadence row says one is due. When extending one, its `description:` and inline guidance follow Documentation Traceability.
 
 ## Private Files Policy
 
@@ -248,7 +197,7 @@ Where more than one structure would work and the choice is not forced: name the 
 
 Every proposed experiment, approach, design or implementation states which engine(s) it uses and how — never "the verifier decides it". Name the engine (`exact-symbolic` ROBDD / OxiDD · `symbolic` / `explicit` predicate-cube KMTS · native BMC / k-induction · McMillan interpolation · SPACER · btormc / pono · ranking certificate), its structure (full-state ROBDD · predicate cube + may/must · QF_BV / QF_AUFBV · CHC), technique (bit-blast μ-fixpoint · 3-valued modal-μ + CEGAR · k-induction · CEG-prophecy · well-founded ranking), configuration (bit cap, theory, must-edge inference, budgets, owned vs subprocess) and role (decider · differential oracle · cross-check). One `engine:` line per step. It makes the soundness posture and cost checkable at a glance and ties the proposal to the roster in [`docs/design/engine-routing.md`](docs/design/engine-routing.md).
 
-## Reference Docs Index
+## Reference Docs Index `[REFERENCE]`
 
 - [`docs/env-vars.md`](docs/env-vars.md) — every `MUNUNU_*` variable the code reads, one line each.
 - [`docs/policies/`](docs/policies/) — the full policies: `ci-and-hooks.md`, `reproducers-before-fixes.md`, `documentation-traceability.md`, `claims-integrity.md`, `cross-repo-impact.md`, `failure-paths.md`, `private-files.md`, `fix-the-class.md`, `cross-host-review.md`; the class catalogue is [`docs/defect-classes.md`](docs/defect-classes.md).
@@ -262,7 +211,7 @@ Every proposed experiment, approach, design or implementation states which engin
 - [`docs/api-schemas/`](docs/api-schemas/) — the stable JSON wire types; the drift test `api_schema_drift_*` fails CI on any shape change without a schema update (`MUNUNU_UPDATE_API_SCHEMAS=1` regenerates).
 - [`docs/design/`](docs/design/) — design notes: `kmts-theory.md`, `engine-routing.md`, `sts-ir.md`, `bdd-variable-ordering.md` (read before touching the exact engine's order or reading a peak), `combinational-input-atoms.md`, `past-shadow-soundness.md`, `predicate-image-soundness.md`, `antecedent-shadow-synthesis.md` (superseded 2026-10-14 by inputs-in-the-state, mununu#677 — kept as history), and the rest.
 
-## Environment Variables
+## Environment Variables `[REFERENCE]`
 
 The full table is [`docs/env-vars.md`](docs/env-vars.md). Three to know before reading a result:
 
