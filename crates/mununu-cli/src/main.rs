@@ -9523,7 +9523,7 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
         .context
         .synthesise_controller_with_options(
             &args.automaton,
-            &realized_formula.formula,
+            realized_formula.objective_for_synthesis(),
             &env,
             ControllerSynthesisOptions {
                 evaluation: Some(&eval_options),

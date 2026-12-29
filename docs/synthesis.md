@@ -13,6 +13,22 @@ Several modes control how synthesis extracts a strategy from the winning region:
 
 > Source of truth: [`ControllerMode`](../crates/mununu-core/src/context/mod.rs) · GR(1): [`synthesise_gr1`](../crates/mununu-core/src/mu_calculus/gr1_build.rs), [`gr1_win`](../crates/mununu-core/src/mu_calculus/gr1.rs), [`synthesise_gr1_from_ir`](../crates/mununu-core/src/adapter/gr1_synth.rs), [`gr1_synthesize_handler`](../crates/mununu-core/src/api/handlers.rs) — surface: CLI+API+UI
 
+## What a formula means under synthesis
+
+> Source of truth: [`RealizedFormula::objective_for_synthesis`](../crates/mununu-core/src/context_dsl/realize.rs), [`translate_game`](../crates/mununu-core/src/ltl/universal.rs), [`NO_CONTROLLABLE_STEP_NOTE`](../crates/mununu-core/src/context/diagnostics.rs) — surface: CLI+API
+
+Synthesis evaluates the formula on the plant and keeps the states that satisfy it. Which moves a controller may withhold is said by the formula's own steps, not by the verb:
+
+- **The controllable box `[(ctrl = controllable)] X` is the game step.** It holds at a state when every uncontrollable move leads into `X` and, where the state has controllable moves, at least one of them leads into `X`. A safety objective is `nu X. (safe && [(ctrl = controllable)] X)`; reaching a goal is `mu X. (goal || ([(ctrl = controllable)] X && <> true))`.
+- **The plain box `[] X` ranges over every move of the plant.** A formula with only plain steps restricts no controllable move, so synthesis answers whether the plant as it stands satisfies it. When such a formula is unrealizable on a plant that has controllable moves, the result says so and names the controllable box; the trace shown with it is a path of the plant, not a strategy of the environment (mununu#1412).
+- **An `ltl` body is a game objective** (mununu#1412): the controller withholds controllable labels to keep it, as in LTL realizability and supervisory control. `context eval` and the verify route still read the same body over every path. The game reading covers the shapes where each step holds one obligation: `G b`, `F b`, `b U c`, `b W c`, `b R c`, `X` over those, and `b && ψ`, `b || ψ` (`b`, `c` without temporal operators; negations are pushed inward first).
+- **Other `ltl` shapes are synthesised as written**, over every path: response `G (p -> F q)`, recurrence `G F p`, `G (p -> X q)`, a conjunction of two temporal formulas, an `eltl` body, and an `ltl` body over a composition with `fairness weak;`. Replacing each of their steps by the controllable box would let the controller pick a different move for each obligation and call the objective realizable when it is not, so they keep the path reading and the note above when unrealizable. Use `--controller-mode gr1` for response and recurrence under assumptions, or write the game in μ-calculus.
+
+Two limits of the controllable box, measured and open:
+
+- At a state where **every controllable move is bad** and the environment's moves are good, the controllable box is false, although a supervisor that disables every controllable move there would be safe. An interlock whose only controllable move at a state is the one to withhold is the common case; until this is decided, give the plant a harmless controllable move there. `ltl G b` follows the box, so it is unrealizable on such a plant in every mode (`x1412_where_every_controllable_move_is_bad_the_ltl_objective_follows_the_box`).
+- On a plant whose states mix controllable and uncontrollable moves, **`parity-game` can disagree with the other five modes** on a hand-written controllable-box safety formula. The `ltl` objective is held to agree with the hand-written form in that mode, not to be realizable.
+
 ## Signatures
 
 The **signature** of a state is its tuple of iteration ranks per fixpoint variable (outermost first). For mu-variables, smaller rank = closer to goal. The functional strategy picks the most progressive move; the permissive supervisor enables all non-regressive moves.
