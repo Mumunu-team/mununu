@@ -53,11 +53,25 @@ use std::process::Command;
 /// Errors raised by [`extract_c_via_llvm`].
 #[derive(Debug, thiserror::Error)]
 pub enum LlvmExtractError {
-    /// `clang` could not be spawned (not installed, not on PATH).
+    /// `clang` could not be spawned (not installed, not on PATH). The message names no setting:
+    /// the caller knows its own (see [`LlvmExtractError::wants_another_clang`]).
     #[error(
-        "could not spawn clang (tried `{tried}`): {message}. Install via xcode-select --install (macOS) or `apt install clang` (Linux), or pass --clang <path>."
+        "could not spawn clang (tried `{tried}`): {message}. Install via xcode-select --install (macOS) or `apt install clang` (Linux)."
     )]
     ClangNotFound { tried: String, message: String },
+    /// mununu#1405 — the IR has typed pointers (`i32*`), the form clang older than 15 writes.
+    /// The reader takes opaque pointers (`ptr`) only, and on typed ones it would match no load
+    /// and no store: every register access missed, with nothing said.
+    #[error(
+        "{} writes LLVM IR with typed pointers (as in `{example}`), and this reader takes the `ptr` form only: it would miss every register access. clang 15 or newer writes the form it reads.",
+        match version { Some(v) => format!("this clang (version {v})"), None => "the compiler of this IR".to_string() }
+    )]
+    TypedPointers {
+        /// The compiler's version, when the IR names it (`!llvm.ident`).
+        version: Option<String>,
+        /// The first typed pointer of the IR.
+        example: String,
+    },
     /// `clang` ran but returned a non-zero exit code.
     #[error("clang exited {status}\ninvocation: {invocation}\nstderr:\n{stderr}")]
     ClangFailed {
@@ -72,6 +86,51 @@ pub enum LlvmExtractError {
     /// Failed to read the source file before invoking clang.
     #[error("failed to read source file {}: {message}", path.display())]
     SourceReadFailed { path: PathBuf, message: String },
+}
+
+impl LlvmExtractError {
+    /// Whether the fix is another clang: none was found, or the one found writes IR this reader
+    /// does not take. The caller adds how ITS surface names a clang (`--clang <path>` for
+    /// `codesign extract-c`, `clang = "<path>"` in a `verify` source's options) — a message
+    /// names only a setting of the surface that shows it (mununu#1106).
+    pub fn wants_another_clang(&self) -> bool {
+        matches!(
+            self,
+            LlvmExtractError::ClangNotFound { .. } | LlvmExtractError::TypedPointers { .. }
+        )
+    }
+}
+
+/// The first typed pointer of an IR text (`i32*`, `%struct.T*`, `[4 x i8]*`), or `None` when
+/// the text has opaque pointers only. Comments, metadata lines and string constants are not
+/// read, so a `*` in a C string is not one.
+fn first_typed_pointer(ir_text: &str) -> Option<String> {
+    static TYPED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static QUOTED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let typed = TYPED.get_or_init(|| {
+        regex::Regex::new(r"(?:\b(?:i\d+|half|float|double|x86_fp80|fp128)|%[\w.]+|[\]})])\*+")
+            .expect("a constant pattern")
+    });
+    let quoted =
+        QUOTED.get_or_init(|| regex::Regex::new(r#""[^"]*""#).expect("a constant pattern"));
+    ir_text.lines().find_map(|line| {
+        let line = line.trim_start();
+        if line.starts_with('!') || line.starts_with(';') {
+            return None;
+        }
+        let code = quoted.replace_all(line, "\"\"");
+        let code = code.split(';').next().unwrap_or(&code);
+        typed.find(code).map(|m| m.as_str().to_string())
+    })
+}
+
+/// The compiler version an IR text names in `!llvm.ident` (`clang version 10.0.0-4ubuntu1`).
+fn clang_version_of(ir_text: &str) -> Option<String> {
+    static VERSION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let version = VERSION.get_or_init(|| {
+        regex::Regex::new(r"clang version (\d+(?:\.\d+)*)").expect("a constant pattern")
+    });
+    version.captures(ir_text).map(|caps| caps[1].to_string())
 }
 
 /// Configuration for [`extract_c_via_llvm`]. Mirrors the AST path's
@@ -130,6 +189,16 @@ pub enum LlvmExtractWarning {
     /// over-approximation for safety; liveness verdicts may be
     /// affected.
     RecursiveCall { function: String },
+    /// mununu#1405 — a volatile load or store the IR reader has no shape for (it kept the line
+    /// as text). The access is dropped; the user is told, with the line.
+    UnreadVolatileAccess {
+        function: String,
+        instruction: String,
+    },
+    /// mununu#1361 — an automaton was asked for (`synthesize_automaton` with a register map)
+    /// and no function gave one: none accesses a register of the map. The output is a model
+    /// with no automaton, and it used to be written with nothing said.
+    NoAutomaton { functions: Vec<String> },
 }
 
 impl fmt::Display for LlvmExtractWarning {
@@ -146,6 +215,26 @@ impl fmt::Display for LlvmExtractWarning {
             LlvmExtractWarning::PartialBitfield { function, register } => write!(
                 f,
                 "{function}: bit-field load-modify-store on register {register} not yet decomposed (phase L4)"
+            ),
+            LlvmExtractWarning::UnreadVolatileAccess {
+                function,
+                instruction,
+            } => write!(
+                f,
+                "{function}: a volatile load/store is written in a form this reader does not take (`{instruction}`); access dropped"
+            ),
+            LlvmExtractWarning::NoAutomaton { functions } if functions.is_empty() => {
+                write!(f, "no automaton was written: the file defines no function")
+            }
+            LlvmExtractWarning::NoAutomaton { functions } => write!(
+                f,
+                "no automaton was written: none of the {} function(s) ({}) reads or writes a register of the register map",
+                functions.len(),
+                functions
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             LlvmExtractWarning::RecursiveCall { function } => write!(
                 f,
@@ -315,6 +404,14 @@ pub fn extract_from_ir_text_with_options_and_source(
     source_text: &str,
     options: &LlvmExtractOptions,
 ) -> Result<LlvmExtraction, LlvmExtractError> {
+    // mununu#1405 — refused before parsing: on typed pointers the parser matches no load and no
+    // store, and the summary would be a function with no register access.
+    if let Some(example) = first_typed_pointer(ir_text) {
+        return Err(LlvmExtractError::TypedPointers {
+            version: clang_version_of(ir_text),
+            example,
+        });
+    }
     let module: Module =
         parse_module(ir_text).map_err(|e| LlvmExtractError::IrParseFailed(e.to_string()))?;
     Ok(summarise(&module, source_text, options))
@@ -369,6 +466,16 @@ fn summarise(module: &Module, source_text: &str, options: &LlvmExtractOptions) -
             )
         })
         .collect();
+
+    // mununu#1361 — an automaton was asked for and none came: said, not left to an empty model.
+    if options.synthesize_automaton
+        && options.register_map.is_some()
+        && functions.iter().all(|f| f.automaton_ctxdsl.is_none())
+    {
+        warnings.push(LlvmExtractWarning::NoAutomaton {
+            functions: functions.iter().map(|f| f.name.clone()).collect(),
+        });
+    }
 
     // Phase L6: emit a top-level CTXDSL `compositions { ... }` block
     // when any ISR functions are present. The composition is
@@ -896,20 +1003,22 @@ fn synthesise_compositions_ctxdsl(functions: &[LlvmFunctionSummary]) -> String {
         .iter()
         .filter(|f| f.is_isr && f.automaton_ctxdsl.is_some())
         .collect();
+    // mununu#1361 — the form the parser reads (`composition { asynchronous Name { members
+    // [a, b]; } }`, as `codesign couple` writes it). The `compositions { composition Name =
+    // asynchronous { member a; } }` written here before was no CTXDSL: a firmware with an ISR
+    // gave a fragment that did not parse.
+    let members: Vec<String> = main_thread_fns
+        .iter()
+        .chain(isr_fns.iter())
+        .map(|f| ctxdsl_ident(&f.name))
+        .collect();
+    let isrs: Vec<String> = isr_fns.iter().map(|f| ctxdsl_ident(&f.name)).collect();
     let mut buf = String::new();
-    let _ = writeln!(buf, "    compositions {{");
-    let _ = writeln!(buf, "        composition Codesign = asynchronous {{");
-    for f in &main_thread_fns {
-        let _ = writeln!(buf, "            member {};", ctxdsl_ident(&f.name));
-    }
-    for f in &isr_fns {
-        let _ = writeln!(
-            buf,
-            "            member {};   // ISR",
-            ctxdsl_ident(&f.name)
-        );
-    }
-    let _ = writeln!(buf, "        }};");
+    let _ = writeln!(buf, "    composition {{");
+    let _ = writeln!(buf, "        // ISR member(s): {}", isrs.join(", "));
+    let _ = writeln!(buf, "        asynchronous Codesign {{");
+    let _ = writeln!(buf, "            members [{}];", members.join(", "));
+    let _ = writeln!(buf, "        }}");
     let _ = writeln!(buf, "    }}");
     buf
 }
@@ -956,8 +1065,10 @@ fn synthesise_driver_ctxdsl(entries: &[&LlvmFunctionSummary]) -> String {
     let _ = writeln!(buf, "        automaton Driver {{");
     let _ = writeln!(buf, "            controllable {{");
     for f in entries {
-        let _ = writeln!(buf, "                call_{name};", name = f.name);
-        let _ = writeln!(buf, "                return_{name};", name = f.name);
+        // mununu#1361 — `label <name>;`, as the parser reads a controllable block; the bare
+        // names written here made every `--driver-mode` output a file that does not parse.
+        let _ = writeln!(buf, "                label call_{name};", name = f.name);
+        let _ = writeln!(buf, "                label return_{name};", name = f.name);
     }
     let _ = writeln!(buf, "            }}");
     let _ = writeln!(buf);
@@ -1126,6 +1237,13 @@ fn extract_register_accesses(
                     dest,
                     ..
                 } => (dest, AccessKind::Write, None),
+                Instruction::Other(text) if is_unread_volatile_access(text) => {
+                    warnings.push(LlvmExtractWarning::UnreadVolatileAccess {
+                        function: f.name.clone(),
+                        instruction: text.clone(),
+                    });
+                    continue;
+                }
                 _ => continue,
             };
             // Phase L4: drop loads consumed by a bit-field RMW.
@@ -1211,6 +1329,18 @@ fn instruction_result(instr: &Instruction) -> Option<&str> {
         Instruction::Store { .. } => return None,
         Instruction::Other(_) => return None,
     })
+}
+
+/// Whether a line the IR reader kept as text is a volatile load or store: an access to a
+/// register that no shape of the reader matched (mununu#1405).
+fn is_unread_volatile_access(text: &str) -> bool {
+    static ACCESS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    ACCESS
+        .get_or_init(|| {
+            regex::Regex::new(r"(?:^|=\s*)(?:load|store)\s+(?:atomic\s+)?volatile\b")
+                .expect("a constant pattern")
+        })
+        .is_match(text)
 }
 
 /// Resolve a pointer operand to a symbolic address by walking back
@@ -2273,7 +2403,7 @@ void UART_IRQHandler(void) {}
             .composition_ctxdsl
             .as_ref()
             .expect("composition emitted when ISR present");
-        assert!(comp.contains("compositions"));
+        assert!(comp.contains("composition {"));
         assert!(comp.contains("asynchronous"));
         assert!(comp.contains("Uart_send"));
         assert!(comp.contains("UART_IRQHandler") || comp.contains("Uart_irqhandler"));
@@ -2564,5 +2694,278 @@ define void @demo() {
             automaton.contains("Ready -> S2"),
             "second transition should be Ready -> S2; got:\n{automaton}"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // mununu#1405 — the form a volatile access is written in
+    // -----------------------------------------------------------------
+
+    /// `uart_send_byte` of `examples/industrial/codesign_uart/extract_verify_recipe/firmware.c`
+    /// as clang 17.0.6 writes it at `-O0` (opaque pointers): the text of a real run, the
+    /// module flags left out.
+    const RECIPE_IR_CLANG_17: &str = r#"
+target triple = "x86_64-alpine-linux-musl"
+%struct.UART_TypeDef = type { %union.anon, %union.anon.0, %union.anon.2 }
+%union.anon = type { i32 }
+%union.anon.0 = type { i32 }
+%union.anon.2 = type { i32 }
+@.str = private unnamed_addr constant [8 x i8] c"Polling\00", align 1
+@.str.1 = private unnamed_addr constant [6 x i8] c"Ready\00", align 1
+@.str.2 = private unnamed_addr constant [8 x i8] c"Sending\00", align 1
+define dso_local void @uart_send_byte(i8 noundef zeroext %0) #0 {
+  %2 = alloca i8, align 1
+  store i8 %0, ptr %2, align 1
+  call void @__mununu_state(ptr noundef @.str)
+  br label %3
+3:                                                ; preds = %7, %1
+  %4 = load volatile i32, ptr getelementptr inbounds (%struct.UART_TypeDef, ptr inttoptr (i64 1073807360 to ptr), i32 0, i32 1), align 4
+  %5 = and i32 %4, 1
+  %6 = icmp ne i32 %5, 0
+  br i1 %6, label %7, label %8
+7:                                                ; preds = %3
+  br label %3, !llvm.loop !6
+8:                                                ; preds = %3
+  call void @__mununu_state(ptr noundef @.str.1)
+  %9 = load i8, ptr %2, align 1
+  store volatile i8 %9, ptr getelementptr inbounds (%struct.UART_TypeDef, ptr inttoptr (i64 1073807360 to ptr), i32 0, i32 2), align 4
+  call void @__mununu_state(ptr noundef @.str.2)
+  %10 = load volatile i32, ptr inttoptr (i64 1073807360 to ptr), align 4
+  %11 = and i32 %10, -2
+  %12 = or i32 %11, 1
+  store volatile i32 %12, ptr inttoptr (i64 1073807360 to ptr), align 4
+  ret void
+}
+declare void @__mununu_state(ptr noundef) #1
+!llvm.ident = !{!5}
+!5 = !{!"Alpine clang version 17.0.6"}
+"#;
+
+    /// The same function as clang 10.0.0 writes it (typed pointers): the text of a real run.
+    const RECIPE_IR_CLANG_10: &str = r#"
+target triple = "x86_64-pc-linux-gnu"
+%struct.UART_TypeDef = type { %union.anon, %union.anon.0, %union.anon.2 }
+%union.anon = type { i32 }
+%union.anon.0 = type { i32 }
+%union.anon.2 = type { i32 }
+@.str = private unnamed_addr constant [8 x i8] c"Polling\00", align 1
+@.str.1 = private unnamed_addr constant [6 x i8] c"Ready\00", align 1
+@.str.2 = private unnamed_addr constant [8 x i8] c"Sending\00", align 1
+define dso_local void @uart_send_byte(i8 zeroext %0) #0 {
+  %2 = alloca i8, align 1
+  store i8 %0, i8* %2, align 1
+  call void @__mununu_state(i8* getelementptr inbounds ([8 x i8], [8 x i8]* @.str, i64 0, i64 0))
+  br label %3
+3:                                                ; preds = %7, %1
+  %4 = load volatile i32, i32* getelementptr inbounds (%struct.UART_TypeDef, %struct.UART_TypeDef* inttoptr (i64 1073807360 to %struct.UART_TypeDef*), i32 0, i32 1, i32 0), align 4
+  %5 = and i32 %4, 1
+  %6 = icmp ne i32 %5, 0
+  br i1 %6, label %7, label %8
+7:                                                ; preds = %3
+  br label %3
+8:                                                ; preds = %3
+  call void @__mununu_state(i8* getelementptr inbounds ([6 x i8], [6 x i8]* @.str.1, i64 0, i64 0))
+  %9 = load i8, i8* %2, align 1
+  store volatile i8 %9, i8* bitcast (%union.anon.2* getelementptr inbounds (%struct.UART_TypeDef, %struct.UART_TypeDef* inttoptr (i64 1073807360 to %struct.UART_TypeDef*), i32 0, i32 2) to i8*), align 4
+  call void @__mununu_state(i8* getelementptr inbounds ([8 x i8], [8 x i8]* @.str.2, i64 0, i64 0))
+  %10 = load volatile i32, i32* inttoptr (i64 1073807360 to i32*), align 4
+  %11 = and i32 %10, -2
+  %12 = or i32 %11, 1
+  store volatile i32 %12, i32* inttoptr (i64 1073807360 to i32*), align 4
+  ret void
+}
+declare dso_local void @__mununu_state(i8*) #1
+!llvm.ident = !{!1}
+!1 = !{!"clang version 10.0.0-4ubuntu1 "}
+"#;
+
+    fn with_the_uart_map() -> LlvmExtractOptions {
+        LlvmExtractOptions {
+            register_map: Some(uart_register_map()),
+            synthesize_automaton: true,
+            ..Default::default()
+        }
+    }
+
+    /// One function with one volatile access, the access written as `access`, opaque pointers.
+    fn one_access(access: &str) -> String {
+        format!(
+            "define void @f(i32 %0) {{\n  %p = inttoptr i64 1073807360 to ptr\n  {access}\n  ret void\n}}\n"
+        )
+    }
+
+    /// REPRODUCER of mununu#1405. The IR clang 10 writes for the recipe's firmware has typed
+    /// pointers; the reader matched none of its four volatile accesses and reported a
+    /// function with no access and no warning (`verify` then said the source "has no
+    /// automaton"). It is refused, naming the compiler and the form. Fails on the parent,
+    /// where the extraction is `Ok` with no access.
+    #[test]
+    fn x1405_ir_with_typed_pointers_is_refused_naming_the_compiler() {
+        let err = extract_from_ir_text_with_options(RECIPE_IR_CLANG_10, &with_the_uart_map())
+            .expect_err("typed pointers are refused");
+        assert!(err.wants_another_clang(), "{err}");
+        let message = err.to_string();
+        assert!(
+            message.contains("version 10.0.0")
+                && message.contains("typed pointers")
+                && message.contains("clang 15 or newer"),
+            "{message}"
+        );
+        // The message names no setting: each surface adds its own.
+        assert!(!message.contains("--clang") && !message.contains("[sources"));
+        // No compiler named in the IR: the refusal stands without one.
+        let unnamed = RECIPE_IR_CLANG_10.replace("clang version 10.0.0-4ubuntu1 ", "");
+        let message = extract_from_ir_text(&unnamed)
+            .expect_err("refused")
+            .to_string();
+        assert!(message.contains("the compiler of this IR"), "{message}");
+    }
+
+    /// The case table of mununu#1405: every form a volatile access reaches the reader in is
+    /// read as an access, or is told to the user — none is dropped with nothing said.
+    ///
+    /// | form | what the reader does |
+    /// |---|---|
+    /// | opaque pointers, clang 17's text of the recipe | 4 accesses, the automaton, no warning |
+    /// | typed pointers (clang older than 15) | refused (the test above) |
+    /// | `atomic volatile` | read as volatile; its pointer carries the ordering and is reported unresolved |
+    /// | an aggregate value, which no shape of the reader matches | reported, with the line |
+    /// | no function with an access to a register of the map (mununu#1361) | a warning: no automaton was written |
+    /// | a `*` in a C string of an opaque-pointer module | not a typed pointer |
+    #[test]
+    fn x1405_every_form_of_a_volatile_access_is_read_or_reported() {
+        let read = extract_from_ir_text_with_options(RECIPE_IR_CLANG_17, &with_the_uart_map())
+            .expect("opaque pointers are read");
+        let f = &read.functions[0];
+        assert_eq!((f.num_volatile_loads, f.num_volatile_stores), (2, 2));
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+        let automaton = f.automaton_ctxdsl.as_deref().expect("an automaton");
+        for state in ["Polling", "Ready", "Sending"] {
+            assert!(automaton.contains(&format!("state {state}")), "{automaton}");
+        }
+
+        // Hand-written lines (no clang at hand writes them at -O0 for this firmware); the
+        // shapes are the language reference's.
+        let atomic = one_access("%v = load atomic volatile i32, ptr %p seq_cst, align 4");
+        let told = extract_from_ir_text_with_options(&atomic, &with_the_uart_map())
+            .expect("read")
+            .warnings;
+        assert!(
+            matches!(told.as_slice(), [LlvmExtractWarning::UnresolvedPointer { function, .. }, LlvmExtractWarning::NoAutomaton { .. }] if function == "f"),
+            "an atomic volatile load is seen as volatile, and reported: {told:?}"
+        );
+
+        let aggregate = one_access("store volatile { i32, i32 } zeroinitializer, ptr %p, align 4");
+        let told = extract_from_ir_text_with_options(&aggregate, &with_the_uart_map())
+            .expect("read")
+            .warnings;
+        match told.as_slice() {
+            [
+                w @ LlvmExtractWarning::UnreadVolatileAccess {
+                    function,
+                    instruction,
+                },
+                LlvmExtractWarning::NoAutomaton { .. },
+            ] => {
+                assert_eq!(function, "f");
+                assert!(instruction.starts_with("store volatile { i32, i32 }"));
+                assert!(w.to_string().contains("access dropped"), "{w}");
+            }
+            other => panic!("the unread access is reported: {other:?}"),
+        }
+        // A line the reader keeps as text and that is no volatile access is not reported.
+        let plain = one_access("%v = load { i32, i32 }, ptr %p, align 4");
+        let told = extract_from_ir_text_with_options(&plain, &with_the_uart_map())
+            .expect("read")
+            .warnings;
+        assert!(
+            matches!(told.as_slice(), [LlvmExtractWarning::NoAutomaton { .. }]),
+            "{told:?}"
+        );
+
+        // mununu#1361 — an automaton asked for and none given is a warning of its own.
+        let nowhere = one_access("store volatile i32 1, ptr inttoptr (i64 4096 to ptr), align 4");
+        let told = extract_from_ir_text_with_options(&nowhere, &with_the_uart_map())
+            .expect("read")
+            .warnings;
+        assert!(
+            told.iter().any(|w| matches!(w, LlvmExtractWarning::NoAutomaton { functions } if functions == &["f".to_string()])
+                && w.to_string().contains("none of the 1 function(s) (`f`)")),
+            "{told:?}"
+        );
+        assert!(
+            !read
+                .warnings
+                .iter()
+                .any(|w| matches!(w, LlvmExtractWarning::NoAutomaton { .. }))
+        );
+
+        let star_in_a_string = format!(
+            "@.str = private unnamed_addr constant [9 x i8] c\"i8* ptr*\\00\", align 1 ; i32*\n{RECIPE_IR_CLANG_17}"
+        );
+        assert!(extract_from_ir_text_with_options(&star_in_a_string, &with_the_uart_map()).is_ok());
+    }
+
+    /// mununu#1361 — every fragment the extraction writes parses as CTXDSL, assembled the way
+    /// the shipped `regenerate-ctxdsl.sh` assembles a model (the functions' automata, then the
+    /// driver) and with the composition block the ISR path adds. Fails on the parent at the
+    /// driver's `controllable` block, which listed bare names.
+    ///
+    /// | fragment | written by |
+    /// |---|---|
+    /// | a function's automaton | `automaton_ctxdsl` |
+    /// | the driver over the entry points | `driver_ctxdsl` (`driver_mode`) |
+    /// | the composition of the main thread with the ISRs | `composition_ctxdsl` (an `@mununu_isr` function) |
+    #[test]
+    fn x1361_every_fragment_the_extraction_writes_parses_as_ctxdsl() {
+        let ir = r#"@UART = external constant ptr, align 8
+%struct.UART_TypeDef = type { i32, i32, i32 }
+define void @uart_send() {
+  %1 = load ptr, ptr @UART, align 8
+  %2 = getelementptr inbounds %struct.UART_TypeDef, ptr %1, i32 0, i32 2
+  store volatile i8 0, ptr %2, align 4
+  ret void
+}
+define void @uart_recv() {
+  %1 = load ptr, ptr @UART, align 8
+  %2 = getelementptr inbounds %struct.UART_TypeDef, ptr %1, i32 0, i32 1
+  %3 = load volatile i32, ptr %2, align 4
+  ret void
+}
+define void @UART_IRQHandler() {
+  %1 = load ptr, ptr @UART, align 8
+  %2 = getelementptr inbounds %struct.UART_TypeDef, ptr %1, i32 0, i32 1
+  %3 = load volatile i32, ptr %2, align 4
+  ret void
+}
+"#;
+        let source = "void uart_send(uint8_t byte) {}\nvoid uart_recv(uint8_t *out) {}\n\n/**\n * @mununu_isr\n */\nvoid UART_IRQHandler(void) {}\n";
+        let opts = LlvmExtractOptions {
+            register_map: Some(uart_register_map()),
+            synthesize_automaton: true,
+            driver_mode: true,
+            ..Default::default()
+        };
+        let ext = extract_from_ir_text_with_options_and_source(ir, source, &opts).unwrap();
+        let automata: String = ext
+            .functions
+            .iter()
+            .filter_map(|f| f.automaton_ctxdsl.clone())
+            .collect();
+        let driver = ext.driver_ctxdsl.clone().expect("a driver");
+        let composition = ext.composition_ctxdsl.clone().expect("a composition");
+        assert!(driver.contains("label call_uart_send;"), "{driver}");
+        for (what, body) in [
+            ("the functions' automata", automata.clone()),
+            ("the automata and the driver", format!("{automata}{driver}")),
+            (
+                "the automata and the composition",
+                format!("{automata}{composition}"),
+            ),
+        ] {
+            let model = format!("context Firmware {{\n{body}}}\n");
+            if let Err(err) = crate::context_dsl::parser::parse(&model) {
+                panic!("{what} do not parse: {err}\n{model}");
+            }
+        }
     }
 }

@@ -30,12 +30,13 @@ pipeline.
   non-deterministic; synchronous coupling is unsound for racy access.
 - **Three properties** that exercise the realiser end-to-end:
   - `firmware_reaches_sending` — firmware-side reachability of the
-    `Sending` state. **VIOLATED** in the synthesised automaton
-    because the polling loop can stay in `Loop0` indefinitely; this
-    matches the existing recipe's verdict (the recipe also reports
-    0/1 initial-state satisfaction) and is the property's known
-    over-approximation under the linear-automaton synthesis L2-L3
-    semantics.
+    `Sending` state. **SATISFIED** (4/5 states, 1/1 initial): the
+    formula's `<>` is the plain diamond, so it asks whether some run
+    reaches `Sending`, and one does (leave the polling loop, write the
+    data byte). It does not ask whether the firmware can force it past
+    the uncontrollable status reads; that is
+    `<(ctrl = controllable)>`, and the recipe's older transcript, which
+    reads 2/5, predates the plain diamond (mununu#1408).
   - `peripheral_reaches_transmitting` — peripheral reaches its
     `Transmitting` state from `Idle`. **SATISFIED**.
   - `safety_protocol_respected` — composed-system safety. **SATISFIED**
@@ -59,7 +60,7 @@ the recipe consumes.
 
 ## Reproduce
 
-Requires `clang` on `$PATH` (the c-codesign adapter shells out to it):
+Requires `clang` 15 or newer on `$PATH` (the c-codesign adapter shells out to it; an older one writes LLVM IR with typed pointers, which the extraction refuses by name):
 
 ```bash
 bash examples/verify/uart_codesign_protocol_spec/validate.sh

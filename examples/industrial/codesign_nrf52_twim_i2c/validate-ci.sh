@@ -8,13 +8,17 @@
 #     (transcript.txt is the canonical record of the upstream example and must
 #     not be touched by CI).
 #   - Exits non-zero if:
-#       * any CLEAN_PROPERTY is not "HOLDS" on firmware.ctxdsl, OR
-#       * every BUGGY_PROPERTY is "HOLDS" on firmware_buggy.ctxdsl (the bug
+#       * any CLEAN_PROPERTY is not "HOLDS" on firmware.hand_authored.ctxdsl, OR
+#       * every BUGGY_PROPERTY is "HOLDS" on firmware_buggy.hand_authored.ctxdsl (the bug
 #         must show up somewhere; if it does not, the demo is broken).
 #   - Emits ./ci-output/comment.md - a Markdown summary the workflow posts as
 #     a PR comment. The first line is the Rule 2 disclosure verbatim.
 #   - Emits ./ci-output/buggy_data_pointer.json - the structured-JSON verdict
 #     for the canonical counterexample property.
+#
+# The properties are evaluated on the hand-authored models, as validate.sh
+# does: they carry the formulas. The auto-extracted firmware.ctxdsl /
+# firmware_buggy.ctxdsl hold automata only (mununu#1361).
 #
 # Per CLAUDE.md Claims Integrity Rule 2, this script is wired so the PR
 # comment always starts with the planted-bug disclosure. The demo is a
@@ -84,7 +88,7 @@ run_verify() {
 fail=0
 clean_results=()
 for f in "${CLEAN_PROPERTIES[@]}"; do
-    out="$(run_verify firmware.ctxdsl "$f")"
+    out="$(run_verify firmware.hand_authored.ctxdsl "$f")"
     v="$(verdict_for "$out")"
     clean_results+=("$f $v")
     if [[ "$v" != "HOLDS" ]]; then
@@ -96,7 +100,7 @@ done
 buggy_results=()
 buggy_all_hold=1
 for f in "${BUGGY_PROPERTIES[@]}"; do
-    out="$(run_verify firmware_buggy.ctxdsl "$f")"
+    out="$(run_verify firmware_buggy.hand_authored.ctxdsl "$f")"
     v="$(verdict_for "$out")"
     buggy_results+=("$f $v")
     if [[ "$v" != "HOLDS" ]]; then
@@ -111,7 +115,7 @@ fi
 
 # Capture the structured-JSON verdict for the canonical counterexample.
 set +e
-"$MUNUNU_BIN" codesign verify register_map.json firmware_buggy.ctxdsl \
+"$MUNUNU_BIN" codesign verify register_map.json firmware_buggy.hand_authored.ctxdsl \
     --formula data_pointer_set_before_tasks --json \
     > ci-output/buggy_data_pointer.json 2> ci-output/buggy_data_pointer.stderr
 set -e
@@ -122,14 +126,14 @@ set -e
 {
     printf '**Note**: this demo example contains a deliberately-introduced bug for demonstration purposes. It is a pattern study; it is NOT a finding about Nordic silicon. See the example'\''s README for details.\n\n'
     printf '## mununu codesign verify\n\n'
-    printf '### Clean firmware (`firmware.ctxdsl`) - every property expected to HOLD\n\n'
+    printf '### Clean firmware (`firmware.hand_authored.ctxdsl`) - every property expected to HOLD\n\n'
     printf '| Property | Verdict |\n|---|---|\n'
     for r in "${clean_results[@]}"; do
         name="${r% *}"
         v="${r##* }"
         printf '| `%s` | %s |\n' "$name" "$v"
     done
-    printf '\n### Buggy firmware (`firmware_buggy.ctxdsl`) - the planted bug must surface\n\n'
+    printf '\n### Buggy firmware (`firmware_buggy.hand_authored.ctxdsl`) - the planted bug must surface\n\n'
     printf '| Property | Verdict |\n|---|---|\n'
     for r in "${buggy_results[@]}"; do
         name="${r% *}"

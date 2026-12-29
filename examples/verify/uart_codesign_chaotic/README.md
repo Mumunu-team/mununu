@@ -40,7 +40,7 @@ every register access at any time.
 |---|---|
 | `verify.toml` | Project config with two sources + composition + properties |
 | `peripheral_chaotic_stub.ctxdsl` | Hand-authored chaotic-stub peripheral (1 state, self-loops on every register-map label) |
-| `validate.sh` | Reproduction script (requires clang) |
+| `validate.sh` | Reproduction script (requires clang 15 or newer) |
 | `transcript.txt` | Checked-in expected output |
 | `README.md` | This file |
 
@@ -50,7 +50,7 @@ fixture duplication.
 
 ## Reproduce
 
-Requires `clang` on `$PATH`:
+Requires `clang` 15 or newer on `$PATH` (an older one writes LLVM IR with typed pointers, which the extraction refuses by name):
 
 ```bash
 bash examples/verify/uart_codesign_chaotic/validate.sh
@@ -67,7 +67,7 @@ Successful run produces:
 
 ```
 composition: asynchronous UART_LITESystem { members = [Uart_send_byte, UART_LITE] }
-firmware_reaches_sending: VIOLATED (2/5 states, 0/1 initial)
+firmware_reaches_sending: SATISFIED (4/5 states, 1/1 initial)
 safety_holds_under_chaotic_stub: SATISFIED (5/5 states, 1/1 initial)
 ```
 

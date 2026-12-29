@@ -12,6 +12,8 @@ cd "$(git rev-parse --show-toplevel)"
 DIR="examples/verify/uart_codesign_protocol_spec"
 TRANSCRIPT="$DIR/transcript.txt"
 
+# clang 15 or newer: an older one writes LLVM IR with typed pointers, which
+# the extraction refuses by name (mununu#1405).
 if ! command -v clang >/dev/null 2>&1; then
     echo "clang not found on \$PATH" 1>&2
     echo "install via xcode-select --install (macOS) or apt install clang (Linux)" 1>&2
@@ -43,8 +45,7 @@ strip_logs() {
     ./target/debug/mununu verify --fail-on none "$DIR/verify.toml" 2>&1 | strip_logs
 
     printf '\n=== verdict shape (from --json output) ===\n'
-    ./target/debug/mununu verify --fail-on none "$DIR/verify.toml" --json 2>&1 \
-        | strip_logs \
+    ./target/debug/mununu verify --fail-on none "$DIR/verify.toml" --json --quiet 2>/dev/null \
         | python3 -c '
 import json, sys
 report = json.load(sys.stdin)

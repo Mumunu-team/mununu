@@ -19,7 +19,7 @@ impl Span {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Keyword {
     Context,
     Alphabet,
@@ -95,79 +95,114 @@ pub enum Keyword {
           // them directly from raw strings.
 }
 
+/// Every keyword with its spelling: the one table [`Keyword::from_ident`] reads a word from and
+/// [`Keyword::as_str`] writes one back with, so a message spells a keyword as the user wrote it.
+/// LTL operators are not keywords: the LTL parser recognises them.
+const KEYWORDS: &[(&str, Keyword)] = &[
+    ("context", Keyword::Context),
+    ("alphabet", Keyword::Alphabet),
+    ("constants", Keyword::Constants),
+    ("ranges", Keyword::Ranges),
+    ("automata", Keyword::Automata),
+    ("controllers", Keyword::Controllers),
+    ("composition", Keyword::Composition),
+    ("mu_formulas", Keyword::MuFormulas),
+    ("label", Keyword::Label),
+    ("const", Keyword::Const),
+    ("range", Keyword::Range),
+    ("automaton", Keyword::Automaton),
+    ("controller", Keyword::Controller),
+    ("meta", Keyword::Meta),
+    ("id", Keyword::Id),
+    ("comment", Keyword::Comment),
+    ("parameters", Keyword::Parameters),
+    ("param", Keyword::Param),
+    ("in", Keyword::In),
+    ("variables", Keyword::Variables),
+    ("var", Keyword::Var),
+    ("controllable", Keyword::Controllable),
+    ("internal", Keyword::Internal),
+    ("states", Keyword::States),
+    ("state", Keyword::State),
+    ("state_groups", Keyword::StateGroups),
+    ("group", Keyword::Group),
+    ("predicates", Keyword::Predicates),
+    ("predicate", Keyword::Predicate),
+    ("wildcard", Keyword::Wildcard),
+    ("initial", Keyword::Initial),
+    ("vars", Keyword::Vars),
+    ("valuations", Keyword::Valuations),
+    ("predicates_3v", Keyword::Predicates3v),
+    ("transitions", Keyword::Transitions),
+    ("transition", Keyword::Transition),
+    ("on", Keyword::On),
+    ("epsilon", Keyword::Epsilon),
+    ("guard", Keyword::Guard),
+    ("effects", Keyword::Effects),
+    ("source", Keyword::Source),
+    ("satisfying", Keyword::Satisfying),
+    ("export", Keyword::Export),
+    ("members", Keyword::Members),
+    ("over", Keyword::Over),
+    ("all", Keyword::All),
+    ("formula", Keyword::Formula),
+    ("body", Keyword::Body),
+    ("bool", Keyword::Bool),
+    ("i64", Keyword::I64),
+    ("synchronous", Keyword::Synchronous),
+    ("asynchronous", Keyword::Asynchronous),
+    ("superset", Keyword::Superset),
+    ("minimize", Keyword::Minimize),
+    ("diagnostics", Keyword::Diagnostics),
+    ("counterexample", Keyword::Counterexample),
+    ("deadlock_traces", Keyword::DeadlockTraces),
+    ("max_counter_traces", Keyword::MaxCounterTraces),
+    ("proof_obligations", Keyword::ProofObligations),
+    ("true", Keyword::True),
+    ("false", Keyword::False),
+    ("enums", Keyword::Enums),
+    ("enum", Keyword::Enum),
+    ("ltl", Keyword::Ltl),
+    ("eltl", Keyword::Eltl),
+    ("mu", Keyword::Mu),
+];
+
 impl Keyword {
     pub fn from_ident(ident: &str) -> Option<Self> {
-        use Keyword::*;
-        Some(match ident {
-            "context" => Context,
-            "alphabet" => Alphabet,
-            "constants" => Constants,
-            "ranges" => Ranges,
-            "automata" => Automata,
-            "controllers" => Controllers,
-            "composition" => Composition,
-            "mu_formulas" => MuFormulas,
-            "label" => Label,
-            "const" => Const,
-            "range" => Range,
-            "automaton" => Automaton,
-            "controller" => Controller,
-            "meta" => Meta,
-            "id" => Id,
-            "comment" => Comment,
-            "parameters" => Parameters,
-            "param" => Param,
-            "in" => In,
-            "variables" => Variables,
-            "var" => Var,
-            "controllable" => Controllable,
-            "internal" => Internal,
-            "states" => States,
-            "state" => State,
-            "state_groups" => StateGroups,
-            "group" => Group,
-            "predicates" => Predicates,
-            "predicate" => Predicate,
-            "wildcard" => Wildcard,
-            "initial" => Initial,
-            "vars" => Vars,
-            "valuations" => Valuations,
-            "predicates_3v" => Predicates3v,
-            "transitions" => Transitions,
-            "transition" => Transition,
-            "on" => On,
-            "epsilon" => Epsilon,
-            "guard" => Guard,
-            "effects" => Effects,
-            "source" => Source,
-            "satisfying" => Satisfying,
-            "export" => Export,
-            "members" => Members,
-            "over" => Over,
-            "all" => All,
-            "formula" => Formula,
-            "body" => Body,
-            "bool" => Bool,
-            "i64" => I64,
-            "synchronous" => Synchronous,
-            "asynchronous" => Asynchronous,
-            "superset" => Superset,
-            "minimize" => Minimize,
-            "diagnostics" => Diagnostics,
-            "counterexample" => Counterexample,
-            "deadlock_traces" => DeadlockTraces,
-            "max_counter_traces" => MaxCounterTraces,
-            "proof_obligations" => ProofObligations,
-            "true" => True,
-            "false" => False,
-            "enums" => Enums,
-            "enum" => Enum,
-            "ltl" => Ltl,
-            "eltl" => Eltl,
-            "mu" => Mu,
-            // Note: LTL operators are not keywords - they're recognized by the LTL parser
-            _ => return None,
-        })
+        KEYWORDS
+            .iter()
+            .find(|(spelling, _)| *spelling == ident)
+            .map(|(_, keyword)| *keyword)
+    }
+
+    /// The keyword as it is written in a model.
+    pub fn as_str(self) -> &'static str {
+        KEYWORDS
+            .iter()
+            .find(|(_, keyword)| *keyword == self)
+            .map_or("keyword", |(spelling, _)| spelling)
+    }
+}
+
+/// A token as a message names it: the user's own text, never the parser's type for it.
+impl fmt::Display for TokenKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TokenKind::Identifier(name) => write!(f, "`{name}`"),
+            TokenKind::Integer(value) => write!(f, "the number `{value}`"),
+            TokenKind::String(text) => write!(f, "the string \"{text}\""),
+            TokenKind::Keyword(keyword) => write!(f, "the keyword `{}`", keyword.as_str()),
+            TokenKind::Symbol(symbol) => write!(f, "`{symbol}`"),
+            TokenKind::Eof => write!(f, "the end of the text"),
+        }
+    }
+}
+
+/// Where a token is, as a message says it: the line and the column an editor shows. The lexer
+/// counts lines from 1 and columns from 0, so the column is one more than the field.
+impl fmt::Display for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}, column {}", self.line, self.column + 1)
     }
 }
 

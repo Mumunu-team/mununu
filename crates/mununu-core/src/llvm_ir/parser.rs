@@ -100,11 +100,11 @@ fn regexes() -> &'static Regexes {
         alloca: Regex::new(r"^\s*%(\w+)\s*=\s*alloca\s+([^,]+?)(?:,\s*align\s+(\d+))?\s*$")
             .unwrap(),
         load: Regex::new(
-            r"^\s*%(\w+)\s*=\s*load\s+(volatile\s+)?([^,]+?),\s*ptr\s+(.+?)(?:,\s*align\s+(\d+))?\s*$",
+            r"^\s*%(\w+)\s*=\s*load\s+(?:atomic\s+)?(volatile\s+)?([^,]+?),\s*ptr\s+(.+?)(?:,\s*align\s+(\d+))?\s*$",
         )
         .unwrap(),
         store: Regex::new(
-            r"^\s*store\s+(volatile\s+)?(\S+)\s+(\S+?),\s*ptr\s+(.+?)(?:,\s*align\s+(\d+))?\s*$",
+            r"^\s*store\s+(?:atomic\s+)?(volatile\s+)?(\S+)\s+(\S+?),\s*ptr\s+(.+?)(?:,\s*align\s+(\d+))?\s*$",
         )
         .unwrap(),
         gep: Regex::new(

@@ -1464,8 +1464,9 @@ const NOT_A_DOCUMENT_ON_ITS_OWN: &[(&str, &str)] = &[
     ),
     (
         "industrial/codesign_nrf52_twim_i2c/firmware.ctxdsl",
-        "extractor output from before the emitter wrote `label` in a controllable block; \
-         regenerating needs a clang the extractor reads (mununu#1361)",
+        "extractor output, one automaton per C function: two functions write the same \
+         register and each declares the write controllable, which the realiser refuses \
+         (mununu#1361; the file parses since the emitter writes `label` in the driver)",
     ),
     (
         "industrial/codesign_nrf52_twim_i2c/firmware_buggy.ctxdsl",
