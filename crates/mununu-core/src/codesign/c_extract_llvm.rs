@@ -195,6 +195,9 @@ pub enum LlvmExtractWarning {
         function: String,
         instruction: String,
     },
+    /// mununu#1405 — a `MUNUNU_STATE("…")` marker whose string the IR reader cannot find (the
+    /// literal is written in a form it has no shape for). The state keeps its generated name.
+    UnreadStateMarker { function: String, argument: String },
     /// mununu#1361 — an automaton was asked for (`synthesize_automaton` with a register map)
     /// and no function gave one: none accesses a register of the map. The output is a model
     /// with no automaton, and it used to be written with nothing said.
@@ -222,6 +225,10 @@ impl fmt::Display for LlvmExtractWarning {
             } => write!(
                 f,
                 "{function}: a volatile load/store is written in a form this reader does not take (`{instruction}`); access dropped"
+            ),
+            LlvmExtractWarning::UnreadStateMarker { function, argument } => write!(
+                f,
+                "{function}: the name of a state marker is written in a form this reader does not take (`{argument}`); the state keeps its generated name"
             ),
             LlvmExtractWarning::NoAutomaton { functions } if functions.is_empty() => {
                 write!(f, "no automaton was written: the file defines no function")
@@ -1197,10 +1204,18 @@ fn extract_register_accesses(
             if let Instruction::Call { callee, args, .. } = instr {
                 let target = callee.trim_start_matches('@');
                 if target == "__mununu_state" {
-                    if let Some(arg) = args.first()
-                        && let Some(name) = lookup_state_marker_name(arg, string_constants)
+                    match args
+                        .first()
+                        .and_then(|arg| lookup_state_marker_name(arg, string_constants))
                     {
-                        current_state_hint = Some(name);
+                        Some(name) => current_state_hint = Some(name),
+                        // A marker whose name the reader cannot find names no state; the
+                        // automaton would keep its generated names and a formula over the
+                        // marker's name would find no predicate. Said, not dropped.
+                        None => warnings.push(LlvmExtractWarning::UnreadStateMarker {
+                            function: f.name.clone(),
+                            argument: args.first().cloned().unwrap_or_default(),
+                        }),
                     }
                     continue;
                 }
@@ -1715,10 +1730,17 @@ fn lookup_state_marker_name(
 ) -> Option<String> {
     let at_pos = arg_text.find('@')?;
     let after_at = &arg_text[at_pos + 1..];
-    let end = after_at
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
-        .unwrap_or(after_at.len());
-    let global_name = &after_at[..end];
+    // A quoted name (`@"??_C@_07LPCKBJPC@Polling?$AA@"`, what clang writes for an MSVC target)
+    // runs to its closing quote; a plain one to the first character no identifier has.
+    let global_name = match after_at.strip_prefix('"') {
+        Some(quoted) => &quoted[..quoted.find('"')?],
+        None => {
+            let end = after_at
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '-')))
+                .unwrap_or(after_at.len());
+            &after_at[..end]
+        }
+    };
     if global_name.is_empty() {
         return None;
     }
@@ -2818,6 +2840,134 @@ declare dso_local void @__mununu_state(i8*) #1
             .expect_err("refused")
             .to_string();
         assert!(message.contains("the compiler of this IR"), "{message}");
+    }
+
+    /// The recipe's firmware as clang 17.0.6 writes it for an MSVC target
+    /// (`--target=x86_64-pc-windows-msvc -O0 -emit-llvm -S`): a string literal is a quoted
+    /// `linkonce_odr … comdat` global, not `@.str`.
+    const RECIPE_IR_CLANG_17_MSVC: &str = r#"
+; ModuleID = 'firmware.c'
+source_filename = "firmware.c"
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc19.20.0"
+
+%struct.UART_TypeDef = type { %union.anon, %union.anon.0, %union.anon.2 }
+%union.anon = type { i32 }
+%union.anon.0 = type { i32 }
+%union.anon.2 = type { i32 }
+
+$"??_C@_07LPCKBJPC@Polling?$AA@" = comdat any
+
+$"??_C@_05GMBADOLI@Ready?$AA@" = comdat any
+
+$"??_C@_07OIGNKLJF@Sending?$AA@" = comdat any
+
+@"??_C@_07LPCKBJPC@Polling?$AA@" = linkonce_odr dso_local unnamed_addr constant [8 x i8] c"Polling\00", comdat, align 1
+@"??_C@_05GMBADOLI@Ready?$AA@" = linkonce_odr dso_local unnamed_addr constant [6 x i8] c"Ready\00", comdat, align 1
+@"??_C@_07OIGNKLJF@Sending?$AA@" = linkonce_odr dso_local unnamed_addr constant [8 x i8] c"Sending\00", comdat, align 1
+
+; Function Attrs: noinline nounwind optnone uwtable
+define dso_local void @uart_send_byte(i8 noundef %0) #0 {
+  %2 = alloca i8, align 1
+  store i8 %0, ptr %2, align 1
+  call void @__mununu_state(ptr noundef @"??_C@_07LPCKBJPC@Polling?$AA@")
+  br label %3
+
+3:                                                ; preds = %7, %1
+  %4 = load volatile i32, ptr getelementptr inbounds (%struct.UART_TypeDef, ptr inttoptr (i64 1073807360 to ptr), i32 0, i32 1), align 4
+  %5 = and i32 %4, 1
+  %6 = icmp ne i32 %5, 0
+  br i1 %6, label %7, label %8
+
+7:                                                ; preds = %3
+  br label %3, !llvm.loop !5
+
+8:                                                ; preds = %3
+  call void @__mununu_state(ptr noundef @"??_C@_05GMBADOLI@Ready?$AA@")
+  %9 = load i8, ptr %2, align 1
+  store volatile i8 %9, ptr getelementptr inbounds (%struct.UART_TypeDef, ptr inttoptr (i64 1073807360 to ptr), i32 0, i32 2), align 4
+  call void @__mununu_state(ptr noundef @"??_C@_07OIGNKLJF@Sending?$AA@")
+  %10 = load volatile i32, ptr inttoptr (i64 1073807360 to ptr), align 4
+  %11 = and i32 %10, -2
+  %12 = or i32 %11, 1
+  store volatile i32 %12, ptr inttoptr (i64 1073807360 to ptr), align 4
+  ret void
+}
+
+declare dso_local void @__mununu_state(ptr noundef) #1
+
+attributes #0 = { noinline nounwind optnone uwtable "min-legal-vector-width"="0" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+attributes #1 = { "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+
+!llvm.module.flags = !{!0, !1, !2, !3}
+!llvm.ident = !{!4}
+
+!0 = !{i32 1, !"wchar_size", i32 2}
+!1 = !{i32 8, !"PIC Level", i32 2}
+!2 = !{i32 7, !"uwtable", i32 2}
+!3 = !{i32 1, !"MaxTLSAlign", i32 65536}
+!4 = !{!"Alpine clang version 17.0.6"}
+!5 = distinct !{!5, !6}
+!6 = !{!"llvm.loop.mustprogress"}
+"#;
+
+    /// mununu#1405, the state markers: what varies is the form the literal of a
+    /// `MUNUNU_STATE("…")` reaches the reader in. A marker the reader cannot name used to be
+    /// dropped with nothing said, and a formula over the name then found no predicate (the
+    /// Windows runner's clang: `'Sending' … is not registered`).
+    ///
+    /// | form of the literal | what the reader does |
+    /// |---|---|
+    /// | `@.str`, `@.str.N` (ELF and Mach-O targets) | the state takes the name |
+    /// | `@"??_C@_…"`, `linkonce_odr dso_local … comdat` (an MSVC target) | the state takes the name |
+    /// | a `getelementptr` constant over the global | the state takes the name (`lookup_state_marker_name_handles_clang_arg_shapes`) |
+    /// | an argument that names no string constant of the module | a warning with the argument; the state keeps its generated name |
+    #[test]
+    fn x1405_every_form_of_a_state_marker_names_its_state_or_is_reported() {
+        for (target, ir) in [
+            ("linux", RECIPE_IR_CLANG_17),
+            ("msvc", RECIPE_IR_CLANG_17_MSVC),
+        ] {
+            let read = extract_from_ir_text_with_options(ir, &with_the_uart_map())
+                .unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert!(read.warnings.is_empty(), "{target}: {:?}", read.warnings);
+            let f = &read.functions[0];
+            assert_eq!(
+                (f.num_volatile_loads, f.num_volatile_stores),
+                (2, 2),
+                "{target}"
+            );
+            let automaton = f.automaton_ctxdsl.as_deref().expect("an automaton");
+            for state in ["Polling", "Ready", "Sending"] {
+                assert!(
+                    automaton.contains(&format!("state {state}")),
+                    "{target}: {automaton}"
+                );
+            }
+        }
+
+        let unnamed = RECIPE_IR_CLANG_17.replace(
+            "call void @__mununu_state(ptr noundef @.str.2)",
+            "call void @__mununu_state(ptr noundef @elsewhere)",
+        );
+        assert_ne!(
+            unnamed, RECIPE_IR_CLANG_17,
+            "the fixture carries the marker"
+        );
+        let read = extract_from_ir_text_with_options(&unnamed, &with_the_uart_map()).expect("read");
+        match read.warnings.as_slice() {
+            [w @ LlvmExtractWarning::UnreadStateMarker { function, argument }] => {
+                assert_eq!(function, "uart_send_byte");
+                assert!(argument.contains("@elsewhere"), "{argument}");
+                assert!(w.to_string().contains("keeps its generated name"), "{w}");
+            }
+            other => panic!("the marker with no name is reported: {other:?}"),
+        }
+        let automaton = read.functions[0]
+            .automaton_ctxdsl
+            .as_deref()
+            .expect("an automaton");
+        assert!(!automaton.contains("state Sending"), "{automaton}");
     }
 
     /// The case table of mununu#1405: every form a volatile access reaches the reader in is

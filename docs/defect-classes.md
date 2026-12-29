@@ -965,6 +965,8 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | `atomic volatile` | seen as volatile; its pointer carries the ordering and is reported unresolved, access dropped (was: read as a non-volatile load, nothing said) | mununu#1405 |
 | a volatile load or store no shape matches (an aggregate value) | a warning with the line, access dropped | mununu#1405 |
 | a volatile access whose pointer does not resolve, or resolves outside the register map | already a warning | — |
+| a `MUNUNU_STATE("…")` marker whose literal is a quoted global (`@"??_C@_…"`, `linkonce_odr … comdat`: clang for an MSVC target, the Windows default) | the state takes the name (was: the marker dropped, nothing said; the state kept its generated name and a formula over the marker's name found no predicate) | mununu#1405 (measured on clang 17.0.6 `--target=x86_64-pc-windows-msvc`; first seen on the Windows CI runner) |
+| a marker whose argument names no string constant of the module | a warning with the argument; the state keeps its generated name (was: nothing said) | mununu#1405 |
 | a `c-codesign` source whose extraction has warnings | the warnings travel with the source into the report's `sources[].warnings` (was: discarded by the dispatch) | mununu#1405 |
 | a `c-codesign` source whose extraction gives no automaton | refused by the source: the functions found, that none accesses a register of the map, and what the extraction dropped; or the setting that explains it (`register_map` not set, not a `.json` map, `synthesize_automaton = false`) (was: "has no `automaton <name> { ... }` declaration") | mununu#1405 |
 | no clang on PATH | already refused by name; the message now names the setting of the surface that shows it (was: `--clang` on every surface) | mununu#1405 |
@@ -975,7 +977,7 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | a non-volatile access to a register (a firmware that does not declare its registers `volatile`) | not an access to the extraction, and nothing says so: open | — |
 | IR at `-O1` and above (metadata after the alignment) | not run by either surface (`-O0` is fixed); open for a hand-supplied `--clang-arg` | — |
 
-**Enumerating test:** `x1405_every_form_of_a_volatile_access_is_read_or_reported` (`codesign/c_extract_llvm.rs`, the forms), `x1405_ir_with_typed_pointers_is_refused_naming_the_compiler` (the reproducer, on clang 10's text), `x1405_a_firmware_with_no_automaton_is_refused_saying_what_was_extracted` (`verify/orchestrator.rs`, the seam to the assembler), `x1361_every_fragment_the_extraction_writes_parses_as_ctxdsl` (each fragment parses back), and `x1400_every_shipped_verify_project_gives_its_recorded_verdicts` for the two shipped projects on whatever clang the host has.
+**Enumerating test:** `x1405_every_form_of_a_volatile_access_is_read_or_reported` (`codesign/c_extract_llvm.rs`, the forms), `x1405_every_form_of_a_state_marker_names_its_state_or_is_reported` (the markers, on clang 17's text for a Linux and an MSVC target), `x1405_ir_with_typed_pointers_is_refused_naming_the_compiler` (the reproducer, on clang 10's text), `x1405_a_firmware_with_no_automaton_is_refused_saying_what_was_extracted` (`verify/orchestrator.rs`, the seam to the assembler), `x1361_every_fragment_the_extraction_writes_parses_as_ctxdsl` (each fragment parses back), and `x1400_every_shipped_verify_project_gives_its_recorded_verdicts` for the two shipped projects on whatever clang the host has.
 
 ### `atom-binds-to-nothing`
 
