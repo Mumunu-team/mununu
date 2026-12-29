@@ -58,7 +58,7 @@ The extraction of a firmware that clang 15 or newer compiles is unchanged, and s
 - **Engine:** none decides here. The change is in the extraction layer (clang's LLVM IR at `-O0`, read line by line into register accesses and a per-function automaton); the verdicts of the two examples come from the μ-calculus evaluation on the explicit composed model, as before.
 - **Tests:** `x1405_ir_with_typed_pointers_is_refused_naming_the_compiler` (the reproducer, on the text clang 10.0.0 writes), `x1405_every_form_of_a_volatile_access_is_read_or_reported`, `x1405_a_firmware_with_no_automaton_is_refused_saying_what_was_extracted`, `x1361_every_fragment_the_extraction_writes_parses_as_ctxdsl`, `x1361_a_parse_error_names_the_token_and_its_place`, and `x1400_every_shipped_verify_project_gives_its_recorded_verdicts`.
 - **Measured:** on one Linux host, 2026-12-28, this change on `main` 8e375c1e: with clang 10.0.0 both projects are refused naming version 10.0.0; with clang 17.0.6 (in a container, same paths) both give the recorded verdicts; with no clang both are refused naming the setting. clang 15 as the first version that works is the LLVM release that made opaque pointers the default, not a version run here: the refusal itself is decided by the form of the IR, not by a version number.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 151 passed, 0 failed, 0 CRASHED — head a661dc5b (`make e2e` in `mununu-sva`, on `main` 8e375c1e).
 
 ## Not covered here
 
