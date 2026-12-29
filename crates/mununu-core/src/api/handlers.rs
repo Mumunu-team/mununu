@@ -2496,7 +2496,7 @@ fn attach_testbenches(
 ) -> ApiResult<()> {
     use crate::adapter::verilator::replay::{
         BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench, gtkwave_save,
-        has_path, run_replay,
+        has_path, held_resets, run_replay,
     };
     use crate::trace::ReplayResultView;
     let clock = match &request.tb_clock {
@@ -2516,11 +2516,9 @@ fn attach_testbenches(
                 details: None,
             })?,
     };
-    let reset = report.diagnostics.gated_resets.first().and_then(|g| {
-        let (name, inactive) = g.split_once('=')?;
-        let inactive: u64 = inactive.trim().parse().ok()?;
-        Some((name.trim().to_string(), u64::from(inactive == 0)))
-    });
+    // mununu#1341 — every reset the run held, through the one conversion (`rst_n=1` is the
+    // reset pinned INACTIVE: active is the other value).
+    let (resets, unread_resets) = held_resets(&report.diagnostics.gated_resets);
     let top = request
         .lift
         .top
@@ -2543,7 +2541,9 @@ fn attach_testbenches(
     let design = ReplayDesign {
         top: &top,
         clock: &clock,
-        reset: reset.as_ref().map(|(n, a)| (n.as_str(), *a)),
+        resets: &resets,
+        unread_resets: &unread_resets,
+        free_start: &report.diagnostics.free_start_registers,
         sources: &sources,
         both_edges: report.one_step_per_clock_period(),
     };
@@ -7689,6 +7689,77 @@ endmodule
             auto["diagnostics"]["memory_range"]["guarded"], 1,
             "the tally reaches the response: {:#}",
             auto["diagnostics"]
+        );
+    }
+
+    /// mununu#1341 and mununu#1347 end to end: `sv/verify-auto` with `emit_testbench` and
+    /// `replay`, the counterexample replayed on the RTL under Verilator. No test ran a replay
+    /// through a verb before this one.
+    ///
+    /// | the design | on the parent | now |
+    /// |---|---|---|
+    /// | two declared resets, each the reset of one counter | the bench drove `clr` only: `a` stayed in reset, MISMATCH (2) from cycle 1 | both driven: MATCH, and the design's assertion fires |
+    /// | no reset; `c` is never initialised and the trace starts it at a value of its own | `c = 0x0, trace says 0x3`: MISMATCH at cycle 0, no reason | the bench writes the start value: MATCH, and the log says one register was written |
+    #[test]
+    #[ignore = "requires yosys-slang + verilator (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1341_x1347_the_replay_starts_the_rtl_where_the_trace_starts() {
+        let replayed = |design: &str, resets: Value| -> Value {
+            let auto = body(sv_verify_auto_handler_impl(request(
+                &lift_of(design, false),
+                json!({ "resets": resets, "emit_testbench": true, "replay": true }),
+            )))
+            .unwrap_or_else(|refusal| panic!("{refusal}"));
+            let row = auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["outcome"] == "violated")
+                .unwrap_or_else(|| panic!("no violated row: {auto:#}"))
+                .clone();
+            let replay = row["trace"]["replay"].clone();
+            assert!(replay.is_object(), "the row carries a replay: {row:#}");
+            replay
+        };
+
+        let two_resets = "\
+module top(input logic clk, input logic rst_n, input logic clr, input logic go, output logic [1:0] a, output logic [1:0] b);
+  always_ff @(posedge clk or negedge rst_n) if (!rst_n) a <= 2'd0; else if (go) a <= a + 2'd1;
+  always_ff @(posedge clk or posedge clr) if (clr) b <= 2'd1; else if (go) b <= b + 2'd1;
+  a_b_below_three: assert property (@(posedge clk) b != 2'd3);
+endmodule
+";
+        let replay = replayed(two_resets, json!(["rst_n=low", "clr=high"]));
+        let bench = replay["testbench"]["tb_cpp"].as_str().expect("a bench");
+        assert!(
+            bench.contains("dut->rst_n = 0;") && bench.contains("dut->clr = 1;"),
+            "both resets are asserted:\n{bench}"
+        );
+        let result = &replay["result"];
+        assert_eq!(result["outcome"], "match", "{result:#}");
+        assert!(
+            result["checks"].as_u64().is_some_and(|n| n >= 2),
+            "{result:#}"
+        );
+
+        let no_reset = "\
+module top(input logic clk, input logic go, output logic [1:0] c);
+  always_ff @(posedge clk) if (go) c <= c + 2'd1;
+  a_c_below_three: assert property (@(posedge clk) c != 2'd3);
+endmodule
+";
+        let replay = replayed(no_reset, json!([]));
+        let bench = replay["testbench"]["tb_cpp"].as_str().expect("a bench");
+        assert!(
+            bench.contains("// starts at any value: the trace's"),
+            "the free register's start value is written:\n{bench}"
+        );
+        let result = &replay["result"];
+        assert_eq!(result["outcome"], "match", "{result:#}");
+        assert!(
+            result["log"].as_str().is_some_and(
+                |log| log.contains("start values written from the trace: 1 register(s)")
+            ),
+            "{result:#}"
         );
     }
 

@@ -334,6 +334,7 @@ mod tests {
                 state_register_count: 2,
                 blackboxed_modules: vec!["m".into()],
                 gated_resets: vec!["rst_n=1".into()],
+                free_start_registers: vec![],
                 auto_provided_stubs: vec![],
                 x_constants: None,
                 dead_free_cells: None,

@@ -954,6 +954,24 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 
 **Still `unclassified-bottom`:** a row a step searched on within its budget and returned nothing for, where the step keeps no reason of its own (a safety or `EF` row the portfolio's members decided nothing on is attributed; a formula that does not parse is not). That tag now means what its text says: the cause is not established.
 
+### `replay-start-state`
+
+**What varies:** how a register of the design gets the value the trace's first state gives it, when the counterexample is replayed on the RTL. The bench has to bring the simulator to the model's start state before it compares anything; a register it leaves at the simulator's own power-up value is a `MISMATCH` at cycle 0 that says nothing about the engine or the lift. The sources of a start value were enumerated from the model's own (`reset_init`: a held reset's cycle, a declaration initialiser, nothing) and from what the report carries of them (`diagnostics.gated_resets`, the `free-start-values` note).
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| a register one held reset gives its value | the reset is asserted for one cycle, then released; the start value is compared | 2026-10-24 |
+| a register a SECOND held reset gives its value (two declared resets) | every held reset is asserted and released (was: one only, the others never written — an active-low one left at 0 kept its registers in reset; `MISMATCH` with nothing said) | mununu#1341 |
+| a held reset whose entry is not `name=<number>` | not driven; listed in the bench's `skipped` | mununu#1341 |
+| a register with a declaration initialiser | the simulator runs the initialiser; compared | already correct |
+| a register nothing initialises (the model starts it at any value), no reset declared or one that does not reach it | the trace's start value is written into it, the design settled, then compared; the bench prints how many it wrote (was: compared against the simulator's power-up value) | mununu#1347 |
+| the same, wider than 64 bits or with a name the bench cannot spell | not written; listed in `skipped` with that reason | mununu#1347 |
+| a register behind an asynchronous reset the run did not declare (its name is on the reset mux, mununu#1346) | the trace has no value for it: open | mununu#1369 |
+| a register inside a generate loop | called "not an RTL signal", never compared: open | mununu#1207 |
+| a memory's words | open: not listed by the free-start pass as registers | — |
+
+**Enumerating test:** `x1341_the_bench_drives_every_reset_the_run_held` and `x1347_a_register_that_starts_free_is_written_from_the_trace` (`adapter/verilator/replay.rs`, the bench's text per case); `e2e_x1341_x1347_the_replay_starts_the_rtl_where_the_trace_starts` (`api/handlers.rs`: both designs through `sv/verify-auto` and Verilator, the first test to run a replay through a verb).
+
 ### `atom-binds-to-nothing`
 
 **What varies:** two things. The shape of an atom of a formula that names something the model does not carry — a bare name (`busy`), or a comparison over a variable (`a == 1`) — and whether any state of the model carries per-state values (an unrolled CTXDSL model and an explicit lift with named registers do; a model of states and predicates alone, and an explicit lift none of whose cells has a name, do not). The readers are every evaluation of a formula on a realized context: `context eval`, `verify project`, the API routes over them. An atom read as false is not conservative: its negation is true at every state, and a `nu X. !(atom) && [] X` holds.
