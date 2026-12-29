@@ -24,6 +24,7 @@
 //! test `x1189_every_reader_reports_every_lift_decision` enumerates decision × reader.
 
 use crate::adapter::btor2::dead_free_cells::{self, DeadFreeCells};
+use crate::adapter::btor2::memory_range::{self, MemoryRangeGuards};
 use crate::adapter::slang::verify_auto::{
     AutoVerifyReport, CLOCK_ROOT_NOTE_KINDS, NoteLevel, VerificationNote, clock_notes_of_report,
     lift_clock_notes,
@@ -32,6 +33,8 @@ use crate::adapter::yosys::{SvLiftResult, YosysOptions};
 
 /// The note kind of a lift whose yosys script ran twice.
 pub(crate) const LIFT_RETRY: &str = "lift-retry";
+/// The note kind of the sources the lift read another text for (mununu#1214).
+pub(crate) const LIFT_OVERRIDE: &str = "lift-override";
 /// The note kind of a parameter set before elaboration.
 pub(crate) const PARAMETER_OVERRIDE: &str = "parameter-override";
 /// The note kind of a net the request cut to a free value.
@@ -43,6 +46,19 @@ pub(crate) const BLACKBOX_CUT: &str = "blackbox-cut";
 
 /// The note kind of the clock domains a lift merged onto the model's one clock (mununu#1181).
 pub(crate) const CLOCK_DOMAINS_MERGED: &str = "clock-domains-merged";
+
+/// The note kind that carries, for a program, what the `clock-domains-merged` caveat says in
+/// prose: which verdict of the lockstep model is a statement about the design (mununu#1262).
+/// Its one item is a value of [`MERGED_CLOCK_TRANSFERS`].
+pub(crate) const MERGED_CLOCK_TRANSFER: &str = "merged-clock-transfer";
+
+/// Every value the item of a [`MERGED_CLOCK_TRANSFER`] note takes, strongest claim first. A
+/// HOLDS transfers under none of them.
+pub(crate) const MERGED_CLOCK_TRANSFERS: [&str; 3] = [
+    "violated-if-clocks-coincide",
+    "violated-if-derived-clocks-pass",
+    "neither",
+];
 
 /// The sentence a cut note says only when the lift has no clock note: with the design's own
 /// clocks, a free net leaves the model an over-approximation. A constant, so a test asks whether
@@ -61,10 +77,12 @@ pub(crate) const FREE_START_NAMES_LISTED: usize = 32;
 
 /// The kinds of the lift's decisions, in the order a report lists them.
 #[cfg(test)]
-pub(crate) const LIFT_DECISION_KINDS: [&str; 7] = [
+pub(crate) const LIFT_DECISION_KINDS: [&str; 9] = [
     LIFT_RETRY,
     X_READ_AS_FREE,
     dead_free_cells::X_NOT_OBSERVABLE,
+    memory_range::MEMORY_PAST_THE_END,
+    LIFT_OVERRIDE,
     PARAMETER_OVERRIDE,
     CONTROL_SLICE,
     FLOP_STUB,
@@ -121,6 +139,15 @@ impl LiftReader {
         LiftReader::StateCells,
     ];
 
+    /// mununu#1342 — whether the verb of this reader takes a reset declaration (`--reset`, API
+    /// `resets`): the free-start note names it as the remedy only there.
+    pub(crate) fn declares_resets(self) -> bool {
+        matches!(
+            self,
+            LiftReader::FsmEncoding | LiftReader::FsmLiveness | LiftReader::Recoverability
+        )
+    }
+
     /// What this reader's result means when some registers start at any value
     /// ([`free_start_note`]). Unlike a free net, this is the design as written, so every result
     /// is one about the design; the sentence says how a start value can show in it. Exhaustive
@@ -144,7 +171,9 @@ impl LiftReader {
                 "An illegal encoding reported for one of these registers may be its own start \
                  value: nothing in the design keeps it from powering up there. In the liveness \
                  inventory, an encoding is reached when some start value reaches it, and the \
-                 return to the reset value is asked from every one of them."
+                 return to the reset value is asked only of a register with a start value (a \
+                 declared reset's or an initializer's): these registers have none, so it is \
+                 `skipped` for them."
             }
             LiftReader::Lint
             | LiftReader::MutationTargets
@@ -367,9 +396,13 @@ pub(crate) struct LiftDecisions<'a> {
     pub clock_notes: Vec<VerificationNote>,
     /// Modules instantiated with no body: their outputs are free.
     pub cut_modules: &'a [String],
-    /// Nets the request asked the lift to cut to a free value (`--cutpoint`, `lift.cutpoints`).
-    /// The lift does not say which names matched a net, so the notes speak of the request.
+    /// Nets the lift cut to a free value (`--cutpoint`, `lift.cutpoints`). Every one is a net
+    /// of the design and was cut: the lift refuses a name that is none (mununu#1217).
     pub cut_points: &'a [String],
+    /// mununu#1214 — the sources the lift read another text for (`--lift-override`,
+    /// `lift.lift_overrides`), by name. Every one replaced a source: a name that matches none
+    /// is a lift error.
+    pub replaced_sources: &'a [String],
     /// Parameters the request set before elaboration, `(NAME | MODULE.NAME, VALUE)`.
     pub params: &'a [(String, String)],
     /// Why the yosys script ran a second time, when it did.
@@ -380,9 +413,11 @@ pub(crate) struct LiftDecisions<'a> {
     /// The `x` constants of the design, read as free at every step.
     pub x: Option<XConstants>,
     /// mununu#1315 — what the unobservable-cell pass did to the lift's free cells. Every lift
-    /// runs it (`yosys::unobservable_cells_removed`, mununu#1328), so every reader's [`Self::x`]
+    /// runs it (`yosys::lift_model_passes`, mununu#1328), so every reader's [`Self::x`]
     /// counts the cells that stayed and this says why there are fewer than the design writes.
     pub dead_free_cells: Option<&'a DeadFreeCells>,
+    /// mununu#1338 — what the memory range pass did to the lift's unpacked arrays.
+    pub memory_range: Option<&'a MemoryRangeGuards>,
 }
 
 impl<'a> LiftDecisions<'a> {
@@ -393,6 +428,7 @@ impl<'a> LiftDecisions<'a> {
             clock_notes: lift_clock_notes(&lifted.clock_domains),
             cut_modules: &lifted.blackboxed_modules,
             cut_points: &yopts.cutpoint_signals,
+            replaced_sources: &yopts.replaced_sources,
             params: &yopts.params,
             retry: lifted.backend_retry.as_deref(),
             // This lift supplies no stub: a primitive with no definition is a lift error here.
@@ -401,6 +437,7 @@ impl<'a> LiftDecisions<'a> {
             // the tally says what was removed (mununu#1328).
             x: x_constants(&lifted.btor2),
             dead_free_cells: lifted.dead_free_cells.as_ref(),
+            memory_range: lifted.memory_range.as_ref(),
         }
     }
 
@@ -411,11 +448,15 @@ impl<'a> LiftDecisions<'a> {
             clock_notes: clock_notes_of_report(report),
             cut_modules: &report.diagnostics.blackboxed_modules,
             cut_points: &yopts.cutpoint_signals,
+            // The report's own: `sv verify-auto` applies the overrides inside its lift, so the
+            // options a caller holds are the ones from before them.
+            replaced_sources: &report.diagnostics.replaced_sources,
             params: &yopts.params,
             retry: report.diagnostics.lift_retry.as_deref(),
             stubs: &report.diagnostics.auto_provided_stubs,
             x: report.diagnostics.x_constants.clone(),
             dead_free_cells: report.diagnostics.dead_free_cells.as_ref(),
+            memory_range: report.diagnostics.memory_range.as_ref(),
         }
     }
 }
@@ -607,7 +648,7 @@ pub(crate) fn free_start_note(
         more => format!("{shown} and {more} more"),
     };
     let reset = if resets.is_empty() {
-        "no reset was held inactive".to_string()
+        "no reset was declared, so none was held inactive".to_string()
     } else {
         format!(
             "the reset held inactive ({}) does not give them a value",
@@ -622,10 +663,17 @@ pub(crate) fn free_start_note(
             free.len()
         ),
         detail: format!(
-            "Every value of these registers is a start state of the model: {listed}. {} To fix \
-             a register's start value, reset it in the RTL or give it a declaration initializer \
-             (`logic q = 1'b0;`).",
-            reader.on_a_free_start_value()
+            "Every value of these registers is a start state of the model: {listed}. {} {}",
+            reader.on_a_free_start_value(),
+            if reader.declares_resets() {
+                "To start them from the design's reset, declare it: `--reset SIGNAL=low|high` \
+                 (API `resets`), the level at which the reset is active; nothing is inferred. A \
+                 register no reset reaches keeps any start value: reset it in the RTL or give it \
+                 a declaration initializer (`logic q = 1'b0;`)."
+            } else {
+                "To fix a register's start value, reset it in the RTL or give it a declaration \
+                 initializer (`logic q = 1'b0;`)."
+            }
         ),
         items: free.iter().take(FREE_START_NAMES_LISTED).cloned().collect(),
         property: None,
@@ -673,6 +721,33 @@ pub(crate) fn parameter_override_note(params: &[(String, String)]) -> Verificati
                  design; re-run to cover other values."
             .into(),
         items: params.iter().map(|(lhs, v)| format!("{lhs}={v}")).collect(),
+        property: None,
+    }
+}
+
+/// mununu#1214 — the `lift-override` note (ScopeCaveat): the lift read another text for these
+/// sources, so the model is of the design with those texts in place. One wording for every
+/// verb, `sv verify-auto` included. Nothing holds a replacement to the use it is meant for (a
+/// synthesis shim for an assertion-macro file), so the note makes no claim that the design is
+/// the same.
+pub(crate) fn lift_override_note(replaced: &[String]) -> VerificationNote {
+    VerificationNote {
+        kind: LIFT_OVERRIDE.into(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "{} source(s) replaced for the lift — every result here is for the design with \
+             the replacement texts in place.",
+            replaced.len()
+        ),
+        detail: "The request gave another text for each listed source, and the lift read that \
+                 text and not the source's own, so the model is of the design as the \
+                 replacements describe it. Properties written in the sources (embedded \
+                 assertions) are still read from the sources' own text. A replacement that \
+                 changes only what the lift cannot read (an assertion-macro file) leaves the \
+                 design the same; one that changes RTL does not, and this report cannot tell \
+                 the two apart."
+            .into(),
+        items: replaced.to_vec(),
         property: None,
     }
 }
@@ -779,6 +854,12 @@ pub(crate) fn lift_decision_notes(
     // mununu#1315 — why the count above is smaller than the `x`s the design writes, and what
     // to set when a cell stayed undecided. The pass's fact, so one wording for every reader.
     notes.extend(decisions.dead_free_cells.and_then(dead_free_cells::note));
+    // mununu#1338 — the unpacked arrays whose accesses past the end are a free read or a
+    // dropped write in the model. The pass's fact, so one wording for every reader.
+    notes.extend(decisions.memory_range.and_then(memory_range::note));
+    if !decisions.replaced_sources.is_empty() {
+        notes.push(lift_override_note(decisions.replaced_sources));
+    }
     if !decisions.params.is_empty() {
         notes.push(parameter_override_note(decisions.params));
     }
@@ -791,20 +872,20 @@ pub(crate) fn lift_decision_notes(
             level: NoteLevel::SoundnessCaveat,
             summary: if clocked {
                 format!(
-                    "{} cut point(s) requested — a net cut there is a free value in the model, \
-                     and the clocks of the model are not the design's (the clock notes): not an \
-                     over-approximation of the design.",
+                    "{} net(s) cut to a free value in the model, and the clocks of the model \
+                     are not the design's (the clock notes): not an over-approximation of the \
+                     design.",
                     decisions.cut_points.len()
                 )
             } else {
                 format!(
-                    "{} cut point(s) requested — a net cut there is a free value in the model, \
-                     an over-approximation of the design.",
+                    "{} net(s) cut to a free value in the model, an over-approximation of the \
+                     design.",
                     decisions.cut_points.len()
                 )
             },
             detail: format!(
-                "The lift was asked to cut the listed nets. A net it cut takes any value on \
+                "The lift cut the listed nets, as the request asked. Each takes any value on \
                  every step of the model, and the logic that drove it is left out. {cut_points}"
             ),
             items: decisions.cut_points.to_vec(),
@@ -887,6 +968,21 @@ pub(crate) fn cdc_lint_lift_lines(decisions: &LiftDecisions<'_>) -> Vec<String> 
             line.summary
         ));
     }
+    if let Some(line) = decisions.memory_range.and_then(memory_range::note) {
+        // mununu#1338 — the same: the lint reads the netlist, the pass rewrites the model.
+        lines.push(format!(
+            "{} The netlist the lint walks is unchanged: the pass rewrites the model of the \
+             gray-step check alone.",
+            line.summary
+        ));
+    }
+    if !decisions.replaced_sources.is_empty() {
+        lines.push(format!(
+            "sources replaced for the lift ({}): the netlist the lint walks, and the crossings \
+             listed, are those of the design with the replacement texts in place",
+            decisions.replaced_sources.join(", ")
+        ));
+    }
     if !decisions.params.is_empty() {
         let params: Vec<String> = decisions
             .params
@@ -901,8 +997,8 @@ pub(crate) fn cdc_lint_lift_lines(decisions: &LiftDecisions<'_>) -> Vec<String> 
     }
     if !decisions.cut_points.is_empty() {
         lines.push(format!(
-            "cut points requested ({}): a net the lift cut is unclocked, so crossings through \
-             it are not seen",
+            "nets cut to a free value ({}): a cut net is unclocked, so crossings through it \
+             are not seen",
             decisions.cut_points.join(", ")
         ));
     }
@@ -930,16 +1026,20 @@ mod tests {
         Retry,
         XConstant,
         UnobservableCell,
+        MemoryPastTheEnd,
+        SourceReplaced,
         Parameter,
         CutPoint,
         FlopStub,
         CutModule,
     }
 
-    const DECISIONS: [Decision; 7] = [
+    const DECISIONS: [Decision; 9] = [
         Decision::Retry,
         Decision::XConstant,
         Decision::UnobservableCell,
+        Decision::MemoryPastTheEnd,
+        Decision::SourceReplaced,
         Decision::Parameter,
         Decision::CutPoint,
         Decision::FlopStub,
@@ -952,6 +1052,8 @@ mod tests {
                 Decision::Retry => LIFT_RETRY,
                 Decision::XConstant => X_READ_AS_FREE,
                 Decision::UnobservableCell => dead_free_cells::X_NOT_OBSERVABLE,
+                Decision::MemoryPastTheEnd => memory_range::MEMORY_PAST_THE_END,
+                Decision::SourceReplaced => LIFT_OVERRIDE,
                 Decision::Parameter => PARAMETER_OVERRIDE,
                 Decision::CutPoint => CONTROL_SLICE,
                 Decision::FlopStub => FLOP_STUB,
@@ -963,11 +1065,15 @@ mod tests {
         /// narrows the scope; the retry and the stub change nothing the design reads.
         fn level(self) -> NoteLevel {
             match self {
-                Decision::Retry | Decision::FlopStub | Decision::UnobservableCell => {
-                    NoteLevel::Info
-                }
+                Decision::Retry
+                | Decision::FlopStub
+                | Decision::UnobservableCell
+                | Decision::MemoryPastTheEnd => NoteLevel::Info,
                 // The source leaves the value open: every verdict is one about the source.
-                Decision::Parameter | Decision::XConstant => NoteLevel::ScopeCaveat,
+                // mununu#1214 — so is a replaced source: the model is of the design it gives.
+                Decision::Parameter | Decision::XConstant | Decision::SourceReplaced => {
+                    NoteLevel::ScopeCaveat
+                }
                 // mununu#1219 — both cuts leave nets free: one level for both.
                 Decision::CutPoint | Decision::CutModule => NoteLevel::SoundnessCaveat,
             }
@@ -976,8 +1082,10 @@ mod tests {
         /// The operands the note lists (the retry has none: its reason is the summary).
         fn items(self) -> Vec<String> {
             match self {
+                Decision::MemoryPastTheEnd => names(&["mem"]),
                 Decision::Retry | Decision::UnobservableCell => Vec::new(),
                 Decision::XConstant => names(&["u_fsm.state_d"]),
+                Decision::SourceReplaced => names(&["prim_assert.sv"]),
                 Decision::Parameter => names(&["top.DEPTH=4"]),
                 Decision::CutPoint => names(&["u_dp.sum"]),
                 Decision::FlopStub => names(&["prim_flop"]),
@@ -994,11 +1102,13 @@ mod tests {
     struct Fixture {
         modules: Vec<String>,
         points: Vec<String>,
+        replaced: Vec<String>,
         params: Vec<(String, String)>,
         retry: Option<String>,
         stubs: Vec<String>,
         x: Option<XConstants>,
         dead: Option<DeadFreeCells>,
+        memory: Option<MemoryRangeGuards>,
     }
 
     impl Fixture {
@@ -1006,11 +1116,13 @@ mod tests {
             Fixture {
                 modules: Vec::new(),
                 points: Vec::new(),
+                replaced: Vec::new(),
                 params: Vec::new(),
                 retry: None,
                 stubs: Vec::new(),
                 x: None,
                 dead: None,
+                memory: None,
             }
         }
 
@@ -1034,6 +1146,18 @@ mod tests {
                         ..Default::default()
                     })
                 }
+                Decision::MemoryPastTheEnd => {
+                    f.memory = Some(MemoryRangeGuards {
+                        memories: 1,
+                        guarded: 1,
+                        guarded_names: vec!["mem".into()],
+                        reads: 2,
+                        writes: 1,
+                        free_bits: 16,
+                        ..Default::default()
+                    })
+                }
+                Decision::SourceReplaced => f.replaced = names(&["prim_assert.sv"]),
                 Decision::Parameter => f.params = vec![("top.DEPTH".into(), "4".into())],
                 Decision::CutPoint => f.points = names(&["u_dp.sum"]),
                 Decision::FlopStub => f.stubs = names(&["prim_flop"]),
@@ -1048,11 +1172,13 @@ mod tests {
                 let one = Fixture::only(d);
                 f.modules.extend(one.modules);
                 f.points.extend(one.points);
+                f.replaced.extend(one.replaced);
                 f.params.extend(one.params);
                 f.stubs.extend(one.stubs);
                 f.retry = f.retry.or(one.retry);
                 f.x = f.x.or(one.x);
                 f.dead = f.dead.or(one.dead);
+                f.memory = f.memory.or(one.memory);
             }
             f
         }
@@ -1062,11 +1188,13 @@ mod tests {
                 clock_notes,
                 cut_modules: &self.modules,
                 cut_points: &self.points,
+                replaced_sources: &self.replaced,
                 params: &self.params,
                 retry: self.retry.as_deref(),
                 stubs: &self.stubs,
                 x: self.x.clone(),
                 dead_free_cells: self.dead.as_ref(),
+                memory_range: self.memory.as_ref(),
             }
         }
     }
@@ -1139,6 +1267,7 @@ mod tests {
             );
         }
         for decision in [
+            Decision::SourceReplaced,
             Decision::Parameter,
             Decision::Retry,
             Decision::FlopStub,
@@ -1343,6 +1472,7 @@ mod tests {
         report.diagnostics.blackboxed_modules = names(&["vendor_pll"]);
         report.diagnostics.auto_provided_stubs = names(&["prim_flop"]);
         report.diagnostics.lift_retry = Some("the backend reported a loop".into());
+        report.diagnostics.replaced_sources = names(&["prim_assert.sv"]);
         report.diagnostics.x_constants = Some(XConstants {
             count: 1,
             bits: 4,
@@ -1354,6 +1484,17 @@ mod tests {
             removed_bits: 12,
             kept: 1,
             ..Default::default()
+        });
+        report.diagnostics.memory_range = Some(MemoryRangeGuards {
+            memories: 1,
+            guarded: 1,
+            guarded_names: vec!["mem".into()],
+            exact: 0,
+            reads: 2,
+            writes: 1,
+            free_bits: 16,
+            unmatched: Vec::new(),
+            unread: Vec::new(),
         });
         let yopts = YosysOptions {
             cutpoint_signals: names(&["u_dp.sum"]),
@@ -1411,6 +1552,10 @@ mod tests {
         fn expected(root: &ClockRoot) -> Shape {
             match root {
                 ClockRoot::Input => Shape::IndependentInputs,
+                // mununu#1256 — the one domain of a lift with one step per clock period:
+                // never in a merged list (the opt-in lifts the two edges in lockstep
+                // instead), so it has no row below.
+                ClockRoot::InputBothEdges { .. } => Shape::IndependentInputs,
                 ClockRoot::Derived(_) => Shape::Derived,
                 ClockRoot::Undriven
                 | ClockRoot::Constant { .. }
@@ -1427,6 +1572,7 @@ mod tests {
             root,
             through: Vec::new(),
             passes: Vec::new(),
+            names: Vec::new(),
         };
         let describe = |domains: &[ClockDomain]| -> Vec<String> {
             domains
@@ -1486,6 +1632,125 @@ mod tests {
         assert_eq!(Shape::of(&two), Shape::IndependentInputs, "{two:?}");
     }
 
+    /// mununu#1262 — the class of a merge is an item a program reads, on every verb: the clock
+    /// notes of a lift (the one list every verb reports) carry `merged-clock-transfer` right
+    /// after the caveat, its one item is a value of [`MERGED_CLOCK_TRANSFERS`], the value says
+    /// what the caveat's prose says for the same domains, every value is reached, and a lift
+    /// that merged nothing has neither note. What varies is the root of the merged clock.
+    #[test]
+    fn x1262_the_transfer_class_of_a_merge_is_an_item_a_program_reads() {
+        use crate::adapter::slang::verify_auto_text::lift_clock_notes;
+        use crate::adapter::yosys::{ClockDomain, ClockRoot};
+        let domain = |net: &str, posedge: bool, root: ClockRoot| ClockDomain {
+            net: net.to_string(),
+            posedge,
+            cells: 2,
+            root,
+            through: Vec::new(),
+            passes: Vec::new(),
+            names: Vec::new(),
+        };
+        let roots = [
+            ClockRoot::Input,
+            ClockRoot::Derived("$and".into()),
+            ClockRoot::Undriven,
+            ClockRoot::Constant {
+                value: "0".into(),
+                register: "q".into(),
+            },
+            ClockRoot::BlackBox("pll".into()),
+            ClockRoot::BlackBoxPort(names(&["pad"])),
+            ClockRoot::MultiDriven(names(&["$and", "osc"])),
+            ClockRoot::Cut,
+        ];
+        let mut seen: Vec<String> = Vec::new();
+        let mut check = |label: &str, domains: &[ClockDomain]| {
+            let notes = lift_clock_notes(domains);
+            let at = notes
+                .iter()
+                .position(|n| n.kind == CLOCK_DOMAINS_MERGED)
+                .unwrap_or_else(|| panic!("{label}: no caveat in {notes:#?}"));
+            let caveat = &notes[at];
+            let class = notes
+                .get(at + 1)
+                .filter(|n| n.kind == MERGED_CLOCK_TRANSFER)
+                .unwrap_or_else(|| panic!("{label}: the class does not follow the caveat"));
+            assert_eq!(
+                notes
+                    .iter()
+                    .filter(|n| n.kind == MERGED_CLOCK_TRANSFER)
+                    .count(),
+                1,
+                "{label}"
+            );
+            assert_eq!(class.level, NoteLevel::Info, "{label}");
+            assert!(!is_clock_note(&class.kind), "{label}");
+            let [value] = class.items.as_slice() else {
+                panic!("{label}: one item, got {:?}", class.items)
+            };
+            assert!(MERGED_CLOCK_TRANSFERS.contains(&value.as_str()), "{label}");
+            assert!(class.summary.contains(&format!("`{value}`")), "{label}");
+            // The value and the caveat's prose are one statement.
+            assert_eq!(
+                value == "neither",
+                caveat
+                    .summary
+                    .to_lowercase()
+                    .contains("neither verdict transfers"),
+                "{label}: {value} beside {}",
+                caveat.summary
+            );
+            assert_eq!(
+                value == "violated-if-clocks-coincide",
+                caveat
+                    .detail
+                    .contains("A VIOLATED is a run of the design in which"),
+                "{label}: {value} beside {}",
+                caveat.detail
+            );
+            // The detail explains every value a reader can meet.
+            for v in MERGED_CLOCK_TRANSFERS {
+                assert!(class.detail.contains(&format!("`{v}`")), "{label}: {v}");
+            }
+            if !seen.contains(value) {
+                seen.push(value.clone());
+            }
+        };
+        for root in roots {
+            check(
+                &format!("{root:?}"),
+                &[
+                    domain("clk_a", true, ClockRoot::Input),
+                    domain("clk_b", true, root.clone()),
+                ],
+            );
+        }
+        check(
+            "both edges of one clock",
+            &[
+                domain("clk", true, ClockRoot::Input),
+                domain("clk", false, ClockRoot::Input),
+            ],
+        );
+        seen.sort();
+        let mut all: Vec<String> = MERGED_CLOCK_TRANSFERS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        all.sort();
+        assert_eq!(
+            seen, all,
+            "a value no shape reaches, or a shape with no value"
+        );
+        // Nothing merged: neither note.
+        let one = lift_clock_notes(&[domain("clk", true, ClockRoot::Input)]);
+        assert!(
+            !one.iter()
+                .any(|n| n.kind == CLOCK_DOMAINS_MERGED || n.kind == MERGED_CLOCK_TRANSFER),
+            "{one:#?}"
+        );
+    }
+
     /// mununu#1285 — every reader has a sentence for a register that starts at any value, the
     /// note lists at most [`FREE_START_NAMES_LISTED`] names and counts the rest, and a model
     /// with no such register has no note.
@@ -1511,9 +1776,14 @@ mod tests {
                 "{reader:?}: {}",
                 note.detail
             );
+            // mununu#1342 — a verb that takes a reset declaration names it; any other names
+            // only the RTL change, never a flag it does not have.
             assert!(
-                note.detail.contains("declaration initializer") && !note.detail.contains("--"),
-                "{reader:?}: the remedy is an RTL change, no flag: {}",
+                note.detail.contains("declaration initializer")
+                    && note.detail.contains("`--reset SIGNAL=low|high`")
+                        == reader.declares_resets()
+                    && (reader.declares_resets() || !note.detail.contains("--")),
+                "{reader:?}: the remedy is one the verb's surface has: {}",
                 note.detail
             );
             assert!(

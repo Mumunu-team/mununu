@@ -166,21 +166,19 @@ pub(super) fn coverage_summary_note(report: &AutoVerifyReport) -> VerificationNo
         // mununu#1202, mununu#1332 — under a soundness caveat the sentence is about the lifted
         // model; `defer_transfer_claims_to_the_caveats` appends the pointer wherever this note
         // is (re)built, so it is not written here.
-        detail: "A definite verdict transfers to the RTL (see abstraction-posture); ⊥ means the \
-                 abstraction is too coarse to decide — an honest 'don't know', not a violation."
-            .into(),
+        // mununu#1235 — with no model there is no verdict and no posture to point at.
+        detail: if report.diagnostics.not_lifted.is_some() {
+            "No property was checked and no model was built (see design-not-lifted)."
+        } else {
+            "A definite verdict transfers to the RTL (see abstraction-posture); ⊥ means the \
+             abstraction is too coarse to decide — an honest 'don't know', not a violation."
+        }
+        .into(),
         items: Vec::new(),
         property: None,
     }
 }
 
-/// mununu#710 — attach a concrete counterexample to every VIOLATED safety property that has none — whichever
-/// engine decided it. Native BMC re-derives the shallowest reset → violation path on a one-path
-/// monitor of the formula ([`crate::adapter::reach_rescue::safety_witness`]); a path it finds is a
-/// genuine counterexample, so the trace also cross-checks the verdict. None within the bound (a
-/// deep violation, or one only the branching reading has) leaves the field empty — the verdict is
-/// unchanged either way. Runs after every verdict-changing pass but the consistency flags, so it
-/// only spends BMC on verdicts the report ships.
 /// mununu#803 — a VIOLATED row that ships no path says why: the stage of the path finder that
 /// declined and its reason. The verdict stands; the path is the explanation, not the evidence.
 pub(super) fn witness_miss_note(
@@ -188,14 +186,25 @@ pub(super) fn witness_miss_note(
     decided_by: Option<&str>,
     miss: &crate::adapter::reach_rescue::WitnessMiss,
 ) -> VerificationNote {
+    // mununu#1259 — on this verb the depth of the search is a constant of mununu's, so a miss
+    // at the bound says no setting moves it (the search's own text named a flag of another
+    // verb).
+    let at_bound = if miss.stage == "bound" {
+        format!(
+            "; {}",
+            crate::adapter::btor2::witness::bound_miss_close(None)
+        )
+    } else {
+        String::new()
+    };
     VerificationNote {
         kind: "witness-unavailable".to_string(),
         level: NoteLevel::Info,
-        summary: format!("{name}: no counterexample path shipped — {miss}"),
+        summary: format!("{name}: no counterexample path shipped — {miss}{at_bound}"),
         detail: format!(
-            "the verdict stands (decided by {}); the path finders declined at stage `{}`: {}. A \
-             VIOLATED without a path is still a VIOLATED; the path is the explanation, not the \
-             evidence.",
+            "the verdict stands (decided by {}); the path finders declined at stage `{}`: \
+             {}{at_bound}. A VIOLATED without a path is still a VIOLATED; the path is the \
+             explanation, not the evidence.",
             decided_by.unwrap_or("unknown"),
             miss.stage,
             miss.reason
@@ -203,6 +212,98 @@ pub(super) fn witness_miss_note(
         items: vec![miss.stage.to_string()],
         property: Some(name.to_string()),
     }
+}
+
+/// mununu#1257 — a VIOLATED row whose path is a counterexample but not established the first
+/// one: the member `by` found it at `depth` cycles, and the search for the shallowest one did
+/// not finish (`why`: its stop, and the setting of the limit when there is one). The verdict
+/// and the path stand; a reader that takes the path cycle by cycle knows a shorter one may
+/// exist. This was a log line.
+pub(super) fn witness_not_shortest_note(
+    name: &str,
+    by: &str,
+    depth: usize,
+    why: &str,
+) -> VerificationNote {
+    VerificationNote {
+        kind: "witness-not-shortest".to_string(),
+        level: NoteLevel::Info,
+        summary: format!(
+            "{name}: the counterexample path ({by}, {depth} cycles) is not established the \
+             shortest — {why}"
+        ),
+        detail: format!(
+            "the verdict stands, and so does the path: it is `{by}`'s own counterexample, {depth} \
+             cycles long, confirmed on the concrete simulator before it shipped. `{by}` does not \
+             establish that no shorter path reaches the violation, and the search for the first \
+             one (native BMC, one query per depth up to {depth}) did not finish: {why}. A shorter \
+             path may exist."
+        ),
+        items: vec![by.to_string()],
+        property: Some(name.to_string()),
+    }
+}
+
+/// mununu#1339 — the note of a request that carried the older reset-gating switch
+/// (`--no-gate-reset`, API `gate_reset`). The switch chose between holding the resets the tool
+/// inferred and leaving them free; nothing is inferred any more, so it changes nothing, and a
+/// caller that relied on its old default is told that no reset was held on its account.
+pub(crate) fn gate_reset_ignored_note() -> VerificationNote {
+    VerificationNote {
+        kind: super::verify_auto::GATE_RESET_IGNORED.into(),
+        level: NoteLevel::Info,
+        summary: "`--no-gate-reset` / API `gate_reset` has no effect: a run holds only the \
+                  resets it declares"
+            .into(),
+        detail: "The switch used to choose between holding the resets the tool found in the \
+                 design and leaving them free. The tool no longer looks for resets: declare \
+                 each one with `--reset SIGNAL=low|high` (API `resets`), the level being the \
+                 one at which the reset is active, and the run starts from the state it \
+                 leaves and holds it inactive. With no declaration every input is free. Drop \
+                 the switch from the command or the request."
+            .into(),
+        items: Vec::new(),
+        property: None,
+    }
+}
+
+/// mununu#1281 / mununu#1339 — the note for a `disable iff` that is true at every cycle of
+/// the run.
+///
+/// `conditions` are the `disable iff` conditions that fold to true once the pinned resets
+/// have their values (`disables_true_under`): a wrong polarity, `disable iff (rst_ni)` on an
+/// active-low reset, alone or in a compound (`rst_ni || flush_i`). The property is never
+/// checked: an assert under it HOLDS with nothing examined and a cover under it is
+/// unreachable. SOUNDNESS: such a HOLDS is no statement about the design, so the note is a
+/// soundness caveat and the notes that say a verdict transfers to the RTL defer to it
+/// (`defer_transfer_claims_to_the_caveats`). Cases: single and compound wrong polarity on
+/// either reset polarity (noted); right polarity, a signal that is not pinned, no pin at all
+/// (no note) — `x1339_a_disable_true_under_the_pinned_reset_is_noted`. Pure: the seam
+/// `sv verify-auto` consumes.
+pub(crate) fn disable_never_enabled_note(conditions: &[String]) -> Option<VerificationNote> {
+    if conditions.is_empty() {
+        return None;
+    }
+    Some(VerificationNote {
+        kind: super::verify_auto::DISABLE_IFF_NEVER_ENABLED.into(),
+        level: NoteLevel::SoundnessCaveat,
+        summary: format!(
+            "{} `disable iff` condition(s) are true at every cycle of this run: the properties \
+             under them are never checked",
+            conditions.len()
+        ),
+        detail: "The run holds each declared reset at its inactive value and each pinned input \
+                 at its pin, and with those values the listed conditions are true. Every \
+                 property under one of them is disabled for the whole run: an assert HOLDS \
+                 with nothing examined and a cover is unreachable. If a condition's polarity \
+                 is a mistake, invert it in the `disable iff` (or in the `default disable \
+                 iff`) and run again. To check the property while the signal is active, as \
+                 written, do not hold it: drop its `--reset` (API `resets`) or its `--pin` \
+                 (API `pins`), and it is a free input."
+            .into(),
+        items: conditions.to_vec(),
+        property: None,
+    })
 }
 
 /// mununu#1148 — one note per clock domain whose root the model ticks every step without a
@@ -238,6 +339,17 @@ pub(crate) fn clock_root_notes(
             // another kind's remedy. `(kind, what the clock is, why, items[1], remedy)`.
             let (kind, what, why, cell, remedy) = match &d.root {
                 ClockRoot::Input | ClockRoot::Derived(_) => return None,
+                ClockRoot::InputBothEdges {
+                    falling_cells,
+                    fall_inputs,
+                } => {
+                    return Some(both_edges_note(
+                        &d.net,
+                        d.cells,
+                        *falling_cells,
+                        fall_inputs,
+                    ));
+                }
                 ClockRoot::BlackBox(t) => (
                     "clock-rooted-at-black-box",
                     format!(
@@ -318,6 +430,65 @@ pub(crate) fn clock_root_notes(
             })
         })
         .collect()
+}
+
+/// The `kind` of [`both_edges_note`].
+pub(crate) const CLOCK_BOTH_EDGES: &str = "clock-both-edges";
+
+/// mununu#1256 — the note of a lift with one step per clock period: what a step is, where the
+/// model is sampled, and the second copy of the inputs the falling-edge cells read. `items`:
+/// the clock, the cells on the rising edge, the cells on the falling edge, then each
+/// `name$fall` input. Not a caveat: nothing is abstracted
+/// ([`crate::adapter::btor2::both_edges`]); a property sampled on the falling edge is withheld
+/// on its own row.
+pub(crate) fn both_edges_note(
+    clock: &str,
+    rising_cells: usize,
+    falling_cells: usize,
+    fall_inputs: &[String],
+) -> VerificationNote {
+    use crate::adapter::btor2::both_edges::FALL_SUFFIX;
+    let copies: Vec<String> = fall_inputs
+        .iter()
+        .map(|i| format!("{i}{FALL_SUFFIX}"))
+        .collect();
+    VerificationNote {
+        kind: CLOCK_BOTH_EDGES.into(),
+        level: NoteLevel::Info,
+        summary: format!(
+            "the design clocks {rising_cells} storage cell(s) on the rising edge of `{clock}` \
+             and {falling_cells} on its falling edge; one model step is one period of the clock"
+        ),
+        detail: format!(
+            "Each step is the rising edge followed by the falling edge, and the model is read \
+             at the instant before each rising edge, where a property clocked on the rising \
+             edge samples; `{clock}` starts low and rises first. A cycle of a trace or of a \
+             bound is one period.{} A property clocked on the falling edge is not sampled at \
+             those instants and its row says so.",
+            if copies.is_empty() {
+                " No input is read by a falling-edge cell.".to_string()
+            } else {
+                format!(
+                    " An input a falling-edge cell reads has a second, free copy for its value \
+                     when the clock falls: {}.",
+                    copies
+                        .iter()
+                        .map(|c| format!("`{c}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        ),
+        items: [
+            clock.to_string(),
+            rising_cells.to_string(),
+            falling_cells.to_string(),
+        ]
+        .into_iter()
+        .chain(copies)
+        .collect(),
+        property: None,
+    }
 }
 
 /// mununu#1202 — what a verdict on a lockstep model is worth, by the shapes that were merged.
@@ -460,12 +631,30 @@ impl MergedClockShape {
                  design does not have, so a VIOLATED may be one of those, and it lacks runs the \
                  design has, so a HOLDS says nothing of them. For a clock with no driver in the \
                  model, lift the body that drives it; for a constant clock, drive it; for both \
-                 edges of one clock, or a gate on the other edge of its clock, there is no flag \
-                 of this verb that helps — a limit of the technique (one step cannot carry two \
-                 edges that never coincide) — so verify the cells of each edge as a design of \
-                 their own, or move the cells of one edge onto the other with the gating as a \
-                 clock enable (`if (en) q <= d;` on the root clock)."
+                 edges of one clock with no other clock beside it, leave \
+                 `--merge-clock-domains` out: the design is then lifted with one step per clock \
+                 period, the two edges in order, and its verdicts are about the design; for a \
+                 gate on the other edge of its clock there is no flag of this verb that helps — \
+                 a limit of the technique (one step cannot carry two edges that never \
+                 coincide) — so move the gate's cells onto the clock with the gating as a clock \
+                 enable (`if (en) q <= d;` on the root clock)."
             }
+        }
+    }
+
+    /// The class as a program reads it: the item of the `merged-clock-transfer` note, a value
+    /// of [`crate::adapter::lift_decisions::MERGED_CLOCK_TRANSFERS`] (mununu#1262).
+    ///
+    /// SOUNDNESS: the slug claims no more than [`Self::worth`] does for the same shape — a
+    /// HOLDS transfers under none, a VIOLATED unconditionally under none. Held to the prose by
+    /// `x1262_the_transfer_class_of_a_merge_is_an_item_a_program_reads`.
+    pub(crate) fn transfers(self) -> &'static str {
+        let [coincide, derived_pass, neither] =
+            crate::adapter::lift_decisions::MERGED_CLOCK_TRANSFERS;
+        match self {
+            MergedClockShape::IndependentInputs => coincide,
+            MergedClockShape::Derived => derived_pass,
+            MergedClockShape::NotARunOfTheDesign => neither,
         }
     }
 
@@ -520,6 +709,47 @@ pub(crate) fn merged_clock_domains_note(merged: &[String]) -> Option<Verificatio
     })
 }
 
+/// mununu#1262 — the `merged-clock-transfer` note beside the caveat: the class of the merge as
+/// one item, so a program branches on a value and not on the caveat's prose. `None` when nothing
+/// was merged. Info, not a second caveat: it withdraws nothing the caveat does not, and the notes
+/// that defer to the caveats of a report name the caveat once. Its text names the value and says
+/// nothing of its own about what a verdict is worth: that sentence has one home, the caveat
+/// (`x1332_every_transfer_sentence_is_in_a_note_that_defers_to_the_caveats`).
+pub(crate) fn merged_clock_transfer_note(merged: &[String]) -> Option<VerificationNote> {
+    if merged.is_empty() {
+        return None;
+    }
+    let transfers = MergedClockShape::of(merged).transfers();
+    Some(VerificationNote {
+        kind: crate::adapter::lift_decisions::MERGED_CLOCK_TRANSFER.into(),
+        level: NoteLevel::Info,
+        summary: format!(
+            "lift: what a verdict on the merged clocks says of the design: `{transfers}`."
+        ),
+        detail: format!(
+            "The class of the `clock-domains-merged` caveat of this report as one value, the \
+             entry of `items`: {}. The caveat says in words what the value means for the \
+             verdicts of this report; a program branches on the value.",
+            crate::adapter::lift_decisions::MERGED_CLOCK_TRANSFERS
+                .map(|v| format!("`{v}`"))
+                .join(", ")
+        ),
+        items: vec![transfers.to_string()],
+        property: None,
+    })
+}
+
+/// The caveat of a merge and its class, in that order: the two notes every report carries for
+/// `--merge-clock-domains`, from the domain descriptions a report keeps. Empty when nothing was
+/// merged. The one place the pair is built (mununu#1262), so no verb carries one without the
+/// other.
+pub(crate) fn merged_clock_notes(merged: &[String]) -> Vec<VerificationNote> {
+    merged_clock_domains_note(merged)
+        .into_iter()
+        .chain(merged_clock_transfer_note(merged))
+        .collect()
+}
+
 /// mununu#1181 — everything a report must say about the clocks of a lift that went through:
 /// the `clock-domains-merged` caveat, then one note per clock the lifted design holds no driver
 /// for ([`clock_root_notes`]). Empty for a design with one domain on a clock the model can
@@ -530,7 +760,7 @@ pub(crate) fn merged_clock_domains_note(merged: &[String]) -> Option<Verificatio
 pub(crate) fn lift_clock_notes(
     domains: &[crate::adapter::yosys::ClockDomain],
 ) -> Vec<VerificationNote> {
-    merged_clock_domains_note(&merged_clock_domain_descriptions(domains))
+    merged_clock_notes(&merged_clock_domain_descriptions(domains))
         .into_iter()
         .chain(clock_root_notes(domains))
         .collect()
@@ -621,7 +851,7 @@ pub(super) fn build_notes(
     // Coverage summary (Info) — the honest at-a-glance tally.
     notes.push(coverage_summary_note(report));
 
-    notes.extend(merged_clock_domains_note(&d.merged_clock_domains));
+    notes.extend(merged_clock_notes(&d.merged_clock_domains));
     // The lift re-ran its yosys script (Info). The note is the one every other `sv` verb puts in
     // its `lift_notes` (mununu#1189).
     notes.extend(
@@ -642,6 +872,14 @@ pub(super) fn build_notes(
         d.dead_free_cells
             .as_ref()
             .and_then(crate::adapter::btor2::dead_free_cells::note),
+    );
+    // mununu#1338 — the unpacked arrays whose accesses past the end are now a free read or a
+    // dropped write (Info): why the `x` count has a cell per such read, and what a write past
+    // the end does in the model.
+    notes.extend(
+        d.memory_range
+            .as_ref()
+            .and_then(crate::adapter::btor2::memory_range::note),
     );
 
     // Config concretization (ScopeCaveat) — H.J.b; present only when the user
@@ -665,6 +903,14 @@ pub(super) fn build_notes(
                 .collect(),
             property: None,
         });
+    }
+
+    // mununu#1214 — the sources the lift read another text for (ScopeCaveat). The note is the
+    // one every other `sv` verb puts in its `lift_notes`.
+    if !d.replaced_sources.is_empty() {
+        notes.push(crate::adapter::lift_decisions::lift_override_note(
+            &d.replaced_sources,
+        ));
     }
 
     // Parameter overrides (ScopeCaveat) — present only when the user passed `--param` /
@@ -781,7 +1027,8 @@ pub(super) fn build_notes(
                      state so the verdict can become definite. Sound regardless of K: a wrong bound \
                      only leaves the property at ⊥, never mis-verdicts. (config-inferred) bounds come \
                      from a counter's comparison against a pinned config threshold; (user-supplied) \
-                     from --counter-bound / counter_bounds."
+                     from --counter-bound on `sv verify-auto` or the request's \
+                     `counter_bounds`."
                 .into(),
             items: counter_bounds.to_vec(),
             property: None,
@@ -790,6 +1037,21 @@ pub(super) fn build_notes(
 
     // Abstraction posture — A.3: honest about the may-relation actually used.
     match posture {
+        // mununu#1235 — no model, so no posture: say the design was not lifted, and what a
+        // reader must not conclude from this report.
+        NotePosture::NotLifted => notes.push(VerificationNote {
+            kind: "design-not-lifted".into(),
+            level: NoteLevel::ScopeCaveat,
+            summary: "The design was not lifted: there is no property to check.".into(),
+            detail: "The run found no assertion it could turn into a property and stopped \
+                     before building a model. Nothing here says the design lifts: its clock \
+                     domains, the modules with no body, the parameters and every refusal of \
+                     the lift were not reached, and there is no register count. To see what \
+                     the lift says about this design, run `sv lint` on it, or add an assertion."
+                .into(),
+            items: Vec::new(),
+            property: None,
+        }),
         NotePosture::Exact => notes.push(VerificationNote {
             kind: "abstraction-posture".into(),
             level: NoteLevel::Info,
@@ -823,13 +1085,20 @@ pub(super) fn build_notes(
 
     // Reset gating (Info).
     if !d.gated_resets.is_empty() {
+        // mununu#1339 — the pins are the declared resets, never read off the design or a
+        // `disable iff`; a disable stays in its formula.
         notes.push(VerificationNote {
             kind: "reset-gating".into(),
             level: NoteLevel::Info,
             summary: format!("{} reset(s) pinned inactive.", d.gated_resets.len()),
-            detail: "The `disable iff (!rst)` guards were dropped and the reset input pinned to \
-                     its inactive value, so the body is verified only while out of reset (the \
-                     standard formal reset discipline)."
+            detail: "Each declared reset (`--reset`, API `resets`) is pinned to its inactive \
+                     value, so the design is verified while out of reset, from the state \
+                     the reset leaves (the standard formal reset discipline). Only the \
+                     declared resets are held: nothing is inferred from the design, and no \
+                     signal is pinned because a `disable iff` names it. A `disable iff` \
+                     stays in its property as a guard at every cycle; where it reads a \
+                     pinned reset the formula shows that reset's value (`true` / `false`). \
+                     A run that declares no reset leaves every input free."
                 .into(),
             items: d.gated_resets.clone(),
             property: None,
@@ -1017,12 +1286,71 @@ pub(crate) fn row_not_run_reason(
 /// No longer `Copy`: [`Self::EngineDidNotComplete`] carries the engine's verbatim message.
 /// mununu#1121 — the one remedy for an init-less register that exists on `sv verify-auto`
 /// (`docs/policies/failure-paths.md` Rule 5). The verb takes no sidecar and no `init` key; the
-/// value has to come from the RTL, and the values a reset branch gives are the ones reset-gating
-/// recovers (mununu#578) when it is on.
+/// value has to come from the RTL, and the values a reset branch gives are the ones a declared
+/// reset recovers (mununu#578).
 pub(super) const INIT_REMEDY: &str = "To decide this property, give those registers a reset value in the \
-     RTL (a reset branch, or a declaration initializer) and keep reset-gating on — it is on by \
-     default; `--no-gate-reset` (API `gate_reset: false`) turns it off. `sv verify-auto` cannot \
+     RTL (a reset branch, or a declaration initializer) and declare the reset that gives it \
+     (`--reset SIGNAL=low|high`, API `resets`). `sv verify-auto` cannot \
      take an initial value from the command line or the request today: a mununu limitation.";
+
+impl super::verify_auto::TrapStep {
+    /// What the trap-certificate step did, for the row's reason.
+    fn one_line(&self) -> String {
+        match self {
+            Self::Withheld { leaves } => format!(
+                "the search was not run, because the target register's cone reads {} free \
+                 leaf(s) ({}) — an undriven net, a cut point or a black-boxed output — and a \
+                 path into a trap could be one the real driver never takes. Vendor the module, \
+                 drop the cut point or provide the driver, and the search runs",
+                leaves.len(),
+                named_registers(leaves)
+            ),
+            Self::NoneCertified { tried } => format!(
+                "the search tried {tried} candidate value(s) of the target's register and none \
+                 is a reachable set closed under every transition (the \
+                 `trap-certificate-search` note lists each)"
+            ),
+            Self::NoCandidate => {
+                "the search found no candidate value of the target's register to try".to_string()
+            }
+        }
+    }
+}
+
+impl super::verify_auto::LadderStep {
+    /// What the recoverability ladder returned, for the row's reason.
+    fn one_line(&self) -> String {
+        match self {
+            Self::Abstained { rung, obstacle } => {
+                format!("returned no verdict (`{rung}`): {obstacle}.")
+            }
+            Self::Failed { error } => format!("stopped on an error: {error}."),
+        }
+    }
+}
+
+impl super::verify_auto::NoRescue {
+    /// Why no step of the re-plan searched on the row, for the row's reason.
+    fn one_line(&self) -> String {
+        match self {
+            Self::SwitchedOff => "the run switched the re-plan off (`--no-rescue` on `sv verify-auto`, API \
+                                  `rescue: false`), so the row stands as the first pass left it. Run \
+                                  without that option and the step for this property's class runs"
+                .to_string(),
+            Self::ShapeNotTaken { takes } => format!(
+                "no step of the re-plan takes a property of this shape: {takes}. More time will \
+                 not help. Write the property in a form a step takes if it can be; otherwise \
+                 this is a mununu limitation and nothing in the design changes it"
+            ),
+            Self::Declined { step, why } => format!(
+                "the {step} takes this property's shape and could not be set up on this design: \
+                 {why}. More time will not help. An atom has to compare a register, a port or \
+                 an input the model has; one already so that still declines is a mununu \
+                 limitation — please report the property"
+            ),
+        }
+    }
+}
 
 impl BottomReason {
     /// One-line rendering for the CLI, carrying the budget name where there is one.
@@ -1116,6 +1444,18 @@ impl BottomReason {
                  directly (mununu#1073).",
                 assumptions.join(" && ")
             ),
+            Self::RecoverabilityNotDecided { trap, ladder } => format!(
+                "the recoverability property (`AG EF`) was not decided. No trap certificate \
+                 refuted it: {}. The recoverability check then {}",
+                trap.one_line(),
+                ladder.one_line()
+            ),
+            Self::RescueNotRun { cause } => {
+                format!(
+                    "no step of the re-plan searched on this row — {}",
+                    cause.one_line()
+                )
+            }
             Self::UnestablishedInitialCubes {
                 free_dimensions,
                 cap,
@@ -1310,6 +1650,15 @@ pub(crate) fn skip_over_cap_notes(
         // than at admission: name the cone's state-bit width and the width lever (`--param`).
         // This is the state-bit-count analogue of the skip-diameter-bound note. Matches both the
         // cube-path oom() string and the exact-build string (both contain "arena exhausted").
+        // mununu#1162 — the note follows the abstention the row HAS (its reason, read by the
+        // engine's own classifier), not what the cone's structure suggests: a row that stopped
+        // on the arena-safety bound at fixpoint step 11 was told its 5-bit counter had run it
+        // out of iterations.
+        let kind = crate::adapter::btor2::symbolic_bitblast::abstention_kind(reason);
+        if skip_note_for(kind) == SkipNote::ArenaBound {
+            notes.push(arena_bound_skip_note(&prop.name));
+            continue;
+        }
         if reason.contains("arena exhausted") {
             // mununu#577 — `0` here used to mean two different things: "the cone really is
             // zero bits" and "the width could not be established". The note now only claims a
@@ -1340,7 +1689,9 @@ pub(crate) fn skip_over_cap_notes(
             // proxy can tell (it covers registers that step themselves, up or down, by any step,
             // mununu#929 — a non-counter diameter is honestly out of its reach); otherwise leave
             // it to the existing Skip provenance (atom-less cube, unsupported op).
-            if let Some(w) = facts.cone_counter_diameter_log2(&atoms) {
+            if skip_note_for(kind) == SkipNote::Diameter
+                && let Some(w) = facts.cone_counter_diameter_log2(&atoms)
+            {
                 notes.push(diameter_bound_skip_note(&prop.name, w));
             }
             continue;
@@ -1400,6 +1751,62 @@ pub(crate) fn skip_over_cap_notes(
         });
     }
     notes
+}
+
+/// Which of the notes that EXPLAIN an abstention a skipped row's own abstention allows
+/// (mununu#1162). The other skip notes describe the cone and are chosen from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SkipNote {
+    /// `skip-diameter-bound`: the row stopped on the iteration budget.
+    Diameter,
+    /// `skip-arena-bound`: the row stopped on the arena-safety bound.
+    ArenaBound,
+    /// Neither: the row's reason is another one, and neither note may explain it.
+    Neither,
+}
+
+/// One exhaustive `match`, so a new kind of abstention cannot be added without saying which
+/// explanation, if any, it may be given.
+pub(super) fn skip_note_for(
+    kind: crate::adapter::btor2::symbolic_bitblast::AbstentionKind,
+) -> SkipNote {
+    use crate::adapter::btor2::symbolic_bitblast::AbstentionKind as K;
+    match kind {
+        K::IterationBudget => SkipNote::Diameter,
+        K::ArenaSafety => SkipNote::ArenaBound,
+        K::BitCap
+        | K::Latency
+        | K::Deadline
+        | K::Cancelled
+        | K::RefusedInputAtom
+        | K::ReachDeclined
+        | K::ArenaOverflow
+        | K::Other => SkipNote::Neither,
+    }
+}
+
+/// mununu#1162 — the row stopped on the exact engine's arena-safety bound: say so, with the
+/// setting that moves it. The row's own reason carries the node counts.
+pub(super) fn arena_bound_skip_note(name: &str) -> VerificationNote {
+    VerificationNote {
+        kind: "skip-arena-bound".into(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "`{name}`: Skipped — the exact engine stopped on its BDD arena-safety bound (the \
+             diagram came near the node arena), not on the bit cap or the iteration budget."
+        ),
+        detail: format!(
+            "The exact engine stops before a fixpoint step that could exhaust its BDD node \
+             arena. This is a limit of the run's resources, not a statement about the \
+             property: the row's reason gives the node counts and the step. `{}` raises the \
+             arena; `--param NAME=VALUE` re-elaborates the design with a smaller width so the \
+             diagram is smaller (the verdict is then for that value); `--engine explicit` \
+             skips the exact engine.",
+            "MUNUNU_BDD_ARENA_NODES"
+        ),
+        items: Vec::new(),
+        property: Some(name.to_string()),
+    }
 }
 
 /// P2.2c — the diameter-proxy Skip note: a property Skipped with its cone UNDER the bit cap, whose
@@ -1470,24 +1877,31 @@ pub(super) fn bitblast_oom_skip_note(name: &str, cone_bits: Option<u32>) -> Veri
     }
 }
 
-/// Provenance note for a cube-Skipped property the exact engine rescued (lever b).
-pub(super) fn exact_skip_rescue_note(name: &str, verdict: &str) -> VerificationNote {
+/// Provenance note for a Skipped property the exact engine rescued (lever b). `skip_reason`
+/// is the reason the row carried when the rescue took it (mununu#1333: the summary used to
+/// say "(no atoms)" for every row, and an atom-less formula does not reach the rescue at all
+/// since mununu#722).
+pub(super) fn exact_skip_rescue_note(
+    name: &str,
+    skip_reason: &str,
+    verdict: &str,
+) -> VerificationNote {
     VerificationNote {
         kind: "exact-skip-rescue".into(),
         level: NoteLevel::Info,
         summary: format!(
-            "`{name}`: the predicate cube could not seed the property (no atoms); the \
-             full-state exact-symbolic engine decided it {verdict}"
+            "`{name}`: the property was skipped ({skip_reason}); the full-state \
+             exact-symbolic engine decided it {verdict}"
         ),
-        detail: "An atom-less modal property (e.g. no-deadlock `nu X.(<> true && [] X)`) has \
-                 no state-cell / combinational atom for the cube to build a dimension from, so \
-                 the cube reports Skipped. The exact engine bit-blasts the design and decides \
-                 it directly. Sound: the exact engine is the differential oracle — under \
-                 reset-gating a definite verdict transfers to the RTL; the property is upgraded \
-                 only on a definite Holds/Violated."
+        detail: "A property is skipped when the engine that ran on it could not take it: \
+                 the reason in the summary is that engine's own. The exact engine bit-blasts \
+                 the design and decides the property directly. Sound: the exact engine is the \
+                 differential oracle — under reset-gating a definite verdict \
+                 transfers to the RTL; the property is upgraded only on a definite \
+                 Holds/Violated."
             .into(),
         items: Vec::new(),
-        property: None,
+        property: Some(name.to_string()),
     }
 }
 
@@ -1859,6 +2273,35 @@ pub(super) fn isolated_engine_died_note(name: &str, why: &str) -> VerificationNo
         // mununu#548 O-2 — the property is a FIELD now. `items` keeps its `property:<name>`
         // entry for one release so a consumer already reading it does not break on the same
         // commit that gives them the better route.
+        property: Some(name.to_string()),
+    }
+}
+
+/// mununu#1222 — isolation was asked for and could not be attempted, so the engine runs in
+/// this process with no containment. Written BEFORE the in-process engine starts: if that
+/// engine then ends the process, this is the only trace of why the run had no containment.
+pub(super) fn isolation_unavailable_note(
+    name: &str,
+    why: &crate::adapter::engine_isolate::Unavailable,
+) -> VerificationNote {
+    VerificationNote {
+        kind: "engine-isolation".to_string(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "`{name}`: `exact-symbolic` could not be run in a child process — {}. It ran in \
+             this process instead, without containment.",
+            why.reason()
+        ),
+        detail: format!(
+            "`{}` is set, which asks for the engine to run in a child process so that an \
+             engine crash costs one property and not the run. The child could not be set up \
+             for this property, so the engine ran in process: its verdict is as good as any \
+             other, but had it crashed the whole run would have ended with no report. This is \
+             a condition of the machine and not of the design: the temporary directory \
+             (`TMPDIR`) must be writable and the process must be allowed to start a child.",
+            crate::adapter::engine_isolate::ISOLATE_ENV
+        ),
+        items: Vec::new(),
         property: Some(name.to_string()),
     }
 }

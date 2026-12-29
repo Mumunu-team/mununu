@@ -45,7 +45,7 @@ host is trusted. Two settings in `mununu.toml`'s `[server]` table limit what a r
 Over the CLI, inside the container (designs in `./work`):
 
 ```bash
-docker compose exec mununu mununu sv verify-auto /work/design.sv --source /work/design_sva.sv --top design --json
+docker compose exec mununu mununu sv verify-auto /work/design.sv --source /work/design_sva.sv --top design --reset rst_ni=low --json
 ```
 
 Over the API, from any client on the host:

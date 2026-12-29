@@ -1123,6 +1123,93 @@ impl RecoverabilityEngine {
     }
 }
 
+/// mununu#1384 — where the cube ladder stopped when it answered `unknown`. Every way
+/// [`verify_recoverability_scalable_explained`] returns `unknown` is one of these; the
+/// recoverability verbs print [`Self::one_line`] as `ladder_stop`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LadderStop {
+    /// The target is a register comparison with an operator other than `==`: the ladder's
+    /// start-state reading is defined for `==` only.
+    TargetNotEquality,
+    /// The model's arrays were removed and the exact engine returned no verdict on the
+    /// array-free model.
+    ArrayFreeModelUndecided,
+    /// The caller gave predicates and the design has wide arithmetic the ladder keeps
+    /// uninterpreted: it does not start, because a predicate over that arithmetic's result
+    /// could make the abstraction's solver queries run without bound.
+    PredicatesOnWideArithmetic,
+    /// The refinement loop stopped on an error (a solver failure, the cube cap, a lift
+    /// refusal), in the error's own words.
+    RefinementFailed(String),
+    /// More predicates are free at the start of a run than the ladder enumerates.
+    TooManyFreeStartPredicates {
+        /// How many are free.
+        free: usize,
+        /// How many it enumerates.
+        cap: usize,
+    },
+    /// The refinement loop ended and the abstraction is undecided at a start state.
+    UndecidedAtStart,
+}
+
+impl LadderStop {
+    /// What happened, with no remedy: the part every surface that runs the ladder can print
+    /// (`sv verify-auto` puts it in an `AG EF` row's reason).
+    pub fn what(&self) -> String {
+        match self {
+            Self::TargetNotEquality => "the predicate-cube ladder takes a target of the form \
+                 `REGISTER == VALUE` or `REGISTER == REGISTER`, and this target uses another \
+                 operator"
+                .to_string(),
+            Self::ArrayFreeModelUndecided => "the model's memories were replaced by the cells \
+                 the target reads, and the exact engine returned no verdict on the result"
+                .to_string(),
+            Self::PredicatesOnWideArithmetic => "the predicate-cube ladder did not start: the \
+                 request gives predicates and the design has wide arithmetic the ladder keeps \
+                 uninterpreted, and a predicate over its result can make the ladder's solver \
+                 queries run without bound"
+                .to_string(),
+            Self::RefinementFailed(error) => {
+                format!("the predicate-cube ladder's refinement loop stopped on an error: {error}")
+            }
+            Self::TooManyFreeStartPredicates { free, cap } => format!(
+                "{free} of the ladder's predicates are free at the start of a run (they read \
+                 a register with no start value, a memory or a wire), past the {cap} it \
+                 enumerates"
+            ),
+            Self::UndecidedAtStart => "the predicate-cube ladder refined to its end and the \
+                 abstraction is still undecided at a start state"
+                .to_string(),
+        }
+    }
+
+    /// One line for the recoverability verbs' report: [`Self::what`], then what the request
+    /// can change, or that it is a limit.
+    pub fn one_line(&self) -> String {
+        let remedy = match self {
+            Self::TargetNotEquality => {
+                "Write the target as an equality if it can be; otherwise this is a mununu \
+                 limitation."
+            }
+            Self::ArrayFreeModelUndecided | Self::RefinementFailed(_) => {
+                "A mununu limitation: nothing in the design or the request changes it."
+            }
+            Self::PredicatesOnWideArithmetic => {
+                "Run without `--predicate` (API `predicates`); the ladder then seeds its own."
+            }
+            Self::TooManyFreeStartPredicates { .. } => {
+                "Give those registers a reset value and declare the reset (`--reset \
+                 SIGNAL=low|high`, API `resets`)."
+            }
+            Self::UndecidedAtStart => {
+                "A limit of the technique on this design; `--refine` (API `refine`) reports \
+                 what stands in the way in the target's cone."
+            }
+        };
+        format!("{}. {remedy}", self.what())
+    }
+}
+
 /// Who decided a recoverability verdict and, when the exact engine stepped aside first, why.
 /// The recoverability verbs used to drop both: the `RecoverabilityEngine` was computed and
 /// mapped away, and the exact engine's abstention reason went to a `warn!` that `--quiet`
@@ -1137,6 +1224,8 @@ pub struct RecoverabilityAttribution {
     pub exact_abstention: Option<AbstentionKind>,
     /// The exact engine's own abstention message, verbatim, when it abstained.
     pub exact_abstention_reason: Option<String>,
+    /// mununu#1384 — set when the cube ladder answered `unknown`: where it stopped.
+    pub ladder_stop: Option<LadderStop>,
     /// When the exact engine refuted `AG EF good`: its witness, reset → a state from which `good`
     /// is unreachable → the cycle the run stays in, as a raw [`crate::trace::Trace`] (the lift's
     /// cell names). The surface tidies it once with [`crate::trace::TraceNames::tidy`]. `None`
@@ -1210,6 +1299,7 @@ pub fn verify_recoverability_explained(
                 },
                 exact_abstention: None,
                 exact_abstention_reason: None,
+                ladder_stop: None,
                 trace: witness
                     .map(|w| crate::adapter::slang::verify_auto::lasso_trace(w, btor2_content)),
             },
@@ -1229,13 +1319,20 @@ pub fn verify_recoverability_explained(
                 "exact engine abstained on `AG EF {good}`; escalating to the scalable ladder"
             );
             let kind = abstention_kind(&reason);
-            verify_recoverability_scalable(btor2_content, good, extra_predicates).map(|v| {
+            verify_recoverability_scalable_explained(
+                btor2_content,
+                good,
+                extra_predicates,
+                default_craig_source(),
+            )
+            .map(|(v, ladder_stop)| {
                 (
                     v,
                     RecoverabilityAttribution {
                         engine: RecoverabilityEngine::CubeLadder,
                         exact_abstention: Some(kind),
                         exact_abstention_reason: Some(reason),
+                        ladder_stop,
                         trace: None,
                     },
                 )
@@ -1257,53 +1354,52 @@ pub fn verify_recoverability_refined(
     extra_predicates: &[PredicateSpec],
     config_specs: &[(String, Vec<u64>)],
     discover_assumptions_flag: bool,
-) -> (PropertyVerdict, VerdictRefinement) {
-    let (verdict, refinement, _) = verify_recoverability_refined_explained(
+) -> Result<(PropertyVerdict, VerdictRefinement), String> {
+    verify_recoverability_refined_explained(
         btor2_content,
         good,
         extra_predicates,
         config_specs,
         discover_assumptions_flag,
-    );
-    (verdict, refinement)
+    )
+    .map(|(verdict, refinement, _)| (verdict, refinement))
 }
 
 /// [`verify_recoverability_refined`] that also returns the [`RecoverabilityAttribution`] of the
-/// canonical verdict. `None` only when the target atom did not parse (the canonical verdict is
-/// then `Unknown`, as before, and no engine ran).
+/// canonical verdict. mununu#1384 — an error of the plain path (a target that is not a register
+/// comparison, a model that does not parse, an error of the ladder's set-up) is the same error
+/// here; it used to become `Unknown` with no attribution.
 pub fn verify_recoverability_refined_explained(
     btor2_content: &str,
     good: &str,
     extra_predicates: &[PredicateSpec],
     config_specs: &[(String, Vec<u64>)],
     discover_assumptions_flag: bool,
-) -> (
-    PropertyVerdict,
-    VerdictRefinement,
-    Option<RecoverabilityAttribution>,
-) {
-    let (verdict, attribution) = match verify_recoverability_explained(
+) -> Result<
+    (
+        PropertyVerdict,
+        VerdictRefinement,
+        RecoverabilityAttribution,
+    ),
+    String,
+> {
+    let (verdict, attribution) = verify_recoverability_explained(
         btor2_content,
         good,
         extra_predicates,
         &ExactSymbolicOptions::default(),
-    ) {
-        Ok((v, a)) => (v, Some(a)),
-        Err(_) => (PropertyVerdict::Unknown, None),
-    };
+    )?;
     let mut refinement = VerdictRefinement::default();
 
-    // Config-partition (capability A) — partition the verdict over the config the recovery rides on.
-    // When the caller NAMES config inputs (`--partition`), partition over their values; otherwise
-    // (bare `--refine`) AUTO-identify the config axis (the detected reset). Either way it is a concrete
-    // decide per config, so it composes with any canonical verdict (it can even reveal a config that
-    // breaks a HOLDS). Named inputs are reported as asked, one cell included (#634); the auto axis
-    // reports only a config-DEPENDENT partition. `None` ⇒ no reset detected, or over the cap.
-    let part = if config_specs.is_empty() {
-        auto_config_partition(btor2_content, good)
-    } else {
-        config_partition(btor2_content, good, config_specs)
-    };
+    // Config-partition (capability A) — partition the verdict over the config inputs the caller
+    // NAMES (`--partition`): a concrete decide per config, so it composes with any canonical verdict
+    // (it can even reveal a config that breaks a HOLDS). Reported as asked, one cell included
+    // (#634). With none named there is no partition: the axis is never inferred (mununu#1342 — it
+    // used to be the reset the design's structure suggested; a reset is declared with `--reset`,
+    // which holds it, or partitioned over by naming it, `--partition rst_n=0,1`).
+    let part = (!config_specs.is_empty())
+        .then(|| config_partition(btor2_content, good, config_specs))
+        .flatten();
     if let Some(part) = part {
         refinement.config_partition = Some(part);
     }
@@ -1343,82 +1439,121 @@ pub fn verify_recoverability_refined_explained(
         } else if let Some(part) = &refinement.config_partition
             && let Some(operational) = part.violated.first()
         {
-            // A→B COMPOSITION: the base HOLDS (e.g. a free reset trivially recovers `AG EF`), but
-            // `config_partition` found an operational config cell that is VIOLATED. Discover the
-            // enabling assumption WITHIN that operational config — capability A localizes the bad
-            // config, capability B explains how to still recover under it (e.g. free-reset HOLDS, but
-            // operationally (`rst=1`) it traps unless a fault strobe is held low).
-            //
-            // Pinning the reset inactive removes the async reset that establishes the FSM's start state,
-            // so on real RTL the operational model would have a HAVOC initial state (it could START in the
-            // trap ⇒ no constant hold recovers). `operational_reset_init_model` injects the post-reset
-            // init first, so the search asks the meaningful "from the reset state, operationally" question.
-            let op_model = operational_reset_init_model(btor2_content);
-            let assumptions = discover_assumptions(&op_model, good, operational);
+            // A→B COMPOSITION: the base HOLDS, but `config_partition` found a config cell of the named
+            // inputs that is VIOLATED. Discover the enabling assumption WITHIN that config —
+            // capability A localizes the bad config, capability B explains how to still recover under
+            // it. The model is the one the caller passed: its start state is the declared reset's
+            // when one is declared (`--reset`), and nothing else is written in (mununu#1342: the
+            // post-reset start used to be seeded here from the reset the structure suggested).
+            let assumptions = discover_assumptions(btor2_content, good, operational);
             if !assumptions.is_empty() {
                 refinement.holds_under = assumptions;
             }
         }
     }
-    (verdict, refinement, attribution)
+    Ok((verdict, refinement, attribution))
 }
 
 /// mununu#1285 — the note a recoverability report owes its reader when some registers of the
 /// model it decided on have no start value. `model` is what [`apply_pins`] returned (the
-/// post-reset state written in, the pins tied) and `applied` its pins, of which the detected
-/// resets of `original` are the ones named as held. Empty when every register starts at a
-/// value.
+/// declared resets' post-reset state written in, the resets and pins tied) and `resets` the
+/// declared resets, the ones named as held. Empty when every register starts at a value.
 pub fn start_value_notes(
-    original: &str,
     model: &str,
-    applied: &[String],
+    resets: &[(String, u64)],
 ) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
     use crate::adapter::lift_decisions::{LiftReader, free_start_note};
-    let resets: Vec<String> = crate::adapter::btor2::parser::parse(original)
-        .map(|file| {
-            let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
-            crate::adapter::fsm_scan::detect_resets(&file, &symbols)
-                .into_iter()
-                .map(|(n, v)| format!("{n}={v}"))
-                .filter(|pin| applied.contains(pin))
-                .collect()
-        })
-        .unwrap_or_default();
-    free_start_note(
+    let mut notes: Vec<_> = free_start_note(
         LiftReader::Recoverability,
         &crate::adapter::btor2::reset_init::free_start_registers(model),
-        &resets,
+        &crate::adapter::btor2::reset_init::held_reset_labels(resets),
     )
     .into_iter()
-    .collect()
+    .collect();
+    // mununu#1342 — with nothing declared nothing is inferred, and the reader is told so whether
+    // or not a register starts free: a HOLDS may rest on pulsing a reset the environment drives.
+    // Unconditional: the free-start note names the registers that start free; this one names
+    // the reset escape, which holds whether or not a register starts free.
+    if resets.is_empty() {
+        notes.push(crate::adapter::slang::verify_auto::VerificationNote {
+            kind: "no-reset-declared".to_string(),
+            level: crate::adapter::slang::verify_auto::NoteLevel::ScopeCaveat,
+            summary: "No reset was declared, so none is held: every input not pinned is free."
+                .to_string(),
+            detail: "Nothing is inferred from a signal's name or from the design's structure. A \
+                     reset is an input like any other here, so a HOLDS may rest on the \
+                     environment pulsing it (a pin ties an input but writes no start state). Declare the reset with `--reset SIGNAL=low|high` on \
+                     `btor2 verify-recoverability` or `sv verify-recoverability` (API `resets`), \
+                     the level at which it is active."
+                .to_string(),
+            items: Vec::new(),
+            property: None,
+        });
+    }
+    notes
 }
 
-/// Tie each named input to a constant (`--pin SIG=V` / API `pins`) before deciding, so `AG EF
-/// target` is asked with, typically, the reset held inactive. With the reset free every state
-/// recovers by pulsing it, and the plain verdict is a reset-escape `holds`. The tie is exact
-/// ([`crate::adapter::btor2::pin`]), not an abstraction; a detected reset pinned inactive first
-/// seeds the post-reset start state. A name that is no input of the model is an error: a typo must
-/// not leave the reset free. Returns the rewritten BTOR2 and the applied pins as `NAME=VALUE`,
-/// sorted.
-pub fn apply_pins(btor2: &str, pins: &[(String, u64)]) -> Result<(String, Vec<String>), String> {
-    // A pinned reset held at its inactive value no longer establishes the start state, so the
-    // post-reset state is seeded first (`inject_reset_init`, before the tie): without it every
-    // register starts free and the verdict ranges over runs from states the design never
-    // occupies, such as an FSM's illegal encodings. A configuration pin, or a reset pinned
-    // active, seeds nothing.
-    let seeded = match crate::adapter::btor2::parser::parse(btor2) {
-        Ok(file) => {
-            let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
-            let resets: Vec<(String, u64)> =
-                crate::adapter::fsm_scan::detect_resets(&file, &symbols)
-                    .into_iter()
-                    .filter(|reset| pins.contains(reset))
-                    .collect();
-            crate::adapter::btor2::reset_init::inject_reset_init(btor2, &resets)
-                .map_err(|e| format!("--pin: seeding the post-reset state: {}", e.message))?
+/// The model `AG EF target` is decided on: the declared resets held (`--reset SIGNAL=low|high` /
+/// API `resets` — the post-reset start state written in, each reset tied inactive,
+/// [`crate::adapter::btor2::reset_init::hold_declared_resets`]), then each pinned input tied to
+/// its constant (`--pin SIG=V` / API `pins`). With the reset free every state recovers by pulsing
+/// it, and the plain verdict is a reset-escape `holds`: declare it. A pin is a tie and nothing
+/// more — it writes no start state, whatever the input's name (mununu#1342; the post-reset state
+/// used to be seeded when a pin matched the reset the design's structure suggested). The tie is
+/// exact ([`crate::adapter::btor2::pin`]), not an abstraction. A name that is no input of the
+/// model is an error: a typo must not leave the reset free; so is one signal both declared and
+/// pinned. Returns the rewritten BTOR2 and the applied pins as `NAME=VALUE`, sorted.
+pub fn apply_pins(
+    btor2: &str,
+    resets: &[(String, u64)],
+    pins: &[(String, u64)],
+    partition: &[(String, Vec<u64>)],
+) -> Result<(String, Vec<String>), String> {
+    // mununu#1342 — a `--partition` axis must be an input the decided model still has free: a
+    // declared reset is held and a pinned input tied before the partition runs, so partitioning
+    // over either would decide every cell on the same model under different labels.
+    for (name, _) in partition {
+        if resets.iter().any(|(r, _)| r == name) {
+            return Err(format!(
+                "`{name}` is declared a reset (`--reset`, API `resets`) and named in `--partition` \
+                 (API `partitions`): a declared reset is held inactive, so there is nothing to \
+                 partition over. To see the verdict under each value of `{name}`, drop its \
+                 `--reset` and keep the `--partition`"
+            ));
         }
-        Err(_) => btor2.to_string(),
-    };
+        if pins.iter().any(|(p, _)| p == name) {
+            return Err(format!(
+                "`{name}` is pinned (`--pin`, API `pins`) and named in `--partition` (API \
+                 `partitions`): a pinned input is tied, so there is nothing to partition over. \
+                 Keep one of the two"
+            ));
+        }
+        let (_, probe) =
+            crate::adapter::btor2::pin::pin_inputs_to_constants(btor2, &[(name.clone(), 0)]);
+        if probe.is_empty() {
+            return Err(format!(
+                "--partition: no input of the model is named `{name}` (a partition axis must \
+                 name a primary input); its inputs: {}",
+                crate::adapter::btor2::reset_init::primary_inputs_listed(btor2)
+            ));
+        }
+    }
+    let both: Vec<&str> = pins
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| resets.iter().any(|(r, _)| r == name))
+        .collect();
+    if !both.is_empty() {
+        return Err(format!(
+            "{} is declared a reset (`--reset`, API `resets`) and pinned (`--pin`, API `pins`): \
+             keep the `--reset`, which also starts the run from the state the reset leaves",
+            both.iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let seeded = crate::adapter::btor2::reset_init::hold_declared_resets(btor2, resets)?;
     let (pinned_btor2, mut applied) =
         crate::adapter::btor2::pin::pin_inputs_to_constants(&seeded, pins);
     let missing: Vec<&str> = pins
@@ -1432,8 +1567,10 @@ pub fn apply_pins(btor2: &str, pins: &[(String, u64)]) -> Result<(String, Vec<St
         .collect();
     if !missing.is_empty() {
         return Err(format!(
-            "--pin: no input of the model is named {} (a pin must name a primary input)",
-            missing.join(", ")
+            "--pin: no input of the model is named {} (a pin must name a primary input); its \
+             inputs: {}",
+            missing.join(", "),
+            crate::adapter::btor2::reset_init::primary_inputs_listed(btor2)
         ));
     }
     applied.sort();
@@ -1548,22 +1685,6 @@ fn good_nonvacuous_under(content: &str, register: &str, value: u64) -> Option<Ve
 /// concrete model (2-valued sound per pin) + the `decide_reach_portfolio` reachability engine for the
 /// non-vacuity gate. Tool-free, sidecar-free. A candidate cap + a total wall-clock budget
 /// (`MUNUNU_ASSUMPTION_BUDGET_MS`, default 90 s) bound the enumeration on wide designs.
-/// Build the faithful OPERATIONAL model for the A→B composition: an async-reset design derives its
-/// start state FROM the reset, so pinning the reset inactive (to ask the operational question) would
-/// leave a HAVOC initial state — the trap becomes reachable as an initial state and no constant hold
-/// can recover. [`inject_reset_init`] simulates one reset-asserted cycle and appends the post-reset
-/// `init` lines, so the operational search starts from the reset state. No-op when the design has no
-/// detected reset or already carries authoritative `init` lines (then it is returned unchanged).
-fn operational_reset_init_model(btor2_content: &str) -> String {
-    let Ok(file) = crate::adapter::btor2::parser::parse(btor2_content) else {
-        return btor2_content.to_string();
-    };
-    let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
-    let resets = crate::adapter::fsm_scan::detect_resets(&file, &symbols);
-    crate::adapter::btor2::reset_init::inject_reset_init(btor2_content, &resets)
-        .unwrap_or_else(|_| btor2_content.to_string())
-}
-
 fn discover_assumptions(
     btor2_content: &str,
     good: &str,
@@ -2236,10 +2357,8 @@ fn discover_game_env_conjunction(
 /// design). Returns the [`ConfigPartition`] the caller asked for — every enumerated cell, including a
 /// ONE-cell partition (mununu#634: `--partition rst_n=1` is a scoped verdict, "under this pin the
 /// property is violated", and it is what `--discover-assumptions` keys off; collapsing it to `None`
-/// hid exactly the cell the user named). Whether the property genuinely DEPENDS on config is
-/// [`depends_on_config`]; the AUTO reset axis ([`auto_config_partition`]) applies it, because there
-/// the user named nothing and a config-independent partition would only repeat the bare verdict.
-/// `None` when `config_specs` is empty or the cross-product exceeds the enumeration cap (a wide/free
+/// hid exactly the cell the user named). There is no automatic axis: the inputs are the ones the
+/// caller names (mununu#1342). `None` when `config_specs` is empty or the cross-product exceeds the enumeration cap (a wide/free
 /// config needs the symbolic `∃config`, deferred).
 ///
 /// **Engine (§16):** `exact-symbolic` full-state ROBDD (OxiDD) over each `pin_inputs_to_constants`
@@ -2294,49 +2413,6 @@ pub fn config_partition(
     }
 
     Some(part)
-}
-
-/// Does the verdict genuinely DEPEND on the config — ≥2 non-empty verdict cells? A single non-empty
-/// cell (all-holds / all-violated) is config-INDEPENDENT: the bare verdict already says it. The AUTO
-/// axis reports only a dependent partition; an EXPLICIT spec is reported as asked (mununu#634).
-fn depends_on_config(part: &ConfigPartition) -> bool {
-    [&part.holds, &part.violated, &part.unknown, &part.vacuous]
-        .iter()
-        .filter(|c| !c.is_empty())
-        .count()
-        >= 2
-}
-
-/// Capability A, slice 2b — AUTO config-atom identification. When the caller does not name config
-/// inputs (bare `--refine`), the design's DETECTED RESET is the clearest, lowest-noise config axis:
-/// it is 1-bit (trivially enumerable), structurally identifiable (the reset mux — [`detect_resets`]),
-/// and drives every state cell — so partitioning `AG EF(good)` over {reset-held, operational} surfaces
-/// the branching pair "recoverable held-in-reset / trapped operationally" without the user naming
-/// anything (the OpenTitan `aes_cipher` / `csrng` case). Returns `None` when no reset is detected, when
-/// there are implausibly many resets to enumerate, or when the property is reset-INDEPENDENT
-/// ([`config_partition`] already collapses that to `None`).
-///
-/// Wider / free config atoms (a ≥8-bit mode datapath, an arbitrary config register) exceed the
-/// enumeration cap and need the symbolic `∃config` path — deferred; only the reset axis is
-/// auto-enumerated here.
-///
-/// **Engine (§16):** `exact-symbolic` per-reset-value pin (same as [`config_partition`]); the reset is
-/// discovered by the structural [`crate::adapter::fsm_scan::detect_resets`] reset-mux scan — no tool,
-/// sidecar-free.
-fn auto_config_partition(btor2_content: &str, good: &str) -> Option<ConfigPartition> {
-    let file = crate::adapter::btor2::parser::parse(btor2_content).ok()?;
-    let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
-    let resets = crate::adapter::fsm_scan::detect_resets(&file, &symbols);
-    // 1-bit resets: 2^n valuations. Keep well under the 256 cap and skip a design with an implausible
-    // number of distinct reset inputs (not the single-reset axis this targets).
-    if resets.is_empty() || resets.len() > 4 {
-        return None;
-    }
-    // Partition over BOTH reset levels {0,1} (`detect_resets` yields only the inactive level; the
-    // property may hold at one and be violated/vacuous at the other — that IS the branching pair to
-    // surface). `config_partition` reports only when the cells genuinely differ.
-    let specs: Vec<(String, Vec<u64>)> = resets.into_iter().map(|(n, _)| (n, vec![0, 1])).collect();
-    config_partition(btor2_content, good, &specs).filter(depends_on_config)
 }
 
 /// The cross-product of the per-input candidate value lists → every config valuation.
@@ -2420,6 +2496,8 @@ pub fn verify_recoverability_spcr_only(
             match crate::adapter::btor2::symbolic_bitblast::exact_symbolic_verdict(&src, &formula) {
                 Ok(v) => Ok(PropertyVerdict::from(v)),
                 // SPCR applied (array dropped) but the array-free cone is still too wide for exact.
+                // The reason is not carried: the one caller is the wall-class matrix, which
+                // reads the verdict column only (mununu#1384, site 3).
                 Err(_) => Ok(PropertyVerdict::Unknown),
             }
         }
@@ -2566,6 +2644,17 @@ impl RecoverabilityBotDiagnosis {
     }
 }
 
+/// mununu#1320 — a storage cell the lift gave no name, as the diagnostics name it: by the
+/// signals that read it (`reset_init::storage_read_by`), never by its BTOR2 node id.
+fn unnamed_storage(
+    file: &crate::adapter::btor2::ast::Btor2File,
+    nid: crate::adapter::btor2::ast::Nid,
+) -> String {
+    crate::adapter::btor2::reset_init::storage_read_by(file, [nid])
+        .remove(&nid)
+        .unwrap_or_else(|| "unnamed storage".to_string())
+}
+
 /// See [`RecoverabilityBotDiagnosis`]. `good` is the `REG == VALUE` recovery atom; a parse failure
 /// yields an empty diagnosis (a hint is never load-bearing).
 pub fn diagnose_recoverability_bot(btor2_content: &str, good: &str) -> RecoverabilityBotDiagnosis {
@@ -2659,10 +2748,12 @@ pub fn diagnose_recoverability_bot(btor2_content: &str, good: &str) -> Recoverab
                 }
             }
             // Unnamed lifted counter: unreachable by the name-based ranking pipeline ⇒ uncertified
-            // by construction — surface it by nid so the ⊥ hint is actionable on lifts.
-            None => diag
-                .uncertified_counters
-                .push((format!("nid{}({}-bit)", c.nid, c.width), c.width)),
+            // by construction. mununu#1320 — named by the signals that read it, not by a node
+            // id, which names nothing in the design.
+            None => diag.uncertified_counters.push((
+                format!("{} ({}-bit)", unnamed_storage(&file, c.nid), c.width),
+                c.width,
+            )),
         }
     }
 
@@ -2691,11 +2782,12 @@ pub fn diagnose_recoverability_bot(btor2_content: &str, good: &str) -> Recoverab
         if let Some(w) = crate::adapter::btor2::parser::bv_width(&file, sort)
             && w >= WIDE_MIN_WIDTH
         {
-            // Named: report the symbol; unnamed lifted state: report by nid (the symbol-gate fix).
+            // Named: report the symbol; an unnamed lifted state by the signals that read it
+            // (mununu#1320), with its width.
             let label = symbols
                 .get(nid)
                 .cloned()
-                .unwrap_or_else(|| format!("nid{nid}({w}-bit)"));
+                .unwrap_or_else(|| format!("{} ({w}-bit)", unnamed_storage(&file, *nid)));
             diag.wide_influences.push((label, w));
         }
     }
@@ -2757,6 +2849,24 @@ pub fn verify_recoverability_scalable_with_source(
     extra_predicates: &[PredicateSpec],
     predicate_source: PredicateSource,
 ) -> Result<PropertyVerdict, String> {
+    verify_recoverability_scalable_explained(
+        btor2_content,
+        good,
+        extra_predicates,
+        predicate_source,
+    )
+    .map(|(verdict, _)| verdict)
+}
+
+/// [`verify_recoverability_scalable_with_source`] that also says where the ladder stopped when
+/// it answers `unknown` (mununu#1384): the one place every `unknown` of the ladder is given its
+/// reason. `Some` exactly when the verdict is `Unknown`.
+pub fn verify_recoverability_scalable_explained(
+    btor2_content: &str,
+    good: &str,
+    extra_predicates: &[PredicateSpec],
+    predicate_source: PredicateSource,
+) -> Result<(PropertyVerdict, Option<LadderStop>), String> {
     // Parse `good` and require a `REG == VALUE` equality atom.
     let good_expr = parse_predicate_expr(good).map_err(|e| {
         format!(
@@ -2779,7 +2889,12 @@ pub fn verify_recoverability_scalable_with_source(
             op: CmpOp::Eq,
             ref rhs,
         } => (vec![lhs.clone(), rhs.clone()], None),
-        _ => return Ok(PropertyVerdict::Unknown),
+        _ => {
+            return Ok((
+                PropertyVerdict::Unknown,
+                Some(LadderStop::TargetNotEquality),
+            ));
+        }
     };
 
     // Parse the design early — needed both for the reset valuation and for the auto-seed candidate
@@ -2807,7 +2922,10 @@ pub fn verify_recoverability_scalable_with_source(
                         &spcr_src, &formula,
                     )
                 {
-                    return Ok(PropertyVerdict::from(v));
+                    let verdict = PropertyVerdict::from(v);
+                    let stop = matches!(verdict, PropertyVerdict::Unknown)
+                        .then_some(LadderStop::ArrayFreeModelUndecided);
+                    return Ok((verdict, stop));
                 }
                 // Cone still too wide for exact even array-free → fall through to the cube on the
                 // array-free design (the guard `pv == K` is now a plain BV predicate; QF_BV must).
@@ -2828,7 +2946,7 @@ pub fn verify_recoverability_scalable_with_source(
         &good_registers,
         good_simple.as_ref().map(|(_, v)| *v),
     ) {
-        return Ok(PropertyVerdict::Holds);
+        return Ok((PropertyVerdict::Holds, None));
     }
 
     // N1 BOOLEAN-GATED-EVENT RANKING RESCUE: a `good` EVENT like `timeout == 1` / `done == 1` carries
@@ -2842,7 +2960,7 @@ pub fn verify_recoverability_scalable_with_source(
         && let Some((counter, threshold)) = counter_gate_of(&file, &sig)
         && ranking_certificate_holds(&file, &[counter], Some(threshold))
     {
-        return Ok(PropertyVerdict::Holds);
+        return Ok((PropertyVerdict::Holds, None));
     }
 
     // b2 COUNTER-ABSTRACTION RESCUE: when `good` is gated (through an FSM) by one or more
@@ -2853,7 +2971,8 @@ pub fn verify_recoverability_scalable_with_source(
     // is trusted (see `verify_recoverability_counter_abstracted`); a non-Holds falls through
     // to the cube, so this is never less sound than the prior behaviour.
     if let Some(v) = verify_recoverability_counter_abstracted(&file, good, &good_registers) {
-        return Ok(v);
+        // Only a `Holds` comes back from it (see its SOUNDNESS note), so there is no stop to name.
+        return Ok((v, None));
     }
 
     // Seed predicates = [good] ++ [good register's OTHER control states] ++ extra. The `good`
@@ -3221,7 +3340,10 @@ pub fn verify_recoverability_scalable_with_source(
         && !crate::adapter::btor2::bit_blast::collect_uf_wrapped_nids(&file, &adapter_options)
             .is_empty()
     {
-        return Ok(PropertyVerdict::Unknown);
+        return Ok((
+            PropertyVerdict::Unknown,
+            Some(LadderStop::PredicatesOnWideArithmetic),
+        ));
     }
 
     // Cube + smt-hyper-must, matching the verify_auto CegarOptions shape.
@@ -3260,8 +3382,13 @@ pub fn verify_recoverability_scalable_with_source(
         Ok(t) => t,
         // SOUNDNESS: a CEGAR error (SMT failure, cube-cap overflow, …) is an honest
         // abstain — never a fabricated verdict, matching the exact verb's
-        // abstain-on-error posture.
-        Err(_) => return Ok(PropertyVerdict::Unknown),
+        // abstain-on-error posture. mununu#1384 — the error is the stop's text; it was dropped.
+        Err(error) => {
+            return Ok((
+                PropertyVerdict::Unknown,
+                Some(LadderStop::RefinementFailed(error.message)),
+            ));
+        }
     };
 
     // The design's initial cube(s): evaluate every FINAL predicate at the reset valuation, in the
@@ -3327,12 +3454,24 @@ pub fn verify_recoverability_scalable_with_source(
             },
         }
     }
-    Ok(reset_cube_verdict(
+    let verdict = reset_cube_verdict(
         |cube| trace.final_verdict.verdict_at(cube),
         init_cube,
         &free_init_bits,
         &free_select_bits,
-    ))
+    );
+    let free = free_init_bits.len() + free_select_bits.len();
+    let stop = matches!(verdict, PropertyVerdict::Unknown).then(|| {
+        if free > MAX_FREE_RESET_BITS {
+            LadderStop::TooManyFreeStartPredicates {
+                free,
+                cap: MAX_FREE_RESET_BITS,
+            }
+        } else {
+            LadderStop::UndecidedAtStart
+        }
+    });
+    Ok((verdict, stop))
 }
 
 /// What the start of a run fixes about one predicate bit of the cube, by the names it reads.
@@ -3440,13 +3579,15 @@ fn start_bit(
 /// across those flavours only a unanimous `True` is trusted — a `False` there may be an initial
 /// array content the design never has, and is read as `Unknown`. Bounded: more than
 /// `MAX_FREE_RESET_BITS` free bits abstain (the 2^k enumeration stays small).
+/// How many predicates free at the start of a run [`reset_cube_verdict`] enumerates.
+const MAX_FREE_RESET_BITS: usize = 4;
+
 fn reset_cube_verdict(
     verdict_at: impl Fn(usize) -> Trit,
     init_cube: usize,
     free_init_bits: &[usize],
     free_select_bits: &[usize],
 ) -> PropertyVerdict {
-    const MAX_FREE_RESET_BITS: usize = 4;
     if free_init_bits.len() + free_select_bits.len() > MAX_FREE_RESET_BITS {
         return PropertyVerdict::Unknown;
     }
@@ -3727,6 +3868,57 @@ fn discovery_stop_detail(
     ))
 }
 
+/// mununu#1225 — why the cube returns `unknown` for a reason of its own (the discovery's stop
+/// is [`discovery_stop_detail`]'s). One variant per `unknown` the cube's safety path can end
+/// on, so the report's `detail` is written from a closed list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CubeUnknown {
+    /// The refinement loop returned an error; the text is the loop's.
+    LoopError(String),
+    /// The cube found a violation and it was withheld: the design has `constraint` lines.
+    ViolatedWithheldUnderConstraints,
+    /// The loop ended and the abstraction does not decide the property at the start states.
+    UndecidedAtStart,
+}
+
+/// The sentence of the report's `detail` for a [`CubeUnknown`], with what `btor2 verify`
+/// offers instead.
+fn cube_unknown_detail(why: &CubeUnknown) -> String {
+    let what = match why {
+        CubeUnknown::LoopError(e) => format!(
+            "the cube's refinement loop stopped on an error before it reached a verdict ({e})"
+        ),
+        CubeUnknown::ViolatedWithheldUnderConstraints => {
+            "the cube found a violation on its abstraction and withheld it: the design has \
+             `constraint` lines, and the cube does not check the path it found against them, \
+             so the path may be one the constraints exclude"
+                .to_string()
+        }
+        CubeUnknown::UndecidedAtStart => {
+            "the cube's refinement ended with an abstraction that does not decide the \
+             property at the design's start states"
+                .to_string()
+        }
+    };
+    format!("{what}; {CUBE_OTHER_ENGINES}")
+}
+
+/// The cube's `detail`: its own reason for an `unknown` first, then the discovery's stop.
+fn cube_detail(
+    why: Option<&CubeUnknown>,
+    discovery_stopped: Option<&crate::adapter::btor2::refine::RefineGap>,
+    verdict: PropertyVerdict,
+) -> Option<String> {
+    let parts: Vec<String> = [
+        why.map(cube_unknown_detail),
+        discovery_stop_detail(discovery_stopped, verdict),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(". Also: "))
+}
+
 pub fn verify_safety_scalable(btor2_content: &str) -> Result<PropertyVerdict, String> {
     verify_safety_cube(btor2_content).map(|(verdict, _)| verdict)
 }
@@ -3924,11 +4116,17 @@ pub fn verify_safety_cube(
         &cegar_opts,
     ) {
         Ok(t) => t,
-        Err(_) => {
+        // SOUNDNESS: an error of the loop (an SMT failure, the cube cap, a lift refusal) is an
+        // abstention, never a verdict; the error is the reason on the report (mununu#1225).
+        Err(e) => {
             let verdict = PropertyVerdict::Unknown;
             return Ok((
                 verdict,
-                discovery_stop_detail(discovery_stopped.as_ref(), verdict),
+                cube_detail(
+                    Some(&CubeUnknown::LoopError(e.to_string())),
+                    discovery_stopped.as_ref(),
+                    verdict,
+                ),
             ));
         }
     };
@@ -3992,15 +4190,32 @@ pub fn verify_safety_cube(
     );
     // SOUNDNESS: with `constraint` lines the cube's must-path may violate an assumption, so a
     // `Violated` is not trustworthy — downgrade to `Unknown`. `Holds` stays (over-approx is sound).
-    let verdict = if has_constraints && verdict == PropertyVerdict::Violated {
-        PropertyVerdict::Unknown
-    } else {
-        verdict
-    };
+    // The withheld violation and the undecided start both say so on the report (mununu#1225).
+    let (verdict, why) = cube_verdict_under_constraints(verdict, has_constraints);
     Ok((
         verdict,
-        discovery_stop_detail(discovery_stopped.as_ref(), verdict),
+        cube_detail(why.as_ref(), discovery_stopped.as_ref(), verdict),
     ))
+}
+
+/// The cube's verdict at the start states, read under the design's `constraint` lines, with
+/// the reason when the result is `unknown`. A pure function of the two, so one test walks
+/// every pair.
+fn cube_verdict_under_constraints(
+    at_start: PropertyVerdict,
+    has_constraints: bool,
+) -> (PropertyVerdict, Option<CubeUnknown>) {
+    match (at_start, has_constraints) {
+        (PropertyVerdict::Violated, true) => (
+            PropertyVerdict::Unknown,
+            Some(CubeUnknown::ViolatedWithheldUnderConstraints),
+        ),
+        (PropertyVerdict::Unknown, _) => (
+            PropertyVerdict::Unknown,
+            Some(CubeUnknown::UndecidedAtStart),
+        ),
+        (v, _) => (v, None),
+    }
 }
 
 #[cfg(test)]
@@ -4596,6 +4811,234 @@ mod tests {
             verify_safety_scalable(pinned).unwrap(),
             PropertyVerdict::Holds
         );
+    }
+
+    /// mununu#1225 — every `unknown` the cube's safety path ends on has a reason in `detail`,
+    /// and a definite verdict has none of the cube's own. Walks every verdict under both
+    /// readings of "the design has `constraint` lines".
+    #[test]
+    fn x1225_every_unknown_of_the_safety_cube_has_a_reason() {
+        let all = [
+            PropertyVerdict::Holds,
+            PropertyVerdict::Violated,
+            PropertyVerdict::Unknown,
+            PropertyVerdict::Skipped,
+        ];
+        for at_start in all {
+            // Exhaustive on purpose: a new verdict does not compile here until it is above.
+            match at_start {
+                PropertyVerdict::Holds
+                | PropertyVerdict::Violated
+                | PropertyVerdict::Unknown
+                | PropertyVerdict::Skipped => {}
+            }
+            for has_constraints in [false, true] {
+                let (verdict, why) = cube_verdict_under_constraints(at_start, has_constraints);
+                let detail = cube_detail(why.as_ref(), None, verdict);
+                let case = format!("{at_start:?}, constraints: {has_constraints}");
+                if verdict == PropertyVerdict::Unknown {
+                    let detail = detail.unwrap_or_else(|| panic!("no reason: {case}"));
+                    assert!(detail.contains("--engine portfolio"), "{case}: {detail}");
+                    let withheld = at_start == PropertyVerdict::Violated;
+                    assert_eq!(detail.contains("withheld"), withheld, "{case}: {detail}");
+                    assert_eq!(
+                        detail.contains("`constraint`"),
+                        withheld,
+                        "{case}: {detail}"
+                    );
+                } else {
+                    assert_eq!(verdict, at_start, "{case}");
+                    assert_eq!(detail, None, "{case}");
+                }
+            }
+        }
+        // The third reason, the loop's error, carries the error's own text.
+        let detail = cube_unknown_detail(&CubeUnknown::LoopError("cube cap reached".into()));
+        assert!(detail.contains("cube cap reached") && detail.contains("--engine portfolio"));
+    }
+
+    /// mununu#1225 — end to end through the cube: a design whose only violation breaks a
+    /// `constraint` line is `unknown`, and the report says a violation was withheld.
+    #[test]
+    fn x1225_a_violation_withheld_under_a_constraint_says_so() {
+        // `x` is free at the start and holds its value; `bad` is `x == 3`; the constraint
+        // says `x != 3`. Without the constraint line the cube answers VIOLATED.
+        let unconstrained = "1 sort bitvec 1\n2 sort bitvec 2\n3 state 2 x\n4 next 2 3 3\n5 constd 2 3\n6 eq 1 3 5\n7 bad 6\n";
+        let (v, detail) = verify_safety_cube(unconstrained).expect("cube runs");
+        assert_eq!(v, PropertyVerdict::Violated);
+        assert_eq!(detail, None);
+        let constrained = format!("{unconstrained}8 not 1 6\n9 constraint 8\n");
+        let (v, detail) = verify_safety_cube(&constrained).expect("cube runs");
+        assert_eq!(v, PropertyVerdict::Unknown);
+        let detail = detail.expect("the withheld violation has a reason");
+        assert!(
+            detail.contains("withheld") && detail.contains("`constraint`"),
+            "{detail}"
+        );
+    }
+
+    /// A register that takes the value a free memory holds at a free address. The exact engine
+    /// refuses the array, so the recoverability verbs answer from the cube ladder.
+    const X1384_MEM_READ: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 sort array 2 1\n\
+                                  4 state 3 mem\n5 zero 1\n6 state 1 st\n7 init 1 6 5\n\
+                                  9 next 3 4 4\n10 input 3 seed\n11 init 3 4 10\n\
+                                  12 input 2 a\n13 read 1 4 12\n14 next 1 6 13\n";
+
+    /// mununu#1384 — every way the cube ladder answers `unknown` that a model here reaches
+    /// names where it stopped, and a definite answer names nothing. On the parent the function
+    /// returned the verdict alone. The two stops no model here reaches (an error of the
+    /// refinement loop, an array-free model the exact engine leaves undecided) are covered by
+    /// the sentence test below.
+    #[test]
+    fn x1384_every_unknown_of_the_ladder_names_where_it_stopped() {
+        let preds = |reg: &str, n: u64| -> Vec<PredicateSpec> {
+            (1..=n)
+                .map(|v| parse_extra_predicate(&format!("{reg} == {v}")).expect("predicate"))
+                .collect()
+        };
+        // A 4-bit register with no start value that keeps its value.
+        const HELD: &str = "1 sort bitvec 4\n2 state 1 st\n3 next 1 2 2\n";
+        for (case, design, good, extra, want) in [
+            (
+                "a target that is not an equality",
+                RESPONDER,
+                "st != 0",
+                vec![],
+                Some(LadderStop::TargetNotEquality),
+            ),
+            (
+                "predicates on a design with wide arithmetic",
+                TRAP_UF_W48,
+                "ctrl == 0",
+                preds("data", 1),
+                Some(LadderStop::PredicatesOnWideArithmetic),
+            ),
+            (
+                "an abstraction undecided at the start",
+                TRAP_UF_W48,
+                "ctrl == 0",
+                vec![],
+                Some(LadderStop::UndecidedAtStart),
+            ),
+            (
+                "more free start predicates than it enumerates",
+                HELD,
+                "st == 0",
+                preds("st", 6),
+                Some(LadderStop::TooManyFreeStartPredicates { free: 8, cap: 4 }),
+            ),
+            ("a design it decides", RESPONDER, "st == 0", vec![], None),
+        ] {
+            let (verdict, stop) = verify_recoverability_scalable_explained(
+                design,
+                good,
+                &extra,
+                default_craig_source(),
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(stop, want, "{case}");
+            assert_eq!(
+                verdict == PropertyVerdict::Unknown,
+                stop.is_some(),
+                "{case}: a stop exactly on unknown ({verdict:?})"
+            );
+        }
+    }
+
+    /// mununu#1384 — every stop has a sentence that says what happened and then what the
+    /// request can change or that it is a limit; the error of the refinement loop is in it.
+    #[test]
+    fn x1384_every_stop_says_what_happened_and_what_can_be_done() {
+        let stops = [
+            LadderStop::TargetNotEquality,
+            LadderStop::ArrayFreeModelUndecided,
+            LadderStop::PredicatesOnWideArithmetic,
+            LadderStop::RefinementFailed("the solver returned no model".to_string()),
+            LadderStop::TooManyFreeStartPredicates { free: 8, cap: 4 },
+            LadderStop::UndecidedAtStart,
+        ];
+        for stop in &stops {
+            // Exhaustive: a new stop does not compile until it has a row above.
+            match stop {
+                LadderStop::TargetNotEquality
+                | LadderStop::ArrayFreeModelUndecided
+                | LadderStop::PredicatesOnWideArithmetic
+                | LadderStop::RefinementFailed(_)
+                | LadderStop::TooManyFreeStartPredicates { .. }
+                | LadderStop::UndecidedAtStart => {}
+            }
+            let line = stop.one_line();
+            assert!(line.starts_with(&stop.what()), "{line}");
+            assert!(
+                line.contains("limitation") || line.contains("limit of") || line.contains("`--"),
+                "{line}"
+            );
+            assert!(!stop.what().contains("`--"), "{}", stop.what());
+        }
+        assert!(
+            stops[3].one_line().contains("the solver returned no model"),
+            "{}",
+            stops[3].one_line()
+        );
+    }
+
+    /// mununu#1384 — the verb's attribution carries the ladder's stop when the exact engine
+    /// stepped aside and the ladder answered `unknown`, with and without the refine path.
+    #[test]
+    fn x1384_the_attribution_of_an_unknown_carries_the_ladders_stop() {
+        for (good, want) in [
+            ("st != 0", LadderStop::TargetNotEquality),
+            ("st == 0", LadderStop::UndecidedAtStart),
+        ] {
+            let (verdict, attribution) = verify_recoverability_explained(
+                X1384_MEM_READ,
+                good,
+                &[],
+                &ExactSymbolicOptions::default(),
+            )
+            .expect("the verb runs");
+            assert_eq!(verdict, PropertyVerdict::Unknown, "{good}");
+            assert_eq!(
+                attribution.engine,
+                RecoverabilityEngine::CubeLadder,
+                "{good}"
+            );
+            assert!(attribution.exact_abstention_reason.is_some(), "{good}");
+            assert_eq!(attribution.ladder_stop, Some(want.clone()), "{good}");
+            let (verdict, _, attribution) =
+                verify_recoverability_refined_explained(X1384_MEM_READ, good, &[], &[], false)
+                    .expect("the refined verb runs");
+            assert_eq!(verdict, PropertyVerdict::Unknown, "{good} (refined)");
+            assert_eq!(attribution.ladder_stop, Some(want), "{good} (refined)");
+        }
+    }
+
+    /// mununu#1384 — under the refine path an input error is the error the plain path gives:
+    /// a target that is not a register comparison, and a model that does not parse. Both were
+    /// `unknown` with no attribution.
+    #[test]
+    fn x1384_an_input_error_on_the_refine_path_is_the_plain_paths_error() {
+        for (case, model, good) in [
+            (
+                "a target that is not a comparison",
+                RESPONDER,
+                "not an atom",
+            ),
+            (
+                "a model that does not parse",
+                "1 sort bitvec\n2 nonsense 1\n",
+                "st == 0",
+            ),
+        ] {
+            let plain =
+                verify_recoverability_explained(model, good, &[], &ExactSymbolicOptions::default())
+                    .map(|(v, _)| v)
+                    .expect_err(case);
+            let refined = verify_recoverability_refined_explained(model, good, &[], &[], false)
+                .map(|(v, _, _)| v)
+                .expect_err(case);
+            assert_eq!(refined, plain, "{case}");
+        }
     }
 
     #[test]
@@ -5266,7 +5709,8 @@ mod tests {
         const TOGGLE: &str =
             "1 sort bitvec 1\n2 state 1 flag\n3 zero 1\n4 init 1 2 3\n5 not 1 2\n6 next 1 2 5\n";
         let (verdict, refinement) =
-            verify_recoverability_refined(TOGGLE, "flag == 0", &[], &[], false);
+            verify_recoverability_refined(TOGGLE, "flag == 0", &[], &[], false)
+                .expect("the refined verb runs");
         assert_eq!(verdict, PropertyVerdict::Holds);
         assert!(
             refinement.is_empty(),
@@ -5282,7 +5726,8 @@ mod tests {
         const STUCK: &str =
             "1 sort bitvec 1\n2 state 1 flag\n3 zero 1\n4 init 1 2 3\n5 next 1 2 3\n";
         let (verdict, refinement) =
-            verify_recoverability_refined(STUCK, "flag == 1", &[], &[], false);
+            verify_recoverability_refined(STUCK, "flag == 1", &[], &[], false)
+                .expect("the refined verb runs");
         assert_ne!(
             verdict,
             PropertyVerdict::Holds,
@@ -5344,9 +5789,8 @@ mod tests {
     }
 
     /// Config-partition — a design whose recovery does NOT depend on `mode` (`busy` always recovers):
-    /// an EXPLICIT spec is still reported as asked (every named value holds — the scoped answer), and
-    /// [`depends_on_config`] is what says the partition carries nothing the bare verdict did not
-    /// (the auto axis collapses on it; mununu#634 stopped the explicit path from doing the same).
+    /// an EXPLICIT spec is still reported as asked (every named value holds — the scoped answer;
+    /// mununu#634 stopped it from collapsing to `None`).
     #[test]
     fn config_partition_reports_an_explicit_config_independent_spec_as_all_holds() {
         const INDEP: &str = "\
@@ -5369,10 +5813,6 @@ mod tests {
         .expect("an explicit spec is reported as asked");
         assert_eq!(part.holds.len(), 4, "{part:?}");
         assert!(part.violated.is_empty() && part.unknown.is_empty());
-        assert!(
-            !depends_on_config(&part),
-            "recovery independent of `mode`: one non-empty cell"
-        );
     }
 
     /// mununu#634 — `--partition mode=3`, ONE value: the scoped verdict the user asked for ("under
@@ -5390,7 +5830,6 @@ mod tests {
         );
         assert!(part.holds.is_empty() && part.unknown.is_empty() && part.vacuous.is_empty());
         assert!(!part.exhaustive, "one of four values enumerated");
-        assert!(!depends_on_config(&part));
         // The refined verb composes it: the canonical verdict is unchanged and the one cell rides along.
         let (verdict, refinement) = verify_recoverability_refined(
             MODE_DEP,
@@ -5398,7 +5837,8 @@ mod tests {
             &[],
             &[("mode".to_string(), vec![3])],
             false,
-        );
+        )
+        .expect("the refined verb runs");
         assert_ne!(verdict, PropertyVerdict::Skipped);
         let part = refinement
             .config_partition
@@ -5424,75 +5864,48 @@ mod tests {
 11 next 1 4 10
 ";
 
-    /// Slice 2b — AUTO config identification. With NO user-named config, the design's detected reset
-    /// (`rst_n`) is the config axis: `auto_config_partition` partitions `AG EF(busy==0)` over {reset,
-    /// operational} → `ConfigDependent{holds:[rst_n=0], violated:[rst_n=1]}` (the OpenTitan pattern,
-    /// reproduced synthetically).
+    /// mununu#1342 — bare `--refine` infers no config axis. It used to partition over the reset
+    /// the design's structure suggested (`rst_n` here) and report {held in reset: holds,
+    /// operational: violated}. The reset is declared instead: held (`--reset rst_n=low`), the
+    /// verdict is the operational one; named (`--partition rst_n=0,1`), the partition is the one
+    /// asked for.
     #[test]
-    fn auto_config_partition_reveals_reset_dependent_recoverability() {
-        let part = auto_config_partition(RESET_DEP, "busy == 0")
-            .expect("recovery depends on the detected reset ⇒ a ConfigDependent partition");
-        assert_eq!(
-            part.holds,
-            vec![vec![("rst_n".to_string(), 0)]],
-            "held-in-reset (rst_n=0) recovers"
-        );
-        assert_eq!(
-            part.violated,
-            vec![vec![("rst_n".to_string(), 1)]],
-            "operationally (rst_n=1) `busy` traps"
-        );
-        assert!(part.unknown.is_empty() && part.vacuous.is_empty());
-    }
-
-    /// Slice 2b control — a design whose recovery does NOT depend on its reset (`busy` always clears)
-    /// yields NO auto partition: reset-independent, the bare verdict already says it.
-    #[test]
-    fn auto_config_partition_none_when_reset_independent() {
-        const RESET_INDEP: &str = "\
-1 sort bitvec 1
-2 input 1 rst_n
-3 input 1 start
-4 state 1 busy
-5 zero 1
-6 init 1 4 5
-7 not 1 4
-8 and 1 3 7
-9 ite 1 2 8 5
-10 next 1 4 9
-";
-        assert!(
-            auto_config_partition(RESET_INDEP, "busy == 0").is_none(),
-            "recovery independent of the reset ⇒ no auto partition"
-        );
-    }
-
-    /// Slice 2b control — no reset input, no reset mux ⇒ nothing to auto-identify. (The `mode`-gated
-    /// MODE_DEP IS config-dependent, but on a config REGISTER auto cannot name; the user must pass
-    /// `--partition mode=…`. This asserts auto stays silent rather than guessing.)
-    #[test]
-    fn auto_config_partition_none_without_a_reset() {
-        assert!(
-            auto_config_partition(MODE_DEP, "busy == 0").is_none(),
-            "no reset detected ⇒ auto abstains (mode is a config register, named via --partition)"
-        );
-    }
-
-    /// Slice 2b end-to-end — bare `--refine` (empty `config_specs`) auto-populates `config_partition`
-    /// from the detected reset. The canonical verdict stays HOLDS (the free reset can always recover),
-    /// while the refinement reveals the operational trap.
-    #[test]
-    fn verify_recoverability_refined_auto_populates_config_partition_from_reset() {
+    fn x1342_bare_refine_infers_no_reset_axis_and_a_declared_reset_gives_the_operational_verdict() {
         let (verdict, refinement) =
-            verify_recoverability_refined(RESET_DEP, "busy == 0", &[], &[], false);
+            verify_recoverability_refined(RESET_DEP, "busy == 0", &[], &[], false)
+                .expect("the refined verb runs");
         assert_eq!(
             verdict,
             PropertyVerdict::Holds,
             "free reset ⇒ EF(busy==0) from every state ⇒ AG EF HOLDS"
         );
+        assert!(
+            refinement.config_partition.is_none(),
+            "no axis is inferred: {:?}",
+            refinement.config_partition
+        );
+
+        let (held, _) = apply_pins(RESET_DEP, &[("rst_n".to_string(), 1)], &[], &[])
+            .expect("`rst_n` is an input");
+        let (verdict, _) = verify_recoverability_refined(&held, "busy == 0", &[], &[], false)
+            .expect("the refined verb runs");
+        assert_eq!(
+            verdict,
+            PropertyVerdict::Violated,
+            "the reset declared and held: operationally `busy` traps"
+        );
+
+        let (_, refinement) = verify_recoverability_refined(
+            RESET_DEP,
+            "busy == 0",
+            &[],
+            &[("rst_n".to_string(), vec![0, 1])],
+            false,
+        )
+        .expect("the refined verb runs");
         let part = refinement
             .config_partition
-            .expect("bare --refine auto-identifies the reset config axis");
+            .expect("a named axis is partitioned over");
         assert_eq!(part.holds, vec![vec![("rst_n".to_string(), 0)]]);
         assert_eq!(part.violated, vec![vec![("rst_n".to_string(), 1)]]);
     }
@@ -5546,7 +5959,8 @@ mod tests {
     #[test]
     fn refined_verdict_carries_discovered_assumption_without_changing_verdict() {
         let (verdict, refinement) =
-            verify_recoverability_refined(EN_TRAP, "st == 0", &[], &[], true);
+            verify_recoverability_refined(EN_TRAP, "st == 0", &[], &[], true)
+                .expect("the refined verb runs");
         assert_eq!(
             verdict,
             PropertyVerdict::Violated,
@@ -5703,7 +6117,8 @@ mod tests {
     #[test]
     fn refined_verdict_falls_back_to_env_strategy_when_no_constant_hold() {
         let (verdict, refinement) =
-            verify_recoverability_refined(POSITIONAL_TRAP, "st == 0", &[], &[], true);
+            verify_recoverability_refined(POSITIONAL_TRAP, "st == 0", &[], &[], true)
+                .expect("the refined verb runs");
         assert_eq!(
             verdict,
             PropertyVerdict::Violated,
@@ -5746,7 +6161,8 @@ mod tests {
     #[test]
     fn refined_verdict_no_assumption_when_already_holds() {
         let (verdict, refinement) =
-            verify_recoverability_refined(RESET_DEP, "busy == 0", &[], &[], true);
+            verify_recoverability_refined(RESET_DEP, "busy == 0", &[], &[], true)
+                .expect("the refined verb runs");
         assert_eq!(verdict, PropertyVerdict::Holds);
         assert!(
             refinement.holds_under.is_empty(),
@@ -5804,42 +6220,52 @@ mod tests {
 18 next 1 6 17
 ";
 
-    /// A→B COMPOSITION on the REAL-RTL shape (async reset, NO init line) — proves `inject_reset_init` in
-    /// `operational_reset_init_model` is what makes the composition reach lifted RTL: the operational model
-    /// starts from the reset state (IDLE), so discovery finds `rst_n == 1 && err == 0` (avoid the fault
-    /// strobe). Without the init injection, the havoc start would leave `holds_under` empty.
+    /// The REAL-RTL shape (async reset, NO init line), mununu#1342 — the reset is declared
+    /// (`--reset rst_n=low`): the model starts from the state it leaves (IDLE) and holds it
+    /// inactive, so the base verdict is the operational one, VIOLATED, and assumption discovery
+    /// on it finds `err == 0` (avoid the fault strobe). The post-reset start used to be written in
+    /// by the A→B composition from the reset the structure suggested, under a base HOLDS that the
+    /// free reset gave.
     #[test]
-    fn refined_verdict_composition_reaches_no_init_async_reset_shape() {
-        let (verdict, refinement) =
-            verify_recoverability_refined(CEF_LIKE_NO_INIT, "st == 0", &[], &[], true);
-        assert_eq!(verdict, PropertyVerdict::Holds, "free reset ⇒ base HOLDS");
+    fn x1342_a_declared_reset_gives_the_no_init_shape_its_start_and_discovery_its_model() {
+        let (held, applied) = apply_pins(CEF_LIKE_NO_INIT, &[("rst_n".to_string(), 1)], &[], &[])
+            .expect("`rst_n` is an input");
         assert!(
-            refinement
-                .config_partition
-                .as_ref()
-                .is_some_and(|p| p.violated.contains(&vec![("rst_n".to_string(), 1)])),
-            "config_partition localizes operational rst_n=1: {:?}",
-            refinement.config_partition
+            applied.is_empty(),
+            "a declared reset is no pin: {applied:?}"
+        );
+        let (verdict, refinement) = verify_recoverability_refined(&held, "st == 0", &[], &[], true)
+            .expect("the refined verb runs");
+        assert_eq!(
+            verdict,
+            PropertyVerdict::Violated,
+            "operationally the fault traps"
         );
         assert!(
             refinement
                 .holds_under
                 .iter()
-                .any(|a| a.phi == "rst_n == 1 && err == 0" && a.non_vacuous),
-            "reset-init operational composition finds rst_n==1 && err==0: {:?}",
+                .any(|a| a.phi.contains("err == 0") && a.non_vacuous),
+            "discovery on the declared-reset model finds err == 0: {:?}",
             refinement.holds_under
         );
     }
 
-    /// A→B COMPOSITION — the base `AG EF(st==0)` HOLDS via the free-reset escape, so `config_partition`
-    /// (capability A) localizes the operational trap (violated:[rst=1]) and assumption discovery
-    /// (capability B) runs WITHIN that config to surface the operational enabling assumption
-    /// `rst == 1 && en == 1`. Capability A says WHICH config is bad; capability B says how to recover
-    /// under it. Canonical verdict stays HOLDS (conditional-only, unchanged).
+    /// A→B COMPOSITION — the base `AG EF(st==0)` HOLDS via the free-reset escape; the caller names
+    /// the reset as the config axis (`--partition rst=0,1`: nothing is inferred, mununu#1342), so
+    /// `config_partition` (capability A) localizes the operational trap (violated:[rst=1]) and
+    /// assumption discovery (capability B) runs WITHIN that config to surface the operational
+    /// enabling assumption `rst == 1 && en == 1`. Canonical verdict stays HOLDS (conditional-only).
     #[test]
     fn refined_verdict_composes_config_partition_with_assumption_discovery() {
-        let (verdict, refinement) =
-            verify_recoverability_refined(RESET_GATE_TRAP, "st == 0", &[], &[], true);
+        let (verdict, refinement) = verify_recoverability_refined(
+            RESET_GATE_TRAP,
+            "st == 0",
+            &[],
+            &[("rst".to_string(), vec![0, 1])],
+            true,
+        )
+        .expect("the refined verb runs");
         assert_eq!(
             verdict,
             PropertyVerdict::Holds,
@@ -5848,7 +6274,7 @@ mod tests {
         let part = refinement
             .config_partition
             .as_ref()
-            .expect("auto reset config_partition localizes the operational trap");
+            .expect("the named reset axis localizes the operational trap");
         assert!(
             part.violated.contains(&vec![("rst".to_string(), 1)]),
             "operational (rst=1) traps: {part:?}"
@@ -5881,7 +6307,8 @@ mod tests {
     /// Actionable-⊥ diagnosis on a YOSYS-LIFT shape — the gating obstacles are UNNAMED internal
     /// registers (as in i2c's `scl_padoen_o` cone: the 16-bit SCL prescaler is unnamed). Pre-fix the
     /// diagnosis was symbol-gated and returned `is_empty()` ("coarse-but-closable") — a false negative.
-    /// The fix must localize the unnamed down-counter + unnamed wide datapath by `nid`.
+    /// The fix must localize the unnamed down-counter + unnamed wide datapath: since mununu#1320
+    /// by the named signal that reads them (`flag`) and their width, not by a node id.
     #[test]
     fn recoverability_bot_diagnosis_localizes_unnamed_lift_obstacles() {
         // flag' = (cnt == 0); cnt is an UNNAMED 8-bit down-counter; data is an UNNAMED 16-bit datapath
@@ -5899,13 +6326,13 @@ mod tests {
         );
         assert_eq!(
             diag.uncertified_counters,
-            vec![("nid5(8-bit)".to_string(), 8)],
-            "the unnamed 8-bit down-counter is reported by nid"
+            vec![("unnamed storage read by flag (8-bit)".to_string(), 8)],
+            "the unnamed 8-bit down-counter is reported by what reads it"
         );
         assert_eq!(
             diag.wide_influences,
-            vec![("nid6(16-bit)".to_string(), 16)],
-            "the unnamed 16-bit datapath the recovery rides is reported by nid"
+            vec![("unnamed storage read by flag (16-bit)".to_string(), 16)],
+            "the unnamed 16-bit datapath the recovery rides is reported by what reads it"
         );
         assert!(diag.hint().contains("ranking certificate"));
     }
@@ -5927,7 +6354,7 @@ mod tests {
         );
         assert_eq!(
             diag.uncertified_counters,
-            vec![("nid4(8-bit)".to_string(), 8)],
+            vec![("unnamed storage read by flag (8-bit)".to_string(), 8)],
             "seeded from `output out`, the walk reaches the unnamed 8-bit down-counter"
         );
     }
@@ -6397,7 +6824,13 @@ mod tests {
     fn p1a_select_guard_discovery_sees_through_resetmux_uext() {
         // (a) DISCOVERY: the index (`16 ite …`, unsymboled) resolves to `u.key` via the
         //     `17 uext 5 16 0 u.key` observable-copy see-through; array is the `$mem` state.
-        let file = crate::adapter::btor2::parser::parse(AGR_SMALL_MEM).expect("parse");
+        //     The reset is held inactive, as a run that declares it leaves the model: behind a
+        //     reset still free the index is a function of that input, not `u.key` (mununu#1346).
+        let (pinned, _) = crate::adapter::btor2::pin::pin_inputs_to_constants(
+            AGR_SMALL_MEM,
+            &[("rst_n".to_string(), 1)],
+        );
+        let file = crate::adapter::btor2::parser::parse(&pinned).expect("parse");
         let atoms = select_guard_atoms(&file);
         assert!(
             atoms.contains(&("u.mem".to_string(), "u.key".to_string(), 3)),
@@ -6549,9 +6982,11 @@ mod tests {
     /// so every register starts at any value and no reset is named as held.
     #[test]
     fn x1285_recoverability_names_the_registers_that_start_at_any_value() {
-        let pins = [("rst_ni".to_string(), 1u64)];
-        let (model, applied) = apply_pins(ONE_UNRESET, &pins).expect("the reset is an input");
-        let notes = start_value_notes(ONE_UNRESET, &model, &applied);
+        let resets = [("rst_ni".to_string(), 1u64)];
+        let (model, applied) =
+            apply_pins(ONE_UNRESET, &resets, &[], &[]).expect("the reset is an input");
+        assert!(applied.is_empty(), "{applied:?}");
+        let notes = start_value_notes(&model, &resets);
         assert_eq!(notes.len(), 1, "{notes:#?}");
         assert_eq!(notes[0].kind, "free-start-values");
         assert_eq!(notes[0].items, vec!["u_q".to_string()]);
@@ -6562,28 +6997,87 @@ mod tests {
         );
         assert!(notes[0].detail.contains("VIOLATED"), "{}", notes[0].detail);
 
-        let (model, applied) = apply_pins(ONE_UNRESET, &[]).expect("no pin");
-        let notes = start_value_notes(ONE_UNRESET, &model, &applied);
-        assert_eq!(notes.len(), 1, "{notes:#?}");
+        let (model, _) = apply_pins(ONE_UNRESET, &[], &[], &[]).expect("nothing declared");
+        let notes = start_value_notes(&model, &[]);
+        // The free-start note, then the reset-escape note (mununu#1342), which is unconditional.
+        assert_eq!(notes.len(), 2, "{notes:#?}");
+        assert_eq!(notes[1].kind, "no-reset-declared");
         assert_eq!(
             notes[0].items,
             vec!["c_q".to_string(), "u_q".to_string()],
             "both registers, the unnamed cell under its alias"
         );
         assert!(
-            notes[0].summary.contains("no reset was held inactive"),
+            notes[0].summary.contains("no reset was declared"),
             "{}",
             notes[0].summary
         );
 
-        // A pin that is not a reset is not named as one.
-        let pins = [("en_i".to_string(), 1u64)];
-        let (model, applied) = apply_pins(ONE_UNRESET, &pins).expect("an input");
-        let notes = start_value_notes(ONE_UNRESET, &model, &applied);
-        assert!(
-            notes[0].summary.contains("no reset was held inactive"),
-            "{}",
-            notes[0].summary
+        // mununu#1342 — a pin is a tie and nothing more, whatever the input: pinning the reset
+        // writes no start state, and it is not named as a held reset.
+        let pins = [("rst_ni".to_string(), 1u64)];
+        let (model, applied) = apply_pins(ONE_UNRESET, &[], &pins, &[]).expect("an input");
+        assert_eq!(applied, vec!["rst_ni=1".to_string()]);
+        let notes = start_value_notes(&model, &[]);
+        assert_eq!(
+            notes[0].items,
+            vec!["c_q".to_string(), "u_q".to_string()],
+            "a pinned reset seeds nothing"
         );
+        // One signal declared and pinned is refused with what to keep.
+        let err = apply_pins(ONE_UNRESET, &resets, &pins, &[]).expect_err("declared and pinned");
+        assert!(
+            err.contains("`rst_ni`") && err.contains("keep the `--reset`"),
+            "{err}"
+        );
+    }
+
+    /// mununu#1342 — a `--partition` axis the decided model no longer has free is refused, not
+    /// silently decided on one model under different labels: a declared reset (held), a pinned
+    /// input (tied), and a name that is no input.
+    #[test]
+    fn x1342_a_partition_over_a_held_reset_a_pin_or_no_input_is_refused() {
+        let rst = vec![("rst_ni".to_string(), 1)];
+        let axis = |name: &str| vec![(name.to_string(), vec![0, 1])];
+        let err = apply_pins(ONE_UNRESET, &rst, &[], &axis("rst_ni")).expect_err("held reset");
+        assert!(
+            err.contains("declared a reset") && err.contains("drop its"),
+            "{err}"
+        );
+        let err = apply_pins(ONE_UNRESET, &[], &rst, &axis("rst_ni")).expect_err("pinned");
+        assert!(err.contains("is pinned"), "{err}");
+        let err = apply_pins(ONE_UNRESET, &[], &[], &axis("no_such")).expect_err("no input");
+        assert!(
+            err.contains("no input of the model is named `no_such`"),
+            "{err}"
+        );
+        apply_pins(ONE_UNRESET, &[], &[], &axis("rst_ni")).expect("a free input is an axis");
+    }
+
+    /// mununu#1342 — with no reset declared the report says that every input is free, whether or
+    /// not a register starts free; with one declared it does not.
+    #[test]
+    fn x1342_recoverability_says_no_reset_was_declared_and_nothing_was_inferred() {
+        // Every register initialised: no free-start note, so the no-reset note says it.
+        const INITIALISED: &str = "\
+1 sort bitvec 1
+2 input 1 rst_ni
+3 zero 1
+4 state 1 q
+5 init 1 4 3
+6 next 1 4 2
+";
+        let said = |model: &str, resets: &[(String, u64)]| -> usize {
+            start_value_notes(model, resets)
+                .iter()
+                .filter(|n| n.kind == "no-reset-declared")
+                .count()
+        };
+        let declared = [("rst_ni".to_string(), 1)];
+        // The note is there with or without a register that starts free.
+        assert_eq!(said(INITIALISED, &[]), 1);
+        assert_eq!(said(ONE_UNRESET, &[]), 1);
+        assert_eq!(said(INITIALISED, &declared), 0);
+        assert_eq!(said(ONE_UNRESET, &declared), 0);
     }
 }

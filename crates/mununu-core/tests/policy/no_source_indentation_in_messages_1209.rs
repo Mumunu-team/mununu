@@ -16,11 +16,19 @@
 //! purpose — a `key:    value` block, embedded SystemVerilog — and each such site is named in
 //! [`ALIGNED`] by file and item, with what it lays out. An entry that no longer matches fails
 //! the test, so the list cannot outlive the code it excuses.
+//!
+//! mununu#1220 — the other way to lose the backslash keeps the line break: the literal still
+//! compiles, and the message breaks mid-sentence with the next source line's indentation after
+//! the break. So the second rule: no ordinary literal of the non-test code holds a line break
+//! the source wrote. A line the program means to break is written `\n`, alone or before a
+//! continuation; text that is laid out over lines as a whole (embedded source, a help block) is
+//! a raw string, which the rule does not read.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::remedies_name_real_flags_1106::{repo_root, rust_files_under, string_literals};
+use crate::remedies_name_real_flags_1106::{repo_root, rust_files_under};
+use crate::source_scan::literals;
 
 /// The shortest run that is flagged. rustfmt indents the second line of a wrapped literal with
 /// its argument, eight or more columns inside a function body, so a lost continuation leaves at
@@ -161,7 +169,8 @@ fn declared_name(line: &str) -> Option<&str> {
 fn gaps_of(src: &str) -> Vec<Gap> {
     let lines: Vec<&str> = src.lines().collect();
     let mut out = Vec::new();
-    for (line, raw) in string_literals(src) {
+    for lit in literals(src) {
+        let (line, raw) = (lit.line, lit.text);
         let found = gaps_in(&raw);
         if found.is_empty() {
             continue;
@@ -178,6 +187,48 @@ fn gaps_of(src: &str) -> Vec<Gap> {
                 line: line + below,
                 width,
             });
+        }
+    }
+    out
+}
+
+/// mununu#1220 — the line breaks an ordinary literal holds that the source wrote and no
+/// backslash continues: `(line of the break, item)`. A raw string is not read.
+fn line_breaks_of(src: &str) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::new();
+    for lit in literals(src) {
+        if lit.raw {
+            continue;
+        }
+        let chars: Vec<char> = lit.text.chars().collect();
+        let mut below = 0usize;
+        for (i, c) in chars.iter().enumerate() {
+            if *c != '\n' {
+                continue;
+            }
+            // A continuation is an unescaped backslash right before the break (a `\r` of a
+            // CRLF checkout between them).
+            let before = if i > 0 && chars[i - 1] == '\r' {
+                i - 1
+            } else {
+                i
+            };
+            let backslashes = chars[..before]
+                .iter()
+                .rev()
+                .take_while(|c| **c == '\\')
+                .count();
+            if backslashes % 2 == 0 {
+                let item = lines[..lit.line.min(lines.len())]
+                    .iter()
+                    .rev()
+                    .find_map(|l| declared_name(l))
+                    .unwrap_or("(no item above)")
+                    .to_string();
+                out.push((lit.line + below, item));
+            }
+            below += 1;
         }
     }
     out
@@ -303,6 +354,83 @@ mod tests {
             ("escaped_backslash".to_string(), 12, 6),
             ("table".to_string(), 19, 10),
             ("HEADER".to_string(), 21, 12),
+        ]
+    );
+}
+
+/// mununu#1220 — the second way to lose a continuation: the backslash goes and the line break
+/// stays. No ordinary literal of the product code holds a line break the source wrote.
+#[test]
+fn x1220_no_ordinary_literal_holds_a_line_break_the_source_wrote() {
+    let root = repo_root();
+    let mut crates: Vec<_> = std::fs::read_dir(root.join("crates"))
+        .expect("the crates directory")
+        .flatten()
+        .map(|e| e.path().join("src"))
+        .filter(|src| src.is_dir())
+        .collect();
+    crates.sort();
+    let mut report = String::new();
+    let mut scanned = 0usize;
+    for dir in &crates {
+        for file in rust_files_under(dir) {
+            let src = std::fs::read_to_string(&file).expect("a source file");
+            scanned += 1;
+            for (line, item) in line_breaks_of(&src) {
+                report.push_str(&format!("  {}:{line}, in `{item}`\n", rel(&root, &file)));
+            }
+        }
+    }
+    assert!(
+        scanned > 100,
+        "{scanned} source files under crates/*/src — the walk broke"
+    );
+    assert!(
+        report.is_empty(),
+        "a string literal holds a line break the source wrote, with no backslash before it:\n\
+         {report}\
+         If the sentence only wraps there, put the backslash back at the end of the line. If \
+         the program means to break the line, write `\\n` and then the backslash. If the text \
+         is laid out over lines as a whole (embedded source, a help block), make it a raw string."
+    );
+}
+
+/// The control of the line-break rule: a lost backslash is flagged on the line of the break;
+/// a continuation, an emitted `\n` before a continuation, an escaped backslash before a
+/// continuation, a raw string over several lines and a test module are passed.
+#[test]
+fn x1220_the_scan_tells_a_lost_backslash_from_a_continuation_and_a_raw_string() {
+    let probe = concat!(
+        "fn lost() -> &'static str {\n",
+        "    \"the budget expired.\n",
+        "     The verdict is not known\"\n",
+        "}\n",
+        "fn wrapped() -> &'static str {\n",
+        "    \"the budget expired. \\\n",
+        "     The verdict is not known\"\n",
+        "}\n",
+        "fn emitted() -> &'static str {\n",
+        "    \"first line\\n\\\n",
+        "     second line\"\n",
+        "}\n",
+        "fn escaped_backslash_then_lost() -> &'static str {\n",
+        "    \"a path ends in \\\\\n",
+        "     and the text goes on\"\n",
+        "}\n",
+        "const SOURCE: &str = r#\"module m;\n",
+        "  wire \"w\";\n",
+        "endmodule\"#;\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    const T: &str = \"a test may\n",
+        "    break where it likes\";\n",
+        "}\n",
+    );
+    assert_eq!(
+        line_breaks_of(probe),
+        vec![
+            (2, "lost".to_string()),
+            (14, "escaped_backslash_then_lost".to_string()),
         ]
     );
 }

@@ -200,9 +200,298 @@ fn context_eval_reports_satisfying_states() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// mununu#1350 — the issue's model through the verb: `B` carries `go` only on a state it
+/// cannot reach, so under synchronisation on shared labels `go` never fires in `P`, and the
+/// sanity report lists it as never firing. Before, the fold `(A ∥ B) ∥ C` lost `go` from the
+/// intermediate product's alphabet and `C` fired it freely.
+#[test]
+fn x1350_context_eval_blocks_a_label_the_intermediate_product_never_reaches()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("repro_1350.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context repro_bug {
+    automata {
+        automaton A {
+            controllable { }
+            states { state A0 initial; state A1; }
+            transitions {
+                transition A0 -> A1 on label tick;
+                transition A1 -> A0 on label tick;
+                transition A0 -> A0 on label x;
+            }
+        }
+        automaton B {
+            controllable { }
+            states { state B0 initial; state B1; }
+            transitions {
+                transition B1 -> B1 on label x;
+                transition B1 -> B1 on label go;
+            }
+        }
+        automaton C {
+            controllable { }
+            states { state C0 initial; }
+            transitions { transition C0 -> C0 on label go; }
+        }
+    }
+    composition { asynchronous P { members [A, B, C]; } }
+    mu_formulas { formula go_never { over P; body = nu X. (([labels = {go}] false) && [true] X); } }
+}
+"#,
+    )?;
+    let file = path.to_str().unwrap();
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "eval",
+            "--automaton",
+            "P",
+            "--formula",
+            "go_never",
+            file,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Initial states satisfying: 1/1"));
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "eval",
+            "--automaton",
+            "P",
+            "--sanity",
+            file,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("label never fires: go"));
+    Ok(())
+}
+
+/// mununu#1353 — `context eval --minimize` evaluates on a model that keeps its label names: a
+/// guarded box over a label that fires from the start is violated, as it is without
+/// `--minimize`. Before, the minimised model had no label names, so `[labels = {go}] false`
+/// held vacuously.
+#[test]
+fn x1353_context_eval_minimize_keeps_the_label_names() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("repro_1353.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context M {
+    automata {
+        automaton S {
+            controllable { }
+            states { state S0 initial; state S1; state S2; }
+            transitions {
+                transition S0 -> S1 on label go;
+                transition S0 -> S2 on label go;
+                transition S1 -> S1 on label tick;
+                transition S2 -> S2 on label tick;
+            }
+        }
+    }
+    mu_formulas {
+        formula go_never { over S; body = [labels = {go}] false; }
+        formula go_possible { over S; body = <labels = {go}> true; }
+    }
+}
+"#,
+    )?;
+    let file = path.to_str().unwrap();
+    for minimize in [false, true] {
+        // A violated formula exits 2 (the CI gate), a satisfied one 0.
+        for (formula, expected, code) in [
+            ("go_never", "Initial states satisfying: 0/1", 2),
+            ("go_possible", "Initial states satisfying: 1/1", 0),
+        ] {
+            let mut args = vec![
+                "--quiet",
+                "context",
+                "eval",
+                "--automaton",
+                "S",
+                "--formula",
+                formula,
+            ];
+            if minimize {
+                args.push("--minimize");
+            }
+            args.push(file);
+            assert_cmd::cargo::cargo_bin_cmd!("mununu")
+                .args(&args)
+                .assert()
+                .code(code)
+                .stdout(predicate::str::contains(expected));
+        }
+    }
+    Ok(())
+}
+
+/// mununu#1353 (the synthesis sibling) — a controller synthesised over the second automaton of a
+/// context carries that automaton's label names and classes in its `--emit-dsl` snapshot. Before,
+/// it was built over the context's shared label store, where the plant's label ids name another
+/// automaton's labels, and it declared no class.
+#[test]
+fn x1353_context_synth_emits_the_plant_label_names() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("two.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context two {
+    automata {
+        automaton A {
+            controllable { label a1; label a2; }
+            states { state A0 initial; state A1; }
+            transitions { transition A0 -> A1 on label a1; transition A1 -> A0 on label a2; }
+        }
+        automaton B {
+            controllable { label go; }
+            states { state B0 initial; state B1; }
+            transitions { transition B0 -> B1 on label go; transition B1 -> B0 on label back; }
+        }
+    }
+    mu_formulas { formula always { over B; body = nu X. ([] X); } }
+}
+"#,
+    )?;
+    let emitted = temp.path().join("controller.ctxdsl");
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "synth",
+            "--automaton",
+            "B",
+            "--formula",
+            "always",
+            "--emit-dsl",
+            emitted.to_str().unwrap(),
+            path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Realizable: yes"));
+    let dsl = fs::read_to_string(&emitted)?;
+    for name in ["go", "back"] {
+        assert!(
+            dsl.contains(&format!("label {name}")),
+            "`{name}` missing:\n{dsl}"
+        );
+    }
+    for name in ["a1", "a2"] {
+        assert!(
+            !dsl.contains(&format!("label {name}")),
+            "`{name}` is A's:\n{dsl}"
+        );
+    }
+    // The classes are the plant's: `back` is uncontrollable. Before, the controller declared no
+    // class and the snapshot called every step controllable (on every run; the wrong names came
+    // on 8 of 12 runs of 0.5.12, by the order the context registered its automata).
+    assert!(dsl.contains("on label go; // controllable"), "{dsl}");
+    assert!(dsl.contains("on label back; // uncontrollable"), "{dsl}");
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // `mununu verify` — the general N-source verification CLI (A2.5).
 // ---------------------------------------------------------------------------
+
+/// mununu#1362 — the regions of an XState parallel state interleave: one event per step, the
+/// regions with a transition on it move together and the others stay. Checked on the model
+/// `context eval` realises, by the steps it has from the initial state `(a0, b0)`:
+/// `GO` moves `a` alone; `E`, which `a` names only in `a1`, moves `b` alone; after `GO`, `E`
+/// moves both, and never one of the two. A machine with a guarded transition and a context
+/// variable realises too. Before the change the composition was synchronous: this machine had
+/// one reachable state, and the guarded one was refused as a dead synchronisation vector.
+#[test]
+fn x1362_xstate_parallel_regions_interleave_and_ignore_an_event_they_do_not_take()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let machine = |context: &str, a0_on: &str, properties: &[(&str, &str)]| {
+        let properties: Vec<String> = properties
+            .iter()
+            .map(|(name, formula)| {
+                format!(r#"{{ "name": "{name}", "formula": "{formula}", "role": "guarantee" }}"#)
+            })
+            .collect();
+        format!(
+            r#"{{ "id": "m", "initial": "sys", {context}
+              "states": {{ "sys": {{ "type": "parallel", "states": {{
+                "a": {{ "initial": "a0", "states": {{
+                    "a0": {{ "on": {{ {a0_on} }} }},
+                    "a1": {{ "on": {{ "E": "a2" }} }},
+                    "a2": {{}} }} }},
+                "b": {{ "initial": "b0", "states": {{
+                    "b0": {{ "on": {{ "E": "b1" }} }},
+                    "b1": {{}} }} }} }} }} }},
+              "__mununu": {{ "uncontrollable": ["GO", "E"], "properties": [{}] }} }}"#,
+            properties.join(", ")
+        )
+    };
+    // (property, formula, holds at the initial state)
+    let plain = [
+        ("go_moves_a_alone", "<GO> (sys_a_a1 && sys_b_b0)", true),
+        ("e_moves_b_alone", "<E> (sys_a_a0 && sys_b_b1)", true),
+        ("then_e_moves_both", "<GO> <E> (sys_a_a2 && sys_b_b1)", true),
+        (
+            "then_e_never_moves_one",
+            "<GO> <E> ((sys_a_a2 && sys_b_b0) || (sys_a_a1 && sys_b_b1))",
+            false,
+        ),
+    ];
+    // `a0` takes `E` to `a2` when `ready` is true; `ready` starts false and `ARM` assigns it
+    // true (mununu#1375: a variable is written by the machine's `assign` actions only, so the
+    // step that makes the guard true is the machine's own event).
+    let guarded = [
+        (
+            "e_guard_false_moves_b_alone",
+            "<E> (sys_a_a0 && sys_b_b1)",
+            true,
+        ),
+        ("e_guard_false_does_not_move_a", "<E> sys_a_a2", false),
+        (
+            "e_guard_true_moves_both",
+            "<ARM> <E> (sys_a_a2 && sys_b_b1)",
+            true,
+        ),
+    ];
+    let files = [
+        ("plain.xstate.json", "", r#""GO": "a1""#, &plain[..]),
+        (
+            "guarded.xstate.json",
+            r#""context": { "ready": false },"#,
+            r#""GO": "a1", "E": { "target": "a2", "guard": "ready_true" },
+               "ARM": { "actions": [{ "type": "assign", "params": { "ready": true } }] }"#,
+            &guarded[..],
+        ),
+    ];
+    for (file, context, a0_on, rows) in files {
+        let properties: Vec<(&str, &str)> = rows.iter().map(|(n, f, _)| (*n, *f)).collect();
+        fs::write(temp.path().join(file), machine(context, a0_on, &properties))?;
+        for (name, _, holds) in rows {
+            // Exit 2 is the verb's "does not hold at the initial state".
+            let (verdict, code) = if *holds { ("1/1", 0) } else { ("0/1", 2) };
+            assert_cmd::cargo::cargo_bin_cmd!("mununu")
+                .current_dir(temp.path())
+                .args(["--quiet", "context", "eval", file])
+                .args(["--automaton", "m_system", "--formula", name])
+                .assert()
+                .code(code)
+                .stdout(predicate::str::contains(format!(
+                    "Initial states satisfying: {verdict}"
+                )));
+        }
+    }
+    Ok(())
+}
 
 fn write_two_source_verify_project(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let light_ctxdsl = r#"
@@ -722,11 +1011,22 @@ const MERGE_ROWS: &[MergeRow] = &[
 /// `Err` when the output is not what the row's command prints (not JSON, a field of another
 /// type).
 fn reports_a_merge(report: MergeReport, stdout: &str) -> Result<bool, String> {
+    reports_a_note(report, stdout, MERGED_KIND, CAVEAT_LEVEL)
+}
+
+/// Whether `stdout` carries a lift note of `kind` at `level`, read where the row's command
+/// carries its lift notes; for `sv cdc-lint` (no notes of this kind: its report is the domains)
+/// it is whether more than one domain is listed.
+fn reports_a_note(
+    report: MergeReport,
+    stdout: &str,
+    kind: &str,
+    level: &str,
+) -> Result<bool, String> {
     let json = || -> Result<serde_json::Value, String> {
         serde_json::from_str(stdout).map_err(|e| format!("stdout is not JSON ({e})"))
     };
-    let is_the_caveat =
-        |n: &serde_json::Value| n["kind"] == MERGED_KIND && n["level"] == CAVEAT_LEVEL;
+    let is_the_caveat = |n: &serde_json::Value| n["kind"] == kind && n["level"] == level;
     let notes_under = |key: &str| -> Result<Option<Vec<serde_json::Value>>, String> {
         match json()?.get(key) {
             None => Ok(None),
@@ -746,7 +1046,7 @@ fn reports_a_merge(report: MergeReport, stdout: &str) -> Result<bool, String> {
             Ok(notes.iter().any(is_the_caveat))
         }
         MergeReport::PlanText => {
-            let head = format!("note [{CAVEAT_LEVEL}] {MERGED_KIND}:");
+            let head = format!("note [{level}] {kind}:");
             Ok(stdout.lines().any(|l| l.trim_start().starts_with(&head)))
         }
         MergeReport::Domains => {
@@ -894,8 +1194,9 @@ fn inverted_copy_design() -> String {
 /// mununu#1324 — over the binary, one row per `sv` verb and mode (the table above, so
 /// `sv verify-liveness` and `sv cegar` are called as verbs): a flop on an inverted copy of the
 /// input is the input's other edge. Without `--merge-clock-domains` every verb but `cdc-lint`
-/// refuses the design as both edges of `clk_a`, in words that offer no flag; `cdc-lint` never
-/// refuses and lists the copy under the input. With the flag every verb reports the merge, and
+/// lifts the design with one step per clock period and says so in a `clock-both-edges` note
+/// (mununu#1256; before it they refused the design as both edges of `clk_a`); `cdc-lint`
+/// lists the copy under the input. With the flag every verb reports the merge, and
 /// what it prints says neither verdict transfers. Before this change the verbs refused "2 clock
 /// domains" offering the flag, and under it said a VIOLATED was a run where they tick together.
 #[test]
@@ -929,19 +1230,22 @@ fn every_sv_verb_reads_an_inverted_copy_as_the_other_edge_of_its_clock()
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let verdict: Result<(), String> = if !merge && row.verb != "cdc-lint" {
-                if output.status.success() {
-                    Err("lifted both edges of `clk_a` by default".to_string())
-                } else if !stderr.contains("both edges of `clk_a`")
-                    || !stderr.contains("written as `posedge clk_b`: an inverted copy of `clk_a`")
-                    || !stderr.contains("a limit of the technique")
-                {
-                    Err(format!(
-                        "the refusal does not name both edges of `clk_a`: {stderr}"
-                    ))
-                } else if stderr.contains("--merge-clock-domains") {
-                    Err(format!("the refusal offers the flag: {stderr}"))
+                // mununu#1256 — both edges of `clk_a` and no other clock: lifted with one step
+                // per clock period, said in an informational note, and nothing merged.
+                if !output.status.success() {
+                    Err(format!("exit {:?}: {stderr}", output.status.code()))
                 } else {
-                    Ok(())
+                    match (
+                        reports_a_note(row.report, &stdout, "clock-both-edges", "info"),
+                        reports_a_merge(row.report, &stdout),
+                    ) {
+                        (Ok(true), Ok(false)) => Ok(()),
+                        (Ok(false), _) => Err(format!("no `clock-both-edges` note: {stdout}")),
+                        (_, Ok(true)) => {
+                            Err(format!("a merge reported without the flag: {stdout}"))
+                        }
+                        (Err(e), _) | (_, Err(e)) => Err(e),
+                    }
                 }
             } else if !output.status.success() {
                 Err(format!("exit {:?}: {stderr}", output.status.code()))
@@ -1138,5 +1442,278 @@ fn sv_cegar_lifts_the_design_its_lift_arguments_describe() -> Result<(), Box<dyn
         from_dir["iterations"].as_u64().is_some_and(|n| n > 0),
         "the run over the assembled design reports its iterations: {from_dir}"
     );
+    Ok(())
+}
+
+/// mununu#1307 / mununu#1308 — the shipped models that are not a document on their own, each
+/// with why: `(path under examples/, reason)`. Every other `.ctxdsl` and `.xstate.json` under
+/// `examples/` loads with `mununu context summarize <file>`. An entry that loads fails the
+/// test, so the list cannot outlive the reason it gives.
+const NOT_A_DOCUMENT_ON_ITS_OWN: &[(&str, &str)] = &[
+    (
+        "counters/counters_properties.ctxdsl",
+        "a sidecar of counters.ctxdsl: it is loaded with `--sidecar`",
+    ),
+    (
+        "industrial/codesign_uart/extract_verify_recipe/verify.template.ctxdsl",
+        "a template whose placeholders the recipe fills",
+    ),
+    (
+        "verify/rv5_4core_parameterised/core_pipeline.ctxdsl",
+        "a parameterised template the verify project instantiates",
+    ),
+    (
+        "industrial/codesign_nrf52_twim_i2c/firmware.ctxdsl",
+        "extractor output from before the emitter wrote `label` in a controllable block; \
+         regenerating needs a clang the extractor reads (mununu#1361)",
+    ),
+    (
+        "industrial/codesign_nrf52_twim_i2c/firmware_buggy.ctxdsl",
+        "the same (mununu#1361)",
+    ),
+];
+
+/// The model files under `dir`, as paths relative to `root` with `/` between components.
+fn model_files_under(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            model_files_under(root, &path, out);
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.ends_with(".ctxdsl") || name.ends_with(".xstate.json") {
+            let relative: Vec<String> = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            out.push(relative.join("/"));
+        }
+    }
+}
+
+/// mununu#1307 / mununu#1308 — every model the repository ships loads. Four did not, and no
+/// test read any of them: an XState example whose formula named a state by a name the adapter
+/// does not give it (and was refused or accepted depending on a hashed order), two "fixed"
+/// models whose formulas named a state the fix had removed, and the two files of mununu#1361.
+/// Each file is loaded three times: a refusal that comes and goes is a failure too.
+#[test]
+fn every_shipped_example_model_loads() -> Result<(), Box<dyn Error>> {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples")
+        .canonicalize()?;
+    let mut models = Vec::new();
+    for entry in fs::read_dir(&examples)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Two directories are not part of the repository (`.gitignore`): private corpora a
+        // developer's checkout may hold.
+        if entry.path().is_dir() && !matches!(name.as_str(), "syntcomp" | "scalable") {
+            model_files_under(&examples, &entry.path(), &mut models);
+        }
+    }
+    models.sort();
+    assert!(
+        models.len() > 80,
+        "{} models found under examples/ — the walk broke",
+        models.len()
+    );
+
+    let mut wrong = Vec::new();
+    let mut listed_and_met = 0usize;
+    for model in &models {
+        let listed = NOT_A_DOCUMENT_ON_ITS_OWN
+            .iter()
+            .find(|(path, _)| path == model);
+        let runs = if listed.is_some() { 1 } else { 3 };
+        for _ in 0..runs {
+            let output = assert_cmd::cargo::cargo_bin_cmd!("mununu")
+                .arg("--quiet")
+                .arg("context")
+                .arg("summarize")
+                .arg(examples.join(model))
+                .output()?;
+            match (listed, output.status.success()) {
+                (None, true) => {}
+                (Some(_), false) => listed_and_met += 1,
+                (None, false) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let last = stderr.lines().last().unwrap_or("").to_string();
+                    wrong.push(format!("  {model}: does not load: {last}"));
+                    break;
+                }
+                (Some((_, why)), true) => wrong.push(format!(
+                    "  {model}: loads, and is listed as not a document on its own ({why}) — \
+                     take it off the list"
+                )),
+            }
+        }
+    }
+    assert_eq!(
+        listed_and_met,
+        NOT_A_DOCUMENT_ON_ITS_OWN.len(),
+        "a listed file was not found under examples/ (moved or removed): {models:#?}"
+    );
+    assert!(
+        wrong.is_empty(),
+        "shipped example models and `mununu context summarize` disagree:\n{}\nFix the model, \
+         or list it in NOT_A_DOCUMENT_ON_ITS_OWN with why it is not loaded alone.",
+        wrong.join("\n")
+    );
+    Ok(())
+}
+
+const HOLD_BTOR2: &str = "1 sort bitvec 3\n2 state 1 cnt\n3 next 1 2 2\n";
+
+/// mununu#1267 — a sidecar that does not parse, at each place the command line takes one:
+/// `--sidecar` of `btor2 cegar` on its two engines, and the `<stem>.mununu.json` a loading
+/// verb picks up beside a BTOR2 model. Every reader in the engine took such a text as
+/// "nothing declared" and the run went on without a word; each place now refuses it with the
+/// file and the place of the error. (The loader's other place, beside an SV source, needs
+/// yosys and is held by the policy test `x1267_every_taker_of_a_user_sidecar_…`.)
+#[test]
+fn x1267_a_sidecar_that_does_not_parse_is_refused_where_the_command_line_takes_it()
+-> Result<(), Box<dyn Error>> {
+    const BAD: &str = "{ \"module\": \"m\",\n  \"signals\": [ { \"name\": \"cnt\", \"bounded_init\": \"three\" } ] }";
+    let temp = tempdir()?;
+    let model = temp.path().join("hold.btor2");
+    fs::write(&model, HOLD_BTOR2)?;
+    let given = temp.path().join("given.json");
+    fs::write(&given, BAD)?;
+
+    for engine in ["explicit", "symbolic"] {
+        assert_cmd::cargo::cargo_bin_cmd!("mununu")
+            .current_dir(temp.path())
+            .args(["--quiet", "btor2", "cegar", "hold.btor2"])
+            .args(["--formula", "nu X. ((cnt == 3) && [] X)"])
+            .args(["--predicate", "cnt == 3", "--engine", engine])
+            .args(["--sidecar", "given.json"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("`given.json` does not parse"))
+            .stderr(predicate::str::contains("line 2"));
+    }
+
+    // With no sidecar beside it the model loads; with the malformed one it is refused.
+    let summarize = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.current_dir(temp.path())
+            .args(["--quiet", "context", "summarize", "hold.btor2"]);
+        cmd
+    };
+    summarize().assert().success();
+    fs::write(temp.path().join("hold.mununu.json"), BAD)?;
+    summarize()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("hold.mununu.json` does not parse"))
+        .stderr(predicate::str::contains("line 2"));
+    Ok(())
+}
+
+/// mununu#1263 — a sidecar's `simulate_reset` block on `btor2 cegar`: no reset simulation
+/// runs on a predicate-cube run, and the report of each engine says so once. A sidecar without
+/// the block says nothing about it. `--sv-source`, which the verb had for that simulation and
+/// which never had an effect, is retired: an unknown argument (exit 64).
+#[test]
+fn x1263_btor2_cegar_says_that_a_sidecars_reset_simulation_is_not_read()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    fs::write(temp.path().join("hold.btor2"), HOLD_BTOR2)?;
+    fs::write(
+        temp.path().join("asks.json"),
+        r#"{ "module": "m", "simulate_reset": { "clock_signal": "clk", "reset_signal": "rst",
+             "reset_asserted": 1, "hold_cycles": 1 } }"#,
+    )?;
+    fs::write(temp.path().join("plain.json"), r#"{ "module": "m" }"#)?;
+    fs::write(temp.path().join("m.sv"), "module m; endmodule\n")?;
+
+    let run = |engine: &str, sidecar: &str| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.current_dir(temp.path())
+            .args(["--quiet", "btor2", "cegar", "hold.btor2", "--json"])
+            .args(["--formula", "nu X. ((cnt == 3) && [] X)"])
+            .args(["--predicate", "cnt == 3", "--engine", engine])
+            .args(["--sidecar", sidecar]);
+        cmd
+    };
+    let warnings = |engine: &str, sidecar: &str| -> Result<Vec<String>, Box<dyn Error>> {
+        let output = run(engine, sidecar).output()?;
+        assert!(output.status.success(), "{engine} {sidecar}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        Ok(report["warnings"]
+            .as_array()
+            .ok_or("the report has a `warnings` list")?
+            .iter()
+            .filter_map(|w| w.as_str())
+            .filter(|w| w.contains("simulate_reset"))
+            .map(str::to_string)
+            .collect())
+    };
+    for engine in ["explicit", "symbolic"] {
+        let said = warnings(engine, "asks.json")?;
+        assert_eq!(said.len(), 1, "{engine}: {said:?}");
+        assert!(
+            said[0].contains("no reset simulation runs here"),
+            "{}",
+            said[0]
+        );
+        assert_eq!(warnings(engine, "plain.json")?, Vec::<String>::new());
+        run(engine, "asks.json")
+            .args(["--sv-source", "m.sv"])
+            .assert()
+            .code(64)
+            .stderr(predicate::str::contains("--sv-source"));
+    }
+    Ok(())
+}
+
+/// mununu#1384 — `btor2 verify-recoverability`: under `--refine` a target that is not a register
+/// comparison is the error it is without the flag (it printed `"outcome": "unknown"` and exited
+/// by the gate), and an `unknown` the cube ladder answers says where the ladder stopped.
+#[test]
+fn x1384_verify_recoverability_reports_an_input_error_and_the_ladders_stop()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let model = temp.path().join("mem_read.btor2");
+    fs::write(
+        &model,
+        "1 sort bitvec 1\n2 sort bitvec 2\n3 sort array 2 1\n4 state 3 mem\n5 zero 1\n\
+         6 state 1 st\n7 init 1 6 5\n9 next 3 4 4\n10 input 3 seed\n11 init 3 4 10\n\
+         12 input 2 a\n13 read 1 4 12\n14 next 1 6 13\n",
+    )?;
+    let run = |target: &str, refine: bool| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.args(["btor2", "verify-recoverability"])
+            .arg(&model)
+            .args(["--target", target, "--fail-on", "none"]);
+        if refine {
+            cmd.arg("--refine");
+        }
+        cmd
+    };
+    for refine in [false, true] {
+        let failed = run("not an atom", refine).output()?;
+        assert!(!failed.status.success(), "refine={refine}: {failed:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("not a register-comparison atom"),
+            "refine={refine}: {failed:?}"
+        );
+        let output = run("st != 0", refine).output()?;
+        assert!(output.status.success(), "refine={refine}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["outcome"], "unknown", "refine={refine}: {report}");
+        assert_eq!(report["engine"], "cube-ladder", "refine={refine}: {report}");
+        assert!(
+            report["ladder_stop"]
+                .as_str()
+                .is_some_and(|s| s.contains("uses another operator")),
+            "refine={refine}: {report}"
+        );
+    }
     Ok(())
 }

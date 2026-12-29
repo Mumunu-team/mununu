@@ -1417,6 +1417,37 @@ pub fn refuse_removed_sidecar_keys(content: &str, label: &str) -> Result<(), Str
     Ok(())
 }
 
+/// mununu#1267 — refuse a sidecar whose text does not deserialize as [`SvAnnotation`].
+///
+/// The sidecar reaches the engine as text (`AdapterOptions::sidecar_json`) and each reader
+/// parses it again; on a failure a reader returns its "nothing declared" value. One string
+/// where a number is expected fails the whole document, so the run went on as if no sidecar
+/// had been given: no reset sequence, start values, properties, abstractions or predicates,
+/// and nothing said. The text is checked once where it is taken, with the readers' own parse.
+///
+/// The message carries serde's line and column and names no verb: the request of the HTTP
+/// API reaches it too.
+pub fn refuse_unparsable_sidecar(content: &str, label: &str) -> Result<(), String> {
+    serde_json::from_str::<SvAnnotation>(content)
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "sidecar `{label}` does not parse as a mununu sidecar: {e}. Nothing it declares \
+                 would be read (reset sequence, start values, properties, abstractions, \
+                 predicates), so the run is refused: correct the entry at that line and column."
+            )
+        })
+}
+
+/// What every place that takes a `.mununu.json` sidecar from the user asks before the text
+/// becomes the options' sidecar: the removed key (mununu#1215), then that the text parses
+/// (mununu#1267). The policy test `x1267_every_taker_of_a_user_sidecar_refuses_one_that_does_
+/// not_parse` holds the list of places.
+pub fn refuse_unusable_sidecar(content: &str, label: &str) -> Result<(), String> {
+    refuse_removed_sidecar_keys(content, label)?;
+    refuse_unparsable_sidecar(content, label)
+}
+
 /// Lint a sidecar's raw JSON before it is deserialized into [`SvAnnotation`].
 ///
 /// Returns the list of non-fatal warnings (unknown fields at the root /
@@ -3079,5 +3110,34 @@ mod tests {
         assert!(refuse_removed_sidecar_keys(without, "ok").is_ok());
         // Text that does not parse is the real deserialize's error to report.
         assert!(refuse_removed_sidecar_keys("{", "broken").is_ok());
+    }
+
+    /// mununu#1267 — a sidecar the readers cannot parse is refused where it is taken, with
+    /// the place of the error; one that parses passes. The cases are the ways a document
+    /// fails: not JSON, JSON of the wrong shape, one value of the wrong type.
+    #[test]
+    fn x1267_a_sidecar_that_does_not_parse_is_refused_with_the_place_of_the_error() {
+        let wrong_type = "{ \"module\": \"m\",\n  \"signals\": [ { \"name\": \"q\", \"bounded_init\": \"three\" } ] }";
+        for (text, place) in [
+            ("{", "line 1 column 1"),
+            ("[1, 2]", "line 1"),
+            (wrong_type, "line 2"),
+        ] {
+            assert!(
+                serde_json::from_str::<SvAnnotation>(text).is_err(),
+                "the readers' own parse fails on {text:?}"
+            );
+            let err = refuse_unusable_sidecar(text, "boot.mununu.json")
+                .expect_err("a sidecar no reader can parse is refused");
+            assert!(err.contains("`boot.mununu.json` does not parse"), "{err}");
+            assert!(err.contains(place), "{place} in: {err}");
+            assert!(err.contains("the run is refused"), "{err}");
+        }
+        let fine = r#"{ "module": "m", "signals": [ { "name": "q", "bounded_init": [3] } ] }"#;
+        assert!(refuse_unusable_sidecar(fine, "ok").is_ok());
+        // The removed key is still the first thing said.
+        let removed = r#"{ "module": "m", "signals": [ { "name": "q", "init_policy": "zero" } ] }"#;
+        let err = refuse_unusable_sidecar(removed, "old").expect_err("refused");
+        assert!(err.contains("init_policy"), "{err}");
     }
 }

@@ -18,6 +18,14 @@
       "minimum": 0.0,
       "type": "integer"
     },
+    "resets": {
+      "default": [],
+      "description": "mununu#1342 — the design's resets, declared: each entry `\"signal=low\"` or `\"signal=high\"`, the level at which the reset is active (`\"rst_ni=low\"`). The run starts from the state they leave and holds them inactive. Default empty: nothing is held and nothing is inferred — every input is free, a reset among them, and a register the design does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no input of the design is an error.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "terminal": {
       "default": [],
       "description": "Intended absorbing states, each `\"REG=VALUE\"` (`--terminal`).",

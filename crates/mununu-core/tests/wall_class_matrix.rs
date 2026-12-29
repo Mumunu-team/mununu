@@ -313,6 +313,18 @@ const AES_CTR: &str = include_str!("fixtures/wall_classes/aes_ctr_fsm.btor");
 // (progress) — no constant hold works. Free-input `AG EF(state_q==44)` HOLDS (∃ the positional path).
 const EDN_BOOT: &str = include_str!("fixtures/wall_classes/edn_boot_sm.btor");
 
+/// The fixture with `rst_ni` held inactive, and its start state left as the fixture has it.
+/// Behind a reset still free a register's name is the reset mux, a function of that input, and
+/// not the register (mununu#1346).
+fn reset_held(btor2: &str) -> String {
+    let (held, pinned) = mununu_core::adapter::btor2::pin::pin_inputs_to_constants(
+        btor2,
+        &[("rst_ni".to_string(), 1)],
+    );
+    assert_eq!(pinned, ["rst_ni=1"], "the fixture has the reset input");
+    held
+}
+
 // RTL — the OpenTitan CSRNG app-command state machine, extracted (verbatim FSM transitions) to
 // examples/recoverability/csrng_main_sm_fsm.sv and lifted (name-preserving, distinct from the anonymous
 // CSRNG fixture above). This is edn's MONOTONE A/B CONTROL: reaching MainSmCmdVld (state_q==16) is a
@@ -936,35 +948,27 @@ fn config_partition_over_reset_partitions_opentitan_fsms() {
     );
 }
 
-/// Slice 2b (AUTO config-atom identification) on the SAME OpenTitan RTL — a bare refined verify (NO
-/// `--partition`) auto-identifies `rst_ni` (the structurally-detected reset) as the config axis and
-/// reproduces the ConfigDependent partition. Proves the user need not name the reset: the reset-mux scan
-/// ([`detect_resets`]) does it. This is the industrial validation of the 2b auto path — host-runnable,
-/// gates `make ci`.
+/// mununu#1342 — on the SAME OpenTitan RTL, a bare refined verify (no `--partition`) names NO
+/// config axis: the reset is what the user declares, and nothing is inferred from a reset-named
+/// input or a reset-shaped mux (the maintainer's rule, as in the established formal tools). It
+/// used to auto-identify `rst_ni` (the removed reset-mux scan); the explicit `--partition rst_ni`
+/// above still gives the branching pair. Host-runnable, gates `make ci`.
 #[test]
-fn auto_config_partition_identifies_reset_on_opentitan_fsms() {
+fn a_bare_refine_infers_no_reset_axis_on_opentitan_fsms() {
     use mununu_core::adapter::recoverability::verify_recoverability_refined;
 
-    let (_v, aes) =
-        verify_recoverability_refined(AES_CIPHER, "aes_cipher_ctrl_cs == 9", &[], &[], false);
-    let part = aes
-        .config_partition
-        .expect("bare --refine auto-identifies rst_ni on aes_cipher");
-    assert!(
-        part.violated.contains(&vec![("rst_ni".to_string(), 1)])
-            && part.holds.contains(&vec![("rst_ni".to_string(), 0)]),
-        "auto reset-partition reproduces the aes_cipher branching pair: {part:?}"
-    );
-
-    let (_v, csrng) = verify_recoverability_refined(CSRNG, "state_q == 55", &[], &[], false);
-    let part = csrng
-        .config_partition
-        .expect("bare --refine auto-identifies rst_ni on csrng");
-    assert!(
-        part.violated.contains(&vec![("rst_ni".to_string(), 1)])
-            && part.holds.contains(&vec![("rst_ni".to_string(), 0)]),
-        "auto reset-partition reproduces the csrng branching pair: {part:?}"
-    );
+    for (name, btor2, target) in [
+        ("aes_cipher", AES_CIPHER, "aes_cipher_ctrl_cs == 9"),
+        ("csrng", CSRNG, "state_q == 55"),
+    ] {
+        let (_v, refined) = verify_recoverability_refined(btor2, target, &[], &[], false)
+            .expect("the refined verb runs");
+        assert!(
+            refined.config_partition.is_none(),
+            "{name}: a bare --refine infers no reset axis: {:?}",
+            refined.config_partition
+        );
+    }
 }
 
 /// Capability B (assumption discovery, Phase 2a) — marginal reach on the fixed wall-class set (the
@@ -996,7 +1000,8 @@ fn assumption_discovery_marginal_reach_on_input_gated_trap() {
 16 ite 1 10 13 15
 17 next 1 5 16
 ";
-    let (v, r) = verify_recoverability_refined(EN_TRAP, "st == 0", &[], &[], true);
+    let (v, r) = verify_recoverability_refined(EN_TRAP, "st == 0", &[], &[], true)
+        .expect("the refined verb runs");
     assert_eq!(
         v,
         PropertyVerdict::Violated,
@@ -1012,7 +1017,8 @@ fn assumption_discovery_marginal_reach_on_input_gated_trap() {
 
     // Unconditional trap (STALLER): st=1→3→3 absorbing; the only input hold `go==0` keeps st stuck at
     // IDLE (vacuous — good never left, gate rejects it) and `go==1` leads to the trap ⇒ NO assumption.
-    let (v2, r2) = verify_recoverability_refined(STALLER, "st == 0", &[], &[], true);
+    let (v2, r2) = verify_recoverability_refined(STALLER, "st == 0", &[], &[], true)
+        .expect("the refined verb runs");
     assert_eq!(v2, PropertyVerdict::Violated);
     assert!(
         r2.holds_under.is_empty(),
@@ -1053,7 +1059,8 @@ fn env_strategy_marginal_reach_over_constant_hold() {
 18 ite 1 10 13 17
 19 next 1 4 18
 ";
-    let (v, r) = verify_recoverability_refined(POSITIONAL_TRAP, "st == 0", &[], &[], true);
+    let (v, r) = verify_recoverability_refined(POSITIONAL_TRAP, "st == 0", &[], &[], true)
+        .expect("the refined verb runs");
     assert_eq!(
         v,
         PropertyVerdict::Violated,
@@ -1443,9 +1450,10 @@ fn rom_ctrl_witness_play_exhibits_positional_ack_strategy() {
 /// progress). The map also covers the whole reachable region (every control state gets a discipline).
 #[test]
 fn edn_full_positional_strategy_maps_boot_req_per_state() {
+    let edn_boot = reset_held(EDN_BOOT);
     use mununu_core::adapter::btor2::symbolic_bitblast::exact_env_positional_strategy;
     let strategy =
-        exact_env_positional_strategy(EDN_BOOT, "state_q == 44").expect("a strategy exists");
+        exact_env_positional_strategy(&edn_boot, "state_q == 44").expect("a strategy exists");
     let forced = |v: u128, sig: &str| -> Option<u128> {
         strategy
             .entries
@@ -1484,8 +1492,16 @@ fn edn_full_positional_strategy_maps_boot_req_per_state() {
 /// MIN-RANK (fastest-progress) moves, so the UrndRefresh row is not muddied by the wipe-round register.
 #[test]
 fn otbn_full_positional_strategy_maps_ack_per_state() {
+    // The reset declared, as a run does: held inactive, the start state the reset's (the fixture
+    // has no `init`, and from an arbitrary start the rows of a control state mix its other
+    // registers' values).
+    let otbn_start_stop = mununu_core::adapter::btor2::reset_init::hold_declared_resets(
+        OTBN_START_STOP,
+        &[("rst_ni".to_string(), 1)],
+    )
+    .expect("the declared reset is held");
     use mununu_core::adapter::btor2::symbolic_bitblast::exact_env_positional_strategy;
-    let strategy = exact_env_positional_strategy(OTBN_START_STOP, "state_q == 119")
+    let strategy = exact_env_positional_strategy(&otbn_start_stop, "state_q == 119")
         .expect("a strategy exists");
     let forced = |v: u128, sig: &str| -> Option<u128> {
         strategy
@@ -1518,9 +1534,10 @@ fn otbn_full_positional_strategy_maps_ack_per_state() {
 /// on a second security FSM.
 #[test]
 fn rom_ctrl_full_positional_strategy_maps_ack_per_state() {
+    let rom_ctrl_fsm = reset_held(ROM_CTRL_FSM);
     use mununu_core::adapter::btor2::symbolic_bitblast::exact_env_positional_strategy;
     let strategy =
-        exact_env_positional_strategy(ROM_CTRL_FSM, "state_q == 518").expect("a strategy exists");
+        exact_env_positional_strategy(&rom_ctrl_fsm, "state_q == 518").expect("a strategy exists");
     let forced = |v: u128, sig: &str| -> Option<u128> {
         strategy
             .entries

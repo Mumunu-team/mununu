@@ -53,7 +53,19 @@ pub(crate) fn repo_root() -> PathBuf {
         .expect("the workspace root")
 }
 
+/// The Rust files of the product code under `dir`, sorted. A file that is a test module as a
+/// whole — its parent declares it under `#[cfg(test)]` — is left out, the way an inline test
+/// module is blanked (mununu#1220: `tests.rs` beside `#[cfg(test)] mod tests;` was scanned as
+/// product code by every gate that walks a source directory).
 pub(crate) fn rust_files_under(dir: &Path) -> Vec<PathBuf> {
+    every_rust_file_under(dir)
+        .into_iter()
+        .filter(|file| !crate::source_scan::is_test_only_file(file))
+        .collect()
+}
+
+/// Every Rust file under `dir`, test-only ones included, sorted.
+pub(crate) fn every_rust_file_under(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -159,104 +171,34 @@ fn cited_flags(lit: &str) -> BTreeSet<String> {
 }
 
 /// The string literals of a file's non-test code that read as prose (six or more words), each
-/// escape reduced to the character after its backslash.
+/// escape reduced to the character after its backslash — in an ordinary literal only: a raw
+/// string has no escapes, and its backslashes are text (mununu#1220).
 pub(crate) fn prose_literals(src: &str) -> Vec<(usize, String)> {
-    string_literals(src)
+    crate::source_scan::literals(src)
         .into_iter()
-        .filter_map(|(line, raw)| {
-            let mut text = String::with_capacity(raw.len());
-            let mut escaped = false;
-            for c in raw.chars() {
-                if escaped || c != '\\' {
-                    escaped = false;
-                    text.push(c);
-                } else {
-                    escaped = true;
+        .filter_map(|lit| {
+            let text = if lit.raw {
+                lit.text
+            } else {
+                let mut text = String::with_capacity(lit.text.len());
+                let mut escaped = false;
+                for c in lit.text.chars() {
+                    if escaped || c != '\\' {
+                        escaped = false;
+                        text.push(c);
+                    } else {
+                        escaped = true;
+                    }
                 }
-            }
+                text
+            };
             let words = text
                 .split(|ch: char| !ch.is_ascii_alphabetic())
                 .filter(|w| w.len() >= 3)
                 .count();
-            (words >= 6).then_some((line, text))
+            (words >= 6).then_some((lit.line, text))
         })
         .collect()
-}
-
-/// mununu#1209 — every string literal of a file's non-test code as the source writes it, escapes
-/// kept (`\n` is a backslash and an `n`, a line continuation is a backslash and a newline), with
-/// the line it opens on. [`prose_literals`] drops the backslashes, and with them the difference
-/// between a newline the program emits and one the source merely wraps at.
-pub(crate) fn string_literals(src: &str) -> Vec<(usize, String)> {
-    // mununu#1144 — every test module blanked, lines kept: the scan used to stop at the first
-    // `#[cfg(test)]`, a test-only helper well before the end of four large files.
-    let blanked = crate::source_scan::blank_test_modules_keeping_lines(src);
-    let body = blanked.as_str();
-    let mut out = Vec::new();
-    let mut in_lit: Option<usize> = None;
-    let mut buf = String::new();
-    let mut escaped = false;
-    let mut in_comment = false;
-    let mut in_char = false;
-    let mut char_escaped = false;
-    let mut prev = '\0';
-    let bytes = body.as_bytes();
-    for (i, c) in body.char_indices() {
-        if in_comment {
-            if c == '\n' {
-                in_comment = false;
-            }
-            prev = c;
-            continue;
-        }
-        if in_char {
-            // A char literal (`'"'`, `'\''`) is not a string's quote (mununu#1144 — past the
-            // first test module the scan met `matches!(c, '"' | '\'')` and opened a literal
-            // on the `"` inside it).
-            if char_escaped {
-                char_escaped = false;
-            } else if c == '\\' {
-                char_escaped = true;
-            } else if c == '\'' {
-                in_char = false;
-            }
-            prev = c;
-            continue;
-        }
-        match in_lit {
-            None => {
-                // A `//` outside a literal opens a comment to the end of the line: a quote in
-                // a doc comment is not a string (mununu#1144).
-                if c == '/' && prev == '/' {
-                    in_comment = true;
-                } else if c == '\''
-                    && (bytes.get(i + 2) == Some(&b'\'') || bytes.get(i + 1) == Some(&b'\\'))
-                {
-                    in_char = true;
-                } else if c == '"' {
-                    in_lit = Some(i);
-                    buf.clear();
-                    escaped = false;
-                }
-            }
-            Some(start) => {
-                if escaped {
-                    escaped = false;
-                    buf.push(c);
-                } else if c == '\\' {
-                    escaped = true;
-                    buf.push(c);
-                } else if c == '"' {
-                    out.push((body[..start].matches('\n').count() + 1, buf.clone()));
-                    in_lit = None;
-                } else {
-                    buf.push(c);
-                }
-            }
-        }
-        prev = c;
-    }
-    out
 }
 
 struct Findings {

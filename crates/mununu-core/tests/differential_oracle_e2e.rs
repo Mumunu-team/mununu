@@ -684,6 +684,10 @@ struct CorpusDesign {
     /// `@mununu_guarantee <mu-formula>` lines prepended to the PRIMARY source.
     annotations: &'static [&'static str],
     config: &'static [(&'static str, u64)],
+    /// The design's reset, declared as `--reset` declares it: (signal, inactive value). The
+    /// tool infers none (mununu#1339), so an entry whose recorded verdict is a verdict out of
+    /// reset names it here; an empty list leaves the reset a free input.
+    resets: &'static [(&'static str, u64)],
     /// (property-name-substring, recorded verdict) — the monotone ledger.
     ledger: &'static [(&'static str, LedgerVerdict)],
 }
@@ -785,10 +789,12 @@ fn corpus_report(
         ..Default::default()
     };
     let config_values = d.config.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    let resets = d.resets.iter().map(|(k, v)| (k.to_string(), *v)).collect();
     // exact-symbolic (ROBDD, 2-valued, ≤40 bits) vs the two cube engines (abstraction-based,
     // no hard bit cap) vs the multi-engine portfolio — selected by `engine.apply`.
     let mut opts = VerifyAutoOptions {
         config_values,
+        resets,
         // the block's own `prim_assert.sv` stub defines INC_ASSERT; the files that cannot be
         // lifted under it carry a `_lift.sv` variant (see `lift_variants`)
         lift_overrides: lift_variants(&root.join(d.dir).join("source")),
@@ -1104,7 +1110,8 @@ const CORPUS: &[CorpusDesign] = &[
             "nu X. ((mu Y. ((bit_cnt_q == 0) or [] Y)) and [] X)",
             "nu Y. ((mu X. ((bit_cnt_q == 0) or <> X)) and [] Y)",
         ],
-        config: &[("rst_ni", 1)], // gate reset (see edn note) for a meaningful recoverability verdict
+        config: &[],
+        resets: &[("rst_ni", 1)], // declared reset (see edn note) for a meaningful recoverability verdict
         ledger: &[
             // Recorded definite verdicts — must be preserved (a flip = a soundness/precision bug).
             ("(mu Y. ((bit_cnt_q == 0) or [] Y))", LedgerVerdict::False), // AG AF: VIOLATED
@@ -1138,13 +1145,17 @@ const CORPUS: &[CorpusDesign] = &[
         // Idle = 9'b011000001 = 193 (enum symbols are NOT folded in the @mununu_guarantee
         // mu-formula path — only in the design's own SVA — so the atom uses the integer).
         annotations: &["nu Y. ((mu X. ((state_q == 193) or <> X)) and [] Y)"],
-        // rst_ni pinned INACTIVE (active-low → 1). The prim_assert shim strips the design's
-        // `disable iff (!rst_ni)` SVA that auto reset-gating relies on, so WITHOUT this pin
-        // reset is a free input that trivially "recovers" to Idle (a reset-trivial False-True).
-        // Pinning makes recoverability MEANINGFUL: recovery must happen via the FSM, not reset.
+        // rst_ni DECLARED as the reset (active-low → inactive at 1): the run starts from the
+        // state it leaves and holds it inactive. The tool infers no reset (mununu#1339), and a
+        // config pin of `rst_ni` would tie the input without a start state, so WITHOUT the
+        // declaration the reset is a free input that trivially "recovers" to Idle (a
+        // reset-trivial False-True). Declaring it makes recoverability MEANINGFUL: recovery
+        // must happen via the FSM, not reset. Every entry below that declares it does so for
+        // this reason (the "edn note").
         // Verified: free escalate ⇒ VIOLATED (the Error trap, edn_main_sm.sv:179 is terminal);
         // EF(AG Error) confirms a permanently-stuck Error is reachable.
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(state_q == 193)", LedgerVerdict::False)], // VIOLATED (Error/Reject traps)
     },
     // prim_esc_receiver — single-clock 5-state escalation FSM ({Idle,Check,PingResp,EscResp,
@@ -1170,7 +1181,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "prim_esc_receiver",
         annotations: &["nu Y. ((mu X. ((state_q == 0) or <> X)) and [] Y)"], // Idle = 0
-        config: &[("rst_ni", 1)], // gate reset (see edn note) — else recovery is reset-trivial
+        config: &[],
+        resets: &[("rst_ni", 1)], // declared reset (see edn note) — else recovery is reset-trivial
         ledger: &[("(state_q == 0)", LedgerVerdict::True)], // HOLDS via COI (recovers to Idle)
     },
     // aes_ctr_fsm — 3-state AES counter-mode FSM (reg `aes_ctr_cs`; CTR_IDLE/CTR_INCR/
@@ -1187,7 +1199,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "aes_ctr_fsm",
         annotations: &["nu Y. ((mu X. ((aes_ctr_cs == 14) or <> X)) and [] Y)"], // CTR_IDLE = 5'b01110 = 14
-        config: &[("rst_ni", 1)], // gate reset (see edn note) — else recovery is reset-trivial
+        config: &[],
+        resets: &[("rst_ni", 1)], // declared reset (see edn note) — else recovery is reset-trivial
         ledger: &[("(aes_ctr_cs == 14)", LedgerVerdict::False)], // VIOLATED (CTR_ERROR trap)
     },
     // rom_ctrl_fsm — 8-state ROM-integrity FSM (mubi-tagged enum; `Done` = {6'b100000,
@@ -1214,6 +1227,10 @@ const CORPUS: &[CorpusDesign] = &[
         top: "rom_ctrl_fsm",
         annotations: &["nu Y. ((mu X. ((state_q == 518) or <> X)) and [] Y)"], // Done = 518
         config: &[],
+        // `rst_ni` is active-low and asynchronous (`negedge rst_ni`, `if (!rst_ni)`). Undeclared it
+        // is a free input and the environment leaves the Invalid trap by resetting, so the
+        // recovery is reset-trivial; declared, the verdict is the one out of reset.
+        resets: &[("rst_ni", 1)],
         ledger: &[("(state_q == 518)", LedgerVerdict::False)], // VIOLATED via COI (Invalid trap)
     },
     // prim_count — dual-redundant hardened counter (primary `cnt_o`, ResetValue 0).
@@ -1227,7 +1244,8 @@ const CORPUS: &[CorpusDesign] = &[
         files: &["prim_count.sv", "prim_assert.sv", "prim_count_pkg.sv"],
         top: "prim_count",
         annotations: &["nu Y. ((mu X. ((cnt_o == 0) or <> X)) and [] Y)"],
-        config: &[("rst_ni", 1)], // gate reset (see edn note) — else recovery is reset-trivial
+        config: &[],
+        resets: &[("rst_ni", 1)], // declared reset (see edn note) — else recovery is reset-trivial
         ledger: &[("(cnt_o == 0)", LedgerVerdict::True)], // HOLDS (clearable via clr_i)
     },
     // ---- tranche 2 (OpenTitan Apache-2.0, byte-exact upstream at 558921c). All reset-gated
@@ -1250,7 +1268,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "prim_arbiter_ppc",
         annotations: &["nu Y. ((mu X. ((gnt_o == 0) or <> X)) and [] Y)"],
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(gnt_o == 0)", LedgerVerdict::True)],
     },
     // prim_arbiter_tree — round-robin arbiter. AG EF (gnt_o==0) no-grant recoverability
@@ -1261,7 +1280,8 @@ const CORPUS: &[CorpusDesign] = &[
         files: &["prim_arbiter_tree.sv", "prim_assert.sv"],
         top: "prim_arbiter_tree",
         annotations: &["nu Y. ((mu X. ((gnt_o == 0) or <> X)) and [] Y)"],
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(gnt_o == 0)", LedgerVerdict::True)],
     },
     // prim_packer_fifo — AG EF (depth_o==0): the packer FIFO is always drainable to empty.
@@ -1273,7 +1293,8 @@ const CORPUS: &[CorpusDesign] = &[
         files: &["prim_packer_fifo.sv", "prim_assert.sv"],
         top: "prim_packer_fifo",
         annotations: &["nu Y. ((mu X. ((depth_o == 0) or <> X)) and [] Y)"],
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(depth_o == 0)", LedgerVerdict::True)], // HOLDS (always drainable) via Mul/shift support
     },
     // prim_esc_sender — 5-state escalation-sender FSM (Idle=0). AG EF Idle recoverability.
@@ -1291,7 +1312,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "prim_esc_sender",
         annotations: &["nu Y. ((mu X. ((state_q == 0) or <> X)) and [] Y)"], // Idle = 0
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(state_q == 0)", LedgerVerdict::True)], // HOLDS (esc_sender recovers to Idle)
     },
     // prim_alert_sender — 7-state alert-sender FSM (Idle=0), the alert-path sibling of
@@ -1318,7 +1340,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "prim_alert_sender",
         annotations: &["nu Y. ((mu X. ((state_q == 0) or <> X)) and [] Y)"], // Idle = 0
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         // mununu#651 (2026-10-10) — CORRECTED False → True. The July row read VIOLATED; on the
         // current lift two independent engines decide HOLDS on the same BTOR2 — the exact
         // engine (full-state ROBDD, once the #651 refusal stopped skipping it) and the
@@ -1346,7 +1369,8 @@ const CORPUS: &[CorpusDesign] = &[
         files: &["usbdev_linkstate.sv", "prim_assert.sv", "prim_filter.sv"],
         top: "usbdev_linkstate",
         annotations: &["nu Y. ((mu X. ((link_state_q == 0) or <> X)) and [] Y)"], // LinkDisconnected = 0
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(link_state_q == 0)", LedgerVerdict::True)], // HOLDS; the cone reads no undriven net
     },
     // aes_cipher_control_fsm — 7-state AES cipher-core FSM (CIPHER_CTRL_IDLE=6'b001001=9).
@@ -1363,7 +1387,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "aes_cipher_control_fsm",
         annotations: &["nu Y. ((mu X. ((aes_cipher_ctrl_cs == 9) or <> X)) and [] Y)"], // CIPHER_CTRL_IDLE = 9
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(aes_cipher_ctrl_cs == 9)", LedgerVerdict::False)], // VIOLATED via COI (cipher error trap)
     },
     // otbn_start_stop_control — OTBN secure-wipe start/stop FSM. Big closure (lc_ctrl/otp/secded)
@@ -1392,7 +1417,8 @@ const CORPUS: &[CorpusDesign] = &[
         // Halt = 8'b00000001 = 1 (the idle/done state; reset state is Initial=167). AG EF Halt
         // = the secure-wipe FSM always returns to idle.
         annotations: &["nu Y. ((mu X. ((state_q == 1) or <> X)) and [] Y)"],
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(state_q == 1)", LedgerVerdict::False)], // VIOLATED via COI (Locked trap)
     },
     // csrng_main_sm — sparse command FSM (MainSmIdle = 6'b110111 = 55). AG EF Idle
@@ -1415,7 +1441,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "csrng_main_sm",
         annotations: &["nu Y. ((mu X. ((state_q == 55) or <> X)) and [] Y)"], // MainSmIdle = 55
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(state_q == 55)", LedgerVerdict::False)], // VIOLATED (MainSmError trap, inputs free)
     },
     // prim_fifo_sync — synchronous FIFO; AG EF (depth_o==0) drainability = HOLDS. `depth_o` is
@@ -1439,7 +1466,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "prim_fifo_sync",
         annotations: &["nu Y. ((mu X. ((depth_o == 0) or <> X)) and [] Y)"],
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         ledger: &[("(depth_o == 0)", LedgerVerdict::True)],
     },
     // ibex_controller — the lowRISC ibex RISC-V core's main control FSM (ctrl_fsm_e, 4-bit:
@@ -1466,7 +1494,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "ibex_controller",
         annotations: &["nu Y. ((mu X. ((ctrl_fsm_cs == 5) or <> X)) and [] Y)"], // DECODE = 5
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         // HOLDS (exact engine) — the core always returns to executing. Non-spurious (reset gated,
         // DECODE=5 is the real execution state). The cube engines honestly ⊥ (sound-may KleeneBot).
         ledger: &[("(ctrl_fsm_cs == 5)", LedgerVerdict::True)],
@@ -1507,7 +1536,8 @@ const CORPUS: &[CorpusDesign] = &[
         ],
         top: "keymgr_ctrl",
         annotations: &["nu Y. ((mu X. ((state_q == 865) or <> X)) and [] Y)"], // StCtrlReset = 865
-        config: &[("rst_ni", 1)],
+        config: &[],
+        resets: &[("rst_ni", 1)],
         // VIOLATED (exact) — the key manager does NOT return to StCtrlReset: its terminal
         // StCtrlDisabled / StCtrlInvalid hardening states only reset escapes (the same
         // SEC_CM sparse-FSM pattern as csrng/edn — an EXPECTED violation, not a finding).
@@ -2017,6 +2047,148 @@ const TRAP_FSM_SV: &str = r#"module trapfsm (
 endmodule
 "#;
 
+/// `st` returns to 0 only when the 32-bit `data` equals a key while `en_i` is high; `data` is
+/// multiplied and added to an input at each step. The SystemVerilog twin of `wide_recovery` in
+/// `verify_auto.rs`'s tests.
+const WIDE_RECOVERY_SV: &str = r#"module widerec (
+  input  logic        clk_i,
+  input  logic [31:0] din_i,
+  input  logic        en_i,
+  output logic [1:0]  st_o
+);
+  logic [31:0] data = 32'd0;
+  logic [1:0]  st   = 2'd0;
+  always_ff @(posedge clk_i) begin
+    data <= data * 32'd3 + din_i;
+    st   <= (data == 32'h12345678 && en_i) ? 2'd0 : 2'd1;
+  end
+  assign st_o = st;
+endmodule
+"#;
+
+/// mununu#1319 — through the lift: an `AG EF` row the predicate-cube engine leaves undecided,
+/// that no trap certificate refutes and the recoverability check returns no verdict on, ships
+/// `unknown` with `bottom_reason` = `recoverability-not-decided`, and the reason says what the
+/// two steps did. It read `unclassified-bottom`.
+#[test]
+#[ignore = "requires the mununu-sva image (slang + yosys); run by the e2e sweep"]
+fn e2e_x1319_an_ag_ef_row_neither_recoverability_step_decides_carries_the_reason() {
+    use mununu_core::adapter::slang::verify_auto::BottomReason;
+    let src = format!(
+        "// @mununu_guarantee nu Y. ((mu X. ((st == 0) or <> X)) and [] Y)\n{WIDE_RECOVERY_SV}"
+    );
+    let report = verify_auto(
+        &[("widerec.sv".to_string(), src)],
+        &YosysOptions {
+            top: Some("widerec".to_string()),
+            ..Default::default()
+        },
+        &VerifyAutoOptions::default(),
+    )
+    .expect("verify_auto");
+    let prop = report.properties.first().expect("one property");
+    assert!(
+        matches!(prop.outcome, VerifyOutcome::Unknown { .. }),
+        "{:?} (decided by {:?})",
+        prop.outcome,
+        prop.decided_by
+    );
+    let reason = prop
+        .bottom_reason
+        .as_ref()
+        .expect("an unknown row has a reason");
+    assert!(
+        matches!(reason, BottomReason::RecoverabilityNotDecided { .. }),
+        "{reason:?}"
+    );
+    let line = reason.one_line();
+    assert!(
+        line.contains("No trap certificate") && line.contains("returned no verdict"),
+        "{line}"
+    );
+    assert!(
+        !report
+            .notes
+            .iter()
+            .any(|n| n.kind == "bottom-reason" && n.summary.contains("not classified")),
+        "{:?}",
+        report.notes.iter().map(|n| &n.summary).collect::<Vec<_>>()
+    );
+}
+
+/// mununu#1391 — through the lift: a row no step of the re-plan searches on ships `unknown`
+/// with `bottom_reason` = `rescue-not-run` and its cause. Two causes on one design: an `AG EF`
+/// whose target is not an equality (no step takes it), and the same recoverability row of
+/// `e2e_x1319_…` with the re-plan switched off. Both read `unclassified-bottom`.
+#[test]
+#[ignore = "requires the mununu-sva image (slang + yosys); run by the e2e sweep"]
+fn e2e_x1391_a_row_no_step_of_the_replan_searches_on_carries_the_cause() {
+    use mununu_core::adapter::slang::verify_auto::{BottomReason, NoRescue};
+    let run = |guarantee: &str, opts: &VerifyAutoOptions| {
+        let src = format!("// @mununu_guarantee {guarantee}\n{WIDE_RECOVERY_SV}");
+        verify_auto(
+            &[("widerec.sv".to_string(), src)],
+            &YosysOptions {
+                top: Some("widerec".to_string()),
+                ..Default::default()
+            },
+            opts,
+        )
+        .expect("verify_auto")
+    };
+    let off = VerifyAutoOptions {
+        rescue_bottom_safety: false,
+        rescue_bottom_liveness: false,
+        rescue_bottom_recoverability: false,
+        ..VerifyAutoOptions::default()
+    };
+    for (case, guarantee, opts, expect) in [
+        (
+            "a target that is not an equality",
+            "nu Y. ((mu X. ((st != 1) or <> X)) and [] Y)",
+            &VerifyAutoOptions::default(),
+            "an operator other than `==`",
+        ),
+        (
+            "the re-plan switched off",
+            "nu Y. ((mu X. ((st == 0) or <> X)) and [] Y)",
+            &off,
+            "--no-rescue",
+        ),
+    ] {
+        let report = run(guarantee, opts);
+        let prop = report.properties.first().expect("one property");
+        assert!(
+            matches!(prop.outcome, VerifyOutcome::Unknown { .. }),
+            "{case}: {:?} (decided by {:?})",
+            prop.outcome,
+            prop.decided_by
+        );
+        let reason = prop
+            .bottom_reason
+            .as_ref()
+            .expect("an unknown row has a reason");
+        let BottomReason::RescueNotRun { cause } = reason else {
+            panic!("{case}: {reason:?}");
+        };
+        assert_eq!(
+            matches!(cause, NoRescue::SwitchedOff),
+            case == "the re-plan switched off",
+            "{case}: {cause:?}"
+        );
+        let line = reason.one_line();
+        assert!(line.contains(expect), "{case}: {line}");
+        assert!(
+            !report
+                .notes
+                .iter()
+                .any(|n| n.kind == "bottom-reason" && n.summary.contains("not classified")),
+            "{case}: {:?}",
+            report.notes.iter().map(|n| &n.summary).collect::<Vec<_>>()
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires the mununu-sva image (slang + yosys + verilator); run by the e2e sweep"]
 fn e2e_p3_verilator_replays_ag_ef_trap_counterexample() {
@@ -2036,6 +2208,7 @@ fn e2e_p3_verilator_replays_ag_ef_trap_counterexample() {
             ..Default::default()
         },
         &VerifyAutoOptions {
+            resets: vec![("rst_ni".to_string(), 1)],
             exact_symbolic: true,
             config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
             ..Default::default()
@@ -2237,6 +2410,7 @@ fn e2e_sv_mutate_stick_flips_recoverability() {
         ..Default::default()
     };
     let base_opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         exact_symbolic: true,
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         ..Default::default()
@@ -2297,6 +2471,7 @@ fn e2e_sv_mutate_off_by_one_flips_a_threshold_property() {
         ..Default::default()
     };
     let base_opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         exact_symbolic: true,
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         ..Default::default()
@@ -2393,6 +2568,7 @@ fn e2e_opentitan_sva_census() {
         lift_overrides.extend(lift_variants(&root.join(d.dir).join("source")));
         let opts = VerifyAutoOptions {
             config_values: d.config.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            resets: d.resets.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             portfolio: Some(PortfolioMode::Sequential),
             lift_overrides,
             ..Default::default()
@@ -2513,6 +2689,7 @@ endmodule
             ..Default::default()
         },
         &VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             exact_symbolic: true,
             config_values: [("rst_n".to_string(), 1u64)].into_iter().collect(),
             ..Default::default()
@@ -2576,9 +2753,19 @@ endmodule
 /// differed between any two runs of the same design. The lift now runs yosys inside the staging
 /// directory and names the file bare, so the names are `…$func$preprocessed.sv:3983$4411.$result`
 /// on every run. Two lifts, byte-identical state names, none with the temp path.
+///
+/// mununu#1233 — the two lifts are two tool runs. `make e2e` sets a lift cache that lives in
+/// the target volume between sweeps, and under it this test compared one stored lift with
+/// itself: no tool ran after the first sweep, so nothing a later build did to the names could
+/// fail it. The test takes the cache out of its own process (the sweep runs one test per
+/// process; in a shared process the other tests lift without a cache, which costs them time
+/// and changes no result) and asserts that each lift says no cache served it.
 #[test]
 #[ignore = "requires slang + Yosys (use the mununu-sva docker image); run with --ignored --nocapture"]
 fn e2e_lifted_register_names_carry_no_per_run_temp_path() {
+    // SAFETY: a test process; the variable is read by the lift on each call, and no other
+    // thread of this test writes the environment.
+    unsafe { std::env::remove_var(mununu_core::adapter::yosys::lift_cache::LIFT_CACHE_DIR_ENV) };
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/verify/ip_opentitan_edn/source");
     let read = |f: &str| {
@@ -2607,11 +2794,14 @@ fn e2e_lifted_register_names_carry_no_per_run_temp_path() {
     )
     .expect("the edn lift overrides apply");
     // The names a report shows: `verify_auto` flattens the symbols (`flat_symbol_names`) and the
-    // parser's `collect_symbols` reads them off the state lines.
+    // parser's register-naming reader (`canonical_register_names`) reads them off the state
+    // lines. Not `collect_symbols`: since mununu#1346 that one reads values only, and edn's
+    // registers sit behind an asynchronous reset this test does not declare, so it names 5 of
+    // them.
     let state_names = |btor2: &str| -> Vec<String> {
         let flat = mununu_core::adapter::btor2::parser::flat_symbol_names(btor2);
         let file = mununu_core::adapter::btor2::parser::parse(&flat).expect("the lift parses");
-        let symbols = mununu_core::adapter::btor2::parser::collect_symbols(&file);
+        let symbols = mununu_core::adapter::btor2::parser::canonical_register_names(&file);
         // `<nid> state <sort> …` lines, by nid; their names from the parser's symbol table.
         let mut names: Vec<(i64, String)> = flat
             .lines()
@@ -2638,6 +2828,13 @@ fn e2e_lifted_register_names_carry_no_per_run_temp_path() {
         let lifted =
             mununu_core::adapter::yosys::sv_to_btor2_with_blackboxes(&primary, &with_stubs)
                 .expect("the edn IP lifts with the flop stubs");
+        for (step, outcome) in [("bare", &bare.lift_cache), ("stubbed", &lifted.lift_cache)] {
+            assert_eq!(
+                *outcome,
+                mununu_core::adapter::yosys::lift_cache::LiftCacheOutcome::Off,
+                "{label}, {step}: the lift was not a tool run of this build"
+            );
+        }
         eprintln!(
             "{label}: {} modules black-boxed before the stubs, {} stubs, {} BTOR2 lines",
             bare.blackboxed_modules.len(),
@@ -2710,6 +2907,7 @@ fn e2e_opentitan_ip_edn_full() {
         ..Default::default()
     };
     let opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         portfolio: Some(PortfolioMode::Sequential),
         lift_overrides: ip_lift_overrides(&dir),
@@ -3102,6 +3300,7 @@ fn e2e_opentitan_ip_csrng_full() {
         ..Default::default()
     };
     let opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         portfolio: Some(PortfolioMode::Sequential),
         lift_overrides: ip_lift_overrides(&dir),
@@ -3300,6 +3499,7 @@ fn e2e_opentitan_ip_edn_sec_cm_posture() {
             config.insert("alert_rx_i".to_string(), 85);
         }
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_ni".to_string(), 1)],
             config_values: config,
             portfolio: Some(PortfolioMode::Sequential),
             lift_overrides: ip_lift_overrides(&dir),
@@ -3547,6 +3747,7 @@ fn e2e_opentitan_ip_edn_stick_flips_the_error_record() {
         ..Default::default()
     };
     let base_opts = VerifyAutoOptions {
+        resets: vec![("rst_ni".to_string(), 1)],
         config_values: [("rst_ni".to_string(), 1u64)].into_iter().collect(),
         portfolio: Some(PortfolioMode::Sequential),
         lift_overrides: ip_lift_overrides(&dir),

@@ -658,7 +658,9 @@ pub fn reach_portfolio_rescue_diagnosed(
 /// Why [`safety_witness`] shipped no path: the stage that declined and its reason (mununu#803).
 /// `shape` is an honest "no witness for this formula shape" (the monitor compiles one reading;
 /// a formula outside it has no one-path witness), never an error; the other stages — `monitor`,
-/// `parse`, `search`, `bound` — name a failure or a miss the row's reader should see.
+/// `parse`, `search`, `bound` — name a failure or a miss the row's reader should see. A caller
+/// adds its own stages for a search it did not start: `sv verify-auto` writes `no-path` (a
+/// non-safety row) and `budget` (the run could not start the search, mununu#1257).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WitnessMiss {
     pub stage: &'static str,
@@ -674,6 +676,25 @@ pub struct WitnessMiss {
 }
 
 impl WitnessMiss {
+    /// mununu#1257, mununu#1261 — a `search`-stage miss of a search that ran under `limit` and
+    /// ended there closes with whose limit it was: the setting of the deadline that bound it
+    /// ([`crate::adapter::run_budget::SetBy::remedy`]; mununu's own says no setting moves it), or
+    /// that the run was cancelled. Any other miss, and a search that ended before the limit,
+    /// is returned as it is. The one place the path search's callers get this clause from.
+    pub fn closed_at(mut self, limit: &crate::adapter::run_budget::Budget) -> Self {
+        if self.stage == "search" && limit.expired() {
+            let close = if crate::adapter::run_budget::cancelled() {
+                "the run was cancelled".to_string()
+            } else {
+                limit.set_by().remedy()
+            };
+            if !self.reason.ends_with(&close) {
+                self.reason = format!("{}; {close}", self.reason);
+            }
+        }
+        self
+    }
+
     fn shape(reason: &str) -> Self {
         Self {
             stage: "shape",
@@ -766,17 +787,31 @@ pub fn safety_witness(
     reset_pinned: bool,
     max_k: u32,
 ) -> Result<crate::adapter::btor2::native_bmc::BmcTrace, WitnessMiss> {
-    safety_witness_by(design_btor2, formula, reset_pinned, max_k).map(|(trace, _)| trace)
+    safety_witness_by(design_btor2, formula, reset_pinned, max_k).map(|path| path.trace)
 }
 
-/// [`safety_witness`] with the member whose counterexample the trace is (`sat-bmc`, `ic3`,
-/// `btormc`, `ric3`, `ric3-bmc`, or `native-bmc`; N5.4).
+/// What [`safety_witness_by`] found: the path, whose it is, and whether it is the first one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyPath {
+    pub trace: crate::adapter::btor2::native_bmc::BmcTrace,
+    /// The member whose counterexample the trace is (`sat-bmc`, `ic3`, `btormc`, `ric3`,
+    /// `ric3-bmc`, or `native-bmc`; N5.4).
+    pub by: &'static str,
+    /// mununu#1257 — `None`: no shorter path to the violation exists (the member established
+    /// it, or native BMC re-derived the path). `Some(why)`: the member did not establish it and
+    /// the re-derivation did not finish — `trace` is a path, not the first path, and a reader
+    /// that takes it cycle by cycle (a slice, a localisation, an attack) says so in its report.
+    pub not_shortest: Option<String>,
+}
+
+/// [`safety_witness`] with the member whose counterexample the trace is and whether the path
+/// is the first one ([`SafetyPath`]).
 pub fn safety_witness_by(
     design_btor2: &str,
     formula: &Formula,
     reset_pinned: bool,
     max_k: u32,
-) -> Result<(crate::adapter::btor2::native_bmc::BmcTrace, &'static str), WitnessMiss> {
+) -> Result<SafetyPath, WitnessMiss> {
     let (monitored, depth) = safety_bad_model(design_btor2, formula, reset_pinned)?;
     let file = parser::parse(&monitored).map_err(|e| WitnessMiss {
         stage: "parse",
@@ -824,11 +859,17 @@ pub fn safety_witness_by(
     }
     // mununu#1057 — the slice and `--localize` read this trace cycle by cycle, so a path the
     // carrier did not establish as the shortest is re-derived bounded by its own depth.
-    // mununu#1288 — only within `k`, the depth the bounded search above is given: a deeper
-    // path ships as its carrier found it.
-    let shipped = crate::adapter::btor2::witness::shortest_path_for(&file, shipped, k);
+    // mununu#1257 — when the re-derivation does not finish, the carried path ships with the
+    // reason, for the caller's report. mununu#1288 — only within `k`, the depth the bounded
+    // search above is given: a deeper path is shortened by replay and says so.
+    let (shipped, not_shortest) =
+        crate::adapter::btor2::witness::shortest_path_for(&file, shipped, k);
     match (shipped.trace, shipped.unavailable_reason) {
-        (Some(trace), _) => Ok((trace, shipped.by.unwrap_or("native-bmc"))),
+        (Some(trace), _) => Ok(SafetyPath {
+            trace,
+            by: shipped.by.unwrap_or("native-bmc"),
+            not_shortest,
+        }),
         (None, reason) => Err(WitnessMiss {
             stage: if shipped.unavailable_within_k.is_some() {
                 "bound"
@@ -866,6 +907,32 @@ mod tests {
         mu_parser::parse(s).unwrap_or_else(|e| panic!("parse `{s}`: {e:?}"))
     }
 
+    /// REPRODUCER (mununu#1346) — a register behind an asynchronous reset the run did not
+    /// declare is read through its mux. The model is the one `sv verify-auto --reset rst_n=low`
+    /// ran on a design with two resets (taken with `MUNUNU_SHADOW_BTOR2_DUMP`): `rst_n` is
+    /// pinned, `clr_n` is a free input, and `b = clr_n ? b_q : 0` (node 12). With `clr_n` low
+    /// `b` is 0 whatever `b_q` holds, so `… && !clr_n |-> b == 3` is violated two steps from
+    /// reset and `… |-> b == 0` holds. On the parent the monitor read `b` as `b_q`: the path
+    /// search proved the first one's `bad` unreachable (the exact engine's VIOLATED became an
+    /// engine contradiction, and the explicit engine's HOLDS shipped) and found a path for the
+    /// second.
+    #[test]
+    fn x1346_a_register_behind_an_undeclared_reset_is_read_through_its_mux() {
+        const TWO_RESETS: &str = "1 sort bitvec 1\n2 input 1 clk\n3 input 1 clr_n\n4 one 1 rst_n\n5 const 1 0\n6 state 1\n7 ite 1 4 6 5\n8 output 7 armed\n9 sort bitvec 4\n10 const 9 0000\n11 state 9\n12 ite 9 3 11 10\n13 output 12 b\n14 const 1 1\n15 ite 1 4 14 5\n16 next 1 6 15\n17 const 9 0011\n18 ite 9 3 17 10\n19 next 9 11 18\n20 constd 1 0\n21 init 1 6 20\n22 zero 1\n23 state 1 clr_n__past\n24 next 1 23 3\n25 init 1 23 22\n";
+        let row = |consequent: &str| {
+            parse(&format!(
+                "nu X. (((!((armed && clr_n__past) && (!(clr_n)))) || ({consequent})) && [] X)"
+            ))
+        };
+        let path = safety_witness_by(TWO_RESETS, &row("b == 3"), true, 8)
+            .unwrap_or_else(|miss| panic!("false of the design: {} — {}", miss.stage, miss.reason));
+        assert_eq!(path.trace.states.len(), 2, "reset, then clr_n falls");
+        let miss = safety_witness_by(TWO_RESETS, &row("b == 0"), true, 8)
+            .map(|path| path.trace.states.len())
+            .expect_err("true of the design: no path");
+        assert_eq!(miss.stage, "unreachable", "{}", miss.reason);
+    }
+
     /// REPRODUCER (mununu#1288) — a counterexample deeper than the bounded search's depth ships as
     /// its carrier found it. The model is the one `sv verify-auto` ran on a 7-bit counter with
     /// an enable input and the assertion `!q_o[6]` (taken with `MUNUNU_SHADOW_BTOR2_DUMP`,
@@ -875,7 +942,10 @@ mod tests {
     fn x1288_a_path_deeper_than_the_bounded_search_ships_as_carried() {
         const C7: &str = "1 sort bitvec 1\n2 input 1 clk_i\n3 input 1 en_i\n4 one 1 rst_ni\n5 sort bitvec 7\n6 const 5 0000000\n7 state 5\n8 ite 5 4 7 6\n9 output 8 q_o\n10 uext 1 2 0 i_chk.clk_i\n11 uext 1 3 0 i_chk.en_i\n12 uext 5 8 0 i_chk.q_o\n13 uext 1 4 0 i_chk.rst_ni\n14 const 5 0000001\n15 add 5 8 14\n16 ite 5 3 15 8\n17 ite 5 4 16 6\n18 next 5 7 17\n19 constd 5 0\n20 init 5 7 19\n21 slice 1 8 6 6 q_o__bits6_6\n";
         let f = parse("nu X. (((!(q_o__bits6_6))) && [] X)");
-        let (trace, by) = safety_witness_by(C7, &f, false, 60).expect("a path");
+        let path = safety_witness_by(C7, &f, false, 60).expect("a path");
+        let (trace, by) = (path.trace, path.by);
+        // mununu#1257 — and the report is told the path is not established the first one.
+        assert!(path.not_shortest.is_some());
         assert_eq!(trace.states.len(), 65, "64 enabled steps from reset");
         assert_ne!(by, "native-bmc", "a path past the bound is not re-derived");
         // The SAT BMC dynamic step alone answers this model with idle cycles between the
@@ -895,7 +965,7 @@ mod tests {
         );
         assert_eq!(found.by, Some("sat-bmc"));
         let carried = found.trace.as_ref().map(|t| t.states.len());
-        let shipped = crate::adapter::btor2::witness::shortest_path_for(&file, found, k);
+        let (shipped, _why) = crate::adapter::btor2::witness::shortest_path_for(&file, found, k);
         assert_eq!(shipped.by, Some("sat-bmc"));
         assert_eq!(
             shipped.trace.map(|t| t.states.len()),

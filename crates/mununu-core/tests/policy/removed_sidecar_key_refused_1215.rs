@@ -10,8 +10,16 @@ use crate::remedies_name_real_flags_1106::{repo_root, rust_files_under};
 /// How a user's sidecar text becomes the adapter options' sidecar.
 const TAKES: &[&str] = &["sidecar_json = Some(", "sidecar_json: request."];
 
-/// The refusal, called directly or through the sidecar lint.
-const REFUSES: &[&str] = &["refuse_removed_sidecar_keys(", "lint_annotation_json("];
+/// The refusal, called directly, through the check of both refusals, or through the sidecar
+/// lint.
+const REFUSES: &[&str] = &[
+    "refuse_removed_sidecar_keys(",
+    "refuse_unusable_sidecar(",
+    "lint_annotation_json(",
+];
+
+/// mununu#1267 — the refusal of a sidecar that does not parse, alone or with the removed key.
+const REFUSES_UNPARSABLE: &[&str] = &["refuse_unusable_sidecar(", "refuse_unparsable_sidecar("];
 
 /// `(file, places that take a sidecar, refusals at least)`. The CLI's `main.rs` also refuses
 /// in `btor2 discover`'s merge and lints in `load_annotation`; the loader's second assignment
@@ -52,7 +60,7 @@ fn x1215_every_reader_of_a_user_sidecar_refuses_the_removed_key() {
         .collect();
     assert_eq!(
         takers, want,
-        "a new place takes a sidecar from the user: make it call `refuse_removed_sidecar_keys` \
+        "a new place takes a sidecar from the user: make it call `refuse_unusable_sidecar` \
          and list it in READERS"
     );
     let code_of = |file: &str| {
@@ -72,5 +80,30 @@ fn x1215_every_reader_of_a_user_sidecar_refuses_the_removed_key() {
     assert!(
         code_of(LINTS_A_PROJECT_SIDECAR).contains("lint_annotation_json("),
         "{LINTS_A_PROJECT_SIDECAR} no longer lints the sidecar a project names"
+    );
+}
+
+/// mununu#1267 — a sidecar that does not deserialize is read by every reader in the engine
+/// as "nothing declared", so each place that takes one from the user refuses it first: at
+/// least once per place it takes one (the same list as the removed key), and in the project
+/// route beside the lint.
+#[test]
+fn x1267_every_taker_of_a_user_sidecar_refuses_one_that_does_not_parse() {
+    let crates = repo_root().join("crates");
+    for (file, takes, _) in READERS {
+        let src = std::fs::read_to_string(crates.join(file)).expect("readable source");
+        let refusals = count(&product_code(&src), REFUSES_UNPARSABLE);
+        assert!(
+            refusals >= *takes,
+            "{file} takes a sidecar from the user in {takes} place(s) and refuses one that \
+             does not parse in {refusals}"
+        );
+    }
+    let project =
+        std::fs::read_to_string(crates.join(LINTS_A_PROJECT_SIDECAR)).expect("readable source");
+    assert!(
+        count(&product_code(&project), REFUSES_UNPARSABLE) >= 1,
+        "{LINTS_A_PROJECT_SIDECAR} lints a project's sidecar and no longer refuses one that \
+         does not parse"
     );
 }

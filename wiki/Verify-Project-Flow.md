@@ -192,7 +192,11 @@ Set `[project] safety_cube = true` to additionally run the KMTS 3-valued safety 
 - **`btor2` sources** — run [`recoverability::verify_safety_scalable`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/recoverability.rs) (enumeration + the **emergent-K** interpolation discovery of constant-bound / register-ordering invariants) on the source's `bad` obligation. These are **cube-only** (the orchestrator has no `btor2`→automaton dispatch): excluded from composition, one result (`property = None`).
 - **`sv-yosys` sources** — route through [`slang::verify_auto`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/slang/verify_auto.rs), whose **slang** front-end parses each `assert property` into a cube obligation *independently of sv2v* (the sv2v flatten silently drops SVA). One result **per SVA assertion** (its name in `property`). These sources still compose normally — the cube is an additional per-assertion check. **Requires slang** (a subprocess tool not on bare hosts; validate under the `mununu-sva` image).
 
-A best-effort pass — an unreadable file, an absent toolchain, or a design with no obligation is silently skipped.
+An `sv-yosys` source **declares its resets** in its options, `options = { top = "fsm", resets = ["rst_ni=low"] }` (each entry `"signal=low"` or `"signal=high"`, the level at which the reset is active): the assertions are then checked from the state the reset leaves, with the reset held inactive, and the source's model (the bit-blast lift the formulas are evaluated on) holds it and starts from it the same way (mununu#1349). With no `resets` nothing is inferred, the reset is a free input and uninitialised registers start at any value (mununu#1339). A register behind an **asynchronous** reset that is not declared has no name in that model (the lift's tool puts the register's name on the reset's mux, not on the storage), so a property over it is refused, naming the atom (mununu#1398: it used to be evaluated as false at every state, and a `nu X. !(q == 1) && [] X` held); declare the reset and the name is the register's. A `resets` that cannot be read (not an array of strings, or a level other than `low` / `high`) is a validation error that says what to write.
+
+**A property may name a 1-bit output or net of an `sv-yosys` source** (mununu#1400, [`property_read_bit_nids`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/btor2/bit_blast.rs)). The source's model gives every 1-bit `output` port and 1-bit named net that a property of the project reads a value (`1` / `0`) in every state, so `mu X. (done_o || <> X)` and `done_o == 1` are evaluated on the design's signal; an output that reads an input splits a register state in two, one per value. At most 8 such signals per model. A name wider than one bit is given no value: a property that names it bare is refused, and the way to read it is a comparison over the register behind it (`cnt == 7`). A project past the explicit limit is verified per cluster the same way, each cluster carrying the outputs its own properties read.
+
+A best-effort pass: it never fails the run. A source it cannot run on — an unreadable file, an absent toolchain, a design with no obligation, a `resets` option that cannot be read — has one row in `safety_cube_results` with `verdict: "skipped"` and the `reason`. An `unknown` or `skipped` assertion row carries its `reason` too, and the notes of an `sv-yosys` source's run (the start values left free, a `disable iff` that is never off, the lift's decisions) are in `safety_cube_notes`; read a verdict of that source with them.
 
 ```toml
 [project]
@@ -222,6 +226,7 @@ pub struct VerifyReport {
     pub property_verdicts: Vec<PropertyVerdict>,
     pub counterexample_max_steps: usize,       // the witness cap this run used (mununu#594; 20 by default)
     pub safety_cube_results: Vec<SafetyCubeResult>, // opt-in `[project] safety_cube`; empty otherwise
+    pub safety_cube_notes: Vec<SafetyCubeNote>, // the notes of that pass's runs; omitted when empty
 }
 
 pub struct SafetyCubeResult {
@@ -229,6 +234,15 @@ pub struct SafetyCubeResult {
     pub file: String,
     pub property: Option<String>,              // SVA assertion name (sv-yosys); None for btor2
     pub verdict: String,                       // "holds" | "violated" | "unknown" | "skipped"
+    pub reason: Option<String>,                // why the row is unknown or skipped; omitted otherwise
+}
+
+pub struct SafetyCubeNote {
+    pub source_id: String,
+    pub kind: String,                          // as in the `sv verify-auto` report
+    pub summary: String,
+    pub detail: String,
+    pub property: Option<String>,              // the assertion the note is about, when one
 }
 
 pub struct PropertyVerdict {

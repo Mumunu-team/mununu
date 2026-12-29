@@ -13,12 +13,13 @@ M="${MUNUNU:-mununu}"
 
 echo "== line_table (expect: both hold)"
 "$M" --quiet sv verify-auto line_table.sv --source line_table_sva.sv --source line_table_bind.sv --top line_table \
+  --reset rst_n=low \
   --expect a_enable_holds_between_strobes=holds \
   --expect a_disable_holds_between_strobes=holds \
   --json > logs/line_table.json
 echo "== line_table_twin (expect: both violated)"
 "$M" --quiet sv verify-auto line_table_twin.sv --source line_table_sva.sv --source line_table_twin_bind.sv \
-  --top line_table_twin \
+  --top line_table_twin --reset rst_n=low \
   --expect a_enable_holds_between_strobes=violated \
   --expect a_disable_holds_between_strobes=violated \
   --json > logs/line_table_twin.json

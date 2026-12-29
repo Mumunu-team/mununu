@@ -61,7 +61,7 @@ run() {
   # The lift is yosys-slang's `read_slang` (slang-only since 2026-11-04); it
   # resolves the prim_assert include dispatch itself and yosys flattens.
   "${MUNUNU}" sv verify-auto "${OUT}/csrng_main_sm.sv" "${SRC[@]}" \
-    --top csrng_main_sm --engine exact-symbolic "$@"
+    --top csrng_main_sm --reset rst_ni=low --engine exact-symbolic "$@"
 }
 
 echo "=== H.5-GR1 — csrng recoverability (AG EF MainSmIdle), exact-symbolic ==="

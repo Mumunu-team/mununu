@@ -1063,20 +1063,6 @@ struct Btor2CegarArgs {
     /// Example: `--controllable ctrl_g0 --controllable ctrl_g1`.
     #[arg(long = "controllable", value_name = "INPUT")]
     controllable_inputs: Vec<String>,
-    /// R-S2b.6 (§Phase 9 §9.1, 2026-06-12) — path to the original
-    /// SystemVerilog source for the BTOR2 input. When set AND
-    /// the sidecar declares a `simulate_reset` block AND a
-    /// Verilator binary is discoverable, the BTOR2 bit-blaster
-    /// runs a short concrete reset simulation through Verilator
-    /// and feeds the post-reset register valuations into the
-    /// EnumValues discriminator lists (§Phase 9 R-S2b strategy).
-    /// Verilator-absent / sidecar-omits-simulate_reset / SV-path-
-    /// missing all fall through silently with an explanatory
-    /// AdapterWarning — the feature is opt-in per sidecar.
-    ///
-    /// Example: `--sv-source designs/uart_tx.sv`.
-    #[arg(long = "sv-source", value_name = "PATH")]
-    sv_source: Option<PathBuf>,
     /// R-S6.6 (§Phase 9 §9.1, 2026-06-12) — path to a sidecar
     /// JSON file (`.mununu.json`). When set, the file's contents
     /// override the synthetic sidecar built from `--init-values`,
@@ -1403,9 +1389,8 @@ struct Btor2VerifyRecoverabilityArgs {
     #[arg(long = "predicate", value_name = "[NAME:]REG == VALUE")]
     predicate: Vec<String>,
     /// Also emit a structured `refinement` alongside the verdict: a `vacuous` witness when the target
-    /// is never reachable (the `AG EF` is degenerate), an auto `config_partition` over the design's
-    /// detected reset when recovery depends on it (held-in-reset vs operational), and a best-effort
-    /// "why ⊥ / what would decide it" hint. Diagnostic-only — it never changes the canonical verdict.
+    /// is never reachable (the `AG EF` is degenerate) and a best-effort "why ⊥ / what would decide
+    /// it" hint. No partition axis is inferred: name one with `--partition`. Diagnostic-only — it never changes the canonical verdict.
     #[arg(long = "refine")]
     refine: bool,
     /// Assumption discovery (refined-verdicts capability B): when the property does NOT hold, search
@@ -1423,15 +1408,23 @@ struct Btor2VerifyRecoverabilityArgs {
     /// Best for a NARROW / few-value config (the cross-product is capped).
     #[arg(long = "partition", value_name = "NAME=v1,v2,...")]
     partition: Vec<String>,
-    /// Tie an input to a constant before deciding, typically the reset held inactive
-    /// (`--pin rst_n=1`): with the reset free, every state recovers by pulsing it and the verdict
-    /// is a reset-escape `holds`. Repeatable, `SIGNAL=VALUE` (decimal). The verdict and the exit
-    /// code are then for these values, listed under `pins`; a name that is no input is an error.
-    /// Mirrored on the API as `pins`.
+    /// Tie an input to a constant before deciding. Repeatable, `SIGNAL=VALUE` (decimal). The
+    /// verdict and the exit code are then for these values, listed under `pins`; a name that is
+    /// no input is an error. A pin writes no start state: hold a reset with `--reset`, which also
+    /// starts the run from the state it leaves (with the reset free, every state recovers by
+    /// pulsing it). Mirrored on the API as `pins`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// Arguments for `mununu btor2 check-fsm` — the auto FSM-recoverability scan.
@@ -1454,6 +1447,14 @@ struct Btor2CheckFsmArgs {
     terminal: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// The two-player game winning objective (`btor2 game --objective`).
@@ -1491,9 +1492,10 @@ struct Btor2GameArgs {
     discover_assumptions: bool,
     /// Model the CLOCK and RESET as a sound posture instead of adversarial inputs (the raw lifted BTOR2
     /// carries `clk`/`rst` as free inputs, so a two-player game otherwise lets the environment FREEZE THE
-    /// CLOCK or HOLD RESET — spuriously unrealizable for a modeling, not functional, reason). Pins the
-    /// detected reset inactive (+ post-reset init) and the clock to a constant, so the game is the genuine
-    /// functional one. Recommended for real RTL.
+    /// CLOCK or HOLD RESET — spuriously unrealizable for a modeling, not functional, reason). Ties the
+    /// clock to a constant and holds the resets declared with `--reset` inactive (+ post-reset init), so
+    /// the game is the genuine functional one. With no `--reset` no reset is held and nothing is inferred:
+    /// the reset stays the environment's, and the report's `notes` says so. Recommended for real RTL.
     #[arg(long = "assume-clock-reset")]
     assume_clock_reset: bool,
     /// The k-fault adversary as a GAME: the fault inputs of `--fault REG[:k]` (one global budget,
@@ -1510,6 +1512,14 @@ struct Btor2GameArgs {
     fault_warmup: u32,
     #[command(flatten)]
     ci: CiArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -2316,11 +2326,19 @@ struct SvVerifyAutoArgs {
     /// `smt-hyper-must` gives sound νμ verdicts on every property.
     #[arg(long, value_enum, default_value_t = MustEdgeInferenceArg::Auto)]
     must_edge_inference: MustEdgeInferenceArg,
-    /// Disable reset-gating: keep `disable iff (reset)` guards in the formulas
-    /// and leave the reset input free (by default the guard is dropped and the
-    /// reset is pinned inactive so the running design is verified).
-    #[arg(long = "no-gate-reset")]
+    /// Deprecated, no effect: a run holds only the resets it declares with
+    /// `--reset`, so there is nothing to switch off; the report says so
+    /// (`gate-reset-ignored`). An error together with `--reset`.
+    #[arg(long = "no-gate-reset", hide = true)]
     no_gate_reset: bool,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive; nothing else is
+    /// taken for a reset. With no `--reset` nothing is inferred: every input is free,
+    /// a reset among them, and a register the design does not initialise starts at
+    /// any value. Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
     /// Disable auto-injection of behavioral stubs for cut flop primitives
     /// (e.g. OpenTitan's `prim_sparse_fsm_flop`). By default a cut flop is
     /// stubbed so its register survives the lift; pass this to leave it cut.
@@ -2581,11 +2599,13 @@ struct SvLiftArgs {
     params: Vec<String>,
     /// Replace a source for the LIFT only, `NAME=PATH` (repeatable): an assertion-macro shim or a
     /// synthesis variant. `sv verify-auto` still extracts its SVA from the original sources. A
-    /// name that matches no source is an error. API: `lift.lift_overrides`.
+    /// name that matches no source is an error; the report lists the replaced sources in a
+    /// `lift-override` note. API: `lift.lift_overrides`.
     #[arg(long = "lift-override", value_name = "NAME=PATH")]
     lift_override: Vec<String>,
     /// Control-slice cut point (repeatable): the named net becomes a free input, an
-    /// over-approximation that drops its fan-in cone. API: `lift.cutpoints`.
+    /// over-approximation that drops its fan-in cone. Name the whole net with its path under
+    /// the top module (`g[0].u.mid`); a name no net has is an error. API: `lift.cutpoints`.
     #[arg(long = "cutpoint", value_name = "SIGNAL")]
     cutpoint: Vec<String>,
 }
@@ -2655,8 +2675,8 @@ struct SvVerifyRecoverabilityArgs {
     #[arg(long = "predicate", value_name = "[NAME:]REG == VALUE")]
     predicate: Vec<String>,
     /// Also emit a structured `refinement` alongside the verdict: a `vacuous` witness when the target
-    /// is never reachable, an auto `config_partition` over the design's detected reset when recovery
-    /// depends on it, and a best-effort "why ⊥ / what would decide it" hint. Diagnostic-only —
+    /// is never reachable and a best-effort "why ⊥ / what would decide it" hint. No partition axis
+    /// is inferred: name one with `--partition`. Diagnostic-only —
     /// never changes the canonical verdict.
     #[arg(long = "refine")]
     refine: bool,
@@ -2671,17 +2691,25 @@ struct SvVerifyRecoverabilityArgs {
     /// per config. Implies the refined output. Best for a narrow / few-value config (cross-product capped).
     #[arg(long = "partition", value_name = "NAME=v1,v2,...")]
     partition: Vec<String>,
-    /// Tie an input to a constant before deciding, typically the reset held inactive
-    /// (`--pin rst_n=1`): with the reset free, every state recovers by pulsing it and the verdict
-    /// is a reset-escape `holds`. Repeatable, `SIGNAL=VALUE` (decimal). The verdict and the exit
-    /// code are then for these values, listed under `pins`; a name that is no input is an error.
-    /// Mirrored on the API as `pins`.
+    /// Tie an input to a constant before deciding. Repeatable, `SIGNAL=VALUE` (decimal). The
+    /// verdict and the exit code are then for these values, listed under `pins`; a name that is
+    /// no input is an error. A pin writes no start state: hold a reset with `--reset`, which also
+    /// starts the run from the state it leaves (with the reset free, every state recovers by
+    /// pulsing it). Mirrored on the API as `pins`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
     #[command(flatten)]
     json: JsonArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// Arguments for `mununu sv check-fsm` — SV-direct auto illegal-encoding scan.
@@ -2703,6 +2731,14 @@ struct SvCheckFsmArgs {
     terminal: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// Arguments for `mununu sv lint` — the CI-time partial-write preflight.
@@ -2723,6 +2759,14 @@ struct SvCdcLintArgs {
     ci: CiArgs,
     #[command(flatten)]
     json: JsonArgs,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive. With no `--reset`
+    /// nothing is held and nothing is inferred: every input is free, a reset among
+    /// them, and a register the design does not initialise starts at any value.
+    /// Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
 }
 
 /// Arguments for `mununu sv mutate` — apply a named structural mutation + re-verify.
@@ -2752,9 +2796,19 @@ struct SvMutateArgs {
     /// Verification engine for the baseline + mutant runs (as `sv verify-auto`).
     #[arg(long, value_enum, default_value_t = EngineArg::PortfolioSequential)]
     engine: EngineArg,
-    /// Disable reset-gating (keep the reset a free input). Default: reset-gated.
-    #[arg(long)]
+    /// Deprecated, no effect: a run holds only the resets it declares with
+    /// `--reset`, so there is nothing to switch off; the report says so
+    /// (`gate-reset-ignored`). An error together with `--reset`.
+    #[arg(long, hide = true)]
     no_gate_reset: bool,
+    /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
+    /// the state the declared resets leave and holds them inactive; nothing else is
+    /// taken for a reset. With no `--reset` nothing is inferred: every input is free,
+    /// a reset among them, and a register the design does not initialise starts at
+    /// any value. Mirrored on the API as `resets`.
+    #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
+    reset: Vec<String>,
     /// Must-edge inference — `smt-hyper-must` gives sound νμ verdicts (needed for a
     /// recoverability property to flip under `drop-reset`). Default `auto`
     /// (mununu#663): per-target must for Liveness/Mixed-class properties, may-only for the rest.
@@ -2762,8 +2816,8 @@ struct SvMutateArgs {
     must_edge_inference: MustEdgeInferenceArg,
     /// mununu#725 — config concretization, `SIGNAL=VALUE` (repeatable), as `sv
     /// verify-auto --pin`: pins a config input to a constant for the
-    /// baseline and the mutant (e.g. `--pin rst_ni=1`). Mirrored on the API
-    /// as `config_values`.
+    /// baseline and the mutant (e.g. `--pin cfg_mode_i=1`). A pin writes no start state: declare
+    /// a reset with `--reset`. Mirrored on the API as `config_values`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
     /// Fault-injection posture: a register the adversary may overwrite (`REG` or `REG:k`;
@@ -3501,6 +3555,15 @@ fn handle_verify(args: VerifyArgs) -> Result<(), String> {
                     verdict = r.verdict,
                     file = r.file,
                 );
+                if let Some(reason) = &r.reason {
+                    println!("      reason: {reason}");
+                }
+            }
+        }
+        if !report.safety_cube_notes.is_empty() {
+            println!("  safety-cube notes ({}):", report.safety_cube_notes.len());
+            for n in &report.safety_cube_notes {
+                println!("    {} [{}]: {}", n.source_id, n.kind, n.summary);
             }
         }
     }
@@ -3742,6 +3805,12 @@ fn handle_btor2(command: Btor2Command) -> Result<(), String> {
     }
 }
 
+/// mununu#1342 — `--reset` of a verb with no older gating switch (`check-fsm`, `cdc-lint`, the
+/// recoverability verbs, `game`), read by the one reader `sv verify-auto` uses.
+fn declared_resets(entries: &[String]) -> Result<Vec<(String, u64)>, String> {
+    mununu_core::adapter::slang::verify_auto::parse_reset_declarations(entries, false)
+}
+
 /// `mununu btor2 check-fsm` — auto-scan FSM-like state registers for unrecoverable
 /// traps (no user input) and print the per-register recoverability result as JSON.
 /// Exits non-zero on any trap (via `--fail-on`).
@@ -3751,7 +3820,8 @@ fn btor2_check_fsm(args: Btor2CheckFsmArgs) -> Result<(), String> {
 
     let content = std::fs::read_to_string(&args.file)
         .map_err(|e| format!("Failed to read BTOR2 '{}': {e}", args.file.display()))?;
-    let findings = fsm_encoding_scan(&content, args.max_width)?;
+    let resets = declared_resets(&args.reset)?;
+    let findings = fsm_encoding_scan(&content, args.max_width, &resets)?;
 
     let registers: Vec<serde_json::Value> = findings.iter().map(fsm_register_json).collect();
     let mut summary = serde_json::json!({
@@ -3762,14 +3832,18 @@ fn btor2_check_fsm(args: Btor2CheckFsmArgs) -> Result<(), String> {
     });
     if args.liveness {
         let terminal = mununu_core::api::models::parse_terminal_states(&args.terminal)?;
-        let inv =
-            mununu_core::adapter::fsm_scan::fsm_liveness_scan(&content, args.max_width, &terminal)?;
+        let inv = mununu_core::adapter::fsm_scan::fsm_liveness_scan(
+            &content,
+            args.max_width,
+            &terminal,
+            &resets,
+        )?;
         summary["liveness"] = liveness_json(&inv);
     }
     // mununu#1285 — the registers the scan's model starts at any value.
     attach_lift_notes(
         &mut summary,
-        &mununu_core::adapter::fsm_scan::start_value_notes(&content, args.liveness),
+        &mununu_core::adapter::fsm_scan::start_value_notes(&content, args.liveness, &resets),
     )?;
     print_json_summary(&summary)?;
 
@@ -3819,12 +3893,18 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
 
     let raw = std::fs::read_to_string(&args.file)
         .map_err(|e| format!("Failed to read BTOR2 '{}': {e}", args.file.display()))?;
-    // --assume-clock-reset: model clk/rst as a sound posture (not adversarial) before solving the game.
+    // --assume-clock-reset: model the clock and the declared resets as a sound posture (not
+    // adversarial) before solving the game; a declared reset is held either way (mununu#1342).
+    let resets = declared_resets(&args.reset)?;
     let content = if args.assume_clock_reset {
-        game_sound_posture_model(&raw)
+        game_sound_posture_model(&raw, &resets)?
     } else {
-        raw
+        mununu_core::adapter::btor2::reset_init::hold_declared_resets(&raw, &resets)?
     };
+    let posture_notes = mununu_core::adapter::btor2::symbolic_bitblast::game_posture_notes(
+        &resets,
+        args.assume_clock_reset,
+    );
     // `--fault`: inject AFTER the posture (the fault mux outermost on the final `next`; the warm-up
     // counts from the posture's init); the fault inputs join the controllable side.
     let (content, fault_inputs, fault_label) = if args.fault.is_empty() {
@@ -3893,6 +3973,10 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
         summary["fault"] = serde_json::Value::String(label.clone());
         summary["attack_exists"] = serde_json::Value::Bool(realizable);
     }
+    // mununu#1342 — what the posture held (the same `notes` the API carries).
+    if !posture_notes.is_empty() {
+        summary["notes"] = serde_json::json!(posture_notes);
+    }
     if let Some(s) = &strategy {
         summary["strategy"] =
             serde_json::to_value(s).map_err(|e| format!("serialize strategy: {e}"))?;
@@ -3958,9 +4042,13 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         .map(|s| parse_extra_predicate(s))
         .collect::<Result<Vec<_>, _>>()?;
     let config_specs = parse_config_value_specs(&args.partition)?;
-    let original = content;
-    let (content, applied_pins) =
-        mununu_core::adapter::recoverability::apply_pins(&original, &sorted_pins(&args.pin)?)?;
+    let resets = declared_resets(&args.reset)?;
+    let (content, applied_pins) = mununu_core::adapter::recoverability::apply_pins(
+        &content,
+        &resets,
+        &sorted_pins(&args.pin)?,
+        &config_specs,
+    )?;
 
     let mut summary = serde_json::json!({
         "file": args.file.display().to_string(),
@@ -3969,11 +4057,7 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
     // mununu#1285 — the registers the decided model starts at any value.
     attach_lift_notes(
         &mut summary,
-        &mununu_core::adapter::recoverability::start_value_notes(
-            &original,
-            &content,
-            &applied_pins,
-        ),
+        &mununu_core::adapter::recoverability::start_value_notes(&content, &resets),
     )?;
     if !applied_pins.is_empty() {
         summary["pins"] = serde_json::json!(applied_pins);
@@ -3989,10 +4073,10 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
                 &extra,
                 &config_specs,
                 args.discover_assumptions,
-            );
+            )?;
             summary["refinement"] = serde_json::to_value(&refinement)
                 .map_err(|e| format!("serialize refinement: {e}"))?;
-            (verdict, attribution)
+            (verdict, Some(attribution))
         } else {
             let (verdict, attribution) = verify_recoverability_explained(
                 &content,
@@ -4009,6 +4093,9 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         summary["engine"] = serde_json::Value::String(a.engine.as_str().to_string());
         if let Some(kind) = a.exact_abstention {
             summary["exact_abstention"] = serde_json::Value::String(kind.label().to_string());
+        }
+        if let Some(stop) = &a.ladder_stop {
+            summary["ladder_stop"] = serde_json::Value::String(stop.one_line());
         }
         if let Some(trace) = &a.trace {
             summary["trace"] =
@@ -4435,7 +4522,13 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
             "trace": (o.verdict == "violated" && o.depth.is_some())
                 .then(|| mununu_core::api::models::Trace::attack(o.depth, &o.attack)),
             "trace_by": o.trace_by,
-            "trace_unavailable_reason": o.trace_unavailable_reason,
+            "trace_shortest": o.trace_shortest,
+            "trace_not_shortest_reason": o.trace_not_shortest_reason,
+            "trace_unavailable_reason": mununu_core::adapter::btor2::witness::close_bound_miss(
+                o.trace_unavailable_reason,
+                o.trace_unavailable_at_bound,
+                Some("`--witness-max-k`"),
+            ),
             "trace_replay_failed": o
                 .trace_replay_failed
                 .iter()
@@ -4629,7 +4722,12 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
     // mununu#1057 — whether the carrier refuted every shorter depth (the API's field).
     let trace_shortest = witness.as_ref().and_then(|w| w.shortest);
     let trace_unavailable_within_k = witness.as_ref().and_then(|w| w.unavailable_within_k);
-    let trace_unavailable_reason = witness.and_then(|w| w.unavailable_reason);
+    // mununu#1259 — a miss at the depth bound closes with this verb's own flag.
+    let trace_unavailable_reason = mununu_core::adapter::btor2::witness::close_bound_miss(
+        witness.and_then(|w| w.unavailable_reason),
+        trace_unavailable_within_k.is_some(),
+        Some("`--witness-max-k`"),
+    );
     // mununu#1143 — listed with or without `--witness`: the owned IC3 replays inside the engine.
     let trace_replay_failed = mununu_core::api::models::TraceReplayFailureView::list(&outcome);
 
@@ -4721,7 +4819,6 @@ fn btor2_cegar(args: Btor2CegarArgs) -> Result<(), String> {
             may_edge_inference: args.may_edge_inference,
             config_values: &args.init_values,
             controllable_inputs: &args.controllable_inputs,
-            sv_source: args.sv_source.as_deref(),
             sidecar: args.sidecar.as_deref(),
             emit_ctxdsl: args.emit_ctxdsl.as_deref(),
             json: args.json,
@@ -4737,23 +4834,10 @@ fn btor2_cegar(args: Btor2CegarArgs) -> Result<(), String> {
 fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
     use mununu_core::adapter::sv_verify::{LiftReader, Lifted};
 
-    // The reset simulation a sidecar may ask for reads the design's primary file from disk.
-    // `--design-dir` names no file, and the simulation would be skipped without a word
-    // (mununu#1263), so the combination is refused with what to pass instead.
-    if args.lift.file.is_none()
-        && let Some(sidecar) = &args.sidecar
-        && sidecar_asks_for_reset_simulation(sidecar)?
-    {
-        return Err(format!(
-            "sv cegar: the sidecar '{}' asks for a reset simulation (`simulate_reset`), which \
-             reads the design's primary file, and --design-dir names none. Give the primary file \
-             as SV_FILE with --search-path <DIR> for the other sources (and --include-dir <DIR> \
-             for include fragments) in place of --design-dir, or take `simulate_reset` out of \
-             the sidecar.",
-            sidecar.display()
-        ));
-    }
-
+    // mununu#1263 — an earlier refusal stood here (a sidecar with `simulate_reset` under
+    // `--design-dir`), on the premise that the reset simulation reads the primary file on this
+    // verb. Measured 2026-12-22: it does not run on a predicate-cube run at all, and the run
+    // now says so in its warnings (`cegar::sidecar_reset_simulation_not_read`).
     let primary_source_path = args.lift.file.as_ref().map(|p| p.display().to_string());
     // SV → single flattened BTOR2 (the predicate-cube lift wants one transition system, not the
     // per-module split), through the carrier of every lifting `sv` verb: the route's own call.
@@ -4782,8 +4866,6 @@ fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
             may_edge_inference: args.may_edge_inference,
             config_values: &args.init_values,
             controllable_inputs: &args.controllable_inputs,
-            // The SV input itself is the reset-simulation source.
-            sv_source: args.lift.file.as_deref(),
             sidecar: args.sidecar.as_deref(),
             emit_ctxdsl: args.emit_ctxdsl.as_deref(),
             json: args.json,
@@ -4791,16 +4873,6 @@ fn sv_cegar(args: SvCegarArgs) -> Result<(), String> {
             lift_notes: &lift_notes,
         },
     )
-}
-
-/// Whether the sidecar at `path` declares a `simulate_reset` block, read as the bit-blaster
-/// reads it. A sidecar that does not parse runs no reset simulation there, so it is not one that
-/// asks for it; a file that cannot be read is an error here as it is in the run.
-fn sidecar_asks_for_reset_simulation(path: &Path) -> Result<bool, String> {
-    use mununu_core::adapter::systemverilog::annotation::SvAnnotation;
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read sidecar '{}': {e}", path.display()))?;
-    Ok(serde_json::from_str::<SvAnnotation>(&content).is_ok_and(|a| a.simulate_reset.is_some()))
 }
 
 /// XL.6a — `mununu sv extract-sva`: run the slang SVA front-end over an SV
@@ -5038,7 +5110,11 @@ fn sv_verify_auto(args: SvVerifyAutoArgs) -> Result<(), String> {
         max_iterations: args.max_iterations,
         must_edge_inference,
         must_edge_auto,
-        gate_reset: !args.no_gate_reset,
+        resets: mununu_core::adapter::slang::verify_auto::parse_reset_declarations(
+            &args.reset,
+            args.no_gate_reset,
+        )?,
+        gate_reset_switch_given: args.no_gate_reset,
         auto_stub_flops: !args.no_auto_stub_flops,
         config_values,
         counter_bounds,
@@ -5322,10 +5398,14 @@ fn render_verify_auto_text(
         },
         report.unsupported.len()
     );
-    println!(
-        "  model: {} state register(s)",
-        report.diagnostics.state_register_count
-    );
+    // mununu#1235 — a run that did not lift has no model to count the registers of.
+    match &report.diagnostics.not_lifted {
+        Some(reason) => println!("  model: none ({reason})"),
+        None => println!(
+            "  model: {} state register(s)",
+            report.diagnostics.state_register_count
+        ),
+    }
     // 2026-10-29 — the source map's status, once: a trace's `cells:` legend is absent for a reason.
     if let Some(reason) = &report.diagnostics.trace_names.source_map {
         let status = if report.diagnostics.trace_names.sources.is_empty() {
@@ -5754,7 +5834,6 @@ struct CegarCliParams<'a> {
     may_edge_inference: MayEdgeInferenceArg,
     config_values: &'a [String],
     controllable_inputs: &'a [String],
-    sv_source: Option<&'a Path>,
     sidecar: Option<&'a Path>,
     emit_ctxdsl: Option<&'a Path>,
     json: bool,
@@ -5817,12 +5896,18 @@ fn run_symbolic_cegar_cli(
     if let Some(p) = sidecar {
         let sidecar_content = std::fs::read_to_string(p)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", p.display()))?;
-        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+        mununu_core::adapter::systemverilog::annotation::refuse_unusable_sidecar(
             &sidecar_content,
             &p.display().to_string(),
         )?;
         options.sidecar_json = Some(sidecar_content);
     }
+    // mununu#1263 — the explicit loop carries this in its trace's warnings; the symbolic
+    // result has none, so the runner reports it.
+    let warnings: Vec<String> =
+        mununu_core::adapter::btor2::cegar::sidecar_reset_simulation_not_read(&options)
+            .into_iter()
+            .collect();
     // R-F5.5b — the symbolic CEGAR loop (WP refinement on ⊥, rebuilding the BDD
     // relation each iteration; no per-cube-pair SMT). `--max-iterations 0` gives
     // the single-shot behaviour.
@@ -5868,6 +5953,7 @@ fn run_symbolic_cegar_cli(
                 "unknown_cells": b,
             },
             "outcome": outcome,
+            "warnings": warnings,
         });
         attach_lift_notes(&mut summary, lift_notes)?;
         print_json_summary(&summary)?;
@@ -5881,6 +5967,12 @@ fn run_symbolic_cegar_cli(
         println!("  feasible cubes:       {}", v.cube_verdicts.len());
         println!("  verdict cells:        T={t} F={f} ⊥={b}");
         println!("  outcome:              {outcome}");
+        if !warnings.is_empty() {
+            println!("  warnings:");
+            for w in &warnings {
+                println!("    - {w}");
+            }
+        }
         print_lift_note_lines(lift_notes);
     }
     Ok(())
@@ -6036,16 +6128,8 @@ fn run_cegar_cli(
     // inputs into env / ctrl classes + emit per-combo dual-label
     // transitions with the appropriate `LabelControllability` tags.
     adapter_options.controllable_inputs = params.controllable_inputs.to_vec();
-    // R-S2b.6 / P1 (§Phase 11 slot-3 close follow-up, 2026-06-12)
-    // — thread the `--sv-source` CLI flag value into
-    // `AdapterOptions::sv_source_path`, which the bit-blaster's
-    // `apply_simulate_reset_seeding` orchestration reads to
-    // trigger the Verilator reset simulation when the sidecar
-    // declares a `simulate_reset` block. Closes the parity gap
-    // surfaced by the slot-3 close cadence checkpoint at
-    // .claude/reviews/slot-3-close-cadence-2026-06-12.md (R-S2b.6
-    // unreachable from CLI before this wire-in).
-    adapter_options.sv_source_path = params.sv_source.map(|p| p.to_path_buf());
+    // mununu#1263 — no source path is set here: the reset simulation is a step of the
+    // bit-blasting import, which no predicate-cube run reaches, and `--sv-source` was retired.
 
     // R-S6.6 / P2 (§Phase 11 slot-3 close follow-up, 2026-06-12)
     // — thread the `--sidecar` CLI flag into
@@ -6064,7 +6148,7 @@ fn run_cegar_cli(
     if let Some(sidecar_path) = params.sidecar {
         let sidecar_content = std::fs::read_to_string(sidecar_path)
             .map_err(|e| format!("Failed to read sidecar '{}': {e}", sidecar_path.display()))?;
-        mununu_core::adapter::systemverilog::annotation::refuse_removed_sidecar_keys(
+        mununu_core::adapter::systemverilog::annotation::refuse_unusable_sidecar(
             &sidecar_content,
             &sidecar_path.display().to_string(),
         )?;
@@ -7682,6 +7766,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
     // derives the published schema from, so the document a consumer parses and the schema they
     // validate against cannot drift apart.
     let pins = sorted_pins(&args.pin)?;
+    let resets = declared_resets(&args.reset)?;
     let mut report = mununu_core::api::models::SvVerifyRecoverabilityReport {
         file: file.clone(),
         property: recoverability_property_str(&args.target),
@@ -7690,6 +7775,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
         refinement: None,
         engine: None,
         exact_abstention: None,
+        ladder_stop: None,
         trace: None,
         lift_notes: Vec::new(),
     };
@@ -7705,6 +7791,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
                 &config_specs,
                 args.discover_assumptions,
                 &pins,
+                &resets,
             )?;
             report.refinement = Some(
                 serde_json::to_value(&refinement)
@@ -7712,12 +7799,12 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
             );
             report.pins = applied;
             report.lift_notes = mununu_core::api::models::lift_note_views(&lift_notes);
-            (verdict, attribution)
+            (verdict, Some(attribution))
         } else {
             let mununu_core::adapter::sv_verify::Lifted {
                 lift_notes,
                 result: (verdict, attribution, applied),
-            } = sv_verify_recoverability_explained(&lift, &args.target, &extra, &pins)?;
+            } = sv_verify_recoverability_explained(&lift, &args.target, &extra, &pins, &resets)?;
             report.pins = applied;
             report.lift_notes = mununu_core::api::models::lift_note_views(&lift_notes);
             (verdict, Some(attribution))
@@ -7726,6 +7813,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
     if let Some(a) = attribution {
         report.engine = Some(a.engine.as_str().to_string());
         report.exact_abstention = a.exact_abstention.map(|k| k.label().to_string());
+        report.ladder_stop = a.ladder_stop.as_ref().map(|s| s.one_line());
         report.trace = a.trace;
     }
 
@@ -7761,6 +7849,7 @@ fn sv_check_fsm(args: SvCheckFsmArgs) -> Result<(), String> {
         &read_sv_lift(&args.lift)?,
         args.max_width,
         terminal.as_deref(),
+        &declared_resets(&args.reset)?,
     )?;
 
     let registers: Vec<serde_json::Value> = findings.iter().map(fsm_register_json).collect();
@@ -7839,7 +7928,10 @@ fn sv_cdc_lint(args: SvCdcLintArgs) -> Result<(), String> {
     let as_json = args.json.json;
     let file = args.lift.primary_display();
     let run = || -> Result<(), String> {
-        let report = mununu_core::adapter::sv_verify::sv_cdc_lint(&read_sv_lift(&args.lift)?)?;
+        let report = mununu_core::adapter::sv_verify::sv_cdc_lint(
+            &read_sv_lift(&args.lift)?,
+            &declared_resets(&args.reset)?,
+        )?;
         let mut view = mununu_core::api::models::SvCdcLintResponse::from(&report);
         view.file = Some(file.clone());
         print_typed_report(&view)?;
@@ -7923,7 +8015,11 @@ fn sv_mutate(args: SvMutateArgs) -> Result<(), String> {
     let opts = VerifyAutoOptions {
         must_edge_inference,
         must_edge_auto,
-        gate_reset: !args.no_gate_reset,
+        resets: mununu_core::adapter::slang::verify_auto::parse_reset_declarations(
+            &args.reset,
+            args.no_gate_reset,
+        )?,
+        gate_reset_switch_given: args.no_gate_reset,
         symbolic_engine: args.engine == EngineArg::Symbolic,
         exact_symbolic: args.engine == EngineArg::ExactSymbolic,
         portfolio: match args.engine {
@@ -10425,6 +10521,7 @@ fn emit_replay_testbenches(
         clock: &clock,
         reset: reset.as_ref().map(|(n, a)| (n.as_str(), *a)),
         sources: &paths,
+        both_edges: report.one_step_per_clock_period(),
     };
     // mununu#1176 — whether a bench can be generated at all depends on the design's names, not
     // on a trace: asked once, and told on every row that has a path to replay. The lift stages
@@ -11825,102 +11922,39 @@ mod sv_cegar_lift_args_tests {
         assert!(Cli::try_parse_from(&neither).is_err());
     }
 
-    /// A sidecar that asks for a reset simulation, and the same one without the block.
-    const WITH_RESET_SIMULATION: &str = r#"{
-        "module": "top",
-        "simulate_reset": {
-            "clock_signal": "clk",
-            "reset_signal": "rst",
-            "reset_asserted": 1,
-            "hold_cycles": 1
-        }
-    }"#;
-    const WITHOUT_RESET_SIMULATION: &str = r#"{ "module": "top" }"#;
-
-    /// The block is found as the run finds it: present, absent, and (a sidecar that does not
-    /// parse starts no reset simulation in the run) not present in a file that is not a sidecar.
-    /// A file that cannot be read is an error.
+    /// mununu#1263 — a sidecar with a `simulate_reset` block under `--design-dir` is not
+    /// refused for the block: no reset simulation runs on `sv cegar`, so nothing needs the
+    /// primary file. (The directory is empty, so the run fails at the lift, for that reason.)
     #[test]
-    fn a_sidecar_asks_for_a_reset_simulation_exactly_when_it_carries_the_block() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        for (name, content, asks) in [
-            ("with.json", WITH_RESET_SIMULATION, true),
-            ("without.json", WITHOUT_RESET_SIMULATION, false),
-            ("not-a-sidecar.json", "{ simulate_reset", false),
-        ] {
-            let path = tmp.path().join(name);
-            std::fs::write(&path, content).expect("write the sidecar");
-            assert_eq!(sidecar_asks_for_reset_simulation(&path), Ok(asks), "{name}");
-        }
-        assert!(sidecar_asks_for_reset_simulation(&tmp.path().join("absent.json")).is_err());
-    }
-
-    /// mununu#1190 — the reset simulation reads the design's primary file, and `--design-dir`
-    /// names none: the run would skip it without a word (mununu#1263), so the combination is
-    /// refused before the lift, and every flag the refusal names is one `sv cegar` takes. The
-    /// same command with a sidecar that asks for no simulation is not refused for it.
-    #[test]
-    fn a_reset_simulation_sidecar_under_design_dir_is_refused_with_flags_of_the_verb() {
+    fn a_reset_simulation_sidecar_under_design_dir_is_not_refused_for_the_block() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("rtl");
         std::fs::create_dir(&dir).expect("create the design directory");
-        let run = |sidecar_name: &str, content: &str| {
-            let sidecar = tmp.path().join(sidecar_name);
-            std::fs::write(&sidecar, content).expect("write the sidecar");
-            sv_cegar(sv_cegar_args(&[
-                "mununu",
-                "sv",
-                "cegar",
-                "--design-dir",
-                dir.to_str().expect("a UTF-8 temporary path"),
-                "--top",
-                "top",
-                "--formula",
-                "nu X. < true > X",
-                "--predicate",
-                "r == 0",
-                "--sidecar",
-                sidecar.to_str().expect("a UTF-8 temporary path"),
-            ]))
-        };
-
-        let refusal = run("with.json", WITH_RESET_SIMULATION)
-            .expect_err("the combination is refused before the lift");
+        let sidecar = tmp.path().join("with.json");
+        std::fs::write(
+            &sidecar,
+            r#"{ "module": "top", "simulate_reset": { "clock_signal": "clk",
+                 "reset_signal": "rst", "reset_asserted": 1, "hold_cycles": 1 } }"#,
+        )
+        .expect("write the sidecar");
+        let run = sv_cegar(sv_cegar_args(&[
+            "mununu",
+            "sv",
+            "cegar",
+            "--design-dir",
+            dir.to_str().expect("a UTF-8 temporary path"),
+            "--top",
+            "top",
+            "--formula",
+            "nu X. < true > X",
+            "--predicate",
+            "r == 0",
+            "--sidecar",
+            sidecar.to_str().expect("a UTF-8 temporary path"),
+        ]));
         assert!(
-            refusal.contains("simulate_reset"),
-            "the refusal names the sidecar's key: {refusal}"
-        );
-        let cli = Cli::command();
-        let verb = cli
-            .find_subcommand("sv")
-            .and_then(|sv| sv.find_subcommand("cegar"))
-            .expect("`sv cegar`");
-        let taken = long_flags(verb);
-        let named: Vec<String> = refusal
-            .split_whitespace()
-            .filter_map(|word| word.strip_prefix("--"))
-            .map(|flag| {
-                flag.chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-                    .collect::<String>()
-            })
-            .collect();
-        assert!(
-            named.len() >= 2,
-            "the refusal names what to pass instead: {refusal}"
-        );
-        for flag in &named {
-            assert!(
-                taken.contains(flag),
-                "`sv cegar` has no --{flag}: {refusal}"
-            );
-        }
-
-        // The directory is empty, so this run fails too, at the lift: for another reason.
-        let other = run("without.json", WITHOUT_RESET_SIMULATION);
-        assert!(
-            !matches!(&other, Err(e) if e.contains("simulate_reset")),
-            "a sidecar with no reset simulation is not refused for one: {other:?}"
+            !matches!(&run, Err(e) if e.contains("simulate_reset")),
+            "not refused for the block: {run:?}"
         );
     }
 }

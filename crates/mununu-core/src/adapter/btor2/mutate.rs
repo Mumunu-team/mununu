@@ -213,7 +213,7 @@ pub fn list_targets(btor2: &str) -> Result<MutationTargets, String> {
         // dotted name, and the state can come out under it: list the design's name when that
         // name reaches the same cell (the mutation resolves either spelling).
         let name = match name.rsplit_once('.') {
-            Some((_, leaf)) if parser::resolve_state_alias(&file, leaf, true) == Some(line.nid) => {
+            Some((_, leaf)) if parser::resolve_register_behind(&file, leaf) == Some(line.nid) => {
                 leaf.to_string()
             }
             _ => name.clone(),
@@ -290,7 +290,7 @@ pub fn list_targets(btor2: &str) -> Result<MutationTargets, String> {
 /// names exactly). `None` if no state cell carries it — a next-value wire such as
 /// `cnt_d` is not a register (#633).
 fn resolve_state_nid(file: &Btor2File, name: &str) -> Option<Nid> {
-    if let Some(nid) = parser::resolve_state_alias(file, name, true) {
+    if let Some(nid) = parser::resolve_register_behind(file, name) {
         return Some(nid);
     }
     parser::canonical_register_names(file)

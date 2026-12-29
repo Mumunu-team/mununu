@@ -149,6 +149,12 @@ fn build_release_gateway() -> Result<Clts<DefaultStateIdx, DefaultLabelIdx>, cra
     let released = builder.state_id_or_insert("Released").unwrap();
     let quarantined = builder.state_id_or_insert("Quarantined").unwrap();
 
+    // The QP's decision is quality control's to take (controllable there); the gateway only
+    // observes it. A controllable label two components share is refused by composition
+    // (mununu#1350: the pairwise fold no longer hides the conflict behind an intermediate
+    // product that never reaches the label).
+    builder.set_label_controllability(qp_sign, LabelControllability::Uncontrollable);
+    builder.set_label_controllability(quarantine, LabelControllability::Uncontrollable);
     builder.transition_ids(hold, &[qp_sign], released);
     builder.transition_ids(hold, &[quarantine], quarantined);
 
@@ -171,6 +177,10 @@ fn build_logistics() -> Result<Clts<DefaultStateIdx, DefaultLabelIdx>, crate::cl
     let packed = builder.state_id_or_insert("Packed").unwrap();
     let shipped = builder.state_id_or_insert("Shipped").unwrap();
 
+    // Logistics observes the QP's sign-off and production's cancellation; both are the other
+    // components' to take (see the release gateway).
+    builder.set_label_controllability(qp_sign, LabelControllability::Uncontrollable);
+    builder.set_label_controllability(cancel, LabelControllability::Uncontrollable);
     builder.transition_ids(staging, &[qp_sign], packed);
     builder.transition_ids(packed, &[ship], shipped);
     builder.transition_ids(shipped, &[cancel], staging);

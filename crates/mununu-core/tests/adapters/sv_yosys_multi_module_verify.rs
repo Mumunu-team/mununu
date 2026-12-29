@@ -83,6 +83,7 @@ files = [
 [sources.options]
 multi_module = false
 top = "producer_consumer_system_top"
+resets = ["rst=high"]
 
 [alphabet]
 strategy = "direct"

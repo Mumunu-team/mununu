@@ -63,7 +63,7 @@ use std::collections::HashSet;
 use crate::adapter::btor2::cex_value::CexValue;
 use crate::adapter::btor2::kmts_lift::{MayEdgeInference, MustEdgeInference, PredicateSpec};
 use crate::adapter::btor2::predicate_expr::{CmpOp, PredicateExpr, parse_predicate_expr};
-use crate::adapter::slang::translate::{SvaKind, TranslateOptions};
+use crate::adapter::slang::translate::SvaKind;
 use crate::adapter::yosys::YosysOptions;
 use crate::adapter::{AdapterError, AdapterErrorKind};
 use crate::mu_calculus::{Formula, Node};
@@ -71,17 +71,17 @@ use crate::mu_calculus::{Formula, Node};
 // their path here for the planner and the lift.
 use super::verify_auto_text::{
     IMMEDIATE_ASSUME_REASON, annotation_note, bottom_reason_note, build_notes,
-    coverage_summary_note, defer_transfer_claims_to_the_caveats, dropped_immediate_notes,
-    escalation_stopped_note, exact_abandoned_note, exact_skip_rescue_note, fair_cycle_rescue_note,
-    isolated_engine_died_note, isolated_engine_stopped_note, liveness_rescue_note,
+    coverage_summary_note, defer_transfer_claims_to_the_caveats, disable_never_enabled_note,
+    dropped_immediate_notes, escalation_stopped_note, exact_abandoned_note, exact_skip_rescue_note,
+    fair_cycle_rescue_note, gate_reset_ignored_note, isolated_engine_died_note,
+    isolated_engine_stopped_note, isolation_unavailable_note, liveness_rescue_note,
     reachability_rescue_note, recoverability_bot_reason_note, recoverability_rescue_note,
     rescue_note, strong_reading_notes, trap_certificate_search_note,
     trap_certificate_withheld_note, two_state_fold_notes, unseedable_skip_reason,
-    witness_miss_note,
+    witness_miss_note, witness_not_shortest_note,
 };
 pub(crate) use super::verify_auto_text::{
-    clock_root_notes, lift_clock_notes, merged_clock_domains_note, row_not_run_reason,
-    skip_over_cap_notes,
+    clock_root_notes, lift_clock_notes, merged_clock_notes, row_not_run_reason, skip_over_cap_notes,
 };
 
 /// mununu#518 — split a design's `state` symbols into **BV-sorted** cells and **array-sorted**
@@ -339,6 +339,17 @@ impl PortfolioAttribution {
 }
 
 impl PropertyVerdict {
+    /// mununu#1368 — the row carries an engine-contradiction alarm: two engines gave opposite
+    /// definite verdicts on it, so one of them is unsound here. The alarm is the row's final
+    /// word in this run: no later portfolio member, re-plan or rescue runs it, and the merge
+    /// adopts no other member's verdict for it (any of those would pick a side).
+    pub fn is_alarmed(&self) -> bool {
+        matches!(
+            self.bottom_reason,
+            Some(BottomReason::EngineContradiction { .. })
+        )
+    }
+
     /// The row's counterexample as every surface shows it: a [`crate::trace::Trace`] with the
     /// design's names, the verifier's cells under `monitor`, the injections that fire on
     /// `faults`, and no clock or added input ([`crate::trace::TraceNames::tidy`]). `None` when the
@@ -540,6 +551,10 @@ fn try_ranking_recoverability(
 /// (rather than only a per-property symptom like "atom over non-state signal").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelDiagnostics {
+    /// mununu#1235 — `Some(reason)` when the run stopped before the lift (it had no property to
+    /// check): no model exists, every other field of this struct is at its default, and the
+    /// report claims nothing about whether the design lifts. `None` for a lifted design.
+    pub not_lifted: Option<String>,
     /// Number of `state` register lines in the lifted (augmented) BTOR2. A
     /// suspiciously low / zero count is a strong signal that an FSM or other
     /// state was cut (see [`Self::blackboxed_modules`]) — properties over the
@@ -554,10 +569,11 @@ pub struct ModelDiagnostics {
     /// "stop-silent-cut" half: the cut is no longer invisible. The fix is to
     /// provide the missing module source(s).
     pub blackboxed_modules: Vec<String>,
-    /// Reset inputs that were pinned inactive at the model level so the body is
-    /// verified only while not in reset (the `disable iff` guards were dropped
-    /// from the formulas). Empty when reset-gating is off or no `disable iff`
-    /// reset was recognized. Each entry is `"<signal>=<inactive_value>"`.
+    /// Reset inputs that were pinned at the model level, as `"<signal>=<value>"`,
+    /// each at the value at which the reset is inactive. They are the resets the run
+    /// declared (`--reset`, API `resets`) and no others: nothing is inferred from the
+    /// design and nothing from a `disable iff` (mununu#1339), which stays in its
+    /// formula. Empty when no reset was declared.
     pub gated_resets: Vec<String>,
     /// Flop-primitive modules that were cut (instantiated with no body) and for
     /// which verify-auto auto-injected a behavioral stub so the register
@@ -573,6 +589,11 @@ pub struct ModelDiagnostics {
     /// undecided. `None` when the lift had no free cell. The `x-not-observable` note is built
     /// from it; [`Self::x_constants`] counts the cells that stayed.
     pub dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
+    /// mununu#1338 — what the memory range pass did to the lift's unpacked arrays: the
+    /// memories whose index can leave the array, the reads past the end now free (counted in
+    /// [`Self::x_constants`]) and the writes past the end now dropped. `None` when the design
+    /// has no memory. The `memory-past-the-end` note is built from it.
+    pub memory_range: Option<crate::adapter::btor2::memory_range::MemoryRangeGuards>,
     /// The RTL front end that produced the lift (`SvFrontend::lift_label`): `yosys-slang
     /// (read_slang)` on every product lift (N1, 2026-11-04 — one front end, so the #464/#465
     /// class of two lifts disagreeing on partial writes is gone by construction); `read_verilog
@@ -606,6 +627,10 @@ pub struct ModelDiagnostics {
     /// an over-approximation that shapes every verdict in the report, and it was reachable
     /// only as `control-slice` note prose.
     pub cutpoint_signals: Vec<String>,
+    /// mununu#1214 — the sources the lift read another text for (`--lift-override`,
+    /// `lift.lift_overrides`), by name: the model every row is computed on is of the design
+    /// with those texts in place. Also the `lift-override` note's items.
+    pub replaced_sources: Vec<String>,
     /// The fault-injection posture this run was under (`--fault` / `--fault-model`), as one
     /// label; `None` when none. The sites are in [`Self::fault_sites`].
     pub fault_model: Option<String>,
@@ -669,6 +694,15 @@ pub enum NoteLevel {
     /// properties over it are SKIPPED, not verified).
     SoundnessCaveat,
 }
+
+/// mununu#1281 / mununu#1339 — the `kind` of the note for a `disable iff` that is true at every
+/// cycle of the run (its condition reads a declared reset at the value it is held at): its
+/// `items` are those conditions.
+pub const DISABLE_IFF_NEVER_ENABLED: &str = "disable-iff-never-enabled";
+
+/// mununu#1339 — the `kind` of the note of a request that carried the older reset-gating
+/// switch, which has no effect.
+pub const GATE_RESET_IGNORED: &str = "gate-reset-ignored";
 
 /// A human-facing note explaining one abstraction / scoping decision the
 /// verify-auto pipeline made, so a verdict's SCOPE and CAVEATS are explicit
@@ -923,8 +957,10 @@ fn plan_concurrent_assumptions(
     };
     match mode {
         AssumeMode::Check => {
-            rep.exempt =
-                exempt_rows("--assumes check applies no assumption: the modifier changed nothing");
+            rep.exempt = exempt_rows(
+                "--assumes check on `sv verify-auto` applies no assumption: the modifier \
+                     changed nothing",
+            );
             return (rep, Vec::new());
         }
         AssumeMode::Ignore => {
@@ -933,8 +969,10 @@ fn plan_concurrent_assumptions(
                 .iter()
                 .map(|a| (display(a), "ignored (--assumes ignore)".to_string()))
                 .collect();
-            rep.exempt =
-                exempt_rows("--assumes ignore applies to every row: the modifier changed nothing");
+            rep.exempt = exempt_rows(
+                "--assumes ignore on `sv verify-auto` applies to every row: the modifier \
+                     changed nothing",
+            );
             return (rep, Vec::new());
         }
         AssumeMode::Precondition => {}
@@ -1104,7 +1142,7 @@ pub(crate) fn finish_assumptions(report: &mut AutoVerifyReport) {
                 summary: format!("{name}: HOLDS vacuously — the assumptions admit no trace"),
                 detail: "Every trace eventually breaks an applied assumption, so a guarantee \
                          relativized to them holds on nothing. Fix the assumptions or run with \
-                         --assumes check to see which one fails."
+                         --assumes check on `sv verify-auto` to see which one fails."
                     .to_string(),
                 items: Vec::new(),
                 property: Some(name),
@@ -1112,6 +1150,17 @@ pub(crate) fn finish_assumptions(report: &mut AutoVerifyReport) {
         }
     }
     refresh_coverage_summary(report);
+}
+
+impl AutoVerifyReport {
+    /// mununu#1256 — whether the model has one step per clock period (a design with storage
+    /// cells on both edges of one clock): read off the `clock-both-edges` note, which every
+    /// such lift carries. The counterexample bench drives the clock by it.
+    pub fn one_step_per_clock_period(&self) -> bool {
+        self.notes
+            .iter()
+            .any(|n| n.kind == crate::adapter::slang::verify_auto_text::CLOCK_BOTH_EDGES)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1405,6 +1454,153 @@ fn must_edge_inference_label(mode: MustEdgeInference) -> &'static str {
     }
 }
 
+/// The reset declarations of a request, as `(signal, inactive value)`: the one reader of
+/// `--reset` / `--no-gate-reset` and of the API's `resets` / `gate_reset`, for `sv verify-auto`
+/// and `sv mutate`. `gating_off` is the older switch (`--no-gate-reset`, `gate_reset: false`)
+/// that left the inferred resets free: nothing is inferred any more (mununu#1339), so alone it
+/// changes nothing, and with a declaration it contradicts it.
+pub fn parse_reset_declarations(
+    entries: &[String],
+    gating_off: bool,
+) -> Result<Vec<(String, u64)>, String> {
+    if gating_off && !entries.is_empty() {
+        return Err(
+            "`--reset` (API `resets`) declares the resets to hold inactive and \
+             `--no-gate-reset` (API `gate_reset: false`) asks for none to be held: the two \
+             contradict each other. Drop `--no-gate-reset`; it is no longer needed, a run \
+             holds only the resets it declares."
+                .to_string(),
+        );
+    }
+    entries
+        .iter()
+        .map(|entry| parse_reset_declaration(entry))
+        .collect()
+}
+
+/// A reset declaration, `SIGNAL=low` or `SIGNAL=high` (the level at which the reset is
+/// ACTIVE), as `(signal, inactive value)`.
+pub fn parse_reset_declaration(entry: &str) -> Result<(String, u64), String> {
+    let malformed = || {
+        format!(
+            "`--reset` (API `resets`): malformed reset `{entry}`: expected SIGNAL=low or \
+             SIGNAL=high, the level at which \
+             the reset is active (for example `rst_ni=low`)"
+        )
+    };
+    let (signal, level) = entry.split_once('=').ok_or_else(malformed)?;
+    let signal = signal.trim();
+    if signal.is_empty() {
+        return Err(malformed());
+    }
+    let inactive = match level.trim().to_ascii_lowercase().as_str() {
+        "low" => 1,
+        "high" => 0,
+        _ => return Err(malformed()),
+    };
+    Ok((signal.to_string(), inactive))
+}
+
+/// The pins of a run that declares its resets: each declared reset at its inactive value.
+/// `Err` names every declaration that is no primary input of the lifted design, with the
+/// inputs it has. Pure over the model's input names: the seam every verb that holds a reset
+/// consumes, through [`crate::adapter::btor2::reset_init::declared_reset_pins`].
+pub(crate) fn declared_reset_pins(
+    declared: &[(String, u64)],
+    is_input: impl Fn(&str) -> bool,
+    inputs: &[&str],
+) -> Result<Vec<(String, u64)>, String> {
+    let unknown: Vec<&str> = declared
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| !is_input(name))
+        .collect();
+    if !unknown.is_empty() {
+        let shown = if inputs.is_empty() {
+            "the design has no inputs".to_string()
+        } else if inputs.len() > 24 {
+            format!(
+                "{} inputs, e.g. {}, …",
+                inputs.len(),
+                inputs[..24].join(", ")
+            )
+        } else {
+            format!("inputs: {}", inputs.join(", "))
+        };
+        return Err(format!(
+            "`--reset` (API `resets`): {} is not an input of the design ({shown}). A reset is declared by the \
+             name of the top-level input that carries it.",
+            unknown
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let mut pins: Vec<(String, u64)> = Vec::with_capacity(declared.len());
+    for (name, inactive) in declared {
+        match pins.iter().find(|(n, _)| n == name) {
+            Some((_, other)) if other != inactive => {
+                return Err(format!(
+                    "`--reset` (API `resets`): `{name}` is declared active-low and active-high; \
+                     keep one."
+                ));
+            }
+            Some(_) => {}
+            None => pins.push((name.clone(), *inactive)),
+        }
+    }
+    Ok(pins)
+}
+
+/// mununu#1339 — the names the formulas read that denote a pinned reset input, each with the
+/// pinned value: the input's own name, or an alias of it (`input_behind`: a sub-instance's
+/// port). A pin that is no primary input of the model is not applied by the pin pass and is
+/// left out here too, so the formulas and the model agree. Pure: the seam between the pins
+/// and [`substitute_config_in_formula`].
+fn pinned_values_read_by(
+    formulas: &[&str],
+    pins: &[(String, u64)],
+    input_behind: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, u64)> {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '.';
+    let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for formula in formulas {
+        names.extend(
+            formula
+                .split(|c: char| !is_ident(c))
+                .filter(|t| !t.is_empty()),
+        );
+    }
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let input = input_behind(name)?;
+            let (_, value) = pins.iter().find(|(pin, _)| *pin == input)?;
+            Some((name.to_string(), *value))
+        })
+        .collect()
+}
+
+/// mununu#1281 / mununu#1339 — the `disable iff` conditions that are true at every cycle of a
+/// run with the pinned resets at `values`: the condition with those values in place folds to
+/// `true`. `disable iff (rst_ni)` on an active-low reset held at 1, and the compound
+/// `rst_ni || flush_i` beside it, are; `!rst_ni`, `flush_i` and `!rst_ni || flush_i` are not.
+/// A condition that does not parse is left out (it is in no formula either). Pure.
+fn disables_true_under(conditions: &[String], values: &[(String, u64)]) -> Vec<String> {
+    conditions
+        .iter()
+        .filter(|condition| {
+            let read = substitute_config_in_formula(condition, values);
+            crate::mu_calculus::parser::parse(&read).is_ok_and(|f| {
+                let folded = crate::mu_calculus::simplify::simplify(&f);
+                matches!(folded.node(folded.root()), crate::mu_calculus::Node::True)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// H.J.b — token-aware substitution of concretized config inputs with their
 /// constants in a formula string. Each **whole-identifier** occurrence of a
 /// pinned signal name becomes its value (`cnt_q >= cfg_detect_timer_i` →
@@ -1467,6 +1663,9 @@ fn substitute_config_in_formula(formula: &str, config: &[(String, u64)]) -> Stri
     out
 }
 
+/// mununu#1235 — why a run with no property did not lift (`ModelDiagnostics::not_lifted`).
+pub const NOT_LIFTED_NO_PROPERTY: &str = "the design holds no assertion this run could turn into a property, so it stopped before the lift";
+
 /// H.J — build the human-facing provenance notes from a completed run's
 /// diagnostics + the abstraction posture + the coverage tally + any config
 /// concretizations applied. Pure (no toolchain) so it is unit-testable; called
@@ -1483,6 +1682,9 @@ pub(super) enum NotePosture {
     /// may-relation (AR-S2 retired the sampling-may fallback + its A.4 ⊥-guard),
     /// so a definite HOLDS on a safety property is sound by over-approximation.
     Cube,
+    /// mununu#1235 — no model was built: the run had no property and stopped before the lift.
+    /// There is no abstraction to describe, and the note says the design was not lifted.
+    NotLifted,
 }
 
 /// mununu#459 — partition user `--pin` pins into (applied, unusable).
@@ -1875,6 +2077,72 @@ fn contradicted_row(
     bottom_reason_note(&prop.name, reason)
 }
 
+/// mununu#1257 — why a row's path search does not start: the memory ceiling was reached, the
+/// run was cancelled, or the run's time is spent. `None` when it may start. The time clause
+/// closes with the setting of the limit that ended the run.
+fn path_work_stop() -> Option<String> {
+    use crate::adapter::run_budget::{cancelled, current, expired};
+    if let Err(hit) = crate::adapter::memory_budget::check_process_memory_budget() {
+        return Some(format!("the path search did not start: {hit}"));
+    }
+    if cancelled() {
+        return Some("the run was cancelled before this row's path search started".to_string());
+    }
+    expired().then(|| {
+        format!(
+            "the run's time ended before this row's path search started; {}",
+            current().set_by().remedy()
+        )
+    })
+}
+
+/// mununu#1257 — the safety path of one violated row, searched under a slice of its own: a
+/// child of this thread's budget bounded by the rescue slice (`slice_ms`; `None` when the user
+/// disabled the slice, and then the outer budget alone bounds the search). The row's verdict
+/// is fixed before this runs, so the path work of one row may not spend what the run has left
+/// for the rows after it: one row's path took the hour of the run budget, and the next
+/// violated row shipped with neither a path nor a note. A search that misses with the slice
+/// spent closes its reason with the setting of the limit that bound it, or says the run was
+/// cancelled.
+///
+/// engine: the trace-carrier portfolio (owned IC3 on CaDiCaL, SAT BMC, btormc / rIC3 /
+/// rIC3-BMC subprocesses), then native BMC (z3 QF_BV, one query per depth) to
+/// [`SAFETY_WITNESS_MAX_K`] past the monitor's depth; role: the path behind a verdict another
+/// engine decided, never the decider.
+fn safety_path_under_slice(
+    design_btor2: &str,
+    formula: &Formula,
+    reset_pinned: bool,
+    slice_ms: Option<u64>,
+) -> Result<crate::adapter::reach_rescue::SafetyPath, crate::adapter::reach_rescue::WitnessMiss> {
+    use crate::adapter::run_budget::{Budget, SetBy, current, enter};
+    let slice = Budget::child(&current(), slice_ms, SetBy::RescueSliceEnv);
+    let _guard = enter(&slice);
+    crate::adapter::reach_rescue::safety_witness_by(
+        design_btor2,
+        formula,
+        reset_pinned,
+        SAFETY_WITNESS_MAX_K,
+    )
+    .map_err(|miss| miss.closed_at(&slice))
+}
+
+/// mununu#710 — the path of every violated safety row that shipped without one, whichever
+/// engine decided it, searched after every verdict-changing pass but the consistency flags (so
+/// it only spends work on verdicts the report ships). A path found is a genuine
+/// counterexample, so it also cross-checks the verdict; without one the verdict is unchanged.
+/// A violated row leaves here with a path or with a `witness-unavailable` note that
+/// names the stage and the reason (mununu#803, #849, #1257): a formula that does not parse
+/// back (`parse`), a shape the safety path finder does not cover (`no-path`), a run that
+/// cannot start the search (`budget`), a search that missed. A row a verdict pass already
+/// explained is not noted a second time for the first three, and a row whose search already
+/// ran and missed (the re-plan's rescue lane, under the same slice) is not searched again.
+///
+/// One exit changes the verdict: a member that proves the violation unreachable during the
+/// search contradicts the row, which leaves `violated` (mununu#1076). That cross-check is
+/// part of the search, so it runs under the row's slice too: a contradiction a member would
+/// reach only after the slice is not found, the row stays `violated`, and its
+/// `witness-unavailable` note names the setting that gives the search more time.
 fn attach_safety_witnesses(report: &mut AutoVerifyReport, design_btor2: &str, reset_pinned: bool) {
     attach_safety_witnesses_within(
         report,
@@ -1884,18 +2152,20 @@ fn attach_safety_witnesses(report: &mut AutoVerifyReport, design_btor2: &str, re
     );
 }
 
-/// [`attach_safety_witnesses`] with the slice each row's path search runs under (mununu#1288).
-/// The search runs after the verdict, where no per-property budget is in effect any more: with
-/// no slice its members ran to their own limits — one subprocess for an hour — so a deep
-/// counterexample cost 948 s where the verdict took seconds. The slice is the one the rescue's
-/// own path search already runs under (`MUNUNU_RESCUE_SLICE_MS`, 60 s; `None` when it is
-/// disabled); a search it stops leaves the row VIOLATED with a `witness-unavailable` note.
+/// [`attach_safety_witnesses`] with the slice each row's path search runs under
+/// ([`safety_path_under_slice`]; mununu#1257, mununu#1288). The search runs after the verdict,
+/// where no per-property budget is in effect any more: with no slice its members ran to
+/// their own limits — one subprocess for an hour — so a deep counterexample cost 948 s where
+/// the verdict took seconds. The slice is the one the rescue's own path search already runs
+/// under (`MUNUNU_RESCUE_SLICE_MS`, 60 s; `None` when it is disabled); a search it stops
+/// leaves the row VIOLATED with a `witness-unavailable` note.
 fn attach_safety_witnesses_within(
     report: &mut AutoVerifyReport,
     design_btor2: &str,
     reset_pinned: bool,
     slice_ms: Option<u64>,
 ) {
+    use crate::adapter::reach_rescue::WitnessMiss;
     use crate::mu_calculus::{PropertyClass, parser as mu_parser};
     let mut misses: Vec<VerificationNote> = Vec::new();
     let explained: std::collections::HashSet<String> = report
@@ -1904,52 +2174,86 @@ fn attach_safety_witnesses_within(
         .filter(|n| n.kind == "witness-unavailable")
         .filter_map(|n| n.property.clone())
         .collect();
+    // The re-plan's rescue lane searches under the same slice ([`safety_path_under_slice`]):
+    // a second search of a row it missed would spend a second slice to write the same note.
+    let searched: std::collections::HashSet<String> = report
+        .notes
+        .iter()
+        .filter(|n| {
+            n.kind == "witness-unavailable" && n.items.first().is_some_and(|s| s == "search")
+        })
+        .filter_map(|n| n.property.clone())
+        .collect();
     for prop in report.properties.iter_mut() {
-        if !matches!(prop.outcome, VerifyOutcome::Violated { .. }) || prop.counterexample.is_some()
+        if !matches!(prop.outcome, VerifyOutcome::Violated { .. })
+            || prop.counterexample.is_some()
+            || searched.contains(&prop.name)
         {
             continue;
         }
-        if crate::adapter::memory_budget::check_process_memory_budget().is_err()
-            || crate::adapter::run_budget::expired()
-        {
-            break;
-        }
-        let Ok(formula) = mu_parser::parse(&prop.formula) else {
-            continue;
+        // A reason this pass gives without searching: a net under the verdict passes, not a
+        // second voice beside a note one of them already wrote for the row.
+        let mut say = |prop: &PropertyVerdict, stage: &'static str, reason: String| {
+            if !explained.contains(&prop.name) {
+                misses.push(witness_miss_note(
+                    &prop.name,
+                    prop.decided_by.as_deref(),
+                    &WitnessMiss {
+                        stage,
+                        reason,
+                        contradicted_by: Vec::new(),
+                    },
+                ));
+            }
+        };
+        let formula = match mu_parser::parse(&prop.formula) {
+            Ok(formula) => formula,
+            Err(e) => {
+                // mununu#1257 — this was a bare `continue`: VIOLATED with no path and no note.
+                say(
+                    prop,
+                    "parse",
+                    crate::adapter::owner::mununu_defect(&format!(
+                        "the row's own formula does not parse back ({e})"
+                    )),
+                );
+                continue;
+            }
         };
         if formula.property_class() != PropertyClass::Safety {
             // mununu#849 — no safety path finder for this shape: the path, when there is one,
             // comes from the engine that decided the row. One that decided without a path and
             // recorded no reason (a fallback after an exact refusal, a rescue lane, an isolated
             // child) would otherwise ship VIOLATED with neither.
-            if !explained.contains(&prop.name) {
-                misses.push(witness_miss_note(
-                    &prop.name,
-                    prop.decided_by.as_deref(),
-                    &crate::adapter::reach_rescue::WitnessMiss {
-                        stage: "no-path",
-                        reason: "the engine that decided this non-safety row returned a verdict \
-                                 and no path, and the safety path finder does not cover its shape"
-                            .to_string(),
-                        contradicted_by: Vec::new(),
-                    },
-                ));
-            }
+            say(
+                prop,
+                "no-path",
+                "the engine that decided this non-safety row returned a verdict and no path, and \
+                 the safety path finder does not cover its shape"
+                    .to_string(),
+            );
             continue;
         }
-        // The slice's own expiry needs no flag here: the search names the limit that stopped
-        // it in the miss it returns.
-        let mut slice_expired = false;
-        let witness = under_rescue_slice(slice_ms, &mut slice_expired, || {
-            crate::adapter::reach_rescue::safety_witness(
-                design_btor2,
-                &formula,
-                reset_pinned,
-                SAFETY_WITNESS_MAX_K,
-            )
-        });
-        match witness {
-            Ok(trace) => prop.counterexample = Some(safety_counterexample(trace)),
+        // mununu#1257 — this was a bare `break` (the #849 pair): every violated row from here on
+        // shipped with neither a path nor a note. Each one now says why its search did not
+        // start.
+        if let Some(why) = path_work_stop() {
+            say(prop, "budget", why);
+            continue;
+        }
+        match safety_path_under_slice(design_btor2, &formula, reset_pinned, slice_ms) {
+            Ok(path) => {
+                // The path ships either way; one not established the first one says so.
+                if let Some(why) = &path.not_shortest {
+                    misses.push(witness_not_shortest_note(
+                        &prop.name,
+                        path.by,
+                        path.trace.states.len().saturating_sub(1),
+                        why,
+                    ));
+                }
+                prop.counterexample = Some(safety_counterexample(path.trace));
+            }
             // mununu#1076 — a contradiction is not a miss: the row leaves `violated`.
             Err(miss) if miss.proved_unreachable() => {
                 let decided_by = prop.decided_by.clone();
@@ -1970,6 +2274,172 @@ const FREE_START_NAMES_LISTED: usize = 32;
 
 /// mununu#1283 — say which registers start FREE, and which `VIOLATED` rows can start from one.
 ///
+/// Where a property's clocking event samples, against the edge the model has a state at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Sampling {
+    /// The event is an edge the model steps on (or the model has no clock to compare with).
+    AtAModelState,
+    /// The event is an instant the model has no state at; the text is the model's side of the
+    /// reason ("the design's storage is on the rising edge of `clk`").
+    NotAModelState(String),
+}
+
+/// mununu#1378, mununu#1387 — the rule: a property is checked only if its clocking event is an
+/// edge the model has a state at; otherwise it is refused, never read at the model's step.
+///
+/// The model's edges are the clock scan's domains: each is an edge of its source net. The
+/// event's signal is resolved through the names the scan read off the netlist
+/// (`ClockDomain::names`: every public name a clock net carries, with the edge of it that is
+/// the domain's), never by comparing it with a domain's own name. The cases:
+///
+/// - no storage domain: nothing in the model samples on a clock, so every event reads the
+///   same states (unchanged);
+/// - an event that is not one edge of one signal (`@(edge s)`, `@(s)`, an event list): never;
+/// - an edge of a name of a clock net: only if some domain is that edge of that net (on a lift
+///   with one step per clock period, mununu#1256, the one domain is the rising edge);
+/// - a name several nets carry: only if every clock net of that name gives the same answer
+///   and no other net of the design has the name — the event's signal is known by its last
+///   name alone, so otherwise it cannot be told which net it is;
+/// - a signal that is no name of a clock net (a data signal, an expression, a name the
+///   flattened design does not have): never.
+///
+/// SOUNDNESS: a refusal gives no verdict; what stays is sampled where the model is read,
+/// because the name resolves to a net a storage cell of the model is clocked on, at that
+/// cell's edge. Holds for the clock's own net, a copy through inverters and buffers, and the
+/// name a port or an instance gives the net. Pinned by
+/// `x1378_a_property_is_checked_only_on_an_edge_the_model_has_a_state_at` and
+/// `x1387_the_signal_of_an_event_is_resolved_to_a_clock_net_or_the_row_is_refused`.
+fn sampling_of(
+    event: &crate::adapter::slang::translate::ClockingEvent,
+    clock_domains: &[crate::adapter::yosys::ClockDomain],
+) -> Sampling {
+    use crate::adapter::slang::translate::EventEdge;
+    use crate::adapter::yosys::ClockRoot;
+    if clock_domains.is_empty() {
+        return Sampling::AtAModelState;
+    }
+    let model = || {
+        if let Some(d) = clock_domains
+            .iter()
+            .find(|d| matches!(d.root, ClockRoot::InputBothEdges { .. }))
+        {
+            return format!(
+                "the design has storage cells on both edges of `{}`: its model is read at the \
+                 instant before each rising edge",
+                d.net
+            );
+        }
+        let edges: Vec<String> = clock_domains
+            .iter()
+            .map(|d| {
+                format!(
+                    "the {} edge of `{}`",
+                    if d.posedge { "rising" } else { "falling" },
+                    d.net
+                )
+            })
+            .collect();
+        format!(
+            "the design's storage is on {}: the model has one state per such edge",
+            edges.join(" and ")
+        )
+    };
+    let rising = match event.edge {
+        EventEdge::Rising => true,
+        EventEdge::Falling => false,
+        EventEdge::Either | EventEdge::Level | EventEdge::NotOneSignal => {
+            return Sampling::NotAModelState(model());
+        }
+    };
+    let Some(signal) = event.signal.as_deref() else {
+        return Sampling::NotAModelState(format!(
+            "its signal is not one named net, so it cannot be related to a clock; {}",
+            model()
+        ));
+    };
+    // Every clock net that carries the name: is this edge of it an edge the model steps on?
+    let mut at_a_state = 0usize;
+    let mut off = 0usize;
+    let mut shared = false;
+    for d in clock_domains {
+        for n in d.names.iter().filter(|n| n.name == signal) {
+            shared |= n.shared;
+            // The edge of the domain's net this edge of the name is.
+            let net_rising = if rising == n.rising {
+                d.posedge
+            } else {
+                !d.posedge
+            };
+            if clock_domains
+                .iter()
+                .any(|x| x.net == d.net && x.posedge == net_rising)
+            {
+                at_a_state += 1;
+            } else {
+                off += 1;
+            }
+        }
+    }
+    match (at_a_state, off, shared) {
+        (0, 0, _) => Sampling::NotAModelState(format!(
+            "`{signal}` is not a clock of the design's storage, nor a copy of one through \
+             inverters and buffers; {}",
+            model()
+        )),
+        (_, _, true) => Sampling::NotAModelState(format!(
+            "several nets of the design are named `{signal}` and not all of them are a clock \
+             of its storage, so the name does not say which one the event is on; {}",
+            model()
+        )),
+        (_, 0, false) => Sampling::AtAModelState,
+        (0, _, false) => Sampling::NotAModelState(model()),
+        (_, _, false) => Sampling::NotAModelState(format!(
+            "several clock nets of the design are named `{signal}` and this edge is an edge of \
+             the model on only some of them; {}",
+            model()
+        )),
+    }
+}
+
+/// mununu#1256, mununu#1378 — withhold every row whose clocking event is not an edge the
+/// model has a state at ([`sampling_of`]). The row leaves the translated list before any
+/// engine or monitor reads it and is reported with the assertions that were not checked,
+/// with the event and the reason.
+fn withhold_rows_off_the_model_edge(
+    extraction: &mut crate::adapter::slang::translate::TranslationReport,
+    unsupported: &mut Vec<(String, String)>,
+    clock_domains: &[crate::adapter::yosys::ClockDomain],
+) {
+    let events = std::mem::take(&mut extraction.clocking_events);
+    extraction.translated.retain(|t| {
+        let off: Vec<(&str, String)> = events
+            .iter()
+            .filter(|e| e.assertion == t.name)
+            .filter_map(|e| match sampling_of(e, clock_domains) {
+                Sampling::AtAModelState => None,
+                Sampling::NotAModelState(model) => Some((e.written.as_str(), model)),
+            })
+            .collect();
+        let Some((_, model)) = off.first() else {
+            return true;
+        };
+        let written: Vec<&str> = off.iter().map(|(w, _)| *w).collect();
+        unsupported.push((
+            t.name.clone(),
+            crate::adapter::owner::mununu_limitation(
+                &format!(
+                    "the property is clocked on `{}`, and {model}, where this property does \
+                     not sample, so the property was not checked",
+                    written.join("`, `")
+                ),
+                Some("a property clocked on an edge the design's storage is on is checked"),
+            ),
+        ));
+        false
+    });
+    extraction.clocking_events = events;
+}
+
 /// A state cell with no `init` line is free at cycle 0: the design neither initialises it nor
 /// gives it a value under the reset that was pinned, so every value is a start state. That is
 /// the model's reading of an uninitialised register, and both verdicts over it are definite: a
@@ -1999,10 +2469,27 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
         return;
     }
     let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
-    // The registers by the names the design gives them (an unnamed state by its node id).
+    // A register behind a reset the run did not declare has no value alias (mununu#1346), and
+    // is still that register: the name the register-facing verbs list it under.
+    let listed = crate::adapter::btor2::parser::canonical_register_names(&file);
+    // mununu#1320 — a cell the lift gave no name (a latch's storage) by the signals that read
+    // it, never by its node id: the remedy below is one on the RTL.
+    let unnamed = crate::adapter::btor2::reset_init::storage_read_by(
+        &file,
+        free.iter()
+            .copied()
+            .filter(|n| !symbols.contains_key(n) && !listed.contains_key(n)),
+    );
+    // The registers by the names the design gives them.
     let named = |nids: &mut dyn Iterator<Item = crate::adapter::btor2::ast::Nid>| -> Vec<String> {
         let mut names: Vec<String> = nids
-            .map(|n| symbols.get(&n).cloned().unwrap_or_else(|| format!("n{n}")))
+            .filter_map(|n| {
+                symbols
+                    .get(&n)
+                    .or_else(|| listed.get(&n))
+                    .or_else(|| unnamed.get(&n))
+                    .cloned()
+            })
             .collect();
         names.sort();
         names.dedup();
@@ -2021,7 +2508,7 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
         }
     };
     let reset = if report.diagnostics.gated_resets.is_empty() {
-        "no reset was found or pinned".to_string()
+        "no reset was declared (`--reset SIGNAL=low|high`, API `resets`)".to_string()
     } else {
         format!(
             "the reset pinned inactive ({}) does not give them a value",
@@ -2358,6 +2845,32 @@ fn attach_repair_candidates(
     index: &crate::adapter::slang::extract::Declarations,
     reset_pinned: bool,
 ) {
+    attach_repair_candidates_within(
+        report,
+        model_btor2,
+        index,
+        reset_pinned,
+        crate::adapter::run_budget::rescue_slice_ms(),
+    );
+}
+
+/// [`attach_repair_candidates`] with the slice each row's queries run under (mununu#1260). A
+/// row has up to 64 registers to query, each query unrolled to the path's length, and its
+/// verdict is fixed: under the run's budget alone the first row on a long path could take what
+/// was left of the run, and every later row had its queries stopped at once. Each row now has
+/// a child of the rescue slice (`slice_ms`; `None` when the user disabled the slice, and then
+/// the run's budget alone bounds it). A row stopped there is `partial`, and its reason closes
+/// with the setting of the limit that bound it.
+///
+/// engine: native BMC (owned, z3 QF_BV, one query per candidate register and frame, unrolled
+/// to the path's length); role: display — the registers a repair would touch, no verdict.
+fn attach_repair_candidates_within(
+    report: &mut AutoVerifyReport,
+    model_btor2: &str,
+    index: &crate::adapter::slang::extract::Declarations,
+    reset_pinned: bool,
+    slice_ms: Option<u64>,
+) {
     use crate::trace::{RepairCandidate, RepairStatus, is_monitor_cell};
     let status = |status: &str, reason: Option<String>| RepairStatus {
         status: status.to_string(),
@@ -2389,8 +2902,20 @@ fn attach_repair_candidates(
             repairs.push((p.name.clone(), rep));
             continue;
         }
-        let Ok(formula) = crate::mu_calculus::parser::parse(&p.formula) else {
-            continue;
+        // mununu#1257 — a formula that does not parse back left the row with no localisation
+        // entry at all; it is said, like every other row the pass cannot work on.
+        let formula = match crate::mu_calculus::parser::parse(&p.formula) {
+            Ok(formula) => formula,
+            Err(e) => {
+                rep.status = Some(status(
+                    "unavailable",
+                    Some(crate::adapter::owner::mununu_defect(&format!(
+                        "the row's own formula does not parse back ({e})"
+                    ))),
+                ));
+                repairs.push((p.name.clone(), rep));
+                continue;
+            }
         };
         // The model with this row's violation as a `bad`: the safety witness monitor the path
         // itself came from. A row the monitor does not cover (not a safety shape) says so.
@@ -2447,7 +2972,9 @@ fn attach_repair_candidates(
             repairs.push((p.name.clone(), rep));
             continue;
         }
-        let loc = crate::adapter::btor2::repair::localize(&file, &c.inputs, &candidates);
+        let (loc, stop) = under_slice_naming_its_stop(slice_ms, || {
+            crate::adapter::btor2::repair::localize(&file, &c.inputs, &candidates)
+        });
         for f in &loc.found {
             let shown = aliases
                 .get(&f.register)
@@ -2493,14 +3020,18 @@ fn attach_repair_candidates(
             status(
                 "partial",
                 Some(format!(
-                    "{} of {} queries could not run: {}",
+                    "{} of {} queries could not run: {}{}",
                     loc.errors.len(),
                     loc.queried,
                     loc.errors
                         .iter()
                         .map(|(r, e)| format!("{r}: {e}"))
                         .collect::<Vec<_>>()
-                        .join("; ")
+                        .join("; "),
+                    // The row's own limit ended them: the setting that moves it, once.
+                    stop.as_deref()
+                        .map(|s| format!("; {s}"))
+                        .unwrap_or_default()
                 )),
             )
         } else if rep.candidates.is_empty() {
@@ -2607,7 +3138,24 @@ fn cone_hash(slice: &crate::adapter::btor2::ast::Btor2File, formula: &str) -> St
     )
 }
 
+/// A row with a definite verdict carries no `bottom_reason` (the field's own contract: "`None`
+/// for a definite outcome"). A member that abstained leaves its reason on the row, and the
+/// member, the merge or the re-plan arm that decides the row afterwards sets only the verdict —
+/// so a `violated` or a `holds` shipped with `budget-expired` under it, and
+/// [`definite_shaped_properties`] left the row out of the report's contradiction check, which
+/// reads only rows with no reason. Cleared here, at the point every path passes through before
+/// that check, and not in each arm that decides a row. A `skipped` row is not a definite verdict
+/// and keeps what it carries.
+fn clear_bottom_reason_of_decided_rows(report: &mut AutoVerifyReport) {
+    for p in report.properties.iter_mut() {
+        if outcome_definite(&p.outcome).is_some() {
+            p.bottom_reason = None;
+        }
+    }
+}
+
 fn drop_stale_bottom_reasons(report: &mut AutoVerifyReport) {
+    clear_bottom_reason_of_decided_rows(report);
     let decided: std::collections::HashSet<&str> = report
         .properties
         .iter()
@@ -2719,13 +3267,18 @@ pub(crate) fn merged_clock_domain_descriptions(
 /// `diagnostics.merged_clock_domains` (a skeleton holds the list before its notes are built),
 /// then the root notes the report carries.
 pub(crate) fn clock_notes_of_report(report: &AutoVerifyReport) -> Vec<VerificationNote> {
-    merged_clock_domains_note(&report.diagnostics.merged_clock_domains)
+    merged_clock_notes(&report.diagnostics.merged_clock_domains)
         .into_iter()
         .chain(
             report
                 .notes
                 .iter()
-                .filter(|n| CLOCK_ROOT_NOTE_KINDS.contains(&n.kind.as_str()))
+                // mununu#1256 — and the note of a lift with one step per clock period, which
+                // is no caveat (`is_clock_note` does not count it) and is carried all the same.
+                .filter(|n| {
+                    CLOCK_ROOT_NOTE_KINDS.contains(&n.kind.as_str())
+                        || n.kind == crate::adapter::slang::verify_auto_text::CLOCK_BOTH_EDGES
+                })
                 .cloned(),
         )
         .collect()
@@ -2749,14 +3302,20 @@ pub struct VerifyAutoOptions {
     /// (CLI `--must-edge-inference off`, API `"off"`), is honoured as given. See
     /// [`effective_must_edge_inference`].
     pub must_edge_auto: bool,
-    /// When `true` (default), `disable iff (reset)` guards are dropped from the
-    /// formulas and the recognized reset inputs are pinned inactive at the
-    /// model level (so the body is verified only while not in reset, matching
-    /// SVA `disable iff` semantics). This removes the otherwise-unbindable
-    /// reset-input atom that would force a SKIP. The dominant idiom in real
-    /// SVA, so it is on by default; set `false` to keep the guard and leave
-    /// the reset free.
-    pub gate_reset: bool,
+    /// The resets the user declares, as `(input, inactive value)`: `--reset rst_ni=low` is
+    /// `("rst_ni", 1)`. The established setup of formal tools: the user names the reset, the
+    /// tool takes the start state from it (`inject_reset_init`) and holds it inactive during
+    /// the proof. Exactly these inputs are held; a name that is no primary input of the
+    /// design is an error. Empty (default): nothing is held and nothing is inferred — every
+    /// input is free, a reset among them, and a register the design does not initialise
+    /// starts at any value. A `disable iff` is never dropped and never selects a reset
+    /// (mununu#1339).
+    pub resets: Vec<(String, u64)>,
+    /// The request carried the older reset-gating switch (`--no-gate-reset`, API `gate_reset`
+    /// with either value). It has no effect — a run holds only the resets it declares — and
+    /// the report says so (`gate-reset-ignored`), so that a caller who relied on the old
+    /// default (`gate_reset: true`: the reset found and held) is told nothing was held for it.
+    pub gate_reset_switch_given: bool,
     /// When `true` (default), if the first lift cuts a known flop primitive
     /// (instantiated with no body — e.g. OpenTitan's `prim_sparse_fsm_flop`),
     /// verify-auto injects a behavioral stub for it and re-lifts, so the
@@ -3015,7 +3574,8 @@ impl Default for VerifyAutoOptions {
             max_iterations: 16,
             must_edge_inference: MustEdgeInference::Off,
             must_edge_auto: true,
-            gate_reset: true,
+            resets: Vec::new(),
+            gate_reset_switch_given: false,
             auto_stub_flops: true,
             config_values: std::collections::HashMap::new(),
             counter_bounds: std::collections::HashMap::new(),
@@ -3716,8 +4276,8 @@ fn row_modifiers(
             ("assumes", other) => {
                 return Err(format!(
                     "@mununu_{tag}{named}: `assumes={other}` \u{2014} a row's modifier is \
-                     `ignore` or `precondition`; `check` is a run mode (`--assumes check`), not \
-                     a property's"
+                     `ignore` or `precondition`; `check` is a run mode (`--assumes check` on `sv \
+                     verify-auto`), not a property's"
                 ));
             }
             (key, _) => {
@@ -3974,8 +4534,8 @@ fn scan_annotation_properties_with(
                                 scan.skipped.push(format!(
                                     "@mununu_guarantee({n}) \u{2014} duplicate name, already used \
                                      by `{}`. A name is a PIN: two properties answering to one \
-                                     would make `--expect {n}` silently match only the first. \
-                                     Rename one of them.",
+                                     would make `--expect {n}` on `sv verify-auto` silently match \
+                                     only the first. Rename one of them.",
                                     prev.name
                                 ));
                                 continue;
@@ -4057,8 +4617,8 @@ fn scan_annotation_properties_with(
                         scan.skipped.push(format!(
                             "@mununu_template({label}) \u{2014} duplicate name, already used by \
                              `{}`. A name is a PIN: two properties answering to one would make \
-                             `--expect {label}` silently match only the first. Rename one of \
-                             them.",
+                             `--expect {label}` on `sv verify-auto` silently match only the \
+                             first. Rename one of them.",
                             prev.name
                         ));
                         continue;
@@ -4781,6 +5341,38 @@ pub fn merge_portfolio_reports(
             .iter()
             .any(|(_, p)| outcome_definite(&p.outcome) == Some(false));
 
+        // mununu#1368 — a member that withheld its own row as an engine contradiction (its
+        // cross-check refuted its verdict, mununu#1076) has an alarm, not a ⊥: the row ships as
+        // that alarm whatever the other members say. Before this the alarm counted as
+        // "undecided" and the next member's HOLDS shipped under it.
+        if let Some((label, alarmed)) = candidates.iter().find(|(_, p)| p.is_alarmed()) {
+            let others: Vec<String> = candidates
+                .iter()
+                .filter(|(l, _)| l != label)
+                .filter_map(|(l, p)| {
+                    outcome_definite(&p.outcome).map(|holds| {
+                        format!("{} from {l}", if holds { "holds" } else { "violated" })
+                    })
+                })
+                .collect();
+            let mut detail = match &alarmed.bottom_reason {
+                Some(BottomReason::EngineContradiction { detail }) => detail.clone(),
+                _ => prop.name.clone(),
+            };
+            if !others.is_empty() {
+                detail.push_str(&format!(
+                    "; not adopted over the alarm: {}",
+                    others.join(", ")
+                ));
+            }
+            contradictions.push(format!("{}: raised by {label}: {detail}", prop.name));
+            prop.outcome = VerifyOutcome::Unknown { unknown_cells: 0 };
+            prop.bottom_reason = Some(BottomReason::EngineContradiction { detail });
+            prop.counterexample = None;
+            prop.decided_by = None;
+            continue;
+        }
+
         if has_true && has_false {
             // CONTRADICTION — one engine is unsound on this design. Degrade to ⊥, loudly.
             let trues: Vec<&str> = candidates
@@ -4961,6 +5553,7 @@ pub(crate) fn replan_merged(
                     BottomReason::UnclassifiedBottom
                         | BottomReason::SafetyShapeNotReducible
                         | BottomReason::NoStateModelNonSafety
+                        | BottomReason::RescueNotRun { .. }
                 )
             )
         {
@@ -5093,7 +5686,8 @@ pub(crate) fn apply_resume(
                  needs the reach portfolio and is not re-checked for a resumed row. A \
                  property whose breadcrumb records disagreed is re-run, because the merge would \
                  have raised its engine-contradiction alarm and a resume must not pick a side. \
-                 Run without --resume-from for the trace of a resumed `violated` row."
+                 Run without --resume-from on `sv verify-auto` for the trace of a resumed \
+                 `violated` row."
             .to_string(),
         items,
         property: None,
@@ -5154,6 +5748,11 @@ pub(crate) struct PreLift {
     pub trace_names: crate::trace::TraceNames,
     /// mununu#1315 — the lift's unobservable-cell tally (`SvLiftResult::dead_free_cells`).
     pub dead_free_cells: Option<crate::adapter::btor2::dead_free_cells::DeadFreeCells>,
+    /// mununu#1338 — the lift's memory range tally (`SvLiftResult::memory_range`).
+    pub memory_range: Option<crate::adapter::btor2::memory_range::MemoryRangeGuards>,
+    /// mununu#1214 — the sources this lift read another text for
+    /// (`ModelDiagnostics::replaced_sources`).
+    pub replaced_sources: Vec<String>,
 }
 
 /// Run the SV → BTOR2 lift (yosys) with the `auto_stub_flops` re-lift. Pure function of
@@ -5321,6 +5920,8 @@ pub(crate) fn lift_sv(
         frontend_used: lift.frontend_used,
         backend_retry: lift.backend_retry,
         dead_free_cells: lift.dead_free_cells,
+        memory_range: lift.memory_range,
+        replaced_sources: yosys_opts.replaced_sources.clone(),
         trace_names: crate::trace::TraceNames {
             aliases: crate::adapter::yosys::trace_aliases(&lift.flat_netlist_json),
             clocks: lift.clock_domains.iter().map(|d| d.net.clone()).collect(),
@@ -5385,6 +5986,8 @@ pub fn apply_lift_overrides(
                  source for the lift; it does not add one)"
             )));
         }
+        // mununu#1214 — every name that gets here replaced a source: the reports list it.
+        yopts.replaced_sources.push(name.clone());
     }
     Ok((primary, yopts))
 }
@@ -5419,13 +6022,7 @@ pub(crate) fn extract_front(
     // mununu#717 — the SAME `--param` overrides the lift applies, or the SVA describes the design
     // at its parameter defaults.
     let (mut extraction, declarations) =
-        crate::adapter::slang::extract::extract_sva_with_declarations(
-            sources,
-            &TranslateOptions {
-                gate_reset: opts.gate_reset,
-            },
-            params,
-        )?;
+        crate::adapter::slang::extract::extract_sva_with_declarations(sources, params)?;
     // mununu#988 / mununu#1001 — the immediate assertions with the lines the user wrote, before
     // anything reads them: the assumption plan and the notes then name the same statements alike.
     extraction.immediate_assertions =
@@ -5631,8 +6228,7 @@ pub(crate) enum Prepared {
 /// P-3b/P-4 — the operator-INDEPENDENT prep: extract the SVA (slang), lift to BTOR2 (yosys),
 /// reset/init/shadow/config-pin. Pure function of `(sources, yosys_opts, opts)` — identical for
 /// every precision-ladder operator — so the planner calls it ONCE. Returns [`Prepared::Empty`] for a
-/// design with no properties, else [`Prepared::Model`]. (The engine-flag-dependent A.6 check is the
-/// caller's — it belongs with the per-operator run, not the shared prep.)
+/// design with no properties, else [`Prepared::Model`].
 pub(crate) fn prepare_model(
     sources: &[(String, String)],
     yosys_opts: &YosysOptions,
@@ -5745,12 +6341,10 @@ pub(crate) fn prepare_model(
         ..Default::default()
     };
     if extraction.translated.is_empty() {
-        // No properties: the posture note is informational; reflect the engine.
-        let posture = if opts.exact_symbolic {
-            NotePosture::Exact
-        } else {
-            NotePosture::Cube
-        };
+        // mununu#1235 — no property, so no lift: the report says so in place of a posture and
+        // a register count for a model that was never built.
+        let posture = NotePosture::NotLifted;
+        report.diagnostics.not_lifted = Some(NOT_LIFTED_NO_PROPERTY.to_string());
         report.notes = build_notes(
             &report,
             must_edge_posture_label(opts.must_edge_inference, opts.must_edge_auto),
@@ -5766,17 +6360,9 @@ pub(crate) fn prepare_model(
         return Ok(Prepared::Empty(Box::new(report)));
     }
 
-    // Reset inputs to pin inactive (reset-gating). Empty when gating is off or no `disable iff`
-    // reset was recognized.
-    let mut reset_pins: Vec<(String, u64)> = if opts.gate_reset {
-        extraction
-            .reset_signals
-            .iter()
-            .map(|rs| (rs.signal.clone(), rs.inactive_value))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Reset inputs to pin inactive (reset-gating): the declared ones, checked against the
+    // lifted design below. Empty when no reset was declared.
+    let mut reset_pins: Vec<(String, u64)> = Vec::new();
 
     // 2. SV → flattened BTOR2 (yosys), + auto-stub re-lift. Surfaces black-boxed modules + stubs.
     let PreLift {
@@ -5788,10 +6374,14 @@ pub(crate) fn prepare_model(
         clock_domains,
         trace_names,
         dead_free_cells,
+        memory_range,
+        replaced_sources,
     } = lift_sv(sources, yosys_opts, opts)?;
-    // mununu#1315 — the lift ran the unobservable-cell pass (`yosys::unobservable_cells_removed`,
-    // every `sv` verb's lift does, mununu#1328); its tally reaches the report.
+    report.diagnostics.replaced_sources = replaced_sources;
+    // mununu#1315, mununu#1338 — the lift ran its model passes (`yosys::lift_model_passes`,
+    // every `sv` verb's lift does, mununu#1328); their tallies reach the report.
     report.diagnostics.dead_free_cells = dead_free_cells;
+    report.diagnostics.memory_range = memory_range;
     let mut trace_names = trace_names;
     fill_declarations(&mut trace_names, &declarations);
     report.diagnostics.trace_names = trace_names;
@@ -5804,6 +6394,7 @@ pub(crate) fn prepare_model(
     // box, a cut net, no driver) is a note the reader sees; the rebuild below keeps it (a kind
     // it does not regenerate).
     report.notes.extend(clock_root_notes(&clock_domains));
+    withhold_rows_off_the_model_edge(&mut extraction, &mut report.unsupported, &clock_domains);
     report.diagnostics.blackboxed_modules = blackboxed_modules;
     report.diagnostics.auto_provided_stubs = auto_provided_stubs;
     report.diagnostics.x_constants = crate::adapter::lift_decisions::x_constants(&btor2);
@@ -5811,30 +6402,62 @@ pub(crate) fn prepare_model(
     report.diagnostics.frontend = Some(frontend_used.lift_label().to_string());
     report.diagnostics.lift_retry = backend_retry;
 
-    // mununu#709 — a reset named inside a sub-instance (`u_rx.rst_ni`) is an alias of the input
-    // connected to it; pin that input. A name that is no input's alias stays as it was (unpinned).
-    if !reset_pins.is_empty()
-        && let Ok(file) = crate::adapter::btor2::parser::parse(&btor2)
-    {
-        let mut resolved: Vec<(String, u64)> = Vec::with_capacity(reset_pins.len());
-        for (name, value) in reset_pins.drain(..) {
-            let name = crate::adapter::btor2::pin::input_behind(&file, &name).unwrap_or(name);
-            if !resolved.iter().any(|(n, _)| *n == name) {
-                resolved.push((name, value));
-            }
-        }
-        reset_pins = resolved;
+    // mununu#1339 — the resets of a run are the ones the user DECLARES (`--reset`, API
+    // `resets`), as the established formal tools take them: the declared inputs are held
+    // inactive and the start state is the one they leave. Nothing is inferred — not from a
+    // reset-like name on a register's mux, and not because a `disable iff` names a signal: a
+    // single-signal disable used to be dropped from its formula and its signal pinned for the
+    // whole run, which for a signal that is no reset (`flush_i`) removed every run on which
+    // it rises. With no declaration every input is free, the reset among them, and a register
+    // the design gives no `init` starts at any value (mununu#1283). The disable stays a guard
+    // in every formula.
+    // SOUNDNESS: holding a declared reset inactive is the discipline the `reset-gating` note
+    // states (the design is verified out of reset — an under-approximation of the runs, said
+    // as a scope); a formula that reads a held reset gets the held value in its place, which
+    // is exact on that model. With no declaration nothing is removed. Tests:
+    // `x1339_a_formula_reads_a_pinned_reset_at_its_value`,
+    // `e2e_x1339_a_disable_over_a_signal_that_is_no_reset_is_a_guard_and_not_a_pin`,
+    // `e2e_x1339_the_declared_resets_and_no_others_are_held_inactive`.
+    if opts.gate_reset_switch_given {
+        // The rebuild keeps the note (a kind it does not regenerate).
+        report.notes.push(gate_reset_ignored_note());
     }
-
-    // Structural reset auto-pin: when gating is on but no `disable iff` guard was recognized, detect
-    // the async-reset input from the lifted BTOR2's reset-mux structure and pin it inactive (else a
-    // free reset-edge spuriously VIOLATES every box/AF property). `disable iff` always wins.
-    if opts.gate_reset
-        && reset_pins.is_empty()
-        && let Ok(file) = crate::adapter::btor2::parser::parse(&btor2)
-    {
-        let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
-        reset_pins.extend(crate::adapter::fsm_scan::detect_resets(&file, &symbols));
+    // The values the declared resets give the names the formulas read (an alias included),
+    // kept for the one check below of the `disable iff` conditions that can never be enabled.
+    let mut held_reset_values: Vec<(String, u64)> = Vec::new();
+    if !opts.resets.is_empty() {
+        // A model that does not parse cannot be checked against the declaration: say so rather
+        // than run with the declared resets dropped.
+        let file = crate::adapter::btor2::parser::parse(&btor2).map_err(|e| AdapterError {
+            kind: AdapterErrorKind::UnsupportedConstruct,
+            location: None,
+            message: format!(
+                "--reset (API `resets`): the lifted model could not be read to hold the declared \
+                 reset(s), so the run would not be the one asked for. A mununu defect, please \
+                 report it: {e}"
+            ),
+        })?;
+        reset_pins = crate::adapter::btor2::reset_init::declared_reset_pins(&file, &opts.resets)
+            .map_err(|message| AdapterError {
+                kind: AdapterErrorKind::UnsupportedConstruct,
+                location: None,
+                message,
+            })?;
+        let read: Vec<&str> = extraction
+            .translated
+            .iter()
+            .map(|t| t.formula.as_str())
+            .chain(extraction.disable_conditions.iter().map(String::as_str))
+            .collect();
+        // mununu#709 — a name inside a sub-instance (`u_rx.rst_ni`) is an alias of the input
+        // connected to it, and reads the same pinned value.
+        let values = pinned_values_read_by(&read, &reset_pins, |name| {
+            crate::adapter::btor2::pin::input_behind(&file, name)
+        });
+        for t in &mut extraction.translated {
+            t.formula = substitute_config_in_formula(&t.formula, &values);
+        }
+        held_reset_values = values;
     }
 
     // Inject `init` at the post-reset state (a reset-gated async-reset FSM starts in its real reset
@@ -6050,6 +6673,21 @@ pub(crate) fn prepare_model(
         &applied_config_set,
         &reset_pinned_set,
     );
+    // mununu#1339 — one check of the `disable iff` conditions against every value the run
+    // holds: the declared resets and the applied `--pin`s, which the formulas carry in the
+    // same way (a pin is substituted per property below). A condition true under them never
+    // enables its properties, whichever way the input came to be held.
+    // The rebuild keeps the note (a kind it does not regenerate).
+    {
+        let mut held = held_reset_values.clone();
+        held.extend(applied_config_values.iter().cloned());
+        report
+            .notes
+            .extend(disable_never_enabled_note(&disables_true_under(
+                &extraction.disable_conditions,
+                &held,
+            )));
+    }
     if !unusable.is_empty() {
         let mut inputs: Vec<&str> = model_input_names.iter().map(String::as_str).collect();
         inputs.sort_unstable();
@@ -6200,8 +6838,26 @@ fn check_antecedent_vacuity(
     reset_pinned: bool,
     rows: &[(String, String)],
 ) {
+    check_antecedent_vacuity_within(
+        report,
+        model_btor2,
+        reset_pinned,
+        rows,
+        crate::adapter::run_budget::rescue_slice_ms(),
+    );
+}
+
+/// [`check_antecedent_vacuity`] with the slice each row's question runs under. A question that
+/// stops at the slice leaves the row's HOLDS as it is and an `antecedent-check-inconclusive`
+/// note that closes with the setting of the limit that bound it (mununu#1264).
+fn check_antecedent_vacuity_within(
+    report: &mut AutoVerifyReport,
+    model_btor2: &str,
+    reset_pinned: bool,
+    rows: &[(String, String)],
+    slice_ms: Option<u64>,
+) {
     use crate::adapter::reach_rescue::{RescueVerdict, reach_portfolio_rescue_diagnosed};
-    let slice_ms = crate::adapter::run_budget::rescue_slice_ms();
     let mut notes = Vec::new();
     for (name, atom) in rows {
         let Some(idx) = report
@@ -6225,8 +6881,7 @@ fn check_antecedent_vacuity(
         let Ok(f) = crate::mu_calculus::parser::parse(&dual) else {
             continue;
         };
-        let mut expired = false;
-        let rescued = under_rescue_slice(slice_ms, &mut expired, || {
+        let (rescued, stop) = under_slice_naming_its_stop(slice_ms, || {
             reach_portfolio_rescue_diagnosed(model_btor2, &f, reset_pinned)
         });
         match rescued {
@@ -6274,10 +6929,16 @@ fn check_antecedent_vacuity(
                          is reachable ({}).",
                         other.describe(),
                     ),
-                    detail: "The reach portfolio neither proved the flag never rises nor found a path \
-                             raising it within the rescue slice; the row's HOLDS is neither shown \
-                             vacuous nor non-vacuous."
-                        .into(),
+                    detail: format!(
+                        "The reach portfolio neither proved the flag never rises nor found a path \
+                         raising it; the row's HOLDS is neither shown vacuous nor non-vacuous. {}.",
+                        match &stop {
+                            Some(stop) => format!("The question stopped at its time limit: {stop}"),
+                            None => "It ended undecided before its time limit, so more time \
+                                     alone is not expected to decide it"
+                                .to_string(),
+                        }
+                    ),
                     items: vec![atom.clone()],
                     property: Some(name.clone()),
                 });
@@ -6684,20 +7345,27 @@ fn dump_prepared_model(btor2: &str, properties: &[(String, String)], fault_model
 }
 
 /// mununu#1196 — what a row becomes when the isolated `exact-symbolic` child came back with
-/// `iso`: its outcome, the reason on the row, and the note. `None` = isolation could not be
-/// attempted, and the row runs in process. One exhaustive `match`, so a new way for the child
-/// to end cannot be added without saying what the row reports.
+/// `iso`: its outcome, the reason on the row, and the note. `Err(note)` = isolation could not
+/// be attempted and the row runs in process; the note says why and that the run has no
+/// containment for this property (mununu#1222 — it used to be nothing). One exhaustive
+/// `match`, so a new way for the child to end cannot be added without saying what the row
+/// reports.
 fn isolated_row(
     name: &str,
     iso: &crate::adapter::engine_isolate::Isolated,
-) -> Option<(
-    VerifyOutcome,
-    Option<BottomReason>,
-    Option<VerificationNote>,
-)> {
+) -> Result<
+    (
+        VerifyOutcome,
+        Option<BottomReason>,
+        Option<VerificationNote>,
+    ),
+    Box<VerificationNote>,
+> {
     use crate::adapter::engine_isolate::Isolated;
-    Some(match iso {
-        Isolated::Unavailable(_) => return None,
+    Ok(match iso {
+        Isolated::Unavailable(why) => {
+            return Err(Box::new(isolation_unavailable_note(name, why)));
+        }
         Isolated::Holds => (VerifyOutcome::Holds, None, None),
         // No witness under isolation — the child returns a verdict, not a counterexample.
         // Recorded in `engine_isolate`'s docs; a consumer gating on `properties[].outcome` is
@@ -6767,7 +7435,6 @@ mod isolated_row_tests {
                 Some(stopped),
             ),
             (Isolated::Stopped(IsolatedStop::RunCancelled), Some(stopped)),
-            (Isolated::Unavailable("no self path".into()), None),
         ];
         for (iso, expected) in &cases {
             // Exhaustive on purpose: a new outcome, or a new stop, does not compile here until
@@ -6781,7 +7448,7 @@ mod isolated_row_tests {
                 | Isolated::Stopped(IsolatedStop::BudgetSpent { .. })
                 | Isolated::Stopped(IsolatedStop::RunCancelled) => {}
             }
-            let got = isolated_row("p_live", iso);
+            let got = isolated_row("p_live", iso).ok();
             let shape: Option<Row> = got.as_ref().map(|(outcome, bottom, note)| {
                 (
                     outcome.label(),
@@ -6805,6 +7472,53 @@ mod isolated_row_tests {
     }
 }
 
+#[cfg(test)]
+mod isolation_unavailable_tests {
+    use super::*;
+    use crate::adapter::engine_isolate::{Isolated, Unavailable};
+
+    /// mununu#1222 — every reason isolation cannot be attempted leaves the row to the
+    /// in-process engine WITH a note: on the property, naming the reason, saying the engine
+    /// ran in this process without containment, and offering no flag.
+    #[test]
+    fn x1222_every_reason_isolation_is_unavailable_reaches_the_report_as_a_note() {
+        let reasons = [
+            Unavailable::NoSelfPath("os error 2".into()),
+            Unavailable::NoScratchDir {
+                dir: "/scratch/x".into(),
+                error: "os error 13".into(),
+            },
+            Unavailable::ModelNotWritten("os error 28".into()),
+            Unavailable::ChildNotStarted("os error 11".into()),
+        ];
+        let mut summaries = std::collections::BTreeSet::new();
+        for why in reasons {
+            // Exhaustive on purpose: a new reason does not compile here until it is above.
+            let os_error = match &why {
+                Unavailable::NoSelfPath(e)
+                | Unavailable::ModelNotWritten(e)
+                | Unavailable::ChildNotStarted(e) => e.clone(),
+                Unavailable::NoScratchDir { error, .. } => error.clone(),
+            };
+            let note = isolated_row("p_live", &Isolated::Unavailable(why.clone()))
+                .expect_err("an unavailable isolation has no row of its own");
+            assert_eq!(note.kind, "engine-isolation", "{why:?}");
+            assert_eq!(note.property.as_deref(), Some("p_live"), "{why:?}");
+            assert!(note.summary.contains(&why.reason()), "{why:?}");
+            assert!(note.summary.contains(&os_error), "{why:?}");
+            assert!(
+                note.summary.contains("in this process")
+                    && note.summary.contains("without containment"),
+                "{why:?}: {}",
+                note.summary
+            );
+            assert!(!note.detail.contains("--"), "no flag exists for this");
+            summaries.insert(note.summary.clone());
+        }
+        assert_eq!(summaries.len(), 4, "the four reasons read differently");
+    }
+}
+
 /// The single-engine verify body: extraction → lift → reset/pin → per-property engine →
 /// replan / rescue / notes. `prelift` is `Some` when the planner supplies a shared SV → BTOR2
 /// lift (the portfolio path lifts once), `None` to lift inline (the single-engine path).
@@ -6821,37 +7535,6 @@ pub(crate) fn verify_auto_impl(
     };
     use crate::mu_calculus::Environment;
     use crate::mu_calculus::parser as mu_parser;
-
-    // A.6 (soundness-ledger, 2026-07-05) — reject `--engine exact-symbolic` with
-    // `--no-gate-reset`. The exact full-state engine is built for the reset-GATED
-    // regime: the reset input is pinned inactive and the initial state is the
-    // modeled reset state (`init` = the post-reset value injected by
-    // `inject_reset_init`, or 0). With reset-gating OFF, that injection is a no-op
-    // (no `init` line), so the engine starts from the power-on default 0 — an
-    // illegal sparse encoding the real design never occupies — and it does not
-    // explore the async reset (a runtime `state_q_next = rst_ni ? FSM : ResetValue`
-    // next-mux) as a firing transition. The result is a *spurious VIOLATED*
-    // (idle unreachable) presented with the exact engine's 2-valued *definite*
-    // authority — a confident wrong answer. Modeling a freed reset soundly needs a
-    // universal (havoc) initial state + reset-as-transition semantics the exact
-    // engine does not have; until then reject the combination rather than emit an
-    // unsound verdict. Free-reset reachability is available on the cube engine
-    // (drop `--engine exact-symbolic`), whose over-approximating may-relation
-    // soundly includes the reset edge.
-    if opts.exact_symbolic && !opts.gate_reset {
-        return Err(AdapterError {
-            kind: AdapterErrorKind::UnsupportedConstruct,
-            message: "adapter/slang/verify_auto: `--engine exact-symbolic` is not sound with \
-                      `--no-gate-reset`. The exact engine models the post-reset state space (reset \
-                      pinned inactive, init = the modeled reset state); with reset-gating off it \
-                      starts from the illegal power-on default 0 and does not fire the freed async \
-                      reset as a transition, yielding a spurious (but definite-looking) VIOLATED. \
-                      For free-reset reachability, use the cube engine (drop `--engine \
-                      exact-symbolic`); to use the exact engine, keep reset-gating on."
-                .to_string(),
-            location: None,
-        });
-    }
 
     // The operator-INDEPENDENT prepared model (P-3b common-IR hub): the fully-prepared BTOR2 (slang
     // extract + yosys lift + reset/init/shadow/config-pin) + the properties + diagnostics. Built
@@ -7389,9 +8072,24 @@ pub(crate) fn verify_auto_impl(
             // lane runs (62%) to that abort.
             if crate::adapter::engine_isolate::enabled() {
                 let iso = crate::adapter::engine_isolate::exact_symbolic(&btor2, &formula_str);
-                // `None` (isolation could not be attempted) falls THROUGH to the in-process
-                // path: that is our problem and not a reason to abstain on the property.
-                if let Some((outcome, bottom_reason, note)) = isolated_row(&t.name, &iso) {
+                // `Err` (isolation could not be attempted) falls THROUGH to the in-process
+                // path: that is our problem and not a reason to abstain on the property. The
+                // note goes on the report and into the breadcrumb BEFORE that engine starts
+                // (mununu#1222): if it ends the process, the breadcrumb is what is left.
+                let row = match isolated_row(&t.name, &iso) {
+                    Ok(row) => Some(row),
+                    Err(note) => {
+                        breadcrumb.record_note(
+                            report.properties.len(),
+                            &t.name,
+                            "isolation-unavailable",
+                            &note.summary,
+                        );
+                        report.notes.push(*note);
+                        None
+                    }
+                };
+                if let Some((outcome, bottom_reason, note)) = row {
                     report.notes.extend(note);
                     report.properties.push(PropertyVerdict {
                         name: t.name.clone(),
@@ -8026,8 +8724,8 @@ pub(crate) fn verify_auto_impl(
     // Lever (b) — exact-symbolic rescue for cube-SKIPPED properties. The predicate cube
     // cannot seed an ATOM-LESS modal formula (no-deadlock `nu X.(<> true && [] X)`, a pure
     // `<>`/`[]` obligation) and reports it Skipped; the full-state exact engine needs no
-    // seeding and decides it. Only fires on a cube run under reset-gating (the exact main
-    // path already ran exact; A.6 requires reset gating). Sound: exact is the differential
+    // seeding and decides it. Only fires on a cube run (the exact main path already ran
+    // exact). Sound: exact is the differential
     // oracle — a Skipped property is upgraded only on a DEFINITE Holds/Violated.
     let mut exact_skip_notes = rescue_skipped_via_exact(&mut report, &btor2, opts);
     // P2.2a — an actionable diagnostic for what remains Skipped (a note, never a verdict change).
@@ -8076,6 +8774,7 @@ pub(crate) fn verify_auto_impl(
     }
     // mununu#579 — last of the verdict post-passes: everything above may still CHANGE a verdict, and
     // a self-contradiction must be judged on the verdicts the report actually ships.
+    clear_bottom_reason_of_decided_rows(&mut report);
     flag_self_contradictory_verdicts(&mut report);
     // mununu#599 — and, on the verdicts that survive, say at each recoverability guarantee what
     // the rest of the report says about its vacuity.
@@ -8289,7 +8988,8 @@ pub(crate) fn escalate_bottom_with_slice(
     };
     use crate::adapter::reach_rescue::RescueVerdict;
     use crate::adapter::recoverability::{
-        RecoverabilityEngine, verify_recoverability_attributed, verify_recoverability_scalable,
+        RecoverabilityEngine, verify_recoverability_explained,
+        verify_recoverability_scalable_explained,
     };
     use crate::mu_calculus::{PropertyClass, parser as mu_parser};
     use crate::verdict::PropertyVerdict;
@@ -8311,6 +9011,7 @@ pub(crate) fn escalate_bottom_with_slice(
         })
         .collect();
 
+    let stateless_model = design_stateless(design_btor2);
     let mut notes = Vec::new();
     for prop in report.properties.iter_mut() {
         if !matches!(prop.outcome, VerifyOutcome::Unknown { .. }) {
@@ -8334,6 +9035,12 @@ pub(crate) fn escalate_bottom_with_slice(
         // merged re-plan, the single-engine path, a direct caller), so the selection holds here,
         // not in whichever caller remembered to park the row.
         if matches!(prop.bottom_reason, Some(BottomReason::NotAttempted)) {
+            continue;
+        }
+        // mununu#1368 — an alarmed row is not undecided: a rescue is one more engine, and its
+        // verdict would pick a side of a contradiction. Here for the same reason as the row
+        // above: every re-plan reaches this loop.
+        if prop.is_alarmed() {
             continue;
         }
         // mununu#490 — same ceiling guard as the main per-property loop: if the
@@ -8380,6 +9087,11 @@ pub(crate) fn escalate_bottom_with_slice(
         crate::adapter::reach_rescue::set_monitor_dump_tag(Some(&prop.name));
         let mut lane: &str = "none";
         let mut slice_expired = false;
+        // mununu#1319 — what the two recoverability steps did, when both ran and neither decided.
+        let mut trap_step: Option<TrapStep> = None;
+        let mut ladder_step: Option<LadderStep> = None;
+        // mununu#1391 — why no step searched on the row, when none did.
+        let mut no_rescue: Option<NoRescue> = None;
         let Ok(formula) = mu_parser::parse(&prop.formula) else {
             continue;
         };
@@ -8400,6 +9112,14 @@ pub(crate) fn escalate_bottom_with_slice(
                 let rescued = match rescued {
                     Ok(v) => Some(v),
                     Err(why) => {
+                        // A shape the lane does not reduce keeps `safety-shape-not-reducible`
+                        // (the classifier below); a monitor it could not build is named here.
+                        if !matches!(
+                            why,
+                            crate::adapter::reach_rescue::RescueDecline::ShapeNotReducible
+                        ) {
+                            no_rescue = Some(NoRescue::of_decline("safety rescue", &why));
+                        }
                         notes.push(VerificationNote {
                             kind: "safety-rescue-declined".into(),
                             level: NoteLevel::ScopeCaveat,
@@ -8442,39 +9162,34 @@ pub(crate) fn escalate_bottom_with_slice(
                             // BMC extracts the `Init → ¬invariant` path from the same bad-monitor.
                             // A safety CEX is a finite path (empty `cycle`); the monitor adds no
                             // state, so the trace is over the original design registers.
-                            let witness = under_rescue_slice(slice_ms, &mut slice_expired, || {
-                                Some(crate::adapter::reach_rescue::safety_witness(
-                                    design_btor2,
-                                    &formula,
-                                    reset_pinned,
-                                    SAFETY_WITNESS_MAX_K,
-                                ))
-                            });
+                            // mununu#1257 — under a slice of the row's own, shared with the
+                            // post-pass ([`safety_path_under_slice`]).
+                            let witness = safety_path_under_slice(
+                                design_btor2,
+                                &formula,
+                                reset_pinned,
+                                slice_ms,
+                            );
                             prop.counterexample = match witness {
-                                Some(Ok(trace)) => Some(safety_counterexample(trace)),
+                                Ok(path) => {
+                                    if let Some(why) = &path.not_shortest {
+                                        notes.push(witness_not_shortest_note(
+                                            &prop.name,
+                                            path.by,
+                                            path.trace.states.len().saturating_sub(1),
+                                            why,
+                                        ));
+                                    }
+                                    Some(safety_counterexample(path.trace))
+                                }
                                 // mununu#1076 — a contradiction is not a miss: the row
                                 // leaves `violated` (the rescue note below would name a
                                 // verdict the row no longer carries, so it is skipped).
-                                Some(Err(miss)) if miss.proved_unreachable() => {
+                                Err(miss) if miss.proved_unreachable() => {
                                     notes.push(contradicted_row(prop, Some("reach-rescue"), &miss));
                                     None
                                 }
-                                Some(Err(miss)) => {
-                                    notes.push(witness_miss_note(
-                                        &prop.name,
-                                        Some("reach-rescue"),
-                                        &miss,
-                                    ));
-                                    None
-                                }
-                                None => {
-                                    let miss = crate::adapter::reach_rescue::WitnessMiss {
-                                        stage: "slice",
-                                        reason:
-                                            "the rescue slice expired before the path search ran"
-                                                .to_string(),
-                                        contradicted_by: Vec::new(),
-                                    };
+                                Err(miss) => {
                                     notes.push(witness_miss_note(
                                         &prop.name,
                                         Some("reach-rescue"),
@@ -8540,7 +9255,14 @@ pub(crate) fn escalate_bottom_with_slice(
                                 fairness_atoms,
                             ));
                         }
-                        LivenessVerdict::Inconclusive => {}
+                        // mununu#1391 — the members that refused or stopped, by name, as on
+                        // the safety and `EF` lanes.
+                        LivenessVerdict::Inconclusive => attribute_portfolio_abstention(
+                            prop,
+                            &reach,
+                            slice_expired || row_budget.expired(),
+                            &mut notes,
+                        ),
                     }
                 }
                 if !handled
@@ -8574,7 +9296,14 @@ pub(crate) fn escalate_bottom_with_slice(
                             prop.outcome = VerifyOutcome::Violated { false_cells: 0 };
                             notes.push(liveness_rescue_note(&prop.name, "VIOLATED", &engines));
                         }
-                        LivenessVerdict::Inconclusive => {}
+                        // mununu#1391 — the members that refused or stopped, by name, as on
+                        // the safety and `EF` lanes.
+                        LivenessVerdict::Inconclusive => attribute_portfolio_abstention(
+                            prop,
+                            &reach,
+                            slice_expired || row_budget.expired(),
+                            &mut notes,
+                        ),
                     }
                 }
                 if !handled
@@ -8611,6 +9340,7 @@ pub(crate) fn escalate_bottom_with_slice(
                         prop.decided_by = Some(TRAP_CERTIFICATE_DECIDED_BY.to_string());
                         prop.counterexample = cert.witness.clone().map(safety_counterexample);
                         notes.push(trap_certificate_note(&prop.name, &good, cert));
+                        notes.extend(trap_path_notes(&prop.name, cert));
                         handled = true;
                     } else if !trap.withheld_by.is_empty() {
                         notes.push(trap_certificate_withheld_note(&prop.name, &good, &trap));
@@ -8625,6 +9355,9 @@ pub(crate) fn escalate_bottom_with_slice(
                     // A search the slice cut short may have missed the trap: a residual ⊥ is then
                     // (also) a budget abstention, attributed after the arm like the other lanes'.
                     slice_expired |= trap_slice_expired && trap.certificate.is_none();
+                    if trap.certificate.is_none() {
+                        trap_step = Some(TrapStep::of(&trap));
+                    }
                 }
                 if !handled
                     && opts.rescue_bottom_recoverability
@@ -8641,15 +9374,15 @@ pub(crate) fn escalate_bottom_with_slice(
                     // wishbone `ack`/`err` whose cone excludes the datapath), exact+COI
                     // decides the νμ recoverability the cube + smt-hyper-must *abstains*
                     // on — `verify_recoverability` runs exact and falls to the scalable
-                    // cube path only on an over-cap `Err`. Gated on `reset_pinned`: the
-                    // exact engine is sound only under reset-gating (A.6); with a free
-                    // reset use the cube path, whose over-approximating may-relation
-                    // soundly includes the reset edge.
+                    // cube path only on an over-cap `Err`. Gated on `reset_pinned` (a
+                    // declared reset is held): with a free reset the cube path runs, as
+                    // it did before resets were declared (not re-measured for this verb).
                     // mununu#656 follow-up — the exact-first pass runs on the REQUEST's exact
                     // options: `--no-input-state` reaches the rescue too, so the differential
                     // switch switches the whole run, not just the main pass.
+                    // mununu#1384 — with where the cube ladder stopped, when it answered nothing.
                     let recov = if reset_pinned {
-                        verify_recoverability_attributed(
+                        verify_recoverability_explained(
                             design_btor2,
                             &good_str,
                             &[],
@@ -8658,11 +9391,24 @@ pub(crate) fn escalate_bottom_with_slice(
                                 ..Default::default()
                             },
                         )
+                        .map(|(v, a)| (v, a.engine, a.ladder_stop))
                     } else {
-                        verify_recoverability_scalable(design_btor2, &good_str, &[])
-                            .map(|v| (v, RecoverabilityEngine::CubeLadder))
+                        verify_recoverability_scalable_explained(
+                            design_btor2,
+                            &good_str,
+                            &[],
+                            crate::adapter::recoverability::default_craig_source(),
+                        )
+                        .map(|(v, stop)| (v, RecoverabilityEngine::CubeLadder, stop))
                     };
-                    if let Ok((v, engine)) = recov {
+                    // mununu#1319 — an error of the ladder was dropped here: the row stayed ⊥ with
+                    // nothing said. It is the row's reason now, in the ladder's own words.
+                    if let Err(error) = &recov {
+                        ladder_step = Some(LadderStep::Failed {
+                            error: error.clone(),
+                        });
+                    }
+                    if let Ok((v, engine, ladder_stop)) = recov {
                         match v {
                             PropertyVerdict::Holds => {
                                 prop.outcome = VerifyOutcome::Holds;
@@ -8691,10 +9437,28 @@ pub(crate) fn escalate_bottom_with_slice(
                                         &good_str,
                                     );
                                 notes.push(recoverability_bot_reason_note(&prop.name, &diag));
+                                // The ladder's own stop first (mununu#1384), then what the cone
+                                // walk localizes.
+                                let obstacle = match &ladder_stop {
+                                    Some(stop) => format!("{}; {}", stop.what(), diag.hint()),
+                                    None => diag.hint(),
+                                };
+                                ladder_step = Some(LadderStep::Abstained {
+                                    rung: engine.as_str().to_string(),
+                                    obstacle,
+                                });
                             }
-                            PropertyVerdict::Skipped => {}
+                            PropertyVerdict::Skipped => {
+                                ladder_step = Some(LadderStep::Abstained {
+                                    rung: engine.as_str().to_string(),
+                                    obstacle: "it reported the target as skipped".to_string(),
+                                });
+                            }
                         }
                     }
+                }
+                if !handled && trap_step.is_none() && ladder_step.is_none() {
+                    no_rescue = Some(no_liveness_step(design_btor2, &formula, reset_pinned, opts));
                 }
             }
             // Plan 2 / B2 (2026-10-18) — a plain `EF p` the cube left ⊥ is a reachability question
@@ -8744,24 +9508,50 @@ pub(crate) fn escalate_bottom_with_slice(
                     Ok((RescueVerdict::Contradiction, reach)) => {
                         attribute_portfolio_contradiction(prop, &reach, &mut notes)
                     }
-                    Err(why) => notes.push(VerificationNote {
-                        kind: "reachability-rescue-declined".into(),
-                        level: NoteLevel::ScopeCaveat,
-                        summary: format!(
-                            "`{}`: the reachability-rescue lane declined on the dual — {why}",
-                            prop.name
-                        ),
-                        detail: "A plain `EF p` the cube left ⊥ is decided by the reachability \
+                    Err(why) => {
+                        no_rescue = Some(NoRescue::of_decline("reachability rescue", &why));
+                        notes.push(VerificationNote {
+                            kind: "reachability-rescue-declined".into(),
+                            level: NoteLevel::ScopeCaveat,
+                            summary: format!(
+                                "`{}`: the reachability-rescue lane declined on the dual — {why}",
+                                prop.name
+                            ),
+                            detail:
+                                "A plain `EF p` the cube left ⊥ is decided by the reachability \
                                  portfolio on its dual `AG !p` (a `bad := p` monitor). When the \
                                  dual's monitor cannot be emitted the ⊥ stands; the reason names \
                                  the leaf or shape, not a resource — a bigger budget will not help."
-                            .into(),
-                        items: Vec::new(),
-                        property: Some(prop.name.clone()),
-                    }),
+                                    .into(),
+                            items: Vec::new(),
+                            property: Some(prop.name.clone()),
+                        })
+                    }
                 }
             }
-            _ => {}
+            // mununu#1391 — the rows no arm above takes, each with its cause.
+            PropertyClass::Safety => no_rescue = Some(NoRescue::SwitchedOff),
+            PropertyClass::Reachability => {
+                no_rescue = Some(
+                    if crate::adapter::reach_rescue::reduce_ef_target(&formula).is_none() {
+                        NoRescue::ShapeNotTaken {
+                            takes: "the reachability rescue takes `EF p` with `p` a boolean of \
+                                    comparisons of one register, port or input with a constant"
+                                .to_string(),
+                        }
+                    } else {
+                        NoRescue::SwitchedOff
+                    },
+                );
+            }
+            PropertyClass::Mixed | PropertyClass::Propositional => {
+                no_rescue = Some(NoRescue::ShapeNotTaken {
+                    takes: "the steps take an `AG` safety property, a plain `EF p`, a response \
+                            `AG (a -> AF b)` and a recoverability property \
+                            `AG EF (REGISTER == VALUE)`, and this row is none of them"
+                        .to_string(),
+                });
+            }
         }
         // mununu#1073 — a reopened row the fair-cycle arm decided carries no withheld violation.
         if !matches!(prop.outcome, VerifyOutcome::Unknown { .. })
@@ -8780,6 +9570,33 @@ pub(crate) fn escalate_bottom_with_slice(
             && (row_budget.expired() || slice_expired)
         {
             prop.bottom_reason = Some(BottomReason::BudgetExpired);
+        }
+        // mununu#1319 — an `AG EF` row both recoverability steps ran on and left ⊥ names what
+        // each did. After the budget attribution: a wall-clock stop is the more useful reason
+        // (more time may decide the row). A reason set upstream stays (mununu#728), except this
+        // same reason from a member's own re-plan, which this run of the arm has just re-derived.
+        if matches!(prop.outcome, VerifyOutcome::Unknown { .. })
+            && matches!(
+                prop.bottom_reason,
+                None | Some(BottomReason::RecoverabilityNotDecided { .. })
+            )
+            && let (Some(trap), Some(ladder)) = (trap_step, ladder_step)
+        {
+            let reason = BottomReason::RecoverabilityNotDecided { trap, ladder };
+            notes.push(bottom_reason_note(&prop.name, reason.clone()));
+            prop.bottom_reason = Some(reason);
+        }
+        // mununu#1391 — a row no step searched on names why. After the budget attribution, for
+        // the same reason. A non-safety row of a model with no state keeps
+        // `no-state-model-non-safety` (the classifier below): that is the cause a user can act on.
+        if matches!(prop.outcome, VerifyOutcome::Unknown { .. })
+            && prop.bottom_reason.is_none()
+            && let Some(cause) = no_rescue
+            && (formula.property_class() == PropertyClass::Safety || !stateless_model)
+        {
+            let reason = BottomReason::RescueNotRun { cause };
+            notes.push(bottom_reason_note(&prop.name, reason.clone()));
+            prop.bottom_reason = Some(reason);
         }
         let row_ms = u64::try_from(row_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
         *report
@@ -8802,7 +9619,6 @@ pub(crate) fn escalate_bottom_with_slice(
     // is degenerate on a stateless model). Prevents ⊥ from a fundamental modelling
     // issue (which calls for a fix) from being confused with ⊥ from a resource cap
     // (which calls for a raise).
-    let stateless_model = design_stateless(design_btor2);
     for prop in report.properties.iter_mut() {
         if !matches!(prop.outcome, VerifyOutcome::Unknown { .. }) {
             continue;
@@ -8999,6 +9815,27 @@ pub enum BottomReason {
         /// the row) rather than a property of the input.
         host_dependent: bool,
     },
+    /// mununu#1319 — an `AG EF p` (recoverability) row both steps of its re-plan ran on and
+    /// neither decided: no trap certificate refuted it, and the recoverability ladder returned
+    /// no verdict. The field says what each step did. It was `unclassified-bottom` with a note
+    /// that guessed "a resource abstain", while the `trap-certificate-withheld` and the
+    /// ladder's notes on the same report knew the cause. A wall-clock stop of either step is
+    /// [`Self::BudgetExpired`], not this.
+    RecoverabilityNotDecided {
+        /// Why no trap certificate refuted the row.
+        trap: TrapStep,
+        /// What the recoverability ladder returned.
+        ladder: LadderStep,
+    },
+    /// mununu#1391 — no step of the ⊥ re-plan searched on this row, and the cause is known: the
+    /// run switched the re-plan off, no step takes a property of this shape, or the step that
+    /// takes it could not build its monitor on this design. It was `unclassified-bottom` with a
+    /// note that guessed "a resource abstain". Reproducible — a property of the row, the
+    /// design and the options, not of the clock.
+    RescueNotRun {
+        /// Which of the three it is.
+        cause: NoRescue,
+    },
     /// The property was **never attempted** — filtered out before any engine ran.
     /// mununu#579 — this report contradicts **itself**: two properties of the same model came back
     /// with definite verdicts that cannot both be right.
@@ -9016,6 +9853,152 @@ pub enum BottomReason {
         detail: String,
     },
     NotAttempted,
+}
+
+/// mununu#1319 — what the trap-certificate step of an `AG EF` row's re-plan did when it
+/// certified nothing ([`BottomReason::RecoverabilityNotDecided`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrapStep {
+    /// The search was not run: the target register's cone reads these free leaves (an undriven
+    /// net, a cut point, a black-boxed output), so a path into a trap could be one the real
+    /// driver never takes.
+    Withheld {
+        /// The free leaves, by name.
+        leaves: Vec<String>,
+    },
+    /// The search ran to its end and none of the candidates is a reachable closed set.
+    NoneCertified {
+        /// How many candidate values it tried.
+        tried: usize,
+    },
+    /// The search had no candidate value to try.
+    NoCandidate,
+}
+
+impl TrapStep {
+    /// Read what the search returned. Called only when it certified nothing.
+    fn of(search: &crate::adapter::trap_certificate::TrapSearch) -> Self {
+        if !search.withheld_by.is_empty() {
+            Self::Withheld {
+                leaves: search.withheld_by.clone(),
+            }
+        } else if search.tried.is_empty() {
+            Self::NoCandidate
+        } else {
+            Self::NoneCertified {
+                tried: search.tried.len(),
+            }
+        }
+    }
+}
+
+/// mununu#1319 — what the recoverability ladder of an `AG EF` row's re-plan returned when it
+/// decided nothing ([`BottomReason::RecoverabilityNotDecided`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LadderStep {
+    /// It ran and returned no verdict.
+    Abstained {
+        /// The rung that answered (`exact`, `cube-ladder`, …).
+        rung: String,
+        /// What stands in the way in the target's cone, as far as the cone walk localizes it
+        /// (the text of the `recoverability-bot-reason` note).
+        obstacle: String,
+    },
+    /// It stopped on an error, with the error's own text.
+    Failed {
+        /// The error.
+        error: String,
+    },
+}
+
+/// mununu#1391 — why no step of the ⊥ re-plan searched on a row ([`BottomReason::RescueNotRun`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoRescue {
+    /// The run asked for no re-plan (`--no-rescue`, API `rescue: false`).
+    SwitchedOff,
+    /// No step takes a property of this shape.
+    ShapeNotTaken {
+        /// The shapes the steps for this row's class take, and where this row departs.
+        takes: String,
+    },
+    /// The step that takes the row's shape could not be set up on this design.
+    Declined {
+        /// The step, in the report's words (`safety rescue`, `reachability rescue`, …).
+        step: String,
+        /// The step's own reason; it names the leaf or the shape.
+        why: String,
+    },
+}
+
+impl NoRescue {
+    /// From a decline of the reach rescue: a shape it does not reduce, or a monitor it could
+    /// not build.
+    fn of_decline(step: &str, decline: &crate::adapter::reach_rescue::RescueDecline) -> Self {
+        use crate::adapter::reach_rescue::RescueDecline;
+        match decline {
+            RescueDecline::ShapeNotReducible => Self::ShapeNotTaken {
+                takes: format!(
+                    "the {step} takes {}",
+                    crate::adapter::reach_rescue::accepted_safety_shapes()
+                ),
+            },
+            RescueDecline::MonitorEmissionFailed(_)
+            | RescueDecline::MonitoredDesignUnparseable(_) => Self::Declined {
+                step: step.to_string(),
+                why: decline.to_string(),
+            },
+        }
+    }
+}
+
+/// mununu#1391 — why a liveness-class row reached no step of the re-plan: the two steps of the
+/// class are the response rescue (`AG (a -> AF b)`) and the recoverability steps
+/// (`AG EF (REGISTER == VALUE)`). Called only when none of them searched.
+fn no_liveness_step(
+    design_btor2: &str,
+    formula: &crate::mu_calculus::Formula,
+    reset_pinned: bool,
+    opts: &VerifyAutoOptions,
+) -> NoRescue {
+    use crate::adapter::btor2::predicate_expr::CmpOp;
+    use crate::adapter::liveness_rescue::{
+        reduce_ag_ef_target, reduce_response_shape, response_monitor_refusal,
+    };
+    if let Some(good) = reduce_ag_ef_target(formula) {
+        return if !opts.rescue_bottom_recoverability {
+            NoRescue::SwitchedOff
+        } else if good.op != CmpOp::Eq {
+            NoRescue::ShapeNotTaken {
+                takes: format!(
+                    "the recoverability steps take `AG EF (REGISTER == VALUE)`, and this row's target compares `{}` with an operator other than `==`",
+                    good.signal
+                ),
+            }
+        } else {
+            // Both gates passed, so the steps ran: the caller does not ask in that case.
+            NoRescue::ShapeNotTaken {
+                takes: "the recoverability steps take `AG EF (REGISTER == VALUE)`".to_string(),
+            }
+        };
+    }
+    if reduce_response_shape(formula).is_some() {
+        if !opts.rescue_bottom_liveness {
+            return NoRescue::SwitchedOff;
+        }
+        // The fair-cycle monitor is tried first and the plain one second; the row reaches here
+        // when the plain one could not be built either, so its reason is the one that stands.
+        let why = response_monitor_refusal(design_btor2, formula, &[], reset_pinned)
+            .unwrap_or_else(|| "its monitor could not be built".to_string());
+        return NoRescue::Declined {
+            step: "response-liveness rescue".to_string(),
+            why,
+        };
+    }
+    NoRescue::ShapeNotTaken {
+        takes: "the liveness steps take a response `AG (a -> AF b)` (`a |-> s_eventually b`) and a recoverability property `AG EF (REGISTER == VALUE)` with one comparison as its \
+                target, and this row is neither"
+            .to_string(),
+    }
 }
 
 /// mununu#553 ask 2 — would re-running the SAME command on the SAME commit produce this `⊥`
@@ -9088,6 +10071,9 @@ impl BottomReason {
             }
             // Cause not established, so determinism is not either.
             Self::UnclassifiedBottom => BottomDeterminism::Unestablished,
+            // mununu#1319 — the trap step's answer is the model's, but the ladder's abstention
+            // can come from a per-query solver timeout, which is the host's: not established.
+            Self::RecoverabilityNotDecided { .. } => BottomDeterminism::Unestablished,
             // mununu#1085 — the doubt that kept the cube decides: a clock or a resource bound
             // is the host's, an encoding gap is the input's.
             Self::ViolationAtUnestablishedInitialCubes { host_dependent, .. } => {
@@ -9109,6 +10095,7 @@ impl BottomReason {
             | Self::ViolationWithoutFairness { .. }
             | Self::UnestablishedInitialCubes { .. }
             | Self::ReportSelfContradiction { .. }
+            | Self::RescueNotRun { .. }
             | Self::NotAttempted => BottomDeterminism::Reproducible,
         }
     }
@@ -9134,6 +10121,8 @@ impl BottomReason {
                 "violation-at-unestablished-initial-cubes"
             }
             Self::ReportSelfContradiction { .. } => "report-self-contradiction",
+            Self::RecoverabilityNotDecided { .. } => "recoverability-not-decided",
+            Self::RescueNotRun { .. } => "rescue-not-run",
             Self::NotAttempted => "not-attempted",
         }
     }
@@ -9197,10 +10186,15 @@ fn classify_bottom_reason(prop: &PropertyVerdict, stateless_model: bool) -> Bott
 /// path). This pass gives every still-`Skipped` property one exact attempt and upgrades
 /// it in place on a DEFINITE verdict.
 ///
-/// SOUNDNESS. Runs only under reset-gating (`opts.gate_reset`) — the exact engine's A.6
-/// precondition (with reset freed it is unsound; see [`verify_auto`]). Gated to the cube
-/// path (`!opts.exact_symbolic`); the exact main path already ran exact, so there is
-/// nothing new to rescue there. The exact engine is the differential ORACLE (the 56
+/// SOUNDNESS. Gated to the cube path (`!opts.exact_symbolic`); the exact main path already
+/// ran exact, so there is nothing new to rescue there. A reset the user did not declare is
+/// a free input the exact engine reads like any other, from a start state that is free
+/// where the design gives no `init` (mununu#1283) — the same model the cube engines read.
+/// Tests: `e2e_x1339_an_undeclared_reset_is_a_free_input_on_every_engine` (the reset fired
+/// as a transition, asynchronous case),
+/// `x1283_a_violated_from_a_free_start_value_stays_violated_and_names_the_registers` (the
+/// free start).
+/// The exact engine is the differential ORACLE (the 56
 /// `symbolic_bitblast` parity tests), so a definite `Holds`/`Violated` it returns transfers
 /// to the RTL exactly as the main exact branch's does — a Skipped property gaining a
 /// definite verdict is pure precision, never a contradiction. An over-cap / intractable
@@ -9218,9 +10212,8 @@ pub(crate) fn rescue_skipped_via_exact(
     use crate::mu_calculus::parser as mu_parser;
 
     let mut notes = Vec::new();
-    // A.6: the exact engine is sound only under reset-gating. `opts.exact_symbolic`
-    // means the exact main path already ran — nothing to rescue on a cube run here.
-    if !opts.gate_reset || opts.exact_symbolic {
+    // `opts.exact_symbolic` means the exact main path already ran — nothing to rescue here.
+    if opts.exact_symbolic {
         return notes;
     }
     // Plan P3 — the skip rescue is a ⊥ re-plan pass: the ladder with the cap ladder on (a
@@ -9282,12 +10275,17 @@ pub(crate) fn rescue_skipped_via_exact(
         };
         let stage = ladder.stage;
         let witness_miss = ladder.witness_miss.clone();
+        // mununu#1333 — the reason the row was skipped for, taken before the verdict replaces it.
+        let skip_reason = match &prop.outcome {
+            VerifyOutcome::Skipped { reason } => reason.clone(),
+            _ => String::new(),
+        };
         match ladder.result {
             Ok((ExactVerdict::Holds, _)) => {
                 prop.outcome = VerifyOutcome::Holds;
                 prop.counterexample = None;
                 prop.decided_by = Some(stage.to_string());
-                notes.push(exact_skip_rescue_note(&prop.name, "HOLDS"));
+                notes.push(exact_skip_rescue_note(&prop.name, &skip_reason, "HOLDS"));
             }
             Ok((ExactVerdict::Violated, witness)) => {
                 prop.outcome = VerifyOutcome::Violated { false_cells: 1 };
@@ -9295,7 +10293,7 @@ pub(crate) fn rescue_skipped_via_exact(
                     .map(|w| exact_counterexample_from_lasso(w, &cell_widths_of(design_btor2)))
                     .or_else(|| ef_unreachable_counterexample(&formula));
                 prop.decided_by = Some(stage.to_string());
-                notes.push(exact_skip_rescue_note(&prop.name, "VIOLATED"));
+                notes.push(exact_skip_rescue_note(&prop.name, &skip_reason, "VIOLATED"));
                 // mununu#808 follow-up — the omitted lasso's reason reaches the report.
                 if prop.counterexample.is_none()
                     && let Some(reason) = witness_miss
@@ -9481,6 +10479,31 @@ fn attribute_portfolio_contradiction(
     });
 }
 
+/// mununu#1260, mununu#1264 — `step` under a child of this thread's budget bounded by the rescue
+/// slice, with what a report says when the step ended at that limit: the closing clause of the
+/// setting that bound it ([`crate::adapter::run_budget::SetBy::remedy`] of the child, so a
+/// shorter outer deadline names its own setter), or that the run was cancelled. `None` when the
+/// limit was not reached.
+fn under_slice_naming_its_stop<T>(
+    slice_ms: Option<u64>,
+    step: impl FnOnce() -> T,
+) -> (T, Option<String>) {
+    use crate::adapter::run_budget::{Budget, SetBy, cancelled, current, enter};
+    let slice = Budget::child(&current(), slice_ms, SetBy::RescueSliceEnv);
+    let out = {
+        let _guard = enter(&slice);
+        step()
+    };
+    let stop = slice.expired().then(|| {
+        if cancelled() {
+            "the run was cancelled".to_string()
+        } else {
+            slice.set_by().remedy()
+        }
+    });
+    (out, stop)
+}
+
 fn under_rescue_slice<T>(
     slice_ms: Option<u64>,
     slice_expired: &mut bool,
@@ -9495,6 +10518,34 @@ fn under_rescue_slice<T>(
     let out = step();
     *slice_expired |= slice.expired();
     out
+}
+
+/// mununu#1261 — what a trap row says about its path, as a safety row does: a
+/// `witness-unavailable` note when the certificate ships none (the stage and the reason of the
+/// path search; the certificate's check budget is mununu's own and the reason says so), a
+/// `witness-not-shortest` note when the path is a member's and not established the first one.
+/// Nothing for a first path. Both reached only the log. Pure: the seam `sv verify-auto` reads.
+fn trap_path_notes(
+    name: &str,
+    cert: &crate::adapter::trap_certificate::TrapCertificate,
+) -> Vec<VerificationNote> {
+    let mut notes = Vec::new();
+    if let Some(miss) = &cert.witness_miss {
+        notes.push(witness_miss_note(
+            name,
+            Some(TRAP_CERTIFICATE_DECIDED_BY),
+            miss,
+        ));
+    }
+    if let (Some(path), Some((by, why))) = (&cert.witness, &cert.witness_not_shortest) {
+        notes.push(witness_not_shortest_note(
+            name,
+            by,
+            path.states.len().saturating_sub(1),
+            why,
+        ));
+    }
+    notes
 }
 
 /// `decided_by` of an `AG EF` row refuted by a trap certificate.
@@ -10259,6 +11310,61 @@ mod tests {
         );
     }
 
+    /// mununu#1368 — a row that carries an engine-contradiction alarm is not undecided: the
+    /// re-plan's rescue, which decides its sibling on the same design, leaves it as it is. A
+    /// rescue is one more engine, and its HOLDS over the alarm is what shipped before.
+    #[test]
+    fn x1368_replan_merged_leaves_an_alarmed_row_alone() {
+        const DESIGN: &str =
+            "1 sort bitvec 4\n2 state 1 big\n3 zero 1\n4 init 1 2 3\n5 next 1 2 2\n";
+        let row = |name: &str, reason: BottomReason| PropertyVerdict {
+            name: name.to_string(),
+            label: None,
+            kind: crate::adapter::slang::translate::SvaKind::Assert,
+            formula: "nu X. ((big == 0) && [] X)".to_string(),
+            outcome: VerifyOutcome::Unknown { unknown_cells: 0 },
+            seeded_predicates: Vec::new(),
+            counterexample: None,
+            bottom_reason: Some(reason),
+            decided_by: None,
+            vacuity: None,
+            portfolio: None,
+        };
+        let alarm = "Violated@[exact-symbolic] vs Holds@[ic3]";
+        let mut merged = AutoVerifyReport {
+            properties: vec![
+                row(
+                    "alarmed",
+                    BottomReason::EngineContradiction {
+                        detail: alarm.to_string(),
+                    },
+                ),
+                row("open", BottomReason::UnclassifiedBottom),
+            ],
+            ..Default::default()
+        };
+        replan_merged(&mut merged, DESIGN, &[], &VerifyAutoOptions::default());
+        let alarmed = &merged.properties[0];
+        assert!(
+            matches!(alarmed.outcome, VerifyOutcome::Unknown { .. }),
+            "{:?}",
+            alarmed.outcome
+        );
+        assert!(
+            matches!(&alarmed.bottom_reason, Some(BottomReason::EngineContradiction { detail }) if detail == alarm),
+            "{:?}",
+            alarmed.bottom_reason
+        );
+        assert!(alarmed.decided_by.is_none(), "{:?}", alarmed.decided_by);
+        // The control: the same rescue decides the row beside it, so the alarmed row was left
+        // alone by choice and not because nothing ran.
+        assert!(
+            matches!(merged.properties[1].outcome, VerifyOutcome::Holds),
+            "{:?}",
+            merged.properties[1].outcome
+        );
+    }
+
     /// mununu#734 — a reach portfolio that decides nothing within an intact budget names its cause:
     /// on a design whose memory is initialised from an array-sorted INPUT every in-process member
     /// refuses (native BMC since N5 encodes memories, but not that `init`; the exact engine and
@@ -10601,6 +11707,8 @@ mod tests {
             reach_engines: vec!["ic3"],
             reach_unconfirmed,
             witness: None,
+            witness_miss: None,
+            witness_not_shortest: None,
         };
         let line = "ic3: the path it found was not confirmed on the concrete simulator (a \
                     130-bit cell); no other member found a path, so this result rests on it alone";
@@ -11175,7 +12283,7 @@ mod tests {
     // definite verdict by the full-state exact engine. The 2-bit counter increments every
     // cycle (0→1→2→3→0), so every state has a successor ⇒ `nu X.(<> true && [] X)` HOLDS.
     // The cube has no atom to seed (pure modal) so it reports Skipped; the exact rescue
-    // upgrades it. Gated on reset-gating (`opts.gate_reset`, the exact engine's A.6 precond).
+    // upgrades it.
     #[test]
     /// mununu#504 — THE gate hazard, pinned.
     ///
@@ -11316,6 +12424,89 @@ mod tests {
         }
     }
 
+    /// mununu#1162 — a skipped row is given the explanation its own abstention allows, for
+    /// every kind of abstention the exact engine has: the diameter note only on the iteration
+    /// budget, the arena note only on the arena-safety bound, neither otherwise. The design
+    /// has a 16-bit counter in the property's cone, so the structure alone would suggest the
+    /// diameter note on every row (which is what it used to get).
+    #[test]
+    fn x1162_a_skipped_row_is_explained_by_its_own_abstention() {
+        use crate::adapter::btor2::symbolic_bitblast::{AbstentionKind as K, abstention_kind};
+        use crate::adapter::slang::verify_auto_text::{SkipNote, skip_note_for};
+        const COUNTER16: &str = "1 sort bitvec 16\n2 sort bitvec 1\n3 zero 1\n4 one 1\n\
+                                 5 state 1 cnt\n6 init 1 5 3\n7 add 1 5 4\n8 next 1 5 7\n";
+        let reasons = [
+            "symbolic bit-blaster: abstained on the BIT CAP",
+            "symbolic bit-blaster: abstained on the ARENA-SAFETY bound (61920610 of 53687091 \
+             ALLOCATED BDD nodes) at fixpoint step 11",
+            "symbolic bit-blaster: abstained on the ITERATION budget (1048577 > 1048576)",
+            "symbolic bit-blaster: abstained on the fixpoint LATENCY bound (…)",
+            "symbolic bit-blaster: abstained on the OPT-IN WALL-CLOCK budget",
+            "symbolic bit-blaster: cancelled by the caller",
+            "exact MC: atom `x` is combinationally driven by primary input(s) `a`.",
+            "reach: declined",
+            "symbolic bit-blaster: arena overflow",
+            "atom(s) over non-state signals (combinational/IO — not cube-bindable): mode > 1",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for reason in reasons {
+            let kind = abstention_kind(reason);
+            // Exhaustive on purpose: a new kind does not compile here until it has a reason above.
+            match kind {
+                K::BitCap
+                | K::ArenaSafety
+                | K::IterationBudget
+                | K::Latency
+                | K::Deadline
+                | K::Cancelled
+                | K::RefusedInputAtom
+                | K::ReachDeclined
+                | K::ArenaOverflow
+                | K::Other => {}
+            }
+            seen.insert(kind);
+            let report = AutoVerifyReport {
+                properties: vec![PropertyVerdict {
+                    name: "p".to_string(),
+                    label: None,
+                    kind: crate::adapter::slang::translate::SvaKind::Assert,
+                    formula: "nu X. ((cnt == 3) && [] X)".to_string(),
+                    outcome: VerifyOutcome::Skipped {
+                        reason: reason.to_string(),
+                    },
+                    seeded_predicates: Vec::new(),
+                    counterexample: None,
+                    bottom_reason: None,
+                    decided_by: None,
+                    vacuity: None,
+                    portfolio: None,
+                }],
+                ..Default::default()
+            };
+            let kinds: Vec<String> = skip_over_cap_notes(&report, COUNTER16)
+                .into_iter()
+                .map(|n| n.kind)
+                .collect();
+            let has = |k: &str| kinds.iter().any(|x| x == k);
+            let expected = skip_note_for(kind);
+            assert_eq!(
+                has("skip-diameter-bound"),
+                expected == SkipNote::Diameter,
+                "{kind:?}: {kinds:?}"
+            );
+            assert_eq!(
+                has("skip-arena-bound"),
+                expected == SkipNote::ArenaBound,
+                "{kind:?}: {kinds:?}"
+            );
+        }
+        assert_eq!(
+            seen.len(),
+            10,
+            "one reason per kind of abstention: {seen:?}"
+        );
+    }
+
     #[test]
     fn rescue_skipped_via_exact_decides_atomless_no_deadlock() {
         const COUNTER: &str = "1 sort bitvec 2\n2 sort bitvec 1\n3 zero 1\n4 one 1\n\
@@ -11340,7 +12531,6 @@ mod tests {
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
-            gate_reset: true,
             exact_symbolic: false,
             ..Default::default()
         };
@@ -11350,10 +12540,19 @@ mod tests {
             "the cube-Skipped atom-less no-deadlock property should be rescued to HOLDS, got {:?}",
             report.properties[0].outcome
         );
+        // mununu#1333 — the note says the reason the row was skipped for, and is on the row.
+        let note = notes
+            .iter()
+            .find(|n| n.kind == "exact-skip-rescue")
+            .expect("an exact-skip-rescue provenance note is recorded");
         assert!(
-            notes.iter().any(|n| n.kind == "exact-skip-rescue"),
-            "an exact-skip-rescue provenance note should be recorded"
+            note.summary
+                .contains("no state-cell / combinational predicate atoms to seed the cube"),
+            "{}",
+            note.summary
         );
+        assert!(!note.summary.contains("(no atoms)"), "{}", note.summary);
+        assert_eq!(note.property.as_deref(), Some("no_deadlock"));
         // J4d — the row pays for its own rescue attempt: the third pass used to charge nobody
         // (207 of the 233 s a real run could not attribute after J4c were this pass).
         assert!(
@@ -11363,9 +12562,6 @@ mod tests {
         );
     }
 
-    // A.6 soundness gate — with reset-gating OFF the exact engine is unsound (it starts from
-    // the illegal power-on default and does not fire the freed reset), so the rescue must NOT
-    // touch the property: it stays Skipped, no note.
     /// mununu#808 follow-up — a VIOLATED liveness row the exact rescue decides without a lasso
     /// (the extraction failed after the verdict) carries a `witness-unavailable` note naming the
     /// `exact-witness` stage and the reason; with the extraction working the lasso ships and no
@@ -11396,7 +12592,6 @@ mod tests {
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
-            gate_reset: true,
             exact_symbolic: false,
             ..Default::default()
         };
@@ -11444,44 +12639,6 @@ mod tests {
                 .contains("injected: the witness extraction failed"),
             "{}",
             note.detail
-        );
-    }
-
-    #[test]
-    fn rescue_skipped_via_exact_respects_reset_gate() {
-        const COUNTER: &str = "1 sort bitvec 2\n2 sort bitvec 1\n3 zero 1\n4 one 1\n\
-                               5 state 1 cnt\n6 init 1 5 3\n7 add 1 5 4\n8 next 1 5 7\n";
-        let mut report = AutoVerifyReport {
-            properties: vec![PropertyVerdict {
-                name: "no_deadlock".to_string(),
-                label: None,
-                kind: crate::adapter::slang::translate::SvaKind::Assert,
-                formula: "nu X.(<> true && [] X)".to_string(),
-                outcome: VerifyOutcome::Skipped {
-                    reason: "no atoms".to_string(),
-                },
-                seeded_predicates: Vec::new(),
-                counterexample: None,
-                bottom_reason: None,
-                decided_by: None,
-                vacuity: None,
-                portfolio: None,
-            }],
-            ..Default::default()
-        };
-        let opts = VerifyAutoOptions {
-            gate_reset: false,
-            ..Default::default()
-        };
-        let notes = rescue_skipped_via_exact(&mut report, COUNTER, &opts);
-        assert!(
-            matches!(report.properties[0].outcome, VerifyOutcome::Skipped { .. }),
-            "with reset-gating off (A.6) the exact rescue must not fire, got {:?}",
-            report.properties[0].outcome
-        );
-        assert!(
-            notes.is_empty(),
-            "no rescue note when the A.6 gate blocks the exact engine"
         );
     }
 
@@ -12071,7 +13228,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        // reset_pinned = true → the ③a exact-first routing is enabled (A.6 sound).
+        // reset_pinned = true → the ③a exact-first routing is enabled.
         let notes = escalate_bottom(
             &mut report,
             COUNTER,
@@ -12237,6 +13394,413 @@ mod tests {
             !search.items.is_empty() && search.items.iter().all(|i| !i.ends_with(": certified")),
             "{search:?}"
         );
+    }
+
+    /// `st` goes to 0 only when the 32-bit `data` equals a key and a one-bit leaf is high;
+    /// `data` is multiplied and added to an input each step. With the reset free the cube ladder
+    /// returns no verdict on `AG EF (st == 0)`. `leaf` is BTOR2 line 18: a named input (the
+    /// environment), an anonymous input (an undriven net) or a state with no `next` (a cut point).
+    fn wide_recovery(leaf: &str) -> String {
+        format!(
+            "1 sort bitvec 2\n2 sort bitvec 1\n3 sort bitvec 32\n4 input 3 din\n\
+             5 state 3 data\n6 state 1 st\n7 zero 1\n8 init 1 6 7\n9 zero 3\n10 init 3 5 9\n\
+             11 constd 3 3\n12 mul 3 5 11\n13 add 3 12 4\n14 next 3 5 13\n\
+             15 constd 3 305419896\n16 eq 2 5 15\n17 one 1\n{leaf}\n19 and 2 16 18\n\
+             20 ite 1 19 7 17\n21 next 1 6 20\n"
+        )
+    }
+
+    /// mununu#1319 — an `AG EF` row its two recoverability steps leave ⊥ carries what each did
+    /// as its `bottom_reason`, for every way the trap step certifies nothing: withheld on an
+    /// undriven net, withheld on a cut point, and a search that ran and certified nothing. The
+    /// free leaf is named in the field. The note that guessed "a resource abstain" is gone, and
+    /// the note of the reason carries the row's name. On the parent each of the three rows read
+    /// `unclassified-bottom`.
+    #[test]
+    fn x1319_a_recoverability_row_neither_step_decides_names_what_each_step_did() {
+        for (case, leaf, expect_leaf) in [
+            ("an undriven net", "18 input 2", Some("input_18")),
+            ("a cut point", "18 state 2 cutp", Some("cutp")),
+            ("a named input", "18 input 2 en", None),
+        ] {
+            let mut report = AutoVerifyReport {
+                properties: vec![recover_row(
+                    "recover_idle",
+                    "nu Y. ((mu X. ((st == 0) || <> X)) && [] Y)",
+                    VerifyOutcome::Unknown { unknown_cells: 1 },
+                )],
+                ..Default::default()
+            };
+            let notes = escalate_bottom(
+                &mut report,
+                &wide_recovery(leaf),
+                false,
+                &VerifyAutoOptions::default(),
+                &[],
+            );
+            let row = &report.properties[0];
+            assert!(
+                matches!(row.outcome, VerifyOutcome::Unknown { .. }),
+                "{case}: {:?}",
+                row.outcome
+            );
+            let Some(BottomReason::RecoverabilityNotDecided { trap, ladder }) = &row.bottom_reason
+            else {
+                panic!("{case}: {:?}", row.bottom_reason);
+            };
+            match expect_leaf {
+                Some(name) => assert_eq!(
+                    trap,
+                    &TrapStep::Withheld {
+                        leaves: vec![name.to_string()]
+                    },
+                    "{case}"
+                ),
+                None => assert!(
+                    matches!(trap, TrapStep::NoneCertified { tried } if *tried > 0),
+                    "{case}: {trap:?}"
+                ),
+            }
+            assert!(
+                matches!(ladder, LadderStep::Abstained { rung, .. } if rung == "cube-ladder"),
+                "{case}: {ladder:?}"
+            );
+            let reason = row.bottom_reason.as_ref().expect("checked above");
+            assert_eq!(reason.tag(), "recoverability-not-decided", "{case}");
+            let line = reason.one_line();
+            if let Some(name) = expect_leaf {
+                assert!(line.contains(name), "{case}: {line}");
+            }
+            let own: Vec<&VerificationNote> =
+                notes.iter().filter(|n| n.kind == "bottom-reason").collect();
+            assert_eq!(own.len(), 1, "{case}: {notes:?}");
+            assert_eq!(own[0].property.as_deref(), Some("recover_idle"), "{case}");
+            assert!(
+                !own[0].summary.contains("not classified"),
+                "{case}: {}",
+                own[0].summary
+            );
+        }
+    }
+
+    /// mununu#1391 — a row no step of the re-plan searches on carries the cause as its
+    /// `bottom_reason`, for every arm of `escalate_bottom` that can leave a row without a search:
+    /// the re-plan switched off, a shape no step takes, and a step that could not build its
+    /// monitor (the missing signal is named). Two rows keep the reason they had: a safety shape
+    /// outside the rescue's forms, and a non-safety row of a model with no state. On the parent
+    /// every row of the first group read `unclassified-bottom`.
+    #[test]
+    fn x1391_a_row_no_step_searches_on_names_why() {
+        const DESIGN: &str =
+            "1 sort bitvec 4\n2 state 1 big\n3 zero 1\n4 init 1 2 3\n5 next 1 2 2\n";
+        const NO_STATE: &str = "1 sort bitvec 1\n2 input 1 a\n3 output 2 o\n";
+        #[derive(Debug)]
+        enum Want {
+            Off,
+            Shape(&'static str),
+            Declined(&'static str, &'static str),
+            Tag(&'static str),
+        }
+        let on = VerifyAutoOptions::default();
+        let off = VerifyAutoOptions {
+            rescue_bottom_safety: false,
+            rescue_bottom_liveness: false,
+            rescue_bottom_recoverability: false,
+            ..VerifyAutoOptions::default()
+        };
+        let cases: Vec<(&str, &str, &str, &VerifyAutoOptions, Want)> = vec![
+            (
+                "safety, off",
+                DESIGN,
+                "nu X. ((big == 0) && [] X)",
+                &off,
+                Want::Off,
+            ),
+            (
+                "safety, a signal the model lacks",
+                DESIGN,
+                "nu X. ((nosuch == 0) && [] X)",
+                &on,
+                Want::Declined("safety rescue", "nosuch"),
+            ),
+            (
+                "safety, a shape outside the forms",
+                DESIGN,
+                "nu X. ((<> (big == 0)) && [] X)",
+                &on,
+                Want::Tag("safety-shape-not-reducible"),
+            ),
+            (
+                "EF, off",
+                DESIGN,
+                "mu Z. ((big == 1) || <> Z)",
+                &off,
+                Want::Off,
+            ),
+            (
+                "EF, a signal the model lacks",
+                DESIGN,
+                "mu Z. ((nosuch == 1) || <> Z)",
+                &on,
+                Want::Declined("reachability rescue", "nosuch"),
+            ),
+            (
+                "AF, not a plain EF",
+                DESIGN,
+                "mu Z. ((big == 1) || [] Z)",
+                &on,
+                Want::Shape("reachability rescue takes `EF p`"),
+            ),
+            (
+                "AG EF, off",
+                DESIGN,
+                "nu Y. ((mu X. ((big == 0) || <> X)) && [] Y)",
+                &off,
+                Want::Off,
+            ),
+            (
+                "AG EF, a target that is not an equality",
+                DESIGN,
+                "nu Y. ((mu X. ((big != 1) || <> X)) && [] Y)",
+                &on,
+                Want::Shape("compares `big` with an operator other than `==`"),
+            ),
+            (
+                "response, off",
+                DESIGN,
+                "nu Z. ((!(big == 1) || mu Y. ((big == 2) || [] Y)) && [] Z)",
+                &off,
+                Want::Off,
+            ),
+            (
+                "response, a signal the model lacks",
+                DESIGN,
+                "nu Z. ((!(big == 1) || mu Y. ((nosuch == 2) || [] Y)) && [] Z)",
+                &on,
+                Want::Declined("response-liveness rescue", "nosuch"),
+            ),
+            (
+                "AG (a -> EF b), neither liveness shape",
+                DESIGN,
+                "nu Z. ((!(big == 1) || mu Y. ((big == 2) || <> Y)) && [] Z)",
+                &on,
+                Want::Shape("this row is neither"),
+            ),
+            (
+                "no state, non-safety",
+                NO_STATE,
+                "nu Z. ((!(a == 1) || mu Y. ((a == 0) || <> Y)) && [] Z)",
+                &on,
+                Want::Tag("no-state-model-non-safety"),
+            ),
+        ];
+        for (case, design, formula, opts, want) in cases {
+            let mut report = AutoVerifyReport {
+                properties: vec![recover_row(
+                    "row",
+                    formula,
+                    VerifyOutcome::Unknown { unknown_cells: 1 },
+                )],
+                ..Default::default()
+            };
+            let notes = escalate_bottom(&mut report, design, false, opts, &[]);
+            let row = &report.properties[0];
+            assert!(
+                matches!(row.outcome, VerifyOutcome::Unknown { .. }),
+                "{case}: {:?}",
+                row.outcome
+            );
+            let reason = row
+                .bottom_reason
+                .as_ref()
+                .expect("an unknown row has a reason");
+            let line = reason.one_line();
+            match (&want, reason) {
+                (
+                    Want::Off,
+                    BottomReason::RescueNotRun {
+                        cause: NoRescue::SwitchedOff,
+                    },
+                ) => {
+                    assert!(
+                        line.contains("--no-rescue") && line.contains("rescue: false"),
+                        "{line}"
+                    );
+                }
+                (
+                    Want::Shape(text),
+                    BottomReason::RescueNotRun {
+                        cause: NoRescue::ShapeNotTaken { takes },
+                    },
+                ) => assert!(takes.contains(text), "{case}: {takes}"),
+                (
+                    Want::Declined(step, signal),
+                    BottomReason::RescueNotRun {
+                        cause: NoRescue::Declined { step: got, why },
+                    },
+                ) => {
+                    assert_eq!(got, step, "{case}");
+                    assert!(why.contains(signal), "{case}: {why}");
+                    assert!(line.contains(signal), "{case}: {line}");
+                }
+                (Want::Tag(tag), other) => assert_eq!(other.tag(), *tag, "{case}"),
+                (want, got) => panic!("{case}: wanted {want:?}, got {got:?}"),
+            }
+            if !matches!(want, Want::Tag(_)) {
+                assert_eq!(reason.tag(), "rescue-not-run", "{case}");
+                assert_eq!(
+                    reason.determinism(),
+                    BottomDeterminism::Reproducible,
+                    "{case}"
+                );
+            }
+            let own: Vec<&VerificationNote> =
+                notes.iter().filter(|n| n.kind == "bottom-reason").collect();
+            assert_eq!(own.len(), 1, "{case}: {notes:?}");
+            assert!(
+                !own[0].summary.contains("not classified"),
+                "{case}: {}",
+                own[0].summary
+            );
+        }
+    }
+
+    /// mununu#1391 — a response row the reach portfolio returns inconclusive on within an intact
+    /// budget names the members that refused, as the safety and `EF` lanes do. On the image a
+    /// subprocess member may decide the row; then the verdict is the true one (`q` never leaves
+    /// 0, so a request at `q == 0` is never answered by `q == 1`).
+    #[test]
+    fn x1391_a_response_row_the_portfolio_decides_nothing_on_names_the_members() {
+        let mut report = AutoVerifyReport {
+            properties: vec![recover_row(
+                "answered",
+                "nu Z. ((!(q == 0) || mu Y. ((q == 1) || [] Y)) && [] Z)",
+                VerifyOutcome::Unknown { unknown_cells: 1 },
+            )],
+            ..Default::default()
+        };
+        let notes = escalate_bottom(
+            &mut report,
+            ARRAY_DESIGN,
+            false,
+            &VerifyAutoOptions::default(),
+            &[],
+        );
+        let row = &report.properties[0];
+        if !matches!(row.outcome, VerifyOutcome::Unknown { .. }) {
+            assert_eq!(
+                row.outcome,
+                VerifyOutcome::Violated { false_cells: 0 },
+                "{row:?}"
+            );
+            return;
+        }
+        match &row.bottom_reason {
+            Some(BottomReason::EngineDidNotComplete { engine, detail }) => {
+                assert_eq!(engine, "reach-portfolio");
+                assert!(detail.contains("native"), "{detail}");
+            }
+            other => panic!("expected the portfolio's refusal as the reason, got {other:?}"),
+        }
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.kind == "portfolio-refused" && !n.items.is_empty()),
+            "{:?}",
+            notes.iter().map(|n| &n.kind).collect::<Vec<_>>()
+        );
+    }
+
+    /// mununu#1319 — every answer of the trap step, read from what the search returned, and
+    /// every answer of the ladder, has its own sentence in the reason; and a wall-clock stop
+    /// keeps its own reason (more time is the response there, and not here).
+    #[test]
+    fn x1319_every_step_answer_has_its_sentence_and_a_budget_stop_keeps_its_reason() {
+        use crate::adapter::trap_certificate::TrapSearch;
+        let withheld = TrapSearch {
+            certificate: None,
+            tried: Vec::new(),
+            withheld_by: vec!["cutp".to_string()],
+        };
+        assert_eq!(
+            TrapStep::of(&withheld),
+            TrapStep::Withheld {
+                leaves: vec!["cutp".to_string()]
+            }
+        );
+        let none = TrapSearch {
+            certificate: None,
+            tried: Vec::new(),
+            withheld_by: Vec::new(),
+        };
+        assert_eq!(TrapStep::of(&none), TrapStep::NoCandidate);
+        let traps = [
+            (TrapStep::of(&withheld), "cutp"),
+            (TrapStep::NoneCertified { tried: 3 }, "tried 3 candidate"),
+            (TrapStep::NoCandidate, "no candidate value"),
+        ];
+        let ladders = [
+            (
+                LadderStep::Abstained {
+                    rung: "cube-ladder".to_string(),
+                    obstacle: "the recovery value rides wide state".to_string(),
+                },
+                "rides wide state",
+            ),
+            (
+                LadderStep::Failed {
+                    error: "the design did not parse".to_string(),
+                },
+                "stopped on an error: the design did not parse",
+            ),
+        ];
+        for (trap, trap_text) in &traps {
+            // Exhaustive on purpose: a new answer does not compile here until it is above.
+            match trap {
+                TrapStep::Withheld { .. }
+                | TrapStep::NoneCertified { .. }
+                | TrapStep::NoCandidate => {}
+            }
+            for (ladder, ladder_text) in &ladders {
+                match ladder {
+                    LadderStep::Abstained { .. } | LadderStep::Failed { .. } => {}
+                }
+                let line = BottomReason::RecoverabilityNotDecided {
+                    trap: trap.clone(),
+                    ladder: ladder.clone(),
+                }
+                .one_line();
+                assert!(
+                    line.contains(trap_text) && line.contains(ladder_text),
+                    "{trap:?}, {ladder:?}: {line}"
+                );
+            }
+        }
+        // A spent slice: the trap step ran out of time, so the row is a budget stop.
+        let mut report = AutoVerifyReport {
+            properties: vec![recover_row(
+                "recover_idle",
+                "nu Y. ((mu X. ((st == 0) || <> X)) && [] Y)",
+                VerifyOutcome::Unknown { unknown_cells: 1 },
+            )],
+            ..Default::default()
+        };
+        escalate_bottom_with_slice(
+            &mut report,
+            &wide_recovery("18 state 2 cutp"),
+            false,
+            &VerifyAutoOptions::default(),
+            &[],
+            Some(0),
+        );
+        if matches!(report.properties[0].outcome, VerifyOutcome::Unknown { .. }) {
+            assert_eq!(
+                report.properties[0].bottom_reason,
+                Some(BottomReason::BudgetExpired),
+                "{:?}",
+                report.properties[0]
+            );
+        }
     }
 
     /// A spent rescue slice runs no trap check; the row the ladder then leaves ⊥ (here the ladder
@@ -13718,6 +15282,87 @@ mod tests {
         }
     }
 
+    /// A row a later member, the merge or a re-plan arm decided keeps no reason from the member
+    /// that abstained on it; a row that is still `unknown`, and a `skipped` one, keep theirs.
+    /// Every outcome the report can carry is a row here.
+    #[test]
+    fn a_decided_row_ships_no_bottom_reason_and_an_undecided_one_keeps_it() {
+        let outcomes = [
+            (VerifyOutcome::Holds, false),
+            (VerifyOutcome::Violated { false_cells: 1 }, false),
+            (VerifyOutcome::Unknown { unknown_cells: 0 }, true),
+            (
+                VerifyOutcome::Skipped {
+                    reason: "over the cap".into(),
+                },
+                true,
+            ),
+        ];
+        for (outcome, keeps) in outcomes {
+            // Exhaustive on purpose: a new outcome must be given a row above.
+            match outcome {
+                VerifyOutcome::Holds
+                | VerifyOutcome::Violated { .. }
+                | VerifyOutcome::Unknown { .. }
+                | VerifyOutcome::Skipped { .. } => {}
+            }
+            let label = outcome.label();
+            let mut row = pv("p", "nu X. ((cnt <= 1) && [] X)", outcome);
+            row.bottom_reason = Some(BottomReason::BudgetExpired);
+            let mut report = AutoVerifyReport {
+                properties: vec![row],
+                notes: vec![bottom_reason_note("p", BottomReason::BudgetExpired)],
+                ..Default::default()
+            };
+            drop_stale_bottom_reasons(&mut report);
+            assert_eq!(
+                report.properties[0].bottom_reason.is_some(),
+                keeps,
+                "a `{label}` row after the pass: {:?}",
+                report.properties[0].bottom_reason
+            );
+        }
+    }
+
+    /// The report's contradiction check reads only rows with no reason, so a decided row that
+    /// still carried a member's `budget-expired` was left out of it: `AG(cnt <= 1)` violated
+    /// beside `EF(cnt > 1)` violated shipped as two verdicts. With the reason cleared before
+    /// the check, both rows are withheld.
+    #[test]
+    fn a_decided_row_that_carried_a_members_reason_is_still_checked_for_contradiction() {
+        let mut ag = pv(
+            "ag",
+            "nu X. ((cnt <= 1) && [] X)",
+            VerifyOutcome::Violated { false_cells: 1 },
+        );
+        ag.bottom_reason = Some(BottomReason::BudgetExpired);
+        let ef = pv(
+            "ef",
+            "mu Z. ((cnt > 1) || <> Z)",
+            VerifyOutcome::Violated { false_cells: 1 },
+        );
+        let mut report = AutoVerifyReport {
+            properties: vec![ag, ef],
+            ..Default::default()
+        };
+        // The order of the merge and of the merged re-plan.
+        drop_stale_bottom_reasons(&mut report);
+        flag_self_contradictory_verdicts(&mut report);
+        for p in &report.properties {
+            assert!(
+                matches!(p.outcome, VerifyOutcome::Unknown { .. })
+                    && matches!(
+                        p.bottom_reason,
+                        Some(BottomReason::ReportSelfContradiction { .. })
+                    ),
+                "`{}` is withheld as a contradiction: {} / {:?}",
+                p.name,
+                p.outcome.label(),
+                p.bottom_reason
+            );
+        }
+    }
+
     /// mununu#599 — the issue's own pair, under one abstraction: `AG EF(st_q == 0)` HOLDS beside
     /// `EF(st_q == 3)` VIOLATED. Not a contradiction (the design may leave 0 and come back without
     /// ever visiting 3), so the HOLDS stands — and the guarantee now SAYS, on its own property,
@@ -13968,7 +15613,7 @@ mod tests {
     }
 
     /// mununu#1283 — a design with NO reset has its init-less registers free too, and the note
-    /// says no reset was found. Before, such a register was started at 0 with nothing said.
+    /// says no reset was declared. Before, such a register was started at 0 with nothing said.
     #[test]
     fn x1283_the_free_start_note_says_when_no_reset_was_found() {
         const NO_INIT: &str =
@@ -13985,7 +15630,7 @@ mod tests {
             .find(|n| n.kind == "free-start-values")
             .expect("the free register is reported with or without a reset");
         assert!(
-            model.summary.contains("no reset was found or pinned"),
+            model.summary.contains("no reset was declared"),
             "{}",
             model.summary
         );
@@ -14055,6 +15700,59 @@ mod tests {
         }
     }
 
+    /// mununu#1320 — a storage cell the lift gave no name (a latch: yosys names the net its mux
+    /// drives, not the state) is named in the start-value notes by the signals that read it,
+    /// on both paths that list such cells (`sv verify-auto`'s notes and the other verbs'
+    /// `free_start_registers`). It was `n6`, a BTOR2 node id, under a remedy that says to reset
+    /// "the register". One model with each way a cell gets its name: its own symbol (`cnt`),
+    /// an output over its mux (`q`), a named net over its mux (`l`), and nothing.
+    #[test]
+    fn x1320_an_unnamed_storage_cell_is_named_by_what_reads_it_never_by_a_node_id() {
+        const LATCHES: &str = "1 sort bitvec 1\n2 input 1 d\n3 input 1 en\n\
+             4 state 1 cnt\n5 next 1 4 2\n\
+             6 state 1\n12 ite 1 3 2 6\n13 output 12 q\n14 next 1 6 12\n\
+             19 state 1\n20 ite 1 3 2 19\n21 uext 1 20 0 l\n22 next 1 19 20\n\
+             30 state 1\n31 not 1 30\n32 next 1 30 31\n";
+        let want = [
+            "cnt",
+            "unnamed storage read by l",
+            "unnamed storage read by q",
+            "unnamed storage that no named signal reads",
+        ];
+        let is_a_node_id = |name: &String| {
+            name.strip_prefix('n')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let mut report = start_value_report(&[("ag", "nu X. ((q == 1) && [] X)", true)], &[]);
+        note_free_start_values(&mut report, LATCHES);
+        let items_of = |kind: &str| -> Vec<String> {
+            report
+                .notes
+                .iter()
+                .find(|n| n.kind == kind)
+                .unwrap_or_else(|| panic!("no `{kind}` note"))
+                .items
+                .clone()
+        };
+        assert_eq!(items_of("free-start-values"), want);
+        assert_eq!(
+            items_of("violated-from-free-start"),
+            ["unnamed storage read by q"]
+        );
+        let other_verbs = crate::adapter::btor2::reset_init::free_start_registers(LATCHES);
+        assert_eq!(other_verbs, want);
+        for note in &report.notes {
+            assert!(
+                !note.items.iter().any(is_a_node_id)
+                    && !note
+                        .detail
+                        .split([' ', ',', ':'])
+                        .any(|w| is_a_node_id(&w.to_string())),
+                "{note:#?}"
+            );
+        }
+    }
+
     /// mununu#1121 (U2.1) — the cube path's abstention names its registers the same way, and a
     /// long list stays one line: the first twelve by name, the rest as a count.
     #[test]
@@ -14070,7 +15768,7 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("sidecar"), "{line}");
-        assert!(line.contains("`--no-gate-reset`"), "{line}");
+        assert!(line.contains("`--reset SIGNAL=low|high`"), "{line}");
 
         let many: Vec<String> = (0..30).map(|i| format!("r{i:02}_q")).collect();
         let listed = named_registers(&many);
@@ -14650,6 +16348,7 @@ mod tests {
                     ..Default::default()
                 },
                 &VerifyAutoOptions {
+                    resets: vec![("rst_n".to_string(), 1)],
                     symbolic_engine,
                     exact_symbolic,
                     portfolio,
@@ -15529,6 +17228,485 @@ module uart_tx(); endmodule"#;
         assert_eq!(misses, vec![vec!["exact-refused".to_string()]]);
     }
 
+    /// A VIOLATED safety row as the exact engine leaves it: no path. The formula is the
+    /// weak-until of [`TWO_BIT_PULSES`], which the one-path monitor compiles and a three-cycle
+    /// path violates.
+    fn violated_weak_until_row(name: &str) -> PropertyVerdict {
+        let ltl = crate::ltl::parser::parse("G (a_q -> X (!a_q W b_q))").unwrap();
+        PropertyVerdict {
+            name: name.into(),
+            label: Some("alternates".into()),
+            kind: SvaKind::Assert,
+            formula: crate::ltl::universal::translate_universal_text(&ltl).unwrap(),
+            outcome: VerifyOutcome::Violated { false_cells: 1 },
+            seeded_predicates: vec![],
+            counterexample: None,
+            bottom_reason: None,
+            decided_by: Some("exact-symbolic".into()),
+            vacuity: None,
+            portfolio: None,
+        }
+    }
+
+    /// The `witness-unavailable` notes of `property`, as their stage lists.
+    fn path_miss_stages(report: &AutoVerifyReport, property: &str) -> Vec<Vec<String>> {
+        report
+            .notes
+            .iter()
+            .filter(|n| n.kind == "witness-unavailable" && n.property.as_deref() == Some(property))
+            .map(|n| n.items.clone())
+            .collect()
+    }
+
+    /// mununu#1257 — the path work runs after the verdicts, and a run whose time was spent
+    /// left the post-pass with a bare `break`: every violated row from there on shipped with
+    /// neither a path nor a note (measured on the raster twin: the second violated row of a run
+    /// whose first row's path took the budget). Each row now carries a `witness-unavailable`
+    /// note at stage `budget` that closes with the remedy of the setting that ended the run —
+    /// for every setter there is.
+    #[test]
+    fn every_violated_row_a_spent_run_cannot_search_names_the_setting_that_ended_it() {
+        use crate::adapter::run_budget::{Budget, SetBy, enter};
+        for set_by in SetBy::ALL {
+            let mut report = AutoVerifyReport::default();
+            report.properties.push(violated_weak_until_row("first"));
+            report.properties.push(violated_weak_until_row("second"));
+            let spent = Budget::child(&Budget::unbounded(), Some(0), set_by);
+            let _guard = enter(&spent);
+            attach_safety_witnesses(&mut report, TWO_BIT_PULSES, false);
+            for row in ["first", "second"] {
+                let notes: Vec<_> = report
+                    .notes
+                    .iter()
+                    .filter(|n| {
+                        n.kind == "witness-unavailable" && n.property.as_deref() == Some(row)
+                    })
+                    .collect();
+                assert_eq!(
+                    notes.iter().map(|n| n.items.clone()).collect::<Vec<_>>(),
+                    vec![vec!["budget".to_string()]],
+                    "{set_by:?}: `{row}` says once why it has no path; notes: {:?}",
+                    report.notes.iter().map(|n| &n.summary).collect::<Vec<_>>()
+                );
+                assert!(
+                    notes[0].detail.contains(&set_by.remedy()),
+                    "{set_by:?}: the note closes with that setter's remedy: {}",
+                    notes[0].detail
+                );
+            }
+            assert!(
+                report.properties.iter().all(|p| p.counterexample.is_none()
+                    && matches!(p.outcome, VerifyOutcome::Violated { .. })),
+                "{set_by:?}: no search ran, and the verdicts stand"
+            );
+        }
+    }
+
+    /// A cancelled run is not a limit: the note says so and names no setting to raise.
+    #[test]
+    fn a_violated_row_of_a_cancelled_run_names_no_setting_to_raise() {
+        use crate::adapter::run_budget::{Budget, SetBy, enter};
+        let mut report = AutoVerifyReport::default();
+        report.properties.push(violated_weak_until_row("first"));
+        let run = Budget::child(&Budget::unbounded(), None, SetBy::RunBudgetEnv);
+        run.cancel();
+        let _guard = enter(&run);
+        attach_safety_witnesses(&mut report, TWO_BIT_PULSES, false);
+        assert_eq!(
+            path_miss_stages(&report, "first"),
+            vec![vec!["budget".to_string()]]
+        );
+        let note = report
+            .notes
+            .iter()
+            .find(|n| n.kind == "witness-unavailable")
+            .unwrap();
+        for set_by in SetBy::ALL {
+            assert!(
+                !note.detail.contains(&set_by.remedy()),
+                "no setting undoes a cancellation ({set_by:?}): {}",
+                note.detail
+            );
+        }
+    }
+
+    /// The `budget` note is a net like the `no-path` one: a row a verdict pass already explained
+    /// keeps that one note. And a non-safety row needs no search, so a spent run does not cost
+    /// it its `no-path` note (the `break` used to take that one too).
+    #[test]
+    fn a_spent_run_notes_each_row_once_and_keeps_the_notes_that_need_no_search() {
+        use crate::adapter::run_budget::{Budget, SetBy, enter};
+        let mut report = AutoVerifyReport::default();
+        let explained = violated_weak_until_row("explained");
+        report.notes.push(witness_miss_note(
+            &explained.name,
+            explained.decided_by.as_deref(),
+            &crate::adapter::reach_rescue::WitnessMiss {
+                stage: "search",
+                reason: "the rescue lane's own search missed".to_string(),
+                contradicted_by: Vec::new(),
+            },
+        ));
+        report.properties.push(explained);
+        report.properties.push(violated_ag_ef_row_without_a_path());
+        report.properties.push(violated_weak_until_row("last"));
+        let spent = Budget::child(&Budget::unbounded(), Some(0), SetBy::RunBudgetEnv);
+        let _guard = enter(&spent);
+        attach_safety_witnesses(&mut report, TWO_BIT_PULSES, false);
+        assert_eq!(
+            path_miss_stages(&report, "explained"),
+            vec![vec!["search".to_string()]]
+        );
+        assert_eq!(
+            path_miss_stages(&report, "ann_guarantee_0"),
+            vec![vec!["no-path".to_string()]]
+        );
+        assert_eq!(
+            path_miss_stages(&report, "last"),
+            vec![vec!["budget".to_string()]]
+        );
+    }
+
+    /// A violated row whose formula text does not parse back was a bare `continue`: it now says
+    /// so, as a defect of mununu's with the place to report it.
+    #[test]
+    fn a_violated_row_whose_formula_does_not_parse_back_says_so() {
+        let mut report = AutoVerifyReport::default();
+        let mut row = violated_weak_until_row("first");
+        row.formula = "(nu G. (".into();
+        assert!(mu_parser::parse(&row.formula).is_err());
+        report.properties.push(row);
+        attach_safety_witnesses(&mut report, TWO_BIT_PULSES, false);
+        assert_eq!(
+            path_miss_stages(&report, "first"),
+            vec![vec!["parse".to_string()]]
+        );
+        let note = report
+            .notes
+            .iter()
+            .find(|n| n.kind == "witness-unavailable")
+            .unwrap();
+        assert!(
+            note.detail.contains(crate::adapter::owner::REPORT_URL),
+            "{}",
+            note.detail
+        );
+    }
+
+    /// A row whose search the re-plan already ran under the slice, and missed, is not searched
+    /// a second time: the design has a path a search would find, and the row keeps its one note.
+    #[test]
+    fn a_row_whose_search_already_missed_is_not_searched_again() {
+        let mut report = AutoVerifyReport::default();
+        let missed = violated_weak_until_row("missed");
+        report.notes.push(witness_miss_note(
+            &missed.name,
+            missed.decided_by.as_deref(),
+            &crate::adapter::reach_rescue::WitnessMiss {
+                stage: "search",
+                reason: "the rescue lane's own search missed".to_string(),
+                contradicted_by: Vec::new(),
+            },
+        ));
+        report.properties.push(missed);
+        report.properties.push(violated_weak_until_row("fresh"));
+        attach_safety_witnesses_within(&mut report, TWO_BIT_PULSES, false, Some(60_000));
+        assert!(report.properties[0].counterexample.is_none());
+        assert_eq!(
+            path_miss_stages(&report, "missed"),
+            vec![vec!["search".to_string()]]
+        );
+        assert!(
+            report.properties[1].counterexample.is_some(),
+            "the control: a row with no earlier search is searched, and this design has a path"
+        );
+    }
+
+    /// The positive half: with time left, every violated row of the run is searched (each under
+    /// a slice of its own) and ships its path, with no note saying it has none.
+    #[test]
+    fn each_violated_row_is_searched_under_its_own_slice() {
+        let mut report = AutoVerifyReport::default();
+        report.properties.push(violated_weak_until_row("first"));
+        report.properties.push(violated_weak_until_row("second"));
+        attach_safety_witnesses_within(&mut report, TWO_BIT_PULSES, false, Some(60_000));
+        assert!(
+            report.properties.iter().all(|p| p.counterexample.is_some()),
+            "both rows carry a path; notes: {:?}",
+            report.notes.iter().map(|n| &n.summary).collect::<Vec<_>>()
+        );
+        assert!(
+            path_miss_stages(&report, "first").is_empty()
+                && path_miss_stages(&report, "second").is_empty()
+        );
+    }
+
+    /// A search that misses with its slice spent closes with the slice's own remedy: the
+    /// setting to raise is the one that bound this search, not the run's.
+    #[test]
+    fn a_search_that_stops_at_its_slice_closes_with_the_slice_remedy() {
+        use crate::adapter::run_budget::SetBy;
+        let row = violated_weak_until_row("first");
+        let formula = mu_parser::parse(&row.formula).unwrap();
+        let miss = safety_path_under_slice(TWO_BIT_PULSES, &formula, false, Some(0))
+            .expect_err("a slice of no time finds no path");
+        assert_eq!(miss.stage, "search", "{miss}");
+        assert!(
+            miss.reason.ends_with(&SetBy::RescueSliceEnv.remedy()),
+            "{miss}"
+        );
+        // With time, the same call finds the path.
+        let path = safety_path_under_slice(TWO_BIT_PULSES, &formula, false, Some(60_000))
+            .unwrap_or_else(|miss| panic!("the monitor compiles this shape: {miss}"));
+        assert!(path.trace.states.len() >= 3, "{:?}", path.trace);
+    }
+
+    /// mununu#1261 — the miss of a path search closes with whose limit ended it, for every
+    /// setter of that limit (mununu's own check budget of the trap certificate among them: it
+    /// says no setting moves it); a cancelled run names none; a miss at another stage, and a
+    /// search that ended before its limit, are left as they are.
+    #[test]
+    fn x1261_a_search_miss_closes_with_the_setter_of_the_limit_that_ended_it() {
+        use crate::adapter::reach_rescue::WitnessMiss;
+        use crate::adapter::run_budget::{Budget, SetBy};
+        let miss = |stage: &'static str| WitnessMiss {
+            stage,
+            reason: "every path finder stopped".to_string(),
+            contradicted_by: Vec::new(),
+        };
+        for set_by in SetBy::ALL {
+            let spent = Budget::child(&Budget::unbounded(), Some(0), set_by);
+            let closed = miss("search").closed_at(&spent);
+            assert!(
+                closed.reason.ends_with(&set_by.remedy()),
+                "{set_by:?}: {closed}"
+            );
+            // Closing twice says it once.
+            let again = closed.clone().closed_at(&spent);
+            assert_eq!(again, closed, "{set_by:?}");
+            for stage in ["bound", "shape", "monitor", "parse"] {
+                assert_eq!(
+                    miss(stage).closed_at(&spent),
+                    miss(stage),
+                    "{set_by:?} {stage}"
+                );
+            }
+            let open = Budget::child(&Budget::unbounded(), Some(600_000), set_by);
+            assert_eq!(
+                miss("search").closed_at(&open),
+                miss("search"),
+                "{set_by:?}"
+            );
+        }
+    }
+
+    /// mununu#1261 — the path of a trap row: a certificate with no path says why in a
+    /// `witness-unavailable` note that names the trap certificate as the decider; one whose
+    /// path is a member's and not the first says so in `witness-not-shortest`; a first path
+    /// says nothing. Before, a log line each.
+    #[test]
+    fn x1261_a_trap_row_says_why_it_has_no_path_or_that_it_is_not_the_first() {
+        use crate::adapter::btor2::native_bmc::BmcTrace;
+        use crate::adapter::btor2::predicate_expr::CmpOp;
+        use crate::adapter::reach_rescue::WitnessMiss;
+        use crate::adapter::trap_certificate::{TrapCertificate, TrapSource};
+        let _ = CmpOp::Eq;
+        let cert = |witness: Option<BmcTrace>,
+                    witness_miss: Option<WitnessMiss>,
+                    witness_not_shortest: Option<(&'static str, String)>| {
+            TrapCertificate {
+                signal: "st".to_string(),
+                value: 3,
+                source: TrapSource::Domain,
+                closure_engines: vec!["native"],
+                reach_engines: vec!["ic3"],
+                reach_unconfirmed: Vec::new(),
+                witness,
+                witness_miss,
+                witness_not_shortest,
+            }
+        };
+        let path = BmcTrace {
+            states: vec![Vec::new(); 5],
+            inputs: vec![Vec::new(); 5],
+        };
+        // Every stage the path search can miss at.
+        for stage in ["search", "bound", "shape", "monitor"] {
+            let miss = WitnessMiss {
+                stage,
+                reason: format!("the {stage} reason"),
+                contradicted_by: Vec::new(),
+            };
+            let notes = trap_path_notes("p", &cert(None, Some(miss), None));
+            assert_eq!(notes.len(), 1, "{stage}");
+            assert_eq!(notes[0].kind, "witness-unavailable", "{stage}");
+            assert_eq!(notes[0].items, vec![stage.to_string()]);
+            assert_eq!(notes[0].property.as_deref(), Some("p"));
+            assert!(
+                notes[0].detail.contains(TRAP_CERTIFICATE_DECIDED_BY),
+                "{stage}"
+            );
+            assert!(
+                notes[0].detail.contains(&format!("the {stage} reason")),
+                "{stage}"
+            );
+        }
+        let notes = trap_path_notes(
+            "p",
+            &cert(
+                Some(path.clone()),
+                None,
+                Some(("ric3", "why not".to_string())),
+            ),
+        );
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, "witness-not-shortest");
+        assert_eq!(notes[0].items, vec!["ric3".to_string()]);
+        assert!(notes[0].summary.contains("4 cycles") && notes[0].summary.contains("why not"));
+        assert!(trap_path_notes("p", &cert(Some(path), None, None)).is_empty());
+    }
+
+    /// mununu#1259 — a path search that ended at its depth bound. On `sv verify-auto` the
+    /// depth is a constant of mununu's, so the note says no setting moves it and names no flag
+    /// (it named `--witness-max-k`, which this verb does not take); the verbs that set the
+    /// depth close with their own setting; a miss at another stage gains nothing.
+    #[test]
+    fn x1259_a_miss_at_the_depth_bound_names_the_setting_of_its_surface_or_says_there_is_none() {
+        use crate::adapter::btor2::witness::{bound_miss_close, close_bound_miss};
+        use crate::adapter::reach_rescue::WitnessMiss;
+        let miss = |stage: &'static str| WitnessMiss {
+            stage,
+            reason: "native BMC found no path to `bad` within 60 cycles".to_string(),
+            contradicted_by: Vec::new(),
+        };
+        let own = bound_miss_close(None);
+        let note = witness_miss_note("p", Some("exact-symbolic"), &miss("bound"));
+        for text in [&note.summary, &note.detail] {
+            assert!(text.contains(&own), "{text}");
+            assert!(
+                !text.contains("--"),
+                "no flag on a verb without one: {text}"
+            );
+        }
+        for stage in ["search", "shape", "monitor", "parse", "budget", "no-path"] {
+            let note = witness_miss_note("p", None, &miss(stage));
+            assert!(!note.detail.contains(&own), "{stage}: {}", note.detail);
+        }
+        // The surfaces that set the depth.
+        for setting in ["`--witness-max-k`", "the request's `witness_max_k`"] {
+            let closed = close_bound_miss(Some("deeper".to_string()), true, Some(setting));
+            assert_eq!(
+                closed,
+                Some(format!("deeper; raise {setting} to search deeper"))
+            );
+        }
+        assert_eq!(
+            close_bound_miss(Some("spent".to_string()), false, Some("`--witness-max-k`")),
+            Some("spent".to_string())
+        );
+        assert_eq!(close_bound_miss(None, true, None), None);
+    }
+
+    /// mununu#1260 — `--localize` under a slice per row. With no time, each row's queries stop
+    /// at its own slice: the row is `partial` and its reason closes with the slice's setting,
+    /// once; the row after it is worked on under a slice of its own and says the same. With
+    /// time, both rows finish. Before, the pass ran under the run's budget alone.
+    #[test]
+    fn x1260_each_localised_row_runs_under_its_own_slice_and_a_stop_names_the_setting() {
+        use crate::adapter::run_budget::SetBy;
+        let no_index: crate::adapter::slang::extract::Declarations =
+            Err("this test has no source index".to_string());
+        let localised = |slice_ms: Option<u64>| {
+            let mut report = AutoVerifyReport::default();
+            report.properties.push(violated_weak_until_row("first"));
+            report.properties.push(violated_weak_until_row("second"));
+            attach_safety_witnesses(&mut report, TWO_BIT_PULSES, false);
+            assert!(report.properties.iter().all(|p| p.counterexample.is_some()));
+            attach_repair_candidates_within(
+                &mut report,
+                TWO_BIT_PULSES,
+                &no_index,
+                false,
+                slice_ms,
+            );
+            report
+        };
+        let stopped = localised(Some(0));
+        let remedy = SetBy::RescueSliceEnv.remedy();
+        for row in ["first", "second"] {
+            let status = stopped
+                .repair(row)
+                .and_then(|r| r.status.clone())
+                .unwrap_or_else(|| panic!("`{row}` has a status"));
+            assert_eq!(status.status, "partial", "{row}: {status:?}");
+            let reason = status.reason.unwrap_or_default();
+            assert!(reason.ends_with(&remedy), "{row}: {reason}");
+            assert_eq!(reason.matches(&remedy).count(), 1, "{row}: {reason}");
+        }
+        let finished = localised(Some(60_000));
+        for row in ["first", "second"] {
+            let status = finished.repair(row).and_then(|r| r.status.clone()).unwrap();
+            assert!(
+                matches!(status.status.as_str(), "done" | "none"),
+                "{row}: {status:?}"
+            );
+            assert!(
+                !status.reason.unwrap_or_default().contains(&remedy),
+                "{row}: a row that finished names no limit"
+            );
+        }
+    }
+
+    /// The note for a path that is a counterexample and not established the first one: its own
+    /// kind (a reader of `witness-unavailable` must not take it for a missing path), the row,
+    /// the member whose path it is, and the reason as given.
+    #[test]
+    fn a_path_not_established_shortest_has_a_note_of_its_own_kind() {
+        let why = "native BMC stopped at depth 12; raise the limit";
+        let note = witness_not_shortest_note("first", "ric3-bmc", 40, why);
+        assert_eq!(note.kind, "witness-not-shortest");
+        assert_eq!(note.level, NoteLevel::Info);
+        assert_eq!(note.property.as_deref(), Some("first"));
+        assert_eq!(note.items, vec!["ric3-bmc".to_string()]);
+        assert!(note.summary.contains(why), "{}", note.summary);
+        assert!(note.detail.contains(why), "{}", note.detail);
+    }
+
+    /// The sibling stop in `--localize` (mununu#1257): a violated row with a finite path whose
+    /// formula does not parse back had no localisation entry at all. It now has one that says
+    /// whose defect it is, and the next row is still worked on.
+    #[test]
+    fn a_localisation_whose_row_formula_does_not_parse_back_says_so() {
+        let mut report = AutoVerifyReport::default();
+        report.properties.push(violated_weak_until_row("first"));
+        report.properties.push(violated_weak_until_row("second"));
+        attach_safety_witnesses(&mut report, TWO_BIT_PULSES, false);
+        assert!(
+            report.properties.iter().all(|p| p.counterexample.is_some()),
+            "both rows carry a path to localise"
+        );
+        report.properties[0].formula = "(nu G. (".to_string();
+        let no_index: crate::adapter::slang::extract::Declarations =
+            Err("this test has no source index".to_string());
+        attach_repair_candidates(&mut report, TWO_BIT_PULSES, &no_index, false);
+        let status = report
+            .repair("first")
+            .and_then(|r| r.status.as_ref())
+            .expect("the row the pass could not work on has a status");
+        assert_eq!(status.status, "unavailable");
+        assert!(
+            status
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains(crate::adapter::owner::REPORT_URL)),
+            "{status:?}"
+        );
+        assert!(
+            report.repair("second").is_some_and(|r| r.status.is_some()),
+            "the row after it is still localised"
+        );
+    }
+
     /// The second site of mununu#821: `build_notes` regenerates the model-level notes, and before
     /// this the assignment `report.notes = build_notes(..)` discarded every note a verdict pass had
     /// pushed — the `witness-unavailable` of a VIOLATED row with no path (mununu#803) among them.
@@ -15604,34 +17782,6 @@ module uart_tx(); endmodule"#;
         let note = annotation_note(&scan).expect("note present");
         assert_eq!(note.kind, "annotation-properties");
         assert!(matches!(note.level, NoteLevel::ScopeCaveat));
-    }
-
-    /// `@mununu_assume` bodies are recorded for provenance (not verified as a
-    /// guarantee); a source with no `@mununu` property annotations yields no note.
-    #[test]
-    fn a6_exact_symbolic_with_free_reset_is_rejected() {
-        // A.6 (2026-07-05) — `--engine exact-symbolic` + `--no-gate-reset` is an
-        // unsound combination and MUST be rejected before any elaboration. The
-        // reject fires right after the sources check, so it needs no slang (this
-        // is a non-ignored unit test): the exact engine models the post-reset
-        // state space and would emit a definite-looking but spurious VIOLATED on a
-        // freed reset.
-        let err = verify_auto(
-            &src("module m(); endmodule"),
-            &YosysOptions::default(),
-            &VerifyAutoOptions {
-                exact_symbolic: true,
-                gate_reset: false,
-                ..Default::default()
-            },
-        )
-        .expect_err("exact-symbolic + no-gate-reset must be rejected");
-        assert_eq!(err.kind, AdapterErrorKind::UnsupportedConstruct);
-        assert!(
-            err.message.contains("`--no-gate-reset`") && err.message.contains("exact-symbolic"),
-            "A.6 reject must name the unsound combination; got: {}",
-            err.message
-        );
     }
 
     #[test]
@@ -16009,6 +18159,44 @@ module uart_tx(); endmodule"#;
         assert!(config_inferred_counter_bounds(&translated, &[]).is_empty());
     }
 
+    /// mununu#1235 — a run that did not lift describes no model: no posture note, no sentence
+    /// about what a verdict transfers to, and one note that says the design was not lifted and
+    /// names a verb that lifts it. A lifted run has the posture note and not this one.
+    #[test]
+    fn x1235_a_run_that_did_not_lift_describes_no_model() {
+        let mut report = AutoVerifyReport::default();
+        report.diagnostics.not_lifted = Some(NOT_LIFTED_NO_PROPERTY.to_string());
+        let notes = build_notes(&report, "none", &[], &[], &[], &[], &NotePosture::NotLifted);
+        let kinds: Vec<&str> = notes.iter().map(|n| n.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["coverage-summary", "design-not-lifted"],
+            "{notes:?}"
+        );
+        let not_lifted = &notes[1];
+        assert_eq!(not_lifted.level, NoteLevel::ScopeCaveat);
+        assert!(
+            not_lifted.detail.contains("`sv lint`"),
+            "{}",
+            not_lifted.detail
+        );
+        for note in &notes {
+            assert!(
+                !note.detail.contains("transfers") && !note.detail.contains("abstraction-posture"),
+                "{}: {}",
+                note.kind,
+                note.detail
+            );
+        }
+
+        for posture in [NotePosture::Exact, NotePosture::Cube] {
+            let lifted = AutoVerifyReport::default();
+            let notes = build_notes(&lifted, "none", &[], &[], &[], &[], &posture);
+            assert!(notes.iter().any(|n| n.kind == "abstraction-posture"));
+            assert!(notes.iter().all(|n| n.kind != "design-not-lifted"));
+        }
+    }
+
     /// mununu#1202 — under merged clocks `coverage-summary` and `abstraction-posture` point at
     /// the caveat; without a merge they do not. Before, both said "a definite verdict transfers
     /// to the RTL" beside a caveat saying it does not.
@@ -16076,7 +18264,7 @@ module uart_tx(); endmodule"#;
             }
             report
                 .notes
-                .push(exact_skip_rescue_note("no_deadlock", "HOLDS"));
+                .push(exact_skip_rescue_note("no_deadlock", "no atoms", "HOLDS"));
             let notes = build_notes(&report, "none", &[], &[], &[], &[], &NotePosture::Cube);
             let rescue = notes
                 .iter()
@@ -16133,7 +18321,7 @@ module uart_tx(); endmodule"#;
         let kept_claims = |report: &mut AutoVerifyReport| {
             report
                 .notes
-                .push(exact_skip_rescue_note("no_deadlock", "HOLDS"));
+                .push(exact_skip_rescue_note("no_deadlock", "no atoms", "HOLDS"));
             report
                 .notes
                 .push(note("violated-from-free-start", NoteLevel::ScopeCaveat));
@@ -16748,7 +18936,7 @@ module uart_tx(); endmodule"#;
         );
         assert!(model_x.contains("mununu_fault_en_0"), "{model_x}");
         // the vacuity post-pass: a HOLDS row on each model
-        let row = |model: &str| {
+        let row_within = |model: &str, slice: Option<u64>| {
             AutoVerifyReport {
                 routing_misses: Vec::new(),
                 assumptions: Default::default(),
@@ -16775,10 +18963,44 @@ module uart_tx(); endmodule"#;
                 lift_ms: None,
             }
             .pipe(|mut r| {
-                check_antecedent_vacuity(&mut r, model, false, &applied0.sec_cm_rows);
+                match slice {
+                    None => check_antecedent_vacuity(&mut r, model, false, &applied0.sec_cm_rows),
+                    Some(ms) => check_antecedent_vacuity_within(
+                        &mut r,
+                        model,
+                        false,
+                        &applied0.sec_cm_rows,
+                        Some(ms),
+                    ),
+                }
                 r
             })
         };
+        let row = |model: &str| row_within(model, None);
+        // mununu#1264 — the question stopped at its slice: the row's HOLDS stands, nothing is
+        // called vacuous, and the one note says the question stopped and closes with the
+        // setting of the limit (it said "within the rescue slice" and named no variable).
+        let stopped = row_within(&model1, Some(0));
+        assert!(matches!(
+            stopped.properties[0].outcome,
+            VerifyOutcome::Holds
+        ));
+        assert_eq!(stopped.properties[0].vacuity, None);
+        let about: Vec<_> = stopped
+            .notes
+            .iter()
+            .filter(|n| n.kind.starts_with("antecedent-"))
+            .collect();
+        assert_eq!(about.len(), 1, "{:?}", stopped.notes);
+        assert_eq!(about[0].kind, "antecedent-check-inconclusive");
+        assert!(
+            about[0].detail.contains(&format!(
+                "stopped at its time limit: {}",
+                crate::adapter::run_budget::SetBy::RescueSliceEnv.remedy()
+            )),
+            "{}",
+            about[0].detail
+        );
         let before = row(&model0);
         assert_eq!(
             before.properties[0].vacuity.as_ref().map(|v| v.kind),
@@ -16817,6 +19039,7 @@ module uart_tx(); endmodule"#;
             diagnostics: ModelDiagnostics {
                 blackboxed_modules: vec!["vendor_ram".into()],
                 auto_provided_stubs: vec!["prim_flop".into()],
+                replaced_sources: vec!["prim_assert.sv".into()],
                 lift_retry: Some("the backend refused the first script".into()),
                 x_constants: Some(crate::adapter::lift_decisions::XConstants {
                     count: 1,
@@ -16829,6 +19052,17 @@ module uart_tx(); endmodule"#;
                     removed_bits: 12,
                     kept: 1,
                     ..Default::default()
+                }),
+                memory_range: Some(crate::adapter::btor2::memory_range::MemoryRangeGuards {
+                    memories: 1,
+                    guarded: 1,
+                    guarded_names: vec!["mem".into()],
+                    exact: 0,
+                    reads: 2,
+                    writes: 1,
+                    free_bits: 16,
+                    unmatched: Vec::new(),
+                    unread: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -16850,10 +19084,12 @@ module uart_tx(); endmodule"#;
                 .map(|n| n.items.clone())
                 .collect()
         };
-        let want: [Vec<String>; 7] = [
+        let want: [Vec<String>; 9] = [
             Vec::new(),
             vec!["u_dec.o".to_string()],
             Vec::new(),
+            vec!["mem".to_string()],
+            vec!["prim_assert.sv".to_string()],
             vec!["WIDTH=8".to_string()],
             vec!["busy".to_string()],
             vec!["prim_flop".to_string()],
@@ -18231,10 +20467,27 @@ module uart_tx(); endmodule"#;
             y.additional_sources,
             ov(&[("prim_assert.sv", "SHIM"), ("pkg.sv", "PKG")])
         );
+        // mununu#1214 — the options the lift runs with name what was replaced: every verb's
+        // notes are built from them (`LiftDecisions::of_lift`), and `sv verify-auto` carries
+        // them to its diagnostics (`lift_sv`).
+        assert_eq!(y.replaced_sources, vec!["prim_assert.sv".to_string()]);
+        let lines = crate::adapter::lift_decisions::cdc_lint_lift_lines(
+            &crate::adapter::lift_decisions::LiftDecisions {
+                replaced_sources: &y.replaced_sources,
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(lines.as_slice(), [line] if line.contains("prim_assert.sv")),
+            "{lines:?}"
+        );
+        let (_, untouched) = apply_lift_overrides("top.sv", "TOP", &yopts, &[]).unwrap();
+        assert!(untouched.replaced_sources.is_empty());
         // The primary itself.
-        let (primary, _) =
+        let (primary, y) =
             apply_lift_overrides("top.sv", "TOP", &yopts, &ov(&[("top.sv", "TOP2")])).unwrap();
         assert_eq!(primary, "TOP2");
+        assert_eq!(y.replaced_sources, vec!["top.sv".to_string()]);
         // A typo must not silently lift the real file; neither may a duplicate.
         let e = apply_lift_overrides("top.sv", "TOP", &yopts, &ov(&[("prim_asert.sv", "X")]))
             .unwrap_err();
@@ -18282,8 +20535,12 @@ module uart_tx(); endmodule"#;
             frontend: crate::adapter::yosys::SvFrontend::Slang,
             ..Default::default()
         };
+        // mununu#1339 — both branches of the register are constants, so the design does not
+        // show which one is the reset value: the reset is declared, as a formal setup does.
+        // (It used to be taken from the `disable iff`.)
         let opts = VerifyAutoOptions {
             portfolio: Some(PortfolioMode::Sequential),
+            resets: vec![("rst_n".to_string(), 1)],
             ..Default::default()
         };
         let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
@@ -18346,6 +20603,7 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             portfolio: Some(PortfolioMode::Sequential),
             ..Default::default()
         };
@@ -18716,6 +20974,7 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             portfolio: Some(PortfolioMode::Sequential),
             ..Default::default()
         };
@@ -18792,6 +21051,855 @@ module uart_tx(); endmodule"#;
             outcome("a_start_twin"),
             VerifyOutcome::Violated { .. }
         ));
+    }
+
+    /// mununu#1281 — the issue's design on the real lift. A checker bound into a toggling flop
+    /// with an active-low reset, its disable written once as `default disable iff` and once
+    /// inline. The two forms are one property and give one verdict, for the wrong-polarity
+    /// condition of the issue (`rst_ni`: true at every cycle of a run out of reset, so `!q_o`
+    /// HOLDS with nothing examined, the cover of `q_o` is unreachable, and the report says the
+    /// properties are never enabled) and for the right one (`!rst_ni`: the flop toggles, `!q_o`
+    /// is VIOLATED and the cover reached). The reset is the declared one (`rst_ni`, active low)
+    /// in all four runs, never taken from the disable (mununu#1339). On the parent of
+    /// mununu#1281 the default form of the wrong-polarity checker gave VIOLATED and a reached
+    /// cover: the default was never read.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1281_the_default_and_the_inline_disable_give_one_verdict() {
+        const DUT: &str = "module t (input logic clk_i, input logic rst_ni, input logic en_i,\n\
+                           output logic q_o);\n\
+                             always_ff @(posedge clk_i or negedge rst_ni)\n\
+                               if (!rst_ni) q_o <= 1'b0; else if (en_i) q_o <= !q_o;\n\
+                           endmodule\n";
+        let checker = |condition: &str, default_form: bool| {
+            let ports = "module t_chk (input logic clk_i, input logic rst_ni, input logic en_i,\n\
+                         input logic q_o);\n";
+            let body = if default_form {
+                format!(
+                    "  default clocking @(posedge clk_i); endclocking\n\
+                     \x20 default disable iff ({condition});\n\
+                     \x20 a_low:  assert property (!q_o);\n\
+                     \x20 c_high: cover property (q_o);\n"
+                )
+            } else {
+                format!(
+                    "  a_low:  assert property (@(posedge clk_i) disable iff ({condition}) !q_o);\n\
+                     \x20 c_high: cover property (@(posedge clk_i) disable iff ({condition}) q_o);\n"
+                )
+            };
+            format!("{ports}{body}endmodule\nbind t t_chk i_chk (.*);\n")
+        };
+        let run = |condition: &str, default_form: bool| {
+            let sources = vec![
+                ("t.sv".to_string(), DUT.to_string()),
+                ("chk.sv".to_string(), checker(condition, default_form)),
+            ];
+            let yopts = YosysOptions {
+                top: Some("t".to_string()),
+                ..Default::default()
+            };
+            let opts = VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
+                ..Default::default()
+            };
+            let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
+            for p in &report.properties {
+                eprintln!(
+                    "  `{condition}` default={default_form} {:?}: {:?}",
+                    p.label, p.outcome
+                );
+            }
+            report
+        };
+        let holds = |report: &AutoVerifyReport, label: &str| {
+            let p = report
+                .properties
+                .iter()
+                .find(|p| p.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("no `{label}`"));
+            match &p.outcome {
+                VerifyOutcome::Holds => true,
+                VerifyOutcome::Violated { .. } => false,
+                other => panic!("`{label}` is not decided: {other:?}"),
+            }
+        };
+        // (condition, a_low HOLDS, c_high reached, the disable is true for the whole run)
+        let pinned = "rst_ni=1";
+        for (condition, a_low, c_high, held) in [
+            ("rst_ni", true, false, true),
+            ("!rst_ni", false, true, false),
+        ] {
+            for default_form in [true, false] {
+                let report = run(condition, default_form);
+                let at = format!("`disable iff ({condition})`, default form = {default_form}");
+                assert_eq!(
+                    report.diagnostics.gated_resets,
+                    vec![pinned.to_string()],
+                    "{at}"
+                );
+                assert_eq!(holds(&report, "a_low"), a_low, "a_low, {at}");
+                assert_eq!(holds(&report, "c_high"), c_high, "c_high, {at}");
+                let caveat = report
+                    .notes
+                    .iter()
+                    .find(|n| n.kind == DISABLE_IFF_NEVER_ENABLED);
+                assert_eq!(caveat.is_some(), held, "{at}: {:?}", report.notes);
+                if let Some(caveat) = caveat {
+                    assert_eq!(caveat.items, vec![condition.to_string()], "{at}");
+                }
+                // The notes that say a verdict transfers to the RTL defer to the caveat.
+                let summary = report
+                    .notes
+                    .iter()
+                    .find(|n| n.kind == "coverage-summary")
+                    .expect("the coverage summary");
+                assert_eq!(
+                    summary.detail.contains(DISABLE_IFF_NEVER_ENABLED),
+                    held,
+                    "{at}: {}",
+                    summary.detail
+                );
+            }
+        }
+    }
+
+    /// mununu#1339 — a `disable iff` over a signal that is no reset of the design is a guard at
+    /// every cycle, not a pin. `seen_q` is set by a flush and never cleared; `!seen_q` is false
+    /// exactly after a flush, at a cycle at which `flush_i` is 0 again. With the single-signal
+    /// disable the row was HOLDS: `flush_i` was pinned to 0 for the whole run, so no flush ever
+    /// happened. It is VIOLATED, as with the disable written into the property, and nothing
+    /// is pinned.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1339_a_disable_over_a_signal_that_is_no_reset_is_a_guard_and_not_a_pin() {
+        let design = |property: &str| {
+            format!(
+                "module flush_seen (input logic clk_i, input logic flush_i, output logic seen_o);\n\
+                 \x20 logic seen_q = 1'b0;\n\
+                 \x20 always_ff @(posedge clk_i) if (flush_i) seen_q <= 1'b1;\n\
+                 \x20 assign seen_o = seen_q;\n\
+                 \x20 a_never_seen: assert property (@(posedge clk_i) {property});\n\
+                 endmodule\n"
+            )
+        };
+        let yopts = YosysOptions {
+            top: Some("flush_seen".to_string()),
+            ..Default::default()
+        };
+        for property in ["disable iff (flush_i) !seen_q", "flush_i || !seen_q"] {
+            let sources = vec![("flush_seen.sv".to_string(), design(property))];
+            let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
+                .expect("verify_auto runs");
+            let at = format!("`{property}`");
+            let row = report
+                .properties
+                .iter()
+                .find(|p| p.label.as_deref() == Some("a_never_seen"))
+                .unwrap_or_else(|| panic!("no row: {at}"));
+            assert!(
+                matches!(row.outcome, VerifyOutcome::Violated { .. }),
+                "{at}: {:?}\n  {}",
+                row.outcome,
+                row.formula
+            );
+            assert!(
+                report.diagnostics.gated_resets.is_empty(),
+                "{at}: nothing is a reset here: {:?}",
+                report.diagnostics.gated_resets
+            );
+        }
+        // The same disable with its signal held by `--pin flush_i=1`: the guard is true at every
+        // cycle, the assert HOLDS with nothing examined, and the report says so — a pin reaches
+        // the never-enabled check as a declared reset does.
+        let sources = vec![(
+            "flush_seen.sv".to_string(),
+            design("disable iff (flush_i) !seen_q"),
+        )];
+        let pinned = VerifyAutoOptions {
+            config_values: std::collections::HashMap::from([("flush_i".to_string(), 1u64)]),
+            ..Default::default()
+        };
+        let report = verify_auto(&sources, &yopts, &pinned).expect("verify_auto runs");
+        let note = report
+            .notes
+            .iter()
+            .find(|n| n.kind == DISABLE_IFF_NEVER_ENABLED)
+            .unwrap_or_else(|| panic!("a pinned disable is never enabled and nothing says so"));
+        assert_eq!(note.items, vec!["flush_i".to_string()], "{note:?}");
+    }
+
+    /// mununu#1339 — a reset the run does not declare is an input like any other, on every
+    /// engine. `q` counts up to 3 and stays; only the asynchronous reset takes it back to 0.
+    /// With nothing declared the reset is free: `a_stays` is VIOLATED (through the reset),
+    /// `a_step` HOLDS on every run, and the full-state engine reaches the cover, which needs
+    /// the reset fired from the saturated state — the engine reads the reset as a transition
+    /// (the free start of `q` is mununu#1283's, pinned by
+    /// `x1283_a_violated_from_a_free_start_value_stays_violated_and_names_the_registers`: the
+    /// rows here are the same from `q == 0`); it used to be refused with a free reset.
+    /// No engine gives the opposite definite verdict. Declared, the reset is held inactive and
+    /// `a_stays` HOLDS.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1339_an_undeclared_reset_is_a_free_input_on_every_engine() {
+        const DESIGN: &str = "module sat (input logic clk_i, input logic rst_ni,
+                              output logic [1:0] q);
+                                always_ff @(posedge clk_i or negedge rst_ni)
+                                  if (!rst_ni) q <= 2'd0;
+                                  else if (q != 2'd3) q <= q + 2'd1;
+                                c_back: cover property (@(posedge clk_i) q == 2'd3 ##1 q == 2'd0);
+                                a_stays: assert property (@(posedge clk_i) q == 2'd3 |=> q == 2'd3);
+                                a_step: assert property (@(posedge clk_i)
+                                  q == 2'd1 |=> (q == 2'd2 || q == 2'd0));
+                              endmodule
+";
+        let sources = vec![("sat.sv".to_string(), DESIGN.to_string())];
+        let yopts = YosysOptions {
+            top: Some("sat".to_string()),
+            ..Default::default()
+        };
+        let run = |exact_symbolic: bool, symbolic_engine: bool, resets: &[(&str, u64)]| {
+            let opts = VerifyAutoOptions {
+                exact_symbolic,
+                symbolic_engine,
+                resets: resets.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+                ..Default::default()
+            };
+            let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
+            let outcome = |label: &str| {
+                report
+                    .properties
+                    .iter()
+                    .find(|p| p.label.as_deref() == Some(label))
+                    .unwrap_or_else(|| panic!("no `{label}`"))
+                    .outcome
+                    .clone()
+            };
+            let rows = (outcome("c_back"), outcome("a_stays"), outcome("a_step"));
+            eprintln!("  exact={exact_symbolic} symbolic={symbolic_engine} {resets:?}: {rows:?}");
+            (report, rows)
+        };
+        // (exact-symbolic, symbolic): the full-state engine, the symbolic cube, the explicit cube.
+        for (exact, symbolic) in [(true, false), (false, true), (false, false)] {
+            let at = format!("exact = {exact}, symbolic = {symbolic}");
+            let (report, (c_back, a_stays, a_step)) = run(exact, symbolic, &[]);
+            assert!(report.diagnostics.gated_resets.is_empty(), "{at}");
+            assert!(
+                matches!(a_stays, VerifyOutcome::Violated { .. }),
+                "{at}: the free reset breaks it: {a_stays:?}"
+            );
+            assert!(matches!(a_step, VerifyOutcome::Holds), "{at}: {a_step:?}");
+            assert!(
+                !matches!(c_back, VerifyOutcome::Violated { .. }),
+                "{at}: the cover is reachable through the reset: {c_back:?}"
+            );
+            if exact {
+                assert!(matches!(c_back, VerifyOutcome::Holds), "{at}: {c_back:?}");
+            }
+        }
+        let (report, (_, a_stays, a_step)) = run(true, false, &[("rst_ni", 1)]);
+        assert_eq!(
+            report.diagnostics.gated_resets,
+            vec!["rst_ni=1".to_string()]
+        );
+        assert!(matches!(a_stays, VerifyOutcome::Holds), "{a_stays:?}");
+        assert!(matches!(a_step, VerifyOutcome::Holds), "{a_step:?}");
+    }
+
+    /// mununu#1346 — two asynchronous resets, one declared. `b` is cleared by `clr_n`, which the
+    /// run does not declare, so `clr_n` is a free input and `b` is 0 in every cycle it is low.
+    /// `a_three` (`… && !clr_n |-> b == 3`) is false of the design and `a_zero` (the same
+    /// antecedent, `b == 0`) is true of it. On the parent `b` was read as the bare register
+    /// because another reset was declared: the explicit engine returned HOLDS for `a_three` and
+    /// VIOLATED for `a_zero`, and the exact engine's VIOLATED for `a_three` was withheld as an
+    /// engine contradiction by its own path search. Every engine now agrees; with both resets
+    /// declared the antecedent is unreachable and both rows hold.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1346_a_register_behind_an_undeclared_reset_is_read_through_its_mux() {
+        const DESIGN: &str = "module two_resets (input logic clk, input logic rst_n,
+                              input logic clr_n, output logic armed, output logic [3:0] b);
+                                always_ff @(posedge clk or negedge rst_n)
+                                  if (!rst_n) armed <= 1'b0;
+                                  else        armed <= 1'b1;
+                                always_ff @(posedge clk or negedge clr_n)
+                                  if (!clr_n) b <= 4'd0;
+                                  else        b <= 4'd3;
+                                a_three: assert property (@(posedge clk)
+                                  (armed && $past(clr_n) && !clr_n) |-> b == 4'd3);
+                                a_zero: assert property (@(posedge clk)
+                                  (armed && $past(clr_n) && !clr_n) |-> b == 4'd0);
+                              endmodule
+";
+        let sources = vec![("two_resets.sv".to_string(), DESIGN.to_string())];
+        let yopts = YosysOptions {
+            top: Some("two_resets".to_string()),
+            ..Default::default()
+        };
+        let run = |exact_symbolic: bool, symbolic_engine: bool, resets: &[(&str, u64)]| {
+            let opts = VerifyAutoOptions {
+                exact_symbolic,
+                symbolic_engine,
+                resets: resets.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+                ..Default::default()
+            };
+            let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
+            let row = |label: &str| {
+                report
+                    .properties
+                    .iter()
+                    .find(|p| p.label.as_deref() == Some(label))
+                    .unwrap_or_else(|| panic!("no `{label}`"))
+                    .clone()
+            };
+            let rows = (row("a_three"), row("a_zero"));
+            eprintln!(
+                "  exact={exact_symbolic} symbolic={symbolic_engine} {resets:?}: {:?} / {:?}",
+                rows.0.outcome, rows.1.outcome
+            );
+            rows
+        };
+        // (exact-symbolic, symbolic): the full-state engine, the symbolic cube, the explicit cube.
+        for (exact, symbolic) in [(true, false), (false, true), (false, false)] {
+            // One reset declared, and none: `clr_n` is free in both.
+            for resets in [&[("rst_n", 1)][..], &[][..]] {
+                let at = format!("exact = {exact}, symbolic = {symbolic}, resets = {resets:?}");
+                let (a_three, a_zero) = run(exact, symbolic, resets);
+                assert!(
+                    !matches!(a_three.outcome, VerifyOutcome::Holds),
+                    "{at}: `b` is 0 while clr_n is low: {:?}",
+                    a_three.outcome
+                );
+                assert!(
+                    !matches!(a_zero.outcome, VerifyOutcome::Violated { .. }),
+                    "{at}: {:?}",
+                    a_zero.outcome
+                );
+                for row in [&a_three, &a_zero] {
+                    assert!(
+                        !matches!(
+                            row.bottom_reason,
+                            Some(BottomReason::EngineContradiction { .. })
+                        ),
+                        "{at}: {:?}",
+                        row.bottom_reason
+                    );
+                }
+                if exact {
+                    assert!(
+                        matches!(a_three.outcome, VerifyOutcome::Violated { .. }),
+                        "{at}: {:?} ({:?})",
+                        a_three.outcome,
+                        a_three.bottom_reason
+                    );
+                    assert!(
+                        matches!(a_zero.outcome, VerifyOutcome::Holds),
+                        "{at}: {:?}",
+                        a_zero.outcome
+                    );
+                }
+            }
+            let (a_three, a_zero) = run(exact, symbolic, &[("rst_n", 1), ("clr_n", 1)]);
+            for row in [&a_three, &a_zero] {
+                assert!(
+                    !matches!(row.outcome, VerifyOutcome::Violated { .. }),
+                    "exact = {exact}, symbolic = {symbolic}, both declared: {:?}",
+                    row.outcome
+                );
+            }
+        }
+    }
+
+    /// mununu#1256 — a design with storage cells on both edges of one clock is verified on a
+    /// model with one step per clock period, on every engine. Three designs: the issue's
+    /// (`r` follows `q` half a period later: `r == q` before every rising edge HOLDS; refused
+    /// before, VIOLATED in lockstep); a falling-edge cell that reads an input (`r <= q ^ e`:
+    /// `r == q` is VIOLATED through the input's value when the clock falls, `$past(d) == q`
+    /// HOLDS, and the property clocked on the falling edge is withheld with the reason); the
+    /// falling edge written as `posedge` of an inverted copy, over a 2-bit counter (`c != 3` is
+    /// VIOLATED, three periods deep). The VIOLATED of the second design was replayed under
+    /// Verilator on 2026-12-23 (`--emit-testbench --replay`: match, 0 of 4 checks disagree,
+    /// `Assertion failed in TOP.fall_in.a_bad`); here the verdicts are the model's.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1256_a_design_on_both_edges_of_one_clock_is_verified() {
+        const FOLLOW: &str = "module both_edges2(input clk, input d, output reg q, output reg r);
+  initial q = 1'b0;
+  initial r = 1'b0;
+  always @(posedge clk) q <= d;
+  always @(negedge clk) r <= q;
+  a_follow: assert property (@(posedge clk) r == q);
+endmodule
+";
+        const FALL_IN: &str =
+            "module fall_in(input clk, input d, input e, output reg q, output reg r);
+  initial q = 1'b0;
+  initial r = 1'b0;
+  always @(posedge clk) q <= d;
+  always @(negedge clk) r <= q ^ e;
+  a_bad: assert property (@(posedge clk) r == q);
+  a_ok: assert property (@(posedge clk) $past(d) == q);
+  a_neg: assert property (@(negedge clk) r == q);
+endmodule
+";
+        const INV_COPY: &str =
+            "module inv_copy(input clk, input d, output reg q, output reg [1:0] c);
+  wire clk_n = ~clk;
+  initial q = 1'b0;
+  initial c = 2'd0;
+  always @(posedge clk) q <= d;
+  always @(posedge clk_n) c <= c + {1'b0, q};
+  a_bound: assert property (@(posedge clk) c != 2'd3);
+endmodule
+";
+        // (design, top, [(label, holds)], labels withheld, `$fall` copies in the note)
+        type Case = (
+            &'static str,
+            &'static str,
+            &'static [(&'static str, bool)],
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: [Case; 3] = [
+            (FOLLOW, "both_edges2", &[("a_follow", true)], &[], &[]),
+            (
+                FALL_IN,
+                "fall_in",
+                &[("a_bad", false), ("a_ok", true)],
+                &["a_neg"],
+                &["e$fall"],
+            ),
+            (INV_COPY, "inv_copy", &[("a_bound", false)], &[], &[]),
+        ];
+        for (design, top, rows, withheld, copies) in cases {
+            let sources = vec![(format!("{top}.sv"), design.to_string())];
+            let yopts = YosysOptions {
+                top: Some(top.to_string()),
+                ..Default::default()
+            };
+            // (exact-symbolic, symbolic): the full-state engine, the symbolic cube, the explicit cube.
+            for (exact, symbolic) in [(true, false), (false, true), (false, false)] {
+                let at = format!("{top}, exact = {exact}, symbolic = {symbolic}");
+                let opts = VerifyAutoOptions {
+                    exact_symbolic: exact,
+                    symbolic_engine: symbolic,
+                    ..Default::default()
+                };
+                let report =
+                    verify_auto(&sources, &yopts, &opts).unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert!(
+                    report.one_step_per_clock_period(),
+                    "{at}: {:?}",
+                    report.notes
+                );
+                let note = report
+                    .notes
+                    .iter()
+                    .find(|n| n.kind == "clock-both-edges")
+                    .expect("the note");
+                assert_eq!(note.items[0], "clk", "{at}");
+                assert_eq!(&note.items[3..], copies, "{at}: {:?}", note.items);
+                assert!(
+                    !report
+                        .notes
+                        .iter()
+                        .any(|n| n.kind == "clock-domains-merged"),
+                    "{at}: nothing was merged"
+                );
+                for (label, holds) in rows {
+                    let row = report
+                        .properties
+                        .iter()
+                        .find(|p| p.label.as_deref() == Some(label))
+                        .unwrap_or_else(|| panic!("{at}: no `{label}`"));
+                    eprintln!("  {at}: {label}: {:?}", row.outcome);
+                    // No engine gives the opposite verdict; the exact one gives this one.
+                    let opposite = if *holds {
+                        matches!(row.outcome, VerifyOutcome::Violated { .. })
+                    } else {
+                        matches!(row.outcome, VerifyOutcome::Holds)
+                    };
+                    assert!(!opposite, "{at}: {label}: {:?}", row.outcome);
+                    if exact {
+                        let definite = if *holds {
+                            matches!(row.outcome, VerifyOutcome::Holds)
+                        } else {
+                            matches!(row.outcome, VerifyOutcome::Violated { .. })
+                        };
+                        assert!(
+                            definite,
+                            "{at}: {label}: {:?} ({:?})",
+                            row.outcome, row.bottom_reason
+                        );
+                    }
+                }
+                assert_eq!(
+                    report.unsupported.len(),
+                    withheld.len(),
+                    "{at}: {:?}",
+                    report.unsupported
+                );
+                for (_, reason) in &report.unsupported {
+                    assert!(
+                        reason.contains("`@(negedge clk)`") && reason.contains("was not checked"),
+                        "{at}: {reason}"
+                    );
+                }
+                assert_eq!(report.properties.len(), rows.len(), "{at}");
+            }
+        }
+        // Under the opt-in the lockstep model is kept, with its caveat: the issue's property is
+        // VIOLATED there, which is not a run of the design.
+        let sources = vec![("both_edges2.sv".to_string(), FOLLOW.to_string())];
+        let merged = verify_auto(
+            &sources,
+            &YosysOptions {
+                top: Some("both_edges2".to_string()),
+                merge_clock_domains: true,
+                ..Default::default()
+            },
+            &VerifyAutoOptions {
+                exact_symbolic: true,
+                ..Default::default()
+            },
+        )
+        .expect("the opt-in lifts");
+        assert!(!merged.one_step_per_clock_period());
+        assert!(
+            merged
+                .notes
+                .iter()
+                .any(|n| n.kind == "clock-domains-merged")
+        );
+    }
+
+    /// mununu#1378 — on a design with storage on ONE edge of its clock, a property clocked on
+    /// the other edge is refused with the event and the reason, and a property on the design's
+    /// edge is checked. Three designs: storage on the rising edge; storage on the falling
+    /// edge; the falling edge written as the rising edge of an inverted copy (a property
+    /// clocked on the copy's rising edge is on the design's edge). The verdicts are the
+    /// model's; none was replayed in a simulator.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1378_a_property_on_the_other_edge_of_a_single_edge_design_is_refused() {
+        const RISING: &str = "module on_rise(input clk, input d, output reg q);
+  initial q = 1'b0;
+  always @(posedge clk) q <= d;
+  a_pos: assert property (@(posedge clk) $past(d) == q);
+  a_neg: assert property (@(negedge clk) $past(d) == q);
+  a_any: assert property (@(edge clk) q == q);
+endmodule
+";
+        const FALLING: &str = "module on_fall(input clk, input d, output reg q);
+  initial q = 1'b0;
+  always @(negedge clk) q <= d;
+  a_neg: assert property (@(negedge clk) $past(d) == q);
+  a_pos: assert property (@(posedge clk) $past(d) == q);
+endmodule
+";
+        const INVERTED: &str = "module on_inv(input clk, input d, output reg q);
+  wire clk_n = ~clk;
+  initial q = 1'b0;
+  always @(posedge clk_n) q <= d;
+  a_copy: assert property (@(posedge clk_n) $past(d) == q);
+  a_neg: assert property (@(negedge clk) $past(d) == q);
+  a_pos: assert property (@(posedge clk) $past(d) == q);
+endmodule
+";
+        // (design, top, labels checked (each HOLDS), events refused)
+        type Case = (
+            &'static str,
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: [Case; 3] = [
+            (
+                RISING,
+                "on_rise",
+                &["a_pos"],
+                &["`@(negedge clk)`", "`@(edge clk)`"],
+            ),
+            (FALLING, "on_fall", &["a_neg"], &["`@(posedge clk)`"]),
+            (
+                INVERTED,
+                "on_inv",
+                &["a_copy", "a_neg"],
+                &["`@(posedge clk)`"],
+            ),
+        ];
+        for (design, top, checked, refused) in cases {
+            let sources = vec![(format!("{top}.sv"), design.to_string())];
+            let yopts = YosysOptions {
+                top: Some(top.to_string()),
+                ..Default::default()
+            };
+            let opts = VerifyAutoOptions {
+                exact_symbolic: true,
+                ..Default::default()
+            };
+            let report =
+                verify_auto(&sources, &yopts, &opts).unwrap_or_else(|e| panic!("{top}: {e}"));
+            eprintln!(
+                "  {top}: rows {:?}; unchecked {:?}",
+                report
+                    .properties
+                    .iter()
+                    .map(|p| (p.label.clone(), p.outcome.label()))
+                    .collect::<Vec<_>>(),
+                report.unsupported
+            );
+            assert_eq!(report.properties.len(), checked.len(), "{top}");
+            for label in checked {
+                let row = report
+                    .properties
+                    .iter()
+                    .find(|p| p.label.as_deref() == Some(label))
+                    .unwrap_or_else(|| panic!("{top}: no `{label}`"));
+                assert!(
+                    matches!(row.outcome, VerifyOutcome::Holds),
+                    "{top}: {label}: {:?} ({:?})",
+                    row.outcome,
+                    row.bottom_reason
+                );
+            }
+            assert_eq!(
+                report.unsupported.len(),
+                refused.len(),
+                "{top}: {:?}",
+                report.unsupported
+            );
+            for event in refused {
+                assert!(
+                    report
+                        .unsupported
+                        .iter()
+                        .any(|(_, reason)| reason.contains(event)
+                            && reason.contains("was not checked")
+                            && reason.contains("edge of `clk`")),
+                    "{top}: {event}: {:?}",
+                    report.unsupported
+                );
+            }
+        }
+    }
+
+    /// mununu#1387 — the signal of a property's clocking event is resolved to a net of the
+    /// lifted design. A property clocked on a data signal is refused (it was checked at the
+    /// clock's edges). A checker's property clocked on its own port is checked when the port is
+    /// tied to the edge the storage is on, under whatever name, and refused on the other edge
+    /// (on a design with an inverted copy of the clock the two were swapped). The verdicts are
+    /// the model's; none was replayed in a simulator.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1387_the_signal_of_a_clocking_event_is_resolved_to_a_net_of_the_design() {
+        const STROBE: &str = "module on_strobe(input clk, input strobe, input d, output reg q);
+  initial q = 1'b0;
+  always @(posedge clk) q <= d;
+  a_clk: assert property (@(posedge clk) $past(d) == q);
+  a_strobe: assert property (@(posedge strobe) $past(d) == q);
+endmodule
+";
+        // The checker's port `ck` is the design's clock under another name.
+        const PORT: &str = "module chk_port(input ck, input d, input q);
+  a_port: assert property (@(posedge ck) $past(d) == q);
+  a_port_neg: assert property (@(negedge ck) $past(d) == q);
+endmodule
+module on_port(input clk, input d, output reg q);
+  initial q = 1'b0;
+  always @(posedge clk) q <= d;
+  chk_port u_chk(.ck(clk), .d(d), .q(q));
+endmodule
+";
+        // Storage on the falling edge, written as `posedge clk_n`; the checker's port is tied
+        // to the inverted copy, so ITS rising edge is the design's edge.
+        const INVERTED_PORT: &str = "module chk_inv(input ck, input d, input q);
+  a_port: assert property (@(posedge ck) $past(d) == q);
+  a_port_neg: assert property (@(negedge ck) $past(d) == q);
+endmodule
+module on_inv_port(input clk, input d, output reg q);
+  wire clk_n = ~clk;
+  initial q = 1'b0;
+  always @(posedge clk_n) q <= d;
+  chk_inv u_chk(.ck(clk_n), .d(d), .q(q));
+endmodule
+";
+        // (design, top, labels checked (each HOLDS), (event refused, its reason))
+        type Case = (
+            &'static str,
+            &'static str,
+            &'static [&'static str],
+            &'static [(&'static str, &'static str)],
+        );
+        let cases: [Case; 3] = [
+            (
+                STROBE,
+                "on_strobe",
+                &["a_clk"],
+                &[(
+                    "`@(posedge strobe)`",
+                    "`strobe` is not a clock of the design's storage",
+                )],
+            ),
+            (
+                PORT,
+                "on_port",
+                &["a_port"],
+                // The event is reported on the net the port is connected to.
+                &[("`@(negedge clk)`", "the rising edge of `clk`")],
+            ),
+            (
+                INVERTED_PORT,
+                "on_inv_port",
+                &["a_port"],
+                &[("`@(negedge clk_n)`", "the falling edge of `clk`")],
+            ),
+        ];
+        for (design, top, checked, refused) in cases {
+            let sources = vec![(format!("{top}.sv"), design.to_string())];
+            let yopts = YosysOptions {
+                top: Some(top.to_string()),
+                ..Default::default()
+            };
+            let opts = VerifyAutoOptions {
+                exact_symbolic: true,
+                ..Default::default()
+            };
+            let report =
+                verify_auto(&sources, &yopts, &opts).unwrap_or_else(|e| panic!("{top}: {e}"));
+            eprintln!(
+                "  {top}: rows {:?}; unchecked {:?}",
+                report
+                    .properties
+                    .iter()
+                    .map(|p| (p.label.clone(), p.outcome.label()))
+                    .collect::<Vec<_>>(),
+                report.unsupported
+            );
+            assert_eq!(report.properties.len(), checked.len(), "{top}");
+            for label in checked {
+                let row = report
+                    .properties
+                    .iter()
+                    .find(|p| p.label.as_deref() == Some(label))
+                    .unwrap_or_else(|| panic!("{top}: no `{label}`"));
+                assert!(
+                    matches!(row.outcome, VerifyOutcome::Holds),
+                    "{top}: {label}: {:?} ({:?})",
+                    row.outcome,
+                    row.bottom_reason
+                );
+            }
+            assert_eq!(
+                report.unsupported.len(),
+                refused.len(),
+                "{top}: {:?}",
+                report.unsupported
+            );
+            for (event, why) in refused {
+                assert!(
+                    report
+                        .unsupported
+                        .iter()
+                        .any(|(_, reason)| reason.contains(event)
+                            && reason.contains("was not checked")
+                            && reason.contains(why)),
+                    "{top}: {event}: {:?}",
+                    report.unsupported
+                );
+            }
+        }
+    }
+
+    /// mununu#1339 — the reset is what the user declares. A design with two reset-like inputs:
+    /// `q` is cleared by `rst_ni` (asynchronous) and by `sw_rst_i` (synchronous), and counts up
+    /// to 3 otherwise. `a_hold: q != 0 |=> q != 0` fails only through a software reset.
+    /// Declared `rst_ni` alone: `sw_rst_i` is free and the row is VIOLATED, as the property
+    /// says. Declared both: HOLDS. Nothing declared: nothing is held, whatever the inputs are
+    /// called, and the row is VIOLATED on the free inputs.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1339_the_declared_resets_and_no_others_are_held_inactive() {
+        const DESIGN: &str = "module two_rst (input logic clk_i, input logic rst_ni,\n\
+                              input logic sw_rst_i, output logic [1:0] q);\n\
+                              \x20 always_ff @(posedge clk_i or negedge rst_ni)\n\
+                              \x20   if (!rst_ni) q <= 2'd0;\n\
+                              \x20   else if (sw_rst_i) q <= 2'd0;\n\
+                              \x20   else if (q != 2'd3) q <= q + 2'd1;\n\
+                              \x20 a_hold: assert property (@(posedge clk_i) disable iff (!rst_ni)\n\
+                              \x20   q != 2'd0 |=> q != 2'd0);\n\
+                              endmodule\n";
+        let sources = vec![("two_rst.sv".to_string(), DESIGN.to_string())];
+        let yopts = YosysOptions {
+            top: Some("two_rst".to_string()),
+            ..Default::default()
+        };
+        let run = |resets: &[(&str, u64)]| {
+            let opts = VerifyAutoOptions {
+                resets: resets.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+                ..Default::default()
+            };
+            let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
+            let row = report
+                .properties
+                .iter()
+                .find(|p| p.label.as_deref() == Some("a_hold"))
+                .expect("the row")
+                .clone();
+            eprintln!(
+                "  resets {resets:?}: {:?}\n      {}",
+                row.outcome, row.formula
+            );
+            (report, row)
+        };
+
+        let (report, row) = run(&[("rst_ni", 1)]);
+        assert_eq!(
+            report.diagnostics.gated_resets,
+            vec!["rst_ni=1".to_string()]
+        );
+        assert!(
+            matches!(row.outcome, VerifyOutcome::Violated { .. }),
+            "the software reset is free: {:?}",
+            row.outcome
+        );
+        let (report, row) = run(&[("rst_ni", 1), ("sw_rst_i", 0)]);
+        assert_eq!(
+            report.diagnostics.gated_resets,
+            vec!["rst_ni=1".to_string(), "sw_rst_i=0".to_string()]
+        );
+        assert!(
+            matches!(row.outcome, VerifyOutcome::Holds),
+            "{:?}",
+            row.outcome
+        );
+
+        let (report, row) = run(&[]);
+        assert!(
+            report.diagnostics.gated_resets.is_empty(),
+            "nothing declared, nothing held: {:?}",
+            report.diagnostics.gated_resets
+        );
+        assert!(
+            matches!(row.outcome, VerifyOutcome::Violated { .. }),
+            "both resets are free: {:?}",
+            row.outcome
+        );
+
+        // A declaration that names no input is refused with the inputs the design has.
+        let err = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_q".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect_err("`rst_q` is no input");
+        assert!(
+            err.message.contains("`rst_q`") && err.message.contains("sw_rst_i"),
+            "{}",
+            err.message
+        );
     }
 
     /// mununu#1001 / mununu#988 — the issue's design end to end: an immediate `assume` the lift
@@ -18888,6 +21996,7 @@ module uart_tx(); endmodule"#;
                 ..Default::default()
             };
             let opts = VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
                 portfolio: Some(PortfolioMode::Sequential),
                 assume_mode: mode,
                 ..Default::default()
@@ -19004,6 +22113,7 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             portfolio: Some(PortfolioMode::Sequential),
             ..Default::default()
         };
@@ -19202,6 +22312,7 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             portfolio: Some(PortfolioMode::Sequential),
             ..Default::default()
         };
@@ -19286,6 +22397,7 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
         let opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             portfolio: Some(PortfolioMode::Sequential),
             ..Default::default()
         };
@@ -19370,6 +22482,7 @@ module uart_tx(); endmodule"#;
         // default runs the predicate cube + rescues only. Both are measured.
         let run = |portfolio: Option<PortfolioMode>| {
             let opts = VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
                 portfolio,
                 ..Default::default()
             };
@@ -19484,8 +22597,15 @@ module uart_tx(); endmodule"#;
             frontend: crate::adapter::yosys::SvFrontend::Slang,
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs on the liveness design");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs on the liveness design");
         for p in &report.properties {
             eprintln!(
                 "  {} ({:?}): {:?}\n      {}",
@@ -19569,8 +22689,15 @@ module uart_tx(); endmodule"#;
             frontend: crate::adapter::yosys::SvFrontend::Slang,
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs on the bit-select design");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs on the bit-select design");
         for p in &report.properties {
             eprintln!(
                 "  {} ({:?}): {:?}\n      {}",
@@ -19658,8 +22785,15 @@ module uart_tx(); endmodule"#;
             top: Some("slice_dut".to_string()),
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs on a sliced design");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs on a sliced design");
 
         // The headline: nothing is refused for being a slice any more.
         assert!(
@@ -19745,12 +22879,12 @@ module uart_tx(); endmodule"#;
         // assertion `disable iff (!rst_n) state != 3`. Two SOUND paths to a
         // verdict, exercised here:
         //
-        //   * Reset-gating ON (default) — the `disable iff` guard is dropped,
-        //     rst_n is pinned inactive and `inject_reset_init` establishes
+        //   * The reset declared (`resets = [rst_n active low]`) — rst_n is pinned
+        //     inactive, the guard reads the pinned value and `inject_reset_init` establishes
         //     `init state = 0` (the post-reset value), so the body `state != 3`
         //     is a pure state-cell property over an established start → HOLDS.
         //     (`gated_resets = ["rst_n=1"]`.)
-        //   * Reset-gating OFF — the guard is KEPT, so the formula carries the
+        //   * No reset declared (default) — the formula carries the
         //     `!rst_n` vacuity disjunct, and (H.B) rst_n — a primary input — is
         //     admitted as a FREE cube dimension. No reset is applied and the
         //     lift carries no `init` line for `state`, so — since mununu#579
@@ -19787,9 +22921,16 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
 
-        // Reset-gating ON (default): the guard is dropped + rst_n pinned.
-        let gated = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs with reset-gating");
+        // The reset declared: `rst_n` is held inactive and the start state is the one it leaves.
+        let gated = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs with the reset declared");
         assert_eq!(gated.properties.len(), 1);
         assert!(
             matches!(gated.properties[0].outcome, VerifyOutcome::Holds),
@@ -19802,22 +22943,15 @@ module uart_tx(); endmodule"#;
             "active-low reset pinned inactive"
         );
 
-        // Reset-gating OFF: the `!rst_n` atom is a primary input, admitted by
+        // No reset declared: the `!rst_n` atom is a primary input, admitted by
         // H.B as a free cube dimension, and `state` — no `init`, no reset
         // applied — is free at cycle 0. The kept `disable iff` disjunct makes
         // reset cycles vacuous, but a first cycle with `rst_n` high and
         // `state == 3` is admissible → VIOLATED, and not withheld: the
         // mununu#578 downgrade fires only when a reset was PINNED (that pin is
         // what removes a reset path), and nothing was pinned here.
-        let ungated = verify_auto(
-            &sources,
-            &yopts,
-            &VerifyAutoOptions {
-                gate_reset: false,
-                ..Default::default()
-            },
-        )
-        .expect("verify_auto runs without reset-gating");
+        let ungated = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
+            .expect("verify_auto runs with no reset declared");
         assert!(
             matches!(
                 ungated.properties[0].outcome,
@@ -19872,6 +23006,7 @@ module uart_tx(); endmodule"#;
                 &sources,
                 &yopts,
                 &VerifyAutoOptions {
+                    resets: vec![("rst_n".to_string(), 1)],
                     mutation: mutation.map(|m| Mutation::parse(m).expect("parses")),
                     ..Default::default()
                 },
@@ -19963,7 +23098,10 @@ module uart_tx(); endmodule"#;
                 .collect(),
             ..Default::default()
         };
-        let mut opts = VerifyAutoOptions::default();
+        let mut opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
+            ..Default::default()
+        };
         opts.config_values.insert("rst_n".to_string(), 1);
         verify_auto(&sources, &yopts, &opts)
     }
@@ -20096,6 +23234,7 @@ module uart_tx(); endmodule"#;
                 &sources,
                 &yopts,
                 &VerifyAutoOptions {
+                    resets: vec![("rst_n".to_string(), 1)],
                     assume_mode: mode,
                     symbolic_engine,
                     exact_symbolic,
@@ -20276,6 +23415,7 @@ module uart_tx(); endmodule"#;
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
                 symbolic_engine,
                 exact_symbolic,
                 portfolio,
@@ -20410,6 +23550,7 @@ module uart_tx(); endmodule"#;
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
                 symbolic_engine,
                 exact_symbolic,
                 portfolio,
@@ -20515,8 +23656,15 @@ module uart_tx(); endmodule"#;
             frontend: SvFrontend::Slang,
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs on link_ctrl");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs on link_ctrl");
         for p in &report.properties {
             eprintln!(
                 "  [{:?}] {} ({:?}): {:?}",
@@ -20641,6 +23789,7 @@ module uart_tx(); endmodule"#;
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -20702,7 +23851,7 @@ module uart_tx(); endmodule"#;
             "with the flop stubbed, the FSM state register survives; got {}",
             report.diagnostics.state_register_count
         );
-        // Reset-gating fires on the macro's `disable iff (rst_ni)`.
+        // The declared reset is the one held.
         assert_eq!(
             report.diagnostics.gated_resets,
             vec!["rst_ni=1".to_string()]
@@ -20822,6 +23971,7 @@ endmodule
             ..Default::default()
         };
         let vopts = || VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
             must_edge_inference: MustEdgeInference::SmtHyperMust,
             exact_symbolic: true,
             config_values: std::collections::HashMap::from([("rst_n".to_string(), 1u64)]),
@@ -20898,6 +24048,7 @@ endmodule
             ..Default::default()
         };
         let vopts = || VerifyAutoOptions {
+            resets: vec![("rst".to_string(), 0)],
             must_edge_inference: MustEdgeInference::SmtHyperMust,
             exact_symbolic: true,
             ..Default::default()
@@ -20981,14 +24132,14 @@ endmodule
 
     #[test]
     #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
-    fn e2e_structural_reset_autopin_makes_box_af_sound() {
-        // Structural async-reset auto-pin, end-to-end. A plain-RTL FSM with NO SVA
-        // `disable iff` — so the reset is recognized ONLY by the structural detector
-        // (from the lifted BTOR2 reset-mux `next(st) = ite(rst, 0, normal)`). Without the
-        // auto-pin the free `rst` input leaves a reset-edge from every state to the reset
-        // state, and `AF st==2` (`mu Y.(st==2 || [] Y)`) is spuriously VIOLATED; with it,
-        // `rst` is pinned inactive and AF decides correctly HOLDS. Also asserts the
-        // detected reset is surfaced in `gated_resets` (same path as a `disable iff` one).
+    fn e2e_a_declared_active_high_synchronous_reset_makes_box_af_sound() {
+        // A declared active-HIGH, synchronous reset, end-to-end, on a plain-RTL FSM with
+        // no SVA and so no `disable iff`: the declaration is all that names the reset.
+        // With `rst` free there is a reset edge from every state to the reset state and
+        // `AF st==2` (`mu Y.(st==2 || [] Y)`) is VIOLATED; declared, `rst` is pinned
+        // inactive, the start state is the one it leaves, and AF HOLDS. Also asserts the
+        // declared reset is surfaced in `gated_resets`. (It was the test of the structural
+        // detection `sv verify-auto` no longer uses, mununu#1339.)
         use crate::adapter::btor2::kmts_lift::MustEdgeInference;
         let src = r#"// @mununu_guarantee mu Y.(st == 2 || [] Y)
 module cyc(input clk, input rst, output reg [1:0] st);
@@ -21011,6 +24162,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst".to_string(), 0)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 exact_symbolic: true,
                 ..Default::default()
@@ -21098,6 +24250,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 config_values,
                 ..Default::default()
@@ -21329,8 +24482,15 @@ endmodule
             top: Some("partsel".to_string()),
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs on partsel");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs on partsel");
         let by = |label: &str| {
             &report
                 .properties
@@ -21381,8 +24541,15 @@ endmodule
             top: Some("latch_clk".to_string()),
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs on latch_clk");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs on latch_clk");
         let by = |label: &str| {
             report
                 .properties
@@ -21472,6 +24639,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -21555,6 +24723,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -21612,6 +24781,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -21692,6 +24862,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -21711,6 +24882,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 counter_bounds,
                 ..Default::default()
@@ -21797,6 +24969,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -22237,7 +25410,14 @@ endmodule
             crate::adapter::partial_json::PARTIAL_JSON_ENV,
             &path,
         );
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default());
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        );
         let report = report.expect("verify_auto runs end-to-end");
 
         let content = std::fs::read_to_string(&path).expect("the breadcrumb was written");
@@ -22304,8 +25484,15 @@ endmodule
             top: Some("fsm".to_string()),
             ..Default::default()
         };
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs end-to-end");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs end-to-end");
         assert_eq!(report.properties.len(), 2, "two assertions verified");
         // Diagnostics: a self-contained FSM lifts to ≥ 1 state register and
         // black-boxes nothing.
@@ -22369,8 +25556,15 @@ endmodule
         // evaluates a model with a synthesised reset `init` and `rst_n` pinned — two different
         // models, and the oracle (correctly) could not conclude `AG state != 3` on the free one.
         // The initializer makes the oracle's model and verify_auto's agree at cycle 0.
-        let report = verify_auto(&sources, &yopts, &VerifyAutoOptions::default())
-            .expect("verify_auto runs end-to-end");
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs end-to-end");
 
         // The SAME BTOR2 verify_auto evaluates: single module, no `disable iff`
         // ⇒ no flop stubs / shadows / reset pins, so the lift output is the
@@ -22502,6 +25696,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -22997,6 +26192,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 must_edge_inference: MustEdgeInference::SmtHyperMust,
                 ..Default::default()
             },
@@ -23136,6 +26332,7 @@ endmodule
                 &sources,
                 &yopts,
                 &VerifyAutoOptions {
+                    resets: vec![("rst_ni".to_string(), 1)],
                     must_edge_inference: MustEdgeInference::SmtHyperMust,
                     symbolic_engine: symbolic,
                     ..Default::default()
@@ -23272,6 +26469,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 exact_symbolic: true,
                 ..Default::default()
             },
@@ -23349,6 +26547,7 @@ endmodule
                 ..Default::default()
             },
             &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
                 config_values: cfg,
                 ..Default::default()
             },
@@ -23394,6 +26593,7 @@ endmodule
                     ..Default::default()
                 },
                 &VerifyAutoOptions {
+                    resets: vec![("rst_n".to_string(), 1)],
                     config_values: cfg.clone(),
                     only_rows: only.map(|rows| rows.iter().map(|s| s.to_string()).collect()),
                     // The CLI's and the API's default (`portfolio-sequential`): the ledger runs
@@ -23511,6 +26711,7 @@ endmodule
                 &sources,
                 &yopts,
                 &VerifyAutoOptions {
+                    resets: vec![("rst_n".to_string(), 1)],
                     config_values: cfg.clone(),
                     ..Default::default()
                 },
@@ -23642,6 +26843,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
                 exact_symbolic: true,
                 ..Default::default()
             },
@@ -23729,6 +26931,7 @@ endmodule
                 &sources,
                 &yopts,
                 &VerifyAutoOptions {
+                    resets: vec![("rst_ni".to_string(), 1)],
                     exact_symbolic: true,
                     config_values,
                     ..Default::default()
@@ -23807,6 +27010,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
                 config_values: std::collections::HashMap::from([("rst_n".to_string(), 1u64)]),
                 portfolio: Some(PortfolioMode::Sequential),
                 ..Default::default()
@@ -23889,6 +27093,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_src_n".to_string(), 1), ("rst_dst_n".to_string(), 1)],
                 config_values: std::collections::HashMap::from([
                     ("rst_src_n".to_string(), 1u64),
                     ("rst_dst_n".to_string(), 1u64),
@@ -23957,6 +27162,7 @@ endmodule
             &sources,
             &yopts,
             &VerifyAutoOptions {
+                resets: vec![("rst_src_n".to_string(), 1), ("rst_dst_n".to_string(), 1)],
                 config_values: std::collections::HashMap::from([
                     ("rst_src_n".to_string(), 1u64),
                     ("rst_dst_n".to_string(), 1u64),
@@ -24783,6 +27989,20 @@ mod clock_root_note_tests {
     use super::*;
     use crate::adapter::yosys::{ClockDomain, ClockRoot};
 
+    fn translated_row(
+        name: &str,
+        formula: &str,
+    ) -> crate::adapter::slang::translate::TranslatedAssertion {
+        crate::adapter::slang::translate::TranslatedAssertion {
+            name: name.into(),
+            label: None,
+            kind: SvaKind::Assert,
+            formula: formula.into(),
+            recoverability_companion: None,
+            written: None,
+        }
+    }
+
     fn domain(net: &str, root: ClockRoot) -> ClockDomain {
         ClockDomain {
             net: net.into(),
@@ -24791,18 +28011,413 @@ mod clock_root_note_tests {
             root,
             through: Vec::new(),
             passes: Vec::new(),
+            names: clock_names(&[(net, true)]),
         }
+    }
+
+    /// (name, whether its rising edge is the domain's edge), no other net of that name.
+    fn clock_names(names: &[(&str, bool)]) -> Vec<crate::adapter::yosys::ClockName> {
+        names
+            .iter()
+            .map(|(name, rising)| crate::adapter::yosys::ClockName {
+                name: name.to_string(),
+                rising: *rising,
+                shared: false,
+            })
+            .collect()
     }
 
     /// mununu#1181 — what every verb's report says about the clocks of a lift, at its seam:
     /// each shape the lift accepts only under the opt-in gives the `clock-domains-merged`
     /// caveat, a free-source root gives its own note beside it, and one domain on an input
     /// clock gives nothing. One row per `ClockRoot` kind, plus the two-domain shape.
+    ///
+    /// mununu#1256 — a lift with one step per clock period says so in one informational note,
+    /// through the function every verb's report calls, names the `$fall` copies, and gives no
+    /// merged caveat; the report's reader (`one_step_per_clock_period`) is true exactly then.
+    #[test]
+    fn x1256_a_lift_with_one_step_per_period_says_so_in_a_note() {
+        let mut composed = domain(
+            "clk",
+            ClockRoot::InputBothEdges {
+                falling_cells: 2,
+                fall_inputs: vec!["e".into()],
+            },
+        );
+        composed.cells = 3;
+        let notes = lift_clock_notes(std::slice::from_ref(&composed));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
+        assert_eq!(note.kind, "clock-both-edges");
+        assert_eq!(note.level, NoteLevel::Info);
+        assert_eq!(note.items, vec!["clk", "3", "2", "e$fall"]);
+        for needle in [
+            "one period",
+            "`e$fall`",
+            "starts low",
+            "falling edge is not sampled",
+        ] {
+            assert!(
+                format!("{} {}", note.summary, note.detail).contains(needle),
+                "{needle}: {note:?}"
+            );
+        }
+        assert!(merged_clock_domain_descriptions(&[composed.clone()]).is_empty());
+        let mut report = AutoVerifyReport::default();
+        assert!(!report.one_step_per_clock_period());
+        report.notes.extend(clock_root_notes(&[composed]));
+        assert!(report.one_step_per_clock_period());
+        // A verb whose report is built from this one (`sv plan`, `sv mutate`) carries the note,
+        // and it is not a clock caveat: a cut's claim is not withdrawn for it.
+        let carried = clock_notes_of_report(&report);
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].kind, "clock-both-edges");
+        assert!(!crate::adapter::lift_decisions::is_clock_note(
+            &carried[0].kind
+        ));
+    }
+
+    /// mununu#1256, mununu#1378 — a property is checked only on an edge the model has a state
+    /// at. Every kind of clocking event against every shape of the model's clock: one input
+    /// clock on its rising edge, one on its falling edge, the falling edge written as the
+    /// rising edge of an inverted copy, both edges of one clock, and a design with no storage.
+    #[test]
+    fn x1378_a_property_is_checked_only_on_an_edge_the_model_has_a_state_at() {
+        use crate::adapter::slang::translate::{ClockingEvent, EventEdge};
+        let event = |edge: EventEdge, signal: &str| ClockingEvent {
+            assertion: "m_sva_0".into(),
+            edge,
+            signal: (edge != EventEdge::NotOneSignal).then(|| signal.to_string()),
+            written: match edge {
+                EventEdge::Rising => format!("@(posedge {signal})"),
+                EventEdge::Falling => format!("@(negedge {signal})"),
+                EventEdge::Either => format!("@(edge {signal})"),
+                EventEdge::Level => format!("@({signal})"),
+                EventEdge::NotOneSignal => "an event list".into(),
+            },
+        };
+        let rising = vec![domain("clk", ClockRoot::Input)];
+        // The domain is the falling edge of `clk`: a rising edge of `clk` is not its edge.
+        let falling = vec![ClockDomain {
+            posedge: false,
+            names: clock_names(&[("clk", false)]),
+            ..domain("clk", ClockRoot::Input)
+        }];
+        // The same, written as `posedge clk_n` with `clk_n = ~clk`.
+        let falling_as_inverted = vec![ClockDomain {
+            posedge: false,
+            through: vec!["posedge clk_n".into()],
+            names: clock_names(&[("clk", false), ("clk_n", true)]),
+            ..domain("clk", ClockRoot::Input)
+        }];
+        let both = vec![ClockDomain {
+            names: clock_names(&[("clk", true), ("clk_n", false)]),
+            ..domain(
+                "clk",
+                ClockRoot::InputBothEdges {
+                    falling_cells: 1,
+                    fall_inputs: vec![],
+                },
+            )
+        }];
+        let none: Vec<ClockDomain> = Vec::new();
+        // mununu#1387 — the clock under the name a checker's port gives it (`u_chk.clk_i`).
+        let through_a_port = vec![ClockDomain {
+            names: clock_names(&[("clk", true), ("clk_i", true)]),
+            ..domain("clk", ClockRoot::Input)
+        }];
+        // mununu#1387 — a data net of the design is also named `clk` (under another instance).
+        let shared_with_data = vec![ClockDomain {
+            names: vec![crate::adapter::yosys::ClockName {
+                name: "clk".into(),
+                rising: true,
+                shared: true,
+            }],
+            ..domain("clk_a", ClockRoot::Input)
+        }];
+        // mununu#1387 — two merged clocks, each called `clk` under its instance.
+        let two_agreeing = vec![
+            ClockDomain {
+                names: clock_names(&[("clk", true)]),
+                ..domain("clk_a", ClockRoot::Input)
+            },
+            ClockDomain {
+                names: clock_names(&[("clk", true)]),
+                ..domain("clk_b", ClockRoot::Input)
+            },
+        ];
+        let two_on_different_edges = vec![
+            ClockDomain {
+                names: clock_names(&[("clk", true)]),
+                ..domain("clk_a", ClockRoot::Input)
+            },
+            // `clk` is `clk_b` itself, whose storage is on its falling edge.
+            ClockDomain {
+                posedge: false,
+                names: clock_names(&[("clk", false)]),
+                ..domain("clk_b", ClockRoot::Input)
+            },
+        ];
+        let all = [
+            EventEdge::Rising,
+            EventEdge::Falling,
+            EventEdge::Either,
+            EventEdge::Level,
+            EventEdge::NotOneSignal,
+        ];
+        // (the model's clock, the event's signal, the edges that are checked)
+        let table: [(&str, &[ClockDomain], &str, &[EventEdge]); 15] = [
+            ("rising", &rising, "clk", &[EventEdge::Rising]),
+            ("falling", &falling, "clk", &[EventEdge::Falling]),
+            // `posedge clk_n` is the falling edge of `clk`: the edge the model steps on.
+            (
+                "inverted copy, by the copy",
+                &falling_as_inverted,
+                "clk_n",
+                &[EventEdge::Rising],
+            ),
+            (
+                "inverted copy, by the source",
+                &falling_as_inverted,
+                "clk",
+                &[EventEdge::Falling],
+            ),
+            ("both edges", &both, "clk", &[EventEdge::Rising]),
+            // One step per period is read before each RISING edge of `clk`: the falling edge
+            // of its inverted copy.
+            (
+                "both edges, by the copy",
+                &both,
+                "clk_n",
+                &[EventEdge::Falling],
+            ),
+            ("no storage", &none, "clk", &all),
+            ("no storage, any signal", &none, "strobe", &all),
+            // mununu#1387 — a name of the clock's net through a port: as the clock.
+            (
+                "through a port",
+                &through_a_port,
+                "clk_i",
+                &[EventEdge::Rising],
+            ),
+            // mununu#1387 — a signal that is no clock of the design: never, on any model.
+            ("rising, not a clock", &rising, "strobe", &[]),
+            ("falling, not a clock", &falling, "strobe", &[]),
+            (
+                "inverted copy, not a clock",
+                &falling_as_inverted,
+                "strobe",
+                &[],
+            ),
+            // mununu#1387 — the name does not say which net: never.
+            ("a data net of the same name", &shared_with_data, "clk", &[]),
+            (
+                "two clocks of one name, same edge",
+                &two_agreeing,
+                "clk",
+                &[EventEdge::Rising],
+            ),
+            (
+                "two clocks of one name, other edges",
+                &two_on_different_edges,
+                "clk",
+                &[],
+            ),
+        ];
+        for (what, domains, signal, checked) in table {
+            for edge in all {
+                // Exhaustive on purpose: a new kind of event does not compile until it is in `all`.
+                match edge {
+                    EventEdge::Rising
+                    | EventEdge::Falling
+                    | EventEdge::Either
+                    | EventEdge::Level
+                    | EventEdge::NotOneSignal => {}
+                }
+                let got = sampling_of(&event(edge, signal), domains);
+                assert_eq!(
+                    got == Sampling::AtAModelState,
+                    checked.contains(&edge),
+                    "{what}, {edge:?}: {got:?}"
+                );
+            }
+        }
+    }
+
+    /// mununu#1387 — the signal of an event is resolved to a clock net of the design, or the
+    /// row is refused with a reason that says which of the cases it is. Before, a signal the
+    /// scan did not name was taken for the design's clock and compared by edge alone, so a
+    /// property on `@(posedge strobe)` was checked at every rising edge of the clock.
+    #[test]
+    fn x1387_the_signal_of_an_event_is_resolved_to_a_clock_net_or_the_row_is_refused() {
+        use crate::adapter::slang::translate::{ClockingEvent, EventEdge};
+        let event = |signal: Option<&str>| ClockingEvent {
+            assertion: "m_sva_0".into(),
+            edge: EventEdge::Rising,
+            signal: signal.map(str::to_string),
+            written: format!("@(posedge {})", signal.unwrap_or("…")),
+        };
+        let reason = |signal: Option<&str>, domains: &[ClockDomain]| match sampling_of(
+            &event(signal),
+            domains,
+        ) {
+            Sampling::NotAModelState(why) => why,
+            Sampling::AtAModelState => panic!("{signal:?} was checked"),
+        };
+        let clk = [domain("clk", ClockRoot::Input)];
+        assert_eq!(
+            sampling_of(&event(Some("clk")), &clk),
+            Sampling::AtAModelState
+        );
+        // A data signal, and a name the flattened design does not have.
+        let why = reason(Some("strobe"), &clk);
+        assert!(
+            why.contains("`strobe` is not a clock of the design's storage")
+                && why.contains("the rising edge of `clk`"),
+            "{why}"
+        );
+        // An expression (`@(posedge (clk & en))`): slang names no signal.
+        let why = reason(None, &clk);
+        assert!(why.contains("its signal is not one named net"), "{why}");
+        // A data net under another instance carries the clock's name.
+        let shared = [ClockDomain {
+            names: vec![crate::adapter::yosys::ClockName {
+                name: "clk".into(),
+                rising: true,
+                shared: true,
+            }],
+            ..domain("clk", ClockRoot::Input)
+        }];
+        let why = reason(Some("clk"), &shared);
+        assert!(
+            why.contains("several nets of the design are named `clk`"),
+            "{why}"
+        );
+        // Two clock nets of one name on different edges.
+        let two = [
+            ClockDomain {
+                names: clock_names(&[("ck", true)]),
+                ..domain("clk_a", ClockRoot::Input)
+            },
+            ClockDomain {
+                posedge: false,
+                names: clock_names(&[("ck", false)]),
+                ..domain("clk_b", ClockRoot::Input)
+            },
+        ];
+        let why = reason(Some("ck"), &two);
+        assert!(
+            why.contains("several clock nets of the design are named `ck`"),
+            "{why}"
+        );
+        // The reason reaches the row in the user's words, as a mununu limitation.
+        let mut ex = crate::adapter::slang::translate::TranslationReport {
+            translated: vec![translated_row("m_sva_0", "nu X. ((r == q) && [] X)")],
+            clocking_events: vec![event(Some("strobe"))],
+            ..Default::default()
+        };
+        let mut unsupported = Vec::new();
+        withhold_rows_off_the_model_edge(&mut ex, &mut unsupported, &clk);
+        assert!(ex.translated.is_empty());
+        assert!(
+            unsupported[0].1.contains("`@(posedge strobe)`")
+                && unsupported[0]
+                    .1
+                    .contains("not a clock of the design's storage")
+                && unsupported[0].1.contains("was not checked"),
+            "{}",
+            unsupported[0].1
+        );
+    }
+
+    /// mununu#1378 — the withheld row leaves the translated list and is reported unchecked
+    /// with the event, the model's edge and what is checked instead; a row on the model's edge
+    /// and a row with no clocking event of its own stay.
+    #[test]
+    fn x1378_a_row_off_the_model_edge_is_withheld_with_the_event_and_the_reason() {
+        use crate::adapter::slang::translate::{ClockingEvent, EventEdge, TranslationReport};
+        let event = |assertion: &str, edge: EventEdge, written: &str| ClockingEvent {
+            assertion: assertion.into(),
+            edge,
+            signal: Some("clk".into()),
+            written: written.into(),
+        };
+        let extraction = || TranslationReport {
+            translated: vec![
+                translated_row("m_sva_0", "nu X. ((r == q) && [] X)"),
+                translated_row("m_sva_1", "nu X. ((r == q) && [] X)"),
+                translated_row("m_sva_2", "nu X. ((r == q) && [] X)"),
+            ],
+            clocking_events: vec![
+                event("m_sva_0", EventEdge::Rising, "@(posedge clk)"),
+                event("m_sva_1", EventEdge::Falling, "@(negedge clk)"),
+            ],
+            ..Default::default()
+        };
+        let names = |ex: &TranslationReport| -> Vec<String> {
+            ex.translated.iter().map(|t| t.name.clone()).collect()
+        };
+        // The issue's case: a falling-edge property on a design on the rising edge.
+        let mut ex = extraction();
+        let mut unsupported = Vec::new();
+        withhold_rows_off_the_model_edge(
+            &mut ex,
+            &mut unsupported,
+            &[domain("clk", ClockRoot::Input)],
+        );
+        assert_eq!(names(&ex), vec!["m_sva_0", "m_sva_2"]);
+        assert_eq!(unsupported.len(), 1);
+        assert_eq!(unsupported[0].0, "m_sva_1");
+        for needle in [
+            "`@(negedge clk)`",
+            "the rising edge of `clk`",
+            "was not checked",
+            "a mununu limitation",
+            "instead: a property clocked on an edge the design's storage is on is checked",
+        ] {
+            assert!(
+                unsupported[0].1.contains(needle),
+                "{needle}: {}",
+                unsupported[0].1
+            );
+        }
+        // One step per clock period (mununu#1256): the same row, with that model's reason.
+        let mut ex = extraction();
+        let mut unsupported = Vec::new();
+        withhold_rows_off_the_model_edge(
+            &mut ex,
+            &mut unsupported,
+            &[domain(
+                "clk",
+                ClockRoot::InputBothEdges {
+                    falling_cells: 1,
+                    fall_inputs: vec![],
+                },
+            )],
+        );
+        assert_eq!(names(&ex), vec!["m_sva_0", "m_sva_2"]);
+        assert!(
+            unsupported[0].1.contains("both edges of `clk`"),
+            "{}",
+            unsupported[0].1
+        );
+        // No storage: nothing moves.
+        let mut ex = extraction();
+        let mut unsupported = Vec::new();
+        withhold_rows_off_the_model_edge(&mut ex, &mut unsupported, &[]);
+        assert_eq!(ex.translated.len(), 3);
+        assert!(unsupported.is_empty());
+    }
+
     #[test]
     fn x1181_every_merged_shape_has_the_caveat_and_every_free_root_its_note() {
         fn kinds(domains: &[ClockDomain]) -> Vec<String> {
             lift_clock_notes(domains)
                 .into_iter()
+                // mununu#1262 — the class of the merge is the one note of the list that is
+                // no caveat; `x1262_the_transfer_class_of_a_merge_is_an_item_a_program_reads`
+                // holds it to the caveat it follows.
+                .filter(|n| n.kind != crate::adapter::lift_decisions::MERGED_CLOCK_TRANSFER)
                 .map(|n| {
                     assert_eq!(n.level, NoteLevel::SoundnessCaveat, "{}", n.kind);
                     n.kind
@@ -24817,6 +28432,9 @@ mod clock_root_note_tests {
         fn expected_root_note(root: &ClockRoot) -> Option<&'static str> {
             match root {
                 ClockRoot::Input | ClockRoot::Derived(_) => None,
+                // mununu#1256 — not a caveat and never under the opt-in: its own test,
+                // `x1256_a_lift_with_one_step_per_period_says_so_in_a_note`.
+                ClockRoot::InputBothEdges { .. } => Some("clock-both-edges"),
                 ClockRoot::BlackBox(_) | ClockRoot::BlackBoxPort(_) | ClockRoot::Cut => {
                     Some("clock-rooted-at-black-box")
                 }
@@ -24851,12 +28469,18 @@ mod clock_root_note_tests {
                 "{root:?} beside an input clock"
             );
         }
-        // Two input clocks: the caveat alone, its items the two domains.
+        // Two input clocks: the caveat, its items the two domains, and its class
+        // (mununu#1262) — no root note.
         let two = lift_clock_notes(&[
             domain("clk_a", ClockRoot::Input),
             domain("clk_b", ClockRoot::Input),
         ]);
-        assert_eq!(two.len(), 1, "{two:?}");
+        assert_eq!(two.len(), 2, "{two:?}");
+        assert_eq!(two[1].kind, "merged-clock-transfer");
+        assert_eq!(
+            two[1].items,
+            vec!["violated-if-clocks-coincide".to_string()]
+        );
         assert_eq!(two[0].kind, "clock-domains-merged");
         assert_eq!(
             two[0].items,
@@ -24892,6 +28516,175 @@ mod clock_root_note_tests {
         assert_eq!(from_auto.summary, shared[0].summary);
         assert_eq!(from_auto.detail, shared[0].detail);
         assert_eq!(from_auto.items, shared[0].items);
+    }
+
+    /// mununu#1281 / mununu#1339 — a `disable iff` condition that the pinned resets make true
+    /// (a wrong polarity, alone or inside a compound) is true for the whole run and gets the
+    /// note; the right polarity, a condition over a signal that is not pinned, a compound the
+    /// free signal still decides, and a run with no pin do not.
+    #[test]
+    fn x1339_a_disable_true_under_the_pinned_reset_is_noted() {
+        let conditions: Vec<String> = [
+            "rst_ni",              // wrong polarity on an active-low reset
+            "(rst_ni || flush_i)", // the same inside a compound
+            "(!(rst_ni))",         // the usual, right polarity
+            "flush_i",             // not a reset
+            "((!(rst_ni)) || flush_i)",
+            "(rst_ni && flush_i)", // wrong polarity, but the free signal still decides
+        ]
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+        let low_held_at_1 = vec![("rst_ni".to_string(), 1)];
+        assert_eq!(
+            disables_true_under(&conditions, &low_held_at_1),
+            vec!["rst_ni".to_string(), "(rst_ni || flush_i)".to_string()]
+        );
+        // Active-high, the same mistake: `disable iff (!rst)` with `rst` held at 0.
+        assert_eq!(
+            disables_true_under(&["(!(rst))".to_string()], &[("rst".to_string(), 0)]),
+            vec!["(!(rst))".to_string()]
+        );
+        // Nothing pinned: nothing is constant.
+        assert!(disables_true_under(&conditions, &[]).is_empty());
+        // A `--pin` holds an input just as a declared reset does: `disable iff (flush_i)` with
+        // `flush_i` pinned to 1 is never enabled (the reviewer's case: `--pin rst_ni=1` beside
+        // a wrong-polarity `disable iff (rst_ni)` is the first row above, reached by a pin).
+        assert_eq!(
+            disables_true_under(&conditions, &[("flush_i".to_string(), 1)]),
+            vec![
+                "(rst_ni || flush_i)".to_string(),
+                "flush_i".to_string(),
+                "((!(rst_ni)) || flush_i)".to_string(),
+            ]
+        );
+
+        let note = disable_never_enabled_note(&disables_true_under(&conditions, &low_held_at_1))
+            .expect("two conditions are true at every cycle");
+        assert_eq!(note.kind, DISABLE_IFF_NEVER_ENABLED);
+        assert_eq!(note.level, NoteLevel::SoundnessCaveat);
+        assert_eq!(
+            note.items,
+            vec!["rst_ni".to_string(), "(rst_ni || flush_i)".to_string()]
+        );
+        for remedy in ["default disable iff", "drop its `--reset`", "`--pin`"] {
+            assert!(note.detail.contains(remedy), "{}", note.detail);
+        }
+        assert!(disable_never_enabled_note(&[]).is_none());
+    }
+
+    /// mununu#1339 — a reset is declared by name and active level, and exactly the declared
+    /// ones are pinned. Each malformed or impossible declaration is refused with what to write.
+    #[test]
+    fn x1339_a_declared_reset_is_parsed_and_must_be_an_input() {
+        for (entry, want) in [
+            ("rst_ni=low", ("rst_ni", 1)),
+            ("rst=high", ("rst", 0)),
+            (" clear_b = LOW ", ("clear_b", 1)),
+        ] {
+            assert_eq!(
+                parse_reset_declaration(entry),
+                Ok((want.0.to_string(), want.1)),
+                "{entry}"
+            );
+        }
+        for entry in ["rst_ni", "=low", "rst_ni=", "rst_ni=asserted", "rst_ni=0"] {
+            let err = parse_reset_declaration(entry).expect_err(entry);
+            assert!(err.contains("SIGNAL=low or SIGNAL=high"), "{err}");
+        }
+        // The older switch that left the inferred resets free: nothing to switch off alone,
+        // a contradiction with a declaration.
+        let one = vec!["rst_ni=low".to_string()];
+        assert_eq!(parse_reset_declarations(&[], true), Ok(Vec::new()));
+        assert_eq!(
+            parse_reset_declarations(&one, false),
+            Ok(vec![("rst_ni".to_string(), 1)])
+        );
+        let ignored = gate_reset_ignored_note();
+        assert_eq!(ignored.kind, GATE_RESET_IGNORED);
+        assert_eq!(ignored.level, NoteLevel::Info);
+        assert!(ignored.summary.contains("no effect"), "{}", ignored.summary);
+        for said in ["--reset SIGNAL=low|high", "`resets`"] {
+            assert!(ignored.detail.contains(said), "{}", ignored.detail);
+        }
+        let err = parse_reset_declarations(&one, true).expect_err("contradiction");
+        assert!(
+            err.contains("--no-gate-reset") && err.contains("`gate_reset: false`"),
+            "{err}"
+        );
+
+        let inputs = ["clk_i", "flush_i", "rst_ni", "sw_rst_i"];
+        let is_input = |name: &str| inputs.contains(&name);
+        let declared = |pairs: &[(&str, u64)]| -> Vec<(String, u64)> {
+            pairs.iter().map(|(n, v)| (n.to_string(), *v)).collect()
+        };
+        // Only the declared reset, though the design has a second reset-like input.
+        assert_eq!(
+            declared_reset_pins(&declared(&[("rst_ni", 1)]), is_input, &inputs),
+            Ok(declared(&[("rst_ni", 1)]))
+        );
+        // A repeated declaration is one pin; a contradictory one is refused.
+        assert_eq!(
+            declared_reset_pins(
+                &declared(&[("rst_ni", 1), ("rst_ni", 1)]),
+                is_input,
+                &inputs
+            ),
+            Ok(declared(&[("rst_ni", 1)]))
+        );
+        let err = declared_reset_pins(
+            &declared(&[("rst_ni", 1), ("rst_ni", 0)]),
+            is_input,
+            &inputs,
+        )
+        .expect_err("both levels");
+        assert!(err.contains("active-low and active-high"), "{err}");
+        // A name that is no input lists the inputs the design has.
+        let err = declared_reset_pins(&declared(&[("rst_q", 1)]), is_input, &inputs)
+            .expect_err("not an input");
+        assert!(err.contains("`rst_q`") && err.contains("sw_rst_i"), "{err}");
+    }
+
+    /// mununu#1339 — a formula that reads a pinned reset reads its value: under its own name
+    /// or under an alias of the input (a sub-instance's port, mununu#709), in the guard an
+    /// assert and a cover keep. A signal that is not pinned (`flush_i`) and a pin that is no
+    /// input of the model are left as they are.
+    #[test]
+    fn x1339_a_formula_reads_a_pinned_reset_at_its_value() {
+        let pins = vec![
+            ("rst_ni".to_string(), 1),
+            ("rst_sync_q".to_string(), 1), // a reset-named register: not an input, not pinned
+        ];
+        let input_behind = |name: &str| match name {
+            "rst_ni" | "u_rx.rst_ni" => Some("rst_ni".to_string()),
+            "flush_i" => Some("flush_i".to_string()),
+            _ => None,
+        };
+        let formulas = [
+            "nu X. (((!(((!((!(rst_ni)))) && q_o)))) && [] X)",
+            "mu X. ((((!((!(u_rx.rst_ni)))) && u_rx.q)) || <> X)",
+            "nu X. (((!(((!(flush_i)) && rst_sync_q)))) && [] X)",
+        ];
+        let values = pinned_values_read_by(&formulas, &pins, input_behind);
+        assert_eq!(
+            values,
+            vec![("rst_ni".to_string(), 1), ("u_rx.rst_ni".to_string(), 1)]
+        );
+        let read: Vec<String> = formulas
+            .iter()
+            .map(|f| substitute_config_in_formula(f, &values))
+            .collect();
+        assert_eq!(
+            read,
+            vec![
+                "nu X. (((!(((!((!(true)))) && q_o)))) && [] X)",
+                "mu X. ((((!((!(true)))) && u_rx.q)) || <> X)",
+                "nu X. (((!(((!(flush_i)) && rst_sync_q)))) && [] X)",
+            ]
+        );
+        for f in &read {
+            crate::mu_calculus::parser::parse(f).expect("the formula still parses");
+        }
     }
 
     /// One note per free-source root, none for an input or a derived clock; the kind, the

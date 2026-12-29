@@ -687,6 +687,91 @@ pub enum EvaluationError {
     },
 }
 
+/// The variables an atom of a formula reads: for an expression atom (`cnt == 7`, `a < b`) the
+/// names its sides read, sorted, each once; empty for a bare name, which is a predicate and
+/// reads no variable, and for a text that is no expression. The one reading of an atom's
+/// variables: the evaluator binds them to per-state values, and the cone seeding of a `verify`
+/// project (`adapter::partition::coi::property_seed_atoms`) starts from them (mununu#1403).
+pub(crate) fn atom_variables(atom: &str) -> Vec<String> {
+    let mut read = Vec::new();
+    if let Ok(Some(guard)) = try_parse_guard_expression(atom) {
+        guard_variables(&guard, &mut read);
+    }
+    read.sort();
+    read.dedup();
+    read
+}
+
+/// Attempts to parse a predicate name as a guard expression.
+///
+/// Returns Some(GuardExpr) if the predicate appears to be a variable expression,
+/// None otherwise.
+fn try_parse_guard_expression(
+    predicate_name: &str,
+) -> Result<Option<crate::abstraction::expression::GuardExpr>, EvaluationError> {
+    // For now, we use a simple heuristic: check if the predicate name
+    // contains comparison operators that suggest it's a variable expression
+    // In the future, this could be enhanced with a registry or metadata
+
+    // Common patterns: "x > 5", "x >= 0", "x == true", etc.
+    // We'll try to parse it as a guard expression
+    use crate::guard::parse_guard;
+
+    // Try parsing as a guard expression
+    let (_, parsed_guard) = parse_guard(predicate_name);
+
+    // Convert to abstraction GuardExpr
+    let guard_expr = match parsed_guard {
+        crate::guard::GuardExpr::True => {
+            Some(crate::abstraction::expression::GuardExpr::true_guard())
+        }
+        crate::guard::GuardExpr::False => {
+            Some(crate::abstraction::expression::GuardExpr::false_guard())
+        }
+        crate::guard::GuardExpr::Predicate(name) => {
+            // Single identifier - could be a variable name
+            // For now, we'll treat simple identifiers as variable references
+            // In a more sophisticated system, we'd check if it's a declared variable
+            Some(crate::abstraction::expression::GuardExpr::Predicate(name))
+        }
+        crate::guard::GuardExpr::Comparison { left, op, right } => {
+            // This is definitely a variable expression
+            // Parse left and right as expressions
+            let left_expr = parse_expr_string(&left)?;
+            let right_expr = parse_expr_string(&right)?;
+            Some(crate::abstraction::expression::GuardExpr::comparison(
+                left_expr, op, right_expr,
+            ))
+        }
+    };
+
+    Ok(guard_expr)
+}
+
+/// Parses a string expression into an abstraction Expr.
+fn parse_expr_string(
+    expr_str: &str,
+) -> Result<crate::abstraction::expression::Expr, EvaluationError> {
+    use crate::abstraction::expression::Expr;
+
+    let trimmed = expr_str.trim();
+
+    // Try parsing as integer constant
+    if let Ok(val) = trimmed.parse::<i64>() {
+        return Ok(Expr::constant(val));
+    }
+
+    // Try parsing as boolean
+    match trimmed {
+        "true" => return Ok(Expr::bool(true)),
+        "false" => return Ok(Expr::bool(false)),
+        _ => {}
+    }
+
+    // Otherwise treat as variable
+    Ok(Expr::var(trimmed))
+}
+
 /// The variable names a guard expression reads (every `Expr::Var` under it), in order of
 /// appearance, duplicates included — the caller sorts and dedups.
 fn guard_variables(guard: &crate::abstraction::expression::GuardExpr, out: &mut Vec<String>) {
@@ -767,22 +852,46 @@ where
     S: IdStorage,
     L: IdStorage,
 {
-    let alphabet: std::collections::HashSet<String> = clts.alphabet().into_iter().collect();
-    let mut warned: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for label in guard_labels_no_step_carries(formula, clts) {
+        tracing::warn!(
+            "[mununu#590] modality guard names label `{label}`, which no transition \
+             of the model carries: a `[labels = {{…}}]` over it is vacuously TRUE and \
+             a `<labels = {{…}}>` vacuously FALSE. A label set is any-of — check the \
+             spelling, or that the label is on a step the model can take."
+        );
+    }
+}
+
+/// The guard labels of `formula` that no transition of `clts` carries, each once, in order.
+/// mununu#1350 — read from the steps, not the alphabet: a composed product's alphabet holds every
+/// member label, one it never takes included, and `[labels = {go}] false` over such a label is
+/// the vacuous case the warning is for.
+pub(crate) fn guard_labels_no_step_carries<S, L>(
+    formula: &Formula,
+    clts: &Clts<S, L>,
+) -> Vec<String>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    let on_steps: std::collections::HashSet<String> = clts
+        .states()
+        .flat_map(|s| clts.outgoing(s).iter())
+        .flat_map(|t| t.labels().iter())
+        .filter_map(|id| clts.label_payload(*id))
+        .flat_map(|payload| payload.iter().cloned())
+        .collect();
+    let mut missing: Vec<String> = Vec::new();
     for node in formula.nodes() {
         if let Node::Modal { guard, .. } = node {
             for label in &guard.labels {
-                if !alphabet.contains(label) && warned.insert(label.as_str()) {
-                    tracing::warn!(
-                        "[mununu#590] modality guard names label `{label}`, which no transition \
-                         of the model carries: a `[labels = {{…}}]` over it is vacuously TRUE and \
-                         a `<labels = {{…}}>` vacuously FALSE. A label set is any-of — check the \
-                         spelling, or that the label is in this automaton's alphabet."
-                    );
+                if !on_steps.contains(label) && !missing.contains(label) {
+                    missing.push(label.clone());
                 }
             }
         }
     }
+    missing
 }
 
 /// Evaluates `formula` using the supplied evaluation options and automaton name.
@@ -3094,11 +3203,35 @@ where
             return Ok((bits.clone(), bits));
         }
 
-        // SOUNDNESS: under-approx — unknown predicate assumed false (empty bitset).
-        // Conservative for universal (box/nu) modalities: if a property holds with
-        // fewer predicates satisfied, it holds with more. Unsound for existential
-        // (diamond/mu) modalities: a predicate that should be true but is missing
-        // could cause a reachable liveness witness to be missed.
+        // mununu#1398 — an atom that reads a variable (`a == 1`) on a model whose states carry
+        // no value at all. The on-demand path above refuses a variable no state carries
+        // (mununu#1106), and is reached only when some state carries one; without it the atom
+        // fell to the fallback below and was false at every state, so `nu X. !(a == 1) && [] X`
+        // HELD on a model that has no `a` (measured: a register behind an asynchronous reset
+        // the project did not declare, whose name the lift puts on the reset mux). The same
+        // refusal, with nothing to list.
+        if !self.env.has_abstract_states()
+            && let Some(guard) = Self::try_parse_guard_expression(name)?
+        {
+            let mut read = Vec::new();
+            guard_variables(&guard, &mut read);
+            read.sort();
+            read.dedup();
+            if !read.is_empty() {
+                return Err(EvaluationError::UndeclaredVariable {
+                    atom: name.to_string(),
+                    variables: read,
+                    declared: Vec::new(),
+                });
+            }
+        }
+
+        // SOUNDNESS: under-approx — a bare name that is no predicate of the model is assumed
+        // false (empty bitset). That is conservative only where the atom occurs positively
+        // under universal modalities; under a negation the same assumption makes the atom's
+        // negation true everywhere. A formula of a CTXDSL document is checked for such names
+        // before it gets here (`realize::validate_formula_predicates`, for a model without
+        // valuations); nothing here pins the other callers (mununu#1398, "not known yet").
         // (The empty bitset is already OOB-clear; no extra masking needed.)
         let empty = self.alloc_bitvec(false)?;
         Ok((empty.clone(), empty))
@@ -3196,74 +3329,11 @@ where
         Ok(Some(result))
     }
 
-    /// Attempts to parse a predicate name as a guard expression.
-    ///
-    /// Returns Some(GuardExpr) if the predicate appears to be a variable expression,
-    /// None otherwise.
+    /// The atom `predicate_name` as a guard expression ([`parse_atom_as_guard`]).
     fn try_parse_guard_expression(
         predicate_name: &str,
     ) -> Result<Option<crate::abstraction::expression::GuardExpr>, EvaluationError> {
-        // For now, we use a simple heuristic: check if the predicate name
-        // contains comparison operators that suggest it's a variable expression
-        // In the future, this could be enhanced with a registry or metadata
-
-        // Common patterns: "x > 5", "x >= 0", "x == true", etc.
-        // We'll try to parse it as a guard expression
-        use crate::guard::parse_guard;
-
-        // Try parsing as a guard expression
-        let (_, parsed_guard) = parse_guard(predicate_name);
-
-        // Convert to abstraction GuardExpr
-        let guard_expr = match parsed_guard {
-            crate::guard::GuardExpr::True => {
-                Some(crate::abstraction::expression::GuardExpr::true_guard())
-            }
-            crate::guard::GuardExpr::False => {
-                Some(crate::abstraction::expression::GuardExpr::false_guard())
-            }
-            crate::guard::GuardExpr::Predicate(name) => {
-                // Single identifier - could be a variable name
-                // For now, we'll treat simple identifiers as variable references
-                // In a more sophisticated system, we'd check if it's a declared variable
-                Some(crate::abstraction::expression::GuardExpr::Predicate(name))
-            }
-            crate::guard::GuardExpr::Comparison { left, op, right } => {
-                // This is definitely a variable expression
-                // Parse left and right as expressions
-                let left_expr = Self::parse_expr_string(&left)?;
-                let right_expr = Self::parse_expr_string(&right)?;
-                Some(crate::abstraction::expression::GuardExpr::comparison(
-                    left_expr, op, right_expr,
-                ))
-            }
-        };
-
-        Ok(guard_expr)
-    }
-
-    /// Parses a string expression into an abstraction Expr.
-    fn parse_expr_string(
-        expr_str: &str,
-    ) -> Result<crate::abstraction::expression::Expr, EvaluationError> {
-        use crate::abstraction::expression::Expr;
-
-        let trimmed = expr_str.trim();
-
-        // Try parsing as integer constant
-        if let Ok(val) = trimmed.parse::<i64>() {
-            return Ok(Expr::constant(val));
-        }
-
-        // Try parsing as boolean
-        match trimmed {
-            "true" => return Ok(Expr::bool(true)),
-            "false" => return Ok(Expr::bool(false)),
-            _ => {}
-        }
-
-        // Otherwise treat as variable
-        Ok(Expr::var(trimmed))
+        try_parse_guard_expression(predicate_name)
     }
 
     // -----------------------------------------------------------------------

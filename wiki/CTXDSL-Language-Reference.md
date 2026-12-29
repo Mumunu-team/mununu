@@ -114,7 +114,7 @@ states {
 
 #### Per-state valuations (display metadata)
 
-A state may carry a `valuations { … }` block with structured `key = value;` pairs. Values are integer literals or identifiers. The model checker ignores them; the trace renderer and the graph view print them under the state name as `{key1=val1, key2=val2}`.
+A state may carry a `valuations { … }` block with structured `key = value;` pairs. Values are integer literals or identifiers. The trace renderer and the graph view print them under the state name as `{key1=val1, key2=val2}`. When every value of the automaton is an integer, a formula atom `key == n` is true at the states that carry that value, and a bare atom `key` over a key that is `0` or `1` at every state reads as `key == 1` (mununu#1400); a key with any other value is compared, never read bare.
 
 Use this to hand-author examples that display the same per-state valuations adapter-driven flows (BTOR2, SV-yosys, extraction) inject through the side-channel:
 
@@ -268,8 +268,10 @@ Prefer the braced form. A comma reads like "or" to most people, and that misread
 harmless: under composition a compound action pairs only with a partner transition whose
 shared-alphabet projection is **set-identical**, so a compound nobody can match makes the
 automaton freeze. A real 7-automaton model collapsed to one reachable state that way, with a
-safety property holding vacuously (mununu#570). Realizing a composition that contains one is an
-error naming the vector and the partner; a composition that means to disable the action declares it:
+safety property holding vacuously (mununu#570). Realizing a composition in which one
+fires on no reachable step is an error naming the vector and the automaton that wrote it, whatever
+the automata are called or the order they are listed in (mununu#1351); a composition that means to
+disable the action declares it:
 
 ```
 synchronous Sys { members [Owner, Partner]; allow_dead_vectors; }
@@ -342,7 +344,7 @@ composition {
 }
 ```
 
-After `members`, a composition may carry options, one statement each: `allow_dead_vectors;` keeps a compound action no partner can match as a warning instead of an error, and `fairness weak;` (asynchronous only) reads `ltl` bodies over the composition's fair paths.
+After `members`, a composition may carry options, one statement each: `allow_dead_vectors;` keeps a compound action that never fires in the composition as a warning instead of an error, and `fairness weak;` (asynchronous only) reads `ltl` bodies over the composition's fair paths.
 
 When using parameterized automata, member references can include an index to select a specific instance:
 
@@ -355,6 +357,8 @@ composition {
 ```
 
 This resolves `Client[0]` to `Client_0`, `Client[1]` to `Client_1`, etc.
+
+For processes that share a database row — a web server and a background worker that read and write the same record — see [`docs/ctxdsl-postgresql-synchronization.md`](https://github.com/Mumunu-team/mununu/blob/main/docs/ctxdsl-postgresql-synchronization.md): when a model needs a synchronization mechanism, how to model it with composed automata, and the PostgreSQL construct each modelled mechanism maps to, with worked examples in [`examples/db_synchronization/`](https://github.com/Mumunu-team/mununu/blob/main/examples/db_synchronization/README.md).
 
 ## Mu-Calculus Formulas
 

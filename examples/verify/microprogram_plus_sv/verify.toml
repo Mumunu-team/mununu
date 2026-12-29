@@ -30,6 +30,9 @@ id = "peripheral"
 adapter = "sv-yosys"
 files = ["handshake_peripheral.sv"]
 
+[sources.options]
+resets = ["rst=high"]
+
 [alphabet]
 strategy = "direct"
 

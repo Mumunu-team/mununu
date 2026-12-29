@@ -44,10 +44,41 @@ Imports XState v5 JSON machine definitions. Supports simple, compound (hierarchi
 
 - Simple states with event transitions
 - Compound (nested) states — flattened with underscore-joined names
-- Parallel states — each region becomes a separate automaton in synchronous composition
+- Parallel states — each region becomes a separate automaton, in name order, and the regions are composed by interleaving (`asynchronous`): one event per step, the regions with a transition on it move together and the others stay. A region with no transition on an event another region names ignores it (a self-loop in the model). Until mununu#1362 the composition was synchronous, every region moving at every step
+- A property of the `__mununu` block is checked on that composition (on the one automaton when there are no parallel regions); a formula names a state by its flattened name (`system_budget_over_limit`)
 - Guards on transitions
-- Context variables (boolean, bounded integer) as variable automata
+- Context variables (boolean, bounded integer), driven by the machine's `assign` actions (mununu#1375) — see [Context variables and `assign`](#context-variables-and-assign). A guard binds to a variable by its name: `"guard": "ready_true"` reads the variable `ready`
 - `__mununu` annotations for controllability and properties
+
+### Context variables and `assign`
+
+> Source of truth: [`assign::modes`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/xstate/assign.rs) — surface: CLI+API.
+
+A boolean context variable, or a numeric one with `bounds`, is part of the model. An action of the form `{ "type": "assign", "params": { "locked": false } }` on a transition sets it; a transition with `actions` and no `target` stays in its state and runs them. How the variable is modelled depends on who assigns or tests it:
+
+| the machine | the model |
+|---|---|
+| one region assigns or tests the variable | the variable is **folded into that region**: its states are `<state>_<variable>_<value>` (`closed_locked_true`), an `assign` moves between them, and a guard on the variable is a transition that exists only where it holds. An event that assigns stays the controller's |
+| more than one region assigns or tests it | the variable is an automaton of its own (`Var_<variable>`) and each `assign` is a `set_<variable>_<value>` label on the assigning transition. Its values are exact, but a step that carries a label two automata share is uncontrollable in the composition, so an event that assigns the variable cannot be withheld by a controller. The translation says so in a warning |
+| nothing assigns or tests it | an automaton of its own, constant at its initial value |
+| some write cannot be read (see Limitations) | **free**: the variable may change to any value of its range at any step and no controller chooses it. A property that holds on every path holds for the machine; a violation may rest on a value the machine never assigns. The translation says why in a warning |
+
+A formula names a folded state as before: `open` is every state of `open` whatever the variable, and `locked_true` is every state where `locked` is true.
+
+```json
+{
+  "id": "door", "initial": "closed", "context": { "locked": true },
+  "states": {
+    "closed": { "on": {
+      "UNLOCK": { "actions": [{ "type": "assign", "params": { "locked": false } }] },
+      "OPEN": { "target": "open", "guard": "locked_false" } } },
+    "open": { "on": { "CLOSE": "closed" } }
+  },
+  "__mununu": { "controllable": ["UNLOCK", "CLOSE"], "uncontrollable": ["OPEN"] }
+}
+```
+
+When an event lists several guarded branches, a later branch stays enabled where an earlier one's guard holds (the model takes either): an over-approximation of the machine's first-match rule.
 
 ### Controllability
 
@@ -72,7 +103,7 @@ Events not classified default to **uncontrollable** (conservative).
 
 - History states (shallow/deep) are not supported
 - Delayed transitions (`after`) are not supported
-- Arbitrary JavaScript actions are ignored — only `assign` with simple values is modeled
+- Only `assign` with constant values on a transition is modelled. Any other action (a named action, a structured action of another type, an `assign` on `entry` or `exit`, an `assign` whose value is an expression) cannot be read, and the variables it may write are then free — see below
 - String context variables are not supported
 - Hierarchy is lost in round-trip (output is flat)
 
@@ -205,7 +236,7 @@ mununu context eval design.btor --adapter btor2 --formula safety_bad_0 --automat
 - **Implicit clock is sound for single-clock designs.** The SV lift counts the clock domains of the flattened netlist — every distinct (clock net, edge) a flop or memory port fires on ([`clock_domains_with_hierarchy`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/adapter/yosys/mod.rs)) — and refuses a design with more than one, naming them (mununu#758; before that only clock-shaped input *names* were refused, so `clk_src` / `clk_dst` lifted silently as one clock). `--merge-clock-domains` (API `merge_clock_domains`) lifts it anyway as an explicit under-approximation: every verb's report then carries the `clock-domains-merged` soundness caveat (in `notes` on `sv verify-auto`, in `lift_notes` on the other `sv` verbs and routes, mununu#1181) and a HOLDS does not transfer to the design.
 - **`async2sync` preserves synchronous structure** for both register cells and `chformal`-lowered assertions.
 - **An `x` constant is any value at every step** (`setundef -anyseq`, mununu#1216): an `'x` the design assigns, in a `default:` branch or as a reset value, is a free value in the model, and every `sv` verb's report says so in an `x-read-as-free` note. Until 0.5.12 it was read as 0 with nothing said. See [verifying RTL](../docs/verifying-rtl.md).
-- **A register starts where the design says, and anywhere else it can** (mununu#1297). A start value is a declaration initializer or the value the reset leaves; the reset is an input named like one (`rst`, `rst_n`, `rst_ni`, …) or the sidecar's `reset_sequence.reset_input`. Every other register starts at each value of its abstraction, and a warning names it. To narrow that, list the values as `bounded_init` on the register's `signals[]` entry. Until 0.5.12 such a register started at 0.
+- **A register starts where the design says, and anywhere else it can** (mununu#1297). A start value is a declaration initializer or the value the reset leaves; the reset is the one declared: the sidecar's `reset_sequence.reset_input`, or, in `verify project`, an `sv-yosys` source's `options.resets`. Nothing is taken from an input's name (mununu#1349): with no reset declared, an input named `rst` is an input like any other, and a declared name that is no 1-bit input of the design gets a warning that lists the inputs. Every other register starts at each value of its abstraction, and a warning names it. To narrow that, list the values as `bounded_init` on the register's `signals[]` entry. Until 0.5.12 such a register started at 0.
 - **Verific check:** the driver refuses to use a Yosys binary built with the commercial Verific frontend (license-incompatible).
 
 See the in-repo `examples/btor2/README.md` for a concrete corpus walkthrough (`safety_demo`, `traffic_light`, `bounded_counter_with_assume`, `fair_arbiter`, `handshake_protocol`).

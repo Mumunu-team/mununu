@@ -413,6 +413,9 @@ pub enum ConfigIssue {
     InvalidSourceId { id: String },
     /// Two `[[sources]]` entries share the same `id`.
     DuplicateSourceId(String),
+    /// mununu#1339 — `[[sources]]` entry's `options.resets` cannot be read as reset
+    /// declarations; `message` says what to write.
+    SourceResetsUnreadable { source_id: String, message: String },
     /// `[[sources]]` entry had an empty `adapter` field.
     EmptyAdapter { source_id: String },
     /// `[[sources]]` entry had an empty `files` list.
@@ -523,6 +526,9 @@ impl fmt::Display for ConfigIssue {
             }
             ConfigIssue::EmptyAdapter { source_id } => {
                 write!(f, "[[sources]] `{source_id}` has empty `adapter`")
+            }
+            ConfigIssue::SourceResetsUnreadable { source_id, message } => {
+                write!(f, "[[sources]] `{source_id}`: {message}")
             }
             ConfigIssue::SourceOptionRemoved {
                 source_id,
@@ -668,6 +674,7 @@ pub const PLAIN_OPTION_KEYS: &[&str] = &[
     "defines",
     "mode",
     "multi_module",
+    "resets",
     "synthesize_automaton",
     "top",
 ];
@@ -684,6 +691,31 @@ pub(crate) fn asks_for_per_module_composition(options: &BTreeMap<String, toml::V
         .get("multi_module")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
+}
+
+/// mununu#1339 — the resets an `sv-yosys` source declares: `options.resets`, an array of
+/// `"signal=low"` / `"signal=high"` strings (the level at which the reset is active), read by
+/// the one parser of `--reset` and of the API's `resets`. Absent: none, and nothing is
+/// inferred. Anything else (not an array, an entry that is no string, a malformed entry) is an
+/// error that says what to write.
+pub(crate) fn declared_resets(
+    options: &BTreeMap<String, toml::Value>,
+) -> Result<Vec<(String, u64)>, String> {
+    let Some(value) = options.get("resets") else {
+        return Ok(Vec::new());
+    };
+    let shape = || {
+        "`options.resets` is an array of strings, each `\"signal=low\"` or `\"signal=high\"` \
+         (for example `resets = [\"rst_ni=low\"]`)"
+            .to_string()
+    };
+    let entries: Vec<String> = value
+        .as_array()
+        .ok_or_else(shape)?
+        .iter()
+        .map(|entry| entry.as_str().map(str::to_string).ok_or_else(shape))
+        .collect::<Result<_, _>>()?;
+    crate::adapter::slang::verify_auto::parse_reset_declarations(&entries, false)
 }
 
 fn path_to_option(p: PathBuf) -> String {
@@ -814,6 +846,15 @@ impl VerifyConfig {
             if source.files.is_empty() {
                 issues.push(ConfigIssue::SourceNoFiles {
                     source_id: source.id.clone(),
+                });
+            }
+            // mununu#1339 — a `resets` that cannot be read is refused here, on both surfaces,
+            // with what to write: a run that dropped it would verify with the reset free and
+            // say nothing.
+            if let Err(message) = declared_resets(&source.options) {
+                issues.push(ConfigIssue::SourceResetsUnreadable {
+                    source_id: source.id.clone(),
+                    message,
                 });
             }
             // N1 (2026-11-04) — the lift is slang-only; a key that used to pick the sv2v +
@@ -1105,7 +1146,8 @@ members = ["light", "ghost"]
     /// of [`PATH_OPTION_KEYS`] (confined), [`EXECUTABLE_OPTION_KEYS`] (refused under a root) or
     /// [`PLAIN_OPTION_KEYS`]. A new path-bearing option nobody classified would otherwise be read
     /// unconfined. The options map does not leave `orchestrator.rs` but for one function of this
-    /// file, `asks_for_per_module_composition`, which reads the plain key `multi_module`; so
+    /// file, `asks_for_per_module_composition`, which reads the plain key `multi_module` (and
+    /// `declared_resets`, which reads the plain key `resets`); so
     /// that file is the whole read surface of the keys that name a path or an executable.
     #[test]
     fn every_option_key_the_orchestrator_reads_is_classified() {
@@ -1128,6 +1170,60 @@ members = ["light", "ghost"]
             assert_eq!(
                 n, 1,
                 "option `{key}` is classified {n} times; add it to one list"
+            );
+        }
+    }
+
+    /// mununu#1339 — an `sv-yosys` source declares its resets in `options.resets`, read by the
+    /// parser of `--reset`; absent is none; a wrong shape says what to write.
+    #[test]
+    fn x1339_a_project_source_declares_its_resets() {
+        let options = |toml_text: &str| -> BTreeMap<String, toml::Value> {
+            toml::from_str(toml_text).expect("toml")
+        };
+        assert_eq!(declared_resets(&options("top = \"m\"")), Ok(Vec::new()));
+        assert_eq!(
+            declared_resets(&options("resets = [\"rst_ni=low\", \"sw_rst=high\"]")),
+            Ok(vec![("rst_ni".to_string(), 1), ("sw_rst".to_string(), 0)])
+        );
+        for wrong in ["resets = \"rst_ni=low\"", "resets = [1]"] {
+            let err = declared_resets(&options(wrong)).expect_err(wrong);
+            assert!(err.contains("resets = [\"rst_ni=low\"]"), "{err}");
+        }
+        let err = declared_resets(&options("resets = [\"rst_ni=asserted\"]")).expect_err("level");
+        assert!(err.contains("SIGNAL=low or SIGNAL=high"), "{err}");
+    }
+
+    /// mununu#1339 — a project whose source declares a reset the tool cannot read does not
+    /// validate, and the issue says what to write; a readable declaration and none both do.
+    #[test]
+    fn x1339_an_unreadable_reset_declaration_is_a_validation_issue() {
+        let project = |resets: &str| {
+            VerifyConfig::from_toml(&format!(
+                "[project]\nname = \"p\"\n\n[[sources]]\nid = \"system\"\nadapter = \"sv-yosys\"\n\
+                 files = [\"top.sv\"]\n\n[sources.options]\n{resets}\n\n[composition]\n\
+                 semantics = \"synchronous\"\nmembers = [\"system\"]\n"
+            ))
+            .expect("the project parses")
+        };
+        for readable in ["", "resets = [\"rst_ni=low\"]"] {
+            assert_eq!(project(readable).validate(), Vec::new(), "{readable}");
+        }
+        for unreadable in [
+            "resets = \"rst_ni=low\"",
+            "resets = [1]",
+            "resets = [\"rst_ni=asserted\"]",
+        ] {
+            let issues = project(unreadable).validate();
+            let [ConfigIssue::SourceResetsUnreadable { source_id, message }] = issues.as_slice()
+            else {
+                panic!("{unreadable}: {issues:?}");
+            };
+            assert_eq!(source_id, "system");
+            let shown = issues[0].to_string();
+            assert!(
+                shown.contains("`system`") && shown.contains(message),
+                "{shown}"
             );
         }
     }

@@ -21,7 +21,7 @@
 //! verdicts are the verify framework's explicit evaluation of the composed model and of the
 //! flattened one.
 
-use crate::sv_per_instance_lift::{project, verdicts};
+use crate::sv_per_instance_lift::{held_reset, project, refusal, verdicts};
 use mununu_core::adapter::AdapterOptions;
 use mununu_core::adapter::yosys::YosysOptions;
 use mununu_core::adapter::yosys::multi_module::{clts_to_ctxdsl, compose_sv_multi_module};
@@ -136,7 +136,7 @@ fn x1249_the_composition_models_the_top_module_on_every_row() {
         let flattened_names: Vec<&str> = signals.iter().map(|(_, flat, _)| *flat).collect();
         let flattened = verdicts(
             &project(
-                "adapter = \"sv-yosys\"\nfiles = [\"top.sv\"]\n\n[sources.options]\ntop = \"top\"",
+                "adapter = \"sv-yosys\"\nfiles = [\"top.sv\"]\n\n[sources.options]\ntop = \"top\"\nresets = [\"rst=high\"]",
                 &flattened_names,
             ),
             dir.path(),
@@ -148,7 +148,7 @@ fn x1249_the_composition_models_the_top_module_on_every_row() {
             per_module_btor: true,
             ..Default::default()
         };
-        let composition = compose_sv_multi_module(&design, &AdapterOptions::default(), &yopts)
+        let composition = compose_sv_multi_module(&design, &held_reset(), &yopts)
             .unwrap_or_else(|err| panic!("{what}: the composition failed: {err}\n{design}"));
         let ctxdsl = clts_to_ctxdsl(&composition.composed, "Circuit", "system")
             .unwrap_or_else(|err| panic!("{what}: the composed model is not emitted: {err}"));
@@ -277,6 +277,41 @@ fn x1249_a_port_wider_than_one_bit_between_components_is_refused() {
     }
 }
 
+/// mununu#1398 on the real lift, as mununu#1400 left it. The registers of these designs sit
+/// behind an asynchronous reset, and yosys writes each as an unnamed cell under a mux of the
+/// reset, with the register's name on the mux. With the reset not declared, the name is on no
+/// cell of the flattened model.
+///
+/// * A 2-bit name (`cnt`) is refused, naming the atom: the model has no value for it. This is
+///   the refusal of mununu#1398, where `cnt == 1` was false at every state before it.
+/// * A 1-bit name (`a`) was refused the same way until mununu#1400; a 1-bit net a property
+///   reads now has its value in every state, and the verdicts are the design's: `a` follows
+///   `go`, so it can rise. On the parent of mununu#1398 `never_rises` HELD for it.
+#[test]
+fn x1398_a_property_over_a_name_no_cell_carries_is_refused_on_the_flattened_lift() {
+    if !crate::support::slang_lift_available() {
+        eprintln!("skip: no yosys that reads SystemVerilog");
+        return;
+    }
+    const SOURCE: &str =
+        "adapter = \"sv-yosys\"\nfiles = [\"top.sv\"]\n\n[sources.options]\ntop = \"top\"";
+    let design = top("  logic [1:0] cnt;\n\
+         \x20 always_ff @(posedge clk or posedge rst) if (rst) cnt <= 2'd0; else cnt <= cnt + 2'd1;\n\
+         \x20 logic b;\n  child u_b(.clk(clk), .rst(rst), .d(a & b), .q(b));\n");
+    let dir = tempfile::tempdir().expect("a directory");
+    std::fs::write(dir.path().join("top.sv"), &design).expect("the design is written");
+    let why = refusal(&project(SOURCE, &["cnt"]), dir.path());
+    assert!(
+        why.contains("`cnt == 1`") && why.contains("`cnt`"),
+        "the refusal names the atom and the variable: {why}"
+    );
+    assert_eq!(
+        verdicts(&project(SOURCE, &["a"]), dir.path(), 1),
+        vec![(true, false)],
+        "(can rise, never rises) of the 1-bit `a`, reset not declared"
+    );
+}
+
 /// The reproducer of mununu#1249, as the issue wrote it: the top ties an instance input to a
 /// constant through its own logic, and the composition said the instance's output can rise.
 /// Fails on the parent: `b_never_rises` VIOLATED, `b_can_rise` SATISFIED.
@@ -291,7 +326,7 @@ fn x1249_a_constant_the_top_ties_to_an_instance_input_is_in_the_composed_model()
     std::fs::write(dir.path().join("top.sv"), &design).expect("the design is written");
     let composed = verdicts(
         &project(
-            "adapter = \"sv-yosys\"\nfiles = [\"top.sv\"]\n\n[sources.options]\nmulti_module = true\ntop = \"top\"",
+            "adapter = \"sv-yosys\"\nfiles = [\"top.sv\"]\n\n[sources.options]\nmulti_module = true\ntop = \"top\"\nresets = [\"rst=high\"]",
             &["u_b__q"],
         ),
         dir.path(),

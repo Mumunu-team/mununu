@@ -96,9 +96,29 @@ included, and hold at **every** state. So is a misspelled name.
 
 Before mununu#1106 both `flag == true` and `flag == false` returned *every*
 state, so a safety property written over a `bool` was vacuous and a
-reachability property spuriously held; now neither evaluates. A bare unknown
-name with no comparison (`nosuchpred`) is no variable expression and falls to
-the documented under-approximation for an unknown predicate: assumed false.
+reachability property spuriously held; now neither evaluates.
+
+Two more cases are refused since mununu#1398, where they were read as false at
+every state (so their negation held everywhere):
+
+- A bare unknown name with no comparison (`nosuchpred`) in a formula of a
+  document is refused when the document is loaded, with the predicates the
+  automaton has. Before, a model whose states carry values let any name
+  through.
+- A comparison (`a == 1`) on a model none of whose states carries a value is
+  refused like the misspelt variable above; the error lists no variable,
+  because there is none.
+
+**A bare name over a 0/1 variable** (mununu#1400,
+[`boolean_variable_bits`](../crates/mununu-core/src/context_dsl/state_matching.rs)). A bare
+atom that is no predicate and no state's name, and that names a variable whose
+value is `0` or `1` at **every** state of the model, reads as `name == 1`:
+with `var busy : i64 = 0;` that only ever holds 0 or 1, `mu X. (busy || <> X)`
+is `mu X. ((busy == 1) || <> X)`. A variable that takes any other value is
+not read as true or false; the atom is refused and the error shows the
+comparison to write (`n == 2`). The reading depends on the values the model
+has, so a counter you later let reach 2 stops binding bare: write the
+comparison when the variable is not a flag.
 
 **Rules.**
 
@@ -154,8 +174,8 @@ Initial states satisfying: 0/1     ← FALSE from reset
 
 ## 5. `summarize` shows the declared automaton; `eval` runs the unrolled one
 
-> Source of truth: [`context_summarize`](../crates/mununu-cli/src/main.rs#L8632)
-> vs [`context_eval`](../crates/mununu-cli/src/main.rs#L8717) — surface: CLI.
+> Source of truth: [`context_summarize`](../crates/mununu-cli/src/main.rs#L8634)
+> vs [`context_eval`](../crates/mununu-cli/src/main.rs#L8719) — surface: CLI.
 
 `context summarize` reports `state_count` from the **declared** `states`
 block. `context eval` evaluates over the **unrolled** product of states and
@@ -225,8 +245,9 @@ becomes **Controllable**. Two automata sharing a label then both claim
 ownership:
 
 ```
-failed to realise context 'T': controllable alphabet element 'label 'tick'
-is controllable in both 'P' and 'Q'' already claimed by another CLTS
+failed to realise context 'T': label(s) controllable in more than one
+automaton: `tick` (`P`, `Q`). A label is controllable in the one automaton
+that decides it: …
 ```
 
 Declaring the block — **even empty** — switches to explicit classification,
@@ -440,6 +461,25 @@ This is why the worked example in
 [`v10_mem_fabric_client_mux`](../examples/verify/v10_mem_fabric_client_mux/README.md)
 carries a four-word stream rather than a one-word one: a duplicate needs two
 words to state, and a skip needs a dropped word *and its successor*.
+
+## C. Shared state across processes: the transition is atomic, the implementation may not be
+
+> Concept: a transition whose guard reads shared state and whose effect writes it is atomic in CTXDSL, and atomic in the implementation only if one statement or one locked transaction makes it so.
+
+Part II §A for the case where the shared state is a database row that several processes write —
+a web server and a background worker, each in several containers. A check-then-write on that row
+("read the status, decide, write the new status") modelled as one transition asserts that nothing
+can happen in between, which in the implementation is true only for a single conditional
+`UPDATE … WHERE …` or a transaction that holds the row lock from the read to the commit. An
+in-process lock protects neither, because the contenders are not in one process.
+
+[`ctxdsl-postgresql-synchronization.md`](ctxdsl-postgresql-synchronization.md) gives the criteria
+for when a model needs a synchronization mechanism, how to split the step to expose the race as a
+property violation, the mapping from each modelled mechanism (atomic guarded transition, lock
+automaton, try-acquire, lock ordering, abort) to its PostgreSQL construct with the conditions
+under which it is faithful, the properties and their caveats, and how a counterexample becomes a
+deterministic two-connection test. The worked models, each validated with mununu 0.5.12, are in
+[`examples/db_synchronization/`](../examples/db_synchronization/README.md).
 
 ## What CTXDSL correctly does not do
 

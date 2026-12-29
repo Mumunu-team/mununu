@@ -233,7 +233,14 @@ pub fn parse_params(entries: &[String]) -> Result<Vec<(String, String)>, String>
 /// ([`cdc_lint`](crate::adapter::cdc_lint::cdc_lint)). The merged BTOR2 serves only the gray-step
 /// query on a bus's source register, which is exact there (see `gray_step_verdict`). The lift
 /// stages the primary source as `work.sv`; path locations name it `lift.primary_name` instead.
-pub fn sv_cdc_lint(lift: &SvLift) -> Result<crate::adapter::cdc_lint::CdcReport, String> {
+///
+/// `resets` are the declared resets (`--reset SIGNAL=low|high`, API `resets`): the gray-step
+/// query starts from the state they leave and holds them inactive; with none declared nothing is
+/// held and nothing is inferred (mununu#1342).
+pub fn sv_cdc_lint(
+    lift: &SvLift,
+    resets: &[(String, u64)],
+) -> Result<crate::adapter::cdc_lint::CdcReport, String> {
     let primary_name = lift.primary_name.as_str();
     let (source, yopts) = lift.staged()?;
     // mununu#1148 — the lint always merges: it reads the domains it lints, lists them in its
@@ -246,10 +253,11 @@ pub fn sv_cdc_lint(lift: &SvLift) -> Result<crate::adapter::cdc_lint::CdcReport,
     };
     let lifted = sv_to_btor2_with_blackboxes(&source, &yopts)
         .map_err(|e| format!("SV → BTOR2 (yosys-slang): {}", e.message))?;
+    let held = crate::adapter::btor2::reset_init::hold_declared_resets(&lifted.btor2, resets)?;
     let mut report = crate::adapter::cdc_lint::cdc_lint(
         &lifted.flat_netlist_json,
         &lifted.clock_domains,
-        Some(&lifted.btor2),
+        Some(&held),
     )?;
     for c in &mut report.crossings {
         for step in &mut c.path {
@@ -349,7 +357,7 @@ pub fn sv_verify_recoverability_with_predicates(
     target: &str,
     extra_predicates: &[PredicateSpec],
 ) -> Result<Lifted<PropertyVerdict>, String> {
-    sv_verify_recoverability_explained(lift, target, extra_predicates, &[])
+    sv_verify_recoverability_explained(lift, target, extra_predicates, &[], &[])
         .map(|l| l.map(|(v, _, _)| v))
 }
 
@@ -360,6 +368,7 @@ pub fn sv_verify_recoverability_explained(
     target: &str,
     extra_predicates: &[PredicateSpec],
     pins: &[(String, u64)],
+    resets: &[(String, u64)],
 ) -> Result<
     Lifted<(
         PropertyVerdict,
@@ -373,9 +382,9 @@ pub fn sv_verify_recoverability_explained(
     })?;
     lift.lift_named(LiftReader::Recoverability)?.try_map_noting(
         |(lifted, names)| -> Result<_, String> {
-            let (btor2, applied) = crate::adapter::recoverability::apply_pins(&lifted, pins)?;
-            let start =
-                crate::adapter::recoverability::start_value_notes(&lifted, &btor2, &applied);
+            let (btor2, applied) =
+                crate::adapter::recoverability::apply_pins(&lifted, resets, pins, &[])?;
+            let start = crate::adapter::recoverability::start_value_notes(&btor2, resets);
             let (verdict, mut attribution) =
                 crate::adapter::recoverability::verify_recoverability_explained(
                     &btor2,
@@ -390,8 +399,8 @@ pub fn sv_verify_recoverability_explained(
 }
 
 /// `sv verify-recoverability --refine` — lift SV and decide `AG EF target`, returning the canonical
-/// verdict PLUS a structured [`VerdictRefinement`]: a `Vacuous` witness, an auto `config_partition`
-/// over the detected reset, a `bot_diagnosis` hint, and — when `discover_assumptions` is set and the
+/// verdict PLUS a structured [`VerdictRefinement`]: a `Vacuous` witness, a `config_partition` over
+/// the inputs `config_specs` names (none is inferred, mununu#1342), a `bot_diagnosis` hint, and — when `discover_assumptions` is set and the
 /// property does not hold — discovered `holds_under` assumptions. The refinement is diagnostic-only — it
 /// never changes the canonical verdict. Sidecar-free (operates on the same lift as the plain verb).
 pub fn sv_verify_recoverability_refined(
@@ -408,6 +417,7 @@ pub fn sv_verify_recoverability_refined(
         config_specs,
         discover_assumptions,
         &[],
+        &[],
     )
     .map(|l| l.map(|(v, r, _, _)| (v, r)))
 }
@@ -417,12 +427,12 @@ pub fn sv_verify_recoverability_refined(
 pub type RefinedRecoverability = (
     PropertyVerdict,
     crate::verdict::VerdictRefinement,
-    Option<crate::adapter::recoverability::RecoverabilityAttribution>,
+    crate::adapter::recoverability::RecoverabilityAttribution,
     Vec<String>,
 );
 
 /// [`sv_verify_recoverability_refined`] that also returns the [`RecoverabilityAttribution`] of
-/// the canonical verdict (`None` only when the target atom did not parse).
+/// the canonical verdict.
 pub fn sv_verify_recoverability_refined_explained(
     lift: &SvLift,
     target: &str,
@@ -430,15 +440,16 @@ pub fn sv_verify_recoverability_refined_explained(
     config_specs: &[(String, Vec<u64>)],
     discover_assumptions: bool,
     pins: &[(String, u64)],
+    resets: &[(String, u64)],
 ) -> Result<Lifted<RefinedRecoverability>, String> {
     parse_predicate_expr(target).map_err(|e| {
         format!("recoverability target `{target}` is not a register-comparison atom: {e}")
     })?;
     lift.lift_named(LiftReader::Recoverability)?.try_map_noting(
         |(lifted, names)| -> Result<_, String> {
-            let (btor2, applied) = crate::adapter::recoverability::apply_pins(&lifted, pins)?;
-            let start =
-                crate::adapter::recoverability::start_value_notes(&lifted, &btor2, &applied);
+            let (btor2, applied) =
+                crate::adapter::recoverability::apply_pins(&lifted, resets, pins, config_specs)?;
+            let start = crate::adapter::recoverability::start_value_notes(&btor2, resets);
             let (verdict, refinement, mut attribution) =
                 crate::adapter::recoverability::verify_recoverability_refined_explained(
                     &btor2,
@@ -446,10 +457,8 @@ pub fn sv_verify_recoverability_refined_explained(
                     extra_predicates,
                     config_specs,
                     discover_assumptions,
-                );
-            if let Some(a) = attribution.as_mut() {
-                a.trace = a.trace.take().map(|t| names.tidy(t));
-            }
+                )?;
+            attribution.trace = attribution.trace.take().map(|t| names.tidy(t));
             Ok(((verdict, refinement, attribution, applied), start))
         },
     )
@@ -487,18 +496,22 @@ pub fn sv_check_fsm(
     lift: &SvLift,
     max_width: u32,
     liveness: Option<&[(String, u64)]>,
+    resets: &[(String, u64)],
 ) -> Result<Lifted<FsmCheck>, String> {
     lift.lift_with_notes(fsm_check_reader(liveness.is_some()))?
         .try_map_noting(|btor2| {
             let check = FsmCheck {
-                registers: crate::adapter::fsm_scan::fsm_encoding_scan(&btor2, max_width)?,
+                registers: crate::adapter::fsm_scan::fsm_encoding_scan(&btor2, max_width, resets)?,
                 liveness: liveness
                     .map(|terminal| {
-                        crate::adapter::fsm_scan::fsm_liveness_scan(&btor2, max_width, terminal)
+                        crate::adapter::fsm_scan::fsm_liveness_scan(
+                            &btor2, max_width, terminal, resets,
+                        )
                     })
                     .transpose()?,
             };
-            let start = crate::adapter::fsm_scan::start_value_notes(&btor2, liveness.is_some());
+            let start =
+                crate::adapter::fsm_scan::start_value_notes(&btor2, liveness.is_some(), resets);
             Ok::<_, String>((check, start))
         })
 }
@@ -926,6 +939,16 @@ fn smt_confirms_tracking(
     })
 }
 
+/// mununu#1171 — what the moving-address rule does not read, said in every finding of it: the
+/// rule looks for a register that tracks the address, not at how the data is consumed. A
+/// registered-output FIFO whose valid bit covers the cycle after the head moves is correct and
+/// is still reported.
+pub const VALID_GATED_READ_EXCEPTION: &str = "The rule does not read how the data is consumed. \
+    Known exception: when a valid bit is low in every cycle after the address moves and the \
+    data is read only under that valid bit (a valid-gated FIFO head), the data is never \
+    consumed stale and this finding does not apply. The rule cannot check that (a mununu \
+    limitation, nothing to change in the design): waive the finding for that signal.";
+
 /// mununu#496 — flag a **registered array read whose address register can change
 /// in the same cycle its data is consumed**, with nothing recording which address
 /// the current data corresponds to.
@@ -1124,7 +1147,7 @@ fn lint_registered_array_read_moving_address(btor2: &str) -> Result<Vec<SvLintFi
                  alongside it — so `{data}` and the live `{address}` are a pair that never \
                  coexisted. Register the address alongside the data — add a register that \
                  captures `{address}` in the same cycle as the read — and consume that instead \
-                 of the live `{address}`."
+                 of the live `{address}`. {VALID_GATED_READ_EXCEPTION}"
             ),
         });
     }
@@ -1436,6 +1459,23 @@ mod tests {
         );
     }
 
+    /// mununu#1171 — the finding says what the rule does not read (how the data is consumed)
+    /// and names the one form where it does not apply, so a consumer waives a valid-gated head
+    /// on the tool's word. The exception names no flag: `sv lint` has none to waive a finding.
+    #[test]
+    fn x1171_the_moving_address_finding_names_the_valid_gated_exception() {
+        let f = lint_registered_array_read_moving_address(SLANG_REGISTERED_READ_MOVING_ADDR)
+            .expect("lint");
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(
+            f[0].detail.ends_with(VALID_GATED_READ_EXCEPTION),
+            "{}",
+            f[0].detail
+        );
+        assert!(VALID_GATED_READ_EXCEPTION.contains("a mununu limitation"));
+        assert!(!VALID_GATED_READ_EXCEPTION.contains("--"));
+    }
+
     #[test]
     fn flags_registered_array_read_against_a_moving_address() {
         let f = lint_registered_array_read_moving_address(SLANG_REGISTERED_READ_MOVING_ADDR)
@@ -1690,6 +1730,44 @@ mod tests {
             !names.contains(&"ones8.v"),
             "the function-arg `ones8.v` must NOT be flagged (mununu#475 item 1): {findings:?}"
         );
+    }
+
+    /// mununu#1384 — through the lift: a register that takes the word a 256-word memory holds
+    /// at a free address. The exact engine does not carry the memory, so the cube ladder
+    /// answers, and on a target that is not an equality it answers `unknown`. The attribution
+    /// says where it stopped, with and without `--refine`.
+    #[test]
+    #[ignore = "requires the mununu-sva image (yosys + slang + z3); run by the e2e sweep"]
+    fn e2e_x1384_an_unknown_of_sv_verify_recoverability_says_where_the_ladder_stopped() {
+        use crate::adapter::recoverability::{LadderStop, RecoverabilityEngine};
+        let lift = lift_of(
+            "module mem_read (input logic clk, input logic we, input logic [7:0] wa,\n\
+             \x20                input logic [7:0] ra, input logic [31:0] d);\n\
+             \x20 logic [31:0] mem [0:255];\n  logic [31:0] st = 32'd0;\n\
+             \x20 always_ff @(posedge clk) begin\n\
+             \x20   if (we) mem[wa] <= d;\n    st <= mem[ra];\n  end\nendmodule\n",
+        );
+        let resets: [(String, u64); 0] = [];
+        let (verdict, attribution, _) =
+            sv_verify_recoverability_explained(&lift, "st != 0", &[], &[], &resets)
+                .expect("the verb runs")
+                .result;
+        assert_eq!(verdict, PropertyVerdict::Unknown);
+        assert_eq!(attribution.engine, RecoverabilityEngine::CubeLadder);
+        assert_eq!(attribution.ladder_stop, Some(LadderStop::TargetNotEquality));
+        let (verdict, _, attribution, _) = sv_verify_recoverability_refined_explained(
+            &lift,
+            "st != 0",
+            &[],
+            &[],
+            false,
+            &[],
+            &resets,
+        )
+        .expect("the refined verb runs")
+        .result;
+        assert_eq!(verdict, PropertyVerdict::Unknown);
+        assert_eq!(attribution.ladder_stop, Some(LadderStop::TargetNotEquality));
     }
 
     // P2 industrial anchor — recoverability on REAL OpenTitan RTL. From every reachable
@@ -1986,7 +2064,8 @@ endmodule
             merge_clock_domains: false,
             ..Default::default()
         };
-        let findings = sv_check_fsm(&lift, DEFAULT_FSM_MAX_WIDTH, None)
+        let findings = // The design's reset, declared (`--reset rst_n=low`): nothing is inferred (mununu#1342).
+        sv_check_fsm(&lift, DEFAULT_FSM_MAX_WIDTH, None, &[("rst_n".to_string(), 1)])
             .expect("sv check-fsm runs")
             .result
             .registers;

@@ -1,6 +1,6 @@
 # Consumer briefing: three verdict fixes that shipped without a briefing — SAT BMC under constraints, disagreeing justice rungs, resume over an edited header (2026-11)
 
-> Source of truth: [`dynamic_search`](../../crates/mununu-core/src/adapter/btor2/sat_bmc.rs#L341), [`merge_parallel_rungs`](../../crates/mununu-core/src/adapter/justice.rs#L518) and [`run_fingerprint`](../../crates/mununu-core/src/adapter/resume.rs#L274) — surface: CLI+API — every verb that runs the reach portfolio (`btor2 verify`, `sv verify-auto` and the verbs built on them, with their `POST /api/v1/…` peers); `btor2 verify-justice` / `sv verify-liveness` with `--parallel-rungs`; `sv verify-auto --resume-from` / API `resume_from`
+> Source of truth: [`dynamic_search`](../../crates/mununu-core/src/adapter/btor2/sat_bmc.rs), [`merge_parallel_rungs`](../../crates/mununu-core/src/adapter/justice.rs) and [`run_fingerprint`](../../crates/mununu-core/src/adapter/resume.rs) — surface: CLI+API — every verb that runs the reach portfolio (`btor2 verify`, `sv verify-auto` and the verbs built on them, with their `POST /api/v1/…` peers); `btor2 verify-justice` / `sv verify-liveness` with `--parallel-rungs`; `sv verify-auto --resume-from` / API `resume_from`
 
 **Audience:** rosf, monono, mununu-ui, and anyone who reads a SAT BMC depth claim, a justice row run with `--parallel-rungs`, or a resumed `sv verify-auto` run.
 

@@ -29,6 +29,7 @@ adapter = "sv-yosys"
 [sources.options]
 top = "three_wide"
 sidecar = "three_wide.mununu.json"
+resets = ["rst_ni=low"]
 
 [alphabet]
 strategy = "direct"

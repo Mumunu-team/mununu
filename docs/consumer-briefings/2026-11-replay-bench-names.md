@@ -1,6 +1,6 @@
 # Consumer briefing: the replay testbench holds every name it writes to a grammar (2026-11)
 
-> Source of truth: [`bench_refusal`](../../crates/mununu-core/src/adapter/verilator/replay.rs#L175) — surface: CLI+API — `sv verify-auto --emit-testbench DIR [--tb-clock PORT] [--replay]` / `POST /api/v1/sv/verify-auto` with `emit_testbench: true` (and `tb_clock`, `replay`)
+> Source of truth: [`bench_refusal`](../../crates/mununu-core/src/adapter/verilator/replay.rs) — surface: CLI+API — `sv verify-auto --emit-testbench DIR [--tb-clock PORT] [--replay]` / `POST /api/v1/sv/verify-auto` with `emit_testbench: true` (and `tb_clock`, `replay`)
 
 **Audience:** anyone who replays a counterexample under Verilator (`--emit-testbench`, `--replay`, `emit_testbench` / `replay` over HTTP), who passes `--tb-clock` / `tb_clock`, or who reads `trace.replay.testbench.skipped`.
 

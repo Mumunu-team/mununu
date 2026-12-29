@@ -28,7 +28,7 @@
 // SOUNDNESS posture:
 //
 // The peripheral model is an OVER-approximation in the safe direction:
-// it has `tick` transitions allowing the peripheral to make progress
+// it has `periph_tick` transitions allowing the peripheral to make progress
 // autonomously, but does not assume a specific cycle count. Properties
 // proven under this model transfer to any real silicon that conforms
 // to the protocol-spec ordering — which is the verification claim that
@@ -51,6 +51,7 @@ context UartCrossBoundaryVerification {
         label wr_data_byte;
         label wr_ctrl_tx_start;
         label tick;
+        label periph_tick;
         label reset;
     }
 
@@ -100,12 +101,15 @@ context UartCrossBoundaryVerification {
             // The peripheral does not "drive" the bus labels — the
             // firmware does. From the verifier's perspective, all the
             // shared labels are firmware-controllable; the peripheral
-            // observes them and updates its state. Internal `tick` is
-            // an uncontrollable environment event modelling autonomous
-            // peripheral progress (the silicon ticking forward without
-            // firmware initiative).
+            // observes them and updates its state. Internal `periph_tick`
+            // models autonomous peripheral progress (the silicon ticking
+            // forward without firmware initiative). It is the peripheral's
+            // own label, not the firmware's `tick`: a label has one owner in
+            // a composition (mununu#1354), and under one shared name the two
+            // synchronised, so the peripheral could only make progress while
+            // the firmware was polling.
             internal {
-                label tick;
+                label periph_tick;
             }
 
             states {
@@ -123,7 +127,7 @@ context UartCrossBoundaryVerification {
                 transition Idle -> Idle on label rd_status_tx_busy;
                 transition Idle -> Loaded on label wr_data_byte;
                 transition Idle -> Idle on label reset;
-                transition Idle -> Idle on label tick;
+                transition Idle -> Idle on label periph_tick;
 
                 // Loaded: byte is in DATA, firmware may now trigger
                 // start or read status (still "not busy" until start
@@ -132,7 +136,7 @@ context UartCrossBoundaryVerification {
                 transition Loaded -> Loaded on label wr_data_byte;
                 transition Loaded -> Transmitting on label wr_ctrl_tx_start;
                 transition Loaded -> Idle on label reset;
-                transition Loaded -> Loaded on label tick;
+                transition Loaded -> Loaded on label periph_tick;
 
                 // Transmitting: firmware sees STATUS.tx_busy = 1;
                 // autonomous tick eventually drops the peripheral
@@ -140,7 +144,7 @@ context UartCrossBoundaryVerification {
                 // transition from Transmitting — that's the protocol
                 // violation the verifier would catch.
                 transition Transmitting -> Transmitting on label rd_status_tx_busy;
-                transition Transmitting -> Idle on label tick;
+                transition Transmitting -> Idle on label periph_tick;
                 transition Transmitting -> Idle on label reset;
             }
         }

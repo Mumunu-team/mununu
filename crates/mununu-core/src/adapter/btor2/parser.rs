@@ -6,7 +6,7 @@
 
 use super::ast::*;
 use crate::adapter::{AdapterError, AdapterErrorKind, SourceLocation};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub fn parse(content: &str) -> Result<Btor2File, AdapterError> {
     let mut file = Btor2File::default();
@@ -523,7 +523,8 @@ pub fn collect_symbols(file: &Btor2File) -> HashMap<Nid, String> {
     // symbol annotation through `flatten` + `async2sync` + `dffunmap`.
     //
     // mununu#711 — and only along a VALUE-PRESERVING path ([`follow_state_alias`]: a `uext` /
-    // `sext` by 0, the async-reset `ite` with a constant arm). Width alone is not identity: a
+    // `sext` by 0, the async-reset `ite` of a PINNED reset, whose condition is a constant; a
+    // reset still free is a function of that input, mununu#1346). Width alone is not identity: a
     // bit-swapped struct port (`esc_rx_o = {resp_p, resp_n}` over the flop `{resp_nq, resp_pq}`)
     // or an inverted output (`out_n = ~q`) reached its register here, and every evaluator then
     // read the raw register for the name — a false HOLDS on `AG(out_n == 0)`. Such a node keeps
@@ -536,7 +537,7 @@ pub fn collect_symbols(file: &Btor2File) -> HashMap<Nid, String> {
             ..
         } = &line.node
             && let Some(state_nid) =
-                follow_state_alias(file, line.nid, true, &mut std::collections::HashSet::new())
+                follow_state_alias(file, line.nid, MuxReading::Constant, &mut HashSet::new())
         {
             let op_width = bv_width(file, *op_sort);
             let state_width = file.lookup(state_nid).and_then(|l| match &l.node {
@@ -583,8 +584,8 @@ pub fn collect_symbols(file: &Btor2File) -> HashMap<Nid, String> {
             && let Some(state_nid) = follow_state_alias(
                 file,
                 signal.nid(),
-                true,
-                &mut std::collections::HashSet::new(),
+                MuxReading::Constant,
+                &mut HashSet::new(),
             )
         {
             let signal_width = bv_width_of_operand(file, *signal);
@@ -982,13 +983,88 @@ pub fn resolve_state_by_symbol(file: &Btor2File, symbol: &str) -> Option<Nid> {
 /// Followed edges:
 /// - the state itself; an `output` of a passthrough; `uext`/`sext` by 0 (a
 ///   Yosys rename);
-/// - when `allow_reset_mux` is set, the async-reset register mux that `async2sync`
-///   emits (`q = rst_n ? state : resetval`): with the reset pinned (`rst_n` became a
-///   constant), into the branch the constant selects; with the reset still a free
-///   input, the arm that is the state when the other arm is the reset value. A mux
-///   on internal logic is a function, not an alias, however its arms look.
+/// - when `allow_reset_mux` is set, an `ite` whose condition is a CONSTANT, into the branch
+///   the constant selects. That is the async-reset register mux `async2sync` emits
+///   (`q = rst_n ? state : resetval`) once its reset is pinned inactive.
+///
+/// SOUNDNESS: the per-reset fact is in the model, not in the flag. A declared reset is a
+/// constant there (the pin), so its mux is followed; a reset the run did not declare is
+/// still a free input, its mux is a function of that input, and the name is NOT the state:
+/// with `rst_n` declared and `clr_n` free, `b = clr_n ? b_q : 0` is 0 whenever `clr_n` is
+/// low, whatever `b_q` holds (mununu#1346 — read as `b_q` it gave a false HOLDS and a false
+/// VIOLATED on `sv verify-auto`). The same holds for a mux on any other free input
+/// (`o = bypass_i ? '0 : q`) and for one on internal logic (mununu#792). Cases and the test
+/// that pins them: `x1346_a_value_alias_follows_a_mux_only_on_a_constant_condition`.
 pub fn resolve_state_alias(file: &Btor2File, symbol: &str, allow_reset_mux: bool) -> Option<Nid> {
-    let start = file.lines.iter().find_map(|l| match &l.node {
+    let mux = if allow_reset_mux {
+        MuxReading::Constant
+    } else {
+        MuxReading::None
+    };
+    follow_state_alias(file, named_node(file, symbol)?, mux, &mut HashSet::new())
+}
+
+/// The register a name STANDS FOR, for a caller that picks a register by name (a mutation
+/// or fault target, the list of them) and does not read the name's value: every edge of
+/// [`resolve_state_alias`], and also the async-reset mux on a reset that is still a free
+/// input (`q = rst_n ? state : resetval`, the arm that is the state when the other is a
+/// constant), which is how a design names its register before any reset is pinned.
+///
+/// Not a value alias: while that input is at its other level the name and the state differ.
+/// A mux of the same shape on a free input that is no reset (`o = bypass_i ? '0 : q`) is
+/// read the same way, so `o` picks `q`.
+pub fn resolve_register_behind(file: &Btor2File, symbol: &str) -> Option<Nid> {
+    follow_state_alias(
+        file,
+        named_node(file, symbol)?,
+        MuxReading::ConstantOrFreeInput,
+        &mut HashSet::new(),
+    )
+}
+
+/// mununu#1346 — for a refusal: `symbol` is a register seen through the reset-shaped mux of a
+/// free input (`q = rst_n ? state : resetval`), so it has no value alias, and holding that
+/// input makes it one. The inputs such muxes are on, by name. Empty when the name is a value
+/// alias already or names no register.
+pub fn free_inputs_muxing_a_register(file: &Btor2File, symbol: &str) -> Vec<String> {
+    use crate::adapter::btor2::ast::Op;
+    if resolve_state_alias(file, symbol, true).is_some()
+        || resolve_register_behind(file, symbol).is_none()
+    {
+        return Vec::new();
+    }
+    let names = collect_symbols(file);
+    let mut found: Vec<String> = Vec::new();
+    let mut seen: HashSet<Nid> = HashSet::new();
+    let mut work: Vec<Nid> = named_node(file, symbol).into_iter().collect();
+    while let Some(nid) = work.pop() {
+        if !seen.insert(nid) {
+            continue;
+        }
+        match file.lookup(nid).map(|l| &l.node) {
+            Some(Node::Output { signal, .. }) => work.push(signal.nid()),
+            Some(Node::Op { op, args, .. }) => {
+                if *op == Op::Ite
+                    && args.len() == 3
+                    && constant_condition(file, args[0]).is_none()
+                    && is_primary_input(file, args[0])
+                    && let Some(name) = names.get(&args[0].nid())
+                    && !found.contains(name)
+                {
+                    found.push(name.clone());
+                }
+                work.extend(args.iter().map(|a| a.nid()));
+            }
+            _ => {}
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The node a symbol names: a state, an operator or an output.
+fn named_node(file: &Btor2File, symbol: &str) -> Option<Nid> {
+    file.lines.iter().find_map(|l| match &l.node {
         Node::State {
             symbol: Some(s), ..
         }
@@ -999,16 +1075,25 @@ pub fn resolve_state_alias(file: &Btor2File, symbol: &str, allow_reset_mux: bool
             symbol: Some(s), ..
         } if s == symbol => Some(l.nid),
         _ => None,
-    })?;
-    let mut visited = std::collections::HashSet::new();
-    follow_state_alias(file, start, allow_reset_mux, &mut visited)
+    })
+}
+
+/// Which `ite` an alias walk goes through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MuxReading {
+    /// None: renames only.
+    None,
+    /// One whose condition is a constant, into the selected branch. Value-identical.
+    Constant,
+    /// Also the reset-shaped mux on a free input. Names a register; not value-identical.
+    ConstantOrFreeInput,
 }
 
 fn follow_state_alias(
     file: &Btor2File,
     nid: Nid,
-    allow_reset_mux: bool,
-    visited: &mut std::collections::HashSet<Nid>,
+    mux: MuxReading,
+    visited: &mut HashSet<Nid>,
 ) -> Option<Nid> {
     use crate::adapter::btor2::ast::Op;
     if !visited.insert(nid) {
@@ -1017,45 +1102,30 @@ fn follow_state_alias(
     let line = file.lookup(nid)?;
     match &line.node {
         Node::State { .. } => Some(nid),
-        Node::Output { signal, .. } => {
-            follow_state_alias(file, signal.nid(), allow_reset_mux, visited)
-        }
+        Node::Output { signal, .. } => follow_state_alias(file, signal.nid(), mux, visited),
         Node::Op { op, args, .. } => match op {
             // `uext`/`sext` by 0 = a pure rename (same width, same value).
             Op::Uext | Op::Sext if line.immediates.first() == Some(&0) && args.len() == 1 => {
-                follow_state_alias(file, args[0].nid(), allow_reset_mux, visited)
+                follow_state_alias(file, args[0].nid(), mux, visited)
             }
-            // The async-reset register mux (`q = rst_n ? state : resetval`). With the reset pinned
-            // its condition is a constant, and the `ite` IS the branch that constant selects. An
-            // unpinned reset (a free primary input, where a caller names registers before any
-            // pin) keeps the async-reset reading: one arm the state, the other the reset value.
-            // SOUNDNESS: a mux on internal logic is a function, never an alias, whatever its arms
-            // are — `ch_trip = link_fault ? 7 : data_q` has the reset mux's shape and used to be
-            // bound to `data_q`, so `link_fault |-> ch_trip == 7` came back a false VIOLATED.
-            // RESIDUAL: a mux on a free input that is not the reset (`o = bypass_i ? '0 : q`) has
-            // the unpinned reset's shape and is still read as `q`.
-            Op::Ite if allow_reset_mux && args.len() == 3 => {
+            // SOUNDNESS: an `ite` on a constant IS the branch the constant selects. On anything
+            // else it is a function of its condition and no value alias, whatever its arms are
+            // (see `resolve_state_alias`); only the register-naming walk reads the reset shape
+            // on a free input, and no verdict reads a value through that walk.
+            Op::Ite if mux != MuxReading::None && args.len() == 3 => {
                 match constant_condition(file, args[0]) {
-                    Some(true) => follow_state_alias(file, args[1].nid(), allow_reset_mux, visited)
+                    Some(true) => follow_state_alias(file, args[1].nid(), mux, visited)
                         .filter(|_| !args[1].is_negated()),
-                    Some(false) => {
-                        follow_state_alias(file, args[2].nid(), allow_reset_mux, visited)
-                            .filter(|_| !args[2].is_negated())
-                    }
-                    None if is_primary_input(file, args[0]) => {
+                    Some(false) => follow_state_alias(file, args[2].nid(), mux, visited)
+                        .filter(|_| !args[2].is_negated()),
+                    None if mux == MuxReading::ConstantOrFreeInput
+                        && is_primary_input(file, args[0]) =>
+                    {
                         let (then_nid, else_nid) = (args[1].nid(), args[2].nid());
-                        let then_state = follow_state_alias(
-                            file,
-                            then_nid,
-                            allow_reset_mux,
-                            &mut visited.clone(),
-                        );
-                        let else_state = follow_state_alias(
-                            file,
-                            else_nid,
-                            allow_reset_mux,
-                            &mut visited.clone(),
-                        );
+                        let then_state =
+                            follow_state_alias(file, then_nid, mux, &mut visited.clone());
+                        let else_state =
+                            follow_state_alias(file, else_nid, mux, &mut visited.clone());
                         match (then_state, else_state) {
                             (Some(s), None) if resolves_to_const(file, else_nid) => Some(s),
                             (None, Some(s)) if resolves_to_const(file, then_nid) => Some(s),
@@ -1249,7 +1319,12 @@ pub fn canonical_register_names(file: &Btor2File) -> HashMap<Nid, String> {
                 continue;
             }
             let mut visited = std::collections::HashSet::new();
-            if let Some(cell) = follow_state_alias(file, line.nid, true, &mut visited) {
+            if let Some(cell) = follow_state_alias(
+                file,
+                line.nid,
+                MuxReading::ConstantOrFreeInput,
+                &mut visited,
+            ) {
                 out.entry(cell).or_insert_with(|| name.clone());
             }
         }
@@ -1750,10 +1825,14 @@ mod tests {
         assert_eq!(names.get(&4).map(String::as_str), Some("q_alias"));
         assert_eq!(names.get(&12), None, "an inverted alias names no register");
         assert!(!names.values().any(|n| n == "swapped" || n == "inverted"));
-        // An unpinned reset (a free input) keeps the async-reset reading.
+        // A reset still free is a function of that input (mununu#1346): the name stays the
+        // mux's, and only the register-facing listing gives it to the cell.
         let free = parse(&src.replace("3 one 2 rst_ni", "3 input 2 rst_ni")).expect("parses");
+        assert_eq!(super::collect_symbols(&free).get(&4), None);
         assert_eq!(
-            super::collect_symbols(&free).get(&4).map(String::as_str),
+            super::canonical_register_names(&free)
+                .get(&4)
+                .map(String::as_str),
             Some("q_alias")
         );
     }
@@ -1974,6 +2053,74 @@ mod tests {
             resolve_state_alias(&parse(&active).expect("parse"), "bit_cnt_q", true),
             None
         );
+    }
+
+    /// mununu#1346 — what varies is the CONDITION of the mux between a name and a register: a
+    /// reset pinned inactive, a reset pinned active, a reset the run did not declare (a free
+    /// input), any other free input, internal logic. A value reading follows the first only;
+    /// with `rst_n` declared and `clr_n` free, `b = clr_n ? b_q : 0` read as `b_q` gave
+    /// `sv verify-auto` a false HOLDS and a false VIOLATED. The register-naming walk also reads
+    /// the free-input shape, and nothing else.
+    #[test]
+    fn x1346_a_value_alias_follows_a_mux_only_on_a_constant_condition() {
+        // `armed` behind the declared reset (node 4), `b` behind node 3, which the row sets.
+        let design = |cond: &str| {
+            format!(
+                "1 sort bitvec 1\n2 input 1 clk\n{cond}\n4 one 1 rst_n\n5 const 1 0\n6 state 1\n\
+                 7 ite 1 4 6 5\n8 output 7 armed\n9 sort bitvec 4\n10 const 9 0000\n11 state 9\n\
+                 12 ite 9 3 11 10\n13 output 12 b\n14 const 1 1\n15 ite 1 4 14 5\n16 next 1 6 15\n\
+                 17 const 9 0011\n18 ite 9 3 17 10\n19 next 9 11 18\n"
+            )
+        };
+        // (the condition of `b`'s mux, the value alias of `b`, the register `b` names)
+        let rows: [(&str, &str, Option<Nid>, Option<Nid>); 5] = [
+            ("pinned inactive", "3 one 1 clr_n", Some(11), Some(11)),
+            ("pinned active", "3 zero 1 clr_n", None, None),
+            ("a reset not declared", "3 input 1 clr_n", None, Some(11)),
+            ("another free input", "3 input 1 bypass_i", None, Some(11)),
+            ("internal logic", "3 state 1 link_fault", None, None),
+        ];
+        for (what, cond, value, register) in rows {
+            let file = parse(&design(cond)).expect("parses");
+            assert_eq!(
+                resolve_state_alias(&file, "b", true),
+                value,
+                "{what}: value"
+            );
+            assert_eq!(
+                resolve_state_alias(&file, "b", false),
+                None,
+                "{what}: no mux"
+            );
+            assert_eq!(
+                resolve_register_behind(&file, "b"),
+                register,
+                "{what}: register"
+            );
+            // What a refusal tells the user to hold: the free input, in the rows where holding
+            // it makes `b` the register.
+            let to_hold = free_inputs_muxing_a_register(&file, "b");
+            let expected: Vec<String> = match (value, register) {
+                (None, Some(_)) => cond.split(' ').skip(3).map(str::to_string).collect(),
+                _ => Vec::new(),
+            };
+            assert_eq!(to_hold, expected, "{what}: the input to hold");
+            // The declared reset beside it is a constant in every row.
+            assert_eq!(resolve_state_alias(&file, "armed", true), Some(6), "{what}");
+            // The name every evaluator binds: `b` is the state cell's name only when its value
+            // is the cell's. Otherwise `b` stays the name of the mux, which is evaluated as it is.
+            let named_b = collect_symbols(&file).get(&11).is_some_and(|s| s == "b");
+            assert_eq!(named_b, value.is_some(), "{what}: collect_symbols");
+            // The register-facing verbs list the register under its name either way.
+            let listed = canonical_register_names(&file)
+                .get(&11)
+                .is_some_and(|s| s == "b");
+            assert_eq!(
+                listed,
+                register.is_some(),
+                "{what}: canonical_register_names"
+            );
+        }
     }
 
     /// mununu#1216 — the explicit lift's reading of a state nothing drives: an input, with the

@@ -567,7 +567,9 @@ fn x1248_the_instance_s_elaboration_is_lifted_where_the_type_s_default_is_refuse
 /// under the top or below a lifted instance (mununu#1215: measured 2026-12-09 in `mununu-sva`,
 /// yosys 0.68+120, before that refusal the first was left out of the models with nothing said
 /// and the second stopped yosys at `write_btor` with its own text). A hierarchical reference
-/// across a kept boundary stops slang at the discovery read with its own text (mununu#1311).
+/// across a kept boundary stops slang at the discovery read; the lift refuses it in its own
+/// words, as a limit of the technique, with the place and what to do instead (mununu#1311: it
+/// was slang's text and yosys's exit status).
 /// The per-instance script has no `cutpoint -blackbox` on purpose: the cut would be a free
 /// output nobody reports.
 #[test]
@@ -619,12 +621,20 @@ fn x1248_a_bodiless_instance_and_a_hierarchical_reference_are_measured() {
         assert!(!text.contains("Unsupported cell type"), "{place}: {text}");
     }
 
-    // (c) a hierarchical reference across a kept boundary: slang stops the discovery read.
+    // (c) a hierarchical reference across a kept boundary: slang stops the discovery read, and
+    // the lift says whose limit that is, where the reference is and what lifts the design.
     let err = lift(&hierarchical_reference).expect_err("the discovery read does not elaborate");
     let text = err.to_string();
     assert!(
-        text.contains("hierarchical reference across preserved module boundary"),
-        "slang's own text reaches the user (mununu#1311): {text}"
+        text.contains("keeps every module boundary")
+            && text.contains("work.sv:")
+            && text.contains("a limit of the technique")
+            && text.contains("`sv verify-auto`"),
+        "the refusal is the lift's own (mununu#1311): {text}"
+    );
+    assert!(
+        !text.contains("exited with status") && !text.contains("script:"),
+        "not the tool's exit status and script: {text}"
     );
 }
 
@@ -720,6 +730,32 @@ over = "Circuit"
     manifest
 }
 
+/// The reset every design of these tables has, declared as a `verify` source declares it
+/// (`options.resets`, active high): held inactive, and the registers start at the value it
+/// gives them. Since mununu#1349 nothing is taken from the input's name.
+pub(crate) fn held_reset() -> AdapterOptions {
+    AdapterOptions {
+        resets: vec![("rst".to_string(), 0)],
+        ..Default::default()
+    }
+}
+
+/// Why the verify framework gives no report on the project in `dir`.
+pub(crate) fn refusal(manifest: &str, dir: &std::path::Path) -> String {
+    let config = VerifyConfig::from_toml(manifest).expect("the manifest parses");
+    match verify_project(&config, dir) {
+        Ok(report) => panic!(
+            "a report where a refusal was due: {:?}",
+            report
+                .property_verdicts
+                .iter()
+                .map(|v| (v.name.clone(), v.outcome.clone()))
+                .collect::<Vec<_>>()
+        ),
+        Err(err) => err.to_string(),
+    }
+}
+
 /// Per signal, `(can rise, never rises)` as the verify framework answers on the project in
 /// `dir`.
 pub(crate) fn verdicts(manifest: &str, dir: &std::path::Path, signals: usize) -> Vec<(bool, bool)> {
@@ -765,7 +801,7 @@ fn x1248_the_composition_agrees_with_the_flattened_lift_on_every_row() {
         let flattened_names: Vec<&str> = signals.iter().map(|(_, flat, _)| *flat).collect();
         let flattened = verdicts(
             &project(
-                "adapter = \"sv-yosys\"\nfiles = [\"top.sv\"]\n\n[sources.options]\ntop = \"top\"",
+                "adapter = \"sv-yosys\"\nfiles = [\"top.sv\"]\n\n[sources.options]\ntop = \"top\"\nresets = [\"rst=high\"]",
                 &flattened_names,
             ),
             dir.path(),
@@ -777,7 +813,7 @@ fn x1248_the_composition_agrees_with_the_flattened_lift_on_every_row() {
             per_module_btor: true,
             ..Default::default()
         };
-        let composition = compose_sv_multi_module(&design, &AdapterOptions::default(), &yopts)
+        let composition = compose_sv_multi_module(&design, &held_reset(), &yopts)
             .unwrap_or_else(|err| panic!("{what}: the composition failed: {err}\n{design}"));
         let ctxdsl = clts_to_ctxdsl(&composition.composed, "Circuit", "system")
             .unwrap_or_else(|err| panic!("{what}: the composed model is not emitted: {err}"));

@@ -62,11 +62,14 @@ context cve_2026_25536_transport {
         automaton MappingAndRouter {
             controllable { }
             // FIXED: single-use transport eliminates second-client path
-            // OwnedByB and Misrouted states do not exist
+            // OwnedByB does not exist. Misrouted is declared and nothing leads to it:
+            // the formulas below name it, as they do on the vulnerable model, and a
+            // formula can only name a state the model has.
             states {
                 state Empty initial;
                 state OwnedByA;
                 state DeliveredCorrectly;
+                state Misrouted;
             }
             transitions {
                 transition Empty -> OwnedByA on label ev_A_post;
@@ -75,6 +78,7 @@ context cve_2026_25536_transport {
                 transition DeliveredCorrectly -> DeliveredCorrectly on label noop;
                 transition Empty -> Empty on label noop;
                 transition OwnedByA -> OwnedByA on label noop;
+                transition Misrouted -> Misrouted on label noop;
             }
         }
     }

@@ -1,0 +1,145 @@
+// (b2) The row lock of (b), taken with NOWAIT: a request that finds the row locked is
+// refused at once instead of waiting.
+//
+//   BEGIN;
+//   SELECT edits FROM record WHERE id = $1 FOR UPDATE NOWAIT;  -- a_lock_read<v>, or, when the
+//                                                              --   other transaction holds the
+//                                                              --   row, SQLSTATE 55P03
+//                                                              --   (lock_not_available): a_busy
+//   ... as in (b) ...
+//
+// Try-acquire with an alternative: the lock offers `a_busy` only while the OTHER request holds
+// it, and the request ends in A_Busy — refused with a reason ("someone else is saving this
+// record, try again"), never in a success state. `SKIP LOCKED` is the same shape with a
+// different alternative: the worker moves on to the next row instead of ending.
+//
+// Expected verdicts: no_lost_update HOLDS, row_counts_commits HOLDS, mutual_exclusion HOLDS,
+// no_deadlock HOLDS, busy_only_while_held HOLDS, both_finish_fair HOLDS; a_busy_reachable TRUE.
+//
+// Validated with mununu 0.5.12; see README.md for the commands and verdicts.
+context lost_update_row_lock_nowait {
+    automata {
+        automaton Row {
+            controllable { }
+            states { state V0 initial; state V1; state V2; }
+            transitions {
+                // SELECT ... FOR UPDATE reads the value the row holds now.
+                transition V0 -> V0 on label a_lock_read0 | label b_lock_read0;
+                transition V1 -> V1 on label a_lock_read1 | label b_lock_read1;
+                // UPDATE: a blind write; the lock, not the row, keeps it safe.
+                transition wildcard "*" -> V1 on label a_write1 | label b_write1;
+                transition wildcard "*" -> V2 on label a_write2 | label b_write2;
+                // ROLLBACK restores the value the transaction read.
+                transition wildcard "*" -> V0 on label a_rollback0 | label b_rollback0;
+                transition wildcard "*" -> V1 on label a_rollback1 | label b_rollback1;
+            }
+        }
+        automaton Lock {
+            controllable { }
+            states { state Free initial; state HeldA; state HeldB; }
+            transitions {
+                transition Free  -> HeldA on label a_lock_read0 | label a_lock_read1;
+                transition Free  -> HeldB on label b_lock_read0 | label b_lock_read1;
+                // Both ends of a transaction release the lock.
+                transition HeldA -> Free  on label a_commit | label a_rollback0 | label a_rollback1;
+                transition HeldB -> Free  on label b_commit | label b_rollback0 | label b_rollback1;
+                // NOWAIT: lock_not_available, offered only while the other request holds it.
+                transition HeldB -> HeldB on label a_busy;
+                transition HeldA -> HeldA on label b_busy;
+            }
+        }
+        automaton ReqA {
+            controllable { }
+            states {
+                state A_Idle initial; state A_Saw0; state A_Saw1; state A_Wrote1; state A_Wrote2;
+                state A_Committed; state A_Aborted; state A_Busy;
+            }
+            transitions {
+                transition A_Idle   -> A_Saw0      on label a_lock_read0;
+                transition A_Idle   -> A_Saw1      on label a_lock_read1;
+                transition A_Saw0   -> A_Wrote1    on label a_write1;
+                transition A_Saw1   -> A_Wrote2    on label a_write2;
+                transition A_Wrote1 -> A_Committed on label a_commit;
+                transition A_Wrote2 -> A_Committed on label a_commit;
+                // An error at any point before COMMIT rolls back.
+                transition A_Saw0   -> A_Aborted   on label a_rollback0;
+                transition A_Wrote1 -> A_Aborted   on label a_rollback0;
+                transition A_Saw1   -> A_Aborted   on label a_rollback1;
+                transition A_Wrote2 -> A_Aborted   on label a_rollback1;
+                transition A_Committed -> A_Committed on label a_finished;
+                transition A_Aborted   -> A_Aborted   on label a_finished;
+                transition A_Idle      -> A_Busy      on label a_busy;
+                transition A_Busy      -> A_Busy      on label a_finished;
+            }
+        }
+        automaton ReqB {
+            controllable { }
+            states {
+                state B_Idle initial; state B_Saw0; state B_Saw1; state B_Wrote1; state B_Wrote2;
+                state B_Committed; state B_Aborted; state B_Busy;
+            }
+            transitions {
+                transition B_Idle   -> B_Saw0      on label b_lock_read0;
+                transition B_Idle   -> B_Saw1      on label b_lock_read1;
+                transition B_Saw0   -> B_Wrote1    on label b_write1;
+                transition B_Saw1   -> B_Wrote2    on label b_write2;
+                transition B_Wrote1 -> B_Committed on label b_commit;
+                transition B_Wrote2 -> B_Committed on label b_commit;
+                transition B_Saw0   -> B_Aborted   on label b_rollback0;
+                transition B_Wrote1 -> B_Aborted   on label b_rollback0;
+                transition B_Saw1   -> B_Aborted   on label b_rollback1;
+                transition B_Wrote2 -> B_Aborted   on label b_rollback1;
+                transition B_Committed -> B_Committed on label b_finished;
+                transition B_Aborted   -> B_Aborted   on label b_finished;
+                transition B_Idle      -> B_Busy      on label b_busy;
+                transition B_Busy      -> B_Busy      on label b_finished;
+            }
+        }
+    }
+    composition {
+        asynchronous Sys { members [Row, Lock, ReqA, ReqB]; }
+        asynchronous SysFair { members [Row, Lock, ReqA, ReqB]; fairness weak; }
+    }
+    mu_formulas {
+        formula no_lost_update {
+            over Sys;
+            body = nu X . ((!(A_Committed && B_Committed) || V2) && ([] X));
+        }
+        // Once both requests have ended, the row holds exactly the committed edits; a request
+        // refused with NOWAIT wrote nothing.
+        formula row_counts_commits {
+            over Sys;
+            body = nu X . (
+                   (!(A_Committed && B_Committed) || V2)
+                && (!(A_Committed && (B_Aborted || B_Busy)) || V1)
+                && (!((A_Aborted || A_Busy) && B_Committed) || V1)
+                && (!((A_Aborted || A_Busy) && (B_Aborted || B_Busy)) || V0)
+                && ([] X));
+        }
+        formula mutual_exclusion {
+            over Sys;
+            body = nu X . (!((A_Saw0 || A_Saw1 || A_Wrote1 || A_Wrote2)
+                          && (B_Saw0 || B_Saw1 || B_Wrote1 || B_Wrote2)) && ([] X));
+        }
+        formula no_deadlock {
+            over Sys;
+            body = nu X . ((<> true) && ([] X));
+        }
+        // "The loser is told", and only the loser: the refusal is offered only in states where
+        // the OTHER request holds the lock.
+        formula busy_only_while_held {
+            over Sys;
+            body = nu X . ((!(< labels = {a_busy} > true) || HeldB)
+                        && (!(< labels = {b_busy} > true) || HeldA) && ([] X));
+        }
+        formula both_finish_fair {
+            over SysFair;
+            body = ltl F ((A_Committed || A_Aborted || A_Busy) && (B_Committed || B_Aborted || B_Busy));
+        }
+        // Non-vacuity: the refusal happens.
+        formula a_busy_reachable {
+            over Sys;
+            body = mu X . ((A_Busy && B_Committed) || (<> X));
+        }
+    }
+}

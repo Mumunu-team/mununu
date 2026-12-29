@@ -330,12 +330,14 @@ mod tests {
             ],
             unsupported: vec![("u0".into(), "unsupported binary op: BinaryAnd".into())],
             diagnostics: ModelDiagnostics {
+                not_lifted: None,
                 state_register_count: 2,
                 blackboxed_modules: vec!["m".into()],
                 gated_resets: vec!["rst_n=1".into()],
                 auto_provided_stubs: vec![],
                 x_constants: None,
                 dead_free_cells: None,
+                memory_range: None,
                 frontend: Some("yosys-slang (read_slang)".into()),
                 lift_retry: Some("the BTOR backend reported a topological loop".into()),
                 merged_clock_domains: vec![
@@ -344,6 +346,7 @@ mod tests {
                 ],
                 applied_config_values: vec!["cfg=7".into()],
                 cutpoint_signals: vec!["fits".into()],
+                replaced_sources: vec!["prim_assert.sv".into()],
                 fault_model: Some("fault: a (≤1, warm-up 10)".into()),
                 written_formulas: vec![(
                     "ann_guarantee_0".into(),

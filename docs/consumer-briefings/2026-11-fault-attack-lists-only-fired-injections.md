@@ -1,6 +1,6 @@
 # Consumer briefing: a fault attack lists only the injections that fired (2026-11)
 
-> Source of truth: [`gated_fires`](../../crates/mununu-core/src/adapter/btor2/fault.rs#L949) — surface: CLI+API — `btor2 verify --fault … --target ATOM` (the `attack` list), the fault form of `POST /api/v1/btor2/verify`, and the repair localiser's override frames under `sv verify-auto --localize`.
+> Source of truth: [`gated_fires`](../../crates/mununu-core/src/adapter/btor2/fault.rs) — surface: CLI+API — `btor2 verify --fault … --target ATOM` (the `attack` list), the fault form of `POST /api/v1/btor2/verify`, and the repair localiser's override frames under `sv verify-auto --localize`.
 
 **Audience:** monono (sec_cm fault runs), rosf, mununu-ui, and anyone who reads a fault attack or a repair candidate's cycles.
 

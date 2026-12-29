@@ -17,7 +17,7 @@ use crate::persistence::{
     PersistenceError, load_clts_from_path, maybe_spill_clts, save_clts_to_path,
 };
 use bitvec::prelude::{BitVec, Lsb0};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
@@ -26,9 +26,13 @@ use std::path::Path;
 pub enum ContextError {
     #[error("CLTS with name '{0}' already registered")]
     DuplicateClts(String),
-    #[error("controllable alphabet element '{0}' already claimed by another CLTS")]
+    #[error(
+        "label(s) controllable in more than one automaton: {0}. A label is controllable in the one automaton that decides it: take it out of the `controllable` block of the others, and give an automaton that decides nothing an empty `controllable {{ }}` block (with no `controllable` or `internal` block an automaton claims the labels it uses)"
+    )]
     DuplicateControllableAlphabet(String),
-    #[error("internal alphabet element '{0}' already claimed by another CLTS")]
+    #[error(
+        "label(s) internal in more than one automaton: {0}. A label is internal to the one automaton that hides it: take it out of the `internal` block of the others"
+    )]
     DuplicateInternalAlphabet(String),
     #[error("failed to merge label store: {0}")]
     LabelRegistry(String),
@@ -651,7 +655,7 @@ impl Context {
                 .as_ref()
                 .expect("ProductGame mode requires witness map");
             let mut controller =
-                build_product_game_controller(self, clts, &visited, wm, formula, &nesting)?;
+                build_product_game_controller(clts, &visited, wm, formula, &nesting)?;
             let kept_states = controller.state_count();
             diagnostics
                 .messages
@@ -743,7 +747,14 @@ impl Context {
         }
 
         let retained = visited.iter().filter(|bit| **bit).count();
-        let mut builder = CltsBuilder::with_label_store(self.label_store.clone());
+        // mununu#1353 — the controller copies the plant's steps by label id, so it is built over
+        // the plant's own labels. The context's shared store holds every automaton's labels
+        // re-interned in registration order, so a plant id read there named another automaton's
+        // label (a controller over `B` came out with `A`'s), or none.
+        let mut builder = CltsBuilder::with_label_store(
+            clts.label_store_builder()
+                .map_err(ContextError::Controller)?,
+        );
         builder.reserve_states(retained);
         let mut mapping = HashMap::new();
 
@@ -874,6 +885,10 @@ impl Context {
             }
         }
 
+        // mununu#1353 — the plant's alphabet with its classes: a step the controller disables is
+        // still in its alphabet, so composed with the plant it blocks that step; with none, every
+        // label was unclassified and a disabled one interleaved freely.
+        builder.declare_alphabet_of(clts);
         let mut controller = builder.build().map_err(ContextError::Controller)?;
 
         diagnostics
@@ -1040,13 +1055,11 @@ impl Context {
         &self,
         controller: &Clts<DefaultStateIdx, DefaultLabelIdx>,
     ) -> Result<MinimizationOutcome, ContextError> {
-        // Delegate to the public minimization algorithm in composition::minimize.
-        // Pass the shared label store so the minimized CLTS preserves label IDs.
-        let result = crate::composition::minimize::minimize_bisimulation(
-            controller,
-            Some(self.label_store.clone()),
-        )
-        .map_err(ContextError::Controller)?;
+        // Delegate to the public minimization algorithm in composition::minimize, over the
+        // controller's own labels (mununu#1353: it is built over its plant's, not the context's
+        // shared store).
+        let result = crate::composition::minimize::minimize_bisimulation(controller, None)
+            .map_err(ContextError::Controller)?;
 
         match result {
             None => Ok(None),
@@ -1236,9 +1249,12 @@ impl ContextBuilder {
     /// It also merges each CLTS's label entries back into the shared
     /// `label_store` and aggregates all variable names into `global_variables`.
     fn validate_and_aggregate_clts(&mut self) -> Result<(), ContextError> {
-        // Track controllable and internal alphabets across all CLTSs (by name, not LabelId)
-        let mut global_controllable: HashMap<String, String> = HashMap::new(); // label_name -> clts_name
-        let mut global_internal: HashMap<String, String> = HashMap::new(); // label_name -> clts_name
+        // Who claims each label, by name (not LabelId), over every CLTS. mununu#1354 — all the
+        // claims are read before any is refused, and the refusal lists every label claimed
+        // twice with its claimants in name order: it used to stop at the first one a hashed
+        // walk met, so the same document was refused with a different label from run to run.
+        let mut controllable: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut internal: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
         for (clts_name, clts) in self.cltss.iter() {
             // Merge canonical labels back into the shared store
@@ -1251,41 +1267,49 @@ impl ContextBuilder {
                 self.global_variables.insert(var);
             }
 
-            // Check controllable alphabet (by name)
             for &label_id in clts.controllable_alphabet().iter() {
-                if let Some(payload) = clts.label_payload(label_id) {
-                    for symbol in payload {
-                        if let Some(existing_clts) = global_controllable.get(symbol) {
-                            return Err(ContextError::DuplicateControllableAlphabet(format!(
-                                "label '{}' is controllable in both '{}' and '{}'",
-                                symbol, existing_clts, clts_name
-                            )));
-                        }
-                        global_controllable.insert(symbol.clone(), clts_name.clone());
-                        // Also add to legacy controllable_alphabet set for backward compatibility
-                        self.controllable_alphabet.insert(symbol.clone());
-                    }
+                for symbol in clts.label_payload(label_id).into_iter().flatten() {
+                    controllable
+                        .entry(symbol.clone())
+                        .or_default()
+                        .insert(clts_name.clone());
+                    // The legacy controllable_alphabet set, kept for backward compatibility.
+                    self.controllable_alphabet.insert(symbol.clone());
                 }
             }
-
-            // Check internal alphabet (by name)
             for &label_id in clts.internal_alphabet().iter() {
-                if let Some(payload) = clts.label_payload(label_id) {
-                    for symbol in payload {
-                        if let Some(existing_clts) = global_internal.get(symbol) {
-                            return Err(ContextError::DuplicateInternalAlphabet(format!(
-                                "label '{}' is internal in both '{}' and '{}'",
-                                symbol, existing_clts, clts_name
-                            )));
-                        }
-                        global_internal.insert(symbol.clone(), clts_name.clone());
-                    }
+                for symbol in clts.label_payload(label_id).into_iter().flatten() {
+                    internal
+                        .entry(symbol.clone())
+                        .or_default()
+                        .insert(clts_name.clone());
                 }
             }
         }
 
+        if let Some(twice) = claimed_more_than_once(&controllable) {
+            return Err(ContextError::DuplicateControllableAlphabet(twice));
+        }
+        if let Some(twice) = claimed_more_than_once(&internal) {
+            return Err(ContextError::DuplicateInternalAlphabet(twice));
+        }
+
         Ok(())
     }
+}
+
+/// The labels more than one automaton claims, each with its claimants, in name order:
+/// "`a` (`A`, `B`), `t` (`A`, `C`)". `None` when every label has one claimant.
+fn claimed_more_than_once(claims: &BTreeMap<String, BTreeSet<String>>) -> Option<String> {
+    let twice: Vec<String> = claims
+        .iter()
+        .filter(|(_, owners)| owners.len() > 1)
+        .map(|(label, owners)| {
+            let owners: Vec<String> = owners.iter().map(|o| format!("`{o}`")).collect();
+            format!("`{label}` ({})", owners.join(", "))
+        })
+        .collect();
+    (!twice.is_empty()).then(|| twice.join(", "))
 }
 
 // (diagnostics helpers moved to `context::diagnostics`)
@@ -2132,7 +2156,6 @@ impl CounterExampleExplorer {
 /// all mu-obligations: each obligation is serviced infinitely often along
 /// any infinite play.
 fn build_product_game_controller(
-    ctx: &Context,
     clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
     visited: &BitVec<usize, Lsb0>,
     wm: &crate::mu_calculus::WitnessMap,
@@ -2142,7 +2165,12 @@ fn build_product_game_controller(
     let obligations = formula.mu_obligations();
     let n_obligs = obligations.len().max(1);
 
-    let mut builder = CltsBuilder::with_label_store(ctx.label_store.clone());
+    // mununu#1353 — the product controller copies the plant's steps by label id: over the
+    // plant's own labels, not the context's shared store (see `synthesise_controller_with_options`).
+    let mut builder = CltsBuilder::with_label_store(
+        clts.label_store_builder()
+            .map_err(ContextError::Controller)?,
+    );
     let mut mapping: HashMap<(StateId<DefaultStateIdx>, usize), StateId<DefaultStateIdx>> =
         HashMap::new();
 
@@ -2234,6 +2262,8 @@ fn build_product_game_controller(
         }
     }
 
+    // mununu#1353 — the plant's alphabet with its classes (see `synthesise_controller_with_options`).
+    builder.declare_alphabet_of(clts);
     builder.build().map_err(ContextError::Controller)
 }
 
@@ -2489,6 +2519,118 @@ context fair {{
         Ok(())
     }
 
+    /// mununu#1353 (sibling probe) — a controller synthesised over one automaton of a context
+    /// with several carries that automaton's label names, with and without a composition.
+    #[test]
+    fn x1353_a_synthesised_controller_carries_its_plant_label_names() -> TestResult {
+        let src = |composition: &str| {
+            format!(
+                r#"
+context two {{
+    automata {{
+        automaton A {{
+            controllable {{ label a1; label a2; }}
+            states {{ state A0 initial; state A1; }}
+            transitions {{ transition A0 -> A1 on label a1; transition A1 -> A0 on label a2; }}
+        }}
+        automaton B {{
+            controllable {{ label go; }}
+            states {{ state B0 initial; state B1; }}
+            transitions {{ transition B0 -> B1 on label go; transition B1 -> B0 on label back; }}
+        }}
+    }}
+    {composition}
+    mu_formulas {{ formula always {{ over B; body = nu X. ([] X); }} }}
+}}
+"#
+            )
+        };
+        // The modes whose controller copies the plant's steps. `ParityGame` steps on its own
+        // `pg_step` label, interned into its builder (checked below); `Gr1` synthesises from an
+        // LTL specification, not from a plant.
+        let copying = ControllerMode::ALL
+            .into_iter()
+            .filter(|m| !matches!(m, ControllerMode::ParityGame | ControllerMode::Gr1))
+            .collect::<Vec<_>>();
+        assert_eq!(copying.len(), 5);
+        for composition in ["", "composition { asynchronous Sys { members [A, B]; } }"] {
+            for (round, mode) in (0..8).flat_map(|r| copying.iter().map(move |m| (r, *m))) {
+                let doc = parse(&src(composition))?;
+                let realized = crate::context_dsl::realize::realize(&doc, &[])?;
+                let f = realized.formulas.get("always").ok_or("formula")?;
+                let env = realized.environment_for("B");
+                let synth = realized.context.synthesise_controller_with_options(
+                    "B",
+                    &f.formula,
+                    &env,
+                    ControllerSynthesisOptions {
+                        mode,
+                        minimize: round % 2 == 1,
+                        ..Default::default()
+                    },
+                )?;
+                let composition = format!("{composition} / {mode:?} / minimise {}", round % 2 == 1);
+                assert!(synth.realizable, "{composition}");
+                let c = &synth.controller;
+                let mut names: Vec<String> = c
+                    .states()
+                    .flat_map(|st| {
+                        c.outgoing(st)
+                            .iter()
+                            .map(|t| t.labels().to_vec())
+                            .collect::<Vec<_>>()
+                    })
+                    .flatten()
+                    .map(|id| {
+                        c.label_payload(id)
+                            .map(|p| p.join("+"))
+                            .unwrap_or_else(|| format!("<no name: id {}>", id.index()))
+                    })
+                    .collect();
+                names.sort();
+                names.dedup();
+                assert_eq!(names, ["back", "go"], "composition `{composition}`");
+                let class_of = |name: &str| {
+                    c.controllable_alphabet()
+                        .iter()
+                        .chain(c.uncontrollable_alphabet())
+                        .chain(c.internal_alphabet())
+                        .find(|id| c.label_payload(**id).is_some_and(|p| p == [name]))
+                        .and_then(|id| c.label_controllability(*id))
+                };
+                assert_eq!(
+                    (class_of("go"), class_of("back")),
+                    (
+                        Some(crate::clts::LabelControllability::Controllable),
+                        Some(crate::clts::LabelControllability::Uncontrollable)
+                    ),
+                    "composition `{composition}`"
+                );
+            }
+        }
+        // The parity-game controller: every step has a name in its own store.
+        let doc = parse(&src(""))?;
+        let realized = crate::context_dsl::realize::realize(&doc, &[])?;
+        let f = realized.formulas.get("always").ok_or("formula")?;
+        let env = realized.environment_for("B");
+        let synth = realized.context.synthesise_controller_with_options(
+            "B",
+            &f.formula,
+            &env,
+            ControllerSynthesisOptions {
+                mode: ControllerMode::ParityGame,
+                ..Default::default()
+            },
+        )?;
+        let c = &synth.controller;
+        assert!(c.states().all(|st| {
+            c.outgoing(st)
+                .iter()
+                .all(|t| t.labels().iter().all(|id| c.label_payload(*id).is_some()))
+        }));
+        Ok(())
+    }
+
     /// An `ltl` formula holds when it holds on EVERY path. `F Goal` was translated to `EF Goal`
     /// (some path), so on a model where the environment may also loop in `Stuck` forever it came
     /// back satisfied at the initial state. It is now violated there; the some-path reading
@@ -2638,6 +2780,45 @@ context paths {{
             Err(ContextError::DuplicateControllableAlphabet(_))
         ));
 
+        Ok(())
+    }
+
+    /// mununu#1354 — every label claimed twice is named, with its claimants, in name order:
+    /// the same automata give the same refusal on every run. It used to name the first label
+    /// a hashed walk met, so one document was refused with a different label each time.
+    #[test]
+    fn x1354_every_label_claimed_twice_is_named_in_a_fixed_order() -> TestResult {
+        let build = |name: &str, labels: &[&str]| -> Result<_, Box<dyn std::error::Error>> {
+            let context = Context::builder().finish();
+            let mut builder = context.new_clts_builder();
+            let ids: Vec<_> = labels
+                .iter()
+                .map(|l| builder.labels().intern([*l]))
+                .collect::<Result<_, _>>()?;
+            builder.state(name);
+            for id in ids {
+                builder.transition(name, &[id], name);
+            }
+            Ok(builder.build()?)
+        };
+        let mut refusals = BTreeSet::new();
+        for _ in 0..16 {
+            let result = Context::builder()
+                .register_clts("zeta", build("zeta", &["timeout", "activate", "own_z"])?)
+                .register_clts("alpha", build("alpha", &["activate", "timeout", "own_a"])?)
+                .register_clts("mid", build("mid", &["timeout", "own_m"])?)
+                .finish_with_checks();
+            match result {
+                Err(ContextError::DuplicateControllableAlphabet(twice)) => {
+                    refusals.insert(twice);
+                }
+                other => panic!("two labels are claimed twice: {:?}", other.map(|_| ())),
+            }
+        }
+        assert_eq!(
+            refusals.into_iter().collect::<Vec<_>>(),
+            vec!["`activate` (`alpha`, `zeta`), `timeout` (`alpha`, `mid`, `zeta`)".to_string()]
+        );
         Ok(())
     }
 

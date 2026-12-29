@@ -4379,8 +4379,8 @@ impl BddBitBlaster {
     ///
     /// The SV path is unaffected: `reset_init::inject_reset_init` injects an `init`
     /// line for EVERY state cell of a reset-gated design before the model is built
-    /// (all-or-nothing), so a lifted RTL design has no free-init state. Under
-    /// `--no-gate-reset` the design is *documented* to choose its own power-up, which
+    /// (all-or-nothing), so a lifted RTL design has no free-init state. With no
+    /// reset declared the design is *documented* to choose its own power-up, which
     /// is what this now models.
     ///
     /// `Holds` iff EVERY initial state satisfies the property.
@@ -6046,28 +6046,32 @@ pub fn exact_symbolic_verdict_with_witness_and_options(
 /// ADVERSARIAL — the environment can FREEZE THE CLOCK (hold `clk` constant → the design never advances)
 /// or HOLD RESET (→ the FSM sticks in reset), making the reachability game spuriously unrealizable for a
 /// MODELING reason, not a functional one. In real synchronous verification the clock ticks and reset is a
-/// controlled posture. This transform models that: inject the post-reset `init`
-/// ([`crate::adapter::btor2::reset_init::inject_reset_init`]), then PIN the detected reset(s) to their
-/// inactive level and the clock(s) to a constant — so the game is over the FUNCTIONAL inputs only. Returns
-/// the content unchanged when there is no detected reset/clock (a pure-functional design is already sound).
+/// controlled posture. This transform models that: hold the DECLARED reset(s) (`resets`, `--reset
+/// SIGNAL=low|high` / API `resets`: the post-reset `init` written in, each reset tied inactive —
+/// [`crate::adapter::btor2::reset_init::hold_declared_resets`]) and PIN the clock(s) to a constant — so
+/// the game is over the FUNCTIONAL inputs only. With no reset declared none is held and nothing is
+/// inferred (mununu#1342: the reset used to be the input the design's structure suggested, and a
+/// functional input named like one was taken from the adversary): the reset stays the environment's.
+/// Returns the content unchanged when nothing is declared and no clock is found.
 ///
 /// **Soundness:** reset-released + reset-init IS the design's normal operational start (the same
 /// operational model the recoverability path uses); the clock is near-dangling in an `async2sync`-lifted
 /// design, so pinning it is a no-op on the transition. The resulting verdict/strategy is the genuine
 /// FUNCTIONAL game, free of the clock-freeze / reset-hold artifacts. Opt-in (the raw model is preserved
 /// for callers that want the literal all-inputs-adversarial reading).
-pub fn game_sound_posture_model(btor2_content: &str) -> String {
+pub fn game_sound_posture_model(
+    btor2_content: &str,
+    resets: &[(String, u64)],
+) -> Result<String, String> {
     use crate::adapter::btor2::ast::Node;
-    let Ok(file) = crate::adapter::btor2::parser::parse(btor2_content) else {
-        return btor2_content.to_string();
+    // The declared reset(s), held: post-reset `init` first, so tying the reset inactive does not
+    // leave a HAVOC initial state (the reset would otherwise set the start state).
+    let m = crate::adapter::btor2::reset_init::hold_declared_resets(btor2_content, resets)?;
+    let Ok(file) = crate::adapter::btor2::parser::parse(&m) else {
+        return Ok(m);
     };
     let symbols = crate::adapter::btor2::parser::collect_symbols(&file);
-    // Detected reset(s): (input name, inactive level). Post-reset `init` first, so pinning the reset
-    // inactive does not leave a HAVOC initial state (the reset would otherwise set the start state).
-    let resets = crate::adapter::fsm_scan::detect_resets(&file, &symbols);
-    let m = crate::adapter::btor2::reset_init::inject_reset_init(btor2_content, &resets)
-        .unwrap_or_else(|_| btor2_content.to_string());
-    let mut pins: Vec<(String, u64)> = resets;
+    let mut pins: Vec<(String, u64)> = Vec::new();
     // Clock(s): pin to 0 — near-dangling in async2sync, so this excludes any residual clock-gating from
     // the adversary without changing functional behaviour.
     let is_clock = |s: &str| -> bool {
@@ -6085,9 +6089,32 @@ pub fn game_sound_posture_model(btor2_content: &str) -> String {
         }
     }
     if pins.is_empty() {
-        return m;
+        return Ok(m);
     }
-    crate::adapter::btor2::pin::pin_inputs_to_constants(&m, &pins).0
+    Ok(crate::adapter::btor2::pin::pin_inputs_to_constants(&m, &pins).0)
+}
+
+/// mununu#1342 — the lines a game report owes its reader about the reset posture, one wording for
+/// the CLI and the API: the declared resets held, or, when the caller asked for the clock-and-reset
+/// posture (`assume_clock_reset`) and declared none, that none was held and how to declare one.
+/// Empty when no reset is declared and no posture was asked for.
+pub fn game_posture_notes(resets: &[(String, u64)], assume_clock_reset: bool) -> Vec<String> {
+    if !resets.is_empty() {
+        vec![format!(
+            "the declared reset(s) are held inactive from the state they leave: {}",
+            crate::adapter::btor2::reset_init::held_reset_labels(resets).join(", ")
+        )]
+    } else if assume_clock_reset {
+        vec![
+            "no reset was declared, so none is held: every reset input is the environment's, \
+             and it can hold the design in reset. Declare the reset with `--reset \
+             SIGNAL=low|high` on `btor2 game` (API `resets`), the level at which it is \
+             active; nothing is inferred."
+                .to_string(),
+        ]
+    } else {
+        Vec::new()
+    }
 }
 
 /// P2.5-F — decide a Control-tagged μ-calculus `formula` on the TWO-PLAYER exact game, with
@@ -6776,11 +6803,13 @@ impl ExactSession {
                         anonymous_cuts.join("`, `")
                     )
                 };
+                let reset_note = undeclared_reset_note(&file, reg);
                 return Err(format!(
                     "exact MC: atom `{reg}` is combinationally driven by primary input(s) {inputs}. \
                      The exact-symbolic engine leaves inputs free/quantified, so a temporal \
                      property whose antecedent depends on inputs decouples the antecedent from \
-                     its consequent and would report an unsound verdict. {remedy}{anon_note}"
+                     its consequent and would report an unsound verdict. {remedy}{anon_note}\
+                     {reset_note}"
                 ));
             }
         }
@@ -7687,6 +7716,30 @@ pub struct StrategyEntry {
     pub forced_inputs: BTreeMap<String, u128>,
 }
 
+/// mununu#1346 — the sentence a refusal of an atom adds when the atom is a register behind the
+/// mux of a free input: with a reset not declared, `q` is `rst_n ? q_reg : resetval`, a function
+/// of `rst_n`. Empty otherwise. It names the input and what to do with it, and no flag: the
+/// verbs that reach these refusals declare a reset under different names.
+fn undeclared_reset_note(file: &Btor2File, name: &str) -> String {
+    let inputs = crate::adapter::btor2::parser::free_inputs_muxing_a_register(file, name);
+    if inputs.is_empty() {
+        return String::new();
+    }
+    let listed = inputs
+        .iter()
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        " `{name}` is a register read through a mux on {listed}: if that is a reset of the \
+         design, declare it as one for this run. A declared reset is held inactive, and \
+         `{name}` is then the register itself."
+    )
+}
+
+/// mununu#1370 — a reachable state that cannot reach `good` (so `AG EF good` is false there) has
+/// no row.
+///
 /// P2.5-E — synthesize the full positional environment strategy for `AG EF good` (see
 /// [`PositionalStrategy`]). `None` when `good` is not a resolvable `REG op VALUE` state atom over a state
 /// register, the model can't be built (over-cap / array / input-atom), or `good` is unreachable from the
@@ -7895,7 +7948,10 @@ pub fn exact_two_player_strategy(
         controllable.iter().map(|s| s.to_string()).collect();
     bb.two_player_strategy(&file, &good_bdd, &reg, &ctrl)?
         .ok_or_else(|| {
-            format!("exact two-player strategy: `{reg}` is not a state register in the design")
+            format!(
+                "exact two-player strategy: `{reg}` is not a state register in the design{}",
+                undeclared_reset_note(&file, &reg)
+            )
         })
 }
 
@@ -8750,13 +8806,19 @@ impl BddBitBlaster {
             if !visited.insert(s.clone()) {
                 continue;
             }
-            let k = self.rank_of(&s, &layers)?;
             for ns in self.concrete_successors(&exact, &s)? {
                 if !visited.contains(&ns) {
                     frontier.push(ns);
                 }
             }
-            reached.push((s, k));
+            // mununu#1370 — only a state that can reach `good` carries a row. A reachable state
+            // in no attractor layer (a trap: an error or locked state, once the reset is held)
+            // used to get `rank_of`'s 0 and read as a state already in `good`; through the
+            // per-value minimum it also erased the real row of its control state.
+            if self.in_layer(&self.state_minterm(&s)?, &winning)? {
+                let k = self.rank_of(&s, &layers)?;
+                reached.push((s, k));
+            }
         }
         // The min rank per state-register value (its shortest distance to `good`).
         let min_rank = min_rank_by_value(&reached, reg_name);

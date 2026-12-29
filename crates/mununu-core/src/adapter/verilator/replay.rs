@@ -51,6 +51,12 @@ pub struct ReplayDesign<'a> {
     pub reset: Option<(&'a str, u64)>,
     /// The RTL sources, as the Makefile passes them to Verilator (bound SVA files included).
     pub sources: &'a [String],
+    /// mununu#1256 — the design has storage cells on both edges of the clock and the trace has
+    /// one step per clock period ([`crate::adapter::btor2::both_edges`]): a state is the
+    /// design at the instant before a rising edge, and an input named `name$fall` is the
+    /// input's value when the clock falls. The bench then raises the clock, drives those
+    /// inputs, lowers it, and compares with the clock low.
+    pub both_edges: bool,
 }
 
 /// A cell the testbench cannot compare: one the verifier added ([`crate::trace::is_monitor_cell`]),
@@ -231,7 +237,11 @@ pub fn counterexample_testbench(
         .inputs
         .iter()
         .flatten()
-        .map(|(n, _)| n.trim_end_matches("$next").to_string())
+        .map(|(n, _)| {
+            n.trim_end_matches("$next")
+                .trim_end_matches(crate::adapter::btor2::both_edges::FALL_SUFFIX)
+                .to_string()
+        })
         .filter(|n| !n.starts_with("mununu_") && !n.contains("__"))
         .collect();
     ports.retain(|n| {
@@ -278,10 +288,21 @@ pub fn counterexample_testbench(
     ));
     tb.push_str("#ifdef MUNUNU_TRACE\nstatic VerilatedVcdC* tfp = nullptr;\nstatic vluint64_t sim_time = 0;\n");
     tb.push_str("static void dump() { if (tfp) tfp->dump(sim_time++); }\n#else\nstatic void dump() {}\n#endif\n");
-    tb.push_str(&format!(
-        "static void tick() {{ dut->{c} = 0; dut->eval(); dump(); dut->{c} = 1; dut->eval(); dump(); }}\n",
-        c = design.clock
-    ));
+    if design.both_edges {
+        // One period from the instant before a rising edge: the rising edge, then — once the
+        // inputs the falling-edge cells read are driven — the falling edge.
+        tb.push_str(&format!(
+            "static void rise() {{ dut->{c} = 1; dut->eval(); dump(); }}\n\
+             static void fall() {{ dut->{c} = 0; dut->eval(); dump(); }}\n\
+             static void tick() {{ rise(); fall(); }}\n",
+            c = design.clock
+        ));
+    } else {
+        tb.push_str(&format!(
+            "static void tick() {{ dut->{c} = 0; dut->eval(); dump(); dut->{c} = 1; dut->eval(); dump(); }}\n",
+            c = design.clock
+        ));
+    }
     tb.push_str("static void check(int cyc, const char* name, uint64_t got, uint64_t want) {\n");
     tb.push_str("    if (got != want) {\n");
     tb.push_str("        ++mismatches;\n");
@@ -317,6 +338,40 @@ pub fn counterexample_testbench(
             }
         }
     };
+    // mununu#1256 — the inputs' values when the clock falls in period `i`: the `p$fall` cell of
+    // state `i` when the engine sampled it into the state, else the `p$fall` input of step `i`.
+    let drive_fall = |tb: &mut String, i: usize, skipped: &mut Vec<String>| {
+        for p in &ports {
+            let fall = format!("{p}{}", crate::adapter::btor2::both_edges::FALL_SUFFIX);
+            let sampled = states
+                .get(i)
+                .and_then(|s| s.iter().find(|(n, _)| *n == fall));
+            let chosen = sampled.or_else(|| {
+                cex.inputs
+                    .get(i)
+                    .and_then(|inp| inp.iter().find(|(n, _)| *n == fall))
+            });
+            if let Some((_, v)) = chosen
+                && let Some(x) = value(v, p, skipped)
+            {
+                tb.push_str(&format!("    dut->{p} = {x}ull;\n"));
+            }
+        }
+    };
+    // One trace step on the bench.
+    let step = |tb: &mut String, i: usize, skipped: &mut Vec<String>| {
+        drive(tb, i, skipped);
+        if design.both_edges {
+            tb.push_str("    rise();\n");
+            drive_fall(tb, i, skipped);
+            tb.push_str("    fall();\n");
+        } else {
+            tb.push_str("    tick();\n");
+        }
+    };
+    if design.both_edges {
+        tb.push_str("    dut->eval();\n");
+    }
     if let Some((r, active)) = design.reset {
         tb.push_str(&format!("    dut->{r} = {active};\n"));
         drive(&mut tb, 0, &mut skipped);
@@ -353,8 +408,7 @@ pub fn counterexample_testbench(
     };
     compare(&mut tb, 0, states[0], &mut skipped, &mut checks);
     for i in 0..states.len().saturating_sub(1) {
-        drive(&mut tb, i, &mut skipped);
-        tb.push_str("    tick();\n");
+        step(&mut tb, i, &mut skipped);
         compare(&mut tb, i + 1, states[i + 1], &mut skipped, &mut checks);
     }
     tb.push_str("    std::printf(mismatches ? \"MISMATCH (%d)\\n\" : \"MATCH\\n\", mismatches);\n");
@@ -446,6 +500,7 @@ mod tests {
                 clock: "clk",
                 reset: Some(("rst_n", 0)),
                 sources: &sources,
+                both_edges: false,
             },
             &cex,
         )
@@ -463,6 +518,78 @@ mod tests {
         assert!(b.skipped.iter().any(|s| s.starts_with("state_q__past")));
         assert!(b.makefile.contains("--assert --public-flat-rw"));
         assert!(b.makefile.contains("/abs/rod.sv /abs/rod_sva.sv"));
+    }
+
+    /// mununu#1256 — on a design with cells on both edges of the clock a trace step is one
+    /// clock period from the instant before a rising edge: the bench drives the inputs, raises
+    /// the clock, drives the `$fall` values (from the step's inputs, or from the state when the
+    /// engine sampled them into it), lowers the clock and compares. A single-edge bench is as
+    /// it was.
+    #[test]
+    fn x1256_a_both_edges_bench_raises_then_drives_the_fall_inputs_then_lowers() {
+        let cex = ExactCounterexample {
+            prefix: vec![
+                vec![("q".into(), v(0, 1)), ("r".into(), v(0, 1))],
+                vec![
+                    ("q".into(), v(0, 1)),
+                    ("r".into(), v(1, 1)),
+                    ("e$fall".into(), v(0, 1)),
+                ],
+                vec![("q".into(), v(1, 1)), ("r".into(), v(1, 1))],
+            ],
+            cycle: vec![],
+            inputs: vec![
+                vec![
+                    ("d".into(), v(0, 1)),
+                    ("e".into(), v(0, 1)),
+                    ("e$fall".into(), v(1, 1)),
+                ],
+                vec![("d".into(), v(1, 1)), ("e$fall$next".into(), v(1, 1))],
+            ],
+            unreachable_target: vec![],
+        };
+        let sources = vec!["/abs/fall_in.sv".to_string()];
+        let bench = |both_edges: bool| {
+            counterexample_testbench(
+                &ReplayDesign {
+                    top: "fall_in",
+                    clock: "clk",
+                    reset: None,
+                    sources: &sources,
+                    both_edges,
+                },
+                &cex,
+            )
+            .expect("a path to replay")
+            .tb_cpp
+        };
+        let tb = bench(true);
+        let body = &tb[tb.find("int main").expect("main")..];
+        let squeezed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            tb.contains("static void rise() { dut->clk = 1; dut->eval(); dump(); }"),
+            "{tb}"
+        );
+        assert!(
+            tb.contains("static void fall() { dut->clk = 0; dut->eval(); dump(); }"),
+            "{tb}"
+        );
+        // Step 0: the step's own `e$fall`; step 1: the cell the engine sampled into state 1.
+        assert!(
+            squeezed.contains(
+                "dut->d = 0ull; dut->e = 0ull; rise(); dut->e = 1ull; fall(); check(1, \"q\""
+            ),
+            "{squeezed}"
+        );
+        assert!(
+            squeezed.contains("dut->d = 1ull; rise(); dut->e = 0ull; fall(); check(2, \"q\""),
+            "{squeezed}"
+        );
+        assert!(!tb.contains("dut->e$fall"), "{tb}");
+        assert!(!tb.contains("\"e$fall\", (uint64_t)"), "{tb}");
+        let single = bench(false);
+        assert!(single.contains("static void tick() { dut->clk = 0; dut->eval(); dump(); dut->clk = 1; dut->eval(); dump(); }"));
+        assert!(!single.contains("rise()"), "{single}");
     }
 
     /// `make trace` is the same replay built with `--trace` and `-DMUNUNU_TRACE`, in its own
@@ -486,6 +613,7 @@ mod tests {
                 clock: "clk",
                 reset: None,
                 sources: &sources,
+                both_edges: false,
             },
             &cex,
         )
@@ -526,7 +654,8 @@ mod tests {
                     top: "t",
                     clock: "clk",
                     reset: None,
-                    sources: &[]
+                    sources: &[],
+                    both_edges: false,
                 },
                 &cex
             )
@@ -559,6 +688,7 @@ mod tests {
                 clock: "clk",
                 reset: None,
                 sources,
+                both_edges: false,
             }
         }
         let spaced = &[
@@ -622,6 +752,7 @@ mod tests {
                     clock,
                     reset: None,
                     sources: &sources,
+                    both_edges: false,
                 },
                 &one_step(),
             );
@@ -662,6 +793,7 @@ mod tests {
             clock,
             reset,
             sources: &sources,
+            both_edges: false,
         };
         // A name of that list appears in the `// not compared:` header (one comment line each, no
         // control character) and nowhere else in a generated file.
@@ -772,6 +904,7 @@ mod tests {
                 clock: "clk",
                 reset: None,
                 sources: &sources,
+                both_edges: false,
             },
             &one_step(),
         )
@@ -1093,6 +1226,7 @@ mod run_tests {
             clock: "clk",
             reset: None,
             sources: &sources,
+            both_edges: false,
         };
         let gtkw = gtkwave_save(&design, &cex);
         let signals: Vec<&str> = gtkw

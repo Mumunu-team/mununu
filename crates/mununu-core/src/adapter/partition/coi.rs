@@ -189,7 +189,8 @@ pub fn cluster_properties_by_jaccard(
 /// but nothing extracted those seeds from a parsed [`Formula`]. The
 /// harvest walks the formula's node arena and collects:
 ///
-/// - every atomic proposition ([`Node::Predicate`]);
+/// - every atomic proposition ([`Node::Predicate`]): a bare name as itself, an expression
+///   atom (`cnt == 7`) as the variables it reads;
 /// - every modal guard's current-state and next-state signal
 ///   references (`req_cur` / `forb_cur` / `req_next` / `forb_next`);
 /// - every modal guard's label set.
@@ -203,7 +204,16 @@ pub fn property_seed_atoms(formula: &Formula) -> HashSet<String> {
     for node in formula.nodes() {
         match node {
             Node::Predicate(name) => {
-                seeds.insert(name.clone());
+                // mununu#1403 — an expression atom (`cnt == 7`) seeds the variables it
+                // reads, the names the dependency graph is keyed on; the atom's own text is
+                // a name of nothing there, and seeding it gave a cluster an empty cone. A
+                // bare name is its own seed.
+                let read = crate::mu_calculus::evaluator::atom_variables(name);
+                if read.is_empty() {
+                    seeds.insert(name.clone());
+                } else {
+                    seeds.extend(read);
+                }
             }
             Node::Modal { guard, .. } => {
                 seeds.extend(guard.labels.iter().cloned());
@@ -472,6 +482,47 @@ mod tests {
         assert!(s.contains("flag"), "req_cur signal harvested: {s:?}");
         assert!(s.contains("done"), "req_next signal harvested: {s:?}");
         assert!(s.contains("busy"), "predicate harvested: {s:?}");
+    }
+
+    /// mununu#1403 — what varies is the shape of the atom. A bare name seeds itself; an
+    /// expression atom seeds the variables it reads, on either side of every comparison the
+    /// formula grammar has, and never its own text or a literal; a modal guard's names seed
+    /// themselves. The dependency graph is keyed on signal names, so a seed that is an atom's
+    /// text starts a cone from nothing.
+    #[test]
+    fn x1403_every_atom_shape_seeds_the_names_it_reads() {
+        use crate::mu_calculus::parser::parse;
+        let seeds_of = |formula: &str| -> Vec<String> {
+            let f = parse(formula).unwrap_or_else(|e| panic!("{formula}: {e:?}"));
+            let mut s: Vec<String> = property_seed_atoms(&f).into_iter().collect();
+            s.sort();
+            s
+        };
+        let names = |n: &[&str]| -> Vec<String> { n.iter().map(|s| s.to_string()).collect() };
+        // A bare name.
+        assert_eq!(seeds_of("mu X. (done_o || <> X)"), names(&["done_o"]));
+        // A variable against a literal, every comparison (the grammar takes a name on the
+        // left of one).
+        for op in ["==", "!=", "<", "<=", ">", ">="] {
+            assert_eq!(
+                seeds_of(&format!("mu X. ((cnt {op} 7) || <> X)")),
+                names(&["cnt"]),
+                "cnt {op} 7"
+            );
+            // Two variables.
+            assert_eq!(
+                seeds_of(&format!("nu X. ((head {op} tail) && [] X)")),
+                names(&["head", "tail"]),
+                "head {op} tail"
+            );
+        }
+        // A boolean literal is no name.
+        assert_eq!(seeds_of("nu X. ((busy == true) && [] X)"), names(&["busy"]));
+        // Several atoms of one formula, a hierarchical name, and a modal guard beside them.
+        assert_eq!(
+            seeds_of("nu X. (((u_a__state == 2) || idle) && [(req_next = {armed})] X)"),
+            names(&["armed", "idle", "u_a__state"])
+        );
     }
 
     #[test]

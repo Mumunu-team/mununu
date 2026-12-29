@@ -1,0 +1,87 @@
+// (a) Check-then-write WITHOUT a lock: the lost update.
+//
+// Two web requests (A and B) each add one to the same row's counter field. Each
+// request reads the row, computes the new value in application code, and writes
+// it back. The read and the write are SEPARATE transitions here, because in the
+// implementation they are separate statements, and nothing holds the row
+// between them:
+//
+//   -- request A and request B, each on its own connection, autocommit
+//   SELECT edits FROM record WHERE id = $1;          -- a_read<v> / b_read<v>
+//   -- application computes v + 1
+//   UPDATE record SET edits = $2 WHERE id = $1;       -- a_write<v+1> / b_write<v+1>
+//
+// The row is the automaton `Row`; its state is the value of `edits` (0, 1 or 2).
+// A read is a self-loop on the row synchronised with the client; a write is a
+// blind assignment from whatever the row holds now. Expected verdict:
+// no_lost_update is VIOLATED — both requests can read 0 and both write 1.
+//
+// Validated with mununu 0.5.12; see README.md for the commands and verdicts.
+context lost_update_no_lock {
+    automata {
+        automaton Row {
+            controllable { }
+            states { state V0 initial; state V1; state V2; }
+            transitions {
+                // SELECT: the row does not change; the label carries the value read.
+                transition V0 -> V0 on label a_read0 | label b_read0;
+                transition V1 -> V1 on label a_read1 | label b_read1;
+                // UPDATE ... SET edits = $2: a blind write, enabled whatever the row holds.
+                transition wildcard "*" -> V1 on label a_write1 | label b_write1;
+                transition wildcard "*" -> V2 on label a_write2 | label b_write2;
+            }
+        }
+        automaton ReqA {
+            controllable { }
+            states { state A_Idle initial; state A_Saw0; state A_Saw1; state A_Done; }
+            transitions {
+                transition A_Idle -> A_Saw0 on label a_read0;
+                transition A_Idle -> A_Saw1 on label a_read1;
+                transition A_Saw0 -> A_Done on label a_write1;
+                transition A_Saw1 -> A_Done on label a_write2;
+                transition A_Done -> A_Done on label a_finished;
+            }
+        }
+        automaton ReqB {
+            controllable { }
+            states { state B_Idle initial; state B_Saw0; state B_Saw1; state B_Done; }
+            transitions {
+                transition B_Idle -> B_Saw0 on label b_read0;
+                transition B_Idle -> B_Saw1 on label b_read1;
+                transition B_Saw0 -> B_Done on label b_write1;
+                transition B_Saw1 -> B_Done on label b_write2;
+                transition B_Done -> B_Done on label b_finished;
+            }
+        }
+    }
+    composition {
+        asynchronous Sys { members [Row, ReqA, ReqB]; }
+    }
+    mu_formulas {
+        // Safety: once both requests are done, both edits are in the row.
+        formula no_lost_update {
+            over Sys;
+            body = nu X . ((!(A_Done && B_Done) || V2) && ([] X));
+        }
+        // Non-vacuity: the state the safety property talks about is reachable.
+        formula both_done_reachable {
+            over Sys;
+            body = mu X . ((A_Done && B_Done) || (<> X));
+        }
+        // The counterexample's target, as a reachability question.
+        formula lost_update_reachable {
+            over Sys;
+            body = mu X . ((A_Done && B_Done && V1) || (<> X));
+        }
+        // The counterexample as a checked trace: this exact sequence of statements
+        // from the initial state ends with both requests done and one edit lost.
+        formula lost_update_trace {
+            over Sys;
+            body = < labels = {a_read0} > < labels = {b_read0} > < labels = {a_write1} > < labels = {b_write1} > (A_Done && B_Done && V1);
+        }
+        formula no_deadlock {
+            over Sys;
+            body = nu X . ((<> true) && ([] X));
+        }
+    }
+}

@@ -131,7 +131,7 @@ take backslashes as Windows gives them:
 Expand-Archive oss-cad-suite-windows-x64-*.zip -DestinationPath C:\oss-cad-suite
 $env:MUNUNU_YOSYS_PATH = "C:\oss-cad-suite\oss-cad-suite\bin\yosys.exe"
 $env:MUNUNU_SLANG_PATH = "C:\oss-cad-suite\oss-cad-suite\bin\slang.exe"
-.\mununu.exe sv verify-auto design.sv --source design_sva.sv --top design --json
+.\mununu.exe sv verify-auto design.sv --source design_sva.sv --top design --reset rst_ni=low --json
 ```
 
 What the Windows bundle does **not** carry: Verilator. The counterexample replay
@@ -231,7 +231,7 @@ Without cvc5 each user says so where its result is read, and the run goes on wit
 
 - The portfolio lists the `interp` member under `refused` with the reason; the other members still decide.
 - `btor2 verify --engine ic3` reports in `detail` that the interpolation query did not run, and why. It does not call that a grammar ceiling: those words are kept for a refinement whose every query was answered (mununu#1188).
-- `btor2 verify --engine cube`, on a run that reaches its last-resort predicate discovery, reports in `detail` that the discovery's query did not run. On a definite verdict the note says the verdict does not depend on the discovery.
+- `btor2 verify --engine cube`, on a run that reaches its last-resort predicate discovery, reports in `detail` that the discovery's query did not run. On a definite verdict the note says the verdict does not depend on the discovery. An `unknown` of the cube's own (an error of its refinement loop, a violation withheld on a design with `constraint` lines, an abstraction that does not decide the property at the start states) comes first in `detail`, and the discovery's note is added to it (mununu#1225).
 
 ### Version requirements
 
@@ -301,9 +301,18 @@ seeding are absent and said so (the missing-tool behaviour below). Unmeasured on
 1. `MUNUNU_VERILATOR_PATH` env var (explicit override).
 2. `verilator` on `$PATH`.
 
+### Where the reset simulation runs
+The simulation is a step of the bit-blasting import, and it needs the path of the
+SystemVerilog source. One surface gives it one: the import request of the HTTP API
+(`POST /api/v1/context/import`, field `sv_source_path`). A model loaded from a file by the
+command line has no setting for the path, and the predicate-cube verbs (`btor2 cegar`,
+`sv cegar`) do not run the simulation at all (measured 2026-12-22, mununu#1263; the
+`--sv-source` flag `btor2 cegar` had for it never had an effect and was removed). Each of these says so in the warnings of its report when the
+sidecar declares `simulate_reset`; a sidecar without the block says nothing.
+
 ### Missing-tool behaviour
 When a sidecar requests `simulate_reset` but Verilator isn't found, mununu falls back
-gracefully to the other Phase-9 seeding strategies (BTOR2 `init` lines, etc.) — the
+to the other seeding strategies (BTOR2 `init` lines, etc.) and says so in a warning — the
 verdict is still computed, just without the simulation-derived seeds.
 
 ---

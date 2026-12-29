@@ -65,6 +65,22 @@ pub fn breadcrumb_line(
     build: Option<&str>,
     run: Option<&str>,
 ) -> String {
+    serde_json::Value::Object(line_object(
+        index, name, outcome, phase, elapsed_ms, build, run,
+    ))
+    .to_string()
+}
+
+/// The keys of one record, in the order a reader has always seen them.
+fn line_object(
+    index: usize,
+    name: &str,
+    outcome: &str,
+    phase: &str,
+    elapsed_ms: Option<u64>,
+    build: Option<&str>,
+    run: Option<&str>,
+) -> serde_json::Map<String, serde_json::Value> {
     let mut obj = serde_json::Map::new();
     obj.insert("index".into(), serde_json::Value::from(index));
     obj.insert("property".into(), serde_json::Value::from(name));
@@ -81,6 +97,22 @@ pub fn breadcrumb_line(
     if let Some(r) = run {
         obj.insert("run".into(), serde_json::Value::from(r));
     }
+    obj
+}
+
+/// mununu#1222 — [`breadcrumb_line`] with a `note`: a record written BEFORE a property's work
+/// starts, for a fact about how it is about to run that the report would lose if the process
+/// ended during it. The outcome of such a record is `unknown`, so a resume re-runs the row.
+pub fn breadcrumb_note_line(
+    index: usize,
+    name: &str,
+    phase: &str,
+    note: &str,
+    build: Option<&str>,
+    run: Option<&str>,
+) -> String {
+    let mut obj = line_object(index, name, "unknown", phase, None, build, run);
+    obj.insert("note".into(), serde_json::Value::from(note));
     serde_json::Value::Object(obj).to_string()
 }
 
@@ -172,9 +204,9 @@ impl Breadcrumb {
         phase: &str,
         elapsed_ms: Option<u64>,
     ) {
-        let Some(file) = self.file.as_mut() else {
+        if self.file.is_none() {
             return;
-        };
+        }
         let line = breadcrumb_line(
             index,
             name,
@@ -184,6 +216,32 @@ impl Breadcrumb {
             self.build.as_deref(),
             self.run.as_deref(),
         );
+        self.write_line(&line);
+    }
+
+    /// mununu#1222 — append a [`breadcrumb_note_line`] for the property about to run (`index` is
+    /// the index its verdict record will have) and flush it. The cursor of
+    /// [`Breadcrumb::record_pending`] does not move: the verdict record follows as usual and,
+    /// being later, is the one a reader takes.
+    pub fn record_note(&mut self, index: usize, name: &str, phase: &str, note: &str) {
+        if self.file.is_none() {
+            return;
+        }
+        let line = breadcrumb_note_line(
+            index,
+            name,
+            phase,
+            note,
+            self.build.as_deref(),
+            self.run.as_deref(),
+        );
+        self.write_line(&line);
+    }
+
+    fn write_line(&mut self, line: &str) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
         if let Err(e) = writeln!(file, "{line}").and_then(|()| file.flush()) {
             tracing::warn!("{PARTIAL_JSON_ENV}: write failed ({e}); continuing without it");
             self.file = None; // stop retrying on every subsequent property
@@ -225,6 +283,52 @@ impl Breadcrumb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mununu#1222 — a note record is one line, says `unknown` (so a resume re-runs the row),
+    /// and the verdict record that follows it is the one a reader of the last record takes.
+    #[test]
+    fn x1222_a_note_record_precedes_the_verdict_record_and_does_not_replace_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("crumb.ndjson");
+        let mut b = Breadcrumb::at_path(path.to_str().expect("utf-8 path"), false);
+        b.record_pending([("p0", "holds")], "main");
+        b.record_note(
+            1,
+            "p1",
+            "isolation-unavailable",
+            "ran in process:\nno child",
+        );
+        b.record_pending([("p0", "holds"), ("p1", "violated")], "main");
+        let text = std::fs::read_to_string(&path).expect("breadcrumb");
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("one JSON value per line"))
+            .collect();
+        let shape: Vec<(u64, &str, &str, Option<&str>)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["index"].as_u64().expect("index"),
+                    r["outcome"].as_str().expect("outcome"),
+                    r["phase"].as_str().expect("phase"),
+                    r.get("note").and_then(serde_json::Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (0, "holds", "main", None),
+                (
+                    1,
+                    "unknown",
+                    "isolation-unavailable",
+                    Some("ran in process:\nno child")
+                ),
+                (1, "violated", "main", None),
+            ]
+        );
+    }
 
     #[test]
     fn a_record_is_exactly_one_line_of_valid_json() {

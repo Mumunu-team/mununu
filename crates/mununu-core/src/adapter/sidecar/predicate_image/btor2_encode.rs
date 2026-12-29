@@ -30,11 +30,16 @@ use crate::adapter::btor2::term_backend::{WalkError, walk_design};
 /// Error variants raised by [`encode_design`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EncodeError {
+    /// The fact alone (mununu#1228). The encoder serves the may-edge inference, the refinement
+    /// queries, the abstract IC3 engine, the interpolation member and native BMC; what follows
+    /// the error differs for each, so the caller that reports it says so. The text used to end
+    /// with "the sampling may-inference still runs", which no caller without a sampling path
+    /// could mean.
     #[error(
         "{}",
         crate::adapter::owner::mununu_limitation(
             &format!("BTOR2 NID {}: operator '{}' is not encoded by the predicate-image encoder", .nid, .op_name),
-            Some("the sampling may-inference still runs"),
+            None,
         )
     )]
     UnsupportedOperator { nid: i64, op_name: &'static str },
@@ -1431,6 +1436,50 @@ impl crate::adapter::btor2::term_backend::BvTermBackend for Z3Backend<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mununu#1228 — an encoder error states the fact and says nothing about what runs next:
+    /// the refinement queries, the abstract IC3 engine, the interpolation member and native BMC
+    /// report it too, and none of them samples. One row per variant.
+    #[test]
+    fn x1228_an_encoder_error_does_not_say_what_its_caller_does_next() {
+        let all = [
+            EncodeError::UnsupportedOperator {
+                nid: 7,
+                op_name: "rol",
+            },
+            EncodeError::ArraySortUnsupportedInBvOnly { nid: 7 },
+            EncodeError::WidthMismatch {
+                nid: 7,
+                state_width: 4,
+                operand_width: 8,
+            },
+            EncodeError::ConstantOutOfRange { nid: 7 },
+            EncodeError::MemoryWithoutArraySort { nid: 7 },
+        ];
+        for e in &all {
+            // Exhaustive on purpose: a new variant must be given a row above.
+            match e {
+                EncodeError::UnsupportedOperator { .. }
+                | EncodeError::ArraySortUnsupportedInBvOnly { .. }
+                | EncodeError::WidthMismatch { .. }
+                | EncodeError::ConstantOutOfRange { .. }
+                | EncodeError::MemoryWithoutArraySort { .. } => {}
+            }
+            let text = e.to_string();
+            assert!(text.contains("NID 7"), "names the node: {text}");
+            for claim in ["still runs", "sampling", "instead:"] {
+                assert!(
+                    !text.contains(claim),
+                    "says what a caller does next (`{claim}`): {text}"
+                );
+            }
+        }
+        let unsupported = all[0].to_string();
+        assert!(
+            unsupported.contains("operator 'rol'") && unsupported.contains("a mununu limitation"),
+            "names the operator and whose limit it is: {unsupported}"
+        );
+    }
 
     /// A constant wider than 64 bits is encoded bit-exactly. Before (2026-10-18): a binary or hex
     /// literal with a bit above position 63 was refused as out of range — two such constants in the

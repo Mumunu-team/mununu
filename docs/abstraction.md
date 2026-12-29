@@ -166,12 +166,15 @@ automaton Multi {
 | `U0->U0 on a;` only | `{a}` | `{a}` | `{a}` | HOLDS |
 | `U0->U0 on a, label b;` | `{a,b}` | `{a,b}` | `{a,b}` | HOLDS |
 
-**Row 1 is now refused.** Realizing a CTXDSL composition in which a compound action has no
-set-identical partner projection is an error that names the vector and the partner
-([`dead_compound_actions`](../crates/mununu-core/src/composition/mod.rs)); before 2026-10 it was a
-log warning `--quiet` suppressed. A composition that disables the action on purpose says
-`allow_dead_vectors;` after its `members` clause and keeps the warning. Compositions the adapters
-build (the yosys multi-module path, `verify.toml` assembly) still warn.
+**Row 1 is now refused.** Realizing a CTXDSL composition in which a compound action fires on no
+reachable step of the whole composition is an error that names the vector and the automaton that
+wrote it ([`vectors_that_never_fire`](../crates/mununu-core/src/composition/mod.rs)); before
+2026-10 it was a log warning `--quiet` suppressed. Since mununu#1351 the check reads the final
+product, so the answer does not depend on the members' names or order, and a vector is also dead
+when its partner offers the joint action only on a state it never reaches. A composition that
+disables the action on purpose says `allow_dead_vectors;` after its `members` clause and keeps the
+warning. Compositions the adapters build (the yosys multi-module path) still warn, fold by fold
+([`dead_compound_actions`](../crates/mununu-core/src/composition/mod.rs)).
 
 **Row 1 is the trap, and it is not monotone.** Its partner permits strictly *more* behaviour than
 row 2's, yet the composition permits strictly *less* — it cannot move at all. That is because

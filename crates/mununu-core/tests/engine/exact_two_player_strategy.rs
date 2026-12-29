@@ -66,6 +66,23 @@ const ENVBLK_INIT0: &str = "\
 ";
 
 const EDN: &str = include_str!("../fixtures/wall_classes/edn_boot_sm.btor");
+
+/// The fixture with `rst_ni` held inactive, and its start state left as the fixture has it.
+/// Behind a reset still free a register's name is the reset mux, a function of that input, and
+/// not the register (mununu#1346).
+fn reset_held(btor2: &str) -> String {
+    let (held, pinned) = mununu_core::adapter::btor2::pin::pin_inputs_to_constants(
+        btor2,
+        &[("rst_ni".to_string(), 1)],
+    );
+    assert_eq!(pinned, ["rst_ni=1"], "the fixture has the reset input");
+    held
+}
+
+/// The inputs a model with `rst_ni` held still has: a held reset is no input.
+fn inputs_left(all: &'static [&'static str]) -> Vec<&'static str> {
+    all.iter().copied().filter(|n| *n != "rst_ni").collect()
+}
 const EDN_ALL: &[&str] = &[
     "auto_req_mode_i",
     "boot_req_mode_i",
@@ -171,9 +188,11 @@ fn environment_counterstrategy_positional_move() {
 /// OpenTitan boot FSM.
 #[test]
 fn edn_all_controllable_projects_to_one_player() {
+    let edn = reset_held(EDN);
     let good = "state_q == 44";
-    let one = exact_env_positional_strategy(EDN, good).expect("1-player strategy");
-    let strat = exact_two_player_strategy(EDN, good, EDN_ALL).expect("2-player strategy");
+    let one = exact_env_positional_strategy(&edn, good).expect("1-player strategy");
+    let strat =
+        exact_two_player_strategy(&edn, good, &inputs_left(EDN_ALL)).expect("2-player strategy");
     let TwoPlayerStrategy::ControllerStrategy(m) = strat else {
         panic!("all-controllable: the handshake is reachable ⇒ a controller strategy");
     };
@@ -190,8 +209,9 @@ fn edn_all_controllable_projects_to_one_player() {
 /// behind the assume-guarantee reading (the handshake needs an environment ack assumption).
 #[test]
 fn edn_mode_controllable_counterstrategy_is_environment_only() {
+    let edn = reset_held(EDN);
     let mode: &[&str] = &["boot_req_mode_i", "edn_enable_i"];
-    let strat = exact_two_player_strategy(EDN, "state_q == 44", mode).expect("2-player strategy");
+    let strat = exact_two_player_strategy(&edn, "state_q == 44", mode).expect("2-player strategy");
     let TwoPlayerStrategy::EnvironmentCounterstrategy(p) = strat else {
         panic!("mode-controllable, acks environment: unrealizable ⇒ a counterstrategy");
     };
@@ -211,7 +231,9 @@ fn edn_mode_controllable_counterstrategy_is_environment_only() {
 
 /// The sound-posture transform removes the reset-hold ARTIFACT: the raw reset-adversarial game is
 /// (spuriously) unrealizable — the environment holds `rst=1` forever — but on `game_sound_posture_model`
-/// (reset pinned inactive + reset-init) the genuine functional game `st'=c` is realizable.
+/// with the reset declared (`--reset rst=high`: held inactive + reset-init) the genuine functional game
+/// `st'=c` is realizable. mununu#1342 — with none declared nothing is inferred: `rst` stays the
+/// environment's, and the game is the raw one.
 #[test]
 fn sound_posture_removes_the_reset_hold_artifact() {
     // Raw model: reset is adversarial → the environment blocks by holding reset → unrealizable.
@@ -221,11 +243,18 @@ fn sound_posture_removes_the_reset_hold_artifact() {
         "raw (reset-adversarial): the env holds reset ⇒ spuriously unrealizable"
     );
     // Sound posture: reset is a released posture (not adversarial) → the controller wins `st'=c`.
-    let sound_model = game_sound_posture_model(RESET_GAME);
+    let sound_model =
+        game_sound_posture_model(RESET_GAME, &[("rst".to_string(), 0)]).expect("`rst` is an input");
     let sound = exact_two_player_strategy(&sound_model, "st == 1", &["c"]).unwrap();
     assert!(
         matches!(sound, TwoPlayerStrategy::ControllerStrategy(_)),
         "sound posture (reset released): the controller forces st=1 ⇒ realizable"
+    );
+    let undeclared = game_sound_posture_model(RESET_GAME, &[]).expect("nothing declared");
+    let undeclared = exact_two_player_strategy(&undeclared, "st == 1", &["c"]).unwrap();
+    assert!(
+        matches!(undeclared, TwoPlayerStrategy::EnvironmentCounterstrategy(_)),
+        "no reset declared: `rst` stays the environment's ⇒ the raw game"
     );
 }
 
@@ -249,4 +278,27 @@ fn the_strategy_and_the_verdict_agree_when_only_some_initial_states_win() {
         realizable,
         "the strategy must agree with the verdict: {s:?}"
     );
+}
+
+/// mununu#1370 — what varies is where a reachable state sits against the attractor of `good`:
+/// in it (rank 0), a step or more away (rank k), or nowhere (it cannot reach `good`). `st` goes
+/// 0 → 1 → 2 on `go`, and 0 → 3 on `trip`; 2 and 3 hold. With `good = st == 2` the trap 3 is
+/// reachable and cannot win. It used to be listed with rank 0 and no forced input, the same row
+/// as the goal.
+#[test]
+fn x1370_a_reachable_state_that_cannot_reach_the_goal_has_no_row() {
+    const TRAP: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 go\n4 input 1 trip\n5 zero 2\n\
+                        6 one 2\n7 constd 2 2\n8 constd 2 3\n9 state 2 st\n10 init 2 9 5\n\
+                        11 eq 1 9 5\n12 eq 1 9 6\n13 ite 2 3 6 5\n14 ite 2 4 8 13\n\
+                        15 ite 2 12 7 9\n16 ite 2 11 14 15\n17 next 2 9 16\n";
+    let strategy = exact_env_positional_strategy(TRAP, "st == 2").expect("a strategy exists");
+    let rows: Vec<(u128, u32)> = strategy
+        .entries
+        .iter()
+        .map(|e| (e.state_value, e.rank))
+        .collect();
+    assert_eq!(rows, [(2, 0), (1, 1), (0, 2)], "{:?}", strategy.entries);
+    let start = &strategy.entries[2];
+    assert_eq!(start.forced_inputs.get("go"), Some(&1), "{start:?}");
+    assert_eq!(start.forced_inputs.get("trip"), Some(&0), "{start:?}");
 }

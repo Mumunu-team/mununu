@@ -51,7 +51,7 @@ The skill recognizes two anchor styles. A section is considered anchored if it c
 The skill validates:
 
 1. **Path is tracked** — the `<relative path>` resolves from the repo root to a file **git tracks** (`git ls-files --error-unmatch <path>`). Present-but-untracked is `path-untracked`: a gitignored path, or one served by a local symlink (the untracked `plans` tree under `.claude` on a machine with the private sync), exists for the author and for nobody who clones the repository (roadmap D3/G4, 2026-11-07).
-2. **Symbol exists when given** — if the anchor names a Rust symbol (`fn foo`, `struct Foo`, `enum Foo`, `const FOO`), grep for `(fn|struct|enum|const|trait|type)\s+<symbol>` in the cited file. If a line number is given, the symbol must appear within ±5 lines.
+2. **Symbol exists when given** — if the anchor names a Rust symbol (`fn foo`, `struct Foo`, `enum Foo`, `const FOO`), grep for `(fn|struct|enum|const|trait|type)\s+<symbol>` in the cited file. If a line number is given, the symbol must appear within ±5 lines. An anchor in a dated briefing under `docs/consumer-briefings/` carries no line number (mununu#1168): report one that does as `line-in-dated-briefing`, with "drop the `#L…`" as the remediation.
 3. **Surface tag is well-formed** — must be one of `CLI`, `API`, `UI`, `CLI+API`, `CLI+UI`, `API+UI`, `CLI+API+UI`, `CLI-only`, `API-only`, `UI-only`. Single-surface tags require a `— <justification>` suffix.
 4. **Surface reachability** — for each declared surface, the symbol or one of its callers must appear in that surface's entry points:
    - **CLI** entry point: `crates/mununu-cli/src/main.rs` (clap derive args + handler dispatch)

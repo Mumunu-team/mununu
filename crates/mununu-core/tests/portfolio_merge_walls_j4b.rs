@@ -9,7 +9,8 @@
 //! merge, and fails.
 use mununu_core::adapter::slang::translate::SvaKind;
 use mununu_core::adapter::slang::verify_auto::{
-    AutoVerifyReport, PortfolioMode, PropertyVerdict, VerifyOutcome, merge_portfolio_reports,
+    AutoVerifyReport, BottomReason, PortfolioMode, PropertyVerdict, VerifyOutcome,
+    merge_portfolio_reports,
 };
 
 fn report(rows: &[(&str, VerifyOutcome, Option<u64>)]) -> AutoVerifyReport {
@@ -76,4 +77,92 @@ fn a_base_member_that_recorded_nothing_does_not_erase_the_others_walls() {
         Some(&77),
         "the base's empty map must not be the merged report's map"
     );
+}
+
+/// mununu#1368 — a member can withhold its own row as an engine contradiction (its cross-check
+/// refuted its verdict). What varies: which member raised the alarm (the first, a later one) and
+/// what the other member returned (holds, violated, nothing). In every case the merged row is
+/// the alarm: unknown, the alarm as its reason, the other verdict named and not adopted. Before
+/// the fix the alarm counted as undecided and the other member's verdict shipped under it —
+/// `outcome: holds` beside `bottom_reason: engine-contradiction`.
+#[test]
+fn x1368_a_row_one_member_alarmed_on_stays_an_alarm_in_the_merge() {
+    let alarm = "Violated@[exact-symbolic] vs Holds@[ic3, btormc]";
+    let alarmed = || {
+        let mut r = report(&[("sva_1", VerifyOutcome::Unknown { unknown_cells: 0 }, None)]);
+        r.properties[0].bottom_reason = Some(BottomReason::EngineContradiction {
+            detail: alarm.to_string(),
+        });
+        r
+    };
+    let others: [(&str, VerifyOutcome, Option<&str>); 3] = [
+        ("holds", VerifyOutcome::Holds, Some("holds from")),
+        (
+            "violated",
+            VerifyOutcome::Violated { false_cells: 1 },
+            Some("violated from"),
+        ),
+        ("nothing", VerifyOutcome::Unknown { unknown_cells: 3 }, None),
+    ];
+    for (what, outcome, named) in others {
+        for alarm_first in [true, false] {
+            let other = report(&[("sva_1", outcome.clone(), None)]);
+            let runs = if alarm_first {
+                [("exact-symbolic", Ok(alarmed())), ("explicit", Ok(other))]
+            } else {
+                [("explicit", Ok(other)), ("exact-symbolic", Ok(alarmed()))]
+            };
+            for mode in [PortfolioMode::Sequential, PortfolioMode::Parallel] {
+                let at = format!("other member: {what}, alarm first: {alarm_first}");
+                let merged = merge_portfolio_reports(&runs, mode).expect("merge ok");
+                let row = &merged.properties[0];
+                assert!(
+                    matches!(row.outcome, VerifyOutcome::Unknown { .. }),
+                    "{at}: {:?}",
+                    row.outcome
+                );
+                let Some(BottomReason::EngineContradiction { detail }) = &row.bottom_reason else {
+                    panic!("{at}: {:?}", row.bottom_reason);
+                };
+                assert!(detail.contains(alarm), "{at}: {detail}");
+                match named {
+                    Some(text) => assert!(
+                        detail.contains(&format!("{text} explicit")),
+                        "{at}: the verdict not adopted is named: {detail}"
+                    ),
+                    None => assert!(!detail.contains("not adopted"), "{at}: {detail}"),
+                }
+                assert!(row.decided_by.is_none(), "{at}: {:?}", row.decided_by);
+                assert!(row.counterexample.is_none(), "{at}");
+                assert!(
+                    merged.notes.iter().any(
+                        |n| n.kind == "portfolio-soundness-alarm" && n.detail.contains("sva_1")
+                    ),
+                    "{at}: {:?}",
+                    merged.notes.iter().map(|n| &n.kind).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+}
+
+/// The control of the test above: an undecided row with any other reason is still the next
+/// member's to decide.
+#[test]
+fn x1368_a_row_undecided_for_another_reason_takes_the_next_members_verdict() {
+    let mut open = report(&[("sva_1", VerifyOutcome::Unknown { unknown_cells: 0 }, None)]);
+    open.properties[0].bottom_reason = Some(BottomReason::BudgetExpired);
+    let merged = merge_portfolio_reports(
+        &[
+            ("exact-symbolic", Ok(open)),
+            (
+                "explicit",
+                Ok(report(&[("sva_1", VerifyOutcome::Holds, None)])),
+            ),
+        ],
+        PortfolioMode::Sequential,
+    )
+    .expect("merge ok");
+    assert!(matches!(merged.properties[0].outcome, VerifyOutcome::Holds));
+    assert_eq!(merged.properties[0].decided_by.as_deref(), Some("explicit"));
 }

@@ -5,7 +5,7 @@
 //! annotations for controllability and property specification.
 
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Top-level XState machine definition.
 #[derive(Debug, Clone, Deserialize)]
@@ -16,13 +16,16 @@ pub struct XStateMachine {
     /// Initial state name.
     pub initial: Option<String>,
 
-    /// Context variables (typed state data).
+    /// Context variables (typed state data), in name order.
     #[serde(default)]
-    pub context: HashMap<String, ContextValue>,
+    pub context: BTreeMap<String, ContextValue>,
 
-    /// State definitions (recursive for hierarchy).
+    /// State definitions (recursive for hierarchy), in name order. Ordered maps on purpose
+    /// (mununu#1307): the regions of a parallel state become automata in the order this map is
+    /// walked, and with a hashed map the order, and with it the first automaton, the label
+    /// that got a shared controllable event and every listing, changed from run to run.
     #[serde(default)]
-    pub states: HashMap<String, XStateNode>,
+    pub states: BTreeMap<String, XStateNode>,
 
     /// Mununu-specific annotations for synthesis.
     #[serde(rename = "__mununu", default)]
@@ -41,11 +44,11 @@ pub struct XStateNode {
 
     /// Event-keyed transitions.
     #[serde(default)]
-    pub on: HashMap<String, TransitionConfig>,
+    pub on: BTreeMap<String, TransitionConfig>,
 
     /// Child states (makes this a compound or parallel state).
     #[serde(default)]
-    pub states: Option<HashMap<String, XStateNode>>,
+    pub states: Option<BTreeMap<String, XStateNode>>,
 
     /// Entry actions.
     #[serde(default)]

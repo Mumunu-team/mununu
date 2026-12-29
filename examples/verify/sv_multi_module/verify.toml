@@ -34,6 +34,10 @@ adapter = "sv-yosys"
 [sources.options]
 multi_module = true
 top = "producer_consumer_system_top"
+# The design's reset, active high. A reset is declared, never taken from an
+# input's name: undeclared, `rst` is a free input, the registers start at any
+# value, and the name of a register behind it is no cell of the model.
+resets = ["rst=high"]
 
 [alphabet]
 strategy = "direct"

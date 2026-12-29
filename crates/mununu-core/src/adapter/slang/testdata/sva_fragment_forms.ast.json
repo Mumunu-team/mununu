@@ -2,173 +2,173 @@
   "design": {
     "name": "$root",
     "kind": "Root",
-    "addr": 93825666116656,
+    "addr": 93825148022432,
     "members": [
       {
         "name": "",
         "kind": "CompilationUnit",
-        "addr": 93825666185440
+        "addr": 93825148091216
       },
       {
         "name": "t",
         "kind": "Instance",
-        "addr": 93825666194624,
+        "addr": 93825148100720,
         "body": {
           "name": "t",
           "kind": "InstanceBody",
-          "addr": 93825666185712,
+          "addr": 93825148091488,
           "members": [
             {
               "name": "clk",
               "kind": "Port",
-              "addr": 93825666194760,
+              "addr": 93825148100856,
               "type": "logic",
               "direction": "In",
-              "internalSymbol": "93825666194880 clk"
+              "internalSymbol": "93825148100976 clk"
             },
             {
               "name": "clk",
               "kind": "Net",
-              "addr": 93825666194880,
+              "addr": 93825148100976,
               "type": "logic",
               "netType": {
                 "name": "wire",
                 "kind": "NetType",
-                "addr": 93825666065264,
+                "addr": 93825147955168,
                 "type": "logic"
               }
             },
             {
               "name": "rst_n",
               "kind": "Port",
-              "addr": 93825666195040,
+              "addr": 93825148101136,
               "type": "logic",
               "direction": "In",
-              "internalSymbol": "93825666195160 rst_n"
+              "internalSymbol": "93825148101256 rst_n"
             },
             {
               "name": "rst_n",
               "kind": "Net",
-              "addr": 93825666195160,
+              "addr": 93825148101256,
               "type": "logic",
               "netType": {
                 "name": "wire",
                 "kind": "NetType",
-                "addr": 93825666065264,
+                "addr": 93825147955168,
                 "type": "logic"
               }
             },
             {
               "name": "a",
               "kind": "Port",
-              "addr": 93825666195320,
+              "addr": 93825148101416,
               "type": "logic",
               "direction": "In",
-              "internalSymbol": "93825666195440 a"
+              "internalSymbol": "93825148101536 a"
             },
             {
               "name": "a",
               "kind": "Net",
-              "addr": 93825666195440,
+              "addr": 93825148101536,
               "type": "logic",
               "netType": {
                 "name": "wire",
                 "kind": "NetType",
-                "addr": 93825666065264,
+                "addr": 93825147955168,
                 "type": "logic"
               }
             },
             {
               "name": "b",
               "kind": "Port",
-              "addr": 93825666195600,
+              "addr": 93825148101696,
               "type": "logic",
               "direction": "In",
-              "internalSymbol": "93825666195720 b"
+              "internalSymbol": "93825148101816 b"
             },
             {
               "name": "b",
               "kind": "Net",
-              "addr": 93825666195720,
+              "addr": 93825148101816,
               "type": "logic",
               "netType": {
                 "name": "wire",
                 "kind": "NetType",
-                "addr": 93825666065264,
+                "addr": 93825147955168,
                 "type": "logic"
               }
             },
             {
               "name": "c",
               "kind": "Port",
-              "addr": 93825666195880,
+              "addr": 93825148101976,
               "type": "logic",
               "direction": "In",
-              "internalSymbol": "93825666196000 c"
+              "internalSymbol": "93825148102096 c"
             },
             {
               "name": "c",
               "kind": "Net",
-              "addr": 93825666196000,
+              "addr": 93825148102096,
               "type": "logic",
               "netType": {
                 "name": "wire",
                 "kind": "NetType",
-                "addr": 93825666065264,
+                "addr": 93825147955168,
                 "type": "logic"
               }
             },
             {
               "name": "v",
               "kind": "Port",
-              "addr": 93825666196160,
+              "addr": 93825148102256,
               "type": "logic[7:0]",
               "direction": "In",
-              "internalSymbol": "93825666196280 v"
+              "internalSymbol": "93825148102376 v"
             },
             {
               "name": "v",
               "kind": "Net",
-              "addr": 93825666196280,
+              "addr": 93825148102376,
               "type": "logic[7:0]",
               "netType": {
                 "name": "wire",
                 "kind": "NetType",
-                "addr": 93825666065264,
+                "addr": 93825147955168,
                 "type": "logic"
               }
             },
             {
               "name": "idx",
               "kind": "Port",
-              "addr": 93825666196440,
+              "addr": 93825148102536,
               "type": "logic[3:0]",
               "direction": "In",
-              "internalSymbol": "93825666196560 idx"
+              "internalSymbol": "93825148103472 idx"
             },
             {
               "name": "idx",
               "kind": "Net",
-              "addr": 93825666196560,
+              "addr": 93825148103472,
               "type": "logic[3:0]",
               "netType": {
                 "name": "wire",
                 "kind": "NetType",
-                "addr": 93825666065264,
+                "addr": 93825147955168,
                 "type": "logic"
               }
             },
             {
               "name": "vec",
               "kind": "Variable",
-              "addr": 93825666185952,
+              "addr": 93825148091728,
               "type": "logic[7:0]",
               "lifetime": "Static"
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666186088,
+              "addr": 93825148091864,
               "procedureKind": "AlwaysFF",
               "body": {
                 "kind": "Timed",
@@ -177,7 +177,7 @@
                   "expr": {
                     "kind": "NamedValue",
                     "type": "logic",
-                    "symbol": "93825666194880 clk"
+                    "symbol": "93825148100976 clk"
                   },
                   "edge": "PosEdge"
                 },
@@ -189,12 +189,12 @@
                     "left": {
                       "kind": "NamedValue",
                       "type": "logic[7:0]",
-                      "symbol": "93825666185952 vec"
+                      "symbol": "93825148091728 vec"
                     },
                     "right": {
                       "kind": "NamedValue",
                       "type": "logic[7:0]",
-                      "symbol": "93825666196280 v"
+                      "symbol": "93825148102376 v"
                     },
                     "isNonBlocking": true
                   }
@@ -204,17 +204,17 @@
             {
               "name": "p_sev",
               "kind": "StatementBlock",
-              "addr": 93825666186296
+              "addr": 93825148092072
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666186192,
+              "addr": 93825148091968,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666186296 p_sev",
+                "block": "93825148092072 p_sev",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -224,7 +224,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -237,7 +237,7 @@
                         "operand": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195160 rst_n"
+                          "symbol": "93825148101256 rst_n"
                         }
                       },
                       "expr": {
@@ -248,7 +248,7 @@
                           "expr": {
                             "kind": "NamedValue",
                             "type": "logic",
-                            "symbol": "93825666195720 b"
+                            "symbol": "93825148101816 b"
                           }
                         }
                       }
@@ -264,17 +264,17 @@
             {
               "name": "p_sev_imp",
               "kind": "StatementBlock",
-              "addr": 93825666186552
+              "addr": 93825148092328
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666186448,
+              "addr": 93825148092224,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666186552 p_sev_imp",
+                "block": "93825148092328 p_sev_imp",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -284,7 +284,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -296,7 +296,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -307,7 +307,7 @@
                           "expr": {
                             "kind": "NamedValue",
                             "type": "logic",
-                            "symbol": "93825666195720 b"
+                            "symbol": "93825148101816 b"
                           }
                         }
                       }
@@ -323,17 +323,17 @@
             {
               "name": "p_sev_rng",
               "kind": "StatementBlock",
-              "addr": 93825666186808
+              "addr": 93825148092584
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666186704,
+              "addr": 93825148092480,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666186808 p_sev_rng",
+                "block": "93825148092584 p_sev_rng",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -343,7 +343,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -355,7 +355,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -366,7 +366,7 @@
                           "expr": {
                             "kind": "NamedValue",
                             "type": "logic",
-                            "symbol": "93825666195720 b"
+                            "symbol": "93825148101816 b"
                           }
                         },
                         "min": 1,
@@ -384,17 +384,17 @@
             {
               "name": "p_unb",
               "kind": "StatementBlock",
-              "addr": 93825666187064
+              "addr": 93825148092840
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666186960,
+              "addr": 93825148092736,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666187064 p_unb",
+                "block": "93825148092840 p_unb",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -404,7 +404,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -416,7 +416,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -428,7 +428,7 @@
                               "expr": {
                                 "kind": "NamedValue",
                                 "type": "logic",
-                                "symbol": "93825666195720 b"
+                                "symbol": "93825148101816 b"
                               }
                             },
                             "min": 1,
@@ -448,17 +448,17 @@
             {
               "name": "p_strong",
               "kind": "StatementBlock",
-              "addr": 93825666187320
+              "addr": 93825148093096
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666187216,
+              "addr": 93825148092992,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666187320 p_strong",
+                "block": "93825148093096 p_strong",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -468,7 +468,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -480,7 +480,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -494,7 +494,7 @@
                                 "expr": {
                                   "kind": "NamedValue",
                                   "type": "logic",
-                                  "symbol": "93825666195720 b"
+                                  "symbol": "93825148101816 b"
                                 }
                               },
                               "min": 1,
@@ -516,17 +516,17 @@
             {
               "name": "p_weak",
               "kind": "StatementBlock",
-              "addr": 93825666187576
+              "addr": 93825148093352
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666187472,
+              "addr": 93825148093248,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666187576 p_weak",
+                "block": "93825148093352 p_weak",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -536,7 +536,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -548,7 +548,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -562,7 +562,7 @@
                                 "expr": {
                                   "kind": "NamedValue",
                                   "type": "logic",
-                                  "symbol": "93825666195720 b"
+                                  "symbol": "93825148101816 b"
                                 }
                               },
                               "min": 1,
@@ -584,17 +584,17 @@
             {
               "name": "p_unb_mid",
               "kind": "StatementBlock",
-              "addr": 93825666187832
+              "addr": 93825148093608
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666187728,
+              "addr": 93825148093504,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666187832 p_unb_mid",
+                "block": "93825148093608 p_unb_mid",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -604,7 +604,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -616,7 +616,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -628,7 +628,7 @@
                               "expr": {
                                 "kind": "NamedValue",
                                 "type": "logic",
-                                "symbol": "93825666195720 b"
+                                "symbol": "93825148101816 b"
                               }
                             },
                             "min": 1,
@@ -640,7 +640,7 @@
                               "expr": {
                                 "kind": "NamedValue",
                                 "type": "logic",
-                                "symbol": "93825666196000 c"
+                                "symbol": "93825148102096 c"
                               }
                             },
                             "min": 1,
@@ -660,17 +660,17 @@
             {
               "name": "p_unbrep",
               "kind": "StatementBlock",
-              "addr": 93825666188088
+              "addr": 93825148093864
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666187984,
+              "addr": 93825148093760,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666188088 p_unbrep",
+                "block": "93825148093864 p_unbrep",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -680,7 +680,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -692,7 +692,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -700,7 +700,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195720 b"
+                          "symbol": "93825148101816 b"
                         },
                         "repetition": {
                           "kind": "Consecutive",
@@ -720,17 +720,17 @@
             {
               "name": "p_goto",
               "kind": "StatementBlock",
-              "addr": 93825666188344
+              "addr": 93825148094120
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666188240,
+              "addr": 93825148094016,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666188344 p_goto",
+                "block": "93825148094120 p_goto",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -740,7 +740,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -752,7 +752,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -760,7 +760,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195720 b"
+                          "symbol": "93825148101816 b"
                         },
                         "repetition": {
                           "kind": "GoTo",
@@ -780,17 +780,17 @@
             {
               "name": "p_nonc",
               "kind": "StatementBlock",
-              "addr": 93825666188600
+              "addr": 93825148094376
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666188496,
+              "addr": 93825148094272,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666188600 p_nonc",
+                "block": "93825148094376 p_nonc",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -800,7 +800,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -812,7 +812,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -820,7 +820,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195720 b"
+                          "symbol": "93825148101816 b"
                         },
                         "repetition": {
                           "kind": "Nonconsecutive",
@@ -840,17 +840,17 @@
             {
               "name": "p_thr",
               "kind": "StatementBlock",
-              "addr": 93825666188856
+              "addr": 93825148094632
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666188752,
+              "addr": 93825148094528,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666188856 p_thr",
+                "block": "93825148094632 p_thr",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -860,7 +860,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -872,7 +872,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -883,7 +883,7 @@
                           "expr": {
                             "kind": "NamedValue",
                             "type": "logic",
-                            "symbol": "93825666196000 c"
+                            "symbol": "93825148102096 c"
                           }
                         },
                         "right": {
@@ -895,7 +895,7 @@
                                 "expr": {
                                   "kind": "NamedValue",
                                   "type": "logic",
-                                  "symbol": "93825666195720 b"
+                                  "symbol": "93825148101816 b"
                                 }
                               },
                               "min": 0,
@@ -907,7 +907,7 @@
                                 "expr": {
                                   "kind": "NamedValue",
                                   "type": "logic",
-                                  "symbol": "93825666195720 b"
+                                  "symbol": "93825148101816 b"
                                 }
                               },
                               "min": 1,
@@ -928,17 +928,17 @@
             {
               "name": "p_cnt",
               "kind": "StatementBlock",
-              "addr": 93825666192936
+              "addr": 93825148098712
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666192832,
+              "addr": 93825148098608,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666192936 p_cnt",
+                "block": "93825148098712 p_cnt",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -948,7 +948,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -966,7 +966,7 @@
                             {
                               "kind": "NamedValue",
                               "type": "logic[7:0]",
-                              "symbol": "93825666196280 v"
+                              "symbol": "93825148102376 v"
                             }
                           ]
                         },
@@ -988,17 +988,17 @@
             {
               "name": "p_unk",
               "kind": "StatementBlock",
-              "addr": 93825666193192
+              "addr": 93825148098968
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666193088,
+              "addr": 93825148098864,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666193192 p_unk",
+                "block": "93825148098968 p_unk",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -1008,7 +1008,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -1026,7 +1026,7 @@
                             {
                               "kind": "NamedValue",
                               "type": "logic[7:0]",
-                              "symbol": "93825666196280 v"
+                              "symbol": "93825148102376 v"
                             }
                           ]
                         }
@@ -1043,17 +1043,17 @@
             {
               "name": "p_bit",
               "kind": "StatementBlock",
-              "addr": 93825666193448
+              "addr": 93825148099224
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666193344,
+              "addr": 93825148099120,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666193448 p_bit",
+                "block": "93825148099224 p_bit",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -1063,7 +1063,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -1075,7 +1075,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -1086,7 +1086,7 @@
                           "value": {
                             "kind": "NamedValue",
                             "type": "logic[7:0]",
-                            "symbol": "93825666196280 v"
+                            "symbol": "93825148102376 v"
                           },
                           "selector": {
                             "kind": "IntegerLiteral",
@@ -1108,17 +1108,17 @@
             {
               "name": "p_rng_ante",
               "kind": "StatementBlock",
-              "addr": 93825666193704
+              "addr": 93825148099480
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666193600,
+              "addr": 93825148099376,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666193704 p_rng_ante",
+                "block": "93825148099480 p_rng_ante",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -1128,7 +1128,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -1144,7 +1144,7 @@
                               "expr": {
                                 "kind": "NamedValue",
                                 "type": "logic",
-                                "symbol": "93825666195440 a"
+                                "symbol": "93825148101536 a"
                               }
                             },
                             "min": 0,
@@ -1156,7 +1156,7 @@
                               "expr": {
                                 "kind": "NamedValue",
                                 "type": "logic",
-                                "symbol": "93825666195720 b"
+                                "symbol": "93825148101816 b"
                               }
                             },
                             "min": 1,
@@ -1169,7 +1169,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666196000 c"
+                          "symbol": "93825148102096 c"
                         }
                       }
                     }
@@ -1184,17 +1184,17 @@
             {
               "name": "p_evt",
               "kind": "StatementBlock",
-              "addr": 93825666193960
+              "addr": 93825148099736
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666193856,
+              "addr": 93825148099632,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666193960 p_evt",
+                "block": "93825148099736 p_evt",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -1204,7 +1204,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -1216,7 +1216,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -1227,7 +1227,7 @@
                           "expr": {
                             "kind": "NamedValue",
                             "type": "logic",
-                            "symbol": "93825666195720 b"
+                            "symbol": "93825148101816 b"
                           }
                         },
                         "min": 1,
@@ -1245,17 +1245,17 @@
             {
               "name": "p_nexttime",
               "kind": "StatementBlock",
-              "addr": 93825666194216
+              "addr": 93825148099992
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666194112,
+              "addr": 93825148099888,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666194216 p_nexttime",
+                "block": "93825148099992 p_nexttime",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -1265,7 +1265,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -1277,7 +1277,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195440 a"
+                          "symbol": "93825148101536 a"
                         }
                       },
                       "right": {
@@ -1288,7 +1288,7 @@
                           "expr": {
                             "kind": "NamedValue",
                             "type": "logic",
-                            "symbol": "93825666195720 b"
+                            "symbol": "93825148101816 b"
                           }
                         }
                       }
@@ -1304,17 +1304,17 @@
             {
               "name": "p_always",
               "kind": "StatementBlock",
-              "addr": 93825666194472
+              "addr": 93825148100248
             },
             {
               "name": "",
               "kind": "ProceduralBlock",
-              "addr": 93825666194368,
+              "addr": 93825148100144,
               "procedureKind": "Always",
               "body": {
                 "kind": "Block",
                 "blockKind": "Sequential",
-                "block": "93825666194472 p_always",
+                "block": "93825148100248 p_always",
                 "body": {
                   "kind": "ConcurrentAssertion",
                   "propertySpec": {
@@ -1324,7 +1324,7 @@
                       "expr": {
                         "kind": "NamedValue",
                         "type": "logic",
-                        "symbol": "93825666194880 clk"
+                        "symbol": "93825148100976 clk"
                       },
                       "edge": "PosEdge"
                     },
@@ -1336,7 +1336,7 @@
                         "expr": {
                           "kind": "NamedValue",
                           "type": "logic",
-                          "symbol": "93825666195720 b"
+                          "symbol": "93825148101816 b"
                         }
                       }
                     }
@@ -1347,9 +1347,77 @@
                   "assertionKind": "Assert"
                 }
               }
+            },
+            {
+              "name": "p_dd",
+              "kind": "StatementBlock",
+              "addr": 93825148100568
+            },
+            {
+              "name": "",
+              "kind": "ProceduralBlock",
+              "addr": 93825148100464,
+              "procedureKind": "Always",
+              "body": {
+                "kind": "Block",
+                "blockKind": "Sequential",
+                "block": "93825148100568 p_dd",
+                "body": {
+                  "kind": "ConcurrentAssertion",
+                  "propertySpec": {
+                    "kind": "Clocking",
+                    "clocking": {
+                      "kind": "SignalEvent",
+                      "expr": {
+                        "kind": "NamedValue",
+                        "type": "logic",
+                        "symbol": "93825148100976 clk"
+                      },
+                      "edge": "PosEdge"
+                    },
+                    "expr": {
+                      "kind": "Binary",
+                      "op": "OverlappedImplication",
+                      "left": {
+                        "kind": "Simple",
+                        "expr": {
+                          "kind": "NamedValue",
+                          "type": "logic",
+                          "symbol": "93825148101536 a"
+                        }
+                      },
+                      "right": {
+                        "kind": "Simple",
+                        "expr": {
+                          "kind": "NamedValue",
+                          "type": "logic",
+                          "symbol": "93825148101816 b"
+                        }
+                      }
+                    }
+                  },
+                  "ifTrue": {
+                    "kind": "Empty"
+                  },
+                  "assertionKind": "Assert"
+                }
+              }
+            },
+            {
+              "kind": "defaultDisable",
+              "expr": {
+                "kind": "UnaryOp",
+                "type": "logic",
+                "op": "LogicalNot",
+                "operand": {
+                  "kind": "NamedValue",
+                  "type": "logic",
+                  "symbol": "93825148101256 rst_n"
+                }
+              }
             }
           ],
-          "definition": "93825666068320 t"
+          "definition": "93825147968112 t"
         },
         "connections": [
         ]
@@ -1360,8 +1428,8 @@
     {
       "name": "t",
       "kind": "Definition",
-      "addr": 93825666068320,
-      "defaultNetType": "93825666065264 wire",
+      "addr": 93825147968112,
+      "defaultNetType": "93825147955168 wire",
       "definitionKind": "Module",
       "defaultLifetime": "Static",
       "unconnectedDrive": "None",

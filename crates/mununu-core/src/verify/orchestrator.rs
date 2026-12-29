@@ -62,8 +62,8 @@ use crate::verify::binding::{AlphabetBinding, apply_renamings_to_ctxdsl};
 use crate::verify::config::{PropertySection, VerifyConfig};
 use crate::verify::register_map_rewriter::derive_sv_renamings_from_register_map;
 use crate::verify::report::{
-    CompositionInfo, PropertyFormulaSource, PropertyVerdict, SafetyCubeResult, SourceSummary,
-    TraceStep, TraceTermination, TraceWitness, VerifyError, VerifyReport,
+    CompositionInfo, PropertyFormulaSource, PropertyVerdict, SafetyCubeNote, SafetyCubeResult,
+    SourceSummary, TraceStep, TraceTermination, TraceWitness, VerifyError, VerifyReport,
 };
 
 // ---------------------------------------------------------------------------
@@ -198,10 +198,10 @@ pub fn verify_project(config: &VerifyConfig, base_dir: &Path) -> Result<VerifyRe
     // automaton). Composition + property evaluation both require ≥1 automaton, so return
     // the cube results directly instead of failing on an empty composition.
     if source_ctxdsls.is_empty() {
-        let safety_cube_results = if config.project.safety_cube {
+        let cube = if config.project.safety_cube {
             run_safety_cube_pass(config, base_dir)
         } else {
-            Vec::new()
+            SafetyCubePass::default()
         };
         return Ok(VerifyReport {
             project: config.project.name.clone(),
@@ -213,7 +213,8 @@ pub fn verify_project(config: &VerifyConfig, base_dir: &Path) -> Result<VerifyRe
             },
             property_verdicts: Vec::new(),
             counterexample_max_steps: counterexample_max_steps(config),
-            safety_cube_results,
+            safety_cube_results: cube.results,
+            safety_cube_notes: cube.notes,
         });
     }
 
@@ -387,10 +388,10 @@ pub fn verify_project(config: &VerifyConfig, base_dir: &Path) -> Result<VerifyRe
 
     // 9. Opt-in KMTS safety-cube pass (`safety_cube = true`): run `AG ¬bad` (cube +
     //    emergent-K discovery) on each `btor2` source carrying a `bad` obligation.
-    let safety_cube_results = if config.project.safety_cube {
+    let cube = if config.project.safety_cube {
         run_safety_cube_pass(config, base_dir)
     } else {
-        Vec::new()
+        SafetyCubePass::default()
     };
 
     Ok(VerifyReport {
@@ -399,7 +400,8 @@ pub fn verify_project(config: &VerifyConfig, base_dir: &Path) -> Result<VerifyRe
         composition: composition_info,
         property_verdicts,
         counterexample_max_steps: max_steps,
-        safety_cube_results,
+        safety_cube_results: cube.results,
+        safety_cube_notes: cube.notes,
     })
 }
 
@@ -425,61 +427,107 @@ fn counterexample_max_steps(config: &VerifyConfig) -> usize {
 ///   One result **per SVA assertion** (its slang name in `property`). These sources ALSO
 ///   compose normally — the cube is an additional per-assertion safety check.
 ///   **Requires slang** (a subprocess tool absent on bare hosts): when slang is missing
-///   `verify_auto` errors and the source is silently skipped, so this path is validated in
+///   `verify_auto` errors and the source is skipped with a log line, so this path is validated in
 ///   the `mununu-sva` image, never on the host.
 ///
 /// Best-effort and side-channel to property evaluation: an unreadable file, an absent
-/// tool, a lift failure, or a `bad`-less design is silently skipped, so the pass never
-/// aborts the run. Parameterised sources (`count >= 2`) are not expanded here.
-fn run_safety_cube_pass(config: &VerifyConfig, base_dir: &Path) -> Vec<SafetyCubeResult> {
-    let mut out = Vec::new();
+/// tool, a lift failure, or a `bad`-less design is skipped (a failed run is logged; the report
+/// does not say it, mununu#1343), so the pass never aborts the run. Parameterised sources (`count >= 2`) are not expanded here.
+fn run_safety_cube_pass(config: &VerifyConfig, base_dir: &Path) -> SafetyCubePass {
+    let mut out = SafetyCubePass::default();
     for src in &config.sources {
         match src.adapter.as_str() {
             "btor2" => {
                 for file in &src.files {
-                    let Ok(content) = std::fs::read_to_string(base_dir.join(file)) else {
-                        continue;
-                    };
-                    // `Err` = no `bad` node / parse error → skip (opt-in best-effort).
-                    if let Ok(verdict) =
-                        crate::adapter::recoverability::verify_safety_scalable(&content)
-                    {
-                        out.push(SafetyCubeResult {
-                            source_id: src.id.clone(),
-                            file: file.display().to_string(),
-                            property: None,
-                            verdict: verdict.as_str().to_string(),
-                        });
-                    }
+                    out.results
+                        .push(btor2_safety_cube_result(src, file, base_dir));
                 }
             }
-            "sv-yosys" | "yosys" => {
-                out.extend(sv_safety_cube_results(src, base_dir));
-            }
+            "sv-yosys" | "yosys" => sv_safety_cube_results(src, base_dir, &mut out),
+            // Another adapter's source has no `bad` obligation and no SVA: not this pass's.
             _ => continue,
         }
     }
     out
 }
 
-/// Run the slang SVA front-end + cube ([`verify_auto`]) on one `sv-yosys` source and map
-/// its per-assertion outcomes to [`SafetyCubeResult`]s. Best-effort: an unreadable file or
-/// an absent/failed toolchain (slang / sv2v / yosys) yields an empty vec.
+/// What the safety-cube pass adds to the report.
+#[derive(Debug, Default)]
+struct SafetyCubePass {
+    results: Vec<SafetyCubeResult>,
+    notes: Vec<SafetyCubeNote>,
+}
+
+/// The row of a source the pass could not run on (mununu#1225, mununu#1343): `skipped`, with
+/// the reason. It used to be no row and a line in the log.
+fn skipped_cube_source(source_id: &str, file: &Path, reason: String) -> SafetyCubeResult {
+    SafetyCubeResult {
+        source_id: source_id.to_string(),
+        file: file.display().to_string(),
+        property: None,
+        verdict: "skipped".to_string(),
+        reason: Some(reason),
+    }
+}
+
+/// The cube's row for one file of a `btor2` source: its verdict with the cube's own reason,
+/// or a `skipped` row when the file cannot be read or is not a design with a `bad` property.
+fn btor2_safety_cube_result(
+    src: &crate::verify::config::SourceSection,
+    file: &Path,
+    base_dir: &Path,
+) -> SafetyCubeResult {
+    let content = match std::fs::read_to_string(base_dir.join(file)) {
+        Ok(content) => content,
+        Err(e) => {
+            return skipped_cube_source(&src.id, file, format!("the file could not be read: {e}"));
+        }
+    };
+    match crate::adapter::recoverability::verify_safety_cube(&content) {
+        Ok((verdict, reason)) => SafetyCubeResult {
+            source_id: src.id.clone(),
+            file: file.display().to_string(),
+            property: None,
+            verdict: verdict.as_str().to_string(),
+            reason,
+        },
+        Err(e) => skipped_cube_source(&src.id, file, e),
+    }
+}
+
+/// Run the slang SVA front-end + cube ([`verify_auto`]) on one `sv-yosys` source and add its
+/// per-assertion outcomes, each with the reason on its row, and the run's notes
+/// (mununu#1343). A source that cannot be run (an unreadable file, an unreadable `resets`,
+/// an absent or failed toolchain, no assertion) adds one `skipped` row with the reason.
 fn sv_safety_cube_results(
     src: &crate::verify::config::SourceSection,
     base_dir: &Path,
-) -> Vec<SafetyCubeResult> {
+    out: &mut SafetyCubePass,
+) {
     use crate::adapter::slang::verify_auto::{VerifyAutoOptions, VerifyOutcome};
     use crate::planner::verify_auto;
 
     let Some(primary) = src.files.first() else {
-        return Vec::new();
+        out.results.push(skipped_cube_source(
+            &src.id,
+            Path::new(""),
+            "the source lists no file".to_string(),
+        ));
+        return;
     };
     // Stage every declared file as an in-memory SV source (name, content).
     let mut sources: Vec<(String, String)> = Vec::with_capacity(src.files.len());
     for f in &src.files {
-        let Ok(body) = std::fs::read_to_string(base_dir.join(f)) else {
-            return Vec::new();
+        let body = match std::fs::read_to_string(base_dir.join(f)) {
+            Ok(body) => body,
+            Err(e) => {
+                out.results.push(skipped_cube_source(
+                    &src.id,
+                    f,
+                    format!("the file could not be read: {e}"),
+                ));
+                return;
+            }
         };
         let name = f
             .file_name()
@@ -499,26 +547,64 @@ fn sv_safety_cube_results(
         additional_sources,
         ..Default::default()
     };
-    // slang absent / lift failure / no SVA → Err or empty → skip.
-    let Ok(report) = verify_auto(&sources, &yopts, &VerifyAutoOptions::default()) else {
-        return Vec::new();
+    // mununu#1339 — the source declares its resets (`options.resets`); nothing is inferred.
+    // An unreadable declaration is a validation issue (`ConfigIssue::SourceResetsUnreadable`),
+    // refused on the CLI and over HTTP before this pass runs; the arm below is for a caller
+    // that skipped the validation.
+    let resets = match super::config::declared_resets(&src.options) {
+        Ok(resets) => resets,
+        Err(message) => {
+            tracing::warn!(source = %src.id, %message, "sv-yosys source: unreadable `resets`");
+            out.results.push(skipped_cube_source(
+                &src.id,
+                primary,
+                format!("the source's `resets` option could not be read: {message}"),
+            ));
+            return;
+        }
     };
-    report
-        .properties
-        .iter()
-        .map(|p| SafetyCubeResult {
+    let opts = VerifyAutoOptions {
+        resets,
+        ..Default::default()
+    };
+    let report = match verify_auto(&sources, &yopts, &opts) {
+        Ok(report) => report,
+        Err(e) => {
+            tracing::warn!(source = %src.id, message = %e.message, "sv-yosys source: no verdicts");
+            out.results
+                .push(skipped_cube_source(&src.id, primary, e.message));
+            return;
+        }
+    };
+    if report.properties.is_empty() {
+        out.results.push(skipped_cube_source(
+            &src.id,
+            primary,
+            "the source has no assertion the run could check".to_string(),
+        ));
+    }
+    out.results
+        .extend(report.properties.iter().map(|p| SafetyCubeResult {
             source_id: src.id.clone(),
             file: primary.display().to_string(),
             property: Some(p.name.clone()),
-            verdict: match p.outcome {
-                VerifyOutcome::Holds => "holds",
-                VerifyOutcome::Violated { .. } => "violated",
-                VerifyOutcome::Unknown { .. } => "unknown",
-                VerifyOutcome::Skipped { .. } => "skipped",
-            }
-            .to_string(),
-        })
-        .collect()
+            verdict: p.outcome.label().to_string(),
+            reason: match &p.outcome {
+                VerifyOutcome::Skipped { reason } => Some(reason.clone()),
+                VerifyOutcome::Unknown { .. } => {
+                    p.bottom_reason.as_ref().map(|r| r.tag().to_string())
+                }
+                VerifyOutcome::Holds | VerifyOutcome::Violated { .. } => None,
+            },
+        }));
+    out.notes
+        .extend(report.notes.iter().map(|n| SafetyCubeNote {
+            source_id: src.id.clone(),
+            kind: n.kind.clone(),
+            summary: n.summary.clone(),
+            detail: n.detail.clone(),
+            property: n.property.clone(),
+        }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1118,6 +1204,18 @@ fn dispatch_sv_yosys(
                 adapter: "sv-yosys".to_string(),
                 message,
             })?;
+            // mununu#1267 — the lint leaves a text that does not parse to "the real
+            // deserialize"; on this path that is the engine's readers, each of which reads
+            // such a text as "nothing declared". Refused here, as on the CLI and the API.
+            crate::adapter::systemverilog::annotation::refuse_unparsable_sidecar(
+                &raw,
+                &path.display().to_string(),
+            )
+            .map_err(|message| VerifyError::AdapterTranslationFailed {
+                source_id: source_id.to_string(),
+                adapter: "sv-yosys".to_string(),
+                message,
+            })?;
             for w in &lint_warnings {
                 tracing::warn!(source_id, "{w}");
             }
@@ -1143,10 +1241,22 @@ fn dispatch_sv_yosys(
     // joint-vs-clustered cone comparison over its dep graph (surfaced on
     // `PartitionSummary::cluster_coi`). Empty seeds preserve the legacy
     // intrinsic-seed-only behaviour; a `None` floor uses the 0.5 default.
+    // mununu#1349 — the source's declared resets (`options.resets`) reach the explicit lift
+    // too, as they reach the safety-cube pass: the model holds them and starts from them, and
+    // nothing is taken from an input's name. An unreadable declaration is refused by the
+    // validation (`ConfigIssue::SourceResetsUnreadable`) before a run gets here.
+    let resets = crate::verify::config::declared_resets(options).map_err(|message| {
+        VerifyError::AdapterTranslationFailed {
+            source_id: source_id.to_string(),
+            adapter: crate::verify::config::PER_MODULE_COMPOSITION_ADAPTER.to_string(),
+            message,
+        }
+    })?;
     let opts = AdapterOptions {
         property_seeds: cluster_coi.property_seeds.clone(),
         cluster_similarity_floor: cluster_coi.similarity_floor,
         sidecar_json,
+        resets,
         ..AdapterOptions::default()
     };
 
@@ -2345,6 +2455,370 @@ over = "System"
 14 bad 13
 ";
 
+    /// REPRODUCER of mununu#1398, without a tool. The model yosys writes for a register behind
+    /// an asynchronous reset (`async2sync`): the storage cell has no name, and the register's
+    /// name `a` is on the mux of the reset over it. With the reset undeclared the explicit
+    /// lift has one unnamed cell and no state carries a value, so the atom `a == 1` names
+    /// nothing. Before, it was false at every state: `never_rises` HELD for a signal that
+    /// follows `go`. Now the project is refused, naming the atom. With the reset declared
+    /// the name is the register's and both properties get the design's verdict.
+    #[test]
+    fn x1398_an_atom_no_state_carries_a_value_for_is_refused_not_decided() {
+        const BEHIND_AN_ASYNC_RESET: &str = "1 sort bitvec 1\n2 input 1 go\n3 input 1 rst\n\
+             4 state 1\n5 zero 1\n6 ite 1 3 5 4\n7 uext 1 6 0 a\n8 ite 1 3 5 2\n9 next 1 4 8\n";
+        let project = r#"
+[project]
+name = "BehindAReset"
+
+[[sources]]
+id = "system"
+adapter = "ctxdsl"
+files = ["model.ctxdsl"]
+
+[alphabet]
+strategy = "direct"
+
+[composition]
+semantics = "synchronous"
+members = ["system"]
+name = "System"
+
+[[properties]]
+name = "can_rise"
+formula = "mu X. ((a == 1) || (<> X))"
+over = "Circuit"
+
+[[properties]]
+name = "never_rises"
+formula = "nu X. ((!(a == 1)) && ([] X))"
+over = "Circuit"
+"#;
+        let run = |resets: Vec<(String, u64)>| {
+            let lifted = crate::adapter::btor2::bit_blast::translate(
+                BEHIND_AN_ASYNC_RESET,
+                &crate::adapter::AdapterOptions {
+                    resets,
+                    ..Default::default()
+                },
+            )
+            .expect("the model lifts");
+            let temp = tempdir().unwrap();
+            std::fs::write(temp.path().join("model.ctxdsl"), &lifted.ctxdsl).unwrap();
+            let config = VerifyConfig::from_toml(project).unwrap();
+            verify_project(&config, temp.path()).map(|report| {
+                report
+                    .property_verdicts
+                    .iter()
+                    .map(|v| (v.name.clone(), v.outcome.clone()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let refusal = match run(Vec::new()) {
+            Ok(verdicts) => panic!("decided on an atom that names nothing: {verdicts:?}"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            refusal.contains("`a == 1`") && refusal.contains("`a`"),
+            "the refusal names the atom and the variable: {refusal}"
+        );
+        assert_eq!(
+            run(vec![("rst".to_string(), 0)]).expect("the declared reset is held"),
+            [
+                ("can_rise".to_string(), "holds".to_string()),
+                ("never_rises".to_string(), "violated".to_string()),
+            ]
+        );
+    }
+
+    /// yosys's BTOR2 for `examples/verify/r46_synth_two_cones` (two 11-bit counters behind a
+    /// reset, each with a 1-bit output that says its counter is at a value).
+    const TWO_CONES: &str = r#"; BTOR description generated by Yosys 0.71+230 (git sha1 f144d5186, Release, Clang /usr/bin/clang++ 21.1.8) for module two_cones.
+1 sort bitvec 1
+2 input 1 a_en_i ; work.sv:17.23
+3 input 1 b_en_i ; work.sv:18.23
+4 input 1 clk_i ; work.sv:15.23
+5 input 1 rst_ni ; work.sv:16.23
+6 sort bitvec 11
+7 const 6 00000000000
+8 state 6
+9 ite 6 5 8 7
+10 const 6 11111111111
+11 eq 1 9 10
+12 output 11 a_max_o ; work.sv:19.23
+13 state 6
+14 ite 6 5 13 7
+15 const 6 11111111110
+16 eq 1 14 15
+17 output 16 b_max_o ; work.sv:20.23
+18 uext 6 9 0 cnt_a ; work.sv:22.16
+19 uext 6 14 0 cnt_b ; work.sv:22.23
+20 const 6 00000000001
+21 add 6 9 20
+22 ite 6 2 21 9
+23 ite 6 5 22 7
+24 next 6 8 23
+25 const 6 00000000011
+26 add 6 14 25
+27 ite 6 3 26 14
+28 ite 6 5 27 7
+29 next 6 13 28
+; end of yosys output
+"#;
+
+    /// mununu#1403 — two 11-bit counters behind a declared reset, jointly past the explicit
+    /// lift's limit, so the project is verified per cluster; the text is yosys's for
+    /// `examples/verify/r46_synth_two_cones`. Each property reads one counter through an
+    /// expression atom. The cone of a cluster was seeded with the atom's text, which names
+    /// nothing, so each cluster's model was one state with no register and the property over
+    /// it was refused as reading a variable no state carries (before mununu#1398: VIOLATED on
+    /// 0 of 1 states). The seeds are taken by the function the project path takes them with.
+    #[test]
+    fn x1403_a_cluster_of_a_property_over_a_register_holds_that_register() {
+        let project = r#"
+[project]
+name = "TwoCones"
+
+[[sources]]
+id = "system"
+adapter = "ctxdsl"
+files = ["model.ctxdsl"]
+
+[alphabet]
+strategy = "direct"
+
+[composition]
+semantics = "synchronous"
+members = ["system"]
+name = "System"
+
+[[properties]]
+name = "a_max_reachable"
+formula = "mu X. ((cnt_a == 2047) || (<> X))"
+over = "Circuit__cl0"
+
+[[properties]]
+name = "b_max_reachable"
+formula = "mu X. ((cnt_b == 2046) || (<> X))"
+over = "Circuit__cl1"
+"#;
+        let config = VerifyConfig::from_toml(project).unwrap();
+        let lifted = crate::adapter::btor2::bit_blast::translate(
+            TWO_CONES,
+            &crate::adapter::AdapterOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
+                property_seeds: harvest_property_seeds(&config),
+                ..Default::default()
+            },
+        )
+        .expect("the model lifts");
+        for cluster in ["Circuit__cl0", "Circuit__cl1"] {
+            assert!(
+                lifted.ctxdsl.contains(&format!("automaton {cluster} ")),
+                "the two counters are two clusters"
+            );
+        }
+        let temp = tempdir().unwrap();
+        std::fs::write(temp.path().join("model.ctxdsl"), &lifted.ctxdsl).unwrap();
+        let verdicts: Vec<(String, String)> = verify_project(&config, temp.path())
+            .expect("each cluster carries its counter")
+            .property_verdicts
+            .iter()
+            .map(|v| (v.name.clone(), v.outcome.clone()))
+            .collect();
+        assert_eq!(
+            verdicts,
+            [
+                ("a_max_reachable".to_string(), "holds".to_string()),
+                ("b_max_reachable".to_string(), "holds".to_string()),
+            ]
+        );
+    }
+
+    /// The verdicts of `project` (a `ctxdsl` project over `model.ctxdsl`) on the explicit lift
+    /// of `btor2` behind the reset `rst_ni`, the seeds taken by the function the project path
+    /// takes them with; a refusal is its message.
+    fn verdicts_on_the_lift(btor2: &str, project: &str) -> Result<Vec<(String, String)>, String> {
+        let config = VerifyConfig::from_toml(project).unwrap();
+        let lifted = crate::adapter::btor2::bit_blast::translate(
+            btor2,
+            &crate::adapter::AdapterOptions {
+                resets: vec![("rst_ni".to_string(), 1)],
+                property_seeds: harvest_property_seeds(&config),
+                ..Default::default()
+            },
+        )
+        .expect("the model lifts");
+        let temp = tempdir().unwrap();
+        std::fs::write(temp.path().join("model.ctxdsl"), &lifted.ctxdsl).unwrap();
+        verify_project(&config, temp.path())
+            .map(|report| {
+                report
+                    .property_verdicts
+                    .iter()
+                    .map(|v| (v.name.clone(), v.outcome.clone()))
+                    .collect()
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    /// A `ctxdsl` project over `model.ctxdsl` with the given `(name, formula, over)` properties.
+    fn project_over_the_lift(properties: &[(&str, &str, &str)]) -> String {
+        let mut project = String::from(
+            r#"
+[project]
+name = "OverTheLift"
+
+[[sources]]
+id = "system"
+adapter = "ctxdsl"
+files = ["model.ctxdsl"]
+
+[alphabet]
+strategy = "direct"
+
+[composition]
+semantics = "synchronous"
+members = ["system"]
+name = "System"
+"#,
+        );
+        for (name, formula, over) in properties {
+            project.push_str(&format!(
+                "\n[[properties]]\nname = \"{name}\"\nformula = \"{formula}\"\nover = \"{over}\"\n"
+            ));
+        }
+        project
+    }
+
+    /// A 2-bit counter `cnt` behind the reset `rst_ni`, stepped by `en_i`, in yosys's shape
+    /// (the register unnamed, its name on a `uext`). Its outputs are the cases of "what a
+    /// property can name that is not a register": `hit_o` (1 bit, the state alone: `cnt == 3`),
+    /// `both_o` (1 bit, reads an input: `hit_o & en_i`), `never_o` (1 bit, never 1) and `cnt_o`
+    /// (2 bits).
+    const COUNTER_WITH_OUTPUTS: &str = r#"1 sort bitvec 1
+2 input 1 clk_i
+3 input 1 en_i
+4 input 1 rst_ni
+5 sort bitvec 2
+6 const 5 00
+7 state 5
+8 ite 5 4 7 6
+9 const 5 11
+10 eq 1 8 9
+11 output 10 hit_o
+12 and 1 10 3
+13 output 12 both_o
+14 output 8 cnt_o
+15 const 1 0
+16 and 1 10 15
+17 output 16 never_o
+18 uext 5 8 0 cnt
+19 const 5 01
+20 add 5 8 19
+21 ite 5 3 20 8
+22 ite 5 4 21 6
+23 next 5 7 22
+"#;
+
+    /// mununu#1400 — a property of a project that names a 1-bit output of the lifted design.
+    /// The output had no value in the model, so the atom was refused as an unregistered
+    /// predicate (before mununu#1398: false at every state, and the reachability VIOLATED).
+    /// One case per kind of output, each beside a comparison over the register so the model's
+    /// values stay numbers: the bare atom, the atom compared with 1, an output that reads an
+    /// input, and an output that is never 1 — a verdict (`violated`), not a refusal.
+    #[test]
+    fn x1400_a_one_bit_output_a_property_reads_has_a_value_in_every_state() {
+        let project = project_over_the_lift(&[
+            ("hit_reachable", "mu X. (hit_o || (<> X))", "Circuit"),
+            (
+                "hit_is_three",
+                "nu X. (((!hit_o) || (cnt == 3)) && ([] X))",
+                "Circuit",
+            ),
+            (
+                "three_is_hit",
+                "nu X. (((!(cnt == 3)) || (hit_o == 1)) && ([] X))",
+                "Circuit",
+            ),
+            ("both_reachable", "mu X. (both_o || (<> X))", "Circuit"),
+            (
+                "both_only_at_three",
+                "nu X. (((!both_o) || hit_o) && ([] X))",
+                "Circuit",
+            ),
+            ("hit_always", "nu X. (hit_o && ([] X))", "Circuit"),
+            ("never_reachable", "mu X. (never_o || (<> X))", "Circuit"),
+        ]);
+        let verdicts = verdicts_on_the_lift(COUNTER_WITH_OUTPUTS, &project)
+            .expect("every atom names a 1-bit output or compares the register");
+        let expected = [
+            ("hit_reachable", "holds"),
+            ("hit_is_three", "holds"),
+            ("three_is_hit", "holds"),
+            ("both_reachable", "holds"),
+            ("both_only_at_three", "holds"),
+            ("hit_always", "violated"),
+            ("never_reachable", "violated"),
+        ];
+        assert_eq!(
+            verdicts,
+            expected.map(|(name, outcome)| (name.to_string(), outcome.to_string()))
+        );
+    }
+
+    /// mununu#1400 — what is NOT read as true or false, each refused in the user's names: an
+    /// output wider than one bit (no value is carried for it), and a register wider than one
+    /// bit named bare (it has a value; the message shows the comparison to write).
+    #[test]
+    fn x1400_a_wider_signal_named_bare_is_refused_with_the_comparison_to_write() {
+        let wide_output = verdicts_on_the_lift(
+            COUNTER_WITH_OUTPUTS,
+            &project_over_the_lift(&[("p", "mu X. (cnt_o || (<> X))", "Circuit")]),
+        )
+        .expect_err("a 2-bit output is not a truth");
+        assert!(
+            wide_output.contains("references predicate 'cnt_o'"),
+            "{wide_output}"
+        );
+        let wide_register = verdicts_on_the_lift(
+            COUNTER_WITH_OUTPUTS,
+            &project_over_the_lift(&[("p", "mu X. (cnt || (<> X))", "Circuit")]),
+        )
+        .expect_err("a 2-bit register is not a truth");
+        assert!(
+            wide_register.contains("references predicate 'cnt'")
+                && wide_register.contains("takes values other than 0 and 1")
+                && wide_register.contains("`cnt == "),
+            "{wide_register}"
+        );
+    }
+
+    /// mununu#1400 — `examples/verify/r46_synth_two_cones` with its properties as shipped: each
+    /// names the 1-bit output of one counter. The project is verified per cluster (22 state
+    /// bits), and each cluster's model carries its own output.
+    #[test]
+    fn x1400_a_cluster_carries_the_one_bit_output_its_property_reads() {
+        let project = project_over_the_lift(&[
+            (
+                "a_max_reachable",
+                "mu X. (a_max_o || (<> X))",
+                "Circuit__cl0",
+            ),
+            (
+                "b_max_reachable",
+                "mu X. (b_max_o || (<> X))",
+                "Circuit__cl1",
+            ),
+        ]);
+        assert_eq!(
+            verdicts_on_the_lift(TWO_CONES, &project).expect("each cluster carries its output"),
+            [
+                ("a_max_reachable".to_string(), "holds".to_string()),
+                ("b_max_reachable".to_string(), "holds".to_string()),
+            ]
+        );
+    }
+
     #[test]
     fn safety_cube_pass_decides_btor2_source_when_enabled() {
         let temp = tempdir().unwrap();
@@ -2426,7 +2900,7 @@ safety_cube = true
 id = "fsm"
 adapter = "sv-yosys"
 files = ["onehot_fsm.sv"]
-options = { top = "onehot_fsm" }
+options = { top = "onehot_fsm", resets = ["rst_ni=low"] }
 
 [composition]
 semantics = "asynchronous"
@@ -2455,13 +2929,42 @@ name = "System"
             r.verdict, "holds",
             "the one-hot state invariant HOLDS (slang SVA → cube): {r:?}"
         );
+        // mununu#1343 — a decided row has no reason, and the run's notes reach the report
+        // under the source's id.
+        assert_eq!(r.reason, None, "{r:?}");
+        assert!(
+            report
+                .safety_cube_notes
+                .iter()
+                .any(|n| n.source_id == "fsm" && !n.summary.is_empty()),
+            "the run's notes are on the report: {:?}",
+            report.safety_cube_notes
+        );
+        // A source the run refuses (its declared reset is no input of the design) has one
+        // `skipped` row with the refusal, where it had no row.
+        let refused = toml_src.replace("rst_ni=low", "no_such_input=low");
+        let config = VerifyConfig::from_toml(&refused).unwrap();
+        let pass = run_safety_cube_pass(&config, temp.path());
+        assert_eq!(pass.results.len(), 1, "{:?}", pass.results);
+        let row = &pass.results[0];
+        assert_eq!(
+            (row.source_id.as_str(), row.verdict.as_str(), &row.property),
+            ("fsm", "skipped", &None),
+            "{row:?}"
+        );
+        assert!(
+            row.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no_such_input")),
+            "{row:?}"
+        );
     }
 
     #[test]
-    fn safety_cube_pass_skips_non_btor2_and_bad_less_sources() {
+    fn safety_cube_pass_gives_a_skipped_row_with_a_reason_to_a_source_it_cannot_run() {
         let temp = tempdir().unwrap();
-        // A non-`btor2` adapter is skipped; a `btor2` source with NO `bad` node returns
-        // `Err` from the cube and is silently skipped ⇒ zero results either way.
+        // A `btor2` source with NO `bad` node, and one whose file is missing: each has one
+        // `skipped` row with its reason (mununu#1225 — they used to have no row).
         let no_bad = "1 sort bitvec 8\n2 state 1 a\n3 zero 1\n4 init 1 2 3\n5 next 1 2 2\n";
         std::fs::write(temp.path().join("nobad.btor2"), no_bad).unwrap();
         let toml_src = r#"
@@ -2474,16 +2977,39 @@ id = "nobad"
 adapter = "btor2"
 files = ["nobad.btor2"]
 
+[[sources]]
+id = "absent"
+adapter = "btor2"
+files = ["absent.btor2"]
+
 [composition]
 semantics = "asynchronous"
 members = ["nobad"]
 name = "System"
 "#;
         let config = VerifyConfig::from_toml(toml_src).unwrap();
-        let results = run_safety_cube_pass(&config, temp.path());
+        let pass = run_safety_cube_pass(&config, temp.path());
+        let rows: Vec<(&str, &str, Option<&str>)> = pass
+            .results
+            .iter()
+            .map(|r| {
+                (
+                    r.source_id.as_str(),
+                    r.verdict.as_str(),
+                    r.reason.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!((rows[0].0, rows[0].1), ("nobad", "skipped"));
         assert!(
-            results.is_empty(),
-            "a btor2 source with no `bad` obligation is skipped"
+            rows[0].2.is_some_and(|r| r.contains("no `bad` property")),
+            "{rows:?}"
+        );
+        assert_eq!((rows[1].0, rows[1].1), ("absent", "skipped"));
+        assert!(
+            rows[1].2.is_some_and(|r| r.contains("could not be read")),
+            "{rows:?}"
         );
     }
 
@@ -2975,6 +3501,62 @@ over = "S"
         assert_eq!(s.true_cells + s.false_cells, v.initial_states.len());
         assert_eq!(s.unknown_cells, 0, "bit-blast verify path has no ⊥");
         assert_eq!(s.false_cells, 0, "satisfied ⇒ no violating initial state");
+    }
+
+    /// mununu#1267 — the sidecar a project source names is refused when it does not parse.
+    /// The lint only reads key names, and every reader after it took such a text as "nothing
+    /// declared": with `predicates` in it, the source would have gone down the bit-blast
+    /// route with no word that the cube route was asked for. The refusal comes before the
+    /// lift, so the test needs no yosys.
+    #[test]
+    fn x1267_a_project_sidecar_that_does_not_parse_fails_its_source() {
+        let temp = tempdir().unwrap();
+        write_ctxdsl_source(
+            temp.path(),
+            "cube_ctr.sv",
+            "module cube_ctr (input logic clk);\nendmodule\n",
+        );
+        write_ctxdsl_source(
+            temp.path(),
+            "cube_ctr.mununu.json",
+            "{ \"module\": \"cube_ctr\",\n  \"predicates\": [ { \"name\": \"cnt_zero\", \"register\": \"cnt\", \"value\": \"zero\" } ] }",
+        );
+        let toml_src = r#"
+[project]
+name = "CubeCtr"
+
+[[sources]]
+id = "ctr"
+adapter = "sv-yosys"
+files = ["cube_ctr.sv"]
+
+[sources.options]
+sidecar = "cube_ctr.mununu.json"
+
+[composition]
+semantics = "synchronous"
+members = ["ctr"]
+name = "Sys"
+
+[[properties]]
+name = "init_is_zero"
+formula = "cnt_zero"
+over = "cube_ctr"
+"#;
+        let config = VerifyConfig::from_toml(toml_src).expect("parse manifest");
+        let err = verify_project(&config, temp.path())
+            .expect_err("a sidecar no reader can parse fails the source");
+        let VerifyError::AdapterTranslationFailed {
+            source_id, message, ..
+        } = &err
+        else {
+            panic!("the source's own failure, got {err:?}");
+        };
+        assert_eq!(source_id, "ctr");
+        assert!(
+            message.contains("cube_ctr.mununu.json` does not parse") && message.contains("line 2"),
+            "{message}"
+        );
     }
 
     /// IR-track P3.3 — a sidecar with `predicates` routes the SV source

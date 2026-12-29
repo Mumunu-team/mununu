@@ -1,5 +1,5 @@
 use crate::adapter::templates::{TemplateRef, TemplateRegistry};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde_json::Value;
 use thiserror::Error;
@@ -162,6 +162,18 @@ impl PredicateMetadata {
                 left: "state".to_string(),
                 op: "==".to_string(),
                 right: state_name.to_string(),
+            },
+        }
+    }
+
+    /// mununu#1400 — metadata for a bare atom over a one-bit variable, read as `name == 1`.
+    fn variable_is_one(variable: &str) -> Self {
+        Self {
+            guard: format!("{variable} == 1"),
+            expression: GuardExpressionMetadata::Comparison {
+                left: variable.to_string(),
+                op: "==".to_string(),
+                right: "1".to_string(),
             },
         }
     }
@@ -542,12 +554,16 @@ pub enum RealizationError {
     #[error("unknown state '{state}' referenced by predicate in automaton '{automaton}'")]
     UnknownPredicateState { automaton: String, state: String },
     #[error(
-        "formula '{formula}' references predicate '{predicate}' that is not registered for any target automaton (typo? Defined predicates for '{automaton}': [{available}])"
+        "formula '{formula}' references predicate '{predicate}' that is not registered for any target automaton (typo? Defined predicates for '{automaton}': [{available}]){near_states}"
     )]
     UnknownPredicate {
         formula: String,
         predicate: String,
         automaton: String,
+        /// mununu#1307 — empty, or a sentence listing the states of the targets whose name
+        /// holds the predicate's: a state is a predicate under its whole name, and a model
+        /// imported from another format names its states by their path.
+        near_states: String,
         available: String,
     },
     #[error("invalid composition '{name}': {reason}")]
@@ -1456,6 +1472,12 @@ fn compose_and_register(
     // Process compositions in topological order. Already-realized compositions
     // are stored in `realized` so later compositions can reference them.
     let mut realized: HashMap<String, Clts<DefaultStateIdx, DefaultLabelIdx>> = HashMap::new();
+    // What a composition used as a member of another brings with it, which its product does
+    // not carry: the labels its members claim (mununu#1354) and the synchronisation vectors
+    // they wrote (mununu#1351).
+    let mut realized_claims: HashMap<String, crate::composition::LabelClaims> = HashMap::new();
+    let mut realized_vectors: HashMap<String, Vec<crate::composition::WrittenVectors>> =
+        HashMap::new();
 
     for comp_name in &sorted_names {
         let composition = comp_by_name[comp_name.as_str()];
@@ -1495,8 +1517,7 @@ fn compose_and_register(
             }
         }
         let options = CompositionOptions::new(semantics)
-            .with_sync_vectors(sync_vectors.into_iter().collect())
-            .with_dead_vectors_as_errors(!composition.allow_dead_vectors);
+            .with_sync_vectors(sync_vectors.into_iter().collect());
 
         // Members can be base automata (from context) or previously realized compositions.
         let mut member_clts: Vec<Clts<DefaultStateIdx, DefaultLabelIdx>> =
@@ -1515,6 +1536,29 @@ fn compose_and_register(
                     .clone(),
             );
         }
+
+        // mununu#1354 — a label is controllable or internal in at most one member. Checked
+        // here over all the members at once, before any fold: a product does not carry its
+        // members' claims, so the pairwise check of each fold refused or accepted one model
+        // depending on which pair met first.
+        let mut written: Vec<crate::composition::WrittenVectors> = Vec::new();
+        let mut member_claims = Vec::with_capacity(member_names.len());
+        for (member_name, member) in member_names.iter().zip(&member_clts) {
+            match realized_claims.get(member_name) {
+                Some(claims) => member_claims.push(claims.clone()),
+                None => member_claims.push(crate::composition::label_claims(member_name, member)),
+            }
+            match realized_vectors.get(member_name) {
+                Some(vectors) => written.extend(vectors.iter().cloned()),
+                None => written.push(crate::composition::WrittenVectors::of(member_name, member)),
+            }
+        }
+        let claims = crate::composition::join_label_claims(member_claims).map_err(|e| {
+            RealizationError::InvalidComposition {
+                name: composition_name.clone(),
+                reason: e.to_string(),
+            }
+        })?;
 
         // An asynchronous composition folds its members group by group: members that share no
         // label (directly, through other members, or through a synchronisation vector) never
@@ -1560,6 +1604,14 @@ fn compose_and_register(
                 reason: format!("failed to compose automata: {}", e),
             })?;
             for note in &fold_notes {
+                // mununu#1351 — what is dead is decided once, on the final product (below):
+                // a fold's own reading of it depends on which pair was folded first.
+                if matches!(
+                    note,
+                    crate::composition::CompositionNote::DeadCompoundAction { .. }
+                ) {
+                    continue;
+                }
                 let text = note.render(&left.0, &right.0);
                 tracing::warn!(composition = %composition_name, "{text}");
                 notes.push(format!("composition `{composition_name}`: {text}"));
@@ -1596,6 +1648,49 @@ fn compose_and_register(
             });
         };
 
+        // mununu#1351 — a synchronisation vector that fires on no reachable step of the whole
+        // composition: refused, or noted under `allow_dead_vectors;`. Read on the final
+        // product, so the members' order and names do not move the answer.
+        let dead = crate::composition::vectors_that_never_fire(&written, &composed_clts);
+        if !dead.is_empty() {
+            let listed = dead
+                .iter()
+                .map(|(owner, vector)| {
+                    format!(
+                        "{{{}}} of `{owner}`",
+                        vector.iter().cloned().collect::<Vec<_>>().join(", ")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            if !composition.allow_dead_vectors {
+                return Err(RealizationError::InvalidComposition {
+                    name: composition_name,
+                    reason: format!(
+                        "[mununu#570] compound action(s) {listed} can never fire: no reachable \
+                         step of the composition takes the whole set together, so the automaton \
+                         that wrote it never moves where it would take it. A multi-label \
+                         transition is a SYNCHRONISATION VECTOR — it fires on the whole set \
+                         together, with every member that carries one of its labels. Write \
+                         independent alternatives as `on label a | label b`; or give the partner \
+                         the matching joint action on a state it reaches; or, if the action is \
+                         meant to be disabled in this composition, declare `allow_dead_vectors;` \
+                         in it."
+                    ),
+                });
+            }
+            let text = format!(
+                "[mununu#570] compound action(s) {listed} never fire in this composition: no \
+                 reachable step takes the whole set together (`allow_dead_vectors;` let the \
+                 composition through). A multi-label transition is a SYNCHRONISATION VECTOR — \
+                 it fires on the whole set together, not on any one label."
+            );
+            tracing::warn!(composition = %composition_name, "{text}");
+            notes.push(format!("composition `{composition_name}`: {text}"));
+        }
+
+        realized_claims.insert(composition_name.clone(), claims);
+        realized_vectors.insert(composition_name.clone(), written);
         realized.insert(composition_name, composed_clts);
     }
 
@@ -2026,6 +2121,93 @@ fn realize_inner(
     Ok(realized)
 }
 
+/// mununu#1307 — the candidates an unknown predicate is most likely a short form of: the states
+/// of the target automata and of their members whose name holds `predicate` as a whole word
+/// (`over_limit` in `system_budget_over_limit`). Sorted, at most eight; empty when none.
+fn states_named_like(realized: &RealizedContext, targets: &[String], predicate: &str) -> String {
+    let mut automata: BTreeSet<&str> = BTreeSet::new();
+    for target in targets {
+        automata.insert(target);
+        if let Some(members) = realized.composition_members.get(target) {
+            automata.extend(members.iter().map(String::as_str));
+        }
+    }
+    let wanted = predicate.to_ascii_lowercase();
+    let mut near: BTreeSet<String> = BTreeSet::new();
+    for automaton in automata {
+        let Some(clts) = realized.context.clts(automaton) else {
+            continue;
+        };
+        for state in clts.states() {
+            let Some(name) = clts.state_name(state) else {
+                continue;
+            };
+            // A product state is its members' names joined by `|`; the members are listed.
+            if name.contains('|') {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            let as_a_word = lower
+                .split('_')
+                .collect::<Vec<_>>()
+                .windows(wanted.split('_').count())
+                .any(|w| w.join("_") == wanted);
+            if as_a_word {
+                near.insert(name.to_string());
+            }
+        }
+    }
+    if near.is_empty() {
+        return String::new();
+    }
+    let more = near.len().saturating_sub(8);
+    let mut listed: Vec<String> = near.into_iter().take(8).map(|s| format!("`{s}`")).collect();
+    if more > 0 {
+        listed.push(format!("and {more} more"));
+    }
+    format!(
+        ". A state is a predicate under its whole name; states whose name holds `{predicate}`: {}",
+        listed.join(", ")
+    )
+}
+
+/// mununu#1400 — empty, or the sentence for an unbound bare atom that names a variable of the
+/// model: a variable whose value is 0 or 1 everywhere is read as a truth (it would have bound),
+/// so this one takes another value, and the way to read it is a comparison. The value shown is
+/// one the model carries.
+fn variable_compared_hint(
+    realized: &RealizedContext,
+    targets: &[String],
+    predicate: &str,
+) -> String {
+    let mut automata: BTreeSet<&str> = BTreeSet::new();
+    for target in targets {
+        automata.insert(target);
+        if let Some(members) = realized.composition_members.get(target) {
+            automata.extend(members.iter().map(String::as_str));
+        }
+    }
+    let other_value = automata.into_iter().find_map(|automaton| {
+        let clts = realized.context.clts(automaton)?;
+        clts.states().find_map(|state| {
+            let value = clts.state_valuation(state)?.get(predicate)?;
+            (value != "0" && value != "1").then(|| value.clone())
+        })
+    });
+    match other_value {
+        None => String::new(),
+        Some(value) if value.parse::<i64>().is_ok() => format!(
+            ". `{predicate}` is a variable of the model that takes values other than 0 and 1, \
+             so it is not read as true or false: compare it with a value, as in \
+             `{predicate} == {value}`"
+        ),
+        Some(value) => format!(
+            ". `{predicate}` is a variable of the model whose values are names, so it is not \
+             read as true or false: name the value, as in `{predicate}_{value}`"
+        ),
+    }
+}
+
 /// Heuristic: returns true when `name` looks like a plain identifier (the
 /// pattern most likely to be a typo of a state or predicate name) and false
 /// when it looks like a structured/valuation/expression predicate (which is
@@ -2140,25 +2322,11 @@ fn validate_formula_predicates(realized: &RealizedContext) -> Result<(), Realiza
                     return true;
                 }
 
-                // Path 3: automaton or any of its composition members has
-                // valuations — the predicate may be a valuation-derived
-                // expression that the evaluator (or
-                // auto_register_state_name_predicates with pattern matching)
-                // can resolve on-demand. Over-permits slightly to avoid
-                // false-reject on valid abstract-state / valuation
-                // expressions.
-                if let Some(clts) = realized.context.clts(automaton)
-                    && clts.has_valuations()
-                {
-                    return true;
-                }
-                if let Some(members) = realized.composition_members.get(automaton)
-                    && members
-                        .iter()
-                        .any(|m| realized.context.clts(m).is_some_and(|c| c.has_valuations()))
-                {
-                    return true;
-                }
+                // (Path 3, retired by mununu#1398: an automaton with valuations used to
+                // permit any name, "so that the evaluator can resolve it on demand". The
+                // evaluator resolves no bare name on demand since mununu#1106 — only an
+                // expression over variables, which this check skips — so the path let a
+                // misspelt predicate through to "assumed false", and its negation held.)
 
                 // Path 4 (IR-track P3.3): a predicate-cube 3-valued
                 // predicate. The cube CTXDSL round-trips per-state Kleene
@@ -2200,10 +2368,17 @@ fn validate_formula_predicates(realized: &RealizedContext) -> Result<(), Realiza
                 } else {
                     available.join(", ")
                 };
+                let mut near_states = states_named_like(realized, &target_automata, predicate);
+                near_states.push_str(&variable_compared_hint(
+                    realized,
+                    &target_automata,
+                    predicate,
+                ));
                 return Err(RealizationError::UnknownPredicate {
                     formula: formula.name.clone(),
                     predicate: predicate.clone(),
                     automaton,
+                    near_states,
                     available: truncated,
                 });
             }
@@ -2517,10 +2692,27 @@ fn auto_register_state_name_predicates(
                 || (clts.has_valuations()
                     && StateNameMatcher::create_bitset_for_pattern(clts, pred_name).any());
 
-            if matches_any_state && !automaton_predicates.contains(pred_name) {
+            // mununu#1400 — a name no state answers to, that is a variable whose value is 0
+            // or 1 at every state: the atom reads as `name == 1` (a state's name comes first,
+            // so a model that already binds the name keeps its reading).
+            let one_bit = if matches_any_state {
+                None
+            } else {
+                StateNameMatcher::boolean_variable_bits(clts, pred_name)
+            };
+
+            if (matches_any_state || one_bit.is_some()) && !automaton_predicates.contains(pred_name)
+            {
                 automaton_predicates.insert(pred_name.clone());
 
-                let bitset = StateNameMatcher::create_bitset_for_pattern(clts, pred_name);
+                let metadata = if one_bit.is_some() {
+                    PredicateMetadata::variable_is_one(pred_name)
+                } else {
+                    PredicateMetadata::state_name_eq(pred_name)
+                };
+                let bitset = one_bit.unwrap_or_else(|| {
+                    StateNameMatcher::create_bitset_for_pattern(clts, pred_name)
+                });
                 predicate_bitsets
                     .entry(automaton.clone())
                     .or_default()
@@ -2529,10 +2721,7 @@ fn auto_register_state_name_predicates(
                 predicate_metadata
                     .entry(automaton.clone())
                     .or_default()
-                    .insert(
-                        pred_name.clone(),
-                        PredicateMetadata::state_name_eq(pred_name),
-                    );
+                    .insert(pred_name.clone(), metadata);
             }
         }
 
@@ -2560,11 +2749,26 @@ fn auto_register_state_name_predicates(
                             && StateNameMatcher::create_bitset_for_pattern(member_clts, pred_name)
                                 .any());
 
-                    if matches_member && !member_predicates.contains(pred_name) {
+                    // mununu#1400 — as on the automaton itself, above.
+                    let one_bit = if matches_member {
+                        None
+                    } else {
+                        StateNameMatcher::boolean_variable_bits(member_clts, pred_name)
+                    };
+
+                    if (matches_member || one_bit.is_some())
+                        && !member_predicates.contains(pred_name)
+                    {
                         member_predicates.insert(pred_name.clone());
 
-                        let bitset =
-                            StateNameMatcher::create_bitset_for_pattern(member_clts, pred_name);
+                        let metadata = if one_bit.is_some() {
+                            PredicateMetadata::variable_is_one(pred_name)
+                        } else {
+                            PredicateMetadata::state_name_eq(pred_name)
+                        };
+                        let bitset = one_bit.unwrap_or_else(|| {
+                            StateNameMatcher::create_bitset_for_pattern(member_clts, pred_name)
+                        });
                         predicate_bitsets
                             .entry(member_name.clone())
                             .or_default()
@@ -2573,10 +2777,7 @@ fn auto_register_state_name_predicates(
                         predicate_metadata
                             .entry(member_name.clone())
                             .or_default()
-                            .insert(
-                                pred_name.clone(),
-                                PredicateMetadata::state_name_eq(pred_name),
-                            );
+                            .insert(pred_name.clone(), metadata);
                     }
                 }
             }
@@ -3833,6 +4034,63 @@ mod tests {
         );
     }
 
+    /// mununu#1307 — a predicate that is no state and no predicate is refused with the states
+    /// it is most likely short for: the states of the target and of its members whose name
+    /// holds it as a whole word. A name that is part of no state lists none.
+    #[test]
+    fn x1307_an_unknown_predicate_lists_the_states_named_like_it() {
+        let source = |predicate: &str| {
+            format!(
+                r#"context c {{
+    alphabet {{ label hit; label reset; }}
+    automata {{
+        automaton system_budget {{
+            controllable {{ }}
+            states {{ state system_budget_under_limit initial; state system_budget_over_limit; }}
+            transitions {{
+                transition system_budget_under_limit -> system_budget_over_limit on label hit;
+                transition system_budget_over_limit -> system_budget_under_limit on label reset;
+            }}
+        }}
+        automaton system_triage {{
+            controllable {{ }}
+            states {{ state system_triage_waiting initial; state system_triage_over_limit_seen; }}
+            transitions {{
+                transition system_triage_waiting -> system_triage_over_limit_seen on label hit;
+                transition system_triage_over_limit_seen -> system_triage_waiting on label reset;
+            }}
+        }}
+    }}
+    composition {{ synchronous whole {{ members [system_budget, system_triage]; }} }}
+    mu_formulas {{ formula f {{ over whole; body = nu X. ((!{predicate}) && ([] X)); }} }}
+}}"#
+            )
+        };
+        let refusal = |predicate: &str| -> String {
+            let doc = parse(&source(predicate)).expect("parses");
+            match realize(&doc, &[]) {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("`{predicate}` names nothing in the model"),
+            }
+        };
+        let short = refusal("over_limit");
+        assert!(
+            short.contains(
+                "states whose name holds `over_limit`: `system_budget_over_limit`, \
+                 `system_triage_over_limit_seen`"
+            ),
+            "{short}"
+        );
+        // Part of a word is not the word, and a name in no state lists nothing.
+        for unrelated in ["limit_see", "nowhere"] {
+            let text = refusal(unrelated);
+            assert!(!text.contains("states whose name holds"), "{text}");
+        }
+        // The whole name is a predicate: the document realizes.
+        let doc = parse(&source("system_budget_over_limit")).expect("parses");
+        assert!(realize(&doc, &[]).is_ok());
+    }
+
     #[test]
     fn unresolved_predicate_fails_realize() {
         // Plain identifier predicate `Bar` does not match any state nor any
@@ -3986,6 +4244,145 @@ context tri_formula {
         let clts = realized.context.clts("M").expect("automaton M exists");
         assert!(clts.has_3valued_predicate_named("boot_idle"));
         assert!(!clts.has_3valued_predicate_named("nonexistent"));
+    }
+
+    /// mununu#1400 — a context of one automaton `M` whose states carry `valuations`, and one
+    /// formula `p` over it with the given body. `states` is `(name, valuations)`; the first is
+    /// initial and each steps to the next (the last to itself).
+    fn context_with_valuations(states: &[(&str, &str)], body: &str) -> ContextDoc {
+        let mut declared = String::new();
+        let mut transitions = String::new();
+        for (i, (name, valuations)) in states.iter().enumerate() {
+            let initial = if i == 0 { " initial" } else { "" };
+            declared.push_str(&format!(
+                "state {name}{initial} {{ valuations {{ {valuations} }} }};\n"
+            ));
+            let next = states.get(i + 1).map_or(*name, |(next, _)| *next);
+            transitions.push_str(&format!("transition {name} -> {next} on label tick;\n"));
+        }
+        parse(&format!(
+            "context bare_atom {{\n alphabet {{ label tick; }}\n automata {{\n automaton M {{\n \
+             states {{\n{declared}}}\n transitions {{\n{transitions}}}\n }}\n }}\n \
+             mu_formulas {{\n formula p {{\n over M;\n body = {body};\n }}\n }}\n}}\n"
+        ))
+        .expect("the context parses")
+    }
+
+    /// mununu#1400 — a bare atom that names a variable of the model. One row per kind of
+    /// variable: its value is 0 or 1 at every state (read as `name == 1`, and registered even
+    /// when it is 1 nowhere, so a reachability over it is a verdict and not a refusal); it takes
+    /// another number (refused, with the comparison to write); its values are names (refused,
+    /// with the name to write); a state answers to the name (the state's reading stays); and
+    /// the out-of-bounds sink, which carries no variable, is in no such set.
+    #[test]
+    fn x1400_a_bare_atom_over_a_zero_one_variable_reads_as_equal_to_one() {
+        let bits_of = |states: &[(&str, &str)], atom: &str| -> Result<Vec<bool>, String> {
+            let doc = context_with_valuations(states, atom);
+            let realized = realize(&doc, &[]).map_err(|err| err.to_string())?;
+            let bits = realized
+                .predicate_bitsets
+                .get("M")
+                .and_then(|map| map.get(atom))
+                .expect("a bound atom has its states");
+            Ok(bits.iter().map(|b| *b).collect())
+        };
+
+        // 0 or 1 everywhere, beside a wider variable: the states where it is 1.
+        assert_eq!(
+            bits_of(
+                &[
+                    ("s0", "flag = 0; cnt = 0;"),
+                    ("s1", "flag = 1; cnt = 5;"),
+                    ("s2", "flag = 1; cnt = 7;"),
+                ],
+                "flag"
+            ),
+            Ok(vec![false, true, true])
+        );
+        // 1 nowhere: bound, to no state.
+        assert_eq!(
+            bits_of(&[("s0", "flag = 0;"), ("s1", "flag = 0;")], "flag"),
+            Ok(vec![false, false])
+        );
+        // The out-of-bounds sink carries the marker and no variable.
+        assert_eq!(
+            bits_of(
+                &[("s0", "flag = 1;"), ("sink", "__mununu_oob__ = true;")],
+                "flag"
+            ),
+            Ok(vec![true, false])
+        );
+        // A state answers to the name: the state's reading, whatever the variable says.
+        assert_eq!(
+            bits_of(&[("flag", "flag = 0;"), ("s1", "flag = 1;")], "flag"),
+            Ok(vec![true, false])
+        );
+        // Another number somewhere: not a truth; the message shows the comparison.
+        let wider = bits_of(&[("s0", "cnt = 0;"), ("s1", "cnt = 5;")], "cnt")
+            .expect_err("a variable that is 5 somewhere is not a truth");
+        assert!(
+            wider.contains("references predicate 'cnt'")
+                && wider.contains("takes values other than 0 and 1")
+                && wider.contains("`cnt == 5`"),
+            "{wider}"
+        );
+        // Values that are names: not read here; the message shows the name to write.
+        let named = bits_of(&[("s0", "sel = F;"), ("s1", "sel = T;")], "sel")
+            .expect_err("a `T` / `F` variable is not read as a number");
+        assert!(
+            named.contains("references predicate 'sel'") && named.contains("`sel_F`"),
+            "{named}"
+        );
+        // A name the model does not have: the refusal it always was, with no such sentence.
+        let unknown = bits_of(&[("s0", "flag = 0;")], "flga").expect_err("a misspelt name");
+        assert!(
+            unknown.contains("references predicate 'flga'") && !unknown.contains("variable"),
+            "{unknown}"
+        );
+
+        // A declared `i64` variable of an unrolled automaton is such a variable: `busy` is 0
+        // or 1 in every unrolled state, `n` reaches 2.
+        let unrolled = |atom: &str| {
+            let doc = parse(&format!(
+                r#"
+context unrolled_bare_atom {{
+    alphabet {{ label go; label stop; }}
+    automata {{
+        automaton M {{
+            variables {{ var busy : i64 = 0; var n : i64 = 0; }}
+            states {{ state Idle initial; state Work; }}
+            transitions {{
+                transition Idle -> Work on label go guard n < 2 effects {{ busy = 1; n = n + 1; }};
+                transition Work -> Idle on label stop effects {{ busy = 0; }};
+            }}
+        }}
+    }}
+    mu_formulas {{
+        formula p {{
+            over M;
+            body = mu X. ({atom} || (<> X));
+        }}
+    }}
+}}
+"#
+            ))
+            .expect("the context parses");
+            realize(&doc, &[]).map(|realized| {
+                let clts = realized.context.clts("M").expect("M is realized");
+                let bits = &realized.predicate_bitsets["M"][atom];
+                clts.states()
+                    .filter(|state| bits[state.index()])
+                    .map(|state| clts.state_name(state).unwrap_or("").to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let busy = unrolled("busy").expect("`busy` is 0 or 1 in every state");
+        assert!(
+            !busy.is_empty() && busy.iter().all(|name| name.starts_with("Work")),
+            "the states where `busy` is 1 are the `Work` ones: {busy:?}"
+        );
+        let n = unrolled("n").expect_err("`n` reaches 2").to_string();
+        assert!(n.contains("`n == 2`"), "{n}");
     }
 
     #[test]
@@ -4157,7 +4554,8 @@ context dead {
         assert_eq!(dead.len(), 1, "{:?}", realized.notes);
         assert!(
             dead[0].starts_with(
-                "composition `Sys`: [mununu#570] compound action {a, b} can never fire in `Owner` ∥ `Partner`"
+                "composition `Sys`: [mununu#570] compound action(s) {a, b} of `Owner` never fire in \
+                 this composition"
             ),
             "{}",
             dead[0]
@@ -4406,6 +4804,508 @@ context V {
         assert!(
             !joint,
             "no member carries a vector, so J and L only interleave"
+        );
+    }
+
+    /// mununu#1350 — the product of a pairwise fold carries its members' whole alphabet, so a
+    /// label one member holds but the intermediate product never reaches still synchronises a
+    /// member folded in later. `B` carries `go` only where it can never take it; `C` offers `go`
+    /// everywhere. Under synchronisation on shared labels `go` never fires in `P`, whatever the
+    /// fold order. The fold is read from the members' names and their listing, so every role is
+    /// tried under every name and every listing (6 × 6). The cases are the ways `B` can hold
+    /// `go` without the product reaching it; the control is a `B` that reaches it.
+    #[test]
+    fn x1350_a_label_no_intermediate_product_reaches_still_blocks_a_later_member() {
+        // (case, A's transitions, B's transitions, whether `go` fires in P)
+        let cases: [(&str, &str, &str, bool); 4] = [
+            (
+                "B holds go only on a state B cannot reach",
+                "transition A0 -> A1 on label tick; transition A1 -> A0 on label tick; \
+                 transition A0 -> A0 on label x;",
+                "transition B1 -> B1 on label x; transition B1 -> B1 on label go;",
+                false,
+            ),
+            (
+                "B reaches go on its own, but A blocks the step that leads there",
+                "transition A0 -> A0 on label tick; transition A1 -> A1 on label y;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+                false,
+            ),
+            (
+                "B holds go only inside a vector A blocks",
+                "transition A0 -> A0 on label tick; transition A1 -> A1 on label y;",
+                "transition B0 -> B1 on {label go, label y}; transition B1 -> B1 on label go;",
+                false,
+            ),
+            (
+                "control: A lets B reach go",
+                "transition A0 -> A1 on label y; transition A1 -> A1 on label tick;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+                true,
+            ),
+        ];
+        let perms: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let names = ["Ka", "Kb", "Kc"];
+        for (case, a_edges, b_edges, fires) in cases {
+            for naming in perms {
+                // naming[role] = which name the role (A, B, C) takes.
+                let (na, nb, nc) = (names[naming[0]], names[naming[1]], names[naming[2]]);
+                for (listing, opt) in perms
+                    .iter()
+                    .flat_map(|l| ["", "allow_dead_vectors;"].map(move |o| (*l, o)))
+                {
+                    let roles = [na, nb, nc];
+                    let members = listing.map(|i| roles[i]).join(", ");
+                    let src = format!(
+                        "context R {{ automata {{ \
+                         automaton {na} {{ controllable {{ }} \
+                           states {{ state A0 initial; state A1; }} transitions {{ {a_edges} }} }} \
+                         automaton {nb} {{ controllable {{ }} \
+                           states {{ state B0 initial; state B1; }} transitions {{ {b_edges} }} }} \
+                         automaton {nc} {{ controllable {{ }} \
+                           states {{ state C0 initial; }} \
+                           transitions {{ transition C0 -> C0 on label go; }} }} \
+                         }} composition {{ asynchronous P {{ members [{members}]; {opt} }} }} }}"
+                    );
+                    let doc = parse(&src).expect("parses");
+                    let realized = match realize(&doc, &[]) {
+                        Ok(realized) => realized,
+                        // The vector `{go, y}` can never fire (A never offers `y`): mununu#570
+                        // refuses the model unless it opts in, and since mununu#1351 it does so
+                        // in every naming and listing (it was 12 of 36, the two namings that
+                        // folded A with C first). A refusal is not a run that fires `go`; the
+                        // opt-in run is checked below.
+                        Err(err) if opt.is_empty() && err.to_string().contains("mununu#570") => {
+                            assert!(case.contains("vector"), "{case}: {err}");
+                            assert!(
+                                err.to_string().contains(&format!("{{go, y}} of `{nb}`")),
+                                "{case} [{members}]: {err}"
+                            );
+                            continue;
+                        }
+                        Err(err) => panic!("{case} [{members}] {opt}: {err}"),
+                    };
+                    assert!(
+                        !(opt.is_empty() && case.contains("vector")),
+                        "{case} [{members}]: a dead vector is refused in every order"
+                    );
+                    let p = realized.context.clts("P").expect("the product");
+                    let go_fires = p.states().any(|s| {
+                        p.outgoing(s).iter().any(|t| {
+                            t.labels()
+                                .iter()
+                                .filter_map(|id| p.label_payload(*id))
+                                .any(|l| l.iter().any(|sym| sym == "go"))
+                        })
+                    });
+                    assert_eq!(
+                        go_fires, fires,
+                        "{case}: names A={na} B={nb} C={nc}, members [{members}]"
+                    );
+                    assert!(
+                        p.alphabet().iter().any(|l| l == "go"),
+                        "{case}: `go` is in the product's alphabet ([{members}])"
+                    );
+                }
+            }
+        }
+    }
+
+    /// mununu#1350, the semantics dimension: `compose_with_notes` folds under all three
+    /// composition semantics (the `sv-yosys` per-module composition folds synchronously), so
+    /// under each, whether `go` fires and whether it is in the product's alphabet must not move
+    /// with the fold order. `B` never reaches `go` in the first case under any semantics.
+    #[test]
+    fn x1350_the_fold_order_does_not_move_a_label_under_any_semantics() {
+        let cases: [(&str, &str, &str); 3] = [
+            (
+                "B holds go only on a state B cannot reach",
+                "transition A0 -> A1 on label tick; transition A1 -> A0 on label tick; \
+                 transition A0 -> A0 on label x;",
+                "transition B1 -> B1 on label x; transition B1 -> B1 on label go;",
+            ),
+            (
+                "B reaches go on its own, but A blocks the step that leads there",
+                "transition A0 -> A0 on label tick; transition A1 -> A1 on label y;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+            ),
+            (
+                "control: A lets B reach go",
+                "transition A0 -> A1 on label y; transition A1 -> A1 on label tick;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+            ),
+        ];
+        // (semantics, case index) → whether `go` fires. Every naming answers: these models
+        // write no vector, so nothing can be a dead one. Until mununu#1351 two of the six
+        // namings were refused under synchronous and superset in the first case and the
+        // control (A ∥ C collapsed `x`/`y` and `go` into one joint step, and the pairwise
+        // check read that step as a vector B cannot match). Under synchronous the control
+        // does not fire `go` in any naming (measured 2026-12-18, the same in each).
+        let expected = |semantics: &str, case: usize| -> (bool, usize) {
+            match (semantics, case) {
+                ("asynchronous", 2) | ("superset", 2) => (true, 6),
+                (_, _) => (false, 6),
+            }
+        };
+        let namings: [[&str; 3]; 6] = [
+            ["Ka", "Kb", "Kc"],
+            ["Ka", "Kc", "Kb"],
+            ["Kb", "Ka", "Kc"],
+            ["Kb", "Kc", "Ka"],
+            ["Kc", "Ka", "Kb"],
+            ["Kc", "Kb", "Ka"],
+        ];
+        for semantics in ["synchronous", "asynchronous", "superset"] {
+            for (index, (case, a_edges, b_edges)) in cases.into_iter().enumerate() {
+                let (want, want_answered) = expected(semantics, index);
+                let mut answered = 0usize;
+                for [na, nb, nc] in namings {
+                    let src = format!(
+                        "context R {{ automata {{ \
+                         automaton {na} {{ controllable {{ }} \
+                           states {{ state A0 initial; state A1; }} transitions {{ {a_edges} }} }} \
+                         automaton {nb} {{ controllable {{ }} \
+                           states {{ state B0 initial; state B1; }} transitions {{ {b_edges} }} }} \
+                         automaton {nc} {{ controllable {{ }} \
+                           states {{ state C0 initial; }} \
+                           transitions {{ transition C0 -> C0 on label go; }} }} \
+                         }} composition {{ {semantics} P {{ members [{na}, {nb}, {nc}]; }} }} }}"
+                    );
+                    let realized = match realize(&parse(&src).expect("parses"), &[]) {
+                        Ok(realized) => realized,
+                        Err(e) => panic!("{semantics} {case} A={na}: {e}"),
+                    };
+                    let p = realized.context.clts("P").expect("the product");
+                    let go_fires = p.states().any(|s| {
+                        p.outgoing(s).iter().any(|t| {
+                            t.labels()
+                                .iter()
+                                .filter_map(|id| p.label_payload(*id))
+                                .any(|l| l.iter().any(|sym| sym == "go"))
+                        })
+                    });
+                    assert!(
+                        p.alphabet().iter().any(|l| l == "go"),
+                        "{semantics}, {case}: `go` is in the alphabet (A={na} B={nb} C={nc})"
+                    );
+                    answered += 1;
+                    assert_eq!(go_fires, want, "{semantics}, {case}: A={na} B={nb} C={nc}");
+                }
+                assert_eq!(
+                    answered, want_answered,
+                    "{semantics}, {case}: every naming answers"
+                );
+            }
+        }
+    }
+
+    /// Every listing of three roles under every assignment of three names: 36 sources.
+    fn every_naming_and_listing(
+        source: impl Fn([&str; 3], &str) -> String,
+    ) -> Vec<(String, String)> {
+        let perms: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let names = ["Ka", "Kb", "Kc"];
+        let mut out = Vec::new();
+        for naming in perms {
+            let roles = [names[naming[0]], names[naming[1]], names[naming[2]]];
+            for listing in perms {
+                let members = listing.map(|i| roles[i]).join(", ");
+                out.push((
+                    format!("roles {roles:?}, members [{members}]"),
+                    source(roles, &members),
+                ));
+            }
+        }
+        out
+    }
+
+    /// mununu#1354 — a label is controllable or internal in at most one member, and the
+    /// answer does not move with the members' names or order. What varies is how the members
+    /// class one shared label `x`; each row is run in the 36 namings and listings, and every
+    /// one of them gives the row's answer.
+    ///
+    /// Two claims of one class were already refused, for the whole document, before any
+    /// composition is read (`DuplicateLabelOwnership`). A mixed pair — internal in one member,
+    /// controllable in another — was accepted, and the product's class for the label was
+    /// whatever the class join of the folds gave. The rule (the founder's, 2026-12-21): any
+    /// second claim is refused, checked over all the members at once.
+    #[test]
+    fn x1354_a_label_has_one_owner_in_every_fold_order() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Want {
+            Composes,
+            /// Refused by the document's own pass: two claims of one class.
+            SameClass,
+            /// Refused by the composition's join: one claim of each class.
+            Mixed,
+        }
+        let rows: [([&str; 3], Want); 9] = [
+            (["internal", "controllable", "uncontrollable"], Want::Mixed),
+            (["internal", "uncontrollable", "controllable"], Want::Mixed),
+            (["controllable", "internal", "uncontrollable"], Want::Mixed),
+            (
+                ["internal", "controllable", "controllable"],
+                Want::SameClass,
+            ),
+            (
+                ["controllable", "uncontrollable", "controllable"],
+                Want::SameClass,
+            ),
+            (["internal", "uncontrollable", "internal"], Want::SameClass),
+            (
+                ["controllable", "uncontrollable", "uncontrollable"],
+                Want::Composes,
+            ),
+            (
+                ["internal", "uncontrollable", "uncontrollable"],
+                Want::Composes,
+            ),
+            (
+                ["uncontrollable", "uncontrollable", "uncontrollable"],
+                Want::Composes,
+            ),
+        ];
+        for (classes, want) in rows {
+            for (what, src) in every_naming_and_listing(|roles, members| {
+                let automaton = |name: &str, class: &str, state: &str| {
+                    let block = match class {
+                        "controllable" => "controllable { label x; }",
+                        "internal" => "controllable { } internal { label x; }",
+                        _ => "controllable { }",
+                    };
+                    format!(
+                        "automaton {name} {{ alphabet {{ label x; }} {block} \
+                         states {{ state {state} initial; }} \
+                         transitions {{ transition {state} -> {state} on label x; }} }}"
+                    )
+                };
+                format!(
+                    "context R {{ automata {{ {} {} {} }} \
+                     composition {{ asynchronous P {{ members [{members}]; }} }} }}",
+                    automaton(roles[0], classes[0], "L0"),
+                    automaton(roles[1], classes[1], "R0"),
+                    automaton(roles[2], classes[2], "M0"),
+                )
+            }) {
+                let outcome = realize(&parse(&src).expect("parses"), &[])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                match (want, outcome) {
+                    (Want::Composes, Ok(())) => {}
+                    (Want::SameClass, Err(e)) => {
+                        assert!(e.contains("'x' claimed by both"), "{classes:?} {what}: {e}");
+                    }
+                    (Want::Mixed, Err(e)) => {
+                        assert!(
+                            e.contains(
+                                "claimed by more than one automaton: `x` (controllable in `K"
+                            ) && e.contains(", internal in `K")
+                                && e.contains("`controllable { … }` or `internal { … }` block"),
+                            "{classes:?} {what}: {e}"
+                        );
+                    }
+                    (want, got) => panic!("{classes:?} {what}: expected {want:?}, got {got:?}"),
+                }
+            }
+        }
+    }
+
+    /// mununu#1354 — a composition used as a member brings its members' claims: its product
+    /// does not carry them (a label `Inner`'s `L` hides and `R` takes is uncontrollable in
+    /// `Inner`), so without them a claim by a member of the outer composition met no first one.
+    #[test]
+    fn x1354_a_nested_composition_brings_the_claims_of_its_members() {
+        let src = |m_block: &str| {
+            format!(
+                "context R {{ automata {{ \
+                 automaton L {{ alphabet {{ label x; }} controllable {{ }} internal {{ label x; }} \
+                   states {{ state L0 initial; }} transitions {{ transition L0 -> L0 on label x; }} }} \
+                 automaton R {{ alphabet {{ label x; }} controllable {{ }} \
+                   states {{ state R0 initial; }} transitions {{ transition R0 -> R0 on label x; }} }} \
+                 automaton M {{ alphabet {{ label x; }} {m_block} \
+                   states {{ state M0 initial; }} transitions {{ transition M0 -> M0 on label x; }} }} \
+                 }} composition {{ asynchronous Inner {{ members [L, R]; }} \
+                 asynchronous Outer {{ members [Inner, M]; }} }} }}"
+            )
+        };
+        let err = realize(
+            &parse(&src("controllable { label x; }")).expect("parses"),
+            &[],
+        )
+        .map(|_| ())
+        .expect_err("a second claim under a nested member is refused");
+        let err = err.to_string();
+        assert!(
+            err.contains("`x` (controllable in `M`, internal in `L`)"),
+            "{err}"
+        );
+        realize(&parse(&src("controllable { }")).expect("parses"), &[])
+            .expect("one owner under a nested member composes");
+    }
+
+    /// mununu#1351 — a synchronisation vector that fires on no reachable step of the whole
+    /// composition is refused in every naming and listing, and under `allow_dead_vectors;` it
+    /// is one note in every one of them. What varies is why the vector is dead; the last two
+    /// rows are vectors that do fire, and are never refused.
+    ///
+    /// Before: the check ran on the two operands of each fold. The issue's model (the first
+    /// row) was refused in 12 of the 36 and answered in 24.
+    #[test]
+    fn x1351_a_vector_that_never_fires_is_refused_in_every_fold_order() {
+        // (why, A's transitions, B's transitions, C's transitions, the dead vector or none)
+        let rows: [(&str, &str, &str, &str, Option<&str>); 5] = [
+            (
+                "the partner offers a piece only from a state it never reaches",
+                "transition A0 -> A0 on label tick; transition A1 -> A1 on label y;",
+                "transition B0 -> B1 on {label go, label y}; transition B1 -> B1 on label go;",
+                "transition C0 -> C0 on label go;",
+                Some("{go, y}"),
+            ),
+            (
+                "no partner has the joint action, only its pieces one at a time",
+                "transition A0 -> A0 on label y;",
+                "transition B0 -> B1 on {label go, label y}; transition B1 -> B1 on label go;",
+                "transition C0 -> C0 on label tick;",
+                None,
+            ),
+            (
+                "the vector's own source state is never reached",
+                "transition A0 -> A0 on label y;",
+                "transition B0 -> B0 on label tick; transition B1 -> B1 on {label go, label y};",
+                "transition C0 -> C0 on label go;",
+                Some("{go, y}"),
+            ),
+            (
+                "control: both partners offer their piece where they are",
+                "transition A0 -> A0 on label y;",
+                "transition B0 -> B1 on {label go, label y}; transition B1 -> B1 on label go;",
+                "transition C0 -> C0 on label go;",
+                None,
+            ),
+            (
+                "control: no vector is written",
+                "transition A0 -> A0 on label y;",
+                "transition B0 -> B1 on label y; transition B1 -> B1 on label go;",
+                "transition C0 -> C0 on label go;",
+                None,
+            ),
+        ];
+        for (why, a_edges, b_edges, c_edges, dead) in rows {
+            for opt in ["", "allow_dead_vectors;"] {
+                for (what, src) in every_naming_and_listing(|roles, members| {
+                    format!(
+                        "context R {{ automata {{ \
+                         automaton {} {{ controllable {{ }} \
+                           states {{ state A0 initial; state A1; }} transitions {{ {a_edges} }} }} \
+                         automaton {} {{ controllable {{ }} \
+                           states {{ state B0 initial; state B1; }} transitions {{ {b_edges} }} }} \
+                         automaton {} {{ controllable {{ }} \
+                           states {{ state C0 initial; }} transitions {{ {c_edges} }} }} \
+                         }} composition {{ asynchronous P {{ members [{members}]; {opt} }} }} }}",
+                        roles[0], roles[1], roles[2]
+                    )
+                }) {
+                    let outcome = realize(&parse(&src).expect("parses"), &[]);
+                    match (dead, opt.is_empty(), outcome) {
+                        (Some(vector), true, Err(e)) => {
+                            let e = e.to_string();
+                            assert!(
+                                e.contains("[mununu#570]")
+                                    && e.contains(&format!("{vector} of `K")),
+                                "{why}, {what}: {e}"
+                            );
+                            assert!(e.contains("`allow_dead_vectors;`"), "{why}, {what}: {e}");
+                        }
+                        (Some(vector), false, Ok(realized)) => {
+                            let notes: Vec<_> = realized
+                                .notes
+                                .iter()
+                                .filter(|n| n.contains("[mununu#570]"))
+                                .collect();
+                            assert_eq!(notes.len(), 1, "{why}, {what}: {:?}", realized.notes);
+                            assert!(
+                                notes[0].contains(&format!("{vector} of `K")),
+                                "{}",
+                                notes[0]
+                            );
+                        }
+                        (None, _, Ok(realized)) => assert!(
+                            realized.notes.iter().all(|n| !n.contains("[mununu#570]")),
+                            "{why}, {what}: {:?}",
+                            realized.notes
+                        ),
+                        (want, _, got) => panic!(
+                            "{why}, {what}, `{opt}`: dead vector expected {want:?}, got {:?}",
+                            got.map(|r| r.notes).map_err(|e| e.to_string())
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    /// mununu#1350, a reader of the alphabet: the mununu#590 vacuity warning reads the labels on
+    /// steps, so a member label the product holds but never takes is still named, on the issue's
+    /// model, where `[labels = {go}] false` is vacuously true.
+    #[test]
+    fn x1350_the_vacuity_warning_names_a_label_the_product_holds_but_never_takes() {
+        let src = r#"
+context R {
+    automata {
+        automaton A {
+            controllable { }
+            states { state A0 initial; state A1; }
+            transitions {
+                transition A0 -> A1 on label tick;
+                transition A1 -> A0 on label tick;
+                transition A0 -> A0 on label x;
+            }
+        }
+        automaton B {
+            controllable { }
+            states { state B0 initial; state B1; }
+            transitions {
+                transition B1 -> B1 on label x;
+                transition B1 -> B1 on label go;
+            }
+        }
+        automaton C {
+            controllable { }
+            states { state C0 initial; }
+            transitions { transition C0 -> C0 on label go; }
+        }
+    }
+    composition { asynchronous P { members [A, B, C]; } }
+}
+"#;
+        let realized = realize(&parse(src).expect("parses"), &[]).expect("realizes");
+        let p = realized.context.clts("P").expect("the product");
+        assert!(
+            p.alphabet().iter().any(|l| l == "go"),
+            "`go` is the product's"
+        );
+        let formula = crate::mu_calculus::parser::parse(
+            "nu X. (([labels = {go}] false) && [labels = {tick}] X)",
+        )
+        .expect("the formula parses");
+        assert_eq!(
+            crate::mu_calculus::evaluator::guard_labels_no_step_carries(&formula, p),
+            ["go"],
+            "`go` is on no step: the warning names it, `tick` is on one"
         );
     }
 
