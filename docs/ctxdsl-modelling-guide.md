@@ -376,6 +376,44 @@ cannot take is a label the environment cannot emit, silently.* In all three
 cases the model does not **miss** the bug. It **assumes it away**, and then
 reports a clean verdict about a system that is not yours.
 
+## 12. Reading a violated verdict: the witness state
+
+> Source of truth: [`violation_witness`](../crates/mununu-core/src/context/witness.rs) — surface: (CLI+API) — `context eval`, `results[].witness` on `POST /api/v1/context/eval`
+
+A violated invariant names one reachable state where it fails, and a shortest path to it. For
+"from every reachable state the target stays reachable":
+
+```
+formula always_can_finish { over A; body = nu Y. ((mu X. (Done || <> X)) && [] Y); }
+```
+
+```
+$ mununu context eval m.ctxdsl --automaton A --formula always_can_finish
+  Initial states violating: 1/1
+    Init
+  Witness (target-unreachable):
+    `Stuck` is reachable and has no outgoing transition (a deadlock), so the target of the formula's `mu` cannot be reached from it
+    path: Init -go-> Work -slip-> Stuck
+```
+
+With `--json` the same is `results[].witness`: `kind` (`target-unreachable` or
+`invariant-violated`), `state`, `deadlock`, `path` (a finite trace, the shape every verb's
+counterexample has), `reachable_states_like_it` and `summary`. The verdict and the exit code do
+not change.
+
+**Which formulas get one.** Exactly `nu Y. (psi_1 && … && psi_n && [] Y)` with an unguarded
+box (no label, variable or `ctrl` filter) and no `psi_i` that mentions `Y`. For that shape a
+state violates the formula exactly when it reaches a state where some `psi_i` is false, so the
+nearest such state is the explanation. It is `target-unreachable` when the failing `psi_i` is
+`mu X. (target || <> X)`, and `invariant-violated` otherwise (`! Bad`, a predicate, any other
+closed formula).
+
+**Which do not.** A least fixpoint at the root (`mu X. (Done || [] X)`), a box with a label or
+`ctrl` guard, a response property, and an `ltl` body whose translation is not the shape above:
+`witness` is absent and the result reads as it always did (`initial_violating`, the satisfying
+states). The trap state is often a deadlock of the composition; `--sanity` lists every reachable
+deadlock, intended ones included, and the witness says which one this property trips on.
+
 ## A. The atomic-action trap
 
 **An action modelled as one transition asserts that every resource it uses is

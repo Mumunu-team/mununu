@@ -68,11 +68,11 @@ impl SanityReport {
 type S = DefaultStateIdx;
 type L = DefaultLabelIdx;
 
-fn name(clts: &Clts<S, L>, s: StateId<S>) -> String {
+pub(super) fn name(clts: &Clts<S, L>, s: StateId<S>) -> String {
     clts.state_name(s).unwrap_or("state").to_string()
 }
 
-fn labels_of(clts: &Clts<S, L>, t: &crate::clts::Transition<S, L>) -> String {
+pub(super) fn labels_of(clts: &Clts<S, L>, t: &crate::clts::Transition<S, L>) -> String {
     let mut ls: Vec<String> = t
         .labels()
         .iter()
