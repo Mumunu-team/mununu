@@ -1812,7 +1812,7 @@ posture note.
 **The antecedent-vacuity check.** Under any posture, every countermeasure chain row that HOLDS is asked
 whether its flag can rise at all: `EF (X && !X__past)` on the reach portfolio under the rescue slice.
 Proved unreachable ⇒ the row carries `vacuity.kind = "antecedent-unreachable"` and a `vacuous-guarantee`
-note; reachable ⇒ an Info `antecedent-reachable` note naming the deciding engines; inconclusive ⇒
+note, and since mununu#1411 it is reported `unknown` (`bottom_reason.kind = "vacuous-antecedent"`), not `holds`; reachable ⇒ an Info `antecedent-reachable` note naming the deciding engines; inconclusive ⇒
 an Info `antecedent-check-inconclusive` note that says whether the question stopped at its time
 limit (and then names the setting, `MUNUNU_RESCUE_SLICE_MS` by default) or ended undecided before it. `--fault-model sec-cm:0` is the instrument on the un-faulted model: on OpenTitan's lifts the
 FSM fault flags are synthesis constants (`prim_sparse_fsm_flop.unused_err_o`, see the `edn` README), so
@@ -2395,6 +2395,60 @@ mununu --quiet sv verify-auto design.sv --json \
   | jq '[.properties[] | select(.vacuity != null)
          | {property: .name, outcome, kind: .vacuity.kind, witness: .vacuity.witness}]'
 ```
+
+### A pass over an antecedent that never happens: `vacuous-antecedent` (mununu#1411)
+
+> Source of truth: [`check_assertion_antecedents`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`reported_outcome`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`TranslatedAssertion::antecedent_never`](../crates/mununu-core/src/adapter/slang/translate.rs) — surface: (CLI+API)
+
+**The rule.** An assertion that is an implication (`a |-> c`, `a |=> c`) and whose antecedent no
+reachable state satisfies is reported **`unknown`**, never `holds`. Such an assertion is true
+whatever its consequent says: `req |-> 1'b0` passes as well. The usual causes are a reset left
+out of the declaration or declared with the wrong polarity, an input pinned to a value that
+disables the logic, an `assume` that removes the stimulus, and an antecedent over a value the
+signal never takes.
+
+```
+  UNKNOWN  fifo_ctl_sva_p_bad_drain
+        bottom-reason [vacuous-antecedent]: the engines answered HOLDS, and it is withheld: VACUOUS — no
+        reachable state satisfies this assertion's antecedent (the condition left of `|->` / `|=>`) …
+        vacuity [antecedent-unreachable] witness=fifo_ctl_sva_p_bad_drain: …
+```
+
+On the API the row carries `outcome: "unknown"`, `bottom_reason.kind: "vacuous-antecedent"`
+(`determinism: "reproducible"`: a re-run cannot change it) and `vacuity.kind:
+"antecedent-unreachable"`; the report has a `vacuous-guarantee` note that says the HOLDS was
+withheld. `--fail-on unknown` and `--expect-all-hold` fail on the row, as on any other `unknown`.
+
+**How it is decided.** For every `assert` that HOLDS and is an implication, the translator forms
+a second formula: the assertion with `false` for its consequent, under the same clock, the same
+kept `disable iff`, the same reset pins, `--pin` values and `assume` preconditions. That formula
+holds exactly when no reachable state starts a match of the antecedent.
+
+- engine: `exact-symbolic` (full-state ROBDD, bit-blast μ-fixpoint, the ladder of the exact path,
+  under `MUNUNU_PROPERTY_BUDGET_MS` per question); role: decider of the vacuity fact.
+- The question holds ⇒ the row is withheld as above. The question is violated ⇒ the antecedent
+  is reachable, the HOLDS stands, and an Info `antecedent-reachable` note says so. The engine
+  does not finish ⇒ the HOLDS stands and an Info `antecedent-check-inconclusive` note says the
+  row is shown neither vacuous nor non-vacuous, with the engine's reason.
+- Cost: one more question per HOLDS implication, of the assertion's own shape. Not yet measured
+  on a large design; the time is charged to the row's wall time.
+
+**What is checked, and what is not.**
+
+| the assertion | the check |
+|---|---|
+| `a \|-> c`, `a \|=> c` | checked |
+| a sequence antecedent (`a ##1 b \|-> c`, `(a or b) \|-> c`) | checked: the question is whether the whole sequence can match |
+| under a clocking event, or a `disable iff` the run keeps | checked, under the same event and the same disable |
+| `p and q`, both implications | checked: withheld when neither antecedent can match |
+| `p and q` with a member that is not an implication, a nested implication's inner antecedent | not checked; the HOLDS is reported as before |
+| no implication (`assert property (c)`), a `cover`, an `assume` | nothing to check |
+| a security-countermeasure chain under a fault posture | checked by the posture's own question (§"The fault-injection posture"), and reported the same way |
+| a `@mununu_guarantee` / template row, a row taken from `--resume-from` | not checked |
+| contradictory `assume` statements | an implication is withheld (no state satisfies its antecedent under them); every other HOLDS keeps the `assumptions-contradictory` caveat |
+
+`btor2 verify` and the `verify` project path take a formula the user wrote, with no antecedent to
+ask about; they are unchanged.
 
 ### Process-wide memory ceiling: `MUNUNU_MAX_PROCESS_MEMORY_BYTES` (mununu#490, default revised in #504)
 

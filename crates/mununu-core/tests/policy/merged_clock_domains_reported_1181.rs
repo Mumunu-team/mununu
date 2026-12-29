@@ -416,7 +416,7 @@ const RESULT_READS: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/mununu-core/src/adapter/slang/verify_auto.rs",
-        2,
+        3,
         "the outcome of the exact engine's ladder (`LadderOutcome`)",
     ),
     (

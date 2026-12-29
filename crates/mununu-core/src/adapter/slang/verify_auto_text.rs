@@ -1496,6 +1496,10 @@ impl BottomReason {
                  where the half that looked broken was the correct one. Escalate this rather than \
                  re-running it."
             ),
+            Self::VacuousAntecedent { detail } => format!(
+                "the engines answered HOLDS, and it is withheld: {detail} Re-running cannot \
+                 change it."
+            ),
             Self::NotAttempted => {
                 "never attempted — filtered out before any engine ran".to_string()
             }

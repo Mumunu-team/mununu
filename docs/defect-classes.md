@@ -988,3 +988,32 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 
 **Why no gate saw it:** the seven image tests that fail on this (the three composition tables, the two of the shipped example, `sv discover`'s, the composition's own) are tool-gated and not `#[ignore]`d, so they skip on the pull-request runner and are not in `make e2e`; only the nightly runs them, and mununu#1349's sweep passed without them.
 
+
+### `vacuous-pass`
+
+**What varies:** the form of a property that can be true without anything having been checked: what its "when" part is (the antecedent of an implication, the condition of an `if`, the complement of a `disable iff`, the traces the `assume` statements leave), and which pass of `sv verify-auto` knows that part. The rule (maintainer, 2026-12-29): a property whose antecedent is unreachable is reported `unknown` with that reason, never `holds`. It is applied in one place, `reported_outcome` (`adapter/slang/verify_auto.rs`), which every pass that establishes the fact goes through; the fact is carried on the shared row (`vacuity.kind = "antecedent-unreachable"`, `bottom_reason.kind = "vacuous-antecedent"`), so the CLI, the HTTP response and the planner's merged report read the same thing.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| `a \|-> c`, antecedent unreachable | `unknown`, `vacuous-antecedent`. Was `holds` with nothing said (the issue's `fifo_ctl`: a pass that survives `\|-> 1'b0`) | mununu#1411 |
+| `a \|=> c` | the same | mununu#1411 |
+| a sequence antecedent (`a ##1 b \|-> c`, `(a or b) \|-> c`) | the same: the question is whether the whole sequence can match | mununu#1411 |
+| under a clocking event, or a `disable iff` the run keeps | the same, under the same event and disable | mununu#1411 |
+| `p and q`, both implications | withheld when neither antecedent can match | mununu#1411 |
+| `p and q` where one antecedent can match and the other cannot | `holds`, not checked per member | open |
+| `p and q` with a member that is no implication; the inner antecedent of a nested implication | not checked | open |
+| `disable iff` true at every cycle under the declared reset (`disable iff (rst_ni)` on an active-low reset held inactive) | an implication is withheld: its question carries the same disable, so it holds. An assertion that is no implication keeps its `holds` beside the note of mununu#1339 (`x1339_a_disable_true_under_the_pinned_reset_is_noted`) | implications: mununu#1411, by construction of the question and not yet measured on a design; the rest open |
+| `disable iff` over a constant that is always true | the assertion is not translated | refused |
+| `if (a) p else q` property | not translated (`unsupported`), so never `holds` | refused |
+| the `assume` statements leave no trace (mununu#837) | an implication is withheld (its question holds under them); a HOLDS that is no implication keeps the `assumptions-contradictory` caveat and stays `holds` | partly here; the rest open |
+| a security-countermeasure chain under a fault posture whose flag never rises | `unknown`, `vacuous-antecedent`. Was `holds` with a `vacuity` field and a note | mununu#1411 |
+| a recoverability guarantee whose target is invariant (`invariant-target`), or whose witness is refuted (`witness-refuted`) | `holds` with the `vacuity` field: these are not an unreachable antecedent, and the rule as stated does not cover them | unchanged; open for a ruling |
+| a `@mununu_guarantee` / template row; a row taken from `--resume-from` | not checked | open |
+| an assertion with no antecedent, a `cover`, an `assume` | untouched (control) | already correct |
+| the antecedent is reachable | `holds`, with an `antecedent-reachable` note (control) | mununu#1411 |
+| the check does not finish | `holds`, with an `antecedent-check-inconclusive` note | mununu#1411 |
+| `btor2 verify`, `verify` projects | the user writes the formula; there is no antecedent to ask about | out of the class |
+
+**Enumerating tests:** `x1411_only_a_holds_over_an_unreachable_antecedent_is_withheld` (every outcome × every vacuity kind, at the one function), `x1411_the_vacuity_question_is_the_assertion_with_a_false_consequent` (every assertion shape the translator forms a question for, and those it does not), `x1411_a_pass_over_an_unreachable_antecedent_is_reported_unknown_with_the_reason` (the check on a model: vacuous, reachable, no antecedent, violated, a portfolio member, a second pass); end to end `e2e_x1411_an_assertion_whose_antecedent_is_unreachable_is_not_reported_holds` (image only).
+
+**Why no gate saw it:** no test asked what a pass would say with its consequent replaced by `false`. The antecedent check existed since the fault posture and ran only for countermeasure chains under a posture, and it left the verdict as it was.

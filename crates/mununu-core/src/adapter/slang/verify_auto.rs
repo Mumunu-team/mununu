@@ -1024,6 +1024,12 @@ fn plan_concurrent_assumptions(
         if let Some(c) = &t.recoverability_companion {
             t.recoverability_companion = relativize(c, ASSUME_OK_SYMBOL, false).ok();
         }
+        // mununu#1411 — the vacuity question is asked on the runs the assertion is judged on:
+        // "no match on any run that keeps the assumptions". One that cannot be guarded is not
+        // asked (the pass is then not checked for vacuity).
+        if let Some(q) = &t.antecedent_never {
+            t.antecedent_never = relativize(q, ASSUME_OK_SYMBOL, false).ok();
+        }
     }
     ex.translated
         .push(crate::adapter::slang::translate::TranslatedAssertion {
@@ -1032,6 +1038,7 @@ fn plan_concurrent_assumptions(
             kind: SvaKind::Assert,
             formula: format!("mu Y. ((!({ASSUME_OK_SYMBOL})) || [] Y)"),
             recoverability_companion: None,
+            antecedent_never: None,
             written: None,
         });
     (rep, candidates)
@@ -2019,8 +2026,13 @@ pub(super) fn refresh_vacuity_notes(report: &mut AutoVerifyReport) {
                 kind: "vacuous-guarantee".into(),
                 level: NoteLevel::ScopeCaveat,
                 summary: format!(
-                    "`{}`: HOLDS, but {} (witness `{}`).",
+                    "`{}`: {}, {} (witness `{}`).",
                     p.name,
+                    if is_withheld_vacuous(p) {
+                        "the engines' HOLDS is withheld (reported unknown)"
+                    } else {
+                        "HOLDS, but"
+                    },
                     match v.kind {
                         VacuityKind::InvariantTarget => "its target is invariant here — vacuous",
                         VacuityKind::WitnessRefuted =>
@@ -4555,6 +4567,7 @@ fn scan_annotation_properties_with(
                                 kind: SvaKind::Assert,
                                 formula,
                                 recoverability_companion: None,
+                                antecedent_never: None,
                                 written,
                             });
                             // mununu#897 — the module the line sits in, for the per-instance
@@ -4643,6 +4656,7 @@ fn scan_annotation_properties_with(
                         kind: SvaKind::Assert,
                         formula: inst.formula,
                         recoverability_companion: None,
+                        antecedent_never: None,
                         written: None,
                     });
                     idx += 1;
@@ -5493,6 +5507,7 @@ pub fn merge_portfolio_reports(
     // mununu#577's pair came from; each engine's own report was checked against itself, the merge
     // has not been until now. Judged on the verdicts that ship, and the notes re-derived.
     flag_self_contradictory_verdicts(&mut merged);
+    withhold_vacuous_passes(&mut merged);
     flag_vacuous_guarantees(&mut merged);
     refresh_vacuity_notes(&mut merged);
     if !contradictions.is_empty() {
@@ -5538,7 +5553,7 @@ pub(crate) fn replan_merged(
     if report
         .properties
         .iter()
-        .all(|p| outcome_definite(&p.outcome).is_some())
+        .all(|p| outcome_definite(&p.outcome).is_some() || is_withheld_vacuous(p))
     {
         return;
     }
@@ -5581,6 +5596,7 @@ pub(crate) fn replan_merged(
     refresh_coverage_summary(report);
     drop_stale_bottom_reasons(report);
     flag_self_contradictory_verdicts(report);
+    withhold_vacuous_passes(report);
     flag_vacuous_guarantees(report);
     refresh_vacuity_notes(report);
 }
@@ -6456,6 +6472,9 @@ pub(crate) fn prepare_model(
         });
         for t in &mut extraction.translated {
             t.formula = substitute_config_in_formula(&t.formula, &values);
+            if let Some(q) = &t.antecedent_never {
+                t.antecedent_never = Some(substitute_config_in_formula(q, &values));
+            }
         }
         held_reset_values = values;
     }
@@ -7020,14 +7039,240 @@ mod fault_posture_debug {
     }
 }
 
+/// mununu#1411 — true for a row whose HOLDS was withheld as vacuous
+/// ([`BottomReason::VacuousAntecedent`]). Such a row is settled: the re-plan, the planner's
+/// count of undecided rows and the "every row is decided" tests all read it through here.
+pub(crate) fn is_withheld_vacuous(p: &PropertyVerdict) -> bool {
+    matches!(
+        p.bottom_reason,
+        Some(BottomReason::VacuousAntecedent { .. })
+    )
+}
+
+/// mununu#1411 — what a row reports, given what the engines answered and what is known of its
+/// antecedent. The one place the rule lives (the maintainer's, 2026-12-29): **a pass whose
+/// antecedent is unreachable is reported `unknown` with that reason, never `holds`.** Every
+/// other combination is reported as the engines answered it; in particular a check that did
+/// not decide (`None`) leaves a HOLDS a HOLDS — an abstention of the check is not a vacuous
+/// pass.
+///
+/// SOUNDNESS: withholding a HOLDS can never report a property the design violates as holding;
+/// it only trades a true-but-empty statement for an abstention. A VIOLATED is never touched:
+/// a violation needs a match, so an unreachable antecedent beside one would be an engine
+/// contradiction, not a vacuity. Cases: the six rows of
+/// `x1411_only_a_holds_over_an_unreachable_antecedent_is_withheld`.
+pub(crate) fn reported_outcome(
+    engines: &VerifyOutcome,
+    vacuity: Option<VacuityKind>,
+) -> Option<VerifyOutcome> {
+    match (engines, vacuity) {
+        (VerifyOutcome::Holds, Some(VacuityKind::AntecedentUnreachable)) => {
+            Some(VerifyOutcome::Unknown { unknown_cells: 0 })
+        }
+        _ => None,
+    }
+}
+
+/// mununu#1411 — apply [`reported_outcome`] to every row. Pure and idempotent; it runs after
+/// each pass that can establish an `antecedent-unreachable` finding and wherever the report's
+/// verdicts are judged for the last time, so no later pass ships the HOLDS again.
+pub(crate) fn withhold_vacuous_passes(report: &mut AutoVerifyReport) {
+    for p in &mut report.properties {
+        let Some(outcome) = reported_outcome(&p.outcome, p.vacuity.as_ref().map(|v| v.kind)) else {
+            continue;
+        };
+        let detail = p
+            .vacuity
+            .as_ref()
+            .map(|v| v.detail.clone())
+            .unwrap_or_default();
+        p.outcome = outcome;
+        p.counterexample = None;
+        p.bottom_reason = Some(BottomReason::VacuousAntecedent { detail });
+    }
+}
+
+/// The text of an `antecedent-unreachable` finding on an assertion (mununu#1411): what was
+/// shown, and what the user can change, in the user's own terms (Failure Paths, rule 4).
+fn vacuous_antecedent_detail(reset_declared: bool) -> String {
+    format!(
+        "VACUOUS — no reachable state satisfies this assertion's antecedent (the condition \
+         left of `|->` / `|=>`){}, so its consequent is never checked and the assertion holds \
+         whatever the consequent says. If the antecedent is meant to happen, look at what \
+         keeps the design from reaching it: the reset declaration (`--reset`), the pinned \
+         inputs (`--pin`), the `assume` statements, and the antecedent itself (a value the \
+         signal never takes). If it is unreachable by design, the assertion checks nothing.",
+        if reset_declared {
+            " under the declared reset"
+        } else {
+            ""
+        }
+    )
+}
+
+/// mununu#1411 — the antecedent-vacuity check of an ordinary assertion: for every `assert`
+/// that HOLDS and is an implication, decide the question the translator formed for it
+/// ([`crate::adapter::slang::translate::TranslatedAssertion::antecedent_never`]: the assertion
+/// with `false` for its consequent) on the model the row was decided on. HOLDS ⇒ no reachable
+/// state starts a match ⇒ the row gets an `antecedent-unreachable` finding and
+/// [`withhold_vacuous_passes`] reports it `unknown`. VIOLATED ⇒ a match is reachable ⇒ an
+/// `antecedent-reachable` note. Undecided ⇒ an `antecedent-check-inconclusive` note and the
+/// HOLDS stands.
+///
+/// engine: `exact-symbolic` (full-state ROBDD, bit-blast μ-fixpoint), the ladder the main
+/// exact path runs, under the per-property budget; role: decider of the vacuity fact. The
+/// question has the assertion's own shape, so it costs what the assertion cost that engine.
+///
+/// A portfolio member leaves the check to the planner's pass over the merged report
+/// (`replan_defer`), as it leaves the re-plan: the merge would drop a member's finding.
+fn check_assertion_antecedents(
+    report: &mut AutoVerifyReport,
+    model_btor2: &str,
+    translated: &[crate::adapter::slang::translate::TranslatedAssertion],
+    config_values: &[(String, u64)],
+    opts: &VerifyAutoOptions,
+) {
+    use crate::adapter::btor2::symbolic_bitblast::{ExactSymbolicOptions, ExactVerdict};
+    if opts.replan_defer {
+        return;
+    }
+    let exact_opts = ExactSymbolicOptions {
+        antecedent_shadow_enabled: opts.antecedent_shadow,
+        antecedent_propagate_enabled: opts.antecedent_propagate,
+        input_state_enabled: opts.input_state,
+        ..Default::default()
+    };
+    let reset_declared = !report.diagnostics.gated_resets.is_empty();
+    let mut notes = Vec::new();
+    for t in translated {
+        let Some(question) = t.antecedent_never.as_deref() else {
+            continue;
+        };
+        let Some(idx) = report
+            .properties
+            .iter()
+            .position(|p| p.name == t.name && matches!(p.outcome, VerifyOutcome::Holds))
+        else {
+            continue;
+        };
+        // Idempotent: the row may have been checked by an earlier pass over this report.
+        if report.properties[idx].vacuity.is_some()
+            || report.notes.iter().any(|n| {
+                n.property.as_deref() == Some(t.name.as_str()) && n.kind.starts_with("antecedent-")
+            })
+        {
+            continue;
+        }
+        if let Err(hit) = crate::adapter::memory_budget::check_process_memory_budget() {
+            notes.push(escalation_stopped_note(
+                &t.name,
+                "antecedent-vacuity check",
+                EscalationStop::Memory(hit),
+            ));
+            break;
+        }
+        if crate::adapter::run_budget::expired() {
+            notes.push(escalation_stopped_note(
+                &t.name,
+                "antecedent-vacuity check",
+                EscalationStop::Time(crate::adapter::run_budget::current().set_by()),
+            ));
+            break;
+        }
+        let question = substitute_config_in_formula(question, config_values);
+        let Ok(formula) = crate::mu_calculus::parser::parse(&question) else {
+            continue;
+        };
+        let row_t0 = std::time::Instant::now();
+        let ladder = {
+            let row_budget = crate::adapter::run_budget::Budget::child(
+                &crate::adapter::run_budget::current(),
+                crate::adapter::run_budget::property_budget_ms(),
+                crate::adapter::run_budget::SetBy::PropertyBudgetEnv,
+            );
+            let _row_guard = crate::adapter::run_budget::enter(&row_budget);
+            crate::adapter::btor2::symbolic_bitblast::exact_ladder_within_run_budget(
+                model_btor2,
+                &formula,
+                &std::collections::HashSet::new(),
+                &exact_opts,
+            )
+        };
+        *report.property_wall_ms.entry(t.name.clone()).or_insert(0) +=
+            u64::try_from(row_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match ladder.result {
+            Ok((ExactVerdict::Holds, _)) => {
+                report.properties[idx].vacuity = Some(VacuityFinding {
+                    kind: VacuityKind::AntecedentUnreachable,
+                    witness: t.name.clone(),
+                    detail: vacuous_antecedent_detail(reset_declared),
+                });
+            }
+            Ok((ExactVerdict::Violated, _)) => notes.push(VerificationNote {
+                kind: "antecedent-reachable".into(),
+                level: NoteLevel::Info,
+                summary: format!(
+                    "`{}`: its antecedent is reachable — the HOLDS is not vacuous.",
+                    t.name
+                ),
+                detail: "The exact engine found a reachable state from which the assertion's \
+                         antecedent matches, so the consequent was actually checked."
+                    .into(),
+                items: Vec::new(),
+                property: Some(t.name.clone()),
+            }),
+            Err(why) => notes.push(VerificationNote {
+                kind: "antecedent-check-inconclusive".into(),
+                level: NoteLevel::Info,
+                summary: format!(
+                    "`{}`: the antecedent-vacuity check did not decide whether the \
+                     assertion's antecedent is reachable.",
+                    t.name
+                ),
+                detail: format!(
+                    "The HOLDS stands and is neither shown vacuous nor non-vacuous. The exact \
+                     engine stopped on the question (stage `{}`): {why}",
+                    ladder.stage
+                ),
+                items: Vec::new(),
+                property: Some(t.name.clone()),
+            }),
+        }
+    }
+    report.notes.extend(notes);
+    withhold_vacuous_passes(report);
+}
+
 /// PR A1 — the fault posture's post-pass on a MERGED portfolio report (the planner's path): the
 /// antecedent-vacuity check over the prepared model. The single-engine path runs it at the end
 /// of `verify_auto_impl`; the check is idempotent, so a member's earlier pass costs nothing here.
-pub(crate) fn finish_fault_posture(report: &mut AutoVerifyReport, prepared: &PreparedModel) {
+pub(crate) fn finish_fault_posture(
+    report: &mut AutoVerifyReport,
+    prepared: &PreparedModel,
+    opts: &VerifyAutoOptions,
+) {
+    // mununu#1411 — every assertion that HOLDS, whatever the posture. The planner calls this on
+    // the merged report, which is never a member's: its own options carry no `replan_defer`.
+    let planner_opts = VerifyAutoOptions {
+        replan_defer: false,
+        ..opts.clone()
+    };
+    // The posture's chain check first: a row it answers is not asked again below.
     if let Some(applied) = prepared.fault.as_ref() {
         let reset_pinned = !report.diagnostics.gated_resets.is_empty();
         check_antecedent_vacuity(report, &prepared.btor2, reset_pinned, &applied.sec_cm_rows);
     }
+    check_assertion_antecedents(
+        report,
+        &prepared.btor2,
+        &prepared.extraction.translated,
+        &prepared.applied_config_values,
+        &planner_opts,
+    );
+    // The posture's own finding is the same fact, and reported the same way.
+    withhold_vacuous_passes(report);
+    refresh_coverage_summary(report);
+    refresh_vacuity_notes(report);
 }
 
 /// The `$rose(X)` atom of a security-countermeasure chain — a bounded chain
@@ -8756,8 +9001,23 @@ pub(crate) fn verify_auto_impl(
     note_free_start_values(&mut report, &btor2);
     note_x_constants(&mut report, &btor2);
     // PR A1 — under a fault posture, the antecedent-vacuity check of every sec_cm chain row.
+    // It runs first: a chain row it answers (a finding or an `antecedent-*` note) is not asked
+    // a second time by the general check below.
     if let Some(applied) = fault.as_ref() {
         check_antecedent_vacuity(&mut report, &btor2, reset_pinned, &applied.sec_cm_rows);
+    }
+    // mununu#1411 — the antecedent-vacuity check of every assertion that HOLDS, posture or not.
+    // A portfolio member neither asks nor withholds: the planner does both on the merged
+    // report, where a member's `unknown` beside another member's HOLDS would lose the finding.
+    check_assertion_antecedents(
+        &mut report,
+        &btor2,
+        &extraction.translated,
+        &applied_config_values,
+        opts,
+    );
+    if !opts.replan_defer {
+        withhold_vacuous_passes(&mut report);
     }
     // The trace for every safety VIOLATED the report ships, whichever engine decided it.
     attach_safety_witnesses(&mut report, &btor2, reset_pinned);
@@ -9035,6 +9295,11 @@ pub(crate) fn escalate_bottom_with_slice(
         // merged re-plan, the single-engine path, a direct caller), so the selection holds here,
         // not in whichever caller remembered to park the row.
         if matches!(prop.bottom_reason, Some(BottomReason::NotAttempted)) {
+            continue;
+        }
+        // mununu#1411 — a withheld vacuous pass is not undecided either: a rescue would only
+        // find the same HOLDS again.
+        if is_withheld_vacuous(prop) {
             continue;
         }
         // mununu#1368 — an alarmed row is not undecided: a rescue is one more engine, and its
@@ -9852,6 +10117,16 @@ pub enum BottomReason {
         /// Which property it contradicts, and on which atoms.
         detail: String,
     },
+    /// mununu#1411 — the assertion is an implication whose antecedent no reachable state
+    /// satisfies, so the consequent was never checked. The engines' answer was HOLDS, and it is
+    /// true of the model; it is withheld because it says nothing about the design (the
+    /// maintainer's rule of 2026-12-29: reported `unknown` with this reason, never `holds`).
+    /// The row keeps its [`PropertyVerdict::vacuity`] finding. No re-plan decides it: there is
+    /// nothing left to decide ([`is_withheld_vacuous`]).
+    VacuousAntecedent {
+        /// What was shown unreachable and what the user can change.
+        detail: String,
+    },
     NotAttempted,
 }
 
@@ -10095,6 +10370,7 @@ impl BottomReason {
             | Self::ViolationWithoutFairness { .. }
             | Self::UnestablishedInitialCubes { .. }
             | Self::ReportSelfContradiction { .. }
+            | Self::VacuousAntecedent { .. }
             | Self::RescueNotRun { .. }
             | Self::NotAttempted => BottomDeterminism::Reproducible,
         }
@@ -10121,6 +10397,7 @@ impl BottomReason {
                 "violation-at-unestablished-initial-cubes"
             }
             Self::ReportSelfContradiction { .. } => "report-self-contradiction",
+            Self::VacuousAntecedent { .. } => "vacuous-antecedent",
             Self::RecoverabilityNotDecided { .. } => "recoverability-not-decided",
             Self::RescueNotRun { .. } => "rescue-not-run",
             Self::NotAttempted => "not-attempted",
@@ -12129,6 +12406,7 @@ mod tests {
                     kind: SvaKind::Assert,
                     formula: "nu X.((out_valid == 0) && [] X)".to_string(),
                     recoverability_companion: None,
+                    antecedent_never: None,
                     written: None,
                 }],
                 ..Default::default()
@@ -12347,6 +12625,7 @@ mod tests {
             kind: SvaKind::Assert,
             formula: "nu X. ([] X)".into(),
             recoverability_companion: None,
+            antecedent_never: None,
             written: None,
         };
         let v = abstained(&t, BottomReason::NotAttempted);
@@ -12376,6 +12655,7 @@ mod tests {
             kind: SvaKind::Assert,
             formula: formula.to_string(),
             recoverability_companion: None,
+            antecedent_never: None,
             written: None,
         };
         let prepared = PreparedModel {
@@ -16171,6 +16451,7 @@ mod tests {
             kind: SvaKind::Assert,
             formula: formula.into(),
             recoverability_companion: None,
+            antecedent_never: None,
             written: None,
         };
         let loc = |line: u32| crate::trace::SourceLoc {
@@ -16306,6 +16587,7 @@ mod tests {
                 kind: SvaKind::Assert,
                 formula: "nu X. ((q != 3) && [] X)".into(),
                 recoverability_companion: None,
+                antecedent_never: None,
                 written: None,
             }],
             guarantee_modules: vec![("ann_guarantee_0".into(), Some("child".into()))],
@@ -18140,6 +18422,7 @@ module uart_tx(); endmodule"#;
                 // `cnt_q >= cfg_detect_timer_i` — the comparison that reveals the bound.
                 formula: "nu X. ((cnt_q >= cfg_detect_timer_i) && [] X)".into(),
                 recoverability_companion: None,
+                antecedent_never: None,
                 written: None,
             },
             crate::adapter::slang::translate::TranslatedAssertion {
@@ -18149,6 +18432,7 @@ module uart_tx(); endmodule"#;
                 // The monotonicity property — needs the bound but never names cfg.
                 formula: "nu X. ((cnt_q >= cnt_q__past) && [] X)".into(),
                 recoverability_companion: None,
+                antecedent_never: None,
                 written: None,
             },
         ];
@@ -18860,6 +19144,7 @@ module uart_tx(); endmodule"#;
                 kind: SvaKind::Assert,
                 formula: chain.into(),
                 recoverability_companion: None,
+                antecedent_never: None,
                 written: None,
             }],
             ..Default::default()
@@ -19020,6 +19305,335 @@ module uart_tx(); endmodule"#;
             "{:?}",
             after.notes
         );
+    }
+
+    /// mununu#1411 — the rule, at the one function that applies it: a HOLDS over an
+    /// unreachable antecedent is reported `unknown`; every other pair of (engines' answer,
+    /// vacuity finding) is reported as answered. Exhaustive over the vacuity kinds and the
+    /// outcome shapes.
+    #[test]
+    fn x1411_only_a_holds_over_an_unreachable_antecedent_is_withheld() {
+        let outcomes = [
+            VerifyOutcome::Holds,
+            VerifyOutcome::Violated { false_cells: 1 },
+            VerifyOutcome::Unknown { unknown_cells: 0 },
+            VerifyOutcome::Skipped { reason: "r".into() },
+        ];
+        let kinds = [
+            None,
+            Some(VacuityKind::InvariantTarget),
+            Some(VacuityKind::WitnessRefuted),
+            Some(VacuityKind::AntecedentUnreachable),
+        ];
+        for o in &outcomes {
+            for k in kinds {
+                // Exhaustive: a new kind must be given a row here.
+                let withheld = match k {
+                    Some(VacuityKind::AntecedentUnreachable) => {
+                        matches!(o, VerifyOutcome::Holds)
+                    }
+                    Some(VacuityKind::InvariantTarget | VacuityKind::WitnessRefuted) | None => {
+                        false
+                    }
+                };
+                let got = reported_outcome(o, k);
+                assert_eq!(
+                    got.is_some(),
+                    withheld,
+                    "{o:?} with {k:?}: reported {got:?}"
+                );
+                if let Some(r) = got {
+                    assert!(matches!(r, VerifyOutcome::Unknown { .. }), "{r:?}");
+                }
+            }
+        }
+    }
+
+    /// mununu#1411 — the check on a model, without the SystemVerilog front end. `cnt` starts at
+    /// 0 and never changes. Four rows that the engines answered:
+    /// `vacuous` (`cnt == 2 |-> cnt == 1`, HOLDS: the antecedent is unreachable) is reported
+    /// `unknown` with the reason and keeps its finding; `live` (`cnt == 0 |-> cnt == 0`, HOLDS:
+    /// reachable) stays HOLDS with an `antecedent-reachable` note; `plain` (no antecedent, so no
+    /// question) stays HOLDS and is not mentioned; `broken` (VIOLATED) is not looked at.
+    /// A portfolio member (`replan_defer`) leaves all of it to the planner. A second pass
+    /// changes nothing, and the re-plan does not take the withheld row back.
+    #[test]
+    fn x1411_a_pass_over_an_unreachable_antecedent_is_reported_unknown_with_the_reason() {
+        use crate::adapter::slang::translate::TranslatedAssertion;
+        const STUCK: &str = "1 sort bitvec 2\n3 zero 1\n5 state 1 cnt\n6 init 1 5 3\n\
+                             8 next 1 5 5\n";
+        let assertion = |name: &str, formula: &str, question: Option<&str>| TranslatedAssertion {
+            name: name.into(),
+            label: None,
+            kind: SvaKind::Assert,
+            formula: formula.into(),
+            recoverability_companion: None,
+            antecedent_never: question.map(String::from),
+            written: None,
+        };
+        let translated = vec![
+            assertion(
+                "vacuous",
+                "nu X. (((!(cnt == 2) || cnt == 1)) && [] X)",
+                Some("nu X. (((!(cnt == 2) || false)) && [] X)"),
+            ),
+            assertion(
+                "live",
+                "nu X. (((!(cnt == 0) || cnt == 0)) && [] X)",
+                Some("nu X. (((!(cnt == 0) || false)) && [] X)"),
+            ),
+            assertion("plain", "nu X. ((cnt == 0) && [] X)", None),
+            assertion(
+                "broken",
+                "nu X. (((!(cnt == 0) || cnt == 1)) && [] X)",
+                Some("nu X. (((!(cnt == 0) || false)) && [] X)"),
+            ),
+        ];
+        let fresh = || AutoVerifyReport {
+            properties: translated
+                .iter()
+                .map(|t| PropertyVerdict {
+                    name: t.name.clone(),
+                    label: None,
+                    kind: t.kind,
+                    formula: t.formula.clone(),
+                    outcome: if t.name == "broken" {
+                        VerifyOutcome::Violated { false_cells: 1 }
+                    } else {
+                        VerifyOutcome::Holds
+                    },
+                    seeded_predicates: Vec::new(),
+                    counterexample: None,
+                    bottom_reason: None,
+                    decided_by: Some("exact-symbolic".into()),
+                    vacuity: None,
+                    portfolio: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let opts = VerifyAutoOptions::default();
+        let row = |r: &AutoVerifyReport, name: &str| {
+            r.properties
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("no `{name}`"))
+                .clone()
+        };
+
+        // A member of a portfolio does not check: the planner does, on the merged report.
+        let mut member = fresh();
+        let member_opts = VerifyAutoOptions {
+            replan_defer: true,
+            ..Default::default()
+        };
+        check_assertion_antecedents(&mut member, STUCK, &translated, &[], &member_opts);
+        assert!(matches!(
+            row(&member, "vacuous").outcome,
+            VerifyOutcome::Holds
+        ));
+        assert!(member.notes.is_empty(), "{:?}", member.notes);
+
+        let mut report = fresh();
+        check_assertion_antecedents(&mut report, STUCK, &translated, &[], &opts);
+        let vacuous = row(&report, "vacuous");
+        assert!(
+            matches!(vacuous.outcome, VerifyOutcome::Unknown { .. }),
+            "a pass over an unreachable antecedent is not reported holds: {:?}",
+            vacuous.outcome
+        );
+        assert_eq!(
+            vacuous.bottom_reason.as_ref().map(BottomReason::tag),
+            Some("vacuous-antecedent")
+        );
+        assert_eq!(
+            vacuous.vacuity.as_ref().map(|v| v.kind),
+            Some(VacuityKind::AntecedentUnreachable)
+        );
+        // The reason names what the user can change, in the user's terms.
+        let reason = vacuous.bottom_reason.as_ref().expect("a reason").one_line();
+        for needle in ["antecedent", "`--reset`", "`--pin`", "`assume`"] {
+            assert!(reason.contains(needle), "no {needle} in: {reason}");
+        }
+        assert!(is_withheld_vacuous(&vacuous));
+
+        let live = row(&report, "live");
+        assert!(
+            matches!(live.outcome, VerifyOutcome::Holds),
+            "{:?}",
+            live.outcome
+        );
+        assert_eq!(live.vacuity, None);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.kind == "antecedent-reachable" && n.property.as_deref() == Some("live")),
+            "{:?}",
+            report.notes
+        );
+        let plain = row(&report, "plain");
+        assert!(matches!(plain.outcome, VerifyOutcome::Holds));
+        assert!(
+            !report
+                .notes
+                .iter()
+                .any(|n| n.property.as_deref() == Some("plain")),
+            "{:?}",
+            report.notes
+        );
+        let broken = row(&report, "broken");
+        assert!(matches!(broken.outcome, VerifyOutcome::Violated { .. }));
+        assert_eq!(broken.vacuity, None);
+        assert!(
+            !report
+                .notes
+                .iter()
+                .any(|n| n.property.as_deref() == Some("broken")),
+            "{:?}",
+            report.notes
+        );
+
+        // Idempotent, and settled: a second pass and a re-plan leave the withheld row alone.
+        let before = report.clone();
+        check_assertion_antecedents(&mut report, STUCK, &translated, &[], &opts);
+        replan_merged(&mut report, STUCK, &[], &opts);
+        withhold_vacuous_passes(&mut report);
+        assert!(matches!(
+            row(&report, "vacuous").outcome,
+            VerifyOutcome::Unknown { .. }
+        ));
+        assert_eq!(
+            row(&report, "vacuous").bottom_reason,
+            row(&before, "vacuous").bottom_reason
+        );
+        assert_eq!(
+            report
+                .notes
+                .iter()
+                .filter(|n| n.kind == "antecedent-reachable")
+                .count(),
+            1
+        );
+        // The note for readers of the notes stream says the pass is withheld, not "HOLDS, but".
+        refresh_vacuity_notes(&mut report);
+        let note = report
+            .notes
+            .iter()
+            .find(|n| n.kind == "vacuous-guarantee" && n.property.as_deref() == Some("vacuous"))
+            .expect("a vacuous-guarantee note");
+        assert!(note.summary.contains("withheld"), "{}", note.summary);
+        assert!(!note.summary.contains("HOLDS, but"), "{}", note.summary);
+    }
+
+    /// mununu#1411 — the SystemVerilog path, on the issue's design: `count` never exceeds 4, so
+    /// the antecedent `count == 6` of `p_bad_drain` is unreachable. That row is reported
+    /// `unknown` with the `vacuous-antecedent` reason, on every engine choice; the three rows
+    /// whose antecedent is reachable, or that have none, stay HOLDS. On the parent all four
+    /// were HOLDS and nothing in the report said one of them checked nothing.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1411_an_assertion_whose_antecedent_is_unreachable_is_not_reported_holds() {
+        const DESIGN: &str = "module fifo_ctl (
+    input  logic       clk,
+    input  logic       rst_n,
+    input  logic       push,
+    input  logic       pop,
+    output logic       full,
+    output logic       empty,
+    output logic [2:0] count
+);
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) count <= 3'd0;
+        else begin
+            case ({push && !full, pop && !empty})
+                2'b10: count <= count + 3'd1;
+                2'b01: count <= count - 3'd1;
+                default: ;
+            endcase
+        end
+    end
+    assign full  = (count == 3'd4);
+    assign empty = (count == 3'd0);
+
+    p_bound:     assert property (@(posedge clk) disable iff (!rst_n) count <= 3'd4);
+    p_excl:      assert property (@(posedge clk) disable iff (!rst_n) !(full && empty));
+    p_push:      assert property (@(posedge clk) disable iff (!rst_n) (push && !full) |=> !empty);
+    p_bad_drain: assert property (@(posedge clk) disable iff (!rst_n) (count == 3'd6) |=> !full);
+endmodule
+";
+        let sources = vec![("fifo_vac.sv".to_string(), DESIGN.to_string())];
+        let yopts = YosysOptions {
+            top: Some("fifo_ctl".to_string()),
+            ..Default::default()
+        };
+        // (exact-symbolic, symbolic): the full-state engine, the symbolic cube, the explicit cube.
+        for (exact_symbolic, symbolic_engine) in [(true, false), (false, true), (false, false)] {
+            let at = format!("exact = {exact_symbolic}, symbolic = {symbolic_engine}");
+            let opts = VerifyAutoOptions {
+                exact_symbolic,
+                symbolic_engine,
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            };
+            let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
+            let row = |label: &str| {
+                report
+                    .properties
+                    .iter()
+                    .find(|p| p.label.as_deref() == Some(label))
+                    .unwrap_or_else(|| panic!("no `{label}`"))
+                    .clone()
+            };
+            for label in ["p_bound", "p_excl", "p_push", "p_bad_drain"] {
+                eprintln!(
+                    "  {at}: {label}: {:?} {:?}",
+                    row(label).outcome,
+                    row(label).bottom_reason
+                );
+            }
+            let vacuous = row("p_bad_drain");
+            assert!(
+                !matches!(vacuous.outcome, VerifyOutcome::Holds),
+                "{at}: `count == 6` is unreachable, so this is no pass: {:?}",
+                vacuous.outcome
+            );
+            assert!(
+                !matches!(vacuous.outcome, VerifyOutcome::Violated { .. }),
+                "{at}: {:?}",
+                vacuous.outcome
+            );
+            // Where the row was decided at all, it is withheld with the reason.
+            if vacuous.decided_by.is_some() && vacuous.vacuity.is_some() {
+                assert_eq!(
+                    vacuous.bottom_reason.as_ref().map(BottomReason::tag),
+                    Some("vacuous-antecedent"),
+                    "{at}"
+                );
+            }
+            if exact_symbolic {
+                assert_eq!(
+                    vacuous.bottom_reason.as_ref().map(BottomReason::tag),
+                    Some("vacuous-antecedent"),
+                    "{at}: {:?}",
+                    vacuous.outcome
+                );
+                // The controls: a reachable antecedent, and no antecedent.
+                for label in ["p_bound", "p_excl", "p_push"] {
+                    assert!(
+                        matches!(row(label).outcome, VerifyOutcome::Holds),
+                        "{at}: `{label}`: {:?}",
+                        row(label).outcome
+                    );
+                }
+                assert!(
+                    report.notes.iter().any(|n| n.kind == "antecedent-reachable"
+                        && n.property.as_deref() == Some(row("p_push").name.as_str())),
+                    "{at}: {:?}",
+                    report.notes
+                );
+            }
+        }
     }
 
     trait Pipe: Sized {
@@ -20148,6 +20762,7 @@ module uart_tx(); endmodule"#;
                 kind: SvaKind::Assert,
                 formula: "nu X. ((!(q == 3)) && [] X)".to_string(),
                 recoverability_companion: None,
+                antecedent_never: None,
                 written: None,
             }],
             immediate_assertions: sites.clone(),
@@ -20225,6 +20840,7 @@ module uart_tx(); endmodule"#;
             kind,
             formula: formula.to_string(),
             recoverability_companion: None,
+            antecedent_never: None,
             written: None,
         };
         let report = || TranslationReport {
@@ -20300,6 +20916,7 @@ module uart_tx(); endmodule"#;
             kind,
             formula: formula.to_string(),
             recoverability_companion: None,
+            antecedent_never: None,
             written: None,
         };
         let exempt = vec!["b".to_string()];
@@ -20394,6 +21011,7 @@ module uart_tx(); endmodule"#;
             kind,
             formula: formula.to_string(),
             recoverability_companion: None,
+            antecedent_never: None,
             written: None,
         };
         let mut ex = TranslationReport {
@@ -21312,7 +21930,8 @@ module uart_tx(); endmodule"#;
     /// because another reset was declared: the explicit engine returned HOLDS for `a_three` and
     /// VIOLATED for `a_zero`, and the exact engine's VIOLATED for `a_three` was withheld as an
     /// engine contradiction by its own path search. Every engine now agrees; with both resets
-    /// declared the antecedent is unreachable and both rows hold.
+    /// declared the antecedent is unreachable: neither row is a violation, and since mununu#1411
+    /// neither is reported as a pass.
     #[test]
     #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
     fn e2e_x1346_a_register_behind_an_undeclared_reset_is_read_through_its_mux() {
@@ -27755,6 +28374,7 @@ mod source_map_tests {
             kind: SvaKind::Assert,
             formula: "nu X. (true && [] X)".into(),
             recoverability_companion: None,
+            antecedent_never: None,
             written: None,
         }
     }
@@ -27999,6 +28619,7 @@ mod clock_root_note_tests {
             kind: SvaKind::Assert,
             formula: formula.into(),
             recoverability_companion: None,
+            antecedent_never: None,
             written: None,
         }
     }
