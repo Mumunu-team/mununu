@@ -1093,7 +1093,11 @@ fn search_witness_with(
     let budget = Budget::child(&current(), own_ms, deadline_set_by);
     let left = budget.remaining_ms().map(std::time::Duration::from_millis);
     if budget.expired() || left.is_some_and(|l| l.is_zero()) {
-        notes.push("the time budget was spent by the verdict; no witness search ran".into());
+        // mununu#1243 — with the setting that budget follows, or that none does.
+        notes.push(format!(
+            "the time budget was spent by the verdict; no witness search ran; {}",
+            budget.set_by().remedy()
+        ));
         return none(notes.join("; "), None, Vec::new());
     }
     let _guard = enter(&budget);
@@ -1244,6 +1248,30 @@ mod tests {
     const DESIGN: &str = "1 sort bitvec 1\n2 state 1 s\n3 zero 1\n4 init 1 2 3\n5 one 1\n6 next 1 2 5\n7 input 1 i\n8 sort bitvec 4\n9 state 8 cnt\n10 zero 8\n11 init 8 9 10\n12 one 8\n13 add 8 9 12\n14 next 8 9 13\n15 and 1 2 7\n16 bad 15\n";
     /// The same design with the `bad` operand named, so the last frame is checked.
     const DESIGN_NAMED_BAD: &str = "1 sort bitvec 1\n2 state 1 s\n3 zero 1\n4 init 1 2 3\n5 one 1\n6 next 1 2 5\n7 input 1 i\n8 sort bitvec 4\n9 state 8 cnt\n10 zero 8\n11 init 8 9 10\n12 one 8\n13 add 8 9 12\n14 next 8 9 13\n15 and 1 2 7 fire\n16 bad 15\n";
+
+    /// mununu#1243 — a search whose time the verdict already spent does not run, and says so
+    /// with the setting of the budget that was spent: every setter, mununu's own included.
+    #[test]
+    fn x1243_a_search_with_no_time_left_names_the_setting_of_the_spent_budget() {
+        let file = crate::adapter::btor2::parser::parse(DESIGN).expect("parse");
+        for set_by in SetBy::ALL {
+            let w = search_witness_with(
+                &file,
+                8,
+                Some(std::time::Instant::now()),
+                set_by,
+                &[],
+                true,
+                true,
+            );
+            assert_eq!(w.trace, None, "{set_by:?}");
+            let why = w.unavailable_reason.unwrap_or_default();
+            assert!(
+                why.contains("no witness search ran") && why.ends_with(&set_by.remedy()),
+                "{set_by:?}: {why}"
+            );
+        }
+    }
 
     #[test]
     fn the_witness_block_parses_after_the_tool_log() {

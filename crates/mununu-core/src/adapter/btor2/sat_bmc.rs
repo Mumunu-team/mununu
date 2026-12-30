@@ -566,7 +566,7 @@ pub fn sat_bmc_model(model: &AigModel, opts: &SatBmcOptions) -> Result<SatBmcOut
         {
             "cancelled".to_string()
         } else if opts.deadline.is_some_and(|d| Instant::now() >= d) {
-            "deadline reached".to_string()
+            super::aig::DEADLINE_REACHED.to_string()
         } else {
             why_budget.to_string()
         },

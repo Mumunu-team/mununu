@@ -387,10 +387,12 @@ fn settle_subprocess(
         note_refusal(
             abstained,
             member,
+            // mununu#1243 — closes with what that budget follows on this run.
             format!(
                 "returned no verdict within its {} ms subprocess budget (a timeout, or the tool \
-                 ended undecided)",
-                timeout.as_millis()
+                 ended undecided); {}",
+                timeout.as_millis(),
+                MemberLimit::Deadline.origin(&stop.limits).remedy()
             ),
         );
     }
@@ -462,6 +464,39 @@ pub(crate) enum MemberStop {
     /// abstention, and the progress is its cause): [`settle_native`] tells the two apart by the
     /// flag's [`StopCause`].
     Cancelled(String),
+    /// mununu#1243 — stopped at a time limit of its own (not the shared flag), with the progress
+    /// it had made and which limit it was: [`settle_native`] closes the report with what that
+    /// limit follows on this run.
+    OutOfTime(String, MemberLimit),
+    /// mununu#1243 — stopped at the deterministic allowance per solver check, whose own setting
+    /// the text names. The allowance also grows with the member's time limit, so where a
+    /// setting moves that limit the report names it too.
+    OutOfUnits(String, MemberLimit),
+}
+
+/// mununu#1243 — the time limits a member stops on by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberLimit {
+    /// The deadline the driver gave the member, which is the portfolio's wall
+    /// ([`LimitOrigins::wall`]): SAT BMC, IC3, the build of their model, the deep
+    /// counterexample search, a subprocess member's budget.
+    Deadline,
+    /// Native BMC / k-induction's allowance per solver check ([`LimitOrigins::native_query`]).
+    NativeQuery,
+    /// A constant of the member's own, which no setting moves. Its one producer is the deep
+    /// counterexample search, which a `boolector` build does not have.
+    #[cfg_attr(feature = "boolector", allow(dead_code))]
+    Fixed,
+}
+
+impl MemberLimit {
+    fn origin(self, limits: &LimitOrigins) -> LimitOrigin {
+        match self {
+            MemberLimit::Deadline => limits.wall,
+            MemberLimit::NativeQuery => limits.native_query,
+            MemberLimit::Fixed => LimitOrigin::Fixed,
+        }
+    }
 }
 
 /// mununu#1197 — where a limit that stopped a member comes from, which is what the member's
@@ -547,6 +582,8 @@ pub(crate) struct LimitOrigins {
     pub(crate) interp_query: LimitOrigin,
     /// The interpolation member's overall deadline.
     pub(crate) interp_overall: LimitOrigin,
+    /// mununu#1243 — native BMC / k-induction's allowance per solver check.
+    pub(crate) native_query: LimitOrigin,
 }
 
 impl LimitOrigins {
@@ -557,6 +594,7 @@ impl LimitOrigins {
         budget: LimitOrigin::Fixed,
         interp_query: LimitOrigin::Fixed,
         interp_overall: LimitOrigin::Fixed,
+        native_query: LimitOrigin::Fixed,
     };
 
     /// The full portfolio's ([`decide_reach_portfolio_with_members`]), from what
@@ -576,6 +614,7 @@ impl LimitOrigins {
                 budget,
                 interp_query: budget,
                 interp_overall: budget,
+                native_query: budget,
             };
         }
         // No run budget: the wall is the caller's, and the owned members keep their default
@@ -600,6 +639,9 @@ impl LimitOrigins {
             budget,
             interp_query: member,
             interp_overall: member,
+            // Native's allowance is raised with the wall exactly as interpolation's bounds are
+            // ([`portfolio_member_timeouts`]).
+            native_query: member,
         }
     }
 
@@ -623,6 +665,8 @@ impl LimitOrigins {
             budget: LimitOrigin::following(budget_set_by),
             interp_query: LimitOrigin::Fixed,
             interp_overall: wall,
+            // The owned-only driver gives native its wall as the allowance per check.
+            native_query: wall,
         }
     }
 }
@@ -776,11 +820,18 @@ impl StopSignal {
     }
 }
 
-impl From<native_bmc::BmcError> for MemberStop {
-    fn from(e: native_bmc::BmcError) -> Self {
+impl MemberStop {
+    /// A native search's error as a member's stop. `time_limit` is the limit a
+    /// [`BudgetExpired`](native_bmc::BmcError::BudgetExpired) ran into on this member (mununu#1243);
+    /// the deterministic resource limit is not a time limit and names its own setting.
+    fn of_native(e: native_bmc::BmcError, time_limit: MemberLimit) -> Self {
         match e {
-            native_bmc::BmcError::BudgetExpired { .. }
-            | native_bmc::BmcError::ResourceLimit { .. } => MemberStop::Abstained(e.to_string()),
+            native_bmc::BmcError::BudgetExpired { .. } => {
+                MemberStop::OutOfTime(e.to_string(), time_limit)
+            }
+            native_bmc::BmcError::ResourceLimit { .. } => {
+                MemberStop::OutOfUnits(e.to_string(), time_limit)
+            }
             native_bmc::BmcError::Encode(_) | native_bmc::BmcError::NoBadProperty => {
                 MemberStop::Refused(e.to_string())
             }
@@ -817,6 +868,29 @@ fn settle_native<T>(
             None
         }
         Err(MemberStop::Abstained(cause)) => {
+            note_refusal(abstained, member, cause);
+            None
+        }
+        // mununu#1243 — the member's own time limit: the report closes with the setting that
+        // limit follows on this run, or says that none does.
+        Err(MemberStop::OutOfTime(progress, limit)) => {
+            let origin = limit.origin(&stop.limits);
+            note_refusal(
+                abstained,
+                member,
+                format!("{progress}; {}", origin.remedy()),
+            );
+            None
+        }
+        Err(MemberStop::OutOfUnits(cause, limit)) => {
+            let cause = match limit.origin(&stop.limits) {
+                // No setting moves the time limit: the variable the text names is the remedy.
+                LimitOrigin::Fixed => cause,
+                origin => format!(
+                    "{cause}; the allowance also grows with the member's time limit, and {}",
+                    origin.remedy()
+                ),
+            };
             note_refusal(abstained, member, cause);
             None
         }
@@ -886,7 +960,7 @@ fn run_native(
                 )))
             }
             Ok(SafetyVerdict::Unknown { k }) => Err(MemberStop::Undecided(native_unknown(k, wall))),
-            Err(e) => Err(MemberStop::from(e)),
+            Err(e) => Err(MemberStop::of_native(e, MemberLimit::NativeQuery)),
         },
     )
 }
@@ -975,6 +1049,8 @@ fn run_sat_bmc(
             let why = format!("SAT BMC stopped before its first depth ({reason})");
             Err(if cancelled() {
                 MemberStop::Cancelled(why)
+            } else if reason.starts_with(crate::adapter::btor2::aig::BUILD_DEADLINE) {
+                MemberStop::OutOfTime(why, MemberLimit::Deadline)
             } else {
                 MemberStop::Abstained(why)
             })
@@ -982,9 +1058,14 @@ fn run_sat_bmc(
         Ok(SatBmcOutcome::Stopped { depth, .. }) if cancelled() => Err(MemberStop::Cancelled(
             format!("SAT BMC stopped; every depth below {depth} refuted"),
         )),
-        Ok(SatBmcOutcome::Stopped { depth, reason }) => Err(MemberStop::Abstained(format!(
-            "SAT BMC stopped ({reason}); every depth below {depth} refuted"
-        ))),
+        Ok(SatBmcOutcome::Stopped { depth, reason }) => {
+            let why = format!("SAT BMC stopped ({reason}); every depth below {depth} refuted");
+            Err(if reason == crate::adapter::btor2::aig::DEADLINE_REACHED {
+                MemberStop::OutOfTime(why, MemberLimit::Deadline)
+            } else {
+                MemberStop::Abstained(why)
+            })
+        }
         Ok(SatBmcOutcome::NoCounterexample { depth }) => Err(MemberStop::Undecided(format!(
             "SAT BMC found no counterexample through depth {depth} (its bound)"
         ))),
@@ -1049,6 +1130,8 @@ fn run_ic3(
                 let why = format!("IC3 stopped at frame 0 ({reason})");
                 Err(if cancelled() {
                     MemberStop::Cancelled(why)
+                } else if reason.starts_with(crate::adapter::btor2::aig::BUILD_DEADLINE) {
+                    MemberStop::OutOfTime(why, MemberLimit::Deadline)
                 } else {
                     MemberStop::Abstained(why)
                 })
@@ -1056,9 +1139,14 @@ fn run_ic3(
             Ok(Ic3Outcome::Stopped { frames, .. }) if cancelled() => Err(MemberStop::Cancelled(
                 format!("IC3 stopped at frame {frames}"),
             )),
-            Ok(Ic3Outcome::Stopped { frames, reason }) => Err(MemberStop::Abstained(format!(
-                "IC3 stopped at frame {frames} ({reason})"
-            ))),
+            Ok(Ic3Outcome::Stopped { frames, reason }) => {
+                let why = format!("IC3 stopped at frame {frames} ({reason})");
+                Err(if reason == crate::adapter::btor2::aig::DEADLINE_REACHED {
+                    MemberStop::OutOfTime(why, MemberLimit::Deadline)
+                } else {
+                    MemberStop::Abstained(why)
+                })
+            }
             Err(why) => Err(MemberStop::Refused(format!("ic3: {why}"))),
         }
     })
@@ -2384,7 +2472,16 @@ fn run_owned_cex(
         deadline,
         cancel,
     )
-    .map_err(MemberStop::from)
+    // mununu#1243 — the search stops at the driver's deadline or at its own allowance per check,
+    // a constant; which one is read off the clock, as the search itself reads it.
+    .map_err(|e| {
+        let limit = if std::time::Instant::now() >= deadline {
+            MemberLimit::Deadline
+        } else {
+            MemberLimit::Fixed
+        };
+        MemberStop::of_native(e, limit)
+    })
 }
 
 /// The **owned-standalone** driver: decide `bad`-reachability with ONLY the
@@ -3167,7 +3264,7 @@ mod tests {
             &undecided,
             &StopSignal::default(),
             "native",
-            Err(MemberStop::from(stop)),
+            Err(MemberStop::of_native(stop, MemberLimit::NativeQuery)),
         );
         assert_eq!(v, None);
         assert!(
@@ -3188,7 +3285,10 @@ mod tests {
             &undecided,
             &StopSignal::default(),
             "native",
-            Err(MemberStop::from(native_bmc::BmcError::NoBadProperty)),
+            Err(MemberStop::of_native(
+                native_bmc::BmcError::NoBadProperty,
+                MemberLimit::NativeQuery,
+            )),
         );
         assert_eq!(v, None);
         assert_eq!(
@@ -3197,10 +3297,17 @@ mod tests {
             "an encode-class error is a refusal"
         );
         assert_eq!(abstained.lock().unwrap().len(), 1);
-        // The wall budget is an abstention too, named as the wall.
+        // The wall budget is an abstention too, named as the wall, with the limit it ran into
+        // (mununu#1243: `settle_native` closes it with what that limit follows).
         assert_eq!(
-            MemberStop::from(native_bmc::BmcError::BudgetExpired { k: 1 }),
-            MemberStop::Abstained("native BMC: the wall-clock budget expired at depth 1".into())
+            MemberStop::of_native(
+                native_bmc::BmcError::BudgetExpired { k: 1 },
+                MemberLimit::NativeQuery
+            ),
+            MemberStop::OutOfTime(
+                "native BMC: the wall-clock budget expired at depth 1".into(),
+                MemberLimit::NativeQuery
+            )
         );
         let out = collect(Members {
             abstained: vec![("interp", "x".into()), ("native", "y".into())],
@@ -3819,6 +3926,8 @@ mod tests {
                 budget: want_budget,
                 interp_query: want_interp,
                 interp_overall: want_interp,
+                // mununu#1243 — native's allowance per check is raised as interpolation's is.
+                native_query: want_interp,
             };
             assert_eq!(got, want, "{left:?} {budget_by:?} {wall:?} {wall_by:?}");
         }
@@ -3852,6 +3961,8 @@ mod tests {
                 budget: want_budget,
                 interp_query: Fixed,
                 interp_overall: want_wall,
+                // mununu#1243 — this driver gives native its wall as the allowance per check.
+                native_query: want_wall,
             };
             assert_eq!(
                 got, want,
@@ -3872,6 +3983,7 @@ mod tests {
             budget: LimitOrigin::Follows(SetBy::RunBudgetEnv),
             interp_query: LimitOrigin::DefaultUntilAbove(SetBy::TimeoutFlag),
             interp_overall: LimitOrigin::Follows(SetBy::PropertyBudgetEnv),
+            native_query: LimitOrigin::Fixed,
         };
         type List = Vec<(&'static str, String)>;
         let run = |cause: Option<StopCause>, limit: InterpLimit| -> (List, List, List) {
@@ -4383,6 +4495,151 @@ mod tests {
                 failed[0].1
             );
         }
+    }
+
+    /// mununu#1243 — `budget-remedy-knob`: a member stopped at a time limit of its own closes
+    /// its report with what that limit follows on this run — the setting in the name of the
+    /// surface that set it, or that no setting moves it. Every [`MemberLimit`] under every
+    /// setter; the first match is exhaustive, so a new limit does not compile without a row.
+    #[test]
+    fn x1243_a_member_stopped_at_its_own_time_limit_closes_with_what_the_limit_follows() {
+        fn all(any: MemberLimit) -> [MemberLimit; 3] {
+            match any {
+                MemberLimit::Deadline | MemberLimit::NativeQuery | MemberLimit::Fixed => [
+                    MemberLimit::Deadline,
+                    MemberLimit::NativeQuery,
+                    MemberLimit::Fixed,
+                ],
+            }
+        }
+        let lists = || {
+            (
+                std::sync::Mutex::new(Vec::new()),
+                std::sync::Mutex::new(Vec::new()),
+                std::sync::Mutex::new(Vec::new()),
+            )
+        };
+        for by in SetBy::ALL {
+            // The wall follows the setter; native's allowance is the default a raised wall
+            // would replace: two different clauses, so a mix-up of the two fails.
+            let limits = LimitOrigins {
+                wall: LimitOrigin::following(by),
+                native_query: LimitOrigin::default_until_above(by),
+                ..LimitOrigins::FIXED
+            };
+            for limit in all(MemberLimit::Fixed) {
+                let want = match limit {
+                    MemberLimit::Deadline => limits.wall,
+                    MemberLimit::NativeQuery => limits.native_query,
+                    MemberLimit::Fixed => LimitOrigin::Fixed,
+                };
+                let stop = StopSignal::new(limits);
+                let (refused, abstained, undecided) = lists();
+                let v: Option<bool> = settle_native(
+                    &refused,
+                    &abstained,
+                    &undecided,
+                    &stop,
+                    "ic3",
+                    Err(MemberStop::OutOfTime("stopped at frame 2".into(), limit)),
+                );
+                assert_eq!(v, None);
+                assert_eq!(
+                    *abstained.lock().unwrap(),
+                    vec![("ic3", format!("stopped at frame 2; {}", want.remedy()))],
+                    "{by:?} {limit:?}"
+                );
+                assert!(refused.lock().unwrap().is_empty() && undecided.lock().unwrap().is_empty());
+                // The deterministic allowance names its own variable; the time limit's setting
+                // is added only where there is one.
+                let (refused, abstained, undecided) = lists();
+                let _: Option<bool> = settle_native(
+                    &refused,
+                    &abstained,
+                    &undecided,
+                    &stop,
+                    "native",
+                    Err(MemberStop::OutOfUnits("ran out; VAR sets it".into(), limit)),
+                );
+                let got = abstained.lock().unwrap()[0].1.clone();
+                if want == LimitOrigin::Fixed {
+                    assert_eq!(got, "ran out; VAR sets it", "{by:?} {limit:?}");
+                } else {
+                    assert!(
+                        got.starts_with("ran out; VAR sets it; ") && got.ends_with(&want.remedy()),
+                        "{by:?} {limit:?}: {got}"
+                    );
+                }
+            }
+            // A subprocess member that returned no verdict: its budget is the wall.
+            let stop = StopSignal::new(limits);
+            let (refused, abstained, _) = lists();
+            let v = settle_subprocess(
+                &refused,
+                &abstained,
+                &stop,
+                "btormc",
+                std::time::Duration::from_millis(60_000),
+                Ok(Some(McVerdict::Unknown)),
+            );
+            assert_eq!(v, Some(McVerdict::Unknown));
+            let got = abstained.lock().unwrap()[0].1.clone();
+            assert!(
+                got.contains("60000 ms subprocess budget") && got.ends_with(&limits.wall.remedy()),
+                "{by:?}: {got}"
+            );
+        }
+        // The producers: what each owned member returns at the deadline its driver set.
+        use crate::adapter::btor2::aig::{BUILD_DEADLINE, BuildStop};
+        const COUNTER: &str = "1 sort bitvec 3\n2 zero 1\n3 state 1 c\n4 init 1 3 2\n5 one 1\n\
+                               6 add 1 3 5\n7 next 1 3 6\n8 sort bitvec 1\n9 constd 1 5\n\
+                               10 eq 8 3 9\n11 bad 10\n";
+        let file = parser::parse(COUNTER).expect("parse");
+        let later = || std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let go = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        assert!(
+            BuildStop::Deadline { nodes: 3 }
+                .to_string()
+                .starts_with(BUILD_DEADLINE)
+        );
+        let stopped = SharedAig::new();
+        stopped
+            .set(Err(BuildStop::Deadline { nodes: 3 }))
+            .expect("fresh cell");
+        for r in [
+            run_sat_bmc(&file, later(), go(), None, &stopped),
+            run_ic3(&file, later(), go(), &Carried::default(), false, &stopped),
+        ] {
+            assert!(
+                matches!(&r, Err(MemberStop::OutOfTime(why, MemberLimit::Deadline)) if why.contains("3 nodes so far")),
+                "a build stopped at the deadline: {r:?}"
+            );
+        }
+        // A model that is built, and a deadline already past when the search starts.
+        let built = SharedAig::new();
+        assert_eq!(
+            run_sat_bmc(&file, later(), go(), None, &built),
+            Ok(Some(true))
+        );
+        let past = std::time::Instant::now();
+        for r in [
+            run_sat_bmc(&file, past, go(), None, &built),
+            run_ic3(&file, past, go(), &Carried::default(), false, &built),
+        ] {
+            assert!(
+                matches!(&r, Err(MemberStop::OutOfTime(why, MemberLimit::Deadline)) if why.contains("deadline reached")),
+                "a search stopped at the deadline: {r:?}"
+            );
+        }
+        // The other stops of a build keep their own remedy and get no clause.
+        let capped = SharedAig::new();
+        capped
+            .set(Err(BuildStop::NodeCap { nodes: 40, cap: 40 }))
+            .expect("fresh cell");
+        assert!(matches!(
+            run_sat_bmc(&file, later(), go(), None, &capped),
+            Err(MemberStop::Abstained(_))
+        ));
     }
 
     /// mununu#1142 — the two owned bit-level members share one model: the first to arrive
@@ -4999,7 +5256,10 @@ mod tests {
             false,
             &SharedAig::new(),
         ) {
-            Err(MemberStop::Abstained(cause)) => assert!(cause.contains("deadline"), "{cause}"),
+            // mununu#1243 — and says which limit it was, for the report's closing clause.
+            Err(MemberStop::OutOfTime(cause, MemberLimit::Deadline)) => {
+                assert!(cause.contains("deadline"), "{cause}")
+            }
             other => panic!("a run past its deadline abstains with the cause: {other:?}"),
         }
         assert!(

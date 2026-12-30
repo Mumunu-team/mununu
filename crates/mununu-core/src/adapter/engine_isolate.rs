@@ -114,7 +114,11 @@ impl Unavailable {
 pub(crate) enum IsolatedStop {
     /// The time the property had left ran out. `given_ms` is what the child was given when it
     /// started; `0` means the budget was already spent and no child was started.
-    BudgetSpent { given_ms: u64 },
+    /// `set_by` is who set the deadline that bound (mununu#1243), so the note names one setting.
+    BudgetSpent {
+        given_ms: u64,
+        set_by: crate::adapter::run_budget::SetBy,
+    },
     /// The run that asked for the verdict was cancelled (the request that started it is gone).
     RunCancelled,
 }
@@ -166,7 +170,10 @@ pub(crate) fn exact_symbolic_with_exe(
     }
     let left_ms = budget.remaining_ms();
     if left_ms == Some(0) {
-        return Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms: 0 });
+        return Isolated::Stopped(IsolatedStop::BudgetSpent {
+            given_ms: 0,
+            set_by: budget.set_by(),
+        });
     }
 
     // The BTOR2 goes through a file rather than argv or stdin: it can be megabytes, and a file is
@@ -210,7 +217,12 @@ pub(crate) fn exact_symbolic_with_exe(
     let _ = std::fs::remove_file(&model);
     let (status, stdout, stderr) = match waited {
         Ok(Ok(done)) => done,
-        Ok(Err(given_ms)) => return Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms }),
+        Ok(Err(given_ms)) => {
+            return Isolated::Stopped(IsolatedStop::BudgetSpent {
+                given_ms,
+                set_by: budget.set_by(),
+            });
+        }
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
             return Isolated::Stopped(IsolatedStop::RunCancelled);
         }
@@ -473,7 +485,7 @@ mod tests {
             t0.elapsed()
         );
         match got {
-            Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms }) => assert!(
+            Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms, .. }) => assert!(
                 (1..=300).contains(&given_ms),
                 "the child was given what the budget had left: {given_ms} ms"
             ),
@@ -517,7 +529,10 @@ mod tests {
             let _g = enter(&budget);
             assert_eq!(
                 exact_symbolic_with_exe(&nothing, MODEL, "true"),
-                Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms: 0 })
+                Isolated::Stopped(IsolatedStop::BudgetSpent {
+                    given_ms: 0,
+                    set_by: crate::adapter::run_budget::SetBy::Mununu,
+                })
             );
         }
         {

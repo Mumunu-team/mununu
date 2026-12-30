@@ -342,8 +342,7 @@ impl std::fmt::Display for BmcError {
             BmcError::ResourceLimit { k, units } => write!(
                 f,
                 "native BMC: the deterministic query budget ({units} z3 resource units, about \
-                 {} ms nominal) ran out at depth {k}; {QUERY_RLIMIT_ENV} sets it on any verb, \
-                 and --timeout-ms scales the nominal allowance on the `btor2` verbs that take it",
+                 {} ms nominal) ran out at depth {k}; {QUERY_RLIMIT_ENV} sets it",
                 units / UNITS_PER_NOMINAL_MS.max(1)
             ),
         }
@@ -1417,7 +1416,7 @@ mod tests {
         let (a, b) = (a.unwrap_err().to_string(), b.unwrap_err().to_string());
         assert_eq!(a, b, "the same stop twice");
         assert!(
-            a.contains("deterministic") && a.contains("30000") && a.contains("--timeout-ms"),
+            a.contains("deterministic") && a.contains("30000") && a.contains(QUERY_RLIMIT_ENV),
             "the message names the budget and the lever: {a}"
         );
     }
@@ -2342,9 +2341,9 @@ mod tests {
         }
         .to_string();
         assert!(
-            msg.contains("MUNUNU_NATIVE_QUERY_RLIMIT sets it on any verb")
-                && msg.contains("on the `btor2` verbs that take it")
-                && !msg.contains("a larger --timeout-ms scales it"),
+            // mununu#1243 — the variable works on every verb; the flag is named by the driver
+            // that knows whether the run has one (`MemberStop::OutOfUnits`).
+            msg.ends_with("MUNUNU_NATIVE_QUERY_RLIMIT sets it") && !msg.contains("--timeout-ms"),
             "{msg}"
         );
     }

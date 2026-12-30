@@ -4580,7 +4580,18 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
                         Err(
                             e @ (native_bmc::BmcError::BudgetExpired { .. }
                             | native_bmc::BmcError::ResourceLimit { .. }),
-                        ) => ("unknown", None, "native-bmc", Some(format!("stopped: {e}"))),
+                        ) => {
+                            // mununu#1243 — the flag set both the deadline and the allowance
+                            // per check, so either stop closes with it.
+                            let remedy =
+                                mununu_core::adapter::run_budget::SetBy::TimeoutFlag.remedy();
+                            (
+                                "unknown",
+                                None,
+                                "native-bmc",
+                                Some(format!("stopped: {e}; {remedy}")),
+                            )
+                        }
                         Err(e) => return Err(format!("bmc-only: {e}")),
                     }
                 }
@@ -4623,12 +4634,24 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
                     }
                     SatBmcOutcome::NoCounterexample { .. } => ("unknown", None, "sat-bmc", None),
                     // Silence is a defect: a search that stopped short says at which depth and why.
-                    SatBmcOutcome::Stopped { depth, reason } => (
-                        "unknown",
-                        None,
-                        "sat-bmc",
-                        Some(format!("stopped at depth {depth}: {reason}")),
-                    ),
+                    SatBmcOutcome::Stopped { depth, reason } => {
+                        // mununu#1243 — a deadline here is `--timeout-ms`'s: with no flag there
+                        // is none.
+                        use mununu_core::adapter::btor2::aig::{BUILD_DEADLINE, DEADLINE_REACHED};
+                        let at_deadline =
+                            reason == DEADLINE_REACHED || reason.starts_with(BUILD_DEADLINE);
+                        let remedy = at_deadline
+                            .then(|| mununu_core::adapter::run_budget::SetBy::TimeoutFlag.remedy());
+                        (
+                            "unknown",
+                            None,
+                            "sat-bmc",
+                            Some(match remedy {
+                                Some(r) => format!("stopped at depth {depth}: {reason}; {r}"),
+                                None => format!("stopped at depth {depth}: {reason}"),
+                            }),
+                        )
+                    }
                 }
             }
         };

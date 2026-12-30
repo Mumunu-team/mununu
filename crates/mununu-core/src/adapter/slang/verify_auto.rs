@@ -7439,6 +7439,48 @@ mod isolated_row_tests {
     use super::*;
     use crate::adapter::engine_isolate::{Isolated, IsolatedStop};
 
+    /// mununu#1243 — the note of a child the parent ended: a spent budget names the one setting
+    /// that set the deadline that bound, under every setter; a cancelled run names none and
+    /// does not say that time ran out.
+    #[test]
+    fn x1243_an_ended_child_names_the_one_setting_or_says_the_run_was_cancelled() {
+        use crate::adapter::run_budget::SetBy;
+        for set_by in SetBy::ALL {
+            for given_ms in [0, 250] {
+                let note = isolated_engine_stopped_note(
+                    "p",
+                    IsolatedStop::BudgetSpent { given_ms, set_by },
+                );
+                assert!(
+                    note.detail.contains(&set_by.remedy()),
+                    "{set_by:?}: {}",
+                    note.detail
+                );
+                for other in SetBy::ALL {
+                    if let Some(setting) = other.setting() {
+                        assert_eq!(
+                            note.detail.contains(setting),
+                            other == set_by,
+                            "under {set_by:?}, naming {setting}: {}",
+                            note.detail
+                        );
+                    }
+                }
+            }
+        }
+        let note = isolated_engine_stopped_note("p", IsolatedStop::RunCancelled);
+        assert!(
+            note.detail.contains("no time limit was reached") && !note.detail.contains("ran out"),
+            "{}",
+            note.detail
+        );
+        for by in SetBy::ALL {
+            if let Some(setting) = by.setting() {
+                assert!(!note.detail.contains(setting), "{}", note.detail);
+            }
+        }
+    }
+
     /// mununu#1196 — the seam between the isolation layer and the report: every way the child
     /// can end, and what the row says. A stop and a death are both `unknown`, and are told
     /// apart by the reason on the row and by the note's kind.
@@ -7462,11 +7504,17 @@ mod isolated_row_tests {
                 Some(("unknown", Some("engine-crashed"), Some("engine-isolation"))),
             ),
             (
-                Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms: 250 }),
+                Isolated::Stopped(IsolatedStop::BudgetSpent {
+                    given_ms: 250,
+                    set_by: crate::adapter::run_budget::SetBy::PropertyBudgetEnv,
+                }),
                 Some(stopped),
             ),
             (
-                Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms: 0 }),
+                Isolated::Stopped(IsolatedStop::BudgetSpent {
+                    given_ms: 0,
+                    set_by: crate::adapter::run_budget::SetBy::PropertyBudgetEnv,
+                }),
                 Some(stopped),
             ),
             (Isolated::Stopped(IsolatedStop::RunCancelled), Some(stopped)),
