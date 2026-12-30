@@ -70,17 +70,41 @@ pub struct ReplayDesign<'a> {
     pub both_edges: bool,
 }
 
-/// A cell the testbench cannot compare: one the verifier added ([`crate::trace::is_monitor_cell`]),
-/// or a yosys-internal name Verilator does not expose.
-fn synthetic(name: &str) -> bool {
-    crate::trace::is_monitor_cell(name) || name.contains('$')
+/// A cell the verifier added to the model ([`crate::trace::is_monitor_cell`]): a `$past`
+/// shadow, an input sampled into the state, a monitor latch. The design has no such signal, so
+/// the bench neither compares nor lists it as an input port.
+fn added_cell(name: &str) -> bool {
+    crate::trace::is_monitor_cell(name)
 }
 
+/// A name the bench leaves alone without calling it unreadable: a cell the verifier added, or
+/// a name with a `$` that is not a scope index ([`member_path`]) — what the synthesis names its
+/// own cells (`$auto$…`, `u.sv2v_cast_2$result`).
+fn synthetic(name: &str) -> bool {
+    added_cell(name) || (name.contains('$') && member_path(name).is_none())
+}
+
+/// Why a cell [`synthetic`] names is not compared (the `skipped` entry after the name). A cell
+/// the verifier added is not a signal of the design; any other name with a `$` may be one
+/// (mununu#1207 said "not an RTL signal" of both, which was false for a register).
+fn synthetic_reason(name: &str) -> &'static str {
+    if added_cell(name) {
+        "not an RTL signal"
+    } else {
+        UNREADABLE_REGISTER
+    }
+}
+
+/// How the bench reads a design signal that is not a port: Verilator's member for it under
+/// `--public-flat-rw`.
 fn accessor(top: &str, name: &str, ports: &std::collections::BTreeSet<String>) -> String {
     if ports.contains(name) {
         format!("dut->{name}")
     } else {
-        format!("dut->rootp->{top}__DOT__{}", name.replace('.', "__DOT__"))
+        // `member_path` is `Some` for every name that reaches here (`readable_register`); the
+        // fallback keeps the function total.
+        let path = member_path(name).unwrap_or_else(|| name.replace('.', "__DOT__"));
+        format!("dut->rootp->{top}__DOT__{path}")
     }
 }
 
@@ -95,19 +119,109 @@ fn plain_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// A register's flat name the bench can read back and print: [`plain_name`]s joined by `.`
-/// (`u_sub.cnt`), with element indices at the end (`mem[3]`, as Verilator indexes an unpacked
-/// array). It is written twice — inside a C string literal and as an expression — so nothing
-/// outside this grammar reaches either.
-fn readable_register(name: &str) -> bool {
-    let mut path = name;
-    while let Some((head, index)) = path.strip_suffix(']').and_then(|s| s.rsplit_once('[')) {
-        if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        path = head;
+/// One scope of a hierarchical name: a [`plain_name`] and the constant indices after it, each
+/// written `$N` (the lift's spelling, [`crate::adapter::btor2::parser::flat_name`]) or `[N]`.
+fn indexed_segment(segment: &str) -> Option<(&str, Vec<&str>)> {
+    let at = segment.find(['$', '[']).unwrap_or(segment.len());
+    let (name, mut rest) = segment.split_at(at);
+    if !plain_name(name) {
+        return None;
     }
-    path.split('.').all(plain_name)
+    let mut indices = Vec::new();
+    while !rest.is_empty() {
+        let (digits, after) = if let Some(r) = rest.strip_prefix('$') {
+            let n = r.bytes().take_while(u8::is_ascii_digit).count();
+            (&r[..n], &r[n..])
+        } else {
+            let r = rest.strip_prefix('[')?;
+            let n = r.bytes().take_while(u8::is_ascii_digit).count();
+            (&r[..n], r[n..].strip_prefix(']')?)
+        };
+        if digits.is_empty() {
+            return None;
+        }
+        indices.push(digits);
+        rest = after;
+    }
+    Some((name, indices))
+}
+
+/// The member of the Verilated model a register's flat name reads, below `<top>__DOT__`, or
+/// `None` for a name the bench cannot read. The kinds of name a trace carries for a cell:
+///
+/// | name | member |
+/// |---|---|
+/// | `state_q` | `state_q` |
+/// | `u_sub.cnt` (under an instance, or a named generate block) | `u_sub__DOT__cnt` |
+/// | `mem[3]`, `u.mem[3][10]` (an element of an unpacked array) | `mem[3]`, C++ indexing |
+/// | `g$0.r`, `g[0].r`, `g$0.h$1.r` (under a generate loop, mununu#1207) | `g__BRA__0__KET____DOT__r` |
+/// | `u$1.cnt` (under an instance of an instance array) | `u__BRA__1__KET____DOT__cnt` |
+/// | `arr$0` (a `$N` on the signal itself) | none: which array it indexes is not known here |
+/// | anything else (an escaped identifier, a range, a `$` elsewhere) | none |
+///
+/// The name is written twice — inside a C string literal and as an expression — so nothing
+/// outside this grammar reaches either. Verilator's spelling of a scope index was measured on
+/// 5.055 (`gen__DOT__g__BRA__0__KET____DOT__r`); an identifier that itself contains `$digits`
+/// reads the same here and is not that member, and the bench then fails to compile, which the
+/// replay reports as unavailable with the compiler's line.
+fn member_path(name: &str) -> Option<String> {
+    let (scopes, leaf) = match name.rsplit_once('.') {
+        Some((scopes, leaf)) => (Some(scopes), leaf),
+        None => (None, name),
+    };
+    let mut out = String::new();
+    for scope in scopes.into_iter().flat_map(|s| s.split('.')) {
+        let (id, indices) = indexed_segment(scope)?;
+        out.push_str(id);
+        for k in indices {
+            out.push_str("__BRA__");
+            out.push_str(k);
+            out.push_str("__KET__");
+        }
+        out.push_str("__DOT__");
+    }
+    // The signal itself: element indices in brackets only.
+    if leaf.contains('$') {
+        return None;
+    }
+    let (id, indices) = indexed_segment(leaf)?;
+    out.push_str(id);
+    for k in indices {
+        out.push('[');
+        out.push_str(k);
+        out.push(']');
+    }
+    Some(out)
+}
+
+/// The same signal as `replay.vcd` names it below `TOP.<top>.`: scopes joined by `.`, a scope
+/// index in brackets (`g[0].r` for the trace's `g$0.r`). A name outside [`member_path`] is
+/// returned as it is; no caller passes one.
+fn vcd_name(name: &str) -> String {
+    let Some((scopes, leaf)) = name.rsplit_once('.') else {
+        return name.to_string();
+    };
+    let mut out = String::new();
+    for scope in scopes.split('.') {
+        match indexed_segment(scope) {
+            Some((id, indices)) => {
+                out.push_str(id);
+                for k in indices {
+                    out.push('[');
+                    out.push_str(k);
+                    out.push(']');
+                }
+            }
+            None => out.push_str(scope),
+        }
+        out.push('.');
+    }
+    out + leaf
+}
+
+/// A register's flat name the bench can read back and print ([`member_path`]).
+fn readable_register(name: &str) -> bool {
+    member_path(name).is_some()
 }
 
 /// Why no replay bench can be generated for a design, whatever the counterexample
@@ -239,7 +353,7 @@ const UNWRITABLE_INPUT: &str = "an input the testbench cannot drive (its name is
      digits and `_`) — a mununu limitation";
 /// Why a register the trace names is not compared (the `skipped` entry after the name).
 const UNREADABLE_REGISTER: &str = "a register the testbench cannot read (its name is not \
-     letters, digits, `_`, `.` and a final `[N]`) — a mununu limitation";
+     letters, digits, `_`, `.`, a scope index and a final `[N]`) — a mununu limitation";
 
 /// Whether `cex` carries a path a bench could replay (an unreachable-target witness has none).
 pub fn has_path(cex: &ExactCounterexample) -> bool {
@@ -431,7 +545,7 @@ pub fn counterexample_testbench(
         for (name, v) in state {
             if synthetic(name) || ports.contains(name) || name == design.clock {
                 if synthetic(name) && !skipped.iter().any(|s| s.starts_with(name.as_str())) {
-                    skipped.push(format!("{name}: not an RTL signal"));
+                    skipped.push(format!("{name}: {}", synthetic_reason(name)));
                 }
                 continue;
             }
@@ -1134,7 +1248,12 @@ mod tests {
             ("u_sub.cnt", true, false),
             ("mem[3]", true, false),
             ("u.mem[3][10]", true, false),
-            ("gen[0].q", false, false),
+            ("gen[0].q", true, false),
+            ("gen$0.q", true, false),
+            ("q$0", false, false),
+            ("gen$.q", false, false),
+            ("gen$x.q", false, false),
+            ("$auto$1", false, false),
             ("mem[]", false, false),
             ("mem[1:0]", false, false),
             ("mem[i]", false, false),
@@ -1150,6 +1269,105 @@ mod tests {
         let d = design("clk", &rst_n, &sources);
         assert_eq!(bench_refusal(&d), None);
         assert!(gtkwave_save(&d, &one_step()).contains("TOP.rod.clk"));
+    }
+
+    /// mununu#1207 — what varies is the kind of name a trace carries for a cell. Each kind is
+    /// read through Verilator's member for it, or left out with a reason that is true of it: a
+    /// register under a generate loop was called "not an RTL signal" and never compared.
+    #[test]
+    fn x1207_every_kind_of_cell_name_is_read_or_left_out_with_a_true_reason() {
+        // (the trace's name, Verilator's member below `<top>__DOT__`, the VCD's name)
+        let read: [(&str, &str, &str); 9] = [
+            ("state_q", "state_q", "state_q"),
+            ("u_sub.cnt", "u_sub__DOT__cnt", "u_sub.cnt"),
+            ("blk.s", "blk__DOT__s", "blk.s"),
+            ("mem[3]", "mem[3]", "mem[3]"),
+            ("u.mem[3][10]", "u__DOT__mem[3][10]", "u.mem[3][10]"),
+            ("g$0.r", "g__BRA__0__KET____DOT__r", "g[0].r"),
+            ("g[0].r", "g__BRA__0__KET____DOT__r", "g[0].r"),
+            (
+                "g$0.h$1.r",
+                "g__BRA__0__KET____DOT__h__BRA__1__KET____DOT__r",
+                "g[0].h[1].r",
+            ),
+            ("u$1.cnt", "u__BRA__1__KET____DOT__cnt", "u[1].cnt"),
+        ];
+        for (name, member, vcd) in read {
+            assert_eq!(member_path(name).as_deref(), Some(member), "{name}");
+            assert_eq!(vcd_name(name), vcd, "{name}");
+            assert!(!synthetic(name), "{name} is a signal of the design");
+        }
+        // (the name, whether the verifier added it)
+        let left_out: [(&str, bool); 7] = [
+            ("armed__past", true),
+            ("go$next", true),
+            ("mununu_bad", true),
+            ("$auto$proc$12", false),
+            ("u_fsm.sv2v_cast_2$result", false),
+            ("arr$0", false),
+            ("\\a-b ", false),
+        ];
+        for (name, added) in left_out {
+            // A cell the verifier added is left out whatever its name reads as; any other is
+            // left out because no member is known for it.
+            assert_eq!(added_cell(name), added, "{name}");
+            assert!(added || member_path(name).is_none(), "{name}");
+            assert_eq!(synthetic_reason(name) == "not an RTL signal", added);
+        }
+
+        // The bench over one state that has one of each.
+        let sources = vec!["/abs/gen.sv".to_string()];
+        let rst_n = vec![("rst_n".to_string(), 0)];
+        let d = ReplayDesign {
+            top: "gen",
+            clock: "clk",
+            resets: &rst_n,
+            unread_resets: &[],
+            free_start: &[],
+            sources: &sources,
+            both_edges: false,
+        };
+        let state = |x: u64| -> Vec<(String, CexValue)> {
+            vec![
+                ("g$0.r".into(), v(x, 3)),
+                ("u$1.cnt".into(), v(x, 2)),
+                ("armed__past".into(), v(0, 1)),
+                ("$auto$proc$12".into(), v(0, 1)),
+                ("arr$0".into(), v(0, 1)),
+            ]
+        };
+        let cex = ExactCounterexample {
+            prefix: vec![state(0), state(1)],
+            cycle: vec![],
+            inputs: vec![vec![("go".into(), v(1, 1))]],
+            unreachable_target: vec![],
+        };
+        let b = counterexample_testbench(&d, &cex).expect("a bench");
+        assert_eq!(b.checks, 4, "the two registers at both cycles: {:?}", b);
+        assert!(
+            b.tb_cpp.contains(
+                "check(1, \"g$0.r\", (uint64_t)dut->rootp->gen__DOT__g__BRA__0__KET____DOT__r, 1ull);"
+            ) && b.tb_cpp.contains(
+                "check(0, \"u$1.cnt\", (uint64_t)dut->rootp->gen__DOT__u__BRA__1__KET____DOT__cnt, 0ull);"
+            ),
+            "{}",
+            b.tb_cpp
+        );
+        assert_eq!(
+            b.skipped,
+            vec![
+                format!("$auto$proc$12: {UNREADABLE_REGISTER}"),
+                "armed__past: not an RTL signal".to_string(),
+                format!("arr$0: {UNREADABLE_REGISTER}"),
+            ],
+            "only a cell the verifier added is called not an RTL signal"
+        );
+        let gtkw = gtkwave_save(&d, &cex);
+        assert!(
+            gtkw.contains("TOP.gen.g[0].r[2:0]\n") && gtkw.contains("TOP.gen.u[1].cnt[1:0]\n"),
+            "{gtkw}"
+        );
+        assert!(!gtkw.contains('$'), "{gtkw}");
     }
 
     /// mununu#1176 — the Verilator binary is one shell word in both recipes, so a
@@ -1215,6 +1433,72 @@ pub struct ReplayParse {
     pub vcd_written: bool,
 }
 
+/// Verilator's line for a failing assertion without its prefix: the simulation time and
+/// `%Error: ` (`[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: …`; the time was
+/// left in, so the `%Error: ` after it was too). Any other line is returned as it is.
+fn assertion_line(line: &str) -> &str {
+    match line.split_once("%Error: ") {
+        Some((before, rest)) if before.is_empty() || before.trim_end().ends_with(']') => rest,
+        _ => line,
+    }
+}
+
+/// The assertion of the design a row's replay is expected to show failing: the row is a
+/// `violated` `assert` written in the RTL, with a finite path (a lasso has no last state for
+/// the simulator to check). Verilator checks it under `--assert`, on the edge the bench adds
+/// after the last state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedAssertion {
+    /// Where the assertion is written (`file.sv:14`, the file's basename), when the run knows.
+    pub at: Option<crate::trace::SourceLoc>,
+}
+
+/// What Verilator said of the row's assertion (mununu#1255).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssertionSeen {
+    /// The row's assertion failed in the replay.
+    Fired,
+    /// Assertions failed, none of them at the row's source line.
+    AnotherFired,
+    /// No assertion failed.
+    NotFired,
+}
+
+impl AssertionSeen {
+    /// The wire tag: `"fired"` | `"another-fired"` | `"not-fired"`.
+    pub fn tag(self) -> &'static str {
+        match self {
+            AssertionSeen::Fired => "fired",
+            AssertionSeen::AnotherFired => "another-fired",
+            AssertionSeen::NotFired => "not-fired",
+        }
+    }
+}
+
+/// Read Verilator's assertion lines against the row's assertion. A line names its assertion by
+/// `file:line:` at its start; with no location for the row, any failing assertion counts as
+/// the row's (the bench replays one row's trace).
+pub fn assertion_seen(expected: &ExpectedAssertion, fired: &[String]) -> AssertionSeen {
+    if fired.is_empty() {
+        return AssertionSeen::NotFired;
+    }
+    let Some(at) = &expected.at else {
+        return AssertionSeen::Fired;
+    };
+    let here = format!("{}:{}:", at.file, at.line);
+    let names_it = |line: &str| {
+        // The location as Verilator prints it: a path or a basename, then the line.
+        line.split_whitespace()
+            .next()
+            .is_some_and(|loc| loc == here || loc.ends_with(&format!("/{here}")))
+    };
+    if fired.iter().any(|l| names_it(l)) {
+        AssertionSeen::Fired
+    } else {
+        AssertionSeen::AnotherFired
+    }
+}
+
 /// Parse the bench's output. Pure, so the lines the bench prints and the lines the report reads
 /// are pinned against each other (the seam).
 pub fn parse_replay_output(text: &str) -> ReplayParse {
@@ -1241,8 +1525,7 @@ pub fn parse_replay_output(text: &str) -> ReplayParse {
                 });
             }
         } else if line.contains("Assertion failed") {
-            p.assertions
-                .push(line.trim_start_matches("%Error: ").to_string());
+            p.assertions.push(assertion_line(line).to_string());
         } else if line == "wrote replay.vcd" {
             p.vcd_written = true;
         }
@@ -1326,7 +1609,7 @@ pub fn run_replay(dir: &std::path::Path, with_trace: bool) -> Result<ReplayRun, 
                 || l.contains("Assertion failed")
                 || *l == "wrote replay.vcd"
         })
-        .map(|l| l.trim_start_matches("%Error: ").to_string())
+        .map(|l| assertion_line(l).to_string())
         // `make trace` re-runs the bench, so its verdict line repeats: keep one.
         .fold(Vec::<String>::new(), |mut acc, l| {
             if acc.last() != Some(&l) {
@@ -1376,6 +1659,7 @@ pub fn gtkwave_save(design: &ReplayDesign<'_>, cex: &ExactCounterexample) -> Str
         regs.push((name.clone(), v.bits()));
     }
     let sig = |name: &str, bits: u32| -> String {
+        let name = vcd_name(name);
         if bits <= 1 {
             format!("@28\nTOP.{}.{name}\n", design.top)
         } else {
@@ -1452,12 +1736,121 @@ mod run_tests {
             })
         );
         assert!(!bad.vcd_written);
+        // Verilator 5 writes the simulation time before `%Error:` (mununu#1207's transcript).
+        let timed = parse_replay_output(
+            "MATCH\n[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: 'assert' failed.\n",
+        );
+        assert_eq!(
+            timed.assertions,
+            vec!["gen.sv:14: Assertion failed in TOP.gen.p_small: 'assert' failed.".to_string()]
+        );
         let none = parse_replay_output(
             "%Error: Cannot find file containing module: 'x'\nmake: *** [obj_dir/Vx] Error 1\n",
         );
         assert_eq!(
             none.matched, None,
             "no verdict line means the bench never ran"
+        );
+    }
+
+    /// mununu#1207 and mununu#1255 — what a replay's result says, over what varies: how many
+    /// comparisons the bench made, what they said, whether the row has an assertion Verilator
+    /// should show failing, and what Verilator showed. `match` was the answer to a run that
+    /// compared nothing, and to a run in which the row's assertion did not fail.
+    #[test]
+    fn x1207_x1255_a_replay_says_what_it_compared_and_whether_the_assertion_fired() {
+        use crate::trace::{ReplayResultView, SourceLoc};
+        let run = |text: &str| ReplayRun {
+            parse: parse_replay_output(text),
+            vcd_bytes: None,
+            log: String::new(),
+            output: text.to_string(),
+            verilator_version: "5.055".to_string(),
+        };
+        let here = ExpectedAssertion {
+            at: Some(SourceLoc {
+                file: "gen.sv".to_string(),
+                line: 14,
+            }),
+        };
+        let unplaced = ExpectedAssertion { at: None };
+        let fired =
+            "MATCH\n[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: 'assert' failed.\n";
+        let fired_abs =
+            "MATCH\n[0] %Error: /w/rtl/gen.sv:14: Assertion failed in TOP.gen.p_small: x\n";
+        let other = "MATCH\n[0] %Error: gen.sv:9: Assertion failed in TOP.gen.p_other: x\n";
+        let other_file = "MATCH\n[0] %Error: again.sv:14: Assertion failed in TOP.gen.u.p: x\n";
+        let quiet = "MATCH\n";
+        let differs = "cycle 1: q = 0x1, trace says 0x0\nMISMATCH (1)\n";
+        // (checks, expected, output) → (outcome, assertion, a note is present)
+        #[allow(clippy::type_complexity)]
+        let cases: [(
+            usize,
+            Option<&ExpectedAssertion>,
+            &str,
+            &str,
+            Option<&str>,
+            bool,
+        ); 11] = [
+            (4, Some(&here), fired, "match", Some("fired"), false),
+            (4, Some(&here), fired_abs, "match", Some("fired"), false),
+            (4, Some(&unplaced), fired, "match", Some("fired"), false),
+            (4, Some(&here), quiet, "match", Some("not-fired"), true),
+            (4, Some(&here), other, "match", Some("another-fired"), true),
+            (
+                4,
+                Some(&here),
+                other_file,
+                "match",
+                Some("another-fired"),
+                true,
+            ),
+            (4, None, quiet, "match", None, false),
+            (4, None, fired, "match", None, false),
+            (
+                0,
+                Some(&here),
+                fired,
+                "nothing-compared",
+                Some("fired"),
+                true,
+            ),
+            (0, None, quiet, "nothing-compared", None, true),
+            (
+                4,
+                Some(&here),
+                differs,
+                "mismatch",
+                Some("not-fired"),
+                false,
+            ),
+        ];
+        for (checks, expected, text, outcome, assertion, noted) in cases {
+            let view = ReplayResultView::from_run(checks, expected, Ok(run(text)));
+            let what = format!("{checks} checks, {expected:?}, {text:?}: {view:?}");
+            assert_eq!(view.outcome, outcome, "{what}");
+            assert_eq!(view.assertion.as_deref(), assertion, "{what}");
+            assert_eq!(view.note.is_some(), noted, "{what}");
+        }
+        // The two sentences say what they are about, in the reader's words.
+        let quiet_row = ReplayResultView::from_run(4, Some(&here), Ok(run(quiet)));
+        let note = quiet_row.note.expect("a note");
+        assert!(
+            note.contains("gen.sv:14") && note.contains("cannot tell which"),
+            "{note}"
+        );
+        let empty = ReplayResultView::from_run(0, None, Ok(run(quiet)));
+        assert!(
+            empty
+                .note
+                .is_some_and(|n| n.contains("compared no register")),
+            "a run of 0 checks is not a match"
+        );
+        // A replay that could not run has neither.
+        let down = ReplayResultView::from_run(4, Some(&here), Err("no verilator".to_string()));
+        assert_eq!(
+            (down.outcome.as_str(), down.assertion, down.note),
+            ("unavailable", None, None)
         );
     }
 

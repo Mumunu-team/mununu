@@ -3048,7 +3048,10 @@ pub fn cell_sources(flat_netlist_json: &str) -> Vec<crate::trace::CellSource> {
             _ => continue,
         };
         out.push(CellSource {
-            cell: name.clone(),
+            // The name the model and every trace carry for it (mununu#1207: a register under
+            // a generate loop was `g[0].r` here and `g$0.r` in the trace, so one report used
+            // two names and the trace's cell found no source).
+            cell: crate::adapter::btor2::parser::flat_name(name),
             kind: kind.to_string(),
             declared: src_of(net),
             assigned: assigned.remove(name.as_str()).unwrap_or_default(),

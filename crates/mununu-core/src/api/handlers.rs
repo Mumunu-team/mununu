@@ -2625,7 +2625,11 @@ fn attach_testbenches(
                 // Best effort: the scratch copy is not part of the response.
                 let _ = std::fs::remove_dir_all(dir);
             }
-            ReplayResultView::from_run(bench.checks, run)
+            ReplayResultView::from_run(
+                bench.checks,
+                report.replay_expected_assertion(p).as_ref(),
+                run,
+            )
         });
         if let Some(trace) = row.trace.as_mut() {
             trace.replay = Some(TraceReplay {
@@ -7740,6 +7744,10 @@ endmodule
             result["checks"].as_u64().is_some_and(|n| n >= 2),
             "{result:#}"
         );
+        assert_eq!(
+            result["assertion"], "fired",
+            "the row's own assertion fails under Verilator (mununu#1255): {result:#}"
+        );
 
         let no_reset = "\
 module top(input logic clk, input logic go, output logic [1:0] c);
@@ -7760,6 +7768,108 @@ endmodule
                 |log| log.contains("start values written from the trace: 1 register(s)")
             ),
             "{result:#}"
+        );
+    }
+
+    /// mununu#1207 end to end: the registers of a nested generate loop and of an instance
+    /// array are compared under Verilator through its own names for
+    /// them, and the report uses one name for each.
+    ///
+    /// | | on the parent | now |
+    /// |---|---|---|
+    /// | `g$0.h$0.r` … `u$1.cnt` | "not an RTL signal", never compared | compared at every cycle |
+    /// | the source map | `no declaration for g[0].h[0].r, …` beside a trace of `g$0.h$0.r` | the trace's names, placed |
+    #[test]
+    #[ignore = "requires yosys-slang + verilator (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1207_registers_under_generate_scopes_are_replayed_on_the_rtl() {
+        let design = "\
+module sub (input logic clk, input logic rst_n, input logic go, output logic [1:0] cnt);
+  always_ff @(posedge clk or negedge rst_n) if (!rst_n) cnt <= '0; else if (go) cnt <= cnt + 2'd1;
+endmodule
+module top (input logic clk, input logic rst_n, input logic go, output logic [1:0] q);
+  logic [1:0] c [2];
+  sub u [2] (.clk(clk), .rst_n(rst_n), .go(go), .cnt(c));
+  for (genvar i = 0; i < 2; i++) begin : g
+    for (genvar j = 0; j < 2; j++) begin : h
+      logic r;
+      always_ff @(posedge clk or negedge rst_n) if (!rst_n) r <= 1'b0; else if (go) r <= ~r;
+    end
+  end
+  if (1) begin : blk
+    logic [1:0] s;
+    always_ff @(posedge clk or negedge rst_n) if (!rst_n) s <= '0; else if (go) s <= s + 2'd1;
+  end
+  assign q = blk.s;
+  p_small: assert property (@(posedge clk) disable iff (!rst_n) q != 2'd3);
+endmodule
+";
+        let auto = body(sv_verify_auto_handler_impl(request(
+            &lift_of(design, false),
+            json!({ "resets": ["rst_n=low"], "emit_testbench": true, "replay": true }),
+        )))
+        .unwrap_or_else(|refusal| panic!("{refusal}"));
+        let row = auto["properties"]
+            .as_array()
+            .expect("properties")
+            .iter()
+            .find(|p| p["outcome"] == "violated")
+            .unwrap_or_else(|| panic!("no violated row: {auto:#}"))
+            .clone();
+        let replay = &row["trace"]["replay"];
+        let bench = replay["testbench"]["tb_cpp"].as_str().expect("a bench");
+        for member in [
+            "top__DOT__g__BRA__0__KET____DOT__h__BRA__1__KET____DOT__r",
+            "top__DOT__g__BRA__1__KET____DOT__h__BRA__0__KET____DOT__r",
+            "top__DOT__u__BRA__0__KET____DOT__cnt",
+            "top__DOT__u__BRA__1__KET____DOT__cnt",
+        ] {
+            assert!(bench.contains(member), "{member} is compared:\n{bench}");
+        }
+        let skipped = replay["testbench"]["skipped"].as_array().expect("skipped");
+        assert!(
+            !skipped
+                .iter()
+                .any(|s| s.as_str().is_some_and(|s| s.contains("not an RTL signal"))),
+            "no register of the design is called that: {skipped:#?}"
+        );
+        let steps = row["trace"]["steps"].as_array().expect("steps").len() as u64;
+        let result = &replay["result"];
+        assert_eq!(result["outcome"], "match", "{result:#}");
+        assert_eq!(result["mismatches"], 0, "{result:#}");
+        assert!(
+            result["checks"].as_u64().is_some_and(|n| n >= 6 * steps),
+            "the six registers under an index, at each of {steps} states: {result:#}"
+        );
+        assert_eq!(result["assertion"], "fired", "{result:#}");
+        assert!(result["note"].is_null(), "{result:#}");
+        // One name per register in the whole report.
+        let text = auto.to_string();
+        // The one bracketed spelling is the waveform's own name in `replay.gtkw`.
+        assert!(
+            text.contains("TOP.top.g[0].h[0].r"),
+            "the scene names the wave"
+        );
+        let text = text.replace("TOP.top.g[0].h[0].r", "");
+        let second = text.find("g[0].h[0].r").map(|i| {
+            let from = text[..i]
+                .char_indices()
+                .rev()
+                .nth(160)
+                .map_or(0, |(j, _)| j);
+            let to = text[i..]
+                .char_indices()
+                .nth(120)
+                .map_or(text.len(), |(j, _)| i + j);
+            text[from..to].to_string()
+        });
+        assert!(
+            text.contains("g$0.h$0.r") && second.is_none(),
+            "the trace's spelling, and no second one: {second:?}"
+        );
+        let notes = auto["notes"].to_string();
+        assert!(
+            !notes.contains("no declaration for g"),
+            "the generate registers are placed in the source: {notes}"
         );
     }
 

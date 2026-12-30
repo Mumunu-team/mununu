@@ -278,6 +278,13 @@
     "ReplayResultView": {
       "description": "The replay's verdict: the bench ran under Verilator and compared the trace cycle by cycle, or could not run and says why (2026-10-29).",
       "properties": {
+        "assertion": {
+          "description": "mununu#1255 — on a row that is a violated `assert` of the design with a finite path, whether Verilator reported that assertion failing: `\"fired\"` | `\"not-fired\"` | `\"another-fired\"` (assertions failed, none at this row's source line). Absent on any other row (an annotation, a `cover`, a lasso), where no assertion is expected, and when the replay is `unavailable`. An empty `assertions` alone does not tell \"did not fire\" from \"none expected\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "assertions": {
           "description": "Verilator's `Assertion failed` lines: the design's own assertion firing on the final state.",
           "items": {
@@ -310,8 +317,15 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "note": {
+          "description": "What a reader must not conclude from `outcome` alone: set when nothing was compared, and when the row's assertion did not fire.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "outcome": {
-          "description": "`\"match\"` | `\"mismatch\"` | `\"unavailable\"`.",
+          "description": "What the comparison of the registers says: `\"match\"` (at least one comparison, none disagrees) | `\"mismatch\"` | `\"nothing-compared\"` (the bench ran and compared no register: every cell the trace names was left out, see `testbench.skipped` — mununu#1207, it used to read `match`) | `\"unavailable\"`.",
           "type": "string"
         },
         "reason": {

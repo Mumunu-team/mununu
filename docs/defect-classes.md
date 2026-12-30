@@ -992,10 +992,42 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | a register nothing initialises (the model starts it at any value), no reset declared or one that does not reach it | the trace's start value is written into it, the design settled, then compared; the bench prints how many it wrote (was: compared against the simulator's power-up value) | mununu#1347 |
 | the same, wider than 64 bits or with a name the bench cannot spell | not written; listed in `skipped` with that reason | mununu#1347 |
 | a register behind an asynchronous reset the run did not declare (its name is on the reset mux, mununu#1346) | the trace has no value for it: open | mununu#1369 |
-| a register inside a generate loop | called "not an RTL signal", never compared: open | mununu#1207 |
+| a register inside a generate loop or under an instance of an instance array | read through Verilator's name for the scope and compared (was: called "not an RTL signal", never compared) — see `replay-result-reading` | mununu#1207 |
 | a memory's words | open: not listed by the free-start pass as registers | — |
 
 **Enumerating test:** `x1341_the_bench_drives_every_reset_the_run_held` and `x1347_a_register_that_starts_free_is_written_from_the_trace` (`adapter/verilator/replay.rs`, the bench's text per case); `e2e_x1341_x1347_the_replay_starts_the_rtl_where_the_trace_starts` (`api/handlers.rs`: both designs through `sv/verify-auto` and Verilator, the first test to run a replay through a verb).
+
+### `replay-result-reading`
+
+**What varies:** what a replay under Verilator checked, against what its result says it checked. A replay has two sources of evidence — the bench's comparison of each register with the trace, and Verilator reporting the design's own assertion failing on the edge after the last state — and a row may have either, both or neither. `match` was the answer whenever no comparison disagreed, so it was also the answer to a run that compared nothing and to a run in which the row's assertion did not fail. Two dimensions: the kind of name the trace carries for a cell (which decides whether it is compared), and the evidence the row has.
+
+The name of a cell (`member_path`, `adapter/verilator/replay.rs`):
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| a top-level register; a register under an instance or a named generate block (`u_sub.cnt`) | compared | 2026-10-24 |
+| an element of an unpacked array (`mem[3]`) | compared | already correct |
+| a register under a generate loop, nested loops, an instance of an instance array (`g$0.r`, `g$0.h$1.r`, `u$1.cnt`) | compared, through Verilator's `g__BRA__0__KET____DOT__r` (was: "not an RTL signal", never compared) | mununu#1207 |
+| a cell the verifier added (a `__past` shadow, an input sampled into the state, a monitor latch) | left out: "not an RTL signal", which is true of it | already correct |
+| any other name with a `$` (a cell the synthesis named, a `$N` on the signal itself) | left out as a register the testbench cannot read, a mununu limitation (was: "not an RTL signal") | mununu#1207 |
+| an escaped identifier, a range | left out with that reason | mununu#1206 |
+| an identifier of the design that itself contains `$digits` | read as a scope index; the bench does not compile and the replay is `unavailable` with the compiler's line: open | — |
+
+The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one place both surfaces build the result):
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| at least one comparison, none disagrees, the row's assertion fails | `match`, `assertion: "fired"` | already correct; the field is mununu#1255 |
+| the same, and no assertion fails, on a violated `assert` of the design with a finite path | `match`, `assertion: "not-fired"`, a `note` that says the replay cannot tell a run the design does not have from an assertion Verilator does not check (was: a plain `match`) | mununu#1255 |
+| the same, and an assertion fails at another source line | `match`, `assertion: "another-fired"`, a `note` | mununu#1255 |
+| no comparison at all | `nothing-compared` with a `note` (was: `match` with `checks: 0`) | mununu#1207 |
+| a comparison disagrees | `mismatch` with the first difference; `assertion` as seen | already correct |
+| a row with no assertion to expect: an annotation, a template row, a `cover`, a lasso | no `assertion` field; `match` means the registers | already correct |
+| the bench did not run | `unavailable` with the reason | 2026-10-29 |
+| an assertion Verilator compiles out or does not support | not told apart from "did not fire": open, the note names both | — |
+| the row's assertion found by its source line when the report has none for the row | any failing assertion counts as the row's: open | — |
+
+**Enumerating test:** `x1207_every_kind_of_cell_name_is_read_or_left_out_with_a_true_reason` (the names, the bench's text and the save file) and `x1207_x1255_a_replay_says_what_it_compared_and_whether_the_assertion_fired` (the evidence, eleven cases) in `adapter/verilator/replay.rs`; `e2e_x1207_registers_under_generate_scopes_are_replayed_on_the_rtl` (`api/handlers.rs`: a nested generate loop and an instance array through `sv/verify-auto` and Verilator).
 
 ### `atom-binds-to-nothing`
 
