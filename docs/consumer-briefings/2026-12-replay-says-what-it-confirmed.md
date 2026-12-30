@@ -47,7 +47,7 @@ The JSON schemas that carry a trace are regenerated (eight files under `docs/api
 
 mununu#1207 (a register inside a generate loop is never compared; a replay of 0 checks says match) and mununu#1255 (registers match and the assertion did not fire reads as a plain match). Verilator's spelling of a scope index was measured on 5.055 in `mununu-sva`.
 
-<sweep>
+- **Image-sweep:** 153 passed, 0 failed, 0 CRASHED — head afe09dad (`make e2e` in `mununu-sva`, on `main` d20e051a).
 
 ## Not covered here
 
