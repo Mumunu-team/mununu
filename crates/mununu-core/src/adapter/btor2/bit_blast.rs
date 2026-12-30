@@ -6741,9 +6741,10 @@ pub(crate) fn start_constants(file: &Btor2File) -> std::collections::HashMap<Nid
 /// The value of every node that no free state cell and no free input can change, in one cycle.
 ///
 /// `inputs` gives the inputs that are held (a reset at its asserted level); every other input
-/// is unknown. With `honor_init` a state cell has the value of its `init` line (the start of a
-/// run); without it every state cell is unknown (any cycle, or a reset cycle entered from any
-/// power-up state).
+/// is unknown. It may also give state cells a value, by node id (a register shown to keep one
+/// value, mununu#1432); such a cell has that value. With `honor_init` any other state cell has
+/// the value of its `init` line (the start of a run); without it every other state cell is
+/// unknown (any cycle, or a reset cycle entered from any power-up state).
 ///
 /// The rule is the one of [`start_constants`], plus two that need one operand only: an `and`
 /// with a known all-zero operand is zero, and an `or` with a known all-ones operand is all
@@ -6779,6 +6780,7 @@ pub(crate) fn known_values(
         let value = match &line.node {
             Node::Const { .. } => continue,
             Node::Input { .. } => inputs.get(&line.nid).cloned(),
+            Node::State { .. } if inputs.contains_key(&line.nid) => inputs.get(&line.nid).cloned(),
             Node::State { .. } if honor_init => init_of
                 .get(&line.nid)
                 .and_then(|op| read_operand(&env, *op)),
