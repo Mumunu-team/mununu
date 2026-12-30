@@ -672,7 +672,7 @@
           "type": "boolean"
         },
         "notes": {
-          "description": "Scope information only: the report's scope notes, one line each.",
+          "description": "What the outcome is read with, one line each: every note of the report at level `soundness-caveat` or `scope-caveat` (`kind: summary`), and every entry of a note list of plain strings. Never an `info` note. A line here never changes `outcome`.",
           "items": {
             "type": "string"
           },

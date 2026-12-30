@@ -50,7 +50,7 @@ Mununu's verify surfaces (CLI, HTTP API, UI) all speak one verdict vocabulary. T
 | `exhaustive` | true iff `outcome` is `holds` or `violated`: a statement about every run of the model. There is no bounded pass: a bounded search that finds nothing is `unknown` |
 | `bound` | `null` when `exhaustive`; the depth asked of a bounded search that did not decide (`btor2 verify --bmc-only --bmc-k N`) |
 | `counterexample` | when `violated`: the key path, in the same document, of the first counterexample (`properties[2].trace`, `trace`, `results[0].witness`) |
-| `notes` | scope information only, one line per scope note of the report. A note never withdraws a verdict |
+| `notes` | what the outcome is read with, one line each, the same on every verb: every note of the report at level `soundness-caveat` or `scope-caveat`, as `kind: summary` (from `notes`, `lift_notes`, and a `verify` project's `safety_cube_notes`, there after the source's id), and every entry of a note list of plain strings. Never an `info` note. A note never withdraws a verdict: what makes a `holds` unsafe to report is an outcome |
 | `tool` | the version and build of the binary |
 
 The run's outcome is `violated` if any property is; else `unknown` if any property is `unknown` or `skipped`, if an assertion was not translated, or **if the run found no property** (reason `no properties found`); else `holds`. Where a report already has a run-level `outcome` (the single-property verbs, `context eval`, the synthesis verbs), the object says the same.
@@ -63,6 +63,13 @@ The verbs that carry it: `sv verify-auto`, `sv verify-liveness`, `sv verify-reco
 - **`--strict`** (any verb; `MUNUNU_STRICT=1`) exits non-zero unless `verdict.outcome` is `holds`: `3` for an `unknown` or `skipped` run, `2` for a violated property or an unrealisable synthesis. It is `--fail-on unknown` applied to the run's outcome rather than to each property, so it also fails a `skipped` property and an assertion that was not translated, and it overrides `--fail-on`. Expectations declared with `--expect…` still decide the exit code when present.
 
 A script that gates on mununu passes `--strict` and reads `verdict.outcome`.
+
+**The caveats travel with the outcome.** `verdict.notes` is not a second verdict, and it is not empty by default: a `holds` with a line in it is a `holds` under that caveat. Two lines matter most to a caller that did not declare a reset:
+
+- `free-start-values: N register(s) start at any value: the design does not initialise them and no reset was declared …`: on `sv verify-auto` and the two recoverability verbs, whenever `assumptions.resets` is `"none-declared"` and the design leaves a register without a start value. It is the report's own note, a scope caveat on every verb that reports it (it was `info` on `sv verify-auto` until 2026-12-30, and so was missing here). The recoverability verbs add `no-reset-declared: …`, and `btor2 game` under the clock-and-reset posture says it in its own line.
+- a `soundness-caveat` line (`disable-iff-never-enabled: …`, `blackbox-cut: …`, `clock-domains-merged: …`): the report says a verdict may not transfer to the design.
+
+`btor2 verify`, `btor2 verify-liveness`, `sv verify-liveness` and `btor2 verify-liveness --justice` report no start-value note, so on them the missing declaration is in `assumptions.resets` and `assumptions.start_condition` only.
 
 ### Which field is authoritative
 

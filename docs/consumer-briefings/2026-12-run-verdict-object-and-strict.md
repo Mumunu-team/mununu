@@ -9,6 +9,9 @@
 - **Every verdict verb's JSON gains one member, `verdict`**, the answer for the whole run: `outcome`, `reason`, `counts`, `assumptions`, `exhaustive`, `bound`, `counterexample`, `notes`, `tool`. It is the last member of the document. **No existing member moved, was renamed or changed value.** A reader that ignores unknown members is unaffected.
 - **A run that found no property is `unknown`** in the object, reason `no properties found` (it used to be an empty `properties` list that folds to a pass). A `skipped` property or an assertion that was not translated also makes the run `unknown`.
 - **The reset assumption is in the result:** `verdict.assumptions.resets` is the declared resets with their polarity, or `"none-declared"`. With none declared the RTL verbs also print one line saying so and naming `--reset`: on standard error where standard output is JSON, as the first line of the text output of `sv verify-auto`. No verdict changes.
+- **`verdict.notes` carries the report's caveats, the same on every verb:** every note at level `soundness-caveat` or `scope-caveat` (`kind: summary`) and every plain-string note; never an `info` note. A `holds` with a line there is a `holds` under that caveat. With no reset declared and a register the design does not initialise, the line is the report's own `free-start-values: N register(s) start at any value … no reset was declared …`.
+- **One `level` changes: `free-start-values` on `sv verify-auto` is `scope-caveat`, was `info`.** The same note was already `scope-caveat` on the recoverability and `check-fsm` verbs; the level is now the same wherever the fact is reported. Its `kind`, `summary`, `detail` and `items` are unchanged. The CLI text prints it under the scope marker.
+- **A `verify` project's `safety_cube_notes[]` entries gain `level`** (`info`, `scope-caveat` or `soundness-caveat`), the level the same note has under `sv verify-auto`.
 - **Default exit codes are unchanged.** New, opt-in: `--strict` (any verb) or `MUNUNU_STRICT=1` exits `3` for an `unknown` or `skipped` run and for a run with no property, `2` for a violation or an unrealisable synthesis.
 - **One exit code does change, under a flag:** `--fail-on unknown` now exits `3` on a run that found no property (it exited `0`).
 - **`context synth --json`** prints what `--dump-json FILE` writes, plus `verdict`, as one document on standard output; the prose goes to standard error. `--dump-json` is unchanged, except that the GR(1) document gains `"outcome"` beside `"realizable"`.
@@ -39,6 +42,7 @@ Full description of the object: [`docs/api-schemas/verdict.md`](../api-schemas/v
 
 | consumer | what changes for you | action |
 |---|---|---|
+| **rosf**, **monono** (the note level) | a reader that counts or fails on `notes[].level == "scope-caveat"` of `sv verify-auto` sees one more such note on a design with a register that has no start value (with or without a declared reset) | none unless a gate fails on any scope caveat; then declare the reset, or initialise the register |
 | **rosf** | `verdict` arrives as a new top-level member of every report it reads; its reader keeps unread members and lists them (`unread_fields`), so the name will show up in that list. `context synth --dump-json` for GR(1) gains `outcome` | none required. Reading `verdict.outcome` replaces its own fold over `properties[]` when it re-pins |
 | **monono** | it reads the text output of `sv verify-auto`: one new first line when no `--reset` is passed, one new last line `verdict: …`. Neither matches the patterns `verify/lib.sh` greps (`[assert]`, `[unsupported]`, the note prefixes) | none required. `--strict` is available for the gates that must not pass on `unknown` |
 | **mununu-ui** | the HTTP responses of the verdict routes gain `verdict`; its typed client ignores unknown members | none required. Showing `verdict.reason` and `verdict.assumptions.resets` is a follow-up |
@@ -62,13 +66,15 @@ No image sets `MUNUNU_STRICT` in this change: turning it on in a published image
 
 - **Answers:** #1410 (items 1, 2 and 4), #1415, #1416.
 - **Class:** `run-result-read-from-parts` in [`docs/defect-classes.md`](../defect-classes.md).
-- **Tests:** `the_run_outcome_is_the_worst_of_the_properties`, `a_run_that_found_no_property_is_unknown_with_the_reason`, `the_reset_assumption_is_in_the_object_for_every_declaration_state`, `every_verdict_route_answers_with_the_run_verdict_and_it_agrees_with_the_report`, `every_verdict_verb_prints_the_run_verdict_and_default_exit_codes_are_unchanged`, `the_gate_is_unchanged_by_default_and_strict_fails_everything_but_holds`; in the image, `e2e_every_sv_verdict_route_answers_with_the_run_verdict`.
+- **Tests:** `every_verdict_verb_carries_its_reports_caveats_and_the_no_reset_fact_it_states`, `a_caveat_is_carried_at_either_level_and_never_changes_the_outcome`, `the_run_outcome_is_the_worst_of_the_properties`, `a_run_that_found_no_property_is_unknown_with_the_reason`, `the_reset_assumption_is_in_the_object_for_every_declaration_state`, `every_verdict_route_answers_with_the_run_verdict_and_it_agrees_with_the_report`, `every_verdict_verb_prints_the_run_verdict_and_default_exit_codes_are_unchanged`, `the_gate_is_unchanged_by_default_and_strict_fails_everything_but_holds`; in the image, `e2e_every_sv_verdict_route_answers_with_the_run_verdict`.
 - **Consumer readers checked (2026-12-29):** none of rosf, monono, mununu-ui, gtm-vg rejects an unknown member of a mununu report; the strict readers found there parse their own configuration files.
 
 ## Not covered here
 
 - **A reset declared with the wrong polarity, or an input pinned so the design never leaves reset, still gives a `holds`** (#1410 item 3). The object shows the assumption; nothing detects that it leaves no state outside reset.
 - `sv verify-liveness` takes no reset declaration, on either surface.
+- `btor2 verify`, the liveness verbs and `btor2 verify-liveness --justice` report no start-value note, so `verdict.notes` has no no-reset line on them: the fact is in `verdict.assumptions` only. The per-property notes inside `justice[]` are not run-level and are not carried.
+- The no-reset fact has three wordings today, one per producer (`sv verify-auto`'s `free-start-values`, the other verbs' `free-start-values` with `no-reset-declared`, `btor2 game`'s line). The object carries each as its report words it.
 - The object carries no hash of the inputs: a report does not identify the sources it was computed from.
 - In a `verify` project, a `safety_cube_results` row that is `violated` makes `verdict.outcome` `violated`, while the default exit code still reads `property_verdicts` only.
 - The `cegar` drivers and the advisory verbs have no `verdict` object.

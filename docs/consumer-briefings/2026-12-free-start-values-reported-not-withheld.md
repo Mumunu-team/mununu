@@ -2,6 +2,8 @@
 
 > Source of truth: [`note_free_start_values`](../../crates/mununu-core/src/adapter/slang/verify_auto.rs) and [`inject_reset_init`](../../crates/mununu-core/src/adapter/btor2/reset_init.rs) — surface: CLI+API — `mununu sv verify-auto` and `POST /api/v1/sv/verify-auto`
 
+> Superseded in part (2026-12-30): the level of `free-start-values` on `sv verify-auto` is `scope-caveat`, as on the other verbs. See [the run-verdict briefing](2026-12-run-verdict-object-and-strict.md).
+
 **Audience:** anyone who gates on `sv verify-auto` verdicts, or who branches on `bottom_reason.kind`.
 
 ## TL;DR

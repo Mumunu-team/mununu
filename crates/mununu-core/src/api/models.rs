@@ -3288,15 +3288,9 @@ pub struct VerificationNoteView {
 
 impl From<&crate::adapter::slang::verify_auto::VerificationNote> for VerificationNoteView {
     fn from(n: &crate::adapter::slang::verify_auto::VerificationNote) -> Self {
-        use crate::adapter::slang::verify_auto::NoteLevel;
         VerificationNoteView {
             kind: n.kind.clone(),
-            level: match n.level {
-                NoteLevel::Info => "info",
-                NoteLevel::ScopeCaveat => "scope-caveat",
-                NoteLevel::SoundnessCaveat => "soundness-caveat",
-            }
-            .to_string(),
+            level: n.level.label().to_string(),
             summary: n.summary.clone(),
             detail: n.detail.clone(),
             items: n.items.clone(),

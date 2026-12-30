@@ -695,6 +695,18 @@ pub enum NoteLevel {
     SoundnessCaveat,
 }
 
+impl NoteLevel {
+    /// The level as every JSON report spells it. The run verdict carries the notes at
+    /// `scope-caveat` and above ([`crate::run_verdict::CARRIED_LEVELS`]).
+    pub fn label(self) -> &'static str {
+        match self {
+            NoteLevel::Info => "info",
+            NoteLevel::ScopeCaveat => "scope-caveat",
+            NoteLevel::SoundnessCaveat => "soundness-caveat",
+        }
+    }
+}
+
 /// mununu#1281 / mununu#1339 — the `kind` of the note for a `disable iff` that is true at every
 /// cycle of the run (its condition reads a declared reset at the value it is held at): its
 /// `items` are those conditions.
@@ -2530,7 +2542,12 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
     let all = named(&mut free.iter().copied());
     report.notes.push(VerificationNote {
         kind: KIND.to_string(),
-        level: NoteLevel::Info,
+        // A scope caveat, as on every other verb that reports the fact
+        // (`lift_decisions::free_start_note`): a HOLDS is for every start value, and with no
+        // reset declared it is not a statement about the design after reset. It was `info`
+        // here, so the run verdict, which carries the notes at `scope-caveat` and above, said
+        // nothing of it on `sv verify-auto` and said it on `sv verify-recoverability`.
+        level: NoteLevel::ScopeCaveat,
         summary: format!(
             "{} register(s) start at any value: the design does not initialise them and {reset}",
             all.len()

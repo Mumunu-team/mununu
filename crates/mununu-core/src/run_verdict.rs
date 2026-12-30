@@ -23,8 +23,21 @@
 //! 3. A report that already carries a documented run-level `outcome` wins: the object mirrors it
 //!    (`context eval` reads `unknown` when every formula holds and the sanity check is not
 //!    clean). Rule 1 is the exception for a verb that lists properties and found none.
-//! 4. A note never withdraws a verdict. `notes` is scope information; anything that makes a
-//!    `holds` unsafe to report is an outcome, set where the verdict is computed.
+//! 4. A note never withdraws a verdict. `notes` is what the outcome is read with; anything that
+//!    makes a `holds` unsafe to report is an outcome, set where the verdict is computed.
+//!
+//! Which notes are carried, the same on every verb ([`caveat_notes`], the one reader):
+//!
+//! - every typed note of the report whose `level` is `soundness-caveat` or `scope-caveat`, from
+//!   any of the report's note lists ([`NOTE_LISTS`]), as `kind: summary`;
+//! - every entry of a note list of plain strings, as it is (such a list has no levels);
+//! - never an `info` note.
+//!
+//! The no-reset fact needs no rule of its own: a run with no reset declared whose design leaves
+//! registers without a start value reports a `free-start-values` note, a scope caveat on every
+//! verb that reports it, and it is carried as such. A verb whose report has no note list
+//! (`btor2 verify`) says the same through `assumptions.resets` and
+//! `assumptions.start_condition` only.
 
 use crate::verdict::PropertyVerdict;
 use serde_json::Value;
@@ -62,7 +75,9 @@ pub struct RunVerdict {
     /// When `violated`: the key path, in this document, of the first counterexample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterexample: Option<String>,
-    /// Scope information only: the report's scope notes, one line each.
+    /// What the outcome is read with, one line each: every note of the report at level
+    /// `soundness-caveat` or `scope-caveat` (`kind: summary`), and every entry of a note list of
+    /// plain strings. Never an `info` note. A line here never changes `outcome`.
     pub notes: Vec<String>,
     /// The binary that produced the document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -516,7 +531,7 @@ impl RunVerdict {
             counterexample: (outcome == PropertyVerdict::Violated)
                 .then_some(counterexample)
                 .flatten(),
-            notes: scope_notes(report),
+            notes: caveat_notes(report),
             tool: Some(ToolIdentity::current()),
         }
     }
@@ -661,26 +676,47 @@ fn declared_reset(entry: &str) -> DeclaredReset {
     }
 }
 
-/// The report's scope notes, one line each: the `scope-caveat` entries of `notes` /
-/// `lift_notes`, and a `notes` list of plain strings as it is.
-fn scope_notes(report: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    for key in ["notes", "lift_notes"] {
-        let Some(entries) = report.get(key).and_then(Value::as_array) else {
+/// The top-level members a report lists its notes under: `notes` (typed on `sv verify-auto`,
+/// plain strings on the liveness, game and `context eval` reports), `lift_notes` (typed: what
+/// the lift and the request decided, on the `sv` and `btor2` liveness and recoverability
+/// reports) and `safety_cube_notes` (typed, with the source each is about: the `verify`
+/// project's safety-cube pass). One table for every verb: a report has the lists of its own.
+pub const NOTE_LISTS: &[&str] = &["notes", "lift_notes", "safety_cube_notes"];
+
+/// The levels of a typed note that reach `verdict.notes`.
+pub const CARRIED_LEVELS: &[&str] = &["soundness-caveat", "scope-caveat"];
+
+/// The report's caveats, one line each, the same for every verb: from each of [`NOTE_LISTS`],
+/// a typed note whose `level` is one of [`CARRIED_LEVELS`] as `kind: summary` (after its
+/// source, when the note names one), and a plain string as it is. A typed note of any other
+/// level, or of none, is not carried. A line is listed once.
+fn caveat_notes(report: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in NOTE_LISTS {
+        let Some(entries) = report.get(*key).and_then(Value::as_array) else {
             continue;
         };
         for entry in entries {
-            match entry {
-                Value::String(s) if !s.is_empty() => out.push(s.clone()),
+            let line = match entry {
+                Value::String(s) if !s.is_empty() => s.clone(),
                 Value::Object(o) => {
-                    if o.get("level").and_then(Value::as_str) != Some("scope-caveat") {
+                    let level = o.get("level").and_then(Value::as_str);
+                    if !level.is_some_and(|l| CARRIED_LEVELS.contains(&l)) {
                         continue;
                     }
                     let kind = o.get("kind").and_then(Value::as_str).unwrap_or("note");
                     let summary = o.get("summary").and_then(Value::as_str).unwrap_or("");
-                    out.push(format!("{kind}: {summary}"));
+                    match o.get("source_id").and_then(Value::as_str) {
+                        Some(source) if !source.is_empty() => {
+                            format!("{source}: {kind}: {summary}")
+                        }
+                        _ => format!("{kind}: {summary}"),
+                    }
                 }
-                _ => {}
+                _ => continue,
+            };
+            if !out.contains(&line) {
+                out.push(line);
             }
         }
     }
@@ -865,17 +901,282 @@ mod tests {
     }
 
     #[test]
-    fn a_note_is_scope_information_and_never_changes_the_outcome() {
+    fn a_caveat_is_carried_at_either_level_and_never_changes_the_outcome() {
         let with = derive(json!({
             "outcome": "holds",
             "lift_notes": [
                 {"kind": "no-reset-declared", "level": "scope-caveat", "summary": "No reset."},
                 {"kind": "timing", "level": "info", "summary": "fast"},
+                {"kind": "blackbox-cut", "level": "soundness-caveat", "summary": "A cut."},
+                // A level outside the vocabulary, and a note with none, are not caveats.
+                {"kind": "odd", "level": "loud", "summary": "?"},
+                {"kind": "bare", "summary": "?"},
             ],
         }));
         let without = derive(json!({"outcome": "holds"}));
+        // Rule 4: the notes are read with the outcome and never move it.
         assert_eq!(with.outcome, without.outcome);
-        assert_eq!(with.notes, vec!["no-reset-declared: No reset.".to_string()]);
+        assert_eq!(with.exhaustive, without.exhaustive);
+        assert_eq!(
+            with.notes,
+            vec![
+                "no-reset-declared: No reset.".to_string(),
+                "blackbox-cut: A cut.".to_string(),
+            ]
+        );
+        // The same note in two lists of one report is one line.
+        let twice = derive(json!({
+            "outcome": "holds",
+            "notes": [{"kind": "k", "level": "scope-caveat", "summary": "s"}],
+            "lift_notes": [{"kind": "k", "level": "scope-caveat", "summary": "s"}],
+        }));
+        assert_eq!(twice.notes, vec!["k: s".to_string()]);
+    }
+
+    /// What `verdict.notes` carries, for every verdict verb, on the shape of that verb's own
+    /// report: the members each fixture has are the ones the verb's response type has
+    /// (`api/models.rs`, `verify/report.rs`), and the texts of the no-reset notes are their
+    /// producers' own. On
+    /// every verb the object carries each typed note at `soundness-caveat` or `scope-caveat`,
+    /// each plain-string note, and no `info` note; and a note never changes the outcome.
+    ///
+    /// The no-reset fact: the verbs whose report states it with no reset declared carry the
+    /// report's own line, and the object adds no wording of its own: `sv verify-auto` in
+    /// `notes` and the two recoverability verbs in `lift_notes` (their `free-start-values`
+    /// note, a scope caveat), `btor2 game` in its `notes` strings (under the clock-and-reset
+    /// posture). The other RTL verbs report no such note, so the object has the fact in
+    /// `assumptions` only; the row says so (`no_reset_line: None`).
+    #[test]
+    fn every_verdict_verb_carries_its_reports_caveats_and_the_no_reset_fact_it_states() {
+        const FREE_AUTO: &str = "2 register(s) start at any value: the design does not \
+            initialise them and no reset was declared (`--reset SIGNAL=low|high`, API `resets`)";
+        const FREE_LIFT: &str = "2 register(s) start at any value: the design does not \
+            initialise them and no reset was declared, so none was held inactive";
+        const NO_RESET: &str =
+            "No reset was declared, so none is held: every input not pinned is free.";
+        const NEVER_ENABLED: &str = "1 `disable iff` condition(s) are true at every cycle of \
+            this run: the properties under them are never checked";
+        const MERGED: &str = "2 clock domains are merged into one step";
+        const GAME_NO_RESET: &str = "no reset was declared, so none is held: every reset input \
+            is the environment's, and it can hold the design in reset. Declare the reset with \
+            `--reset SIGNAL=low|high` on `btor2 game` (API `resets`), the level at which it is \
+            active; nothing is inferred.";
+        let typed = |kind: &str, level: &str, summary: &str| json!({"kind": kind, "level": level, "summary": summary, "detail": "…", "items": []});
+        let info = || typed("abstraction-posture", "info", "exact engine");
+        struct Row {
+            cli: &'static str,
+            report: Value,
+            /// The lines the object must carry, in order.
+            carried: Vec<String>,
+            /// How the line starts in which this verb's report states that no reset was
+            /// declared; `None` when its report has no such note.
+            no_reset_line: Option<&'static str>,
+        }
+        let recoverability = |cli: &'static str| Row {
+            cli,
+            report: json!({
+                "outcome": "holds", "target": "idle == 1", "pins": [],
+                "lift_notes": [
+                    typed("free-start-values", "scope-caveat", FREE_LIFT),
+                    typed("no-reset-declared", "scope-caveat", NO_RESET),
+                    typed("lift-retry", "info", "the lift re-ran"),
+                ],
+            }),
+            carried: vec![
+                format!("free-start-values: {FREE_LIFT}"),
+                format!("no-reset-declared: {NO_RESET}"),
+            ],
+            no_reset_line: Some("free-start-values: "),
+        };
+        let liveness = |cli: &'static str| Row {
+            cli,
+            report: json!({
+                "outcome": "holds", "property": "G(req -> F grant)", "decided_by": ["ic3"],
+                "notes": ["ic3: the path it found was not confirmed on the concrete simulator"],
+                "lift_notes": [
+                    typed("clock-domains-merged", "soundness-caveat", MERGED),
+                    typed("lift-retry", "info", "the lift re-ran"),
+                ],
+            }),
+            carried: vec![
+                "ic3: the path it found was not confirmed on the concrete simulator".to_string(),
+                format!("clock-domains-merged: {MERGED}"),
+            ],
+            no_reset_line: None,
+        };
+        let rows = vec![
+            Row {
+                cli: "sv verify-auto",
+                report: json!({
+                    "properties": [{"name": "a_ok", "outcome": "holds"}],
+                    "unsupported": [],
+                    "assumptions": {"applied": []},
+                    "notes": [
+                        info(),
+                        typed("free-start-values", "scope-caveat", FREE_AUTO),
+                        typed("disable-iff-never-enabled", "soundness-caveat", NEVER_ENABLED),
+                    ],
+                }),
+                carried: vec![
+                    format!("free-start-values: {FREE_AUTO}"),
+                    format!("disable-iff-never-enabled: {NEVER_ENABLED}"),
+                ],
+                no_reset_line: Some("free-start-values: "),
+            },
+            liveness("sv verify-liveness"),
+            recoverability("sv verify-recoverability"),
+            Row {
+                // The report has no note list of any kind.
+                cli: "btor2 verify",
+                report: json!({
+                    "outcome": "holds", "reachable_by": [], "unreachable_by": ["ic3"],
+                    "contradiction": false,
+                }),
+                carried: Vec::new(),
+                no_reset_line: None,
+            },
+            liveness("btor2 verify-liveness"),
+            recoverability("btor2 verify-recoverability"),
+            Row {
+                // Its notes are per property, inside `justice[]`: none is a run-level caveat.
+                cli: "btor2 verify-liveness --justice",
+                report: json!({
+                    "outcome": "holds", "converted_from_aiger": false,
+                    "justice": [{
+                        "index": 0, "size": 1, "outcome": "holds", "decided_by": ["k-liveness"],
+                        "notes": ["decided at k = 2"],
+                    }],
+                }),
+                carried: Vec::new(),
+                no_reset_line: None,
+            },
+            Row {
+                cli: "btor2 game",
+                report: json!({
+                    "outcome": "holds", "detail": "", "realizable": true, "good": "idle == 1",
+                    "controllable": ["req"],
+                    "notes": [GAME_NO_RESET],
+                }),
+                carried: vec![GAME_NO_RESET.to_string()],
+                no_reset_line: Some("no reset was declared, so none is held"),
+            },
+            Row {
+                cli: "verify",
+                report: json!({
+                    "project": "P",
+                    "property_verdicts": [{"property": "alive", "outcome": "holds"}],
+                    "safety_cube_results": [
+                        {"source_id": "fsm", "property": "a_ok", "verdict": "holds"},
+                    ],
+                    "safety_cube_notes": [
+                        {"source_id": "fsm", "kind": "free-start-values",
+                         "level": "scope-caveat", "summary": FREE_AUTO, "detail": "…"},
+                        {"source_id": "fsm", "kind": "abstraction-posture", "level": "info",
+                         "summary": "exact engine", "detail": "…"},
+                    ],
+                }),
+                carried: vec![format!("fsm: free-start-values: {FREE_AUTO}")],
+                // An `sv-yosys` source of a project: the safety-cube run's own note. The
+                // project's resets are declared per source in its file, so `assumptions.resets`
+                // reads `not-applicable` for the verb all the same.
+                no_reset_line: Some("fsm: free-start-values: "),
+            },
+            Row {
+                cli: "context eval",
+                report: json!({
+                    "success": true, "outcome": "holds",
+                    "results": [{"formula_name": "f", "outcome": "holds"}],
+                    "sanity": [],
+                    "notes": ["[mununu#592] label `go` is controllable in `Ctl` but `Plant` carries it too"],
+                }),
+                carried: vec![
+                    "[mununu#592] label `go` is controllable in `Ctl` but `Plant` carries it too"
+                        .to_string(),
+                ],
+                no_reset_line: None,
+            },
+            Row {
+                // The response has no note list.
+                cli: "context synth",
+                report: json!({
+                    "success": true, "outcome": "holds", "realizable": true, "diagnostics": {},
+                }),
+                carried: Vec::new(),
+                no_reset_line: None,
+            },
+        ];
+        // Exhaustive over the verbs: a verdict verb with no row fails here, and so does a row
+        // for something that is no verdict verb.
+        for verb in VERDICT_VERBS {
+            assert_eq!(
+                rows.iter().filter(|r| r.cli == verb.cli).count(),
+                1,
+                "`{}` has no fixture row, or more than one",
+                verb.cli
+            );
+        }
+        assert_eq!(rows.len(), VERDICT_VERBS.len());
+        for row in &rows {
+            let verb = verb_for_cli(row.cli).expect("a verdict verb");
+            // No reset declared on an RTL verb; a verb that reads no RTL declares none.
+            let declared = if verb.rtl {
+                DeclaredInputs::rtl(&[], &[])
+            } else {
+                DeclaredInputs::not_rtl()
+            };
+            let verdict = RunVerdict::derive(&row.report, &declared);
+            assert_eq!(verdict.notes, row.carried, "`{}`", row.cli);
+            assert!(
+                !verdict
+                    .notes
+                    .iter()
+                    .any(|l| l.contains("abstraction-posture") || l.contains("lift-retry")),
+                "`{}`: an `info` note is not a caveat: {:?}",
+                row.cli,
+                verdict.notes
+            );
+            let resets = serde_json::to_value(&verdict.assumptions.resets).unwrap_or_default();
+            assert_eq!(
+                resets,
+                if verb.rtl {
+                    json!("none-declared")
+                } else {
+                    json!("not-applicable")
+                },
+                "`{}`",
+                row.cli
+            );
+            let no_reset_lines: Vec<&String> = verdict
+                .notes
+                .iter()
+                .filter(|l| l.to_ascii_lowercase().contains("no reset was declared"))
+                .collect();
+            match row.no_reset_line {
+                Some(start) => assert!(
+                    no_reset_lines.iter().any(|l| l.starts_with(start)),
+                    "`{}`: the no-reset line is the report's own: {:?}",
+                    row.cli,
+                    verdict.notes
+                ),
+                None => assert!(
+                    no_reset_lines.is_empty(),
+                    "`{}`: the object words no line the report does not have: {:?}",
+                    row.cli,
+                    verdict.notes
+                ),
+            }
+            // Rule 4: the same report without its notes has the same outcome.
+            let mut bare = row.report.clone();
+            if let Some(o) = bare.as_object_mut() {
+                for list in NOTE_LISTS {
+                    o.remove(*list);
+                }
+            }
+            let without = RunVerdict::derive(&bare, &declared);
+            assert_eq!(verdict.outcome, without.outcome, "`{}`", row.cli);
+            assert_eq!(verdict.counts, without.counts, "`{}`", row.cli);
+            assert!(without.notes.is_empty(), "`{}`", row.cli);
+        }
     }
 
     #[test]
