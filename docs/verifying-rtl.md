@@ -2470,9 +2470,51 @@ holds exactly when no reachable state starts a match of the antecedent.
 | a security-countermeasure chain under a fault posture | checked by the posture's own question (§"The fault-injection posture"), and reported the same way |
 | a `@mununu_guarantee` / template row, a row taken from `--resume-from` | not checked |
 | contradictory `assume` statements | an implication is withheld (no state satisfies its antecedent under them); every other HOLDS keeps the `assumptions-contradictory` caveat |
+| any assertion under a `disable iff` that is true at every cycle of the run | not asked: the row is withheld as `never-checked-disable-iff` (next section) |
 
 `btor2 verify` and the `verify` project path take a formula the user wrote, with no antecedent to
 ask about; they are unchanged.
+
+### A pass under a `disable iff` that is never false: `never-checked-disable-iff` (mununu#1426)
+
+> Source of truth: [`flag_never_enabled_disables`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`withheld_reason`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`TranslationReport::property_disables`](../crates/mununu-core/src/adapter/slang/translate.rs) — surface: (CLI+API)
+
+**The rule, applied to a disable.** An assertion under a `disable iff` whose condition is true at
+every cycle of the run is never checked, and the engines answer HOLDS for it whatever the design
+does. It is reported **`unknown`**, never `holds`. The condition is true at every cycle when it
+reads a signal the run holds: a declared reset, held at its inactive value, or an input held by
+`--pin`. The usual cause is a reset declared with the wrong active level:
+
+```bash
+# `disable iff (!rst_n)` on an active-low reset, declared active high: `rst_n` is held at 0
+mununu sv verify-auto fifo_simple.sv --reset rst_n=high
+```
+
+```
+  UNKNOWN  fifo_ctl_sva_a_bound
+        bottom-reason [never-checked-disable-iff]: the engines answered HOLDS, and it is withheld: NEVER
+        CHECKED — this assertion stands under a `disable iff` whose condition, `(!(rst_n))` as the
+        property reads it, is true at every cycle of this run: `rst_n` is held at 0 by the reset
+        declaration `--reset rst_n=high` (API `resets`). … To have it checked: if `rst_n` is active
+        low, declare it so (`--reset rst_n=low`); …
+```
+
+The transcript above is the form of the row, written from the code and not yet taken from a run
+in the image. With `--reset rst_n=low` the same assertions are checked: the issue's `a_bound`
+(`count <= 2` on a FIFO that fills to 4) is `violated`.
+
+On the API the row carries `outcome: "unknown"`, `bottom_reason.kind:
+"never-checked-disable-iff"` (`determinism: "reproducible"`) and `vacuity.kind:
+"disable-iff-never-enabled"`; the report keeps its `disable-iff-never-enabled` soundness caveat,
+which lists the conditions. The same holds for a signal held by `--pin` (the reason names the
+pin). A `violated` is never withheld, and a `cover` under such a disable is unreachable, as before.
+
+- engine: none. The fact is read off the run's set-up: the condition, with the held values in
+  place, folds to true. No question is asked, and the antecedent check above is not run on a
+  row that was never checked.
+- What is not covered: a condition that is true at every cycle for a reason the set-up does not
+  show (a signal the design itself never lowers). An implication under it is still caught by the
+  antecedent check; an assertion with no antecedent keeps its `holds`.
 
 ### Process-wide memory ceiling: `MUNUNU_MAX_PROCESS_MEMORY_BYTES` (mununu#490, default revised in #504)
 
@@ -2991,7 +3033,9 @@ with no effect, and refused together with `--reset`. When a
 disable is true at the held values (a wrong-polarity condition such as `disable iff (rst_ni)` on
 an active-low reset, alone or inside a compound) it is true at every cycle of the run: the
 property is never checked, and the report carries a **`disable-iff-never-enabled`** soundness
-caveat listing the conditions; a HOLDS there says nothing about the design. A `cover` under a disable is read as "some run reaches the body while
+caveat listing the conditions; a HOLDS there says nothing about the design, and since mununu#1426
+it is not reported: the row is `unknown` with `bottom_reason.kind = "never-checked-disable-iff"`
+(§"A pass under a `disable iff` that is never false"). A `cover` under a disable is read as "some run reaches the body while
 not disabled" (`!c && body`); it was read as "reaches the disable or the body", reached wherever
 the disable was. A cover whose sequence has a cycle with nothing to guard (`a ##1 b ##2 c`)
 is refused under a disable: a hit disabled in the gap would count.

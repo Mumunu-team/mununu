@@ -293,6 +293,11 @@ pub struct TranslationReport {
     /// source of a pin (mununu#1339): `sv verify-auto` reads it to say when the pinned
     /// resets leave a condition true at every cycle.
     pub disable_conditions: Vec<String>,
+    /// mununu#1426 — which translated property stands under which of those conditions, as
+    /// `(property name, condition)`: one pair per kept `disable iff` of the property (a constant
+    /// condition is not listed). `sv verify-auto` reads it to say WHICH rows a condition that
+    /// is true at every cycle leaves unchecked.
+    pub property_disables: Vec<(String, String)>,
     /// mununu#897 — every instance occurrence in the elaborated design as `(module, prefix)`:
     /// the body's definition name and the hierarchical prefix its registers carry after the
     /// flatten (`""` for the top, `"u_rx."`, `"gen_cnts[1].u_ack_sm."`). What lets an annotation
@@ -678,8 +683,20 @@ pub fn translate_ast_json_with_source(
             m.exprs.clear();
             m.shadows.clear();
         });
-        match translate_one(spec, kind, &mut report.disable_conditions) {
+        // The conditions of this property alone; the report keeps the deduplicated union, and
+        // (mununu#1426) which translated property each one guards.
+        let mut own_disables: Vec<String> = Vec::new();
+        let translated = translate_one(spec, kind, &mut own_disables);
+        for cond in &own_disables {
+            if !report.disable_conditions.contains(cond) {
+                report.disable_conditions.push(cond.clone());
+            }
+        }
+        match translated {
             Ok(formula) => {
+                report
+                    .property_disables
+                    .extend(own_disables.into_iter().map(|c| (name.clone(), c)));
                 // mununu#1411 — before the minted expressions are taken below: the antecedent's
                 // atoms are the formula's own, so this mints nothing the formula did not.
                 let antecedent_never = antecedent_never_formula(spec, kind);
@@ -6247,6 +6264,19 @@ mod tests {
                 vec![D.to_string()],
                 "a compound condition is recorded like any other: {at}"
             );
+            // mununu#1426 — and each property is recorded under it, by name.
+            let under: Vec<(&str, &str)> = report
+                .property_disables
+                .iter()
+                .map(|(name, cond)| (name.as_str(), cond.as_str()))
+                .collect();
+            let expected: Vec<(&str, &str)> = report
+                .translated
+                .iter()
+                .map(|t| (t.name.as_str(), D))
+                .collect();
+            assert_eq!(report.translated.len(), 3, "{at}");
+            assert_eq!(under, expected, "{at}");
         }
     }
 

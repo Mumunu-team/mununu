@@ -119,6 +119,7 @@ const PASSES: &[(&str, Time)] = &[
         Time::Bounded("under_slice_naming_its_stop("),
     ),
     ("withhold_vacuous_passes", Time::NoSearch),
+    ("flag_never_enabled_disables", Time::NoSearch),
     (
         "check_assertion_antecedents",
         Time::Bounded("Budget::child("),
