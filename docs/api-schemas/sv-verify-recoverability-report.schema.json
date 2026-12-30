@@ -1,6 +1,38 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "CellRuns": {
+      "description": "One cell's values over a whole path, as runs (`encoding: \"runs\"`, mununu#1258).",
+      "properties": {
+        "bits": {
+          "description": "The cell's width in bits.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "register": {
+          "type": "string"
+        },
+        "role": {
+          "description": "Where a step would list the cell: `\"state\"`, `\"inputs\"` or `\"monitor\"`.",
+          "type": "string"
+        },
+        "runs": {
+          "description": "In step order, without overlap. A step no run covers does not show the cell.",
+          "items": {
+            "$ref": "#/definitions/ValueRun"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "bits",
+        "register",
+        "role",
+        "runs"
+      ],
+      "type": "object"
+    },
     "CellSource": {
       "description": "Where a trace cell lives in the RTL (2026-10-29).",
       "properties": {
@@ -242,7 +274,7 @@
       "type": "object"
     },
     "SliceCycle": {
-      "description": "One cycle of a counterexample's trace-relative slice (2026-10-30).",
+      "description": "A slice entry as written: one cycle, or under `encoding: \"runs\"` a run of consecutive cycles with the same lines.",
       "properties": {
         "cycle": {
           "description": "The step of the trace whose values these lines decided (the transition out of it).",
@@ -255,6 +287,15 @@
             "$ref": "#/definitions/SliceLine"
           },
           "type": "array"
+        },
+        "through": {
+          "description": "Under `encoding: \"runs\"`, when the same lines decided every cycle from `cycle` to this one, inclusive (mununu#1258). Absent on an entry for one cycle.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -358,10 +399,23 @@
       "type": "object"
     },
     "Trace": {
-      "description": "The one counterexample shape of 0.5, shared by every verb that returns a path: RTL rows fill `state` / `inputs` / `faults`, CTXDSL rows fill `state_name` / `labels`. A two-player strategy stays its own object, and the counterstrategy graph stays a view.",
+      "description": "What a [`Trace`] is written as: the same fields, with `length` always, and on a long path `encoding: \"runs\"`, `runs` in place of `steps`, and `slice` entries that span cycles.",
       "properties": {
+        "encoding": {
+          "description": "Absent: every step is in `steps`. `\"runs\"` (mununu#1258): the path has more than 1,000 steps, `steps` is empty, and `runs` holds every cell's value at every step — nothing is left out. `slice` entries then carry `through`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "kind": {
           "$ref": "#/definitions/TraceKind"
+        },
+        "length": {
+          "description": "The number of steps of the path (mununu#1258), whichever way they are written: the length of `steps`, or the number of steps `runs` describe.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
         },
         "localization": {
           "anyOf": [
@@ -399,6 +453,13 @@
               "type": "null"
             }
           ]
+        },
+        "runs": {
+          "description": "Under `encoding: \"runs\"`: one entry per cell (a register, an input, a cell the verifier added), in the order of the first step that shows it, each with its values over the whole path as runs.",
+          "items": {
+            "$ref": "#/definitions/CellRuns"
+          },
+          "type": "array"
         },
         "slice": {
           "description": "The trace-relative slice (2026-10-30): per cycle, the RTL lines that decided the values the property read — the branches taken and the operands that controlled them, nothing else ([`crate::adapter::yosys::netlist::Netlist::slice`]). Empty when unavailable; `slice_status` says why, and whether an unevaluated cell widened it.",
@@ -441,6 +502,7 @@
       },
       "required": [
         "kind",
+        "length",
         "steps"
       ],
       "type": "object"
@@ -614,6 +676,51 @@
       },
       "required": [
         "cycle"
+      ],
+      "type": "object"
+    },
+    "ValueRun": {
+      "description": "A run of consecutive steps of one cell: the value at `from`, and how it moves to `through`.",
+      "properties": {
+        "from": {
+          "description": "The first step of the run.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "hex": {
+          "description": "The value at `from`: `0x` + the value zero-padded to the cell's width.",
+          "type": "string"
+        },
+        "stride": {
+          "description": "Absent: the cell holds the value over the whole run. Present: a counter — the value at step `from + k` is `value + k × stride`, modulo 2^`bits` (a down-counter's stride is 2^`bits` − 1). Only on a cell of at most 64 bits.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "through": {
+          "description": "The last step of the run, inclusive.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "value": {
+          "description": "The value at `from` when it fits 64 bits, else `null` (read `hex`).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "from",
+        "hex",
+        "through"
       ],
       "type": "object"
     },
