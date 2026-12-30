@@ -903,6 +903,15 @@ mod tests {
                 }
             }
         }
+        // The same register under the DECLARED reset starts at the reset value
+        // (`inject_reset_init`), so nothing is left to name.
+        let declared_model = tied(&initialised, &[("rst_n", 1)], &[]);
+        assert!(declared_model.contains("init 2 5 "), "{declared_model}");
+        assert_eq!(
+            tied_not_declared(&declared_model, &atoms(&["cnt"]), none),
+            None,
+            "{declared_model}"
+        );
         // And held in reset when pinned at the reset level.
         assert!(
             held_in_reset(&tied(&initialised, &[], &[("rst_n", 0)]), &atoms(&["cnt"])).is_some()

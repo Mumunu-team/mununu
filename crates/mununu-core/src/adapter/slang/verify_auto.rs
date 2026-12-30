@@ -7319,6 +7319,14 @@ pub(crate) fn flag_held_in_reset(report: &mut AutoVerifyReport, model_btor2: &st
         return;
     };
     let mut note: Option<VerificationNote> = None;
+    // mununu#1431 — the declared resets, by name (`gated_resets` is `NAME=VALUE`).
+    let declared: Vec<String> = report
+        .diagnostics
+        .gated_resets
+        .iter()
+        .map(|g| g.split('=').next().unwrap_or(g).to_string())
+        .collect();
+    let mut tied_note: Option<VerificationNote> = None;
     for p in report
         .properties
         .iter_mut()
@@ -7329,6 +7337,16 @@ pub(crate) fn flag_held_in_reset(report: &mut AutoVerifyReport, model_btor2: &st
         };
         let atoms = crate::adapter::btor2::symbolic_bitblast::formula_seed_atoms(&formula);
         let Some(held) = frozen.read_by(&atoms) else {
+            // mununu#1431 — a row that holds and reads a register a pin keeps at a start
+            // value the design's reset would replace: the row keeps its HOLDS (it is correct
+            // for the design as pinned), the report says so once, and the strict reading of
+            // the run is `unknown` (`run_verdict::strict_reading`).
+            if tied_note.is_none()
+                && let Some(tied) = frozen.tied_not_declared(&atoms, &declared)
+            {
+                tied_note =
+                    Some(crate::adapter::btor2::held_in_reset::tied_not_declared_note(&tied));
+            }
             continue;
         };
         let model_note = crate::adapter::btor2::held_in_reset::held_in_reset_note(&held);
@@ -7339,10 +7357,10 @@ pub(crate) fn flag_held_in_reset(report: &mut AutoVerifyReport, model_btor2: &st
         });
         note.get_or_insert(model_note);
     }
-    if let Some(note) = note
-        && !report.notes.iter().any(|n| n.kind == note.kind)
-    {
-        report.notes.push(note);
+    for note in [note, tied_note].into_iter().flatten() {
+        if !report.notes.iter().any(|n| n.kind == note.kind) {
+            report.notes.push(note);
+        }
     }
     withhold_vacuous_passes(report);
 }
@@ -19944,6 +19962,238 @@ module uart_tx(); endmodule"#;
             flag_held_in_reset(&mut free, &model(tie));
             assert_eq!(outcomes(&free), outcomes(&report()), "{tie}");
             assert!(free.notes.is_empty(), "{tie}: {:?}", free.notes);
+        }
+    }
+
+    /// mununu#1431 — the seam between the model's fact and the report for a reset tied with a
+    /// pin and not declared: a row that holds and reads a register left at a start value the
+    /// reset would replace KEEPS its HOLDS (it is correct for the design as pinned), the
+    /// report carries the `reset-tied-not-declared` note once, and the strict reading of the
+    /// run is `unknown`. Declared, the same tie says nothing.
+    #[test]
+    fn x1431_a_holds_beside_a_reset_pinned_and_not_declared_is_kept_and_noted() {
+        use crate::adapter::btor2::held_in_reset::RESET_TIED_NOT_DECLARED;
+        use crate::run_verdict::{DeclaredInputs, RunVerdict, verb_for_cli};
+        // `logic [1:0] q = 0; if (!rst_n) q <= 3; else if (step && q < 2) q <= q + 1;` with
+        // `rst_n` tied to 1, and `seen`, which no reset writes.
+        const PINNED: &str = "1 sort bitvec 1\n3 one 1 rst_n\n4 input 1 step\n5 sort bitvec 2\n\
+             6 const 5 00\n7 state 5 q\n8 init 5 7 6\n10 const 5 11\n11 const 5 01\n\
+             12 add 5 7 11\n13 const 5 10\n14 ult 1 7 13\n15 and 1 4 14\n16 ite 5 15 12 7\n\
+             17 ite 5 3 16 10\n18 next 5 7 17\n19 state 1 seen\n20 or 1 19 4\n21 next 1 19 20\n";
+        let prop = |name: &str, formula: &str, outcome: VerifyOutcome| PropertyVerdict {
+            name: name.into(),
+            label: None,
+            kind: SvaKind::Assert,
+            formula: formula.into(),
+            outcome,
+            seeded_predicates: Vec::new(),
+            counterexample: None,
+            bottom_reason: None,
+            decided_by: Some("exact-symbolic".into()),
+            vacuity: None,
+            portfolio: None,
+        };
+        let report = |declared: &[&str], reads: &str| AutoVerifyReport {
+            properties: vec![prop(
+                "never3",
+                &format!("nu X. (({reads}) && [] X)"),
+                VerifyOutcome::Holds,
+            )],
+            diagnostics: ModelDiagnostics {
+                gated_resets: declared.iter().map(|d| d.to_string()).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let verb = verb_for_cli("sv verify-auto").expect("a verdict verb");
+        let run_verdict = |report: &AutoVerifyReport| {
+            let doc = serde_json::json!({
+                "properties": report.properties.iter().map(|p| serde_json::json!({
+                    "name": p.name, "formula": p.formula, "outcome": p.outcome.label(),
+                })).collect::<Vec<_>>(),
+                "unsupported": [],
+                "notes": report.notes.iter().map(|n| serde_json::json!({
+                    "kind": n.kind, "level": n.level.label(), "summary": n.summary,
+                })).collect::<Vec<_>>(),
+            });
+            RunVerdict::derive(
+                &doc,
+                &DeclaredInputs::rtl(verb, &[], &["rst_n=1".to_string()]),
+            )
+        };
+
+        // Pinned, not declared, and the row reads `q`.
+        let mut pinned = report(&[], "q != 3");
+        flag_held_in_reset(&mut pinned, PINNED);
+        assert!(matches!(pinned.properties[0].outcome, VerifyOutcome::Holds));
+        assert!(pinned.properties[0].vacuity.is_none());
+        let notes: Vec<&VerificationNote> = pinned
+            .notes
+            .iter()
+            .filter(|n| n.kind == RESET_TIED_NOT_DECLARED)
+            .collect();
+        assert_eq!(notes.len(), 1, "{:?}", pinned.notes);
+        assert_eq!(notes[0].level, NoteLevel::ScopeCaveat);
+        assert!(
+            notes[0]
+                .summary
+                .contains("q starts at 0 and is loaded with 3")
+                && notes[0].summary.contains("--reset rst_n=low|high"),
+            "{}",
+            notes[0].summary
+        );
+        let run = run_verdict(&pinned);
+        assert_eq!(run.outcome.as_str(), "holds");
+        assert_eq!(run.strict_outcome.as_str(), "unknown");
+        assert_eq!(
+            run.strict_reason.as_deref(),
+            Some(notes[0].summary.as_str())
+        );
+        // Idempotent.
+        flag_held_in_reset(&mut pinned, PINNED);
+        assert_eq!(
+            pinned
+                .notes
+                .iter()
+                .filter(|n| n.kind == RESET_TIED_NOT_DECLARED)
+                .count(),
+            1
+        );
+
+        // The row reads a register the reset does not write: nothing to say, strict `holds`.
+        let mut other = report(&[], "seen == 0");
+        flag_held_in_reset(&mut other, PINNED);
+        assert!(other.notes.is_empty(), "{:?}", other.notes);
+        assert_eq!(run_verdict(&other).strict_outcome.as_str(), "holds");
+
+        // The tie is the declared reset's: the start state is the reset's, nothing to say.
+        let mut declared = report(&["rst_n=1"], "q != 3");
+        flag_held_in_reset(&mut declared, PINNED);
+        assert!(declared.notes.is_empty(), "{:?}", declared.notes);
+    }
+
+    /// mununu#1431 — the issue's three designs through `sv verify-auto`, under every way the
+    /// reset can be given. `q != 3` is false in the first cycle after a real reset (the reset
+    /// loads 3). What varies: the register's start value (a declaration initializer of 0, or
+    /// none), the reset (synchronous, asynchronous), and the declaration (`--reset`, none,
+    /// `--pin` only).
+    ///
+    /// | design | `--reset rst_n=low` | no reset | `--pin rst_n=1` |
+    /// |---|---|---|---|
+    /// | `u1`: initializer 0, synchronous reset to 3 | `violated` (was `holds`) | `violated` | `holds`, noted, strict `unknown` (was strict `holds`) |
+    /// | `u1b`: no initializer | `violated` | `violated` | `violated` (free start) |
+    /// | `u1c`: initializer 0, asynchronous reset to 3 | `violated` (was `holds`) | `violated` | `holds`, noted, strict `unknown` |
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1431_a_register_with_an_initializer_starts_at_its_reset_value_under_a_declared_reset() {
+        use crate::adapter::btor2::held_in_reset::RESET_TIED_NOT_DECLARED;
+        use crate::run_verdict::{DeclaredInputs, RunVerdict, verb_for_cli};
+        let design = |name: &str, initializer: &str, sensitivity: &str| {
+            format!(
+                "module {name} (input logic clk, input logic rst_n, input logic step, \
+                 output logic [1:0] q);\n\
+                 \x20   logic [1:0] q_r{initializer};\n\
+                 \x20   always_ff @({sensitivity}) begin\n\
+                 \x20       if (!rst_n) q_r <= 2'd3;\n\
+                 \x20       else if (step && q_r < 2'd2) q_r <= q_r + 2'd1;\n\
+                 \x20   end\n\
+                 \x20   assign q = q_r;\n\
+                 \x20   p_never3: assert property (@(posedge clk) q != 2'd3);\n\
+                 endmodule\n"
+            )
+        };
+        let verb = verb_for_cli("sv verify-auto").expect("a verdict verb");
+        // (the design, its initializer, its sensitivity list, the outcome under `--pin` only)
+        let designs = [
+            ("u1", " = 2'd0", "posedge clk", "holds"),
+            ("u1b", "", "posedge clk", "violated"),
+            ("u1c", " = 2'd0", "posedge clk or negedge rst_n", "holds"),
+        ];
+        for (name, initializer, sensitivity, pinned_outcome) in designs {
+            let sources = vec![(format!("{name}.sv"), design(name, initializer, sensitivity))];
+            let yopts = YosysOptions {
+                top: Some(name.to_string()),
+                ..Default::default()
+            };
+            let run = |resets: &[(&str, u64)], pins: &[(&str, u64)]| {
+                let report = verify_auto(
+                    &sources,
+                    &yopts,
+                    &VerifyAutoOptions {
+                        exact_symbolic: true,
+                        resets: resets.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+                        config_values: pins.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+                        ..Default::default()
+                    },
+                )
+                .expect("verify_auto runs");
+                let doc = serde_json::json!({
+                    "properties": report.properties.iter().map(|p| serde_json::json!({
+                        "name": p.name, "formula": p.formula, "outcome": p.outcome.label(),
+                    })).collect::<Vec<_>>(),
+                    "unsupported": [],
+                    "notes": report.notes.iter().map(|n| serde_json::json!({
+                        "kind": n.kind, "level": n.level.label(), "summary": n.summary,
+                        "property": n.property,
+                    })).collect::<Vec<_>>(),
+                });
+                let declared: Vec<String> =
+                    resets.iter().map(|(n, _)| format!("{n}=low")).collect();
+                let pinned: Vec<String> = pins.iter().map(|(n, v)| format!("{n}={v}")).collect();
+                let verdict =
+                    RunVerdict::derive(&doc, &DeclaredInputs::rtl(verb, &declared, &pinned));
+                (report, verdict)
+            };
+
+            let (report, verdict) = run(&[("rst_n", 1)], &[]);
+            eprintln!(
+                "  {name}, --reset rst_n=low: {:?}",
+                report.properties[0].outcome
+            );
+            assert_eq!(
+                verdict.outcome.as_str(),
+                "violated",
+                "{name}: after reset `q` is 3: {:?}",
+                report.properties
+            );
+            assert_eq!(verdict.strict_outcome.as_str(), "violated", "{name}");
+
+            let (report, verdict) = run(&[], &[]);
+            eprintln!("  {name}, no reset: {:?}", report.properties[0].outcome);
+            assert_eq!(
+                verdict.outcome.as_str(),
+                "violated",
+                "{name}: the reset is free"
+            );
+
+            let (report, verdict) = run(&[], &[("rst_n", 1)]);
+            eprintln!(
+                "  {name}, --pin rst_n=1: {:?}",
+                report.properties[0].outcome
+            );
+            assert_eq!(verdict.outcome.as_str(), pinned_outcome, "{name}, pin only");
+            let noted = report
+                .notes
+                .iter()
+                .any(|n| n.kind == RESET_TIED_NOT_DECLARED);
+            assert_eq!(
+                noted,
+                pinned_outcome == "holds",
+                "{name}: {:?}",
+                report.notes
+            );
+            if pinned_outcome == "holds" {
+                assert_eq!(
+                    verdict.strict_outcome.as_str(),
+                    "unknown",
+                    "{name}, pin only"
+                );
+                let reason = verdict.strict_reason.as_deref().unwrap_or_default();
+                assert!(
+                    reason.contains("`rst_n` is tied") && reason.contains("--reset rst_n=low|high"),
+                    "{name}: {reason}"
+                );
+            }
         }
     }
 
