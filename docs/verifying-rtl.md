@@ -727,6 +727,31 @@ of that second search that PROVES `bad` unreachable is a contradiction, not a no
 `unknown` with `contradiction: true`, that member joins `unreachable_by` beside `reachable_by`, no trace ships, and
 `trace_unavailable_reason` says so; a `sv verify-auto` row goes to `unknown` with `bottom_reason: engine-contradiction`. That alarm is the row's verdict for the run: no later portfolio member and no rescue runs the row, and a verdict another member returned for it is named in the reason, not adopted (mununu#1368).
 
+### A long counterexample is written as runs (mununu#1258)
+
+> Source of truth: [`Trace::wire`](../crates/mununu-core/src/trace.rs#L933) — surface: (CLI+API) — every `--json` report and API response that carries a `trace`
+
+Every `trace` has **`length`**, the number of steps of the path. A path of at most 1,000 steps is
+written as before, one object per step in `steps`. A longer one is written whole in another form,
+and says so with **`encoding: "runs"`**:
+
+- `steps` is empty, and **`runs`** has one entry per cell — `register`, `role` (`"state"`,
+  `"inputs"` or `"monitor"`: where a step would list it), `bits`, and its `runs` over the path.
+- A run is `{from, through, value, hex}`: the cell holds that value from step `from` to step
+  `through`, inclusive. With **`stride`**, the cell counts: its value at step `from + k` is
+  `value + k × stride` modulo 2^`bits` (a down-counter's stride is 2^`bits` − 1). A cell wider than
+  64 bits has `value: null`, its value in `hex`, and never a stride. A step no run of a cell covers
+  does not show that cell.
+- A **`slice`** entry covers the cycles from `cycle` to **`through`** when the same lines decided
+  each of them.
+
+Nothing is left out: the steps can be rebuilt from the runs. `loop_start` and the cycles of
+`repair_candidates` index the path as before. A long path whose steps carry something that is not
+a cell — an injected fault, a CTXDSL label or state name — is written as steps whatever its length.
+The 419,201-step counterexample of `examples/verify/v13_video_timing_raster_twin` was an 806 MB
+report in the step form (2026-11-24, debug build). The text report is not changed: it prints every
+step.
+
 ### Replaying a counterexample under Verilator: `--emit-testbench` (2026-10-24)
 
 > Source of truth: [`counterexample_testbench`](../crates/mununu-core/src/adapter/verilator/replay.rs#L253) — surface: (CLI+API)

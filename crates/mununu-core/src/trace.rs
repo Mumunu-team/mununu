@@ -678,47 +678,309 @@ impl ReplayResultView {
 /// The one counterexample shape of 0.5, shared by every verb that returns a path: RTL rows fill
 /// `state` / `inputs` / `faults`, CTXDSL rows fill `state_name` / `labels`. A two-player
 /// strategy stays its own object, and the counterstrategy graph stays a view.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "api", derive(schemars::JsonSchema))]
+///
+/// In memory a trace always holds its steps. What is written (JSON, and the published schema)
+/// is [`TraceWire`], built in the one place every report passes through, this type's
+/// `Serialize`: a path longer than [`RUN_ENCODED_ABOVE`] steps ships its cells as runs
+/// (mununu#1258). The fields are documented on the wire type, which is what a consumer reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trace {
     pub kind: TraceKind,
     pub steps: Vec<TraceStep>,
+    pub loop_start: Option<usize>,
+    pub unreachable_target: Vec<String>,
+    pub replay: Option<TraceReplay>,
+    pub sources: Vec<CellSource>,
+    pub slice: Vec<SliceCycle>,
+    pub slice_status: Option<SliceStatus>,
+    pub repair_candidates: Vec<RepairCandidate>,
+    pub localization: Option<RepairStatus>,
+}
+
+/// mununu#1258 — a path of more steps than this is written run-length encoded. A step of an RTL
+/// trace is a few hundred bytes (each cell as `{register, value, hex, bits}`), so a path of a
+/// thousand steps is under a megabyte as it stands; the 419,201-step path of a video-timing
+/// counter was 806 MB.
+pub const RUN_ENCODED_ABOVE: usize = 1_000;
+
+/// What a [`Trace`] is written as: the same fields, with `length` always, and on a long path
+/// `encoding: "runs"`, `runs` in place of `steps`, and `slice` entries that span cycles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "api", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "api", schemars(rename = "Trace"))]
+pub struct TraceWire<'a> {
+    pub kind: &'a TraceKind,
+    /// The number of steps of the path (mununu#1258), whichever way they are written: the
+    /// length of `steps`, or the number of steps `runs` describe.
+    pub length: usize,
+    /// Absent: every step is in `steps`. `"runs"` (mununu#1258): the path has more than 1,000
+    /// steps, `steps` is empty, and `runs` holds every cell's value at every step — nothing is
+    /// left out. `slice` entries then carry `through`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<&'static str>,
+    pub steps: &'a [TraceStep],
+    /// Under `encoding: "runs"`: one entry per cell (a register, an input, a cell the verifier
+    /// added), in the order of the first step that shows it, each with its values over the
+    /// whole path as runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<CellRuns>,
+
     /// For a `lasso`: the index into `steps` the last step loops back to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_start: Option<usize>,
     /// For `unreachable`: the target atoms no path reaches.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unreachable_target: Vec<String>,
+    #[serde(default, skip_serializing_if = "no_items")]
+    pub unreachable_target: &'a [String],
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replay: Option<TraceReplay>,
+    pub replay: Option<&'a TraceReplay>,
     /// Where each cell the trace shows lives in the RTL (2026-10-29): the legend, in the order
     /// of the first step's cells. Empty when the source map is unavailable (`diagnostics.source_map`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sources: Vec<CellSource>,
+    #[serde(default, skip_serializing_if = "no_items")]
+    pub sources: &'a [CellSource],
     /// The trace-relative slice (2026-10-30): per cycle, the RTL lines that decided the values the
     /// property read — the branches taken and the operands that controlled them, nothing else
     /// ([`crate::adapter::yosys::netlist::Netlist::slice`]). Empty when unavailable; `slice_status`
     /// says why, and whether an unevaluated cell widened it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub slice: Vec<SliceCycle>,
+    pub slice: Vec<SliceCycleWire<'a>>,
     /// `exact` (every cell on the path was evaluated), `widened` (a cell type the evaluator does
     /// not know kept its whole fan-in — the slice is never smaller than the truth) or
     /// `unavailable` (no netlist, source lines rewritten by the oracle's sv2v, no public net among the
     /// property's atoms), with the reason. Absent on a trace no slice was attempted for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slice_status: Option<SliceStatus>,
+    pub slice_status: Option<&'a SliceStatus>,
     /// Repair candidates (2026-10-30, `--localize`): with this trace's inputs fixed, the registers
     /// whose next-state function, if free at the named cycles, would let the property survive the
     /// whole trace — candidates, never causes ([`crate::adapter::btor2::repair`]). Empty when
     /// localisation was not requested or found none; `localization` says which.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub repair_candidates: Vec<RepairCandidate>,
+    #[serde(default, skip_serializing_if = "no_items")]
+    pub repair_candidates: &'a [RepairCandidate],
     /// `done` (every candidate register was queried), `partial` (a cap or budget cut the query
     /// short — `reason` says what), `none` (no single-register change avoids the violation within
     /// the trace's length) or `unavailable` (no trace to fix inputs from, the model could not be
     /// queried). Absent when `--localize` was not requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub localization: Option<RepairStatus>,
+    pub localization: Option<&'a RepairStatus>,
+}
+
+fn no_items<T>(items: &&[T]) -> bool {
+    items.is_empty()
+}
+
+/// One cell's values over a whole path, as runs (`encoding: "runs"`, mununu#1258).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "api", derive(schemars::JsonSchema))]
+pub struct CellRuns {
+    pub register: String,
+    /// Where a step would list the cell: `"state"`, `"inputs"` or `"monitor"`.
+    pub role: &'static str,
+    /// The cell's width in bits.
+    pub bits: u32,
+    /// In step order, without overlap. A step no run covers does not show the cell.
+    pub runs: Vec<ValueRun>,
+}
+
+/// A run of consecutive steps of one cell: the value at `from`, and how it moves to `through`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "api", derive(schemars::JsonSchema))]
+pub struct ValueRun {
+    /// The first step of the run.
+    pub from: usize,
+    /// The last step of the run, inclusive.
+    pub through: usize,
+    /// The value at `from` when it fits 64 bits, else `null` (read `hex`).
+    pub value: Option<u64>,
+    /// The value at `from`: `0x` + the value zero-padded to the cell's width.
+    pub hex: String,
+    /// Absent: the cell holds the value over the whole run. Present: a counter — the value at
+    /// step `from + k` is `value + k × stride`, modulo 2^`bits` (a down-counter's stride is
+    /// 2^`bits` − 1). Only on a cell of at most 64 bits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stride: Option<u64>,
+}
+
+/// A slice entry as written: one cycle, or under `encoding: "runs"` a run of consecutive
+/// cycles with the same lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "api", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "api", schemars(rename = "SliceCycle"))]
+pub struct SliceCycleWire<'a> {
+    /// The step of the trace whose values these lines decided (the transition out of it).
+    pub cycle: usize,
+    /// Under `encoding: "runs"`, when the same lines decided every cycle from `cycle` to this
+    /// one, inclusive (mununu#1258). Absent on an entry for one cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<usize>,
+    pub lines: &'a [SliceLine],
+}
+
+fn mask(bits: u32) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+/// One cell's `(step, cell)` occurrences, in step order, as runs: a run extends while the steps
+/// are consecutive, the width is the same, and the value holds or moves by the run's stride.
+fn value_runs(occurrences: &[(usize, &CexCellView)]) -> Vec<ValueRun> {
+    let mut runs: Vec<ValueRun> = Vec::new();
+    // The value at the run's last step, and the run's width.
+    let mut last: Option<(&CexCellView, u32)> = None;
+    for &(step, cell) in occurrences {
+        if let (Some(run), Some((prev, bits))) = (runs.last_mut(), last)
+            && step == run.through + 1
+            && cell.bits == bits
+        {
+            let len = run.through - run.from + 1;
+            let step_from = |a: u64, stride: u64| a.wrapping_add(stride) & mask(bits);
+            let fits = match run.stride {
+                // A run of one step: it becomes a held run, or a counter with the stride seen.
+                None if len == 1 => {
+                    if cell.hex == prev.hex {
+                        true
+                    } else if let (Some(a), Some(b)) = (prev.value, cell.value) {
+                        run.stride = Some(b.wrapping_sub(a) & mask(bits));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                // A held run: the same text, which also covers a cell wider than 64 bits.
+                None => cell.hex == prev.hex,
+                Some(stride) => matches!(
+                    (prev.value, cell.value),
+                    (Some(a), Some(b)) if step_from(a, stride) == b
+                ),
+            };
+            if fits {
+                run.through = step;
+                last = Some((cell, bits));
+                continue;
+            }
+        }
+        runs.push(ValueRun {
+            from: step,
+            through: step,
+            value: cell.value,
+            hex: cell.hex.clone(),
+            stride: None,
+        });
+        last = Some((cell, cell.bits));
+    }
+    runs
+}
+
+impl Trace {
+    /// The path's cells as runs, when the path is written that way: more than
+    /// [`RUN_ENCODED_ABOVE`] steps, each numbered by its position, none with a CTXDSL state
+    /// name, a label or a fault (those belong to a step and have no cell to run over; such a
+    /// path, however long, ships its steps).
+    fn cell_runs(&self) -> Option<Vec<CellRuns>> {
+        if self.steps.len() <= RUN_ENCODED_ABOVE
+            || self.steps.iter().enumerate().any(|(i, s)| {
+                s.cycle != i
+                    || s.state_name.is_some()
+                    || !s.labels.is_empty()
+                    || !s.faults.is_empty()
+            })
+        {
+            return None;
+        }
+        // (role, register) → its occurrences, in the order of first appearance.
+        let mut order: Vec<(&'static str, &str)> = Vec::new();
+        let mut cells: std::collections::HashMap<(&'static str, &str), Vec<(usize, &CexCellView)>> =
+            std::collections::HashMap::new();
+        for (i, step) in self.steps.iter().enumerate() {
+            for (role, list) in [
+                ("state", &step.state),
+                ("inputs", &step.inputs),
+                ("monitor", &step.monitor),
+            ] {
+                for cell in list {
+                    let key = (role, cell.register.as_str());
+                    let seen = cells.entry(key).or_insert_with(|| {
+                        order.push(key);
+                        Vec::new()
+                    });
+                    // A cell listed twice in one step has no run form: ship the steps.
+                    if seen.last().is_some_and(|(at, _)| *at == i) {
+                        return None;
+                    }
+                    seen.push((i, cell));
+                }
+            }
+        }
+        Some(
+            order
+                .into_iter()
+                .map(|key| {
+                    let occurrences = &cells[&key];
+                    CellRuns {
+                        register: key.1.to_string(),
+                        role: key.0,
+                        bits: occurrences.first().map_or(0, |(_, c)| c.bits),
+                        runs: value_runs(occurrences),
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// The trace as it is written. The one place a long path becomes runs: every report that
+    /// carries a trace serializes it through here.
+    pub fn wire(&self) -> TraceWire<'_> {
+        let runs = self.cell_runs();
+        let encoded = runs.is_some();
+        let mut slice: Vec<SliceCycleWire<'_>> = Vec::new();
+        for entry in &self.slice {
+            if encoded
+                && let Some(prev) = slice.last_mut()
+                && prev.through.unwrap_or(prev.cycle) + 1 == entry.cycle
+                && prev.lines == entry.lines.as_slice()
+            {
+                prev.through = Some(entry.cycle);
+                continue;
+            }
+            slice.push(SliceCycleWire {
+                cycle: entry.cycle,
+                through: None,
+                lines: &entry.lines,
+            });
+        }
+        TraceWire {
+            kind: &self.kind,
+            length: self.steps.len(),
+            encoding: encoded.then_some("runs"),
+            steps: if encoded { &[] } else { &self.steps },
+            runs: runs.unwrap_or_default(),
+            loop_start: self.loop_start,
+            unreachable_target: &self.unreachable_target,
+            replay: self.replay.as_ref(),
+            sources: &self.sources,
+            slice,
+            slice_status: self.slice_status.as_ref(),
+            repair_candidates: &self.repair_candidates,
+            localization: self.localization.as_ref(),
+        }
+    }
+}
+
+impl Serialize for Trace {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.wire().serialize(serializer)
+    }
+}
+
+#[cfg(feature = "api")]
+impl schemars::JsonSchema for Trace {
+    fn schema_name() -> String {
+        "Trace".to_string()
+    }
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        TraceWire::json_schema(generator)
+    }
 }
 
 /// One cycle of a counterexample's trace-relative slice (2026-10-30).
@@ -1305,5 +1567,290 @@ mod source_tests {
             reason.contains("128-bit") && reason.ends_with(": r"),
             "{reason}"
         );
+    }
+}
+
+#[cfg(test)]
+mod run_encoding_tests {
+    use super::*;
+
+    fn cell(register: &str, value: u128, bits: u32) -> CexCellView {
+        CexCellView {
+            register: register.to_string(),
+            value: u64::try_from(value).ok(),
+            hex: format!("0x{value:0width$x}", width = bits.div_ceil(4) as usize),
+            bits,
+        }
+    }
+
+    /// The reader's side of `encoding: "runs"`, written from the field documentation alone:
+    /// the steps the runs describe.
+    fn expand(wire: &serde_json::Value) -> Vec<TraceStep> {
+        let length = wire["length"].as_u64().expect("length") as usize;
+        let mut steps: Vec<TraceStep> = (0..length)
+            .map(|cycle| TraceStep {
+                cycle,
+                state: Vec::new(),
+                state_name: None,
+                inputs: Vec::new(),
+                faults: Vec::new(),
+                labels: Vec::new(),
+                monitor: Vec::new(),
+            })
+            .collect();
+        for c in wire["runs"].as_array().expect("runs") {
+            let bits = c["bits"].as_u64().expect("bits") as u32;
+            let register = c["register"].as_str().expect("register");
+            for run in c["runs"].as_array().expect("a cell's runs") {
+                let from = run["from"].as_u64().expect("from") as usize;
+                let through = run["through"].as_u64().expect("through") as usize;
+                for (k, step) in steps[from..=through].iter_mut().enumerate() {
+                    let k = k as u64;
+                    let view = match (run["value"].as_u64(), run["stride"].as_u64()) {
+                        (Some(v), Some(stride)) => cell(
+                            register,
+                            u128::from(v.wrapping_add(k.wrapping_mul(stride)) & mask(bits)),
+                            bits,
+                        ),
+                        (value, None) => CexCellView {
+                            register: register.to_string(),
+                            value,
+                            hex: run["hex"].as_str().expect("hex").to_string(),
+                            bits,
+                        },
+                        (None, Some(_)) => panic!("a stride on a cell with no 64-bit value"),
+                    };
+                    match c["role"].as_str().expect("role") {
+                        "state" => step.state.push(view),
+                        "inputs" => step.inputs.push(view),
+                        "monitor" => step.monitor.push(view),
+                        other => panic!("role {other}"),
+                    }
+                }
+            }
+        }
+        steps
+    }
+
+    /// A raster of `h_total` × `v_total` cycles, as the video-timing example of the issue: a
+    /// column counter that wraps, a row counter that moves when it does, a flag held for
+    /// stretches, an input that appears on some steps only, a 100-bit cell, a down-counter.
+    fn raster(steps: usize) -> Trace {
+        let (h_total, wide) = (800usize, 1u128 << 99);
+        let prefix: Vec<Vec<CexCellView>> = (0..steps)
+            .map(|i| {
+                vec![
+                    cell("h", (i % h_total) as u128, 10),
+                    cell("v", (i / h_total) as u128, 10),
+                    cell("hsync", u128::from(i % h_total >= 656), 1),
+                    cell("bus", wide + (i / 5000) as u128, 100),
+                    cell("down", (255 - (i % 256)) as u128, 8),
+                ]
+            })
+            .collect();
+        let inputs: Vec<Vec<CexCellView>> = (0..steps)
+            .map(|i| {
+                if i % 7 == 3 {
+                    vec![cell("en", 1, 1)]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let mut trace = Trace::from_cells(prefix, Vec::new(), inputs, Vec::new(), false);
+        for (i, step) in trace.steps.iter_mut().enumerate() {
+            step.monitor.push(cell("armed__past", u128::from(i > 0), 1));
+        }
+        let line = |n| SliceLine {
+            file: "video_timing.sv".to_string(),
+            line: n,
+            text: Some("h <= h + 1;".to_string()),
+        };
+        trace.slice = (0..steps)
+            .map(|cycle| SliceCycle {
+                cycle,
+                lines: if cycle % h_total == h_total - 1 {
+                    vec![line(20), line(24)]
+                } else {
+                    vec![line(20)]
+                },
+            })
+            .collect();
+        trace
+    }
+
+    /// REPRODUCER (mununu#1258) — a long path is written as runs and nothing is lost: the steps
+    /// a reader rebuilds from the runs are the steps of the trace, and the report is a small
+    /// fraction of the step form. On the parent the 20,000-step trace is 20,000 steps of JSON.
+    #[test]
+    fn x1258_a_long_path_is_written_as_runs_and_reads_back_whole() {
+        let trace = raster(20_000);
+        let wire = serde_json::to_value(&trace).expect("serializes");
+        assert_eq!(wire["length"], 20_000);
+        assert_eq!(wire["encoding"], "runs");
+        assert_eq!(wire["steps"], serde_json::json!([]));
+        assert_eq!(expand(&wire), trace.steps, "the runs are the whole path");
+
+        // The slice: runs of cycles with the same lines, covering every cycle once.
+        let slice = wire["slice"].as_array().expect("slice");
+        assert_eq!(slice.len(), 2 * (20_000 / 800), "{}", slice.len());
+        let mut next = 0;
+        for entry in slice {
+            let from = entry["cycle"].as_u64().expect("cycle") as usize;
+            assert_eq!(from, next, "no gap and no overlap");
+            let through = entry["through"].as_u64().map_or(from, |t| t as usize);
+            for cycle in from..=through {
+                let want: Vec<u64> = trace.slice[cycle]
+                    .lines
+                    .iter()
+                    .map(|l| u64::from(l.line))
+                    .collect();
+                let got: Vec<u64> = entry["lines"]
+                    .as_array()
+                    .expect("lines")
+                    .iter()
+                    .map(|l| l["line"].as_u64().expect("line"))
+                    .collect();
+                assert_eq!(got, want, "cycle {cycle}");
+            }
+            next = through + 1;
+        }
+        assert_eq!(next, 20_000);
+
+        // The size: the step form of the same path, against the runs.
+        let as_steps = serde_json::to_string(&trace.steps).expect("steps").len()
+            + serde_json::to_string(&trace.slice).expect("slice").len();
+        let as_runs = serde_json::to_string(&trace).expect("trace").len();
+        assert!(
+            as_runs * 20 < as_steps,
+            "{as_runs} bytes as runs, {as_steps} as steps"
+        );
+    }
+
+    /// What decides the form, case by case: the length, and whether a step carries something
+    /// that is not a cell.
+    #[test]
+    fn x1258_every_kind_of_path_is_written_as_steps_or_as_runs() {
+        let form = |t: &Trace| {
+            let wire = serde_json::to_value(t).expect("serializes");
+            assert_eq!(wire["length"], t.steps.len(), "length is always there");
+            let runs = wire["encoding"] == "runs";
+            assert_eq!(
+                wire.get("runs").is_some(),
+                runs,
+                "`runs` and `encoding` go together"
+            );
+            assert_eq!(
+                wire["steps"].as_array().expect("steps").len(),
+                if runs { 0 } else { t.steps.len() }
+            );
+            if !runs {
+                assert!(
+                    wire["slice"]
+                        .as_array()
+                        .is_none_or(|s| s.iter().all(|e| e.get("through").is_none())),
+                    "a path written as steps keeps one slice entry per cycle"
+                );
+            }
+            runs
+        };
+        // At the limit: steps. One more: runs.
+        assert!(!form(&raster(RUN_ENCODED_ABOVE)));
+        assert!(form(&raster(RUN_ENCODED_ABOVE + 1)));
+        // A short path is written exactly as before, plus `length`.
+        let short = raster(3);
+        let wire = serde_json::to_value(&short).expect("serializes");
+        assert_eq!(
+            wire["steps"],
+            serde_json::to_value(&short.steps).expect("steps")
+        );
+        assert_eq!(
+            wire["slice"],
+            serde_json::to_value(&short.slice).expect("slice")
+        );
+        // A long lasso: runs, and `loop_start` still indexes the path.
+        let mut lasso = raster(RUN_ENCODED_ABOVE + 10);
+        lasso.kind = TraceKind::Lasso;
+        lasso.loop_start = Some(5);
+        assert!(form(&lasso));
+        assert_eq!(
+            serde_json::to_value(&lasso).expect("lasso")["loop_start"],
+            5
+        );
+        // A long path with something on a step that is not a cell ships its steps: a fault, a
+        // label, a CTXDSL state name, a step numbered other than by its position.
+        let mut with_fault = raster(RUN_ENCODED_ABOVE + 10);
+        with_fault.steps[7].faults.push(TraceFault {
+            site: "h".to_string(),
+            value: Some(1),
+            hex: "0x001".to_string(),
+        });
+        assert!(!form(&with_fault));
+        let mut with_label = raster(RUN_ENCODED_ABOVE + 10);
+        with_label.steps[7].labels.push("tick".to_string());
+        assert!(!form(&with_label));
+        let names: Vec<String> = (0..RUN_ENCODED_ABOVE + 10)
+            .map(|i| format!("s{i}"))
+            .collect();
+        assert!(!form(&Trace::from_states(&names, &[], None)));
+        let mut renumbered = raster(RUN_ENCODED_ABOVE + 10);
+        renumbered.steps[7].cycle = 70;
+        assert!(!form(&renumbered));
+        // No path at all.
+        let none = Trace::from_cells(Vec::new(), Vec::new(), Vec::new(), vec!["t".into()], false);
+        assert!(!form(&none));
+    }
+
+    /// The runs of one cell, shape by shape.
+    #[test]
+    fn x1258_a_cells_values_become_held_runs_and_counters() {
+        let runs = |values: &[(usize, u128)],
+                    bits: u32|
+         -> Vec<(usize, usize, Option<u64>, Option<u64>)> {
+            let cells: Vec<(usize, CexCellView)> = values
+                .iter()
+                .map(|&(i, v)| (i, cell("r", v, bits)))
+                .collect();
+            let refs: Vec<(usize, &CexCellView)> = cells.iter().map(|(i, c)| (*i, c)).collect();
+            value_runs(&refs)
+                .into_iter()
+                .map(|r| (r.from, r.through, r.value, r.stride))
+                .collect()
+        };
+        // Held.
+        assert_eq!(runs(&[(0, 5), (1, 5), (2, 5)], 8), [(0, 2, Some(5), None)]);
+        // A counter, and its wrap at the width.
+        assert_eq!(
+            runs(&[(0, 254), (1, 255), (2, 0), (3, 1)], 8),
+            [(0, 3, Some(254), Some(1))]
+        );
+        // A counter that wraps below its width starts a new run.
+        assert_eq!(
+            runs(&[(0, 798), (1, 799), (2, 0), (3, 1)], 10),
+            [(0, 1, Some(798), Some(1)), (2, 3, Some(0), Some(1))]
+        );
+        // Down: the stride is 2^bits − 1.
+        assert_eq!(
+            runs(&[(0, 3), (1, 2), (2, 1)], 8),
+            [(0, 2, Some(3), Some(255))]
+        );
+        // Held, then counting: the held run ends where the value moves.
+        assert_eq!(
+            runs(&[(0, 5), (1, 5), (2, 6), (3, 7)], 8),
+            [(0, 1, Some(5), None), (2, 3, Some(6), Some(1))]
+        );
+        // A gap in the steps ends a run.
+        assert_eq!(
+            runs(&[(0, 1), (1, 1), (3, 1)], 8),
+            [(0, 1, Some(1), None), (3, 3, Some(1), None)]
+        );
+        // Wider than 64 bits: held runs only, never a stride.
+        let wide = 1u128 << 99;
+        assert_eq!(
+            runs(&[(0, wide), (1, wide), (2, wide + 1)], 100),
+            [(0, 1, None, None), (2, 2, None, None)]
+        );
+        // One step.
+        assert_eq!(runs(&[(4, 9)], 8), [(4, 4, Some(9), None)]);
     }
 }
