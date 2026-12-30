@@ -120,21 +120,34 @@ pub struct RealizedFormula {
     pub template: Option<TemplateExpansion>,
     /// The GAME reading of a `body = ltl …;` formula ([`ltl::universal::translate_game`]): what
     /// controller synthesis solves in place of `formula`, which is the every-path reading that
-    /// `context eval` checks. `None` for a mu-calculus, `eltl` or template body, for an `ltl`
-    /// over a `fairness weak;` composition, and for an `ltl` shape outside the game fragment —
-    /// those are synthesised as written (mununu#1412).
+    /// `context eval` checks. `None` for a mu-calculus, `eltl` or template body (synthesised as
+    /// written, mununu#1412), and for an `ltl` body with no game reading, which carries
+    /// `synthesis_not_read` instead.
     pub synthesis_objective: Option<Formula>,
+    /// mununu#1427 — set for an `ltl` body controller synthesis has no game reading for (a
+    /// shape outside [`ltl::universal::translate_game`], or an `ltl` over a `fairness weak;`
+    /// composition): the reason synthesis gives no answer. Its every-path formula is NOT
+    /// solved in the game's place: "the plant violates it on some path" says nothing about
+    /// whether a controller exists.
+    pub synthesis_not_read: Option<String>,
 }
 
 impl RealizedFormula {
-    /// The formula controller synthesis solves: the game reading of an `ltl` body where there
-    /// is one, the formula as written otherwise. Every caller that synthesises from a realised
-    /// formula reads it through here, so the readings cannot drift apart per caller.
+    /// What controller synthesis is asked for this formula: the game reading of an `ltl` body
+    /// where there is one, the formula as written for a mu-calculus body, and "not read" for
+    /// an `ltl` body without a game reading. Every caller that synthesises from a realised
+    /// formula passes this to [`crate::context::Context::synthesise_controller_with_options`],
+    /// which is the one place the "not read" case becomes a result, so the readings cannot
+    /// drift apart per caller.
     ///
     /// > Source of truth: this function — surface: (CLI+API), `context synth`,
     /// > `POST /api/v1/context/synth`, the controller graphs and the SystemVerilog export.
-    pub fn objective_for_synthesis(&self) -> &Formula {
-        self.synthesis_objective.as_ref().unwrap_or(&self.formula)
+    pub fn objective_for_synthesis(&self) -> crate::context::SynthesisObjective<'_> {
+        match (&self.synthesis_not_read, &self.synthesis_objective) {
+            (Some(reason), _) => crate::context::SynthesisObjective::NotRead(reason),
+            (None, Some(game)) => crate::context::SynthesisObjective::Solve(game),
+            (None, None) => crate::context::SynthesisObjective::Solve(&self.formula),
+        }
     }
 }
 
@@ -1875,6 +1888,7 @@ fn collect_formulas(
             }
             let mut template: Option<TemplateExpansion> = None;
             let mut synthesis_objective: Option<Formula> = None;
+            let mut synthesis_not_read: Option<String> = None;
             let (parsed, parse_error, raw) = match &formula.body {
                 FormulaExpr::Template(spec) => {
                     let registry = match registry {
@@ -1972,6 +1986,16 @@ fn collect_formulas(
                     } else if let Some(constraints) =
                         fair_targets.first().and_then(|t| fairness.get(*t))
                     {
+                        // mununu#1427 — no game reading over the fair paths.
+                        synthesis_not_read = Some(format!(
+                            "Not decided: controller synthesis does not read an `ltl` \
+                             objective over a `fairness weak;` composition as a game, so it \
+                             gives no answer for `{}`. This is a mununu limitation; nothing is \
+                             wrong with the model. To get an answer, write the objective as a \
+                             fixpoint whose steps are the controllable box, e.g. `nu X. (safe \
+                             && [(ctrl = controllable)] X)`.",
+                            ltl::universal::show(&ltl_expr.formula)
+                        ));
                         (
                             "ltl (fair)",
                             ltl::universal::translate_universal_fair(
@@ -1980,11 +2004,17 @@ fn collect_formulas(
                             ),
                         )
                     } else {
-                        // The game reading controller synthesis solves (mununu#1412). An error
-                        // here is the path translation's own, reported just below.
-                        synthesis_objective = ltl::universal::translate_game(&ltl_expr.formula)
-                            .ok()
-                            .flatten();
+                        // The game reading controller synthesis solves (mununu#1412), or the
+                        // reason it has none (mununu#1427). An error here is the path
+                        // translation's own, reported just below.
+                        match ltl::universal::translate_game(&ltl_expr.formula) {
+                            Ok(Some(game)) => synthesis_objective = Some(game),
+                            Ok(None) => {
+                                synthesis_not_read =
+                                    Some(ltl::universal::game_not_read_reason(&ltl_expr.formula));
+                            }
+                            Err(_) => {}
+                        }
                         ("ltl", ltl::translator::translate(&ltl_expr.formula))
                     };
                     match translated {
@@ -2033,6 +2063,7 @@ fn collect_formulas(
                     alternation_depth,
                     template,
                     synthesis_objective,
+                    synthesis_not_read,
                 },
             );
             Ok::<(), RealizationError>(())
@@ -2507,6 +2538,7 @@ fn generate_structural_predicates(
                     alternation_depth,
                     template: None,
                     synthesis_objective: None,
+                    synthesis_not_read: None,
                 },
             );
         }
@@ -2552,6 +2584,7 @@ fn generate_structural_predicates(
                     alternation_depth,
                     template: None,
                     synthesis_objective: None,
+                    synthesis_not_read: None,
                 },
             );
         }
@@ -2637,6 +2670,7 @@ fn generate_structural_predicates(
                         alternation_depth,
                         template: None,
                         synthesis_objective: None,
+                        synthesis_not_read: None,
                     },
                 );
             }

@@ -52,6 +52,7 @@ impl ResolvedControllerOptions {
             extract_strategy: false,
             mode: crate::context::ControllerMode::default(),
             may_disable_all: self.may_disable_all.unwrap_or(false),
+            surface: crate::context::SynthesisSurface::Model,
         }
     }
 }

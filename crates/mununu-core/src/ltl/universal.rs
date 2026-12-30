@@ -73,25 +73,46 @@ pub fn translate_universal_fair(
 /// > Source of truth: this function — surface: (CLI+API), through `context synth` on a formula
 /// > written `body = ltl …;`.
 ///
-/// `Ok(Some(_))` on the fragment where that substitution is exact, `Ok(None)` outside it (the
-/// caller keeps the path reading, which withholds nothing), `Err` where the path translation
-/// itself refuses the formula:
+/// `Ok(Some(_))` on the fragment below, `Ok(None)` outside it (synthesis then gives no answer:
+/// [`game_not_read_reason`]), `Err` where the path translation itself refuses the formula:
 ///
 /// ```text
-/// ψ ::= b | b ∧ ψ | b ∨ ψ | X ψ | G b | F b | b U b | b W b        (b propositional, after NNF)
+/// ψ ::= b | b ∧ ψ | b ∨ ψ | X ψ | G b | F b | b U b | b W b
+///     | G F b | G (b ∨ F b)                                       (b propositional, after NNF)
 /// ```
 ///
-/// Each of these takes ONE controllable choice per step, so the winning region is the fixpoint
+/// The first line takes ONE controllable choice per step, so the winning region is the fixpoint
 /// with the controllable predecessor in the box's place (`G b` ↦ `νX. b ∧ Cpre(X)`, the safety
-/// game; `F b` ↦ `μX. b ∨ Cpre(X)`, the reachability game). Outside the fragment it is not: the
-/// box distributes over `∧` and the controllable predecessor does not (`Cpre(A) ∧ Cpre(B)` lets
-/// the controller answer `A` and `B` with two different moves), so the same substitution in
-/// `G (p → F q)`, `G F p`, `G p ∧ F q` or `G (p → X q)` would accept states no single strategy
-/// wins from.
-// SOUNDNESS: exact on the fragment above, by the standard safety / reachability game fixpoints;
-// outside it no game reading is produced (`None`), so nothing is over-claimed. Cases and their
-// tests: `x1412_the_game_reading_covers_exactly_the_single_step_fragment` (which shapes),
-// `x1412_an_ltl_safety_objective_is_a_game_under_synthesis` in `tests/ctxdsl` (the verdicts).
+/// game; `F b` ↦ `μX. b ∨ Cpre(X)`, the reachability game). That substitution is NOT exact in
+/// general: the box distributes over `∧` and the controllable predecessor does not (`Cpre(A) ∧
+/// Cpre(B)` lets the controller answer `A` and `B` with two different moves), so substituted
+/// into the path formula of `G p ∧ F q` or `G (p → X q)` it would accept states no single
+/// strategy wins from.
+///
+/// The second line (mununu#1427) is therefore NOT the substitution. Recurrence and response are
+/// the two liveness games with a standard fixpoint of their own:
+///
+/// ```text
+/// G F b        ↦  νY. μX. ((b ∧ Cpre(Y)) ∨ (Cpre(X) ∧ <>true))                  (the Büchi game)
+/// G (c ∨ F b)  ↦  νY. ((c ∨ μX. ((b ∧ Cpre(Y)) ∨ (Cpre(X) ∧ <>true))) ∧ Cpre(Y))
+/// ```
+///
+/// `G (a → F b)` is the second with `c = ¬a`. In the response game the inner goal is `b ∧
+/// Cpre(Y)`, not `b`: with a bare `b` the two conjuncts could be answered by two different
+/// moves, one that reaches `b` and then leaves the winning region and one that stays in it and
+/// never reaches `b`. With `b ∧ Cpre(Y)` the controller that follows the inner ranks while an
+/// obligation is open, and a move into `Y` otherwise, wins (one bit of memory on the plant);
+/// conversely the states a strategy wins from satisfy the fixpoint. `<> true`, as for `F`: a
+/// path that stops has not reached its goal.
+// SOUNDNESS: exact on the fragment above. First line: the standard safety / reachability game
+// fixpoints. Second line: the Büchi game and the response game as argued in the doc comment.
+// Outside it no game reading is produced (`None`) and synthesis gives no answer, so nothing is
+// over- or under-claimed. Cases and their tests:
+// `x1427_every_ltl_shape_is_a_game_or_is_not_read` (which shapes, over every `LtlFormula`
+// variant), `x1427_the_response_goal_must_stay_winnable` in `tests/ctxdsl` (the bare-`b`
+// response fixpoint accepts a plant no strategy wins on; this one does not),
+// `x1427_the_mode_automaton_*` (the verdicts, with and without `may_disable_all`),
+// `x1427_without_controllable_labels_the_liveness_games_are_the_path_reading`.
 pub fn translate_game(ltl: &LtlFormula) -> Result<Option<Formula>, TranslationError> {
     // The path translation decides what is an `ltl` formula at all (and names what is not).
     translate_universal(ltl)?;
@@ -151,8 +172,64 @@ fn game(f: &LtlFormula, fresh: &mut usize) -> Option<String> {
                 p = prop(left),
             )
         }
+        // mununu#1427 — recurrence, the Büchi game. `<> true` as for `F`.
+        L::Always(a) if matches!(&**a, L::Eventually(b) if is_propositional(b)) => {
+            let L::Eventually(b) = &**a else {
+                return None;
+            };
+            let y = var("GF");
+            format!("(nu {y}. {})", progress(&prop(b), &y, fresh))
+        }
+        // mununu#1427 — response `G (c || F b)` (`G (a -> F b)` after NNF, `c = !a`).
+        L::Always(a) => {
+            let L::Or(l, r) = &**a else {
+                return None;
+            };
+            let (c, b) = match (&**l, &**r) {
+                (c, L::Eventually(b)) | (L::Eventually(b), c)
+                    if is_propositional(c) && is_propositional(b) =>
+                {
+                    (c, b)
+                }
+                _ => return None,
+            };
+            let y = var("GR");
+            format!(
+                "(nu {y}. (({} || {}) && ({CPRE} {y})))",
+                prop(c),
+                progress(&prop(b), &y, fresh)
+            )
+        }
         _ => return None,
     })
+}
+
+/// `μX. ((b ∧ Cpre(Y)) ∨ (Cpre(X) ∧ <>true))`: the controller forces a `b`-state from which it
+/// can step back into `y`. Shared by the recurrence and the response game.
+fn progress(b: &str, y: &str, fresh: &mut usize) -> String {
+    *fresh += 1;
+    let x = format!("P{}", *fresh);
+    format!("(mu {x}. (({b} && ({CPRE} {y})) || (({CPRE} {x}) && (<> true))))")
+}
+
+/// The `ltl` shapes controller synthesis reads as a game, in the words of the surface syntax.
+/// One list: the reason below and the note of an unrealizable plain-box formula quote it.
+pub const GAME_SHAPES: &str = "`G b`, `F b`, `b U c`, `b W c`, `b R c`, `G F b` and `G (b -> F c)`, a condition without \
+     temporal operators joined to one of them by `&&` or `||`, and `X` in front of any of \
+     them (b, c without temporal operators)";
+
+/// Why synthesis gives no answer for an `ltl` body [`translate_game`] has no reading for
+/// (mununu#1427): what the shape is, which shapes are read, and what the user can write
+/// instead. The remedy is CTXDSL syntax, the same on every surface that runs synthesis.
+pub fn game_not_read_reason(ltl: &LtlFormula) -> String {
+    format!(
+        "Not decided: controller synthesis does not read the `ltl` objective `{}` as a game \
+         between the controller and the plant, so it gives no answer for it. This is a mununu \
+         limitation; nothing is wrong with the model. The `ltl` shapes it reads as a game: \
+         {GAME_SHAPES}. To get an answer, write the objective as a fixpoint whose steps are \
+         the controllable box, e.g. `nu X. (safe && [(ctrl = controllable)] X)`.",
+        show(ltl)
+    )
 }
 
 /// Negation normal form: negations only on atoms. `neg` is the parity of the enclosing `¬`s.
@@ -457,10 +534,9 @@ mod tests {
             assert!(steps > 0, "{inside}: no step modality");
         }
         // Two obligations on one step: the substitution would let two different controllable
-        // moves answer them, so no game reading is produced and the caller keeps the path one.
+        // moves answer them, so no game reading is produced and synthesis gives no answer
+        // (mununu#1427; recurrence and response have fixpoints of their own, tested below).
         for outside in [
-            "G (p -> F q)",
-            "G F p",
             "G (p -> X q)",
             "G (p || X q)",
             "G p && F q",
@@ -483,6 +559,323 @@ mod tests {
         // reachability game for `!p`, a least fixpoint, never a negated or dualised box.
         let f = g("!G p").unwrap().unwrap();
         assert!(matches!(f.node(f.root()), Node::Mu { .. }));
+    }
+
+    /// What controller synthesis does with an `ltl` body.
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    enum Reading {
+        /// [`translate_game`] has a reading; synthesis solves it.
+        Game,
+        /// No game reading; synthesis reports "not decided" with [`game_not_read_reason`].
+        NotDecided,
+        /// The path translation refuses the formula: the model does not load, for
+        /// `context eval` and synthesis alike.
+        Refused,
+    }
+
+    fn reading(f: &LtlFormula) -> Reading {
+        match translate_game(f) {
+            Ok(Some(_)) => Reading::Game,
+            Ok(None) => Reading::NotDecided,
+            Err(_) => Reading::Refused,
+        }
+    }
+
+    /// One sample of the variant after `f`'s in [`LtlFormula`], `None` after the last. The
+    /// match has no wildcard: a new variant does not compile until it is given a place in the
+    /// chain, and then the test below demands its rows.
+    fn next_variant(f: &LtlFormula) -> Option<LtlFormula> {
+        use LtlFormula as L;
+        let p = || Box::new(L::Predicate("p".into()));
+        let q = || Box::new(L::Predicate("q".into()));
+        Some(match f {
+            L::True => L::False,
+            L::False => L::Predicate("p".into()),
+            L::Predicate(_) => L::Not(p()),
+            L::Not(_) => L::And(p(), q()),
+            L::And(..) => L::Or(p(), q()),
+            L::Or(..) => L::Implies(p(), q()),
+            L::Implies(..) => L::Next(p()),
+            L::Next(_) => L::Always(p()),
+            L::Always(_) => L::Eventually(p()),
+            L::Eventually(_) => L::Until {
+                left: p(),
+                right: q(),
+            },
+            L::Until { .. } => L::WeakUntil {
+                left: p(),
+                right: q(),
+            },
+            L::WeakUntil { .. } => L::Release {
+                left: p(),
+                right: q(),
+            },
+            L::Release { .. } => L::Recurrence(p()),
+            L::Recurrence(_) => L::Stabilization(p()),
+            L::Stabilization(_) => L::Response {
+                trigger: p(),
+                response: q(),
+            },
+            L::Response { .. } => return None,
+        })
+    }
+
+    /// mununu#1427 — every shape the `ltl` parser accepts, by root operator of the AST (every
+    /// [`LtlFormula`] variant, enumerated through [`next_variant`]), over propositional
+    /// operands and over a temporal operand where the variant takes one, with what synthesis
+    /// does on it. No row is "solved as the every-path formula".
+    #[test]
+    fn x1427_every_ltl_shape_is_a_game_or_is_not_read() {
+        use LtlFormula as L;
+        use Reading::{Game, NotDecided, Refused};
+        let p = || Box::new(L::Predicate("p".into()));
+        let q = || Box::new(L::Predicate("q".into()));
+        let g = |a: Box<L>| Box::new(L::Always(a));
+        let f = |a: Box<L>| Box::new(L::Eventually(a));
+        let x = |a: Box<L>| Box::new(L::Next(a));
+        // (root variant with propositional operands, its reading,
+        //  the same root over temporal operands with their readings)
+        type Row = (L, Reading, Vec<(L, Reading)>);
+        let rows: Vec<Row> = vec![
+            (L::True, Game, vec![]),
+            (L::False, Game, vec![]),
+            (L::Predicate("p".into()), Game, vec![]),
+            (
+                L::Not(p()),
+                Game,
+                vec![
+                    (L::Not(g(p())), Game),                          // F !p
+                    (L::Not(f(p())), Game),                          // G !p
+                    (L::Not(Box::new(L::Recurrence(p()))), Refused), // F G !p
+                    (L::Not(Box::new(L::Stabilization(p()))), Game), // G F !p
+                ],
+            ),
+            (
+                L::And(p(), q()),
+                Game,
+                vec![
+                    (L::And(p(), g(q())), Game),
+                    (L::And(p(), Box::new(L::Recurrence(q()))), Game),
+                    (L::And(g(p()), f(q())), NotDecided),
+                    (L::And(g(p()), g(q())), NotDecided),
+                    (L::And(x(p()), x(q())), NotDecided),
+                ],
+            ),
+            (
+                L::Or(p(), q()),
+                Game,
+                vec![(L::Or(p(), f(q())), Game), (L::Or(g(p()), g(q())), Refused)],
+            ),
+            (
+                L::Implies(p(), q()),
+                Game,
+                vec![
+                    (L::Implies(p(), g(q())), Game),
+                    (L::Implies(g(p()), q()), Game), // F !p || q
+                    (L::Implies(f(p()), f(q())), Refused),
+                ],
+            ),
+            (
+                L::Next(p()),
+                Game,
+                vec![
+                    (L::Next(g(p())), Game),
+                    (L::Next(Box::new(L::Recurrence(p()))), Game),
+                    (L::Next(Box::new(L::And(g(p()), f(q())))), NotDecided),
+                ],
+            ),
+            (
+                L::Always(p()),
+                Game,
+                vec![
+                    (L::Always(f(p())), Game), // recurrence, written out
+                    (L::Always(Box::new(L::Implies(p(), f(q())))), Game), // response, written out
+                    (L::Always(Box::new(L::Or(f(q()), p()))), Game),
+                    (L::Always(Box::new(L::Implies(p(), x(q())))), NotDecided),
+                    (L::Always(Box::new(L::Or(p(), x(q())))), NotDecided),
+                    (L::Always(x(p())), NotDecided),
+                    (L::Always(g(p())), NotDecided),
+                    (
+                        L::Always(Box::new(L::Until {
+                            left: p(),
+                            right: q(),
+                        })),
+                        NotDecided,
+                    ),
+                    (L::Always(Box::new(L::And(p(), f(q())))), NotDecided),
+                ],
+            ),
+            (
+                L::Eventually(p()),
+                Game,
+                vec![
+                    (L::Eventually(g(p())), Refused),
+                    (L::Eventually(Box::new(L::And(p(), x(q())))), Refused),
+                ],
+            ),
+            (
+                L::Until {
+                    left: p(),
+                    right: q(),
+                },
+                Game,
+                vec![(
+                    L::Until {
+                        left: g(p()),
+                        right: q(),
+                    },
+                    Refused,
+                )],
+            ),
+            (
+                L::WeakUntil {
+                    left: p(),
+                    right: q(),
+                },
+                Game,
+                vec![(
+                    L::WeakUntil {
+                        left: p(),
+                        right: f(q()),
+                    },
+                    Refused,
+                )],
+            ),
+            (
+                L::Release {
+                    left: p(),
+                    right: q(),
+                },
+                Game,
+                vec![(
+                    L::Release {
+                        left: x(p()),
+                        right: q(),
+                    },
+                    Refused,
+                )],
+            ),
+            (
+                L::Recurrence(p()),
+                Game,
+                vec![(L::Recurrence(x(p())), Refused)],
+            ),
+            (
+                L::Stabilization(p()),
+                Refused,
+                vec![(L::Stabilization(x(p())), Refused)],
+            ),
+            (
+                L::Response {
+                    trigger: p(),
+                    response: q(),
+                },
+                Game,
+                vec![
+                    (
+                        L::Response {
+                            trigger: p(),
+                            response: x(q()),
+                        },
+                        Refused,
+                    ),
+                    (
+                        L::Response {
+                            trigger: g(p()),
+                            response: q(),
+                        },
+                        Refused, // G (F !p || F q)
+                    ),
+                ],
+            ),
+        ];
+
+        // The rows are the variants, each once, in the order of the chain.
+        let mut variant = Some(L::True);
+        for (seen, (root, expected, nested)) in rows.iter().enumerate() {
+            let sample = variant
+                .take()
+                .expect("a row for a variant the chain does not have");
+            assert_eq!(
+                std::mem::discriminant(root),
+                std::mem::discriminant(&sample),
+                "row {seen} is `{}`, the chain has `{}`",
+                show(root),
+                show(&sample)
+            );
+            assert_eq!(reading(root), *expected, "`{}`", show(root));
+            for (shape, expected) in nested {
+                assert_eq!(
+                    std::mem::discriminant(shape),
+                    std::mem::discriminant(root),
+                    "`{}` is listed under `{}`",
+                    show(shape),
+                    show(root)
+                );
+                assert_eq!(reading(shape), *expected, "`{}`", show(shape));
+                // The reason of a shape that is not read names it, the shapes that are, and
+                // the syntax to write instead; it is a limitation, and says so.
+                if *expected == NotDecided {
+                    let reason = game_not_read_reason(shape);
+                    for part in [
+                        show(shape).as_str(),
+                        "mununu limitation",
+                        GAME_SHAPES,
+                        "[(ctrl = controllable)]",
+                    ] {
+                        assert!(reason.contains(part), "`{part}` in: {reason}");
+                    }
+                }
+            }
+            variant = next_variant(&sample);
+        }
+        assert!(
+            variant.is_none(),
+            "no row for `{}`",
+            variant.as_ref().map(show).unwrap_or_default()
+        );
+
+        // The surface syntax reaches the same readings (the parser's own spellings).
+        for (text, expected) in [
+            ("G F p", Game),
+            ("G (p -> F q)", Game),
+            ("G (!p || F q)", Game),
+            ("!(F G p)", Game),
+            ("r && G F p", Game),
+            ("X G F p", Game),
+            ("G (p -> X q)", NotDecided),
+            ("G p && F q", NotDecided),
+            ("G F p && G F q", NotDecided),
+            ("G F p -> G F q", Refused),
+            ("F G p", Refused),
+        ] {
+            assert_eq!(reading(&parse(text).expect(text)), expected, "{text}");
+        }
+    }
+
+    /// mununu#1427 — the two liveness games are their own fixpoints, not the substitution: a
+    /// greatest fixpoint outside, the progress fixpoint inside, every step the controllable
+    /// box, and the goal of the progress fixpoint a step back into the outer variable.
+    #[test]
+    fn x1427_recurrence_and_response_are_the_buchi_and_the_response_game() {
+        use crate::mu_calculus::{Control, Node};
+        for text in ["G F p", "G (p -> F q)"] {
+            let f = translate_game(&parse(text).unwrap()).unwrap().unwrap();
+            assert!(matches!(f.node(f.root()), Node::Nu { .. }), "{text}");
+            assert_eq!(f.alternation_depth(), 2, "{text}");
+            let mut steps = 0;
+            for node in f.nodes() {
+                if let Node::Modal { guard, target, .. } = node {
+                    if matches!(f.node(*target), Node::True) {
+                        continue;
+                    }
+                    steps += 1;
+                    assert_eq!(guard.control, Control::Controllable, "{text}");
+                }
+            }
+            // recurrence: Cpre(Y), Cpre(X); response: those and the outer Cpre(Y).
+            assert_eq!(steps, if text == "G F p" { 2 } else { 3 }, "{text}");
+        }
     }
 
     #[test]

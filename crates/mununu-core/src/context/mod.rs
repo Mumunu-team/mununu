@@ -542,10 +542,10 @@ impl Context {
     /// transitions between them. Unreachable states (w.r.t. the surviving initial
     /// states) are pruned via a reachability pass. When no initial state satisfies the
     /// formula the returned controller is empty and `realizable` is set to `false`.
-    pub fn synthesise_controller(
+    pub fn synthesise_controller<'f>(
         &self,
         source: &str,
-        formula: &Formula,
+        formula: impl Into<SynthesisObjective<'f>>,
         env: &Environment,
         options: Option<&EvaluationOptions>,
     ) -> Result<ControllerSynthesis, ContextError> {
@@ -564,13 +564,37 @@ impl Context {
     /// - **Minimization**: Optionally run structural minimization after synthesis
     ///
     /// See [`Context::synthesise_controller`] for detailed documentation of the synthesis process.
-    pub fn synthesise_controller_with_options(
+    pub fn synthesise_controller_with_options<'f>(
         &self,
         source: &str,
-        formula: &Formula,
+        formula: impl Into<SynthesisObjective<'f>>,
         env: &Environment,
         options: ControllerSynthesisOptions<'_>,
     ) -> Result<ControllerSynthesis, ContextError> {
+        // mununu#1427 — the one place an objective synthesis has no game reading for becomes a
+        // result: every caller (CLI, API, a `controller` declaration's graph, the exports)
+        // passes here. No fixpoint is evaluated: the every-path formula of such an `ltl` body
+        // answers "does the plant satisfy it under every move", which is not the question.
+        let formula = match formula.into() {
+            SynthesisObjective::Solve(formula) => formula,
+            SynthesisObjective::NotRead(reason) => {
+                if !self.cltss.contains_key(source) {
+                    return Err(ContextError::UnknownClts(source.to_owned()));
+                }
+                let controller = CltsBuilder::with_label_store(self.label_store.clone())
+                    .build()
+                    .map_err(ContextError::Controller)?;
+                return Ok(ControllerSynthesis {
+                    controller,
+                    realizable: false,
+                    not_decided: Some(reason.to_owned()),
+                    diagnostics: ControllerDiagnostics {
+                        messages: vec![reason.to_owned()],
+                        ..Default::default()
+                    },
+                });
+            }
+        };
         // Resolve effective mode (legacy extract_strategy maps to Functional)
         let effective_mode =
             if options.extract_strategy && options.mode == ControllerMode::Projection {
@@ -644,6 +668,15 @@ impl Context {
             )?;
             if may_disable_all {
                 note_may_disable_all(&mut synthesis.diagnostics, formula);
+            } else {
+                self.note_what_may_disable_all_would_change(
+                    source,
+                    formula,
+                    env,
+                    effective_mode,
+                    &options,
+                    &mut synthesis.diagnostics,
+                );
             }
             return Ok(synthesis);
         }
@@ -739,6 +772,7 @@ impl Context {
             }
             return Ok(ControllerSynthesis {
                 controller,
+                not_decided: None,
                 realizable: true,
                 diagnostics,
             });
@@ -782,6 +816,7 @@ impl Context {
             }
             return Ok(ControllerSynthesis {
                 controller,
+                not_decided: None,
                 realizable: true,
                 diagnostics,
             });
@@ -1003,6 +1038,7 @@ impl Context {
         }
         Ok(ControllerSynthesis {
             controller,
+            not_decided: None,
             realizable: true,
             diagnostics,
         })
@@ -1553,6 +1589,62 @@ mod controller_mode_names_tests {
     }
 }
 
+/// What [`Context::synthesise_controller_with_options`] is asked to solve (mununu#1427).
+///
+/// > Source of truth: this type — surface: (CLI+API), `context synth` and
+/// > `POST /api/v1/context/synth`, built by
+/// > [`crate::context_dsl::realize::RealizedFormula::objective_for_synthesis`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SynthesisObjective<'a> {
+    /// A formula whose modalities say which moves the controller chooses.
+    Solve(&'a Formula),
+    /// An objective synthesis has no game reading for, with the reason shown to the user. The
+    /// result is "not decided" ([`ControllerSynthesis::not_decided`]).
+    NotRead(&'a str),
+}
+
+impl<'a> SynthesisObjective<'a> {
+    /// The formula synthesis solves; `None` when the objective is not read.
+    pub fn formula(self) -> Option<&'a Formula> {
+        match self {
+            SynthesisObjective::Solve(formula) => Some(formula),
+            SynthesisObjective::NotRead(_) => None,
+        }
+    }
+}
+
+impl<'a> From<&'a Formula> for SynthesisObjective<'a> {
+    fn from(formula: &'a Formula) -> Self {
+        SynthesisObjective::Solve(formula)
+    }
+}
+
+/// The surface a synthesis request came from, so that a remedy in a message is one the user
+/// of THAT surface can take (mununu#1106, #1427).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SynthesisSurface {
+    /// A `controller` declaration of the model, or a library caller: the CTXDSL clause.
+    #[default]
+    Model,
+    /// `mununu context synth`: the flag.
+    Cli,
+    /// `POST /api/v1/context/synth`: the request option.
+    Api,
+}
+
+impl SynthesisSurface {
+    /// How this surface asks for the `may_disable_all` reading.
+    fn may_disable_all_remedy(self) -> &'static str {
+        match self {
+            SynthesisSurface::Model => {
+                "add `may_disable_all = true;` to the `controller` block of the model"
+            }
+            SynthesisSurface::Cli => "pass `--may-disable-all`",
+            SynthesisSurface::Api => "set `options.may_disable_all` to `true` in the request",
+        }
+    }
+}
+
 /// Extended controller synthesis configuration, combining evaluation, diagnostics, and post-processing knobs.
 #[derive(Debug, Default)]
 pub struct ControllerSynthesisOptions<'a> {
@@ -1573,6 +1665,8 @@ pub struct ControllerSynthesisOptions<'a> {
     /// ([`Context::synthesise_controller_with_options`]) and sets
     /// [`EvaluationOptions::controller_may_idle`] for the evaluation, so no caller sets both.
     pub may_disable_all: bool,
+    /// mununu#1427 — where the request came from; only the wording of a remedy depends on it.
+    pub surface: SynthesisSurface,
 }
 
 /// What a caller does with a request's `may_disable_all` and the clause a `controller`
@@ -1599,8 +1693,28 @@ pub fn resolve_may_disable_all(
 #[derive(Debug)]
 pub struct ControllerSynthesis {
     pub controller: Clts<DefaultStateIdx, DefaultLabelIdx>,
+    /// A controller exists. `false` with `not_decided` set is NOT "no controller exists".
     pub realizable: bool,
+    /// mununu#1427 — synthesis gave no answer, and why (an `ltl` objective it has no game
+    /// reading for). `realizable` is `false` and the controller is empty; a surface reports
+    /// the run as not decided (`unknown`), never as unrealizable.
+    pub not_decided: Option<String>,
     pub diagnostics: ControllerDiagnostics,
+}
+
+impl ControllerSynthesis {
+    /// The run's outcome in the verdict vocabulary, the same on every surface: `holds` when a
+    /// controller exists, `violated` when none does, `unknown` when synthesis gave no answer
+    /// (mununu#1427). SOUNDNESS: `not_decided` is read first, so its `realizable: false` is
+    /// never reported as `violated`; pinned by `x1427_a_shape_that_is_not_read_is_not_decided`
+    /// (`tests/ctxdsl`) and the API test `x1427_the_synth_route_reports_not_decided`.
+    pub fn outcome(&self) -> &'static str {
+        match (&self.not_decided, self.realizable) {
+            (Some(_), _) => "unknown",
+            (None, true) => "holds",
+            (None, false) => "violated",
+        }
+    }
 }
 
 /// Aggregated diagnostics emitted during controller synthesis.
@@ -2260,6 +2374,73 @@ impl CounterExampleExplorer {
 /// same obligation-advance rule. The strategy guarantees fairness across
 /// all mu-obligations: each obligation is serviced infinitely often along
 /// any infinite play.
+impl Context {
+    /// mununu#1427 — an unrealizable answer under the default reading says so when the opt-in
+    /// reading would change it: some state has controllable moves that are all bad, and a
+    /// controller allowed to withhold them all wins. The fact is decided, not guessed: the same
+    /// fixpoint is evaluated once more with the idle step (only on an unrealizable result). The
+    /// remedy is named in the words of the surface that asked.
+    fn note_what_may_disable_all_would_change(
+        &self,
+        source: &str,
+        formula: &Formula,
+        env: &Environment,
+        mode: ControllerMode,
+        options: &ControllerSynthesisOptions<'_>,
+        diagnostics: &mut ControllerDiagnostics,
+    ) {
+        // Where the opt-in is not available there is no remedy to name.
+        if refuse_may_disable_all_where_unsupported(mode, formula).is_err() {
+            return;
+        }
+        let Some(clts) = self.cltss.get(source) else {
+            return;
+        };
+        let mut evaluation = options.evaluation.cloned().unwrap_or_default();
+        evaluation.controller_may_idle = true;
+        // An evaluation the idle step is not defined for (3-valued) has no such remedy either;
+        // the unrealizable answer itself is unchanged and already reported.
+        let Ok(idle) = self.evaluate_mu(source, formula, env, Some(&evaluation)) else {
+            return;
+        };
+        let wins = |state: StateId<DefaultStateIdx>| idle.get(state.index()).is_some_and(|b| *b);
+        if !clts.initial_states().iter().any(|state| wins(*state)) {
+            return;
+        }
+        let mut idling: Vec<&str> = clts
+            .states()
+            .filter(|state| wins(*state))
+            .filter(|state| {
+                let mut controllable = clts
+                    .outgoing(*state)
+                    .iter()
+                    .filter(|t| t.is_controllable(clts))
+                    .peekable();
+                controllable.peek().is_some() && !controllable.any(|t| wins(t.target()))
+            })
+            .filter_map(|state| clts.state_name(state))
+            .collect();
+        idling.sort_unstable();
+        let shown = idling
+            .iter()
+            .take(5)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = match idling.len().saturating_sub(5) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        diagnostics.messages.push(format!(
+            "A controller exists if it may disable every controllable move of a state: in \
+             {shown}{more} every controllable move is bad, and by default a controller must \
+             leave one controllable move wherever the plant has one. To let it withhold them \
+             all and stay in the state, {}.",
+            options.surface.may_disable_all_remedy()
+        ));
+    }
+}
+
 /// mununu#1412 — the modes and formula shapes the opt-in reading is not implemented for are
 /// refused with what to do instead, never answered under the default reading.
 fn refuse_may_disable_all_where_unsupported(
