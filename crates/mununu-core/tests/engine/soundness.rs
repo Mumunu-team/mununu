@@ -1045,6 +1045,7 @@ context test {
                 minimize: false,
                 extract_strategy: false,
                 mode: ControllerMode::Functional,
+                may_disable_all: false,
             },
         )
         .unwrap();
@@ -1073,6 +1074,7 @@ context test {
                 minimize: false,
                 extract_strategy: false,
                 mode: ControllerMode::Projection,
+                may_disable_all: false,
             },
         )
         .unwrap();
@@ -1100,6 +1102,7 @@ context test {
                 minimize: false,
                 extract_strategy: false,
                 mode: ControllerMode::SignatureMemory,
+                may_disable_all: false,
             },
         )
         .unwrap();
@@ -1191,6 +1194,7 @@ context test {
                 minimize: false,
                 extract_strategy: false,
                 mode: ControllerMode::Functional,
+                may_disable_all: false,
             },
         )
         .unwrap();
@@ -1213,6 +1217,7 @@ context test {
                 minimize: false,
                 extract_strategy: false,
                 mode: ControllerMode::ProductGame,
+                may_disable_all: false,
             },
         )
         .unwrap();
@@ -1310,6 +1315,7 @@ context test {
                 minimize: false,
                 extract_strategy: false,
                 mode: ControllerMode::Functional,
+                may_disable_all: false,
             },
         )
         .unwrap();
@@ -1325,6 +1331,7 @@ context test {
                 minimize: false,
                 extract_strategy: false,
                 mode: ControllerMode::ProductGame,
+                may_disable_all: false,
             },
         )
         .unwrap();
@@ -1393,6 +1400,7 @@ context test {
                 minimize: false,
                 extract_strategy: false,
                 mode: ControllerMode::Functional,
+                may_disable_all: false,
             },
         )
         .unwrap();
@@ -1408,6 +1416,7 @@ context test {
                 minimize: false,
                 extract_strategy: false,
                 mode: ControllerMode::ProductGame,
+                may_disable_all: false,
             },
         )
         .unwrap();
@@ -1477,6 +1486,7 @@ context test {
                     minimize: false,
                     extract_strategy: false,
                     mode,
+                    may_disable_all: false,
                 },
             )
             .unwrap()
@@ -1546,6 +1556,7 @@ context test {
                 minimize: false,
                 extract_strategy: false,
                 mode: ControllerMode::ParityGame,
+                may_disable_all: false,
             },
         )
         .unwrap();
@@ -1607,6 +1618,7 @@ context test {
                 minimize: false,
                 extract_strategy: false,
                 mode: ControllerMode::ParityGame,
+                may_disable_all: false,
             },
         )
         .unwrap();
@@ -1664,6 +1676,7 @@ context test {
                 minimize: false,
                 extract_strategy: false,
                 mode: ControllerMode::ParityGame,
+                may_disable_all: false,
             },
         )
         .unwrap();
@@ -1722,6 +1735,7 @@ context test {
                     minimize: false,
                     extract_strategy: false,
                     mode,
+                    may_disable_all: false,
                 },
             )
             .unwrap()

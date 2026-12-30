@@ -440,6 +440,9 @@ fn hash_controller(controller: &Controller) -> u64 {
     if let Some(path) = &controller.export {
         hash_string(&mut hasher, path);
     }
+    if let Some(may_disable_all) = controller.options.may_disable_all {
+        hash_string(&mut hasher, &format!("may_disable_all:{may_disable_all}"));
+    }
     if let Some(minimize) = controller.options.minimize {
         hash_string(&mut hasher, &format!("minimize:{minimize}"));
     }

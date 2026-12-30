@@ -815,7 +815,7 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | `gr1` mode | unchanged: it reads the structured assume/guarantee spec, not the formula | as before |
 | a composition whose label one member controls and another observes (mununu#592) | the `ltl` objective agrees with the hand-written controllable box over the product | mununu#1412 |
 | a plant with no controllable move | the game reading and the every-path reading give the same answer | mununu#1412 |
-| a state where every controllable move is bad and the environment's moves are good | the controllable box is false there, so `ltl G b` and the hand-written form are both unrealizable in all six modes, although disabling every controllable move would be safe. Open: the box asks for a good controllable move wherever one exists | — |
+| a state where every controllable move is bad and the environment's moves are good | default unchanged by rule (the founder's ruling of 2026-12-29): the controller leaves one controllable move wherever the plant has one, so `ltl G b` and the hand-written form are unrealizable there. Opt-in available: `may_disable_all` (the `controller` clause, `options.may_disable_all`, `--may-disable-all`) lets the controller withhold them all and idle; realizable in `projection`, `functional`, `signature-memory`, `permissive` and (safety) `product-game`, refused with a reason in `parity-game` and `gr1`. Cases and tests: `tests/ctxdsl/synth_may_disable_all_1412.rs`, [`docs/synthesis.md`](synthesis.md) | mununu#1412 |
 | `parity-game` on a plant whose states mix controllable and uncontrollable moves | can answer "unrealizable" for a hand-written controllable-box safety formula the other five modes realise. Open, older than this class; the `ltl` objective is held to agree with the hand-written form in that mode | — |
 | an adapter that writes `body = ltl …` into the model it emits (Promela) | follows the first rows: `context synth` on such a model now plays the game | mununu#1412 |
 
@@ -838,7 +838,7 @@ The seams and controls, same file unless said:
 - `x1412_an_unrealizable_formula_that_restricts_no_controllable_move_says_so` — the note in six modes, with the two negative controls;
 - `x1412_without_controllable_labels_the_game_reading_changes_nothing`;
 - `x1412_over_a_composition_the_ltl_objective_agrees_with_the_controllable_box`;
-- `x1412_where_every_controllable_move_is_bad_the_ltl_objective_follows_the_box` — the open case, measured;
+- `x1412_where_every_controllable_move_is_bad_the_ltl_objective_follows_the_box` — the default reading of that case, measured; the opt-in reading of it is `x1412_the_interlock_is_realizable_only_with_may_disable_all` and its siblings in `tests/ctxdsl/synth_may_disable_all_1412.rs`;
 - `x1412_the_synth_route_and_the_controller_graphs_read_the_ltl_game_objective` (`api/handlers.rs`) and `x1412_context_synth_reads_an_ltl_body_as_a_game_and_eval_does_not` (`mununu-cli/tests/cli_session.rs`) — one model through the readers.
 
 ### `shipped-example-unloaded`

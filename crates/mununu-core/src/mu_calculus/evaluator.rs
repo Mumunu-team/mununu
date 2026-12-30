@@ -326,6 +326,32 @@ pub struct EvaluationOptions {
     /// convergence (i.e. K fires for K-deep nesting on a single
     /// evaluation).
     pub on_fixpoint_convergence: Option<std::sync::Arc<FixpointConvergenceCallback>>,
+    /// The second reading of the controllable box `[(ctrl = controllable)] φ` (mununu#1412):
+    /// the controller may withhold EVERY controllable move of a state and idle there. Off by
+    /// default; controller synthesis sets it when a controller declares `may_disable_all = true`
+    /// or the request asks for it ([`crate::context::ControllerSynthesisOptions::may_disable_all`]).
+    ///
+    /// With it, the controllable box holds at a state `s` when every uncontrollable move leads
+    /// into `φ` and either `s` has no controllable move, or one of them leads into `φ`, or
+    /// **`s` itself is in `φ`** — idling is a step that stays at `s`.
+    ///
+    /// SOUNDNESS: the idle step is a stutter, not a vacuous truth, and that is what keeps a
+    /// progress obligation honest. Under a greatest fixpoint (`nu X. safe && [c] X`) a state
+    /// may justify itself, so "idle forever" keeps a safe state safe — the supervisory reading.
+    /// Under a least fixpoint (`mu X. goal || [c] X`) a state enters `X` only through a move
+    /// into `X` or by being a goal, never through its own idle step, so a controller cannot
+    /// "reach" a goal by deadlocking. The operator is monotone in `φ` and contains the default
+    /// one, so on a plant where no state needs to idle the two readings agree. Pinned by
+    /// the `x1412_idle_*` tests of `tests/ctxdsl/synth_may_disable_all_1412.rs` (a state whose
+    /// every controllable move is bad, with and without an uncontrollable move beside it; a
+    /// goal no move reaches; plants where no state has to idle).
+    ///
+    /// Applies to the unbounded controllable box with no label restriction on the 2-valued
+    /// path. The 3-valued evaluation refuses it
+    /// ([`EvaluationError::ControllerIdleUnsupported`]); the
+    /// controllable diamond, a bounded step and a label-restricted step keep the default
+    /// reading, and synthesis says so in its diagnostics.
+    pub controller_may_idle: bool,
 }
 
 impl std::fmt::Debug for EvaluationOptions {
@@ -341,6 +367,7 @@ impl std::fmt::Debug for EvaluationOptions {
                 "on_fixpoint_convergence",
                 &self.on_fixpoint_convergence.as_ref().map(|_| "<closure>"),
             )
+            .field("controller_may_idle", &self.controller_may_idle)
             .finish()
     }
 }
@@ -352,6 +379,7 @@ impl Default for EvaluationOptions {
             use_partitions: true,
             prior_approximants: None,
             on_fixpoint_convergence: None,
+            controller_may_idle: false,
         }
     }
 }
@@ -685,6 +713,15 @@ pub enum EvaluationError {
         /// The names some abstract state does declare, sorted.
         declared: Vec<String>,
     },
+    /// mununu#1412 — the opt-in reading of the controllable box
+    /// ([`EvaluationOptions::controller_may_idle`]) was asked of the 3-valued evaluation, which
+    /// does not implement it. Refused rather than answered under the default reading.
+    #[error(
+        "the reading in which a controller may disable every controllable move is not \
+         available for a 3-valued (may/must) evaluation. \
+         A mununu limitation: evaluate without it, or synthesise over a 2-valued model."
+    )]
+    ControllerIdleUnsupported,
 }
 
 /// The variables an atom of a formula reads: for an expression atom (`cnt == 7`, `a < b`) the
@@ -1011,6 +1048,9 @@ where
     S: IdStorage,
     L: IdStorage,
 {
+    if options.controller_may_idle {
+        return Err(EvaluationError::ControllerIdleUnsupported);
+    }
     assert_eq!(
         clts.state_count(),
         env.state_count(),
@@ -2461,7 +2501,19 @@ where
                     }
                     // Uncontrollable transitions already handled in uncontrollable_groups above
                 }
-                if ctrl_seen { ctrl_satisfied } else { true }
+                if !ctrl_seen || ctrl_satisfied {
+                    return true;
+                }
+                // mununu#1412, the opt-in reading: every controllable move here is bad, and the
+                // controller may withhold them all and idle. Idling is a step that stays at
+                // `state`, so it is good exactly when `state` is in the target set.
+                // SOUNDNESS: a stutter, not a vacuous truth — see
+                // `EvaluationOptions::controller_may_idle` for the two fixpoint polarities.
+                self.options.controller_may_idle
+                    && guard.labels.is_empty()
+                    && guard.max_steps.is_none()
+                    && guard_parts.is_none_or(|parts| parts.matches_next(state.index()))
+                    && bit_is_set(targets, state.index())
             }
             Control::Environment => {
                 // Box with environment perspective: dual of diamond with controllable.
@@ -4740,6 +4792,7 @@ mod tests {
             use_partitions: false,
             prior_approximants: None,
             on_fixpoint_convergence: None,
+            controller_may_idle: false,
         };
         let no_cache_result = evaluate_with_options(&formula, &clts, &env, &custom_opts)?;
 
