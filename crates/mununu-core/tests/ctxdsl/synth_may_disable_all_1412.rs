@@ -247,7 +247,7 @@ fn winning(r: &RealizedContext, automaton: &str, formula: &str, idle: bool) -> V
         .context
         .evaluate_mu(
             automaton,
-            rf.objective_for_synthesis(),
+            rf.objective_for_synthesis().formula().expect("a formula"),
             &env,
             Some(&options),
         )
@@ -382,7 +382,12 @@ fn x1412_idle_is_refused_by_the_three_valued_evaluation() {
     };
     let err = r
         .context
-        .evaluate_mu_tri("M", rf.objective_for_synthesis(), &env, Some(&options))
+        .evaluate_mu_tri(
+            "M",
+            rf.objective_for_synthesis().formula().expect("a formula"),
+            &env,
+            Some(&options),
+        )
         .expect_err("refused");
     assert!(err.to_string().contains("3-valued"), "{err}");
 }
@@ -507,11 +512,14 @@ fn x1412_the_default_reading_reports_none_of_the_new_fields() {
         ] {
             assert!(json.get(field).is_none(), "{formula}: {field} in {json}");
         }
+        // No message says the answer was computed under the reading. (An unrealizable answer
+        // the opt-in would change names it as a remedy, mununu#1427:
+        // `x1427_an_unrealizable_answer_names_the_opt_in_of_its_own_surface`.)
         assert!(
             !s.diagnostics
                 .messages
                 .iter()
-                .any(|m| m.contains("may_disable_all")),
+                .any(|m| m.contains("Reading: may_disable_all")),
             "{:?}",
             s.diagnostics.messages
         );

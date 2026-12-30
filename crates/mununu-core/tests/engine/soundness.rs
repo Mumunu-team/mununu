@@ -1046,6 +1046,7 @@ context test {
                 extract_strategy: false,
                 mode: ControllerMode::Functional,
                 may_disable_all: false,
+                surface: Default::default(),
             },
         )
         .unwrap();
@@ -1075,6 +1076,7 @@ context test {
                 extract_strategy: false,
                 mode: ControllerMode::Projection,
                 may_disable_all: false,
+                surface: Default::default(),
             },
         )
         .unwrap();
@@ -1103,6 +1105,7 @@ context test {
                 extract_strategy: false,
                 mode: ControllerMode::SignatureMemory,
                 may_disable_all: false,
+                surface: Default::default(),
             },
         )
         .unwrap();
@@ -1195,6 +1198,7 @@ context test {
                 extract_strategy: false,
                 mode: ControllerMode::Functional,
                 may_disable_all: false,
+                surface: Default::default(),
             },
         )
         .unwrap();
@@ -1218,6 +1222,7 @@ context test {
                 extract_strategy: false,
                 mode: ControllerMode::ProductGame,
                 may_disable_all: false,
+                surface: Default::default(),
             },
         )
         .unwrap();
@@ -1316,6 +1321,7 @@ context test {
                 extract_strategy: false,
                 mode: ControllerMode::Functional,
                 may_disable_all: false,
+                surface: Default::default(),
             },
         )
         .unwrap();
@@ -1332,6 +1338,7 @@ context test {
                 extract_strategy: false,
                 mode: ControllerMode::ProductGame,
                 may_disable_all: false,
+                surface: Default::default(),
             },
         )
         .unwrap();
@@ -1401,6 +1408,7 @@ context test {
                 extract_strategy: false,
                 mode: ControllerMode::Functional,
                 may_disable_all: false,
+                surface: Default::default(),
             },
         )
         .unwrap();
@@ -1417,6 +1425,7 @@ context test {
                 extract_strategy: false,
                 mode: ControllerMode::ProductGame,
                 may_disable_all: false,
+                surface: Default::default(),
             },
         )
         .unwrap();
@@ -1487,6 +1496,7 @@ context test {
                     extract_strategy: false,
                     mode,
                     may_disable_all: false,
+                    surface: Default::default(),
                 },
             )
             .unwrap()
@@ -1557,6 +1567,7 @@ context test {
                 extract_strategy: false,
                 mode: ControllerMode::ParityGame,
                 may_disable_all: false,
+                surface: Default::default(),
             },
         )
         .unwrap();
@@ -1619,6 +1630,7 @@ context test {
                 extract_strategy: false,
                 mode: ControllerMode::ParityGame,
                 may_disable_all: false,
+                surface: Default::default(),
             },
         )
         .unwrap();
@@ -1677,6 +1689,7 @@ context test {
                 extract_strategy: false,
                 mode: ControllerMode::ParityGame,
                 may_disable_all: false,
+                surface: Default::default(),
             },
         )
         .unwrap();
@@ -1736,6 +1749,7 @@ context test {
                     extract_strategy: false,
                     mode,
                     may_disable_all: false,
+                    surface: Default::default(),
                 },
             )
             .unwrap()

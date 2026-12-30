@@ -404,6 +404,85 @@ context interlock {
     Ok(())
 }
 
+/// mununu#1427 — `context synth`: recurrence is a game; an `ltl` shape with no game reading is
+/// "not decided" with the reason, on stdout and in the JSON summary; an unrealizable answer
+/// the opt-in would change names the CLI's own flag.
+#[test]
+fn x1427_context_synth_reports_not_decided_and_names_its_own_flag() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("mixed.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context mixed {
+    alphabet { label tick; label bad; label back; }
+    automata {
+        automaton M {
+            controllable { label bad; }
+            states { state Ok initial; state Bad; }
+            transitions {
+                transition Ok -> Ok on label tick;
+                transition Ok -> Bad on label bad;
+                transition Bad -> Ok on label back;
+            }
+        }
+    }
+    mu_formulas {
+        formula safe { over M; body = ltl G (!Bad); }
+        formula recur { over M; body = ltl G F Ok; }
+        formula two { over M; body = ltl (G (Ok || Bad)) && (F Ok); }
+    }
+}
+"#,
+    )?;
+    let file = path.to_str().unwrap();
+    let synth = |formula: &str, extra: &[&str]| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.args([
+            "--quiet",
+            "context",
+            "synth",
+            "--automaton",
+            "M",
+            "--formula",
+            formula,
+        ]);
+        cmd.args(extra);
+        cmd.arg(file);
+        cmd
+    };
+    synth("recur", &[])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Realizable: yes"));
+    let json = temp.path().join("out.json");
+    synth("two", &["--dump-json", json.to_str().unwrap()])
+        .assert()
+        .stdout(predicate::str::contains("Realizable: not decided"))
+        .stdout(predicate::str::contains("Realizable: no\n").not())
+        .stdout(predicate::str::contains("mununu limitation"))
+        .stdout(predicate::str::contains("[(ctrl = controllable)]"));
+    let summary: serde_json::Value = serde_json::from_str(&fs::read_to_string(&json)?)?;
+    assert_eq!(summary["outcome"], "unknown", "{summary}");
+    assert_eq!(summary["realizable"], false, "{summary}");
+    assert!(
+        summary["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("Not decided")),
+        "{summary}"
+    );
+    synth("safe", &[])
+        .assert()
+        .stdout(predicate::str::contains("Realizable: no\n"))
+        .stdout(predicate::str::contains("pass `--may-disable-all`"))
+        .stdout(predicate::str::contains("options.may_disable_all").not());
+    synth("safe", &["--may-disable-all"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Realizable: yes"));
+    Ok(())
+}
+
 /// mununu#1412 — `context synth --may-disable-all`: off by default; with it the controller may
 /// idle; a `controller` clause is honoured without the flag, and its `false` is not overridden;
 /// `parity-game` and `gr1` refuse the flag; the JSON summary names the states.
