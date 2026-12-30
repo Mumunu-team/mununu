@@ -24,7 +24,7 @@ Download the archive for your OS and architecture from the [GitHub release](http
 (`mununu-<version>-<target>.tar.gz` / `.zip`, each with a `.sha256` beside it; the contents and
 how they were built are in [`release.md`](release.md)). Each archive holds `mununu`,
 `mununu-extract`, the Z3 shared library they load (`libz3.so.4` / `libz3.<v>.dylib` /
-`libz3.dll`; MIT, `LICENSES/Z3-MIT.txt`), `LICENSE`, `THIRD_PARTY.md`, `LICENSES/` and
+`libz3.dll`; MIT, `LICENSES/Z3-MIT.txt`), `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `LICENSES/` and
 `LICENSING.md`. Nothing is installed first — keep the library beside the binaries.
 (v0.5.10's Linux and macOS archives were the exception: they linked the system Z3 by install name
 and need `libz3.so.4` / Homebrew z3 5.1; its release notes say so.)

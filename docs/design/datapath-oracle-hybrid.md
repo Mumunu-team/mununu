@@ -154,15 +154,15 @@ datapath oracle. Listed to keep the scope honest: the hybrid is not a universal 
 
 ## 5. Library & license audit — the poisoning question
 
-**Mununu's constraint is unusually strict.** The workspace is under the **Mununu
-Non-Commercial License** (proprietary, source-available — *not* open-source), and
-`deny.toml` allows only genuinely-permissive licenses on **linked** crates (MIT, Apache-2.0,
+**Mununu's constraint.** The workspace is under the **Apache License 2.0** (since the
+release after 0.5.12; this audit was written under the earlier non-commercial licence, and
+its conclusions are unchanged), and `deny.toml` allows only genuinely-permissive licenses on **linked** crates (MIT, Apache-2.0,
 BSD-2/3, ISC, Zlib, MPL-2.0, …), enforced by `cargo deny check licenses` in CI. Two
 consequences:
 
-1. **Copyleft is hard poison for *linked* code.** GPL/LGPL/AGPL require the combined work
-   be (L)GPL — impossible for a non-commercial proprietary work, and blocked by `deny.toml`
-   anyway. So an in-process (statically-linked) solver **must** be permissive.
+1. **Copyleft is hard poison for *linked* code.** GPL/LGPL/AGPL put the combined work
+   under their own terms — a binary that links one could not be distributed under
+   Apache-2.0 alone, and `deny.toml` blocks it anyway. So an in-process (statically-linked) solver **must** be permissive.
 2. **Subprocess, not-bundled = no poisoning.** mununu already shells to btormc / Pono /
    cvc5 / yosys / sv2v / slang at arm's length (separate process, invoked if present, never
    bundled). A separate process communicating over files/pipes is not a derivative work, so
@@ -197,7 +197,7 @@ clean fallbacks. No copyleft is required for this mechanism.
 | **Singular** | Gröbner bases (CAS) | **GPL** | ⛔ **no link** — subprocess-only if used at all |
 | **msolve** | polynomial system solving | **GPL** | ⛔ no link — subprocess-only |
 | **CoCoALib** | Gröbner bases | **GPL** | ⛔ no link |
-| **FLINT** | number theory / polynomials | **LGPL** | ⛔ no link (LGPL still incompatible with a proprietary non-commercial work); subprocess-only |
+| **FLINT** | number theory / polynomials | **LGPL** | ⛔ no link (LGPL obligations on the linked binary; not in the `deny.toml` allow-list); subprocess-only |
 | **AMulet2** | algebraic multiplier verification (mod 2ⁿ) | MIT *(verify)* | ⚠️ a *tool*, not a library → **subprocess** (AIG→certificate), like btormc; or port its algorithm |
 | **z3 nlsat** *(already linked)* | nonlinear real arith | MIT | ✅ linked, but NRA — it **bit-blasts** BV multiplication (the hard path); not an algebraic-BV oracle |
 | *native mod-2ⁿ polynomial reasoning* | roll-your-own | mununu's own | ✅ license-clean, but a real research/eng effort |

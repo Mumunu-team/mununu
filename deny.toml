@@ -1,7 +1,8 @@
 # cargo-deny configuration — dependency LICENSE gate (roadmap E.5, 2026-06-26).
 #
-# Guards mununu's "Mununu Non-Commercial License" against copyleft contamination
-# in the LINKED Cargo crate graph — the real license-poisoning vector. (The
+# mununu is under the Apache License 2.0. This gate keeps copyleft out of the
+# LINKED Cargo crate graph, so that the binaries can be distributed under
+# Apache-2.0 with nothing added to its terms. (The
 # external CLI tools mununu invokes — yosys / sv2v / cvc5 / Verilator / slang /
 # circt-verilog — are SUBPROCESSES = "mere aggregation", so they do not
 # contaminate mununu's license regardless of their own license; see
@@ -12,8 +13,8 @@
 #
 # Policy: deny-by-default. Any crate whose SPDX license is NOT in `allow` fails
 # the check. A copyleft crate (GPL/AGPL/LGPL/SSPL) would therefore fail here —
-# which is exactly the protection we want, because GPL forbids the added
-# "non-commercial" restriction mununu's license imposes.
+# which is the protection we want: a binary that links one could be distributed
+# only under that crate's terms, not under Apache-2.0 alone.
 
 [licenses]
 # Permissive licenses only. Add an entry ONLY after confirming it is genuinely
@@ -39,9 +40,7 @@ confidence-threshold = 0.8
 # genuinely new/unexpected license stands out.
 unused-allowed-license = "allow"
 
-# The workspace's own crates (mununu-core / mununu-cli / mununu-extract) carry
-# `license-file = LICENSE` (the non-SPDX Mununu Non-Commercial License), so they
-# have no SPDX expression for cargo-deny to classify. Skip our own code; this
-# gate is about THIRD-PARTY linked crates.
-[licenses.private]
-ignore = true
+# The workspace's own crates (mununu-core / mununu-cli / mununu-extract) declare
+# `license = "Apache-2.0"`, which is in the allow-list, so they are checked like
+# any other crate (until the Apache-2.0 relicensing they carried a non-SPDX
+# `license-file` and were skipped through `[licenses.private]`).

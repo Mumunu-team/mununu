@@ -8,9 +8,10 @@ has the full table.
 
 | part | where in the image | licence texts |
 |---|---|---|
-| mununu (`/usr/local/bin/mununu`) | — | `/usr/share/doc/mununu/LICENSE`, `THIRD_PARTY.md`, `LICENSES/`, `LICENSING.md` |
+| mununu (`/usr/local/bin/mununu`), Apache-2.0 | — | `/usr/share/doc/mununu/LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `LICENSES/`, `LICENSING.md` |
 | oss-cad-suite (yosys, slang, Verilator, btormc, pono, cvc5, …), unmodified | `/opt/oss-cad-suite/` | `/opt/oss-cad-suite/license/` (one file per component) |
 | Debian base system and installed packages | the system tree | `/usr/share/doc/<package>/copyright` |
 | the web UI | `/srv/mununu-ui/` | `/srv/mununu-ui/LICENSE.txt`, `/srv/mununu-ui/THIRD_PARTY_NOTICES.txt` |
 
-Commercial use of mununu needs a licence file and an order form; see `LICENSING.md`.
+mununu itself is under the Apache License 2.0 (`LICENSE`, `NOTICE`). `LICENSING.md` describes the
+licence-file check this binary still performs.

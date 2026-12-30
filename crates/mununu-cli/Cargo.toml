@@ -3,12 +3,13 @@ name = "mununu-cli"
 version = "0.5.12"
 edition = "2024"
 rust-version = "1.91"
-authors = ["Mariano Cerrutti <vscorza@gmail.com>"]
-description = "Mununu CLI — command-line interface for verification and synthesis"
+authors = ["Mariano Cerrutti <mariano@mununu.dev>"]
+description = "Command-line interface and HTTP API server of mununu, a formal verification and controller synthesis tool for reactive systems"
 repository = "https://github.com/Mumunu-team/mununu"
-license-file = "../../LICENSE"
-# Mununu Non-Commercial License → not for crates.io; marks this a private/own
-# crate so the cargo-deny license gate skips it (deny.toml).
+license = "Apache-2.0"
+keywords = ["formal-verification", "model-checking", "mu-calculus", "synthesis", "systemverilog"]
+categories = ["command-line-utilities", "science", "development-tools"]
+# Not published to crates.io: the crates are released as the `mununu` binaries.
 publish = false
 
 [[bin]]

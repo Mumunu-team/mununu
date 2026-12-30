@@ -1,6 +1,6 @@
 # Mununu Optimization Programme — Overview
 
-**Author:** Mariano Cerrutti (vscorza@gmail.com)
+**Author:** Mariano Cerrutti (mariano@mununu.dev)
 **Started:** 2026-05-05
 **Plan reference:** `~/.claude/plans/do-a-deep-evaluation-sparkling-origami.md`
 
