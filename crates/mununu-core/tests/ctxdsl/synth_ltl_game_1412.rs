@@ -185,7 +185,7 @@ fn synth(
             &env,
             ControllerSynthesisOptions {
                 diagnostics: Some(&diag),
-                mode,
+                mode: Some(mode),
                 ..Default::default()
             },
         )

@@ -50,7 +50,8 @@ impl ResolvedControllerOptions {
             diagnostics: self.diagnostics.as_ref(),
             minimize: self.minimize,
             extract_strategy: false,
-            mode: crate::context::ControllerMode::default(),
+            // A declaration names no mode: the default for its objective (mununu#1433).
+            mode: None,
             may_disable_all: self.may_disable_all.unwrap_or(false),
             surface: crate::context::SynthesisSurface::Model,
         }

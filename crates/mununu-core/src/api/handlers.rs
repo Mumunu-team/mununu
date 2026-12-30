@@ -273,7 +273,11 @@ fn context_summarize_handler_impl(
 /// Precedence:
 /// 1. `controller_mode` (if `Some`) is parsed case-insensitively.
 /// 2. Else, `extract_strategy = true` → `Functional` (legacy mapping).
-/// 3. Else, `Projection` (default).
+/// 3. Else, `None`: synthesis chooses by the objective (mununu#1433,
+///    [`ControllerMode::default_for`]) — `projection` for an objective with no least
+///    fixpoint, `functional` for one with a least fixpoint.
+///
+/// The precedence itself is [`ControllerMode::requested`], shared with the CLI.
 ///
 /// Accepted names: [`ControllerMode::names`] (`projection`, `functional`, `permissive`,
 /// `signature-memory`, `product-game`, `parity-game`, `gr1`). The dashes may also
@@ -281,19 +285,14 @@ fn context_summarize_handler_impl(
 fn resolve_controller_mode(
     mode: &Option<String>,
     extract_strategy: bool,
-) -> Result<crate::context::ControllerMode, ApiError> {
+) -> Result<Option<crate::context::ControllerMode>, ApiError> {
     use crate::context::ControllerMode;
-    if let Some(name) = mode {
-        return ControllerMode::from_normalized_name(name).map_err(|other| ApiError::BadRequest {
+    ControllerMode::requested(mode.as_deref(), extract_strategy).map_err(|other| {
+        ApiError::BadRequest {
             message: format!("Unknown controller_mode '{other}'"),
             // mununu#1121 — generated from the enum, so the list cannot drift from the CLI's.
             details: Some(format!("Valid: {}", ControllerMode::names().join(", "))),
-        });
-    }
-    Ok(if extract_strategy {
-        ControllerMode::Functional
-    } else {
-        ControllerMode::Projection
+        }
     })
 }
 
@@ -351,6 +350,7 @@ fn context_synthesize_handler_impl(
             }),
             diagnostics,
             counterstrategy: None,
+            notes: Vec::new(),
         }));
     }
     if request.automaton.is_empty() {
@@ -572,6 +572,7 @@ fn context_synthesize_handler_impl(
         controller_native,
         diagnostics,
         counterstrategy,
+        notes: synthesis.diagnostics.notes.clone(),
     }))
 }
 
@@ -3331,7 +3332,7 @@ fn context_graphs_handler_impl(
                         .minimize_controllers
                         .unwrap_or(rc.options.minimize()),
                     extract_strategy: false,
-                    mode: crate::context::ControllerMode::default(),
+                    mode: None,
                     // mununu#1412 — the declaration's own clause: the graph shows the
                     // controller the model declares.
                     may_disable_all: rc.options.may_disable_all().unwrap_or(false),
@@ -3428,6 +3429,11 @@ fn convert_diagnostics(
         may_disable_all: diagnostics.may_disable_all,
         all_controllable_disabled: diagnostics.all_controllable_disabled.clone(),
         closed_loop_deadlocks: diagnostics.closed_loop_deadlocks.clone(),
+        controller_mode: diagnostics.controller_mode.map(str::to_owned),
+        controller_check: diagnostics
+            .controller_check
+            .as_ref()
+            .map(|check| check.name().to_owned()),
     }
 }
 
@@ -5009,6 +5015,149 @@ context interlock {
         );
     }
 
+    /// mununu#1433 — the synth route: with no `controller_mode` the mode follows the
+    /// objective and the controller enforces it; `"projection"` by name returns the winning
+    /// region with the typed note, whose remedy is the request option; the controller graph of
+    /// a `controller` declaration is the default mode's.
+    #[tokio::test]
+    async fn x1433_the_synth_route_defaults_to_a_controller_that_enforces() {
+        const MODEL: &str = r#"
+context cyc {
+    alphabet { label start; label finish; label stall; }
+    automata {
+        automaton Ctl {
+            controllable { label finish; label stall; }
+            states { state Idle initial; state Work; state Stuck; }
+            transitions {
+                transition Idle -> Work on label start;
+                transition Work -> Idle on label finish;
+                transition Work -> Stuck on label stall;
+                transition Stuck -> Stuck on label stall;
+            }
+        }
+    }
+    mu_formulas {
+        formula resp { over Ctl; body = ltl G (Work -> F Idle); }
+        formula safe { over Ctl; body = ltl G (!Stuck); }
+    }
+    controllers { controller c_resp { source Ctl; satisfying resp; } }
+}
+"#;
+        let run = |formula: &'static str, options: serde_json::Value| {
+            let request: ContextSynthesizeRequest = serde_json::from_value(serde_json::json!({
+                "context": { "name": "cyc.ctxdsl", "content": MODEL },
+                "automaton": "Ctl",
+                "formula": formula,
+                "options": options,
+            }))
+            .expect("the request deserializes");
+            context_synthesize_handler(Json(request))
+        };
+        let dsl = |response: &ContextSynthesizeResponse| {
+            response
+                .controller
+                .as_ref()
+                .expect("a controller")
+                .content
+                .clone()
+        };
+
+        let Json(default) = run("resp", serde_json::json!({})).await.expect("runs");
+        assert!(default.realizable);
+        assert_eq!(
+            default.diagnostics.controller_mode.as_deref(),
+            Some("functional")
+        );
+        assert_eq!(
+            default.diagnostics.controller_check.as_deref(),
+            Some("enforces")
+        );
+        assert!(default.notes.is_empty(), "{:?}", default.notes);
+        assert!(
+            !dsl(&default).contains("Work -> Stuck"),
+            "{}",
+            dsl(&default)
+        );
+        let json = serde_json::to_value(&default).expect("serialises");
+        assert!(json.get("notes").is_none(), "{json}");
+
+        let Json(named) = run(
+            "resp",
+            serde_json::json!({ "controller_mode": "projection" }),
+        )
+        .await
+        .expect("runs");
+        assert!(named.realizable);
+        assert!(dsl(&named).contains("Work -> Stuck"), "{}", dsl(&named));
+        assert_eq!(
+            named.diagnostics.controller_check.as_deref(),
+            Some("violates")
+        );
+        assert_eq!(
+            named
+                .notes
+                .iter()
+                .map(|n| (n.kind.as_str(), n.level.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(
+                crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE,
+                crate::context::SOUNDNESS_CAVEAT
+            )]
+        );
+        let detail = &named.notes[0].detail;
+        assert!(
+            detail.contains(
+                "set `options.controller_mode` to `\"functional\"` in the request, or leave it out"
+            ),
+            "{detail}"
+        );
+        assert!(!detail.contains("--controller-mode"), "{detail}");
+        assert!(named.diagnostics.messages.contains(detail));
+
+        // The legacy flag still asks for `functional`; a safety objective keeps `projection`.
+        let Json(legacy) = run("resp", serde_json::json!({ "extract_strategy": true }))
+            .await
+            .expect("runs");
+        assert_eq!(
+            legacy.diagnostics.controller_mode.as_deref(),
+            Some("functional")
+        );
+        let Json(safe) = run("safe", serde_json::json!({})).await.expect("runs");
+        assert_eq!(
+            (
+                safe.diagnostics.controller_mode.as_deref(),
+                safe.diagnostics.controller_check.as_deref()
+            ),
+            (Some("projection"), Some("enforces"))
+        );
+
+        // The graph of the declared controller: the default mode's, so no move into `Stuck`.
+        let request: ContextGraphsRequest = serde_json::from_value(serde_json::json!({
+            "context": { "name": "cyc.ctxdsl", "content": MODEL },
+            "include_controllers": true,
+        }))
+        .expect("the request deserializes");
+        let Json(graphs) = context_graphs_handler(Json(request)).await.expect("runs");
+        let controller = graphs
+            .graphs
+            .iter()
+            .find(|g| g.automaton == "c_resp_controller")
+            .expect("the controller graph");
+        // Three moves: `start`, `finish`, and the loop of `Stuck` (winning, never entered).
+        // The winning region has a fourth, `Work -> Stuck`.
+        let edges = controller
+            .elements
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.data,
+                    crate::api::models::GraphElementData::Edge { label: Some(_), .. }
+                )
+            })
+            .count();
+        assert_eq!(edges, 3, "{:?}", controller.elements);
+    }
+
     /// mununu#1427 — the synth route: recurrence and response are games; an `ltl` shape with
     /// no game reading is `outcome: "unknown"` with the reason in `detail`, no controller and
     /// no counterstrategy; an unrealizable answer the opt-in would change names the request
@@ -5251,18 +5400,15 @@ mod controller_mode_tests {
     use crate::context::ControllerMode;
 
     #[test]
-    fn resolve_returns_projection_by_default() {
-        assert_eq!(
-            resolve_controller_mode(&None, false).unwrap(),
-            ControllerMode::Projection
-        );
+    fn resolve_names_no_mode_by_default_so_the_objective_chooses() {
+        assert_eq!(resolve_controller_mode(&None, false).unwrap(), None);
     }
 
     #[test]
     fn resolve_legacy_extract_strategy_maps_to_functional() {
         assert_eq!(
             resolve_controller_mode(&None, true).unwrap(),
-            ControllerMode::Functional
+            Some(ControllerMode::Functional)
         );
     }
 
@@ -5270,7 +5416,7 @@ mod controller_mode_tests {
     fn resolve_explicit_mode_wins_over_extract_strategy() {
         assert_eq!(
             resolve_controller_mode(&Some("projection".into()), true).unwrap(),
-            ControllerMode::Projection
+            Some(ControllerMode::Projection)
         );
     }
 
@@ -5290,7 +5436,7 @@ mod controller_mode_tests {
         for (name, expected) in cases {
             assert_eq!(
                 resolve_controller_mode(&Some(name.into()), false).unwrap(),
-                expected,
+                Some(expected),
                 "name `{name}` should map to {expected:?}"
             );
         }

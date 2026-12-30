@@ -1044,7 +1044,7 @@ context test {
                 }),
                 minimize: false,
                 extract_strategy: false,
-                mode: ControllerMode::Functional,
+                mode: Some(ControllerMode::Functional),
                 may_disable_all: false,
                 surface: Default::default(),
             },
@@ -1057,7 +1057,7 @@ context test {
             .diagnostics
             .messages
             .iter()
-            .any(|m| m.contains("Functional")),
+            .any(|m| m.contains("Controller mode: `functional`")),
         "Diagnostics should report Functional mode"
     );
 
@@ -1074,7 +1074,7 @@ context test {
                 diagnostics: None,
                 minimize: false,
                 extract_strategy: false,
-                mode: ControllerMode::Projection,
+                mode: Some(ControllerMode::Projection),
                 may_disable_all: false,
                 surface: Default::default(),
             },
@@ -1103,7 +1103,7 @@ context test {
                 diagnostics: None,
                 minimize: false,
                 extract_strategy: false,
-                mode: ControllerMode::SignatureMemory,
+                mode: Some(ControllerMode::SignatureMemory),
                 may_disable_all: false,
                 surface: Default::default(),
             },
@@ -1196,7 +1196,7 @@ context test {
                 diagnostics: None,
                 minimize: false,
                 extract_strategy: false,
-                mode: ControllerMode::Functional,
+                mode: Some(ControllerMode::Functional),
                 may_disable_all: false,
                 surface: Default::default(),
             },
@@ -1220,7 +1220,7 @@ context test {
                 }),
                 minimize: false,
                 extract_strategy: false,
-                mode: ControllerMode::ProductGame,
+                mode: Some(ControllerMode::ProductGame),
                 may_disable_all: false,
                 surface: Default::default(),
             },
@@ -1261,7 +1261,7 @@ context test {
         pg.diagnostics
             .messages
             .iter()
-            .any(|m| m.contains("ProductGame")),
+            .any(|m| m.contains("Controller mode: `product-game`")),
         "Diagnostics should report ProductGame mode"
     );
     assert!(
@@ -1319,7 +1319,7 @@ context test {
                 diagnostics: None,
                 minimize: false,
                 extract_strategy: false,
-                mode: ControllerMode::Functional,
+                mode: Some(ControllerMode::Functional),
                 may_disable_all: false,
                 surface: Default::default(),
             },
@@ -1336,7 +1336,7 @@ context test {
                 diagnostics: None,
                 minimize: false,
                 extract_strategy: false,
-                mode: ControllerMode::ProductGame,
+                mode: Some(ControllerMode::ProductGame),
                 may_disable_all: false,
                 surface: Default::default(),
             },
@@ -1406,7 +1406,7 @@ context test {
                 diagnostics: None,
                 minimize: false,
                 extract_strategy: false,
-                mode: ControllerMode::Functional,
+                mode: Some(ControllerMode::Functional),
                 may_disable_all: false,
                 surface: Default::default(),
             },
@@ -1423,7 +1423,7 @@ context test {
                 diagnostics: None,
                 minimize: false,
                 extract_strategy: false,
-                mode: ControllerMode::ProductGame,
+                mode: Some(ControllerMode::ProductGame),
                 may_disable_all: false,
                 surface: Default::default(),
             },
@@ -1494,7 +1494,7 @@ context test {
                     diagnostics: None,
                     minimize: false,
                     extract_strategy: false,
-                    mode,
+                    mode: Some(mode),
                     may_disable_all: false,
                     surface: Default::default(),
                 },
@@ -1565,7 +1565,7 @@ context test {
                 diagnostics: None,
                 minimize: false,
                 extract_strategy: false,
-                mode: ControllerMode::ParityGame,
+                mode: Some(ControllerMode::ParityGame),
                 may_disable_all: false,
                 surface: Default::default(),
             },
@@ -1628,7 +1628,7 @@ context test {
                 diagnostics: None,
                 minimize: false,
                 extract_strategy: false,
-                mode: ControllerMode::ParityGame,
+                mode: Some(ControllerMode::ParityGame),
                 may_disable_all: false,
                 surface: Default::default(),
             },
@@ -1687,7 +1687,7 @@ context test {
                 diagnostics: None,
                 minimize: false,
                 extract_strategy: false,
-                mode: ControllerMode::ParityGame,
+                mode: Some(ControllerMode::ParityGame),
                 may_disable_all: false,
                 surface: Default::default(),
             },
@@ -1747,7 +1747,7 @@ context test {
                     diagnostics: None,
                     minimize: false,
                     extract_strategy: false,
-                    mode,
+                    mode: Some(mode),
                     may_disable_all: false,
                     surface: Default::default(),
                 },

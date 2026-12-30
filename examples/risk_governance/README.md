@@ -318,7 +318,8 @@ mununu context eval examples/risk_governance/financial_governance.ctxdsl \
     --formula no_deploy_when_halted --automaton governance_system
 
 # Realizable synthesis for the kill-switch.
-# Expect: realizable, 25/25 retained, projection-mode controller.
+# Expect: realizable, 25/25 retained; built in mode `functional` (the objective has a
+# least fixpoint), and the controller enforces it (checked).
 mununu context synth examples/risk_governance/financial_governance.ctxdsl \
     --formula kill_switch_bounded_liveness --automaton governance_system
 
@@ -483,9 +484,11 @@ risk-protocol model is most likely to reach for.
 
 ### Synthesis modes
 
-- **Projection** (default) — keeps all transitions between winning
+- **Projection** (`--controller-mode projection`; the default for a
+  safety objective) — keeps all transitions between winning
   states. The retained sub-CLTS *is* the winning region.
-- **Functional** (`--extract-strategy`) — picks one controllable
+- **Functional** (`--controller-mode functional`; the default for an
+  objective with a least fixpoint) — picks one controllable
   transition per state, the most progressive under fixpoint rank. A
   deterministic strategy suitable for compilation into a runnable
   supervisor.

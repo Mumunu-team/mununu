@@ -52,6 +52,6 @@ Two details matter. Without `<> true` a state with no move satisfies `C X` vacuo
 ## Not covered here
 
 - A game reading for `G (a -> X b)`, `G X b`, conjunctions of temporal formulas, and `ltl` over a fair composition. The first two are as mechanical as the two added here and were left.
-- The controller built for a recurrence or response objective: as for any formula with two nested fixpoints, the realizability answer is exact and the positional controller of the modes other than `product-game` may not cycle through the obligations (the existing warning says so).
+- The controller built for a recurrence or response objective: as for any formula with two nested fixpoints, the realizability answer is exact; which controller is returned, and whether it keeps the objective, is the subject of [`2026-12-default-controller-enforces-the-objective.md`](2026-12-default-controller-enforces-the-objective.md) (#1433).
 - The run-level `verdict` object and `--strict` (#1410, #1415): they are on another branch; when the two meet, `verdict.realizable` must be absent under `outcome: "unknown"`.
 - The `parity-game` disagreement on plants whose states mix controllable and uncontrollable moves (#1420).

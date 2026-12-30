@@ -125,7 +125,7 @@ fn synth_on(
             rf.objective_for_synthesis(),
             &env,
             ControllerSynthesisOptions {
-                mode,
+                mode: Some(mode),
                 may_disable_all,
                 surface,
                 ..Default::default()

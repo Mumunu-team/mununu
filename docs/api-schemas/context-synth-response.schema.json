@@ -586,6 +586,20 @@
           },
           "type": "array"
         },
+        "controller_check": {
+          "description": "mununu#1433 — what the closed-loop check of the controller found: `enforces` (every run the controller leaves satisfies the objective), `violates` (some run does not; the note `controller-does-not-enforce` says what to do) or `not-checked` (the note `controller-not-checked` says why). Absent when no controller was built.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "controller_mode": {
+          "description": "mununu#1433 — the mode the controller was built in, as `options.controller_mode` spells it: the one the request named, or the one chosen for the objective. Absent when no controller was built.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "counterexample": {
           "anyOf": [
             {
@@ -654,6 +668,34 @@
           "type": "array"
         }
       },
+      "type": "object"
+    },
+    "SynthesisNote": {
+      "description": "One typed note of a synthesis result, in the shape every report's typed notes have (`kind`, `level`, `summary`, `detail`).",
+      "properties": {
+        "detail": {
+          "description": "The explanation, with what to do where there is something to do.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Machine-stable category, kebab-case: [`NOTE_CONTROLLER_DOES_NOT_ENFORCE`], [`NOTE_CONTROLLER_NOT_CHECKED`].",
+          "type": "string"
+        },
+        "level": {
+          "description": "`\"soundness-caveat\"`: the note says the artifact is not what the answer suggests. `\"scope-caveat\"`: the note says what the answer is about.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "One line.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "detail",
+        "kind",
+        "level",
+        "summary"
+      ],
       "type": "object"
     },
     "TestbenchView": {
@@ -993,6 +1035,13 @@
     },
     "diagnostics": {
       "$ref": "#/definitions/SynthesisDiagnostics"
+    },
+    "notes": {
+      "description": "What the answer is read with, typed (`kind`, `level`, `summary`, `detail`): `controller-does-not-enforce` (level `soundness-caveat`, mununu#1433) when a controller exists and the one built in the mode that ran leaves a run that violates the objective; `controller-not-checked` (level `scope-caveat`) when the controller was not checked against the objective, with the reason. Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.",
+      "items": {
+        "$ref": "#/definitions/SynthesisNote"
+      },
+      "type": "array"
     },
     "outcome": {
       "description": "The verdict envelope: `holds` iff a controller exists (`realizable`); `violated` when none exists; `unknown` when synthesis gave no answer (mununu#1427: an `ltl` objective it does not read as a game), with the reason in `detail`.",
