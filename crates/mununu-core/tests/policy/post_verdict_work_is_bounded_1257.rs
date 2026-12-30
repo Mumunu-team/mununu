@@ -110,6 +110,7 @@ const PASSES: &[(&str, Time)] = &[
     ),
     ("apply_resume", Time::NoSearch),
     ("fill_pinned", Time::NoSearch),
+    ("keep_trace_model", Time::NoSearch),
     (
         "check_antecedent_vacuity",
         Time::Through(&["check_antecedent_vacuity_within"]),

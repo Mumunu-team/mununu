@@ -6720,6 +6720,16 @@ fn encode_state(env: &Env, state_meta: &[StateMeta], cells: &CellEnumeration) ->
     cells.encode(&values)
 }
 
+/// An operand's value among `values` (a result of [`known_values_given`]): the node's, inverted
+/// bit by bit when the operand is written negated.
+pub(crate) fn operand_among(
+    values: &std::collections::HashMap<Nid, Bv>,
+    op: Operand,
+) -> Option<Bv> {
+    let v = values.get(&op.nid())?;
+    Some(if op.is_negated() { v.not() } else { v.clone() })
+}
+
 fn read_operand(env: &Env, op: Operand) -> Option<Bv> {
     let v = env.values.get(&op.nid())?;
     if op.is_negated() {
@@ -6765,6 +6775,22 @@ pub(crate) fn known_values(
     inputs: &std::collections::HashMap<Nid, Bv>,
     honor_init: bool,
 ) -> std::collections::HashMap<Nid, Bv> {
+    known_values_given(file, &std::collections::HashMap::new(), inputs, honor_init)
+}
+
+/// [`known_values`] with some state cells given too (`states`: the cells a path shows at one
+/// of its cycles). A state cell not given is read as [`known_values`] reads every one: its
+/// `init` value under `honor_init`, unknown otherwise.
+///
+/// SOUNDNESS: the same rule, so a node has a value only when the given cells and inputs fix
+/// it whatever the others hold. Pinned by `x1369_a_signal_has_a_value_only_where_the_path_fixes_it`
+/// (`adapter/btor2/trace_signals.rs`).
+pub(crate) fn known_values_given(
+    file: &Btor2File,
+    states: &std::collections::HashMap<Nid, Bv>,
+    inputs: &std::collections::HashMap<Nid, Bv>,
+    honor_init: bool,
+) -> std::collections::HashMap<Nid, Bv> {
     let init_of: std::collections::HashMap<Nid, Operand> = file
         .lines
         .iter()
@@ -6787,9 +6813,12 @@ pub(crate) fn known_values(
         let value = match &line.node {
             Node::Const { .. } => continue,
             Node::Input { .. } => inputs.get(&line.nid).cloned(),
-            Node::State { .. } if honor_init => init_of
-                .get(&line.nid)
-                .and_then(|op| read_operand(&env, *op)),
+            Node::State { .. } => states.get(&line.nid).cloned().or_else(|| {
+                honor_init
+                    .then(|| init_of.get(&line.nid))
+                    .flatten()
+                    .and_then(|op| read_operand(&env, *op))
+            }),
             Node::Op {
                 op: Op::Ite, args, ..
             } => match args.as_slice() {

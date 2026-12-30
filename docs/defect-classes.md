@@ -1105,3 +1105,21 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 
 **Why no gate saw it:** the seven image tests that fail on this (the three composition tables, the two of the shipped example, `sv discover`'s, the composition's own) are tool-gated and not `#[ignore]`d, so they skip on the pull-request runner and are not in `make e2e`; only the nightly runs them, and mununu#1349's sweep passed without them.
 
+### `trace-named-node`
+
+**What varies:** the kind of node a name the property reads stands for in the model, and the reader that shows a counterexample.
+
+| Case | Behaviour |
+|---|---|
+| a state cell, by its own name or through a rename or the mux of a pinned reset | shown under `state` (mununu#710) |
+| a free input, or an input sampled into the state | shown under `inputs` (under `state` on an exact-engine lasso) |
+| a cell the verifier added (`$past` shadow, slice, monitor latch) | shown under `monitor` |
+| a function of cells and inputs: combinational logic, a register behind the mux of a free input (an undeclared asynchronous reset), an output written negated | shown under `signals` where the step's values fix it, else named in `signal_gaps` (mununu#1369) |
+| the same, when it reads an unnamed register that starts at any value | a gap until the path fixes the register; the start value is not carried — open, mununu#1459 |
+| a name the model does not have | not shown; an atom over it is refused before any engine runs (`atom-binds-to-nothing`) |
+| readers other than `sv verify-auto`'s row trace: the liveness and recoverability verbs, the replay bench, `replay.gtkw` | cells only — open, mununu#1460 |
+| an output or a `uext … 0` written negated, read by the alias walk | read as a rename of its register — open, mununu#1458 (the signal evaluator checks the sign itself) |
+
+**Enumerating tests:** `x1369_a_signal_has_a_value_only_where_the_path_fixes_it`, `x1369_a_path_the_model_does_not_step_along_shows_no_signal` (`adapter/btor2/trace_signals.rs`); `x1369_a_trace_writes_its_signals_and_their_gaps` (`trace.rs`); `e2e_x1369_a_counterexample_shows_the_signals_the_property_reads` (the three engines, a finite path and a lasso).
+
+**Fixes:** mununu#1369.

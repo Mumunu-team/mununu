@@ -1062,6 +1062,26 @@ pub fn free_inputs_muxing_a_register(file: &Btor2File, symbol: &str) -> Vec<Stri
     found
 }
 
+/// The value a name that is no state cell and no input stands for: the operator carrying the
+/// symbol, else the operand of the `output` carrying it — negated when the line writes it
+/// negated (`output -7 err_n`). `None` when the name is a cell's, or nothing's.
+pub(crate) fn named_signal(file: &Btor2File, symbol: &str) -> Option<Operand> {
+    let mut output = None;
+    for l in &file.lines {
+        match &l.node {
+            Node::Op {
+                symbol: Some(s), ..
+            } if s == symbol => return Some(Operand(l.nid)),
+            Node::Output {
+                symbol: Some(s),
+                signal,
+            } if s == symbol && output.is_none() => output = Some(*signal),
+            _ => {}
+        }
+    }
+    output
+}
+
 /// The node a symbol names: a state, an operator or an output.
 fn named_node(file: &Btor2File, symbol: &str) -> Option<Nid> {
     file.lines.iter().find_map(|l| match &l.node {

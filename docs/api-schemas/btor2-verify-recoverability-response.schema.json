@@ -68,7 +68,7 @@
           "type": "string"
         },
         "role": {
-          "description": "Where a step would list the cell: `\"state\"`, `\"inputs\"` or `\"monitor\"`.",
+          "description": "Where a step would list the cell: `\"state\"`, `\"inputs\"`, `\"monitor\"` or `\"signals\"`.",
           "type": "string"
         },
         "runs": {
@@ -544,6 +544,36 @@
       ],
       "type": "object"
     },
+    "SignalGap": {
+      "description": "mununu#1369 — a signal the property reads that has no value over a run of steps, and why.",
+      "properties": {
+        "from": {
+          "description": "The first step without a value.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "signal": {
+          "type": "string"
+        },
+        "through": {
+          "description": "The last one, inclusive.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "from",
+        "reason",
+        "signal",
+        "through"
+      ],
+      "type": "object"
+    },
     "SliceCycle": {
       "description": "A slice entry as written: one cycle, or under `encoding: \"runs\"` a run of consecutive cycles with the same lines.",
       "properties": {
@@ -729,6 +759,13 @@
           "description": "Under `encoding: \"runs\"`: one entry per cell (a register, an input, a cell the verifier added), in the order of the first step that shows it, each with its values over the whole path as runs.",
           "items": {
             "$ref": "#/definitions/CellRuns"
+          },
+          "type": "array"
+        },
+        "signal_gaps": {
+          "description": "mununu#1369 — the steps at which a signal the property reads (a step's `signals`) has no value, each with the reason. Empty when every such signal has a value at every step, and when the property reads no signal besides registers and inputs.",
+          "items": {
+            "$ref": "#/definitions/SignalGap"
           },
           "type": "array"
         },
@@ -925,6 +962,13 @@
         },
         "monitor": {
           "description": "Cells the verifier added to the model (see [`is_monitor_cell`]): the property monitor's latches, `$past` shadows, fault-rewrite state. Kept for debugging, apart from `state`.",
+          "items": {
+            "$ref": "#/definitions/CexCellView"
+          },
+          "type": "array"
+        },
+        "signals": {
+          "description": "mununu#1369 — the named signals the row's property reads that are neither a register nor an input but a function of them (a register seen through the asynchronous reset of an input the run did not declare, an output of combinational logic), with the value the model gives each at this step. A signal the property does not read is not listed; one with no value at this step is absent here and named in the trace's `signal_gaps`.",
           "items": {
             "$ref": "#/definitions/CexCellView"
           },

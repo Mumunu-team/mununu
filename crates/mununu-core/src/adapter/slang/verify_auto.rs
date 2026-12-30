@@ -360,8 +360,13 @@ impl PropertyVerdict {
                 c,
                 self.decided_by.as_deref() == Some(TRAP_CERTIFICATE_DECIDED_BY),
             ));
+            // mununu#1369 — the signals the property reads that are functions of the registers
+            // and inputs, before the slice, which reads their values.
+            let seeds = slice_seeds(&self.formula);
+            let states: Vec<_> = c.prefix.iter().chain(&c.cycle).cloned().collect();
+            names.attach_signals(&mut trace, &seeds, &states, &c.inputs);
             // 2026-10-30 — the lines that decided the values the property read, cycle by cycle.
-            names.attach_slice(&mut trace, &slice_seeds(&self.formula));
+            names.attach_slice(&mut trace, &seeds);
             trace
         })
     }
@@ -5834,6 +5839,14 @@ fn fill_pinned(report: &mut AutoVerifyReport) {
     report.diagnostics.trace_names.pinned = pinned;
 }
 
+/// mununu#1369 — the model the run's paths are over, kept for the signals a trace shows
+/// besides registers and inputs ([`crate::trace::TraceNames::attach_signals`]).
+fn keep_trace_model(report: &mut AutoVerifyReport, btor2: &str) {
+    report.diagnostics.trace_names.model = crate::adapter::btor2::parser::parse(btor2)
+        .ok()
+        .map(|f| crate::trace::TraceModel(std::sync::Arc::new(f)));
+}
+
 /// The public nets a property's atoms read (2026-10-30), for the slice's seeds: the identifiers
 /// of its seed atoms, monitor names left out.
 fn slice_seeds(formula: &str) -> Vec<String> {
@@ -8857,6 +8870,7 @@ pub(crate) fn verify_auto_impl(
     attach_involves(&mut report, &btor2, &source_index);
     // 2026-10-30 — the inputs the slice evaluates a trace at, which the trace does not list.
     fill_pinned(&mut report);
+    keep_trace_model(&mut report, &btor2);
     // 2026-10-30 — `--localize`: repair candidates per violated row, one BMC query per register
     // in the property's cone, with the counterexample's inputs fixed.
     if opts.localize {
@@ -21503,6 +21517,179 @@ module uart_tx(); endmodule"#;
                 );
             }
         }
+    }
+
+    /// mununu#1369 — the counterexample of a property about a signal that is no state cell of
+    /// the model shows that signal. The design is mununu#1346's: `b` is cleared by `clr_n`,
+    /// which the run does not declare, so the model's `b` is `clr_n ? <register> : 0` and the
+    /// register has no name. `a_three` (`… && !clr_n |-> b == 3`) is violated, and its path
+    /// had no entry for `b`. Now every step lists `b` under `signals` or the trace says why it
+    /// has no value there; wherever `clr_n` is low `b` is 0, the last step included (the
+    /// antecedent has `clr_n` low there, and `b == 3` is what fails). A second design reads a
+    /// purely combinational output (`y = q + d`): it has a value at every step, the one the
+    /// step's own `q` and `d` give. On every engine that gives the row a path.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1369_a_counterexample_shows_the_signals_the_property_reads() {
+        const TWO_RESETS: &str = "module two_resets (input logic clk, input logic rst_n,
+                              input logic clr_n, output logic armed, output logic [3:0] b);
+                                always_ff @(posedge clk or negedge rst_n)
+                                  if (!rst_n) armed <= 1'b0;
+                                  else        armed <= 1'b1;
+                                always_ff @(posedge clk or negedge clr_n)
+                                  if (!clr_n) b <= 4'd0;
+                                  else        b <= 4'd3;
+                                a_three: assert property (@(posedge clk)
+                                  (armed && $past(clr_n) && !clr_n) |-> b == 4'd3);
+                              endmodule
+";
+        const COMB: &str = "module comb_out (input logic clk, input logic rst_n,
+                              input logic [3:0] d, output logic [3:0] q, output logic [3:0] y);
+                                always_ff @(posedge clk or negedge rst_n)
+                                  if (!rst_n) q <= 4'd0;
+                                  else        q <= q + 4'd1;
+                                assign y = q + d;
+                                a_y: assert property (@(posedge clk) q == 4'd2 |-> y != 4'd9);
+                                a_ev: assert property (@(posedge clk) s_eventually y == 4'd15);
+                              endmodule
+";
+        let cell = |cells: &[crate::trace::CexCellView], name: &str| -> Option<u64> {
+            cells
+                .iter()
+                .find(|c| c.register == name)
+                .and_then(|c| c.value)
+        };
+        let mut paths = 0;
+        for (exact, symbolic) in [(true, false), (false, true), (false, false)] {
+            let at = format!("exact = {exact}, symbolic = {symbolic}");
+            let run = |file: &str, top: &str, design: &str, label: &str| {
+                let sources = vec![(file.to_string(), design.to_string())];
+                let yopts = YosysOptions {
+                    top: Some(top.to_string()),
+                    ..Default::default()
+                };
+                let opts = VerifyAutoOptions {
+                    exact_symbolic: exact,
+                    symbolic_engine: symbolic,
+                    resets: vec![("rst_n".to_string(), 1)],
+                    ..Default::default()
+                };
+                let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
+                let row = report
+                    .properties
+                    .iter()
+                    .find(|p| p.label.as_deref() == Some(label))
+                    .unwrap_or_else(|| panic!("no `{label}`"))
+                    .clone();
+                let trace = report.trace_of(&row);
+                eprintln!("  {at} {label}: {:?}", row.outcome);
+                (row, trace)
+            };
+
+            let (row, trace) = run("two_resets.sv", "two_resets", TWO_RESETS, "a_three");
+            if matches!(row.outcome, VerifyOutcome::Violated { .. })
+                && let Some(trace) = trace.filter(|t| !t.steps.is_empty())
+            {
+                paths += 1;
+                for step in &trace.steps {
+                    eprintln!(
+                        "    [{}] {:?} in: {:?} signals: {:?}",
+                        step.cycle,
+                        step.state
+                            .iter()
+                            .map(|c| (&c.register, c.value))
+                            .collect::<Vec<_>>(),
+                        step.inputs
+                            .iter()
+                            .map(|c| (&c.register, c.value))
+                            .collect::<Vec<_>>(),
+                        step.signals
+                            .iter()
+                            .map(|c| (&c.register, c.value))
+                            .collect::<Vec<_>>(),
+                    );
+                    let b = cell(&step.signals, "b");
+                    let gap = trace.signal_gaps.iter().any(|g| {
+                        g.signal == "b" && g.from <= step.cycle && step.cycle <= g.through
+                    });
+                    assert!(
+                        b.is_some() != gap,
+                        "{at}: at [{}] `b` has a value or a gap, one of the two: {b:?}, {:?}",
+                        step.cycle,
+                        trace.signal_gaps
+                    );
+                    assert!(
+                        cell(&step.state, "b").is_none(),
+                        "{at}: `b` is no register of this model"
+                    );
+                    if cell(&step.inputs, "clr_n") == Some(0) {
+                        assert_eq!(b, Some(0), "{at}: clr_n is low at [{}]", step.cycle);
+                    }
+                }
+                let last = trace.steps.last().expect("a step");
+                assert_eq!(
+                    cell(&last.signals, "b"),
+                    Some(0),
+                    "{at}: the step the assertion fails at shows the `b` it read"
+                );
+            }
+
+            let (row, trace) = run("comb_out.sv", "comb_out", COMB, "a_y");
+            if matches!(row.outcome, VerifyOutcome::Violated { .. })
+                && let Some(trace) = trace.filter(|t| !t.steps.is_empty())
+            {
+                paths += 1;
+                assert!(
+                    trace.signal_gaps.is_empty(),
+                    "{at}: {:?}",
+                    trace.signal_gaps
+                );
+                for step in &trace.steps {
+                    let (q, d) = (cell(&step.state, "q"), cell(&step.inputs, "d"));
+                    let y = cell(&step.signals, "y");
+                    eprintln!("    [{}] q={q:?} d={d:?} y={y:?}", step.cycle);
+                    let (Some(q), Some(d)) = (q, d) else {
+                        panic!("{at}: the path shows q and d at [{}]", step.cycle);
+                    };
+                    assert_eq!(y, Some((q + d) % 16), "{at}: y = q + d at [{}]", step.cycle);
+                }
+                let last = trace.steps.last().expect("a step");
+                assert_eq!(cell(&last.signals, "y"), Some(9), "{at}");
+                assert_eq!(trace.steps.len(), 3, "{at}: q counts to 2");
+            }
+
+            // A liveness row (`AG AF y == 15`): the lasso shows `y` at every step, from the `d`
+            // the step holds (the exact engine's lasso carries the sampled input as a cell), and
+            // the cycle is where `y == 15` never comes.
+            let (row, trace) = run("comb_out.sv", "comb_out", COMB, "a_ev");
+            if matches!(row.outcome, VerifyOutcome::Violated { .. })
+                && let Some(trace) = trace.filter(|t| !t.steps.is_empty())
+            {
+                paths += 1;
+                assert!(
+                    trace.signal_gaps.is_empty(),
+                    "{at}: {:?}",
+                    trace.signal_gaps
+                );
+                let loop_start = trace.loop_start.expect("a lasso");
+                for step in &trace.steps {
+                    let q = cell(&step.state, "q");
+                    let d = cell(&step.state, "d").or(cell(&step.inputs, "d"));
+                    let y = cell(&step.signals, "y");
+                    let (Some(q), Some(d)) = (q, d) else {
+                        panic!("{at}: the lasso shows q and d at [{}]", step.cycle);
+                    };
+                    assert_eq!(y, Some((q + d) % 16), "{at}: y = q + d at [{}]", step.cycle);
+                    if step.cycle >= loop_start {
+                        assert_ne!(y, Some(15), "{at}: the cycle avoids y == 15");
+                    }
+                }
+            }
+        }
+        assert!(
+            paths >= 3,
+            "at least the exact engine gives each of the three violated rows a path: {paths}"
+        );
     }
 
     /// mununu#1256 — a design with storage cells on both edges of one clock is verified on a
