@@ -209,6 +209,21 @@ pub fn context_verify(request: ContextVerifyRequest) -> ApiResult<ContextVerifyR
             None
         };
 
+        // mununu#1414 — a violated invariant names one reachable state where it fails. It reads
+        // the set just computed and changes no verdict; one evaluation per conjunct plus a
+        // breadth-first search, only on a violation.
+        let witness = if satisfied {
+            None
+        } else {
+            crate::context::witness::violation_witness(
+                &rf.formula,
+                clts,
+                &env,
+                &eval_options,
+                &bitvec,
+            )
+        };
+
         results.push(FormulaVerificationResult {
             formula_name: formula_name.clone(),
             automaton: automaton_name.clone(),
@@ -220,6 +235,7 @@ pub fn context_verify(request: ContextVerifyRequest) -> ApiResult<ContextVerifyR
             initial_violating,
             satisfying_state_names,
             counterstrategy,
+            witness,
         });
     }
 

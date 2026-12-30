@@ -121,6 +121,14 @@ pub fn summary(response: &ContextVerifyResponse) -> String {
             "{} @ {}: {}",
             r.formula_name, r.automaton, r.outcome
         ));
+        // mununu#1414 — the state a violated invariant fails at, in the text an agent reads.
+        if let Some(w) = &r.witness {
+            text.push_str(&format!(
+                "\n  witness: {}; path: {}",
+                w.summary,
+                w.path_text()
+            ));
+        }
     }
     for note in &response.notes {
         text.push('\n');
@@ -358,6 +366,27 @@ context violated_props {
         assert_eq!(tools.len(), 2, "exactly the two tools: {tools:?}");
     }
 
+    /// mununu#1414 — the text an agent reads names the state a violated invariant fails at.
+    #[test]
+    fn x1414_the_summary_names_the_witness_state_of_a_violated_invariant() {
+        let content = "context m {\n  alphabet { label go; label slip; label ok; }\n  automata {\n    automaton A {\n      states { state Init initial; state Work; state Stuck; state Done; }\n      transitions {\n        transition Init -> Work on label go;\n        transition Work -> Done on label ok;\n        transition Work -> Stuck on label slip;\n      }\n    }\n  }\n  mu_formulas { formula always_can_finish { over A; body = nu Y. ((mu X. (Done || <> X)) && [] Y); } }\n}\n";
+        let request: crate::api::models::ContextVerifyRequest =
+            serde_json::from_value(serde_json::json!({
+                "context": { "name": "m.ctxdsl", "content": content }
+            }))
+            .expect("request");
+        let response = crate::api::ops::context_verify(request).expect("verifies");
+        let text = summary(&response);
+        assert!(
+            text.contains("always_can_finish @ A: violated\n  witness: `Stuck` is reachable"),
+            "{text}"
+        );
+        assert!(
+            text.contains("path: Init -go-> Work -slip-> Stuck"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn the_summary_is_the_outcome_then_one_line_per_result() {
         let response = ContextVerifyResponse {
@@ -375,6 +404,7 @@ context violated_props {
                     initial_violating: vec![],
                     satisfying_state_names: vec![],
                     counterstrategy: None,
+                    witness: None,
                 },
                 crate::api::models::FormulaVerificationResult {
                     formula_name: "b".into(),
@@ -387,6 +417,7 @@ context violated_props {
                     initial_violating: vec![],
                     satisfying_state_names: vec![],
                     counterstrategy: None,
+                    witness: None,
                 },
             ],
             sanity: vec![],

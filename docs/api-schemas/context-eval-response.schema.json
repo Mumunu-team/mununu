@@ -161,6 +161,17 @@
           "format": "uint",
           "minimum": 0.0,
           "type": "integer"
+        },
+        "witness": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ViolationWitness"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For a violated invariant `nu Y. (psi && [] Y)`: one reachable state where `psi` is false, with a shortest path to it and whether it is a deadlock (mununu#1414). Absent when the formula holds and for every other formula shape."
         }
       },
       "required": [
@@ -923,6 +934,68 @@
         "cycle"
       ],
       "type": "object"
+    },
+    "ViolationWitness": {
+      "description": "One reachable state where a violated invariant fails, and how to get there.",
+      "properties": {
+        "deadlock": {
+          "description": "The state has no outgoing transition.",
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/definitions/WitnessKind"
+        },
+        "path": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Trace"
+            }
+          ],
+          "description": "A shortest path from a violating initial state to `state` (a finite trace; its last step is `state`)."
+        },
+        "reachable_states_like_it": {
+          "description": "How many reachable states falsify the same conjunct (the witness is the nearest one).",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "state": {
+          "description": "The state where the invariant's conjunct is false, by the name the model gives it.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "One sentence a person can read.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "deadlock",
+        "kind",
+        "path",
+        "reachable_states_like_it",
+        "state",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "WitnessKind": {
+      "description": "What the witness state shows.",
+      "oneOf": [
+        {
+          "description": "From the witness state no path reaches the target of the formula's `mu X. (target || <> X)`.",
+          "enum": [
+            "target-unreachable"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The witness state falsifies a conjunct of the invariant that is not a reachability.",
+          "enum": [
+            "invariant-violated"
+          ],
+          "type": "string"
+        }
+      ]
     }
   },
   "description": "Response from context verification",

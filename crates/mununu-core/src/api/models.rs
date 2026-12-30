@@ -630,6 +630,11 @@ pub struct FormulaVerificationResult {
     /// Present when counterstrategy was requested and formula is not satisfied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counterstrategy: Option<CounterstrategyResult>,
+    /// For a violated invariant `nu Y. (psi && [] Y)`: one reachable state where `psi` is
+    /// false, with a shortest path to it and whether it is a deadlock (mununu#1414). Absent
+    /// when the formula holds and for every other formula shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub witness: Option<crate::context::witness::ViolationWitness>,
 }
 
 /// Counterstrategy result: the environment's winning region and strategy as a graph.
