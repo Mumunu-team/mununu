@@ -28,6 +28,7 @@ Mununu's verify surfaces (CLI, HTTP API, UI) all speak one verdict vocabulary. T
 "verdict": {
   "outcome": "unknown",
   "reason": "no properties found",
+  "strict_outcome": "unknown",
   "counts": { "found": 0, "holds": 0, "violated": 0, "unknown": 0, "skipped": 0, "unsupported": 0 },
   "assumptions": { "resets": "none-declared", "pins": [], "start_condition": "design-initial-values", "assumes": [] },
   "exhaustive": false,
@@ -41,6 +42,8 @@ Mununu's verify surfaces (CLI, HTTP API, UI) all speak one verdict vocabulary. T
 |---|---|
 | `outcome` | `holds`, `violated`, `unknown` or `skipped`. **`unknown` and `skipped` are not `holds`.** |
 | `reason` | present exactly when `outcome` is neither `holds` nor `violated`: why the run did not decide |
+| `strict_outcome` | always present. The outcome for a caller that takes nothing on trust about the reset, and what `--strict` exits by. Equal to `outcome` except on an RTL run with no reset declared: see [The strict reading](#the-strict-reading) |
+| `strict_reason` | present exactly when `strict_outcome` is not `outcome`: why, and what to declare |
 | `realizable` | synthesis only (`context synth`, `btor2 game`): whether a controller exists. `outcome` is `holds` iff it is true |
 | `counts` | the properties the run found and what each did; `unsupported` counts the assertions it saw and did not translate |
 | `assumptions.resets` | the resets the run held inactive, as `[{ "signal", "active" }]` with `active` the level, `low` or `high`, at which the reset is active; `"none-declared"` on an RTL verb with no `--reset` / API `resets` (a reset input is then free like any other input, so the result is not about the design after reset); `"not-applicable"` on a verb that reads no RTL |
@@ -60,9 +63,30 @@ The verbs that carry it: `sv verify-auto`, `sv verify-liveness`, `sv verify-reco
 **Exit codes.** They are unchanged by default: `0` unless a property is `violated` (`2`), `--fail-on unknown` adds `3` for an `unknown` property, and `1`, `4` and `64` mean a tool error, an unmet `--expect`, and a usage error. Two additions:
 
 - `--fail-on unknown` now also exits `3` when the run found no property.
-- **`--strict`** (any verb; `MUNUNU_STRICT=1`) exits non-zero unless `verdict.outcome` is `holds`: `3` for an `unknown` or `skipped` run, `2` for a violated property or an unrealisable synthesis. It is `--fail-on unknown` applied to the run's outcome rather than to each property, so it also fails a `skipped` property and an assertion that was not translated, and it overrides `--fail-on`. Expectations declared with `--expect…` still decide the exit code when present.
+- **`--strict`** (any verb; `MUNUNU_STRICT=1`) exits non-zero unless `verdict.strict_outcome` is `holds`: `3` for an `unknown` or `skipped` run, `2` for a violated property or an unrealisable synthesis. It is `--fail-on unknown` applied to the run's strict outcome rather than to each property, so it also fails a `skipped` property and an assertion that was not translated, and it overrides `--fail-on`. When the strict reading changed the exit code, the reason is printed on stderr (`--strict: …`). Expectations declared with `--expect…` still decide the exit code when present.
 
-A script that gates on mununu passes `--strict` and reads `verdict.outcome`.
+A script that gates on mununu passes `--strict` and reads `verdict.strict_outcome`.
+
+### The strict reading
+
+> Source of truth: [`strict_reading`](../../crates/mununu-core/src/run_verdict.rs) · [`is_universal_safety`](../../crates/mununu-core/src/run_verdict.rs) — surface: CLI+API
+
+`outcome` and the default exit code say what the run decided on the model it was given. With no reset declared that model has the reset as a free input and starts from the design's initial values, so some results are not results about the design after reset. `strict_outcome` is the reading that does not take them (the maintainer's ruling of 2026-12-30 on mununu#1410):
+
+| the run | `outcome` | `strict_outcome` |
+|---|---|---|
+| not RTL (`verify`, `context eval`, `context synth`), or a reset declared | any | the same |
+| RTL, no reset declared | `holds`, and every property that holds is a universal safety assertion | `holds` |
+| RTL, no reset declared | `holds`, and a property that holds is not one | `unknown` |
+| RTL, no reset declared | `violated`, and every violated property carries a `violated-from-free-start` note | `unknown` |
+| RTL, no reset declared | `violated` otherwise | `violated` |
+| RTL, no reset declared | `unknown`, `skipped` | the same |
+
+A **universal safety assertion** is "at every reachable state, P": on `sv verify-auto`, a row whose `formula` is `nu X. (P && [] X)` with no `<>` and no `mu` in it (an `assert property` with no eventuality); every property of `btor2 verify`. It keeps its `holds` because the run that asserts the reset and then releases it is one of the runs the model has, so every state the design reaches after reset was checked. Recoverability (`AG EF`), response liveness, justice, a `cover` and a game are not universal safety assertions: their `holds` can rest on the environment asserting the free reset, or on something that happened before it.
+
+`strict_reason` names what to do: `--reset SIGNAL=low|high` (API `resets`) on the verbs that take it (`sv verify-auto`, `sv verify-recoverability`, `btor2 verify-recoverability`, `btor2 game`); on `sv verify-liveness`, `btor2 verify-liveness` and `--justice`, which take no reset declaration, it says so (a mununu limitation), and their `holds` is never a strict `holds`. A reset tied with `--pin` is not a declaration.
+
+**A run held in reset is `unknown` on every surface, not only under `--strict`.** When a declared reset or a pin holds the design in reset for the whole run (`--reset rst_n=high` on a reset that is active low, `--pin rst_n=0`), a `holds` says nothing about the design out of reset: `sv verify-recoverability` and `btor2 verify-recoverability` report `outcome: "unknown"` with a `held-in-reset` note (a soundness caveat, in `lift_notes` and in `verdict.notes`), whose summary is `verdict.reason`; `sv verify-auto` reports the row `unknown` with `bottom_reason.kind: "held-in-reset"`. A `violated` is never withheld. What the tool can show, and what it cannot, is in [`docs/verifying-rtl.md`](../verifying-rtl.md#a-run-held-in-reset).
 
 **The caveats travel with the outcome.** `verdict.notes` is not a second verdict, and it is not empty by default: a `holds` with a line in it is a `holds` under that caveat. Two lines matter most to a caller that did not declare a reset:
 

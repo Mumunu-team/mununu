@@ -132,7 +132,7 @@
     },
     "resets": {
       "default": [],
-      "description": "mununu#1342 — the design's resets, declared: each entry `\"signal=low\"` or `\"signal=high\"`, the level at which the reset is active (`\"rst_ni=low\"`). The run starts from the state they leave and holds them inactive. Default empty: nothing is held and nothing is inferred — every input is free, a reset among them, and a register the design does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no input of the design is an error.",
+      "description": "mununu#1342 — the design's resets, declared: each entry `\"signal=low\"` or `\"signal=high\"`, the level at which the reset is active (`\"rst_ni=low\"`). The run starts from the state they leave and holds them inactive. Default empty: nothing is held and nothing is inferred — every input is free, a reset among them, and a register the design does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no input of the design is an error. Nothing is taken from a signal's name or from a `disable iff`. With none declared a result is for the design from its initial values with the reset a free input, not for the design after reset (`verdict.strict_outcome` says what is left of it). The level is the one at which the reset is ACTIVE, read from the reset branch of the RTL (`if (!rst_n)` is `low`, `if (rst)` is `high`), not from the signal's name.",
       "items": {
         "type": "string"
       },

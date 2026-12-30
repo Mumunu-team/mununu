@@ -1779,6 +1779,152 @@ mod tests {
         assert_eq!(attribution.ladder_stop, Some(LadderStop::TargetNotEquality));
     }
 
+    /// mununu#1410, the ruling of 2026-12-30 — the stuck-check pair through the lift, under
+    /// every way the reset can be declared. `lnk_bug` has a `LOCK` state nothing leaves but the
+    /// reset; `lnk_ok` returns to `IDLE` instead. The property is `AG EF (state == IDLE)`.
+    ///
+    /// | declaration | `lnk_bug` | `lnk_ok` | strict |
+    /// |---|---|---|---|
+    /// | none | `holds` (the reset escape) | `holds` | `unknown`, the reason names `--reset` |
+    /// | `--reset rst_n=low` | `violated` | `holds` | the same as the outcome |
+    /// | `--reset rst_n=high` (the wrong level) | `unknown`, `held-in-reset` | the same | `unknown` |
+    /// | `--pin rst_n=0` | `unknown`, `held-in-reset` | the same | `unknown` |
+    ///
+    /// The run-level object is derived from the verdict and the notes the way the CLI and the
+    /// route derive it from the report.
+    #[test]
+    #[ignore = "requires the mununu-sva image (yosys + slang + z3); run by the e2e sweep"]
+    fn e2e_x1410_the_stuck_check_pair_under_every_reset_declaration() {
+        use crate::adapter::btor2::held_in_reset::HELD_IN_RESET;
+        use crate::adapter::slang::verify_auto::parse_reset_declaration;
+        use crate::run_verdict::{DeclaredInputs, RunVerdict, verb_for_cli};
+        use PropertyVerdict::{Holds, Unknown, Violated};
+        let design = |name: &str, on_abort: &str| {
+            format!(
+                "module {name} (input logic clk, input logic rst_n, input logic req,\n\
+                 \x20            input logic ack, input logic abort, output logic idle);\n\
+                 \x20 typedef enum logic [1:0] {{ IDLE, WAIT, DRAIN, LOCK }} state_t;\n\
+                 \x20 state_t     state;\n  logic       phase;\n  logic [1:0] cnt;\n\
+                 \x20 always_ff @(posedge clk or negedge rst_n) begin\n\
+                 \x20   if (!rst_n) begin\n\
+                 \x20     state <= IDLE; phase <= 1'b0; cnt <= 2'd0;\n\
+                 \x20   end else begin\n\
+                 \x20     phase <= ~phase;\n\
+                 \x20     case (state)\n\
+                 \x20       IDLE:  if (req) state <= WAIT;\n\
+                 \x20       WAIT:  if (ack && phase) begin state <= DRAIN; cnt <= 2'd3; end\n\
+                 \x20              else if (abort) state <= {on_abort};\n\
+                 \x20       DRAIN: if (cnt == 2'd0) state <= IDLE; else cnt <= cnt - 2'd1;\n\
+                 \x20       LOCK:  state <= LOCK;\n\
+                 \x20       default: state <= IDLE;\n\
+                 \x20     endcase\n    end\n  end\n\
+                 \x20 assign idle = (state == IDLE);\nendmodule\n"
+            )
+        };
+        let verb = verb_for_cli("sv verify-recoverability").expect("a verdict verb");
+        // (the flags, `--reset` entries, pins, `lnk_bug`, `lnk_ok`, the note, strict of each)
+        type Row<'a> = (
+            &'a str,
+            &'a [&'a str],
+            &'a [(&'a str, u64)],
+            PropertyVerdict,
+            PropertyVerdict,
+            bool,
+            [&'a str; 2],
+        );
+        let rows: &[Row] = &[
+            (
+                "no reset",
+                &[],
+                &[],
+                Holds,
+                Holds,
+                false,
+                ["unknown", "unknown"],
+            ),
+            (
+                "--reset rst_n=low",
+                &["rst_n=low"],
+                &[],
+                Violated,
+                Holds,
+                false,
+                ["violated", "holds"],
+            ),
+            (
+                "--reset rst_n=high",
+                &["rst_n=high"],
+                &[],
+                Unknown,
+                Unknown,
+                true,
+                ["unknown", "unknown"],
+            ),
+            (
+                "--pin rst_n=0",
+                &[],
+                &[("rst_n", 0)],
+                Unknown,
+                Unknown,
+                true,
+                ["unknown", "unknown"],
+            ),
+        ];
+        for (name, on_abort, column) in [("lnk_bug", "LOCK", 0), ("lnk_ok", "IDLE", 1)] {
+            let lift = lift_of(&design(name, on_abort));
+            for (flags, reset_entries, pins, bug, ok, noted, strict) in rows {
+                let at = format!("{name}, {flags}");
+                let resets: Vec<(String, u64)> = reset_entries
+                    .iter()
+                    .map(|e| parse_reset_declaration(e).expect("a well-formed declaration"))
+                    .collect();
+                let pins: Vec<(String, u64)> =
+                    pins.iter().map(|(n, v)| (n.to_string(), *v)).collect();
+                let lifted =
+                    sv_verify_recoverability_explained(&lift, "state == 0", &[], &pins, &resets)
+                        .unwrap_or_else(|e| panic!("{at}: {e}"));
+                let (verdict, _, applied) = &lifted.result;
+                eprintln!("  {at}: {verdict:?}");
+                assert_eq!(verdict, if column == 0 { bug } else { ok }, "{at}");
+                let held: Vec<&VerificationNote> = lifted
+                    .lift_notes
+                    .iter()
+                    .filter(|n| n.kind == HELD_IN_RESET)
+                    .collect();
+                assert_eq!(!held.is_empty(), *noted, "{at}: {:?}", lifted.lift_notes);
+                // The run-level object, as the CLI and the route derive it from the report.
+                let report = serde_json::json!({
+                    "outcome": verdict.as_str(),
+                    "pins": applied,
+                    "lift_notes": lifted.lift_notes.iter().map(|n| serde_json::json!({
+                        "kind": n.kind, "level": n.level.label(), "summary": n.summary,
+                    })).collect::<Vec<_>>(),
+                });
+                let declared: Vec<String> = reset_entries.iter().map(|e| e.to_string()).collect();
+                let pinned: Vec<String> = pins.iter().map(|(n, v)| format!("{n}={v}")).collect();
+                let run =
+                    RunVerdict::derive(&report, &DeclaredInputs::rtl(verb, &declared, &pinned));
+                assert_eq!(run.outcome.as_str(), verdict.as_str(), "{at}");
+                assert_eq!(run.strict_outcome.as_str(), strict[column], "{at}");
+                if *noted {
+                    let reason = run.reason.as_deref().unwrap_or_default();
+                    assert!(
+                        reason.starts_with("the run holds the design in reset")
+                            && reason.contains("--reset rst_n=low|high"),
+                        "{at}: {reason}"
+                    );
+                } else if run.strict_outcome != run.outcome {
+                    let reason = run.strict_reason.as_deref().unwrap_or_default();
+                    assert!(
+                        reason.starts_with("no reset declared")
+                            && reason.contains("--reset SIGNAL=low|high"),
+                        "{at}: {reason}"
+                    );
+                }
+            }
+        }
+    }
+
     // P2 industrial anchor — recoverability on REAL OpenTitan RTL. From every reachable
     // state the AES cipher-control FSM can return to CIPHER_CTRL_IDLE (= 6'b001001 = 9):
     // `AG EF (aes_cipher_ctrl_cs == 9)`, the branching νμ property SVA cannot express,

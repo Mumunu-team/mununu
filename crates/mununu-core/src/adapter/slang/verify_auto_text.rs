@@ -1499,7 +1499,9 @@ impl BottomReason {
                  where the half that looked broken was the correct one. Escalate this rather than \
                  re-running it."
             ),
-            Self::VacuousAntecedent { detail } | Self::NeverCheckedDisableIff { detail } => {
+            Self::VacuousAntecedent { detail }
+            | Self::NeverCheckedDisableIff { detail }
+            | Self::HeldInReset { detail } => {
                 format!(
                     "the engines answered HOLDS, and it is withheld: {detail} Re-running \
                      cannot change it."

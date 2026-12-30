@@ -240,6 +240,23 @@
         "null"
       ]
     },
+    "strict_outcome": {
+      "description": "The outcome for a caller that takes nothing on trust about the reset; what `--strict` exits by. Always present. Equal to `outcome` except on an RTL run with no reset declared, where it is `unknown` when `outcome` is a `holds` of a property that is not a universal safety assertion (\"at every reachable state, P\"), or a `violated` that every violated property can only be shown to reach from a register with no start value.",
+      "enum": [
+        "holds",
+        "violated",
+        "unknown",
+        "skipped"
+      ],
+      "type": "string"
+    },
+    "strict_reason": {
+      "description": "Why `strict_outcome` is not `outcome`, and what to declare. Present exactly then.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "tool": {
       "anyOf": [
         {
@@ -257,7 +274,8 @@
     "counts",
     "exhaustive",
     "notes",
-    "outcome"
+    "outcome",
+    "strict_outcome"
   ],
   "title": "RunVerdict",
   "type": "object"

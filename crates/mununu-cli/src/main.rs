@@ -45,11 +45,15 @@ struct Cli {
     /// `MUNUNU_DEPLOYMENT_CONFIG`.
     #[arg(long = "deployment-config", global = true, value_name = "FILE")]
     deployment_config: Option<PathBuf>,
-    /// Exit non-zero unless the run's verdict is `holds`: an `unknown` or `skipped` run and a
-    /// run that found no property exit `3`, a violated property or an unrealisable synthesis
-    /// exits `2`. It is `--fail-on unknown` applied to the run-level `verdict.outcome`, on
-    /// every verb, and it overrides `--fail-on`. Also `MUNUNU_STRICT=1`. Without it the exit
-    /// codes are what they were.
+    /// Exit non-zero unless the run's strict verdict is `holds`: an `unknown` or `skipped` run
+    /// and a run that found no property exit `3`, a violated property or an unrealisable
+    /// synthesis exits `2`. It is `--fail-on unknown` applied to the run-level
+    /// `verdict.strict_outcome`, on every verb, and it overrides `--fail-on`. The strict
+    /// outcome is `verdict.outcome`, except on an RTL run with no reset declared: there a
+    /// `holds` counts only for a universal safety assertion ("at every reachable state, P"),
+    /// and a `violated` that can only start from a register with no start value is `unknown`;
+    /// `verdict.strict_reason` says which and what to declare. Also `MUNUNU_STRICT=1`.
+    /// Without it the exit codes are what they were.
     #[arg(long, global = true)]
     strict: bool,
     #[command(subcommand)]
@@ -267,6 +271,13 @@ fn worst_verdict<'a>(verdicts: impl IntoIterator<Item = &'a str>) -> &'static st
 fn ci_gate_exit(verdict: &str, fail_on: FailOn) {
     let run = recorded_run_verdict();
     let code = gate_code(verdict, fail_on, strict_mode(), run.as_ref());
+    // The strict reading changed the exit code: say why on stderr, whatever the output form
+    // (the JSON document carries the same text as `verdict.strict_reason`).
+    if strict_mode()
+        && let Some(reason) = run.as_ref().and_then(|r| r.strict_reason.as_deref())
+    {
+        eprintln!("--strict: {reason}");
+    }
     if code != 0 {
         std::process::exit(code);
     }
@@ -311,9 +322,13 @@ fn recorded_run_verdict() -> Option<mununu_core::run_verdict::RunVerdict> {
 ///
 /// * Not strict: [`ci_exit_code`], unchanged. One addition, asked for by mununu#1416: under
 ///   `--fail-on unknown` a run that found no property exits `3` (it used to fold to a pass).
-/// * Strict: `--fail-on unknown` applied to the RUN's outcome, which counts a `skipped`
-///   property, an assertion that was not translated and an empty run as `unknown`. Expressed
-///   through the same table: `2` violated (an unrealisable synthesis is `violated`), `3` unknown.
+/// * Strict: `--fail-on unknown` applied to the RUN's strict outcome
+///   (`verdict.strict_outcome`, mununu#1410), which counts a `skipped` property, an assertion
+///   that was not translated and an empty run as `unknown`, and reads an RTL run with no reset
+///   declared by the ruling's table ([`mununu_core::run_verdict`]). Expressed through the same
+///   table: `2` violated (an unrealisable synthesis is `violated`), `3` unknown. The verb's
+///   own verdict still counts when it is worse than the run's outcome, never to override what
+///   the strict reading withdrew: a `violated` the strict reading calls `unknown` exits `3`.
 fn gate_code(
     verdict: &str,
     fail_on: FailOn,
@@ -341,8 +356,31 @@ fn gate_code(
         _ => "unknown",
     };
     let own = not_a_pass(verdict);
-    let of_run = run.map_or(own, |r| not_a_pass(r.outcome.as_str()));
-    ci_exit_code(worst_verdict([own, of_run]), FailOn::Unknown)
+    let Some(run) = run else {
+        return ci_exit_code(own, FailOn::Unknown);
+    };
+    // The verb's own verdict is the run seen through the verb's fold (a `skipped` row is a
+    // pass there), so the worse of it and the strict outcome is read. One exception: when the
+    // strict reading withdrew a `violated`, the verb's own `violated` is that same verdict and
+    // does not bring it back.
+    let strict = not_a_pass(run.strict_outcome.as_str());
+    let withdrew_violated =
+        run.outcome == PropertyVerdict::Violated && run.strict_outcome != PropertyVerdict::Violated;
+    let read = if withdrew_violated {
+        strict
+    } else {
+        worst_verdict([own, strict])
+    };
+    ci_exit_code(read, FailOn::Unknown)
+}
+
+/// The run-level verdict of a report, for tests of the gate.
+#[cfg(test)]
+fn run_verdict_of(
+    report: serde_json::Value,
+    declared: &mununu_core::run_verdict::DeclaredInputs,
+) -> mununu_core::run_verdict::RunVerdict {
+    mununu_core::run_verdict::RunVerdict::derive(&report, declared)
 }
 
 /// Print a verdict verb's report with the run-level `verdict` object attached
@@ -386,9 +424,21 @@ fn record_report_verdict<T: serde::Serialize>(
     Ok(verdict)
 }
 
-/// The declarations of an RTL verb, for [`emit_report`].
-fn rtl_declared(resets: &[String], pins: &[String]) -> mununu_core::run_verdict::DeclaredInputs {
-    mununu_core::run_verdict::DeclaredInputs::rtl(resets, pins)
+/// The declarations of the RTL verb spelled `verb` (its name in
+/// [`mununu_core::run_verdict::VERDICT_VERBS`]), for [`emit_report`]. A spelling the table
+/// does not have is read the cautious way ([`mununu_core::run_verdict::UNLISTED_RTL_VERB`]);
+/// `every_rtl_verb_the_cli_names_is_in_the_inventory` keeps the spellings here in the table.
+fn rtl_declared(
+    verb: &str,
+    resets: &[String],
+    pins: &[String],
+) -> mununu_core::run_verdict::DeclaredInputs {
+    use mununu_core::run_verdict::{DeclaredInputs, UNLISTED_RTL_VERB, verb_for_cli};
+    DeclaredInputs::rtl(
+        verb_for_cli(verb).unwrap_or(&UNLISTED_RTL_VERB),
+        resets,
+        pins,
+    )
 }
 
 /// mununu#1410 item 2 — the first line of an RTL verb's human output when no reset is declared:
@@ -737,6 +787,156 @@ mod ci_gate_tests {
         assert_eq!(gate_code("violated", FailOn::None, false, Some(&no)), 0);
         assert_eq!(gate_code("violated", FailOn::None, true, Some(&no)), 2);
         assert_eq!(gate_code("holds", FailOn::None, true, Some(&yes)), 0);
+    }
+
+    /// mununu#1410, the ruling of 2026-12-30 — `--strict` exits by `verdict.strict_outcome`;
+    /// without it the exit code is what it was. One row per line of the ruling's table.
+    #[test]
+    fn strict_exits_by_the_strict_outcome_and_the_default_exit_is_unchanged() {
+        use serde_json::json;
+        let none: &[String] = &[];
+        let declared = &["rst_n=low".to_string()];
+        let safe = "nu X. ((q == 0) && [] X)";
+        let recovers = "nu Y. ((mu X. ((st == 0) || <> X)) && [] Y)";
+        let auto = |formula: &str, outcome: &str, notes: serde_json::Value| {
+            json!({"properties": [{"name": "p", "formula": formula, "outcome": outcome}],
+                   "notes": notes})
+        };
+        let from_free_start = json!([{
+            "kind": "violated-from-free-start", "level": "scope-caveat",
+            "summary": "p: VIOLATED", "property": "p",
+        }]);
+        // (verb, resets, the report, the verb's own verdict, default exit, strict exit)
+        type Row<'a> = (&'a str, &'a [String], serde_json::Value, &'a str, i32, i32);
+        let rows: Vec<Row> = vec![
+            // No reset, not a universal safety assertion, holds: strict `unknown`.
+            (
+                "sv verify-recoverability",
+                none,
+                json!({"outcome": "holds"}),
+                "holds",
+                0,
+                3,
+            ),
+            (
+                "sv verify-liveness",
+                none,
+                json!({"outcome": "holds"}),
+                "holds",
+                0,
+                3,
+            ),
+            (
+                "sv verify-auto",
+                none,
+                auto(recovers, "holds", json!([])),
+                "holds",
+                0,
+                3,
+            ),
+            // No reset, a universal safety assertion, holds: strict `holds`.
+            (
+                "sv verify-auto",
+                none,
+                auto(safe, "holds", json!([])),
+                "holds",
+                0,
+                0,
+            ),
+            (
+                "btor2 verify",
+                none,
+                json!({"outcome": "holds"}),
+                "holds",
+                0,
+                0,
+            ),
+            // No reset, violated only from a free start: strict `unknown`.
+            (
+                "sv verify-auto",
+                none,
+                auto(safe, "violated", from_free_start.clone()),
+                "violated",
+                2,
+                3,
+            ),
+            // No reset, violated: stays violated.
+            (
+                "sv verify-auto",
+                none,
+                auto(safe, "violated", json!([])),
+                "violated",
+                2,
+                2,
+            ),
+            (
+                "sv verify-recoverability",
+                none,
+                json!({"outcome": "violated"}),
+                "violated",
+                2,
+                2,
+            ),
+            // A reset declared: the strict reading adds nothing.
+            (
+                "sv verify-recoverability",
+                declared,
+                json!({"outcome": "holds"}),
+                "holds",
+                0,
+                0,
+            ),
+            (
+                "sv verify-auto",
+                declared,
+                auto(safe, "violated", from_free_start.clone()),
+                "violated",
+                2,
+                2,
+            ),
+            // A run held in reset is `unknown` on every surface: `3` only when asked.
+            (
+                "sv verify-recoverability",
+                declared,
+                json!({"outcome": "unknown"}),
+                "unknown",
+                0,
+                3,
+            ),
+        ];
+        for (verb, resets, report, own, default_exit, strict_exit) in rows {
+            let run = run_verdict_of(report, &rtl_declared(verb, resets, &[]));
+            let at = format!("`{verb}`, resets {resets:?}, own `{own}`");
+            assert_eq!(
+                gate_code(own, FailOn::Violated, false, Some(&run)),
+                default_exit,
+                "{at}"
+            );
+            assert_eq!(
+                gate_code(own, FailOn::Violated, true, Some(&run)),
+                strict_exit,
+                "{at}"
+            );
+        }
+    }
+
+    /// Every spelling [`rtl_declared`] is called with is a verb of the inventory: a typo would
+    /// be read the cautious way and no test of a verb would say so.
+    #[test]
+    fn every_rtl_verb_the_cli_names_is_in_the_inventory() {
+        let source = include_str!("main.rs");
+        let mut seen = 0;
+        for (at, _) in source.match_indices("rtl_declared(\"") {
+            let rest = &source[at + "rtl_declared(\"".len()..];
+            let verb = &rest[..rest.find('"').unwrap_or(0)];
+            let listed = mununu_core::run_verdict::verb_for_cli(verb);
+            assert!(
+                listed.is_some_and(|v| v.rtl),
+                "`{verb}` is not an RTL verdict verb"
+            );
+            seen += 1;
+        }
+        assert!(seen >= 15, "the scan found the call sites: {seen}");
     }
 
     #[test]
@@ -2366,6 +2566,12 @@ enum SvCommand {
     /// `POST /api/v1/sv/extract-sva` + the extraction-tab SVA panel.
     ExtractSva(SvExtractSvaArgs),
     /// Automated SVA verification — no sidecar (Track-H, XL.6b).
+    /// Declare the design's reset with `--reset SIGNAL=low|high`: nothing is inferred, neither
+    /// from a signal's name nor from `disable iff`. With no `--reset` the reset is a free input
+    /// like any other, so a result is for the design from its initial values and not for the
+    /// design after reset. The level is the one at which the reset is ACTIVE, read from the
+    /// reset branch of the RTL (`if (!rst_n)` is `low`, `if (rst)` is `high`), not from the
+    /// signal's name.
     ///
     /// The headline no-sidecar verify: extract the design's SVA (slang) → lift
     /// SV → BTOR2 (yosys-slang) → synthesize `$past` shadow flops → for each
@@ -2381,11 +2587,22 @@ enum SvCommand {
     /// `⋀ GF F`), or repeatable `--response "A => G"` (the conjunction; 0.5 merges
     /// `sv verify-liveness-all` here). Atoms are single register comparisons. Surface peer of
     /// `POST /api/v1/sv/verify-liveness`.
+    /// This verb takes no reset declaration (a mununu limitation): the reset is a free input
+    /// like any other, so a result is for the design from its initial values and not for the
+    /// design after reset, and nothing is inferred, neither from a signal's name nor from
+    /// `disable iff`. `sv verify-auto` and `sv verify-recoverability` take
+    /// `--reset SIGNAL=low|high`, the level at which the reset is ACTIVE.
     VerifyLiveness(SvVerifyLivenessArgs),
     /// Lift SV and decide recoverability `AG EF good` — the branching property SVA
     /// cannot state, checked directly against raw SV in one call. `--target` is a
     /// single register-comparison atom. Surface peer of
     /// `POST /api/v1/sv/verify-recoverability`.
+    /// Declare the design's reset with `--reset SIGNAL=low|high`: nothing is inferred, neither
+    /// from a signal's name nor from `disable iff`. With no `--reset` the reset is a free input
+    /// like any other, so a result is for the design from its initial values and not for the
+    /// design after reset. The level is the one at which the reset is ACTIVE, read from the
+    /// reset branch of the RTL (`if (!rst_n)` is `low`, `if (rst)` is `high`), not from the
+    /// signal's name.
     VerifyRecoverability(SvVerifyRecoverabilityArgs),
     /// Lift SV and auto-scan every FSM-like state register for a reachable illegal
     /// encoding — no input. The SV-direct one-call peer of `btor2 check-fsm`: derives
@@ -4279,7 +4496,11 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
                 .map_err(|e| format!("serialize holds_under: {e}"))?;
         }
     }
-    emit_report(&summary, &rtl_declared(&args.reset, &[]), true)?;
+    emit_report(
+        &summary,
+        &rtl_declared("btor2 game", &args.reset, &[]),
+        true,
+    )?;
 
     ci_gate_exit(outcome, args.ci.fail_on);
     Ok(())
@@ -4372,7 +4593,11 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         }
     }
 
-    emit_report(&summary, &rtl_declared(&args.reset, &args.pin), true)?;
+    emit_report(
+        &summary,
+        &rtl_declared("btor2 verify-recoverability", &args.reset, &args.pin),
+        true,
+    )?;
     ci_gate_exit(verdict.as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -4463,9 +4688,17 @@ fn btor2_verify_justice(args: Btor2VerifyJusticeArgs) -> Result<(), String> {
         })).collect::<Vec<_>>(),
     });
     if args.json {
-        emit_report(&summary, &rtl_declared(&[], &[]), false)?;
+        emit_report(
+            &summary,
+            &rtl_declared("btor2 verify-liveness --justice", &[], &[]),
+            false,
+        )?;
     } else {
-        emit_report(&summary, &rtl_declared(&[], &[]), true)?;
+        emit_report(
+            &summary,
+            &rtl_declared("btor2 verify-liveness --justice", &[], &[]),
+            true,
+        )?;
     }
     ci_gate_exit(worst, args.ci.fail_on);
     Ok(())
@@ -4539,7 +4772,11 @@ fn btor2_verify_liveness(args: Btor2LivenessOneArgs) -> Result<(), String> {
     });
     attach_lift_notes(&mut summary, &atom_range_notes(&content, &atoms))?;
     let summary = with_member_notes(summary, &outcome);
-    emit_report(&summary, &rtl_declared(&[], &[]), true)?;
+    emit_report(
+        &summary,
+        &rtl_declared("btor2 verify-liveness", &[], &[]),
+        true,
+    )?;
     ci_gate_exit(PropertyVerdict::from(verdict).as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -4570,7 +4807,11 @@ fn btor2_verify_liveness_all(args: Btor2VerifyLivenessAllArgs) -> Result<(), Str
         "responses": per_response_decided_by(&args.responses, &outcomes),
     });
     attach_lift_notes(&mut summary, &atom_range_notes(&content, &atoms))?;
-    emit_report(&summary, &rtl_declared(&[], &[]), true)?;
+    emit_report(
+        &summary,
+        &rtl_declared("btor2 verify-liveness", &[], &[]),
+        true,
+    )?;
     ci_gate_exit(PropertyVerdict::from(verdict).as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -4623,7 +4864,11 @@ fn btor2_verify_liveness_under_fairness(
     });
     attach_lift_notes(&mut summary, &atom_range_notes(&content, &atoms))?;
     let summary = with_member_notes(summary, &outcome);
-    emit_report(&summary, &rtl_declared(&[], &[]), true)?;
+    emit_report(
+        &summary,
+        &rtl_declared("btor2 verify-liveness", &[], &[]),
+        true,
+    )?;
     ci_gate_exit(PropertyVerdict::from(verdict).as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -4733,7 +4978,7 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
             "contradiction": false,
             "detail": detail,
         });
-        emit_report(&summary, &rtl_declared(&[], &[]), true)?;
+        emit_report(&summary, &rtl_declared("btor2 verify", &[], &[]), true)?;
         ci_gate_exit(verdict.as_str(), args.ci.fail_on);
         return Ok(());
     }
@@ -4778,7 +5023,7 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
                 .map(mununu_core::api::models::TraceReplayFailureView::from)
                 .collect::<Vec<_>>(),
         });
-        emit_report(&summary, &rtl_declared(&[], &[]), true)?;
+        emit_report(&summary, &rtl_declared("btor2 verify", &[], &[]), true)?;
         ci_gate_exit(o.verdict, args.ci.fail_on);
         return Ok(());
     }
@@ -4885,7 +5130,7 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
             &summary,
             &mununu_core::run_verdict::DeclaredInputs {
                 bound: Some(u64::from(args.bmc_k)),
-                ..rtl_declared(&[], &[])
+                ..rtl_declared("btor2 verify", &[], &[])
             },
             true,
         )?;
@@ -4994,7 +5239,7 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
         "trace_unavailable_reason": trace_unavailable_reason,
         "trace_replay_failed": trace_replay_failed,
     });
-    emit_report(&summary, &rtl_declared(&[], &[]), true)?;
+    emit_report(&summary, &rtl_declared("btor2 verify", &[], &[]), true)?;
     ci_gate_exit(
         PropertyVerdict::from(outcome.verdict).as_str(),
         args.ci.fail_on,
@@ -5455,7 +5700,7 @@ fn sv_verify_auto(args: SvVerifyAutoArgs) -> Result<(), String> {
         Some(dir) => emit_replay_testbenches(dir, &args, &sources, &report)?,
         None => std::collections::BTreeMap::new(),
     };
-    let declared = rtl_declared(&args.reset, &args.pin);
+    let declared = rtl_declared("sv verify-auto", &args.reset, &args.pin);
     if args.json {
         render_verify_auto_json(&report, &expectation_result, &replays, &declared)?;
     } else {
@@ -7937,7 +8182,7 @@ fn sv_verify_liveness_impl(args: SvVerifyLivenessArgs) -> Result<(), String> {
         notes: mununu_core::adapter::liveness_rescue::member_notes(&outcome),
         lift_notes: mununu_core::api::models::lift_note_views(&lift_notes),
     };
-    emit_report(&report, &rtl_declared(&[], &[]), true)?;
+    emit_report(&report, &rtl_declared("sv verify-liveness", &[], &[]), true)?;
     ci_gate_exit(PropertyVerdict::from(verdict).as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -7978,7 +8223,7 @@ fn sv_verify_liveness_all_impl(args: SvVerifyLivenessAllArgs) -> Result<(), Stri
         responses: per_response_decided_by(&args.responses, &outcomes),
         lift_notes: mununu_core::api::models::lift_note_views(&lift_notes),
     };
-    emit_report(&report, &rtl_declared(&[], &[]), true)?;
+    emit_report(&report, &rtl_declared("sv verify-liveness", &[], &[]), true)?;
     ci_gate_exit(PropertyVerdict::from(verdict).as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -8072,7 +8317,11 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
         report.trace = a.trace;
     }
 
-    emit_report(&report, &rtl_declared(&args.reset, &args.pin), true)?;
+    emit_report(
+        &report,
+        &rtl_declared("sv verify-recoverability", &args.reset, &args.pin),
+        true,
+    )?;
     ci_gate_exit(verdict.as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -10255,6 +10504,9 @@ struct ControllerSynthesisJson {
     realizable: bool,
     controller: ControllerJson,
     diagnostics: Value,
+    /// What the answer is read with, typed; the run-level `verdict.notes` carries them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<mununu_core::context::SynthesisNote>,
 }
 
 #[derive(Serialize)]
@@ -10373,6 +10625,7 @@ fn controller_synthesis_json(
             transitions,
         },
         diagnostics: synthesis.diagnostics.to_json_value(),
+        notes: synthesis.diagnostics.notes.clone(),
     }
 }
 

@@ -1253,7 +1253,47 @@ pub fn verify_recoverability_attributed(
 
 /// [`verify_recoverability_attributed`] with the full [`RecoverabilityAttribution`]: the rung,
 /// and the exact engine's abstention (kind + message) when the cube ladder was what decided.
+///
+/// The entry of the recoverability VERBS (`btor2` and `sv` `verify-recoverability`, CLI and
+/// API, plain and `--refine`): what the engines answered ([`recoverability_engines`]), with a
+/// `holds` withheld when the run holds the design in reset (mununu#1410, the ruling of
+/// 2026-12-30): `unknown`, and [`request_notes`] carries the `held-in-reset` note that says
+/// why. `btor2_content` is the model after [`apply_pins`].
+// SOUNDNESS: the guard only turns a `holds` into `unknown`; a `violated` is returned as the
+// engines gave it. Cases, with the falsifier (a right declaration on a design whose reset
+// writes no register is NOT withheld): `x1410_a_holds_of_a_run_held_in_reset_is_unknown` here
+// and `x1410_held_in_reset_cases` in `btor2/held_in_reset.rs`.
 pub fn verify_recoverability_explained(
+    btor2_content: &str,
+    good: &str,
+    extra_predicates: &[PredicateSpec],
+    exact_opts: &ExactSymbolicOptions,
+) -> Result<(PropertyVerdict, RecoverabilityAttribution), String> {
+    let (verdict, attribution) =
+        recoverability_engines(btor2_content, good, extra_predicates, exact_opts)?;
+    if verdict == PropertyVerdict::Holds && target_held_in_reset(btor2_content, good).is_some() {
+        return Ok((PropertyVerdict::Unknown, attribution));
+    }
+    Ok((verdict, attribution))
+}
+
+/// [`crate::adapter::btor2::held_in_reset::held_in_reset`] for the model and the target of a
+/// recoverability run.
+pub fn target_held_in_reset(
+    model: &str,
+    good: &str,
+) -> Option<crate::adapter::btor2::held_in_reset::HeldInReset> {
+    let reach = mu_parser::parse(&format!("mu X. (({good}) || <> X)")).ok()?;
+    crate::adapter::btor2::held_in_reset::held_in_reset(
+        model,
+        &crate::adapter::btor2::symbolic_bitblast::formula_seed_atoms(&reach),
+    )
+}
+
+/// `AG EF good` as the engines answer it: the exact ladder, then the cube ladder when the
+/// exact engine abstains. Not a verb's entry: [`verify_recoverability_explained`] is, and
+/// `sv verify-auto` calls this for its `AG EF` rows and withholds through its own table.
+pub(crate) fn recoverability_engines(
     btor2_content: &str,
     good: &str,
     extra_predicates: &[PredicateSpec],
@@ -1508,6 +1548,13 @@ pub fn request_notes(
 ) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
     use crate::adapter::btor2::atom_names::{comparison_range_notes, constant_range_notes};
     let mut notes = start_value_notes(model, resets);
+    // mununu#1410 — a run held in reset says so, whatever its verdict: a HOLDS of it is
+    // reported `unknown` ([`verify_recoverability_explained`]) and this note is the reason.
+    if let Some(held) = target_held_in_reset(model, target) {
+        notes.push(crate::adapter::btor2::held_in_reset::held_in_reset_note(
+            &held,
+        ));
+    }
     // A model or a target that does not parse is the verb's error, said by the verb.
     let Ok(file) = crate::adapter::btor2::parser::parse(model) else {
         return notes;
@@ -2480,7 +2527,14 @@ pub fn config_partition(
 
     for valuation in config_cross_product(config_specs) {
         let (pinned, _) = pin_inputs_to_constants(btor2_content, &valuation);
-        match verify_recoverability_with_predicates(&pinned, good, &[])
+        // A cell is the answer for the value the caller NAMED, printed beside that value: the
+        // cell `rst_n=0` of an active-low reset says "held in reset: holds", which is the fact
+        // the partition exists to show next to "operational: violated". So a cell is not
+        // withheld as a run held in reset (mununu#1410); the run's own verdict is, at
+        // [`verify_recoverability_explained`]. Pinned by
+        // `config_partition_over_reset_partitions_opentitan_fsms` (tests/wall_class_matrix.rs).
+        match recoverability_engines(&pinned, good, &[], &ExactSymbolicOptions::default())
+            .map(|(verdict, _)| verdict)
             .unwrap_or(PropertyVerdict::Unknown)
         {
             PropertyVerdict::Holds => part.holds.push(valuation),
@@ -5983,6 +6037,8 @@ mod tests {
         let part = refinement
             .config_partition
             .expect("a named axis is partitioned over");
+        // A named cell is not withheld as a run held in reset (mununu#1410): the partition shows
+        // "held in reset: holds" beside "operational: violated".
         assert_eq!(part.holds, vec![vec![("rst_n".to_string(), 0)]]);
         assert_eq!(part.violated, vec![vec![("rst_n".to_string(), 1)]]);
     }
@@ -7156,5 +7212,159 @@ mod tests {
         assert_eq!(said(ONE_UNRESET, &[]), 1);
         assert_eq!(said(INITIALISED, &declared), 0);
         assert_eq!(said(ONE_UNRESET, &declared), 0);
+    }
+}
+
+#[cfg(test)]
+mod held_in_reset_tests {
+    use super::*;
+    use crate::adapter::btor2::held_in_reset::HELD_IN_RESET;
+
+    /// `if (!rst_n) cnt <= 0; else if (en) cnt <= cnt + 1;` (2 bits).
+    const COUNTER: &str = "\
+1 sort bitvec 1
+2 sort bitvec 2
+3 input 1 rst_n
+4 input 1 en
+5 state 2 cnt
+6 zero 2
+7 one 2
+8 add 2 5 7
+9 ite 2 4 8 5
+10 ite 2 3 9 6
+11 next 2 5 10
+";
+
+    /// The same counter with a reset input that no register reads.
+    const RESET_WRITES_NOTHING: &str = "\
+1 sort bitvec 1
+2 sort bitvec 2
+3 input 1 rst_n
+4 input 1 en
+5 state 2 cnt
+7 one 2
+8 add 2 5 7
+9 ite 2 4 8 5
+11 next 2 5 9
+";
+
+    /// What the four recoverability surfaces do with a request: the model, the notes, the
+    /// verdict ([`apply_pins`], [`request_notes`], [`verify_recoverability_explained`]).
+    fn run(
+        model: &str,
+        target: &str,
+        resets: &[(&str, u64)],
+        pins: &[(&str, u64)],
+    ) -> (PropertyVerdict, bool) {
+        let own = |v: &[(&str, u64)]| -> Vec<(String, u64)> {
+            v.iter().map(|(n, x)| (n.to_string(), *x)).collect()
+        };
+        let (resets, pins) = (own(resets), own(pins));
+        let (tied, _) = apply_pins(model, &resets, &pins, &[]).expect("the names are inputs");
+        let noted = request_notes(&tied, &resets, target, &[])
+            .iter()
+            .any(|n| n.kind == HELD_IN_RESET);
+        let (verdict, _) =
+            verify_recoverability_explained(&tied, target, &[], &ExactSymbolicOptions::default())
+                .expect("the run decides");
+        (verdict, noted)
+    }
+
+    /// mununu#1410, the ruling of 2026-12-30: a HOLDS of a run that holds the design in reset
+    /// is `unknown` with the note; every other row is what the engines answered. A declared
+    /// reset is `(signal, the inactive value held)`.
+    #[test]
+    fn x1410_a_holds_of_a_run_held_in_reset_is_unknown() {
+        use PropertyVerdict::{Holds, Unknown, Violated};
+        type Row<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            &'a [(&'a str, u64)],
+            &'a [(&'a str, u64)],
+            PropertyVerdict,
+            bool,
+        );
+        let rows: &[Row] = &[
+            (
+                "no reset declared",
+                COUNTER,
+                "cnt == 0",
+                &[],
+                &[],
+                Holds,
+                false,
+            ),
+            (
+                "`--reset rst_n=low`, the design's level",
+                COUNTER,
+                "cnt == 0",
+                &[("rst_n", 1)],
+                &[],
+                Holds,
+                false,
+            ),
+            (
+                "`--reset rst_n=high` on a reset that is active low",
+                COUNTER,
+                "cnt == 0",
+                &[("rst_n", 0)],
+                &[],
+                Unknown,
+                true,
+            ),
+            (
+                "`--pin rst_n=0`",
+                COUNTER,
+                "cnt == 0",
+                &[],
+                &[("rst_n", 0)],
+                Unknown,
+                true,
+            ),
+            (
+                "`--pin rst_n=1`",
+                COUNTER,
+                "cnt == 0",
+                &[],
+                &[("rst_n", 1)],
+                Holds,
+                false,
+            ),
+            (
+                "held in reset and VIOLATED: never withheld, and the note says how it was run",
+                COUNTER,
+                "cnt == 3",
+                &[("rst_n", 0)],
+                &[],
+                Violated,
+                true,
+            ),
+            (
+                "the falsifier: a right declaration, a reset that writes no register",
+                RESET_WRITES_NOTHING,
+                "cnt == 0",
+                &[("rst_n", 1)],
+                &[],
+                Holds,
+                false,
+            ),
+            (
+                "the same design, the other level: nothing is frozen",
+                RESET_WRITES_NOTHING,
+                "cnt == 0",
+                &[("rst_n", 0)],
+                &[],
+                Holds,
+                false,
+            ),
+        ];
+        for (case, model, target, resets, pins, verdict, noted) in rows {
+            assert_eq!(
+                run(model, target, resets, pins),
+                (*verdict, *noted),
+                "{case}"
+            );
+        }
     }
 }

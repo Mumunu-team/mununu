@@ -198,6 +198,14 @@ pub struct ContextSynthesizeResponse {
     /// Counterstrategy graph for unrealizable cases (environment's winning strategy).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counterstrategy: Option<CounterstrategyResult>,
+    /// What the answer is read with, typed (`kind`, `level`, `summary`, `detail`), and carried
+    /// into `verdict.notes`: `no-controllable-step` when the answer is unrealizable and the
+    /// formula restricts no controllable move (the answer is then about the plant as it
+    /// stands, not about a controller), `may-disable-all` when the synthesis ran under
+    /// `options.may_disable_all`. Empty, and omitted, otherwise. The same texts are in
+    /// `diagnostics.messages`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<crate::context::SynthesisNote>,
 }
 
 /// Request for sound GR(1) controller synthesis from an LTL assume/guarantee
@@ -1454,6 +1462,11 @@ pub struct Btor2VerifyRecoverabilityRequest {
     /// nothing is inferred — every input is free, a reset among them, and a register the design
     /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
     /// input of the design is an error.
+    /// Nothing is taken from a signal's name or from a `disable iff`. With none declared a result
+    /// is for the design from its initial values with the reset a free input, not for the
+    /// design after reset (`verdict.strict_outcome` says what is left of it). The level is the
+    /// one at which the reset is ACTIVE, read from the reset branch of the RTL (`if (!rst_n)`
+    /// is `low`, `if (rst)` is `high`), not from the signal's name.
     #[serde(default)]
     pub resets: Vec<String>,
 }
@@ -1539,6 +1552,11 @@ pub struct Btor2CheckFsmRequest {
     /// nothing is inferred — every input is free, a reset among them, and a register the design
     /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
     /// input of the design is an error.
+    /// Nothing is taken from a signal's name or from a `disable iff`. With none declared a result
+    /// is for the design from its initial values with the reset a free input, not for the
+    /// design after reset (`verdict.strict_outcome` says what is left of it). The level is the
+    /// one at which the reset is ACTIVE, read from the reset branch of the RTL (`if (!rst_n)`
+    /// is `low`, `if (rst)` is `high`), not from the signal's name.
     #[serde(default)]
     pub resets: Vec<String>,
 }
@@ -1714,6 +1732,11 @@ pub struct Btor2GameRequest {
     /// nothing is inferred — every input is free, a reset among them, and a register the design
     /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
     /// input of the design is an error.
+    /// Nothing is taken from a signal's name or from a `disable iff`. With none declared a result
+    /// is for the design from its initial values with the reset a free input, not for the
+    /// design after reset (`verdict.strict_outcome` says what is left of it). The level is the
+    /// one at which the reset is ACTIVE, read from the reset branch of the RTL (`if (!rst_n)`
+    /// is `low`, `if (rst)` is `high`), not from the signal's name.
     #[serde(default)]
     pub resets: Vec<String>,
 }
@@ -1882,6 +1905,11 @@ pub struct SvVerifyRecoverabilityRequest {
     /// nothing is inferred — every input is free, a reset among them, and a register the design
     /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
     /// input of the design is an error.
+    /// Nothing is taken from a signal's name or from a `disable iff`. With none declared a result
+    /// is for the design from its initial values with the reset a free input, not for the
+    /// design after reset (`verdict.strict_outcome` says what is left of it). The level is the
+    /// one at which the reset is ACTIVE, read from the reset branch of the RTL (`if (!rst_n)`
+    /// is `low`, `if (rst)` is `high`), not from the signal's name.
     #[serde(default)]
     pub resets: Vec<String>,
 }
@@ -1908,6 +1936,11 @@ pub struct SvCheckFsmRequest {
     /// nothing is inferred — every input is free, a reset among them, and a register the design
     /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
     /// input of the design is an error.
+    /// Nothing is taken from a signal's name or from a `disable iff`. With none declared a result
+    /// is for the design from its initial values with the reset a free input, not for the
+    /// design after reset (`verdict.strict_outcome` says what is left of it). The level is the
+    /// one at which the reset is ACTIVE, read from the reset branch of the RTL (`if (!rst_n)`
+    /// is `low`, `if (rst)` is `high`), not from the signal's name.
     #[serde(default)]
     pub resets: Vec<String>,
 }
@@ -2005,6 +2038,11 @@ pub struct SvCdcLintRequest {
     /// nothing is inferred — every input is free, a reset among them, and a register the design
     /// does not initialise starts at any value. Mirrors the CLI `--reset`. An entry that names no
     /// input of the design is an error.
+    /// Nothing is taken from a signal's name or from a `disable iff`. With none declared a result
+    /// is for the design from its initial values with the reset a free input, not for the
+    /// design after reset (`verdict.strict_outcome` says what is left of it). The level is the
+    /// one at which the reset is ACTIVE, read from the reset branch of the RTL (`if (!rst_n)`
+    /// is `low`, `if (rst)` is `high`), not from the signal's name.
     #[serde(default)]
     pub resets: Vec<String>,
 }
@@ -2181,6 +2219,11 @@ pub struct SvMutateRequest {
     /// they leave and holds them inactive; nothing else is taken for a reset. Default
     /// empty: nothing is held and nothing is inferred — every input is free, a reset among
     /// them. An entry that names no input of the design is an error.
+    /// Nothing is taken from a signal's name or from a `disable iff`. With none declared a result
+    /// is for the design from its initial values with the reset a free input, not for the
+    /// design after reset (`verdict.strict_outcome` says what is left of it). The level is the
+    /// one at which the reset is ACTIVE, read from the reset branch of the RTL (`if (!rst_n)`
+    /// is `low`, `if (rst)` is `high`), not from the signal's name.
     #[serde(default)]
     pub resets: Vec<String>,
     /// Must-edge inference (`"smt-hyper-must"` gives sound νμ verdicts for a
@@ -2518,6 +2561,11 @@ pub struct SvVerifyAutoRequest {
     /// they leave and holds them inactive; nothing else is taken for a reset. Default
     /// empty: nothing is held and nothing is inferred — every input is free, a reset among
     /// them. An entry that names no input of the design is an error.
+    /// Nothing is taken from a signal's name or from a `disable iff`. With none declared a result
+    /// is for the design from its initial values with the reset a free input, not for the
+    /// design after reset (`verdict.strict_outcome` says what is left of it). The level is the
+    /// one at which the reset is ACTIVE, read from the reset branch of the RTL (`if (!rst_n)`
+    /// is `low`, `if (rst)` is `high`), not from the signal's name.
     #[serde(default)]
     pub resets: Vec<String>,
     /// Auto-inject behavioral stubs for cut flop primitives (e.g. OpenTitan's
@@ -3492,6 +3540,7 @@ pub struct BottomReasonView {
     /// | `rescue-not-run` | no step of the re-plan searched on the row, and `detail` says which of three it is (mununu#1391): the run switched the re-plan off (`--no-rescue`, `rescue: false`) — run without it; no step takes a property of this shape (`detail` lists the shapes) — rewrite the property or accept the unknown; or the step that takes the shape could not be set up on this design (`detail` names the signal). More time does **not** help in any of the three |
     /// | `vacuous-antecedent` | **a withheld HOLDS (mununu#1411).** The engines answered HOLDS for an implication (`a \|-> c`, `a \|=> c`) and no reachable state satisfies its antecedent, so the consequent was never checked: the assertion would hold whatever it says. `detail` says so and names what to look at (the reset declaration, the pinned inputs, the `assume` statements, the antecedent itself). The row's `vacuity.kind` is `antecedent-unreachable`. **Retrying cannot change it**; change the environment or the assertion |
     /// | `never-checked-disable-iff` | **a withheld HOLDS (mununu#1426).** The assertion stands under a `disable iff` whose condition is true at every cycle of the run — it reads a declared reset at the value the run holds it at (the usual cause: `--reset` / `resets` with the wrong active level), or an input held by `--pin` / `pins` — so it was never checked and would hold whatever the design does. `detail` names the condition, the declaration or pin that holds it true, and what to write instead. The row's `vacuity.kind` is `disable-iff-never-enabled`, and the report carries the note of that kind. **Retrying cannot change it**; correct the declaration, the pin or the condition |
+    /// | `held-in-reset` | **a withheld HOLDS (mununu#1410).** The run holds the design in reset: an input it ties (a reset declared with `--reset` / `resets` at the wrong active level, or a reset tied active by `--pin` / `pins`) keeps every register that reads it at one constant value, and the property reads one of them, so nothing out of reset was checked. `detail` names the tie, the registers, and what to declare instead. The row's `vacuity.kind` is `held-in-reset`, and the report carries the note of that kind. **Retrying cannot change it**; correct the declaration or drop the pin |
     /// | `not-attempted` | filtered out before any engine ran |
     /// | `unclassified-bottom` | cause not established — do **not** treat as distinct-from-abstain |
     ///
@@ -3837,6 +3886,7 @@ pub struct VacuityView {
     /// | `witness-refuted` | **not shown non-vacuous.** A reachability over the guarantee's register at another value (`EF(st_q == S_WAIT)`) is VIOLATED in the same report. It does not make the guarantee false; if that property is the guarantee's non-vacuity witness, the pair is a failed gate, not a pass. |
     /// | `antecedent-unreachable` | **vacuous, and the HOLDS is withheld (mununu#1411).** The engines answered HOLDS for an implication and no reachable state of this model satisfies its antecedent: an assertion `a \|-> c` / `a \|=> c` whose `a` never matches (decided by the exact engine on the assertion with `false` for its consequent), or, under the fault posture, a security-countermeasure chain (`$rose(X) \|-> ##[0:k] alert`) whose `X` the reach portfolio proved never rises. The row is reported `unknown` with `bottom_reason.kind = "vacuous-antecedent"`. `witness` is the row itself. |
     /// | `disable-iff-never-enabled` | **never checked, and the HOLDS is withheld (mununu#1426).** The assertion stands under a `disable iff` whose condition is true at every cycle of the run (a declared reset held at the value that makes it true, or a pinned input), established from the run's set-up with no engine question. The row is reported `unknown` with `bottom_reason.kind = "never-checked-disable-iff"`. `witness` is the row itself. |
+    /// | `held-in-reset` | **nothing out of reset was checked, and the HOLDS is withheld (mununu#1410).** The run ties an input (a declared reset at the level it is held at, or a pinned input) under which every register that reads it keeps one constant value, and the property reads one of them; established from the model the run decided on, with no engine question. The row is reported `unknown` with `bottom_reason.kind = "held-in-reset"`. `witness` is the row itself. |
     pub kind: String,
     /// The property (`name`) whose verdict establishes it.
     pub witness: String,

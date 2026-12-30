@@ -188,6 +188,14 @@ pub(crate) fn build_unrealizable_initials_synthesis(
         diagnostics
             .messages
             .push(NO_CONTROLLABLE_STEP_NOTE.to_owned());
+        // The same, typed, for the run-level verdict: what this `violated` is about.
+        diagnostics.notes.push(super::SynthesisNote::scope(
+            super::NOTE_NO_CONTROLLABLE_STEP,
+            "the formula restricts no controllable move, so the answer says that the plant as \
+             it stands does not satisfy it, not that no controller exists; write the step as \
+             `[(ctrl = controllable)] X` to ask about a controller",
+            NO_CONTROLLABLE_STEP_NOTE,
+        ));
         if options.diagnostics.is_some_and(|diag| diag.counterexample) {
             diagnostics.messages.push(PLANT_PATH_NOTE.to_owned());
         }

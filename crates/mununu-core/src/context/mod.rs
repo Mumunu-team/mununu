@@ -1667,6 +1667,48 @@ pub struct ControllerDiagnostics {
     /// accepts for a safety objective; nonblocking is a separate property).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub closed_loop_deadlocks: Vec<String>,
+    /// What the answer is read with, typed ([`SynthesisNote`]): the reading the synthesis ran
+    /// under and what the formula could not have asked. Filled where the fact is established;
+    /// each surface prints the list as the report's top-level `notes`, which is where the
+    /// run-level `verdict.notes` reads it from ([`crate::run_verdict::NOTE_LISTS`]). Not
+    /// serialised here, so a report says it once.
+    #[serde(skip)]
+    pub notes: Vec<SynthesisNote>,
+}
+
+/// One typed note of a synthesis result, in the shape every report's typed notes have (`kind`,
+/// `level`, `summary`, `detail`), so the run-level verdict carries it like any other caveat.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "api", derive(schemars::JsonSchema))]
+pub struct SynthesisNote {
+    /// Machine-stable category, kebab-case: [`NOTE_NO_CONTROLLABLE_STEP`],
+    /// [`NOTE_MAY_DISABLE_ALL`].
+    pub kind: String,
+    /// `"scope-caveat"`: the note says what the answer is about.
+    pub level: String,
+    /// One line.
+    pub summary: String,
+    /// The explanation, with what to write instead where there is something to write.
+    pub detail: String,
+}
+
+/// The kind of the note of an unrealizable answer whose formula restricts no controllable move
+/// (mununu#1412): the answer is about the plant as it stands, not about a controller.
+pub const NOTE_NO_CONTROLLABLE_STEP: &str = "no-controllable-step";
+
+/// The kind of the note of a synthesis that ran under `may_disable_all` (mununu#1412).
+pub const NOTE_MAY_DISABLE_ALL: &str = "may-disable-all";
+
+impl SynthesisNote {
+    /// A note that narrows what the answer is about.
+    pub(crate) fn scope(kind: &str, summary: &str, detail: &str) -> Self {
+        SynthesisNote {
+            kind: kind.to_owned(),
+            level: crate::run_verdict::SCOPE_CAVEAT.to_owned(),
+            summary: summary.to_owned(),
+            detail: detail.to_owned(),
+        }
+    }
 }
 
 /// A lasso trace: finite prefix followed by an infinitely repeating cycle.
@@ -2327,6 +2369,20 @@ fn note_may_disable_all(diagnostics: &mut ControllerDiagnostics, formula: &Formu
                 .to_owned(),
         );
     }
+    // The same, typed, for the run-level verdict: the answer is for this reading.
+    diagnostics.notes.push(SynthesisNote::scope(
+        NOTE_MAY_DISABLE_ALL,
+        "the answer is under `may_disable_all`: the controller may withhold every \
+         controllable move of a state and idle there, and idling counts as a step that stays \
+         in the state",
+        &diagnostics
+            .messages
+            .iter()
+            .filter(|m| m.contains("may_disable_all"))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" "),
+    ));
 }
 
 /// mununu#1412 — under the opt-in reading, the reachable winning plant states in which the
@@ -3375,6 +3431,7 @@ context paths {{
             may_disable_all: false,
             all_controllable_disabled: Vec::new(),
             closed_loop_deadlocks: Vec::new(),
+            notes: Vec::new(),
         };
 
         let json = diagnostics.to_json_string_pretty()?;
