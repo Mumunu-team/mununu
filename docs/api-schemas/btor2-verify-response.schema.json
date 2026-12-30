@@ -222,11 +222,11 @@
           ]
         },
         "outcome": {
-          "description": "What the comparison of the registers says: `\"match\"` (at least one comparison, none disagrees) | `\"mismatch\"` | `\"nothing-compared\"` (the bench ran and compared no register: every cell the trace names was left out, see `testbench.skipped` — mununu#1207, it used to read `match`) | `\"unavailable\"`.",
+          "description": "What the comparison of the registers says: `\"match\"` (at least one comparison, none disagrees) | `\"mismatch\"` | `\"nothing-compared\"` (the bench ran and compared no register: every cell the trace names was left out, see `testbench.skipped` — mununu#1207, it used to read `match`) | `\"unavailable\"` | `\"timed-out\"` (the build or the run of the bench was stopped at the tool time limit, mununu#1223: nothing is known about the trace, and `reason` names the setting that waits longer).",
           "type": "string"
         },
         "reason": {
-          "description": "Why the replay could not run (`unavailable`): Verilator or `make` missing, a compile error.",
+          "description": "Why the replay gave no verdict: for `unavailable`, Verilator or `make` missing or a compile error; for `timed-out`, the limit that stopped it and the variable that moves it.",
           "type": [
             "string",
             "null"

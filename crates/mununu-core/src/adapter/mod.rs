@@ -1319,6 +1319,58 @@ pub(crate) fn run_to_end(
     }
 }
 
+/// mununu#1223 — the variable that sets the wall on the build and simulation tools around the
+/// engines: the Verilator build, the reset-simulation binary, `make` for a replay testbench,
+/// `clang` emitting LLVM IR and `git rev-parse`.
+pub(crate) const TOOL_TIMEOUT_ENV: &str = "MUNUNU_TOOL_TIMEOUT_MS";
+
+/// The wall on one such tool. `None` ⇒ no wall (`MUNUNU_TOOL_TIMEOUT_MS=0`). The default and the
+/// parse are the lift's ([`parse_lift_timeout_ms`]: 15 minutes; a value that is not a number is
+/// the default): a build of a large design takes minutes, and a wall that stops real work is
+/// worse than none. The largest build measured is in `docs/env-vars.md`.
+pub(crate) fn tool_timeout() -> Option<std::time::Duration> {
+    parse_lift_timeout_ms(crate::adapter::env_var::read(TOOL_TIMEOUT_ENV))
+}
+
+/// What a wait that hit the tool wall says: the fact, and the one setting that moves it. One
+/// wording for the five tools, so the report of each names the same remedy.
+pub(crate) fn tool_wall_message(what: &str, wall: std::time::Duration) -> String {
+    format!(
+        "{what} did not finish within {} s and was stopped (the tool time limit; set \
+         {TOOL_TIMEOUT_ENV} to a number of milliseconds to wait longer, 0 to wait without limit)",
+        wall.as_secs()
+    )
+}
+
+/// mununu#1223 — wait for a build or simulation tool under the tool wall. A tool stopped at the
+/// wall is an `Err` of kind `TimedOut` whose text is [`tool_wall_message`]; a caller with a
+/// typed reason of its own reads the kind. Everything else is [`run_to_end`]: the child leads
+/// its group, its pipes are drained, a cancelled run ends it.
+pub(crate) fn run_tool(
+    command: &mut std::process::Command,
+    what: &str,
+) -> std::io::Result<(std::process::ExitStatus, String, String)> {
+    run_tool_within(command, what, tool_timeout())
+}
+
+/// [`run_tool`] with the wall given: the seam its test drives without the environment.
+pub(crate) fn run_tool_within(
+    command: &mut std::process::Command,
+    what: &str,
+    wall: Option<std::time::Duration>,
+) -> std::io::Result<(std::process::ExitStatus, String, String)> {
+    let Some(wall) = wall else {
+        return run_to_end(command);
+    };
+    match run_with_timeout(command, None, wall)? {
+        Some(done) => Ok(done),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            tool_wall_message(what, wall),
+        )),
+    }
+}
+
 /// A child's pipe read to its end, as text. Bytes that are not UTF-8 become U+FFFD:
 /// `read_to_string` returns nothing at all for such a stream, so a solver's reply, or the
 /// stderr line that says why it stopped, was dropped whole — the two solver runners decoded
@@ -1825,6 +1877,44 @@ mod subprocess_failure_reason_tests {
 #[cfg(test)]
 mod run_cancel_tests {
     //! mununu#1147 — a cancelled run budget kills the child it is waiting on.
+
+    /// REPRODUCER (mununu#1223) — a build or simulation tool that never returns is stopped at
+    /// the tool wall and says so with the one setting that moves it; with the wall turned off
+    /// (`MUNUNU_TOOL_TIMEOUT_MS=0`) the wait is the old one. On the parent there is no wall and
+    /// the wait lasts as long as the child.
+    #[test]
+    fn x1223_a_tool_that_never_returns_is_stopped_at_the_tool_wall_and_named() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        let err = super::run_tool_within(&mut cmd, "the build", Some(Duration::from_millis(300)))
+            .expect_err("stopped at the wall");
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let text = err.to_string();
+        assert!(
+            text.starts_with("the build did not finish within 0 s and was stopped"),
+            "{text}"
+        );
+        assert!(
+            text.contains("MUNUNU_TOOL_TIMEOUT_MS") && text.contains("0 to wait without limit"),
+            "the remedy is the variable, by name: {text}"
+        );
+        // A tool that ends inside the wall, and one run with no wall, are read as before.
+        for wall in [Some(Duration::from_secs(30)), None] {
+            let (status, _, _) =
+                super::run_tool_within(&mut std::process::Command::new("true"), "true", wall)
+                    .expect("ran");
+            assert!(status.success());
+        }
+        // The setting: the lift's parse — 0 turns the wall off, unset is 15 minutes.
+        assert_eq!(super::parse_lift_timeout_ms(Some("0".into())), None);
+        assert_eq!(
+            super::parse_lift_timeout_ms(None),
+            Some(Duration::from_secs(15 * 60))
+        );
+    }
 
     /// REPRODUCER — the subprocess helper under a budget that is cancelled while the child
     /// runs returns at once with the cancellation, not after the timeout (fails on the parent:

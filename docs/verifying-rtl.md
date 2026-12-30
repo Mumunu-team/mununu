@@ -813,7 +813,10 @@ a line:
   lasso.
 
 A counterexample is confirmed on the RTL when the outcome is `match` and the assertion `fired`. When the replay cannot run — Verilator or `make`
-missing, a compile error — the row says `replay: unavailable — <reason>`, never nothing. `--json`
+missing, a compile error — the row says `replay: unavailable — <reason>`, never nothing. A build or
+a run that does not finish within the tool time limit (`MUNUNU_TOOL_TIMEOUT_MS`, 15 minutes) is
+stopped and the row says `replay: timed out — <reason>` (`outcome: "timed-out"`): nothing is known
+about the trace, and the reason names the variable that waits longer. `--json`
 carries the same object under `trace.replay.result` (`outcome`, `reason`, `checks`, `mismatches`,
 `first_mismatch`, `assertions`, `assertion`, `note`, `vcd_bytes`, `verilator`, `log`), beside `trace.replay.testbench`,
 `trace.replay.dir` and `trace.replay.gtkw`; over HTTP, `replay: true` with `emit_testbench: true`

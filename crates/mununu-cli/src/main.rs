@@ -5704,6 +5704,10 @@ fn render_verify_auto_text(
                         "        replay: unavailable — {}",
                         result.reason.as_deref().unwrap_or("no reason recorded")
                     ),
+                    "timed-out" => println!(
+                        "        replay: timed out — {}",
+                        result.reason.as_deref().unwrap_or("no reason recorded")
+                    ),
                     outcome => {
                         let first = result
                             .first_mismatch
@@ -10624,7 +10628,7 @@ fn emit_replay_testbenches(
         // verdict to the row.
         let result = args.replay.then(|| {
             let run = match &dir_refusal {
-                Some(why) => Err(why.clone()),
+                Some(why) => Err(why.clone().into()),
                 None => run_replay(&out, true),
             };
             if let Ok(r) = &run {

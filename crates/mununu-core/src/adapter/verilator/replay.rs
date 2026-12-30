@@ -1546,9 +1546,28 @@ pub struct ReplayRun {
     pub verilator_version: String,
 }
 
+/// Why a bench did not give a verdict (mununu#1223). `timed_out` is the build or the run stopped
+/// at the tool time limit, which the result reports as `timed-out`: the bench may be fine, and
+/// waiting longer is the remedy. Anything else — Verilator or `make` missing, a compile error, a
+/// directory `make` cannot build in — is `unavailable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayStop {
+    pub timed_out: bool,
+    pub reason: String,
+}
+
+impl From<String> for ReplayStop {
+    fn from(reason: String) -> Self {
+        ReplayStop {
+            timed_out: false,
+            reason,
+        }
+    }
+}
+
 /// Build and run the bench in `dir`: `make`, then `make trace` when `with_trace`. `Err` names what
-/// stopped it — Verilator or `make` missing, a compile error — so the report says
-/// `replay: unavailable — …` rather than nothing. An explicit `MUNUNU_VERILATOR_PATH` reaches the
+/// stopped it — Verilator or `make` missing, a compile error, the tool time limit — so the report
+/// says `replay: unavailable — …` or `replay: timed out — …` rather than nothing. An explicit `MUNUNU_VERILATOR_PATH` reaches the
 /// Makefile as `VERILATOR=`.
 ///
 /// A `dir` whose path has whitespace is refused before `make` starts
@@ -1556,12 +1575,21 @@ pub struct ReplayRun {
 /// it, and its message names a `make` variable, not anything the user passed. The caller that
 /// chose the directory names the remedy (the CLI's `--emit-testbench`, the server's
 /// `MUNUNU_LIFT_STAGING_ROOT`); this is the backstop for one that did not ask first.
-pub fn run_replay(dir: &std::path::Path, with_trace: bool) -> Result<ReplayRun, String> {
+pub fn run_replay(dir: &std::path::Path, with_trace: bool) -> Result<ReplayRun, ReplayStop> {
+    run_replay_within(dir, with_trace, crate::adapter::tool_timeout())
+}
+
+/// [`run_replay`] with the tool wall given: the seam its test drives without the environment.
+fn run_replay_within(
+    dir: &std::path::Path,
+    with_trace: bool,
+    wall: Option<std::time::Duration>,
+) -> Result<ReplayRun, ReplayStop> {
     if let Some(why) = crate::adapter::verilator::build_dir_refusal(dir) {
-        return Err(why);
+        return Err(why.into());
     }
     let verilator = crate::adapter::verilator::locate_verilator().map_err(|e| e.message)?;
-    let run = |target: Option<&str>| -> Result<String, String> {
+    let run = |target: Option<&str>| -> Result<String, ReplayStop> {
         let mut cmd = std::process::Command::new("make");
         cmd.arg("-C").arg(dir);
         if let Some(t) = target {
@@ -1570,10 +1598,26 @@ pub fn run_replay(dir: &std::path::Path, with_trace: bool) -> Result<ReplayRun, 
         if verilator.path.is_absolute() {
             cmd.arg(format!("VERILATOR={}", verilator.path.display()));
         }
-        // mununu#1196 — through the adapter's one waiting helper: no wall (mununu#1223), and a
-        // cancelled run ends the build or the simulation `make` started.
-        let (_status, stdout, stderr) = crate::adapter::run_to_end(&mut cmd)
-            .map_err(|e| format!("make: {e} (is `make` installed?)"))?;
+        // mununu#1196, mununu#1223 — through the adapter's one waiting helper, under the tool
+        // wall: a cancelled run ends the build or the simulation `make` started, and one that
+        // never returns is stopped and reported as its own outcome.
+        let what = match target {
+            Some("trace") => {
+                "the build and run of the replay testbench with waveforms (`make trace`)"
+            }
+            _ => "the build and run of the replay testbench (`make`)",
+        };
+        let (_status, stdout, stderr) = crate::adapter::run_tool_within(&mut cmd, what, wall)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    ReplayStop {
+                        timed_out: true,
+                        reason: e.to_string(),
+                    }
+                } else {
+                    format!("make: {e} (is `make` installed?)").into()
+                }
+            })?;
         Ok(format!("{stdout}{stderr}"))
     };
     let mut output = run(None)?;
@@ -1584,7 +1628,8 @@ pub fn run_replay(dir: &std::path::Path, with_trace: bool) -> Result<ReplayRun, 
             "the bench did not reach its verdict (verilator {}): {}",
             verilator.version,
             tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
-        ));
+        )
+        .into());
     }
     let mut vcd_bytes = None;
     if with_trace {
@@ -1702,6 +1747,8 @@ mod run_tests {
     fn x1176_a_replay_in_a_directory_with_whitespace_is_refused_before_make_starts() {
         let dir = std::env::temp_dir().join("mununu x1176 replay");
         let err = run_replay(&dir, true).expect_err("refused");
+        assert!(!err.timed_out, "{err:?}");
+        let err = err.reason;
         assert!(err.contains("whitespace"), "{err}");
         assert!(err.contains("a limit of Verilator's build"), "{err}");
         assert!(!dir.exists(), "nothing was created");
@@ -1751,6 +1798,30 @@ mod run_tests {
             none.matched, None,
             "no verdict line means the bench never ran"
         );
+    }
+
+    /// mununu#1223 — a bench stopped at the tool time limit is `timed-out`, with the limit and its
+    /// variable as the reason; a bench that could not be built or run stays `unavailable`.
+    #[test]
+    fn x1223_a_replay_stopped_at_the_tool_wall_is_timed_out_not_unavailable() {
+        use crate::trace::ReplayResultView;
+        let reason = crate::adapter::tool_wall_message(
+            "the build and run of the replay testbench (`make`)",
+            std::time::Duration::from_secs(900),
+        );
+        let stopped = ReplayResultView::from_run(
+            6,
+            None,
+            Err(ReplayStop {
+                timed_out: true,
+                reason: reason.clone(),
+            }),
+        );
+        assert_eq!(stopped.outcome, "timed-out");
+        assert_eq!(stopped.reason.as_deref(), Some(reason.as_str()));
+        assert!(stopped.assertion.is_none() && stopped.note.is_none());
+        let broken = ReplayResultView::from_run(6, None, Err("make: not found".to_string().into()));
+        assert_eq!(broken.outcome, "unavailable");
     }
 
     /// mununu#1207 and mununu#1255 — what a replay's result says, over what varies: how many
@@ -1847,7 +1918,8 @@ mod run_tests {
             "a run of 0 checks is not a match"
         );
         // A replay that could not run has neither.
-        let down = ReplayResultView::from_run(4, Some(&here), Err("no verilator".to_string()));
+        let down =
+            ReplayResultView::from_run(4, Some(&here), Err("no verilator".to_string().into()));
         assert_eq!(
             (down.outcome.as_str(), down.assertion, down.note),
             ("unavailable", None, None)

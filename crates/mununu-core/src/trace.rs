@@ -521,7 +521,7 @@ impl TraceReplay {
                 ReplayResultView::from_run(
                     0,
                     None,
-                    Err(format!("the testbench was not generated: {why}")),
+                    Err(format!("the testbench was not generated: {why}").into()),
                 )
             }),
             not_generated: Some(why.to_string()),
@@ -538,9 +538,12 @@ pub struct ReplayResultView {
     /// What the comparison of the registers says: `"match"` (at least one comparison, none
     /// disagrees) | `"mismatch"` | `"nothing-compared"` (the bench ran and compared no
     /// register: every cell the trace names was left out, see `testbench.skipped` —
-    /// mununu#1207, it used to read `match`) | `"unavailable"`.
+    /// mununu#1207, it used to read `match`) | `"unavailable"` | `"timed-out"` (the build or
+    /// the run of the bench was stopped at the tool time limit, mununu#1223: nothing is known
+    /// about the trace, and `reason` names the setting that waits longer).
     pub outcome: String,
-    /// Why the replay could not run (`unavailable`): Verilator or `make` missing, a compile error.
+    /// Why the replay gave no verdict: for `unavailable`, Verilator or `make` missing or a
+    /// compile error; for `timed-out`, the limit that stopped it and the variable that moves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The (cycle, register) comparisons the bench makes.
@@ -589,7 +592,10 @@ impl ReplayResultView {
     pub fn from_run(
         checks: usize,
         expected: Option<&crate::adapter::verilator::replay::ExpectedAssertion>,
-        run: Result<crate::adapter::verilator::replay::ReplayRun, String>,
+        run: Result<
+            crate::adapter::verilator::replay::ReplayRun,
+            crate::adapter::verilator::replay::ReplayStop,
+        >,
     ) -> Self {
         use crate::adapter::verilator::replay::{AssertionSeen, assertion_seen};
         match run {
@@ -647,9 +653,14 @@ impl ReplayResultView {
                     log: r.log,
                 }
             }
-            Err(reason) => ReplayResultView {
-                outcome: "unavailable".to_string(),
-                reason: Some(reason),
+            Err(stop) => ReplayResultView {
+                outcome: if stop.timed_out {
+                    "timed-out"
+                } else {
+                    "unavailable"
+                }
+                .to_string(),
+                reason: Some(stop.reason),
                 checks,
                 mismatches: 0,
                 first_mismatch: None,
