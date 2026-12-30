@@ -69,6 +69,9 @@ $ ./target/debug/mununu codesign couple examples/industrial/codesign_uart/regist
 
 === 2. codesign verify — init_reachable (smoke test) ===
 $ ./target/debug/mununu codesign verify examples/industrial/codesign_uart/register_map.json examples/industrial/codesign_uart/firmware.ctxdsl --formula init_reachable
+WARN [mununu#592] label `rd_status_tx_busy` is controllable in `UartDriver` but `UART_LITE` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `UartDriver` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UART_LITESystem
+WARN [mununu#592] label `wr_ctrl_tx_start` is controllable in `UartDriver` but `UART_LITE` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `UartDriver` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UART_LITESystem
+WARN [mununu#592] label `wr_data_byte` is controllable in `UartDriver` but `UART_LITE` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `UartDriver` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UART_LITESystem
 codesign verify — peripheral `UART_LITE` (base 0x40010000), composition `UART_LITESystem`
   composed with firmware member(s): UartDriver
 
@@ -81,6 +84,9 @@ codesign verify — peripheral `UART_LITE` (base 0x40010000), composition `UART_
 
 === 3. codesign verify — safety_protocol_respected (over composed system) ===
 $ ./target/debug/mununu codesign verify examples/industrial/codesign_uart/register_map.json examples/industrial/codesign_uart/firmware.ctxdsl --formula safety_protocol_respected
+WARN [mununu#592] label `rd_status_tx_busy` is controllable in `UartDriver` but `UART_LITE` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `UartDriver` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UART_LITESystem
+WARN [mununu#592] label `wr_ctrl_tx_start` is controllable in `UartDriver` but `UART_LITE` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `UartDriver` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UART_LITESystem
+WARN [mununu#592] label `wr_data_byte` is controllable in `UartDriver` but `UART_LITE` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `UartDriver` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UART_LITESystem
 codesign verify — peripheral `UART_LITE` (base 0x40010000), composition `UART_LITESystem`
   composed with firmware member(s): UartDriver
 
@@ -93,6 +99,9 @@ codesign verify — peripheral `UART_LITE` (base 0x40010000), composition `UART_
 
 === 4. codesign verify — sending_reachable (expected: VIOLATED under chaotic peripheral) ===
 $ ./target/debug/mununu codesign verify examples/industrial/codesign_uart/register_map.json examples/industrial/codesign_uart/firmware.ctxdsl --formula sending_reachable
+WARN [mununu#592] label `rd_status_tx_busy` is controllable in `UartDriver` but `UART_LITE` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `UartDriver` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UART_LITESystem
+WARN [mununu#592] label `wr_ctrl_tx_start` is controllable in `UartDriver` but `UART_LITE` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `UartDriver` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UART_LITESystem
+WARN [mununu#592] label `wr_data_byte` is controllable in `UartDriver` but `UART_LITE` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `UartDriver` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UART_LITESystem
 codesign verify — peripheral `UART_LITE` (base 0x40010000), composition `UART_LITESystem`
   composed with firmware member(s): UartDriver
 

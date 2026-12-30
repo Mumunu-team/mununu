@@ -39,26 +39,43 @@ firmware labels (3):
 
 === Step 1.6: reconcile against the register-map alphabet ===
 $ ./target/debug/mununu codesign reconcile-labels examples/industrial/codesign_uart/extract_verify_recipe/firmware_labels.json --peripheral-register-map examples/industrial/codesign_uart/register_map.json
-error: unexpected argument 'examples/industrial/codesign_uart/extract_verify_recipe/firmware_labels.json' found
-
-Usage: mununu codesign reconcile-labels [OPTIONS] --c-extraction <JSON>
-
-For more information, try '--help'.
+error: label-alphabet mismatch
+  peripheral-only (5):
+    - rd_ctrl_enable
+    - rd_ctrl_tx_start
+    - rd_data_byte
+    - rd_status_rx_ready
+    - wr_ctrl_enable
+label-alphabet mismatch
 
 === Step 2: splice the automaton into verify.template.ctxdsl ===
 wrote spliced CTXDSL to examples/industrial/codesign_uart/extract_verify_recipe/verify.ctxdsl (150 lines)
 
 === Step 3a: verify firmware-side reachability (firmware_reaches_sending) ===
 $ ./target/debug/mununu context eval examples/industrial/codesign_uart/extract_verify_recipe/verify.ctxdsl --formula firmware_reaches_sending --automaton Uart_send_byte
+WARN [mununu#592] label `wr_ctrl_tx_start` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UartProtocolSystem
+WARN [mununu#592] label `wr_data_byte` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UartProtocolSystem
+Notes (realization decisions that shape this verdict):
+  - composition `UartProtocolSystem`: [mununu#592] label `wr_ctrl_tx_start` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label.
+  - composition `UartProtocolSystem`: [mununu#592] label `wr_data_byte` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label.
+
 Formula 'firmware_reaches_sending' over automaton 'Uart_send_byte':
   States satisfying: 2/5
     Ready, Sending
   Initial states satisfying: 0/1
     (none)
+  Initial states violating: 1/1
+    Polling
   Guard partitions: enabled
 
 === Step 3b: verify peripheral-side reachability (peripheral_transmits) ===
 $ ./target/debug/mununu context eval examples/industrial/codesign_uart/extract_verify_recipe/verify.ctxdsl --formula peripheral_transmits --automaton UartPeripheral
+WARN [mununu#592] label `wr_ctrl_tx_start` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UartProtocolSystem
+WARN [mununu#592] label `wr_data_byte` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UartProtocolSystem
+Notes (realization decisions that shape this verdict):
+  - composition `UartProtocolSystem`: [mununu#592] label `wr_ctrl_tx_start` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label.
+  - composition `UartProtocolSystem`: [mununu#592] label `wr_data_byte` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label.
+
 Formula 'peripheral_transmits' over automaton 'UartPeripheral':
   States satisfying: 3/3
     Idle, Loaded, Transmitting
@@ -68,6 +85,12 @@ Formula 'peripheral_transmits' over automaton 'UartPeripheral':
 
 === Step 3c: verify composed-system safety (safety_protocol_respected) ===
 $ ./target/debug/mununu context eval examples/industrial/codesign_uart/extract_verify_recipe/verify.ctxdsl --formula safety_protocol_respected --automaton UartProtocolSystem
+WARN [mununu#592] label `wr_ctrl_tx_start` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UartProtocolSystem
+WARN [mununu#592] label `wr_data_byte` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UartProtocolSystem
+Notes (realization decisions that shape this verdict):
+  - composition `UartProtocolSystem`: [mununu#592] label `wr_ctrl_tx_start` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label.
+  - composition `UartProtocolSystem`: [mununu#592] label `wr_data_byte` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label.
+
 Formula 'safety_protocol_respected' over automaton 'UartProtocolSystem':
   States satisfying: 6/6
     Idle|Loop0, Idle|Polling, Idle|Ready, Idle|S3, Loaded|Sending, Transmitting|S3

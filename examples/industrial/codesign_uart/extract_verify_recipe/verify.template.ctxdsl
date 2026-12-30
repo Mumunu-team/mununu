@@ -91,13 +91,14 @@ context UartExtractAndVerify {
 
     mu_formulas {
         // -----------------------------------------------------------------
-        // Property 1 — Sending is reachable in the firmware automaton
-        // alone (smoke test: the extractor produced a connected automaton
-        // that reaches its named transmit state).
+        // Property 1 — the firmware automaton alone can FORCE its way to
+        // Sending (the diamond is scoped to the controller; a bare `<>`
+        // would ask only whether a path exists). It cannot from Polling:
+        // the `rd_status_tx_busy` reads there are the environment's.
         // -----------------------------------------------------------------
         formula firmware_reaches_sending {
             over Uart_send_byte;
-            body = mu X. (Sending || <> X);
+            body = mu X. (Sending || <(ctrl = controllable)> X);
         }
 
         // -----------------------------------------------------------------
