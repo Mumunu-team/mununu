@@ -309,6 +309,24 @@ pub fn compile_verilator(
     Ok(mdir.join(bin_name))
 }
 
+/// mununu#1223 — the error of a tool that did not run to its end. A tool stopped at the tool wall
+/// is a budget stop (`ResourceBudgetExceeded`: the design is not at fault) and says so in the
+/// wall's own words; anything else is the spawn failure it always was.
+fn tool_error(e: std::io::Error, bin_label: &str) -> AdapterError {
+    if e.kind() == std::io::ErrorKind::TimedOut {
+        return AdapterError {
+            kind: AdapterErrorKind::ResourceBudgetExceeded,
+            message: format!("adapter/verilator: {e}"),
+            location: None,
+        };
+    }
+    AdapterError {
+        kind: AdapterErrorKind::ParseError,
+        message: format!("adapter/verilator: failed to spawn {bin_label}: {e}"),
+        location: None,
+    }
+}
+
 /// Q3 (§Phase 11 slot-3 close follow-up, 2026-06-12) — shared
 /// "spawn + check exit status" subprocess helper for the
 /// verilator-adapter call chain. Mirrors the
@@ -326,10 +344,11 @@ pub fn compile_verilator(
 ///   `"make -f Vtop.mk Vtop in obj_dir"`).
 ///
 /// **Behaviour**:
-/// 1. Run the command to its end through the adapter's one waiting helper (mununu#1196: no
-///    wall, and a cancelled run ends it). On `Err`, return a
-///    `ParseError`-kind `AdapterError` naming the bin_label +
-///    the I/O error.
+/// 1. Run the command through the adapter's one waiting helper, under the tool wall
+///    (mununu#1196, mununu#1223: a cancelled run ends it, and so does `MUNUNU_TOOL_TIMEOUT_MS`).
+///    A tool stopped at the wall is a `ResourceBudgetExceeded`-kind `AdapterError` in the
+///    wall's words; any other `Err` is a `ParseError`-kind one naming the bin_label + the I/O
+///    error.
 /// 2. If the child exited non-success, return a `ParseError`-kind
 ///    `AdapterError` embedding the exit status + stdout + stderr
 ///    (so users can diagnose Verilator parse failures + missing-
@@ -337,11 +356,7 @@ pub fn compile_verilator(
 /// 3. Otherwise return `Ok(())`.
 fn run_and_check(mut cmd: Command, bin_label: &str, context: &str) -> Result<(), AdapterError> {
     let (status, stdout, stderr) =
-        crate::adapter::run_to_end(&mut cmd).map_err(|e| AdapterError {
-            kind: AdapterErrorKind::ParseError,
-            message: format!("adapter/verilator: failed to spawn {bin_label}: {e}"),
-            location: None,
-        })?;
+        crate::adapter::run_tool(&mut cmd, context).map_err(|e| tool_error(e, bin_label))?;
     if !status.success() {
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
@@ -958,17 +973,17 @@ pub fn run_reset_simulation(
     let tb_cpp_content = build_reset_simulation_tb_cpp(config)?;
     let bin_path = compile_verilator(verilator, &opts, sv_path, &tb_cpp_content, workdir)?;
 
-    // mununu#1196 — through the adapter's one waiting helper: no wall (mununu#1223), and a
-    // cancelled run ends the simulation.
-    let (status, stdout, stderr) = crate::adapter::run_to_end(&mut Command::new(&bin_path))
-        .map_err(|e| AdapterError {
-            kind: AdapterErrorKind::ParseError,
-            message: format!(
-                "adapter/verilator: failed to spawn reset-simulation binary {}: {e}",
-                bin_path.display()
-            ),
-            location: None,
-        })?;
+    // mununu#1196, mununu#1223 — through the adapter's one waiting helper, under the tool wall:
+    // a cancelled run ends the simulation, and one that never returns is stopped and named.
+    let (status, stdout, stderr) =
+        crate::adapter::run_tool(&mut Command::new(&bin_path), "the reset simulation").map_err(
+            |e| {
+                tool_error(
+                    e,
+                    &format!("reset-simulation binary {}", bin_path.display()),
+                )
+            },
+        )?;
     if !status.success() {
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,

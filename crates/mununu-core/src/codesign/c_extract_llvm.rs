@@ -72,6 +72,10 @@ pub enum LlvmExtractError {
         /// The first typed pointer of the IR.
         example: String,
     },
+    /// mununu#1223 — `clang` did not finish within the tool time limit and was stopped. The text
+    /// is the wall's own, with the variable that moves it.
+    #[error("{0}")]
+    ClangTimedOut(String),
     /// `clang` ran but returned a non-zero exit code.
     #[error("clang exited {status}\ninvocation: {invocation}\nstderr:\n{stderr}")]
     ClangFailed {
@@ -364,12 +368,18 @@ pub fn extract_c_via_llvm(
     cmd.arg(source_path);
 
     let invocation = format!("{cmd:?}");
-    // mununu#1196 — through the adapter's one waiting helper: no wall (mununu#1223), and a
-    // cancelled run ends the compiler.
-    let (status, ir_text, stderr) =
-        crate::adapter::run_to_end(&mut cmd).map_err(|e| LlvmExtractError::ClangNotFound {
-            tried: clang.display().to_string(),
-            message: e.to_string(),
+    // mununu#1196, mununu#1223 — through the adapter's one waiting helper, under the tool wall:
+    // a cancelled run ends the compiler, and one that never returns is stopped and named.
+    let (status, ir_text, stderr) = crate::adapter::run_tool(&mut cmd, "clang emitting LLVM IR")
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                LlvmExtractError::ClangTimedOut(e.to_string())
+            } else {
+                LlvmExtractError::ClangNotFound {
+                    tried: clang.display().to_string(),
+                    message: e.to_string(),
+                }
+            }
         })?;
     if !status.success() {
         return Err(LlvmExtractError::ClangFailed {

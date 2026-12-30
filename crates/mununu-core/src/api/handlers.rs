@@ -2618,7 +2618,9 @@ fn attach_testbenches(
                 }
                 Ok(dir)
             });
-            let run = staged.and_then(|dir| run_replay(dir, true));
+            let run = staged
+                .map_err(crate::adapter::verilator::replay::ReplayStop::from)
+                .and_then(|dir| run_replay(dir, true));
             if let Ok(dir) = &dir
                 && crate::adapter::env_var::read("MUNUNU_KEEP_VERILATOR_TMP").is_none()
             {
