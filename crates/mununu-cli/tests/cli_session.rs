@@ -2253,7 +2253,8 @@ fn every_verdict_verb_prints_the_run_verdict_and_default_exit_codes_are_unchange
             vec![&plain, "--request", "st == 1", "--grant", "st == 0"],
             Some("holds"),
             0,
-            0,
+            // mununu#1410: the verb takes no reset declaration, so its `holds` is not a strict one.
+            3,
         ),
         (
             "btor2 verify-recoverability",
@@ -2261,7 +2262,8 @@ fn every_verdict_verb_prints_the_run_verdict_and_default_exit_codes_are_unchange
             vec![&plain, "--target", "idle == 1"],
             Some("holds"),
             0,
-            0,
+            // mununu#1410: no reset declared and not a universal safety assertion.
+            3,
         ),
         (
             "btor2 verify-recoverability",
@@ -2285,7 +2287,8 @@ fn every_verdict_verb_prints_the_run_verdict_and_default_exit_codes_are_unchange
             vec![&plain, "--good", "idle == 1", "--controllable", "req"],
             Some("holds"),
             0,
-            0,
+            // mununu#1410: no reset declared and not a universal safety assertion.
+            3,
         ),
         (
             "verify",
@@ -2428,8 +2431,20 @@ fn every_verdict_verb_prints_the_run_verdict_and_default_exit_codes_are_unchange
                 "{label}: the first line names the flag: {stderr}"
             );
         }
-        // The exit codes: the default is what it was; strict fails everything but `holds`.
+        // The strict reading (mununu#1410) is always there, with its reason when it differs.
+        let strict_outcome = verdict["strict_outcome"].as_str().unwrap_or("");
+        assert!(!strict_outcome.is_empty(), "{label}: {verdict}");
+        assert_eq!(
+            verdict.get("strict_reason").is_some(),
+            strict_outcome != outcome,
+            "{label}: {verdict}"
+        );
+        // The exit codes: the default is what it was; strict exits by the strict outcome.
         let strict = run(verb, args, true);
+        if strict_outcome != outcome {
+            let said = String::from_utf8_lossy(&strict.stderr).to_string();
+            assert!(said.contains("--strict: "), "{label}: {said}");
+        }
         if *default_code >= 0 {
             assert_eq!(
                 output.status.code(),
@@ -2442,7 +2457,7 @@ fn every_verdict_verb_prints_the_run_verdict_and_default_exit_codes_are_unchange
                 "{label}, --strict"
             );
         } else {
-            let by_outcome = |strict: bool| match outcome {
+            let by_outcome = |strict: bool| match if strict { strict_outcome } else { outcome } {
                 "holds" => 0,
                 "violated" => 2,
                 _ if strict => 3,

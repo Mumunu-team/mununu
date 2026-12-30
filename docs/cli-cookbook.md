@@ -157,14 +157,14 @@ mununu --quiet sv verify-auto rtl/mod.sv --top mod --reset rst_ni=low --json \
   | jq -r '.diagnostics.gated_resets[]'
 
 # anything that did NOT translate, with mununu's own reason
-mununu --quiet sv verify-auto rtl/mod.sv --json | jq -r '.unsupported[] | "\(.name): \(.reason)"'
+mununu --quiet sv verify-auto rtl/mod.sv --reset rst_ni=low --json | jq -r '.unsupported[] | "\(.name): \(.reason)"'
 
 # the ⊥ figure, as a NUMBER (do not parse `detail`, which is prose)
-mununu --quiet sv verify-auto rtl/mod.sv --json \
+mununu --quiet sv verify-auto rtl/mod.sv --reset rst_ni=low --json \
   | jq -r '.properties[] | select(.outcome=="unknown") | "\(.name) \(.unknown_cells)"'
 
 # what was this run scoped to?
-mununu --quiet sv verify-auto rtl/mod.sv --json | jq '.diagnostics | {frontend, config_values, cutpoints}'
+mununu --quiet sv verify-auto rtl/mod.sv --reset rst_ni=low --json | jq '.diagnostics | {frontend, config_values, cutpoints}'
 ```
 
 **`properties[]` is the verdict record; the `notes` are commentary and must not be counted.** A property that is absent from `properties[]` is not being checked — look for it in `unsupported[]`, which says why.
@@ -177,10 +177,10 @@ Exit codes are the usual gate (`0` pass, `2` violated, `3` unknown under `--fail
 
 ```bash
 # run 1 — the breadcrumb survives a SIGKILL; the last record per property is its verdict
-MUNUNU_VERIFY_AUTO_PARTIAL_JSON=verdicts.ndjson mununu sv verify-auto rtl/mod.sv --json > run1.json
+MUNUNU_VERIFY_AUTO_PARTIAL_JSON=verdicts.ndjson mununu sv verify-auto rtl/mod.sv --reset rst_ni=low --json > run1.json
 
 # run 2 — every row the SAME BUILD decided is carried (`resumed_from`), the rest re-run
-MUNUNU_VERIFY_AUTO_PARTIAL_JSON=verdicts.ndjson mununu sv verify-auto rtl/mod.sv \
+MUNUNU_VERIFY_AUTO_PARTIAL_JSON=verdicts.ndjson mununu sv verify-auto rtl/mod.sv --reset rst_ni=low \
   --resume-from verdicts.ndjson --json \
   | jq -r '.properties[] | "\(.name) \(.outcome) \(.resumed_from // "fresh")"'
 ```
@@ -196,10 +196,10 @@ A gate rarely wants "did it pass" — it wants "did exactly this happen":
 mununu sv verify-auto rtl/mod.sv --source rtl/mod_sva.sv --top mod --reset rst_ni=low --expect-all-hold --expect-count 8
 
 # a contrast twin: these must be VIOLATED, every other property must still HOLD
-mununu sv verify-auto rtl/faulty.sv --source rtl/mod_sva.sv --top mod --expect-violated mod_sva_sva_1
+mununu sv verify-auto rtl/faulty.sv --reset rst_ni=low --source rtl/mod_sva.sv --top mod --expect-violated mod_sva_sva_1
 
 # exact per-property claims; an UNNAMED violated is still a failure
-mununu sv verify-auto rtl/mod.sv --top mod --expect 'mod_sva_sva_0=holds,mod_sva_sva_1=unknown'
+mununu sv verify-auto rtl/mod.sv --reset rst_ni=low --top mod --expect 'mod_sva_sva_0=holds,mod_sva_sva_1=unknown'
 ```
 
 Declaring an expectation **supersedes** `--fail-on` (it must — `--expect-violated` would otherwise exit 2 on the violation you asked for). Exit `4` means "a verdict was not what you claimed"; `1` still means the run itself failed, including a malformed `NAME=VERDICT`.

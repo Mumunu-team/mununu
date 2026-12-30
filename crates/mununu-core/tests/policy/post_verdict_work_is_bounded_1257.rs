@@ -49,6 +49,8 @@ const BUDGET_MARKERS: &[&str] = &[
 const NO_SEARCH_PATHS: &[&str] = &[
     "btor2::ast::",
     "btor2::dep_graph::",
+    // One pass over the model per tie, and a constant fold; no engine.
+    "btor2::held_in_reset::",
     "btor2::model_facts::",
     "btor2::parser::",
     "btor2::reset_init::free_start_cells",
@@ -120,6 +122,7 @@ const PASSES: &[(&str, Time)] = &[
     ),
     ("withhold_vacuous_passes", Time::NoSearch),
     ("flag_never_enabled_disables", Time::NoSearch),
+    ("flag_held_in_reset", Time::NoSearch),
     (
         "check_assertion_antecedents",
         Time::Bounded("Budget::child("),

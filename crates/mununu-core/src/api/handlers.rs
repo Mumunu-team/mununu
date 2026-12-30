@@ -350,6 +350,7 @@ fn context_synthesize_handler_impl(
             }),
             diagnostics,
             counterstrategy: None,
+            notes: Vec::new(),
         }));
     }
     if request.automaton.is_empty() {
@@ -559,6 +560,7 @@ fn context_synthesize_handler_impl(
         controller_native,
         diagnostics,
         counterstrategy,
+        notes: synthesis.diagnostics.notes.clone(),
     }))
 }
 
@@ -4979,6 +4981,43 @@ context interlock {
                     && m.contains("[(ctrl = controllable)] X")),
             "{:?}",
             plain.diagnostics.messages
+        );
+
+        // mununu#1410 (e) — the same explanation is a typed note of the response, and the
+        // run-level verdict carries it like any other caveat: no rule of its own.
+        let carried = |response: &ContextSynthesizeResponse| -> Vec<String> {
+            let doc = serde_json::to_value(response).expect("the response serialises");
+            crate::run_verdict::RunVerdict::derive(
+                &doc,
+                &crate::run_verdict::DeclaredInputs::not_rtl(),
+            )
+            .notes
+        };
+        assert_eq!(
+            plain
+                .notes
+                .iter()
+                .map(|n| n.kind.as_str())
+                .collect::<Vec<_>>(),
+            vec![crate::context::NOTE_NO_CONTROLLABLE_STEP]
+        );
+        let lines = carried(&plain);
+        assert!(
+            lines.iter().any(|l| l.starts_with("no-controllable-step: ")
+                && l.contains("[(ctrl = controllable)] X")),
+            "{lines:?}"
+        );
+        // A realizable game has nothing to explain.
+        assert!(game.notes.is_empty() && carried(&game).is_empty());
+        // Under the opt-in, the reading is a note of the answer.
+        let mut idle = synth("never_fires");
+        idle.options.may_disable_all = true;
+        let Json(idle) = context_synthesize_handler(Json(idle)).await.unwrap();
+        assert!(idle.realizable);
+        let lines = carried(&idle);
+        assert!(
+            lines.iter().any(|l| l.starts_with("may-disable-all: ")),
+            "{lines:?}"
         );
 
         let graphs: ContextGraphsRequest = serde_json::from_value(serde_json::json!({

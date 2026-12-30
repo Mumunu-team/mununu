@@ -38,6 +38,7 @@ pub mod dead_free_cells;
 pub mod dep_graph;
 pub mod emit;
 pub mod fault;
+pub mod held_in_reset;
 pub mod ic3;
 pub mod input_state;
 pub mod kliveness_monitor;

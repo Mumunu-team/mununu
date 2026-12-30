@@ -33,6 +33,19 @@
 //! - every entry of a note list of plain strings, as it is (such a list has no levels);
 //! - never an `info` note.
 //!
+//! **The strict reading** (mununu#1410, the maintainer's ruling of 2026-12-30). `strict_outcome`
+//! is `outcome` read by a caller that takes nothing on trust about the reset: it differs from
+//! `outcome` only on an RTL run with no reset declared, by the table of [`strict_reading`], and
+//! `strict_reason` then says why and what to declare. `--strict` exits by it. `outcome`, and the
+//! default exit code, are what they were. The established formal tools take the reset from a
+//! declaration and say nothing when there is none; this reading goes beyond that practice, on
+//! the ruling.
+//!
+//! **A run held in reset** is not a strict matter: a declared reset or a pin under which the
+//! design never leaves reset gives `unknown` where the verdict is computed
+//! ([`crate::adapter::btor2::held_in_reset`]), on every surface, and its note
+//! ([`WITHHELD_NOTE_KINDS`]) is the run's reason.
+//!
 //! The no-reset fact needs no rule of its own: a run with no reset declared whose design leaves
 //! registers without a start value reports a `free-start-values` note, a scope caveat on every
 //! verb that reports it, and it is carried as such. A verb whose report has no note list
@@ -59,6 +72,17 @@ pub struct RunVerdict {
     /// Why the outcome is neither `holds` nor `violated`. Present exactly then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The outcome for a caller that takes nothing on trust about the reset; what `--strict`
+    /// exits by. Always present. Equal to `outcome` except on an RTL run with no reset
+    /// declared, where it is `unknown` when `outcome` is a `holds` of a property that is not a
+    /// universal safety assertion ("at every reachable state, P"), or a `violated` that every
+    /// violated property can only be shown to reach from a register with no start value.
+    #[serde(serialize_with = "serialize_outcome")]
+    #[cfg_attr(feature = "api", schemars(schema_with = "outcome_schema"))]
+    pub strict_outcome: PropertyVerdict,
+    /// Why `strict_outcome` is not `outcome`, and what to declare. Present exactly then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict_reason: Option<String>,
     /// Synthesis only: whether a controller exists. `outcome` is `holds` iff this is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realizable: Option<bool>,
@@ -210,6 +234,9 @@ impl ToolIdentity {
 /// whether the verb reads RTL at all.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeclaredInputs {
+    /// The verb that ran, when it reads RTL: the strict reading needs its property class and
+    /// whether it takes a reset declaration.
+    pub verb: Option<&'static VerdictVerb>,
     /// `None`: the verb reads no RTL. `Some`: the `--reset` / API `resets` entries, as written
     /// (`SIGNAL=low|high`); empty means none declared.
     pub resets: Option<Vec<String>>,
@@ -226,9 +253,10 @@ impl DeclaredInputs {
         Self::default()
     }
 
-    /// An RTL verb with these declarations.
-    pub fn rtl(resets: &[String], pins: &[String]) -> Self {
+    /// The RTL verb `verb` with these declarations.
+    pub fn rtl(verb: &'static VerdictVerb, resets: &[String], pins: &[String]) -> Self {
         DeclaredInputs {
+            verb: Some(verb),
             resets: Some(resets.to_vec()),
             pins: pins.to_vec(),
             bound: None,
@@ -237,7 +265,7 @@ impl DeclaredInputs {
 
     /// The declarations of an API request body: its `resets` and `pins` members, when the verb
     /// is an RTL one.
-    pub fn from_request(verb: &VerdictVerb, body: &Value) -> Self {
+    pub fn from_request(verb: &'static VerdictVerb, body: &Value) -> Self {
         let strings = |key: &str| -> Vec<String> {
             body.get(key)
                 .and_then(Value::as_array)
@@ -249,6 +277,7 @@ impl DeclaredInputs {
                 .unwrap_or_default()
         };
         DeclaredInputs {
+            verb: verb.rtl.then_some(verb),
             resets: verb.rtl.then(|| strings("resets")),
             pins: strings("pins"),
             // No route takes a bounded-search request today.
@@ -264,9 +293,38 @@ pub struct VerdictVerb {
     pub cli: &'static str,
     /// The HTTP route, when the verb has one.
     pub route: Option<&'static str>,
-    /// Whether the verb reads RTL (SystemVerilog or BTOR2), so a reset can be declared.
+    /// Whether the verb reads RTL (SystemVerilog or BTOR2).
     pub rtl: bool,
+    /// Whether the verb takes a reset declaration (`--reset SIGNAL=low|high`, API `resets`).
+    pub declares_reset: bool,
+    /// What kind of property the verb decides, for the strict reading.
+    pub property: PropertyClass,
 }
+
+/// What a verb's properties are, for the strict reading of a run with no reset declared
+/// ([`strict_reading`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyClass {
+    /// Every property the verb decides is a universal safety assertion: `btor2 verify` (no
+    /// `bad` state is reachable).
+    UniversalSafety,
+    /// None is: `AG EF` recoverability, response liveness, justice, a game.
+    NotUniversalSafety,
+    /// Each row is read by its `formula` ([`is_universal_safety`]): `sv verify-auto`.
+    ByFormula,
+    /// The verb reads no RTL; the strict reading does not apply.
+    NotRtl,
+}
+
+/// The verb a caller names that is not in [`VERDICT_VERBS`]: read the cautious way (no property
+/// is taken for a universal safety assertion, no reset flag is promised).
+pub const UNLISTED_RTL_VERB: VerdictVerb = VerdictVerb {
+    cli: "this verb",
+    route: None,
+    rtl: true,
+    declares_reset: false,
+    property: PropertyClass::NotUniversalSafety,
+};
 
 /// Every verdict verb. The advisory verbs (`sv lint`, `sv cdc-lint`, `sv|btor2 check-fsm`,
 /// `sv mutate`, `sv plan`, `sv extract-sva`, the `cegar` drivers) are not here: what they report
@@ -276,56 +334,78 @@ pub const VERDICT_VERBS: &[VerdictVerb] = &[
         cli: "sv verify-auto",
         route: Some("/api/v1/sv/verify-auto"),
         rtl: true,
+        declares_reset: true,
+        property: PropertyClass::ByFormula,
     },
     VerdictVerb {
         cli: "sv verify-liveness",
         route: Some("/api/v1/sv/verify-liveness"),
         rtl: true,
+        declares_reset: false,
+        property: PropertyClass::NotUniversalSafety,
     },
     VerdictVerb {
         cli: "sv verify-recoverability",
         route: Some("/api/v1/sv/verify-recoverability"),
         rtl: true,
+        declares_reset: true,
+        property: PropertyClass::NotUniversalSafety,
     },
     VerdictVerb {
         cli: "btor2 verify",
         route: Some("/api/v1/btor2/verify"),
         rtl: true,
+        declares_reset: false,
+        property: PropertyClass::UniversalSafety,
     },
     VerdictVerb {
         cli: "btor2 verify-liveness",
         route: Some("/api/v1/btor2/verify-liveness"),
         rtl: true,
+        declares_reset: false,
+        property: PropertyClass::NotUniversalSafety,
     },
     VerdictVerb {
         cli: "btor2 verify-recoverability",
         route: Some("/api/v1/btor2/verify-recoverability"),
         rtl: true,
+        declares_reset: true,
+        property: PropertyClass::NotUniversalSafety,
     },
     VerdictVerb {
         cli: "btor2 verify-liveness --justice",
         route: None,
         rtl: true,
+        declares_reset: false,
+        property: PropertyClass::NotUniversalSafety,
     },
     VerdictVerb {
         cli: "btor2 game",
         route: Some("/api/v1/btor2/game"),
         rtl: true,
+        declares_reset: true,
+        property: PropertyClass::NotUniversalSafety,
     },
     VerdictVerb {
         cli: "verify",
         route: Some("/api/v1/verify"),
         rtl: false,
+        declares_reset: false,
+        property: PropertyClass::NotRtl,
     },
     VerdictVerb {
         cli: "context eval",
         route: Some("/api/v1/context/eval"),
         rtl: false,
+        declares_reset: false,
+        property: PropertyClass::NotRtl,
     },
     VerdictVerb {
         cli: "context synth",
         route: Some("/api/v1/context/synth"),
         rtl: false,
+        declares_reset: false,
+        property: PropertyClass::NotRtl,
     },
 ];
 
@@ -386,6 +466,9 @@ impl RunVerdict {
         let mut lists_properties = false;
         let mut counterexample = None;
         let mut first_undecided: Option<String> = None;
+        // For the strict reading: the rows that hold, with their formula, and the violated ones.
+        let mut holding: Vec<(String, Option<&str>)> = Vec::new();
+        let mut violated: Vec<String> = Vec::new();
         for (list, outcome_key, witness_keys) in PROPERTY_LISTS {
             let Some(entries) = report.get(*list).and_then(Value::as_array) else {
                 continue;
@@ -399,9 +482,16 @@ impl RunVerdict {
                     .unwrap_or(PropertyVerdict::Unknown);
                 counts.found += 1;
                 match outcome {
-                    PropertyVerdict::Holds => counts.holds += 1,
+                    PropertyVerdict::Holds => {
+                        counts.holds += 1;
+                        holding.push((
+                            entry_name(entry),
+                            entry.get("formula").and_then(Value::as_str),
+                        ));
+                    }
                     PropertyVerdict::Violated => {
                         counts.violated += 1;
+                        violated.push(entry_name(entry));
                         if counterexample.is_none() {
                             counterexample = witness_keys
                                 .iter()
@@ -484,11 +574,17 @@ impl RunVerdict {
             PropertyVerdict::Holds | PropertyVerdict::Violated => None,
             _ if nothing_found => Some(NO_PROPERTIES_FOUND.to_string()),
             _ if !lists_properties => Some(
-                TOP_LEVEL_REASONS
-                    .iter()
-                    .find_map(|k| report.get(*k).and_then(Value::as_str))
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                // A verdict withheld where it was computed says so in a note of its own, and
+                // that is the reason: an engine's abstention beside it is not why the run is
+                // `unknown`.
+                withheld_note(report)
+                    .or_else(|| {
+                        TOP_LEVEL_REASONS
+                            .iter()
+                            .find_map(|k| report.get(*k).and_then(Value::as_str))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
                     .unwrap_or_else(|| {
                         "the run did not decide the property; the report's notes say why"
                             .to_string()
@@ -520,9 +616,21 @@ impl RunVerdict {
         };
 
         let exhaustive = matches!(outcome, PropertyVerdict::Holds | PropertyVerdict::Violated);
+        let (strict_outcome, strict_reason) = strict_reading(
+            outcome,
+            declared,
+            &StrictRows {
+                lists_properties,
+                holding: &holding,
+                violated: &violated,
+                from_free_start: &free_start_violations(report),
+            },
+        );
         RunVerdict {
             outcome,
             reason,
+            strict_outcome,
+            strict_reason,
             realizable,
             counts,
             assumptions: assumptions_of(report, declared),
@@ -591,16 +699,21 @@ pub fn splice_into(text: &str, verdict: &RunVerdict, pretty: bool) -> Option<Str
     }
 }
 
-/// `name: detail` of an undecided entry, for the run's reason.
-fn undecided_line(entry: &Value, outcome: PropertyVerdict) -> String {
-    let name = ["name", "formula_name", "property", "source_id", "index"]
+/// The name a report gives a property entry.
+fn entry_name(entry: &Value) -> String {
+    ["name", "formula_name", "property", "source_id", "index"]
         .iter()
         .find_map(|k| match entry.get(*k) {
             Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
             Some(Value::Number(n)) => Some(n.to_string()),
             _ => None,
         })
-        .unwrap_or_else(|| "(unnamed)".to_string());
+        .unwrap_or_else(|| "(unnamed)".to_string())
+}
+
+/// `name: detail` of an undecided entry, for the run's reason.
+fn undecided_line(entry: &Value, outcome: PropertyVerdict) -> String {
+    let name = entry_name(entry);
     let why = ["detail", "reason"]
         .iter()
         .find_map(|k| entry.get(*k).and_then(Value::as_str))
@@ -676,6 +789,238 @@ fn declared_reset(entry: &str) -> DeclaredReset {
     }
 }
 
+/// The kinds of the notes that say a verdict was withheld where it was computed, and why. The
+/// summary of the first one is the reason of a single-property run that is `unknown`.
+pub const WITHHELD_NOTE_KINDS: &[&str] = &[crate::adapter::btor2::held_in_reset::HELD_IN_RESET];
+
+/// The note kind of a `violated` row that reads a register with no start value
+/// (`sv verify-auto`, [`crate::adapter::slang::verify_auto`]).
+pub const VIOLATED_FROM_FREE_START: &str = "violated-from-free-start";
+
+/// The typed notes of `report`, from every list of [`NOTE_LISTS`].
+fn typed_notes(report: &Value) -> impl Iterator<Item = &serde_json::Map<String, Value>> {
+    NOTE_LISTS
+        .iter()
+        .filter_map(|key| report.get(*key).and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_object)
+}
+
+fn withheld_note(report: &Value) -> Option<String> {
+    typed_notes(report)
+        .find(|o| {
+            o.get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| WITHHELD_NOTE_KINDS.contains(&k))
+        })
+        .and_then(|o| o.get("summary").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// The properties a [`VIOLATED_FROM_FREE_START`] note is about; `None` in the list for a note
+/// about the run's one property.
+fn free_start_violations(report: &Value) -> Vec<Option<String>> {
+    typed_notes(report)
+        .filter(|o| o.get("kind").and_then(Value::as_str) == Some(VIOLATED_FROM_FREE_START))
+        .map(|o| {
+            o.get("property")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// Whether `formula` (μ-calculus, as a report prints it) is a universal safety assertion: "at
+/// every reachable state, ψ" (`nu X. (ψ && [] X)`), where ψ has no `<>`, no least fixpoint, and
+/// negation over conditions only. A formula that does not parse is not one.
+// SOUNDNESS: a `holds` of such a formula with the reset a free input carries over to the design
+// after reset. With the reset free, the run that asserts it and then holds it inactive is a run
+// of the model, so every state the design reaches after reset is a reachable state of the
+// model, and the moves it has there with the reset held inactive are among the model's moves;
+// ψ, which only speaks of every move, holds at each. It does not carry over for a formula that
+// needs a move to exist (`<>`), for an eventuality (`mu`: the model may have met it before the
+// reset), or for a statement about the first state only (no outer `nu … && [] X`: the state
+// after reset is not the design's initial values). Cases and the test that pins them:
+// `x1410_only_at_every_reachable_state_is_a_universal_safety_assertion`.
+pub fn is_universal_safety(formula: &str) -> bool {
+    use crate::mu_calculus::{Formula, ModalKind, Node, NodeId};
+    fn universal(f: &Formula, id: NodeId, negated: bool) -> bool {
+        match f.node(id) {
+            Node::True | Node::False | Node::Predicate(_) => true,
+            Node::Variable(_) => !negated,
+            Node::Not(a) => universal(f, *a, true),
+            Node::And(a, b) | Node::Or(a, b) => {
+                universal(f, *a, negated) && universal(f, *b, negated)
+            }
+            Node::Modal {
+                kind: ModalKind::Box,
+                guard,
+                target,
+            } => {
+                !negated
+                    && *guard == crate::mu_calculus::Guard::default()
+                    && universal(f, *target, false)
+            }
+            Node::Modal {
+                kind: ModalKind::Diamond,
+                ..
+            }
+            | Node::Mu { .. } => false,
+            Node::Nu { body, .. } => !negated && universal(f, *body, false),
+        }
+    }
+    let Ok(f) = crate::mu_calculus::parser::parse(formula) else {
+        return false;
+    };
+    let Node::Nu { var, body } = f.node(f.root()) else {
+        return false;
+    };
+    let Node::And(a, b) = f.node(*body) else {
+        return false;
+    };
+    let steps = |id: NodeId| {
+        matches!(
+            f.node(id),
+            Node::Modal { kind: ModalKind::Box, guard, target }
+                if *guard == crate::mu_calculus::Guard::default()
+                    && matches!(f.node(*target), Node::Variable(v) if v == var)
+        )
+    };
+    (steps(*a) || steps(*b)) && universal(&f, f.root(), false)
+}
+
+/// What [`strict_reading`] needs of the report's rows.
+struct StrictRows<'a> {
+    lists_properties: bool,
+    /// The rows that hold: name and formula.
+    holding: &'a [(String, Option<&'a str>)],
+    /// The rows that are violated, by name.
+    violated: &'a [String],
+    /// [`free_start_violations`].
+    from_free_start: &'a [Option<String>],
+}
+
+/// mununu#1410 — the strict reading of a run's outcome, and the reason when it differs. The one
+/// place the ruling of 2026-12-30 (part 1) lives:
+///
+/// | the run | `outcome` | `strict_outcome` |
+/// |---|---|---|
+/// | not RTL, or a reset declared | any | the same |
+/// | RTL, no reset declared | `holds`, every property a universal safety assertion | `holds` |
+/// | RTL, no reset declared | `holds`, some property that holds is not one | `unknown` |
+/// | RTL, no reset declared | `violated`, every violated property noted [`VIOLATED_FROM_FREE_START`] | `unknown` |
+/// | RTL, no reset declared | `violated` otherwise | `violated` |
+/// | RTL, no reset declared | `unknown`, `skipped` | the same |
+///
+/// A reset tied with a pin is not a declaration: `resets` is what counts. A pin that holds the
+/// design in reset is caught where the verdict is computed, on every surface.
+// SOUNDNESS: the reading only ever turns `holds` or `violated` into `unknown`, so it cannot
+// report a property the design violates as holding. The one row it keeps as `holds` with no
+// reset declared is the universal safety assertion, by the argument at [`is_universal_safety`].
+// Cases: verb x declaration x property class x outcome, in
+// `x1410_the_strict_reading_for_every_verb_declaration_class_and_outcome`.
+fn strict_reading(
+    outcome: PropertyVerdict,
+    declared: &DeclaredInputs,
+    rows: &StrictRows<'_>,
+) -> (PropertyVerdict, Option<String>) {
+    let same = (outcome, None);
+    let (Some(verb), Some(resets)) = (declared.verb, declared.resets.as_ref()) else {
+        return same;
+    };
+    if !resets.is_empty() || verb.property == PropertyClass::NotRtl {
+        return same;
+    }
+    let remedy = if verb.declares_reset {
+        "Declare the design's reset with `--reset SIGNAL=low|high` (API `resets`), the level \
+         at which it is active, and run again."
+            .to_string()
+    } else {
+        format!(
+            "`{}` takes no reset declaration: a mununu limitation, nothing to change in the \
+             design.",
+            verb.cli
+        )
+    };
+    let listed = |names: &[&str]| {
+        let shown = names.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+        match names.len().saturating_sub(5) {
+            0 => shown,
+            more => format!("{shown} and {more} more"),
+        }
+    };
+    match outcome {
+        PropertyVerdict::Holds => {
+            let what = match verb.property {
+                PropertyClass::UniversalSafety | PropertyClass::NotRtl => return same,
+                PropertyClass::NotUniversalSafety => "the property".to_string(),
+                PropertyClass::ByFormula => {
+                    let not_universal: Vec<&str> = rows
+                        .holding
+                        .iter()
+                        .filter(|(_, formula)| !formula.is_some_and(is_universal_safety))
+                        .map(|(name, _)| name.as_str())
+                        .collect();
+                    if not_universal.is_empty() && rows.lists_properties {
+                        return same;
+                    }
+                    if not_universal.is_empty() {
+                        "the property".to_string()
+                    } else {
+                        format!(
+                            "{} of the {} that hold ({})",
+                            not_universal.len(),
+                            rows.holding.len(),
+                            listed(&not_universal)
+                        )
+                    }
+                }
+            };
+            (
+                PropertyVerdict::Unknown,
+                Some(format!(
+                    "no reset declared, and {what} is not a universal safety assertion (\"at \
+                     every reachable state, P\"): the `holds` is for the runs from the \
+                     design's initial values with the reset a free input, which the \
+                     environment may assert at any cycle, and it does not carry over to the \
+                     design after reset. {remedy}"
+                )),
+            )
+        }
+        PropertyVerdict::Violated => {
+            let all_from_free_start = if rows.lists_properties {
+                !rows.violated.is_empty()
+                    && rows.violated.iter().all(|name| {
+                        rows.from_free_start
+                            .iter()
+                            .any(|p| p.as_deref() == Some(name.as_str()))
+                    })
+            } else {
+                !rows.from_free_start.is_empty()
+            };
+            if !all_from_free_start {
+                return same;
+            }
+            let names: Vec<&str> = rows.violated.iter().map(String::as_str).collect();
+            let which = if names.is_empty() {
+                "the violation reads".to_string()
+            } else {
+                format!("every violated property ({}) reads", listed(&names))
+            };
+            (
+                PropertyVerdict::Unknown,
+                Some(format!(
+                    "no reset declared, and {which} a register that starts at any value: the \
+                     counterexample may start from a state the reset never leaves the design \
+                     in. {remedy}"
+                )),
+            )
+        }
+        PropertyVerdict::Unknown | PropertyVerdict::Skipped => same,
+    }
+}
+
 /// The top-level members a report lists its notes under: `notes` (typed on `sv verify-auto`,
 /// plain strings on the liveness, game and `context eval` reports), `lift_notes` (typed: what
 /// the lift and the request decided, on the `sv` and `btor2` liveness and recoverability
@@ -684,7 +1029,10 @@ fn declared_reset(entry: &str) -> DeclaredReset {
 pub const NOTE_LISTS: &[&str] = &["notes", "lift_notes", "safety_cube_notes"];
 
 /// The levels of a typed note that reach `verdict.notes`.
-pub const CARRIED_LEVELS: &[&str] = &["soundness-caveat", "scope-caveat"];
+pub const CARRIED_LEVELS: &[&str] = &["soundness-caveat", SCOPE_CAVEAT];
+
+/// The level of a note that narrows what a verdict is about, as every report spells it.
+pub const SCOPE_CAVEAT: &str = "scope-caveat";
 
 /// The report's caveats, one line each, the same for every verb: from each of [`NOTE_LISTS`],
 /// a typed note whose `level` is one of [`CARRIED_LEVELS`] as `kind: summary` (after its
@@ -865,7 +1213,7 @@ mod tests {
         // mununu#1410: what varies is the declaration: none on an RTL verb, one or more with a
         // polarity, and a verb that reads no RTL.
         let report = json!({"outcome": "holds"});
-        let none = RunVerdict::derive(&report, &DeclaredInputs::rtl(&[], &[]));
+        let none = RunVerdict::derive(&report, &DeclaredInputs::rtl(&VERDICT_VERBS[0], &[], &[]));
         assert_eq!(
             serde_json::to_value(&none.assumptions.resets).unwrap_or_default(),
             json!("none-declared")
@@ -877,6 +1225,7 @@ mod tests {
         let some = RunVerdict::derive(
             &report,
             &DeclaredInputs::rtl(
+                &VERDICT_VERBS[0],
                 &["rst_n=low".to_string(), "clr = HIGH".to_string()],
                 &["mode=1".to_string()],
             ),
@@ -1120,7 +1469,7 @@ mod tests {
             let verb = verb_for_cli(row.cli).expect("a verdict verb");
             // No reset declared on an RTL verb; a verb that reads no RTL declares none.
             let declared = if verb.rtl {
-                DeclaredInputs::rtl(&[], &[])
+                DeclaredInputs::rtl(verb, &[], &[])
             } else {
                 DeclaredInputs::not_rtl()
             };
@@ -1183,7 +1532,10 @@ mod tests {
     fn attach_adds_one_member_and_moves_nothing() {
         let before = json!({"outcome": "holds", "property": "p", "pins": ["a=1"]});
         let mut after = before.clone();
-        let v = RunVerdict::attach(&mut after, &DeclaredInputs::rtl(&[], &[]));
+        let v = RunVerdict::attach(
+            &mut after,
+            &DeclaredInputs::rtl(&VERDICT_VERBS[0], &[], &[]),
+        );
         assert!(v.is_some());
         let mut stripped = after.clone();
         if let Some(o) = stripped.as_object_mut() {
@@ -1245,5 +1597,306 @@ mod tests {
             }
             assert_eq!(verb_for_cli(verb.cli), Some(verb));
         }
+    }
+
+    #[test]
+    fn x1410_only_at_every_reachable_state_is_a_universal_safety_assertion() {
+        let rows: &[(&str, bool)] = &[
+            // "At every reachable state, P": the shapes `sv verify-auto` prints for an
+            // assertion with no eventuality.
+            ("nu X. ((q == 0) && [] X)", true),
+            ("nu X. ([] X && (cnt <= 1))", true),
+            ("nu X. ((!(inc)) && [] X)", true),
+            ("nu Z. ((!((a == 1) && (!(b == 1)))) && [] Z)", true),
+            ("nu X. (((!(req == 1)) || [] (ack == 1)) && [] X)", true),
+            ("nu X. ((nu Y. ((q == 0) && [] Y)) && [] X)", true),
+            // A move has to exist.
+            ("nu X.(<> true && [] X)", false),
+            ("nu Y. ((mu X. ((st == 0) || <> X)) && [] Y)", false),
+            // An eventuality.
+            (
+                "nu Z. ((!(req == 1) || mu Y. ((ack == 1) || [] Y)) && [] Z)",
+                false,
+            ),
+            ("mu Y. ((r == 1) || [] Y)", false),
+            ("mu X. ((r == 1) || <> X)", false),
+            // About the first state, or the first step, only.
+            ("q == 0", false),
+            ("[] (q == 0)", false),
+            ("nu X. (q == 0)", false),
+            // A negated step is a move that has to exist.
+            ("nu X. ((!([] (q == 0))) && [] X)", false),
+            // A step that ranges over some moves only.
+            ("nu X. ((q == 0) && [(ctrl = controllable)] X)", false),
+            // Not a formula.
+            ("nu X. ((q == 0) && [] X", false),
+            ("", false),
+        ];
+        for (formula, want) in rows {
+            assert_eq!(is_universal_safety(formula), *want, "`{formula}`");
+        }
+    }
+
+    #[test]
+    fn x1410_the_strict_reading_for_every_verb_declaration_class_and_outcome() {
+        const SAFE: &str = "nu X. ((q == 0) && [] X)";
+        const RECOVERS: &str = "nu Y. ((mu X. ((st == 0) || <> X)) && [] Y)";
+        let free_start = |property: Option<&str>| {
+            let mut note = json!({
+                "kind": VIOLATED_FROM_FREE_START,
+                "level": "scope-caveat",
+                "summary": "VIOLATED, and 1 register(s) it reads start at any value",
+            });
+            if let Some(p) = property {
+                note["property"] = json!(p);
+            }
+            note
+        };
+        // What the declaration is: nothing, a reset, or a pin on the reset (not a declaration).
+        let declarations: [(&str, &[&str], &[&str]); 3] = [
+            ("none", &[], &[]),
+            ("a reset", &["rst_n=low"], &[]),
+            ("a pin only", &[], &["rst_n=1"]),
+        ];
+        let mut seen = 0;
+        for verb in VERDICT_VERBS {
+            for (label, resets, pins) in declarations {
+                let resets: Vec<String> = resets.iter().map(|s| s.to_string()).collect();
+                let pins: Vec<String> = pins.iter().map(|s| s.to_string()).collect();
+                let declared = if verb.rtl {
+                    DeclaredInputs::rtl(verb, &resets, &pins)
+                } else {
+                    DeclaredInputs::not_rtl()
+                };
+                let undeclared = verb.rtl && resets.is_empty();
+                // (the report, the outcome, the strict outcome when no reset is declared)
+                let single =
+                    |outcome: &str, notes: Value| json!({"outcome": outcome, "notes": notes});
+                let listed =
+                    |rows: Value, notes: Value| json!({"properties": rows, "notes": notes});
+                let reports: Vec<(&str, Value, &str, &str)> = match verb.property {
+                    PropertyClass::UniversalSafety => vec![
+                        ("holds", single("holds", json!([])), "holds", "holds"),
+                        (
+                            "violated",
+                            single("violated", json!([])),
+                            "violated",
+                            "violated",
+                        ),
+                        (
+                            "unknown",
+                            single("unknown", json!([])),
+                            "unknown",
+                            "unknown",
+                        ),
+                    ],
+                    PropertyClass::NotUniversalSafety => vec![
+                        ("holds", single("holds", json!([])), "holds", "unknown"),
+                        (
+                            "violated",
+                            single("violated", json!([])),
+                            "violated",
+                            "violated",
+                        ),
+                        (
+                            "violated from a free start",
+                            single("violated", json!([free_start(None)])),
+                            "violated",
+                            "unknown",
+                        ),
+                        (
+                            "unknown",
+                            single("unknown", json!([])),
+                            "unknown",
+                            "unknown",
+                        ),
+                        (
+                            "skipped",
+                            single("skipped", json!([])),
+                            "skipped",
+                            "skipped",
+                        ),
+                    ],
+                    PropertyClass::ByFormula => vec![
+                        (
+                            "every row a universal safety assertion that holds",
+                            listed(
+                                json!([{"name": "a", "formula": SAFE, "outcome": "holds"},
+                                       {"name": "b", "formula": SAFE, "outcome": "holds"}]),
+                                json!([]),
+                            ),
+                            "holds",
+                            "holds",
+                        ),
+                        (
+                            "a recoverability row that holds beside one",
+                            listed(
+                                json!([{"name": "a", "formula": SAFE, "outcome": "holds"},
+                                       {"name": "r", "formula": RECOVERS, "outcome": "holds"}]),
+                                json!([]),
+                            ),
+                            "holds",
+                            "unknown",
+                        ),
+                        (
+                            "a row that holds and prints no formula",
+                            listed(json!([{"name": "a", "outcome": "holds"}]), json!([])),
+                            "holds",
+                            "unknown",
+                        ),
+                        (
+                            "a violation that reads no free register",
+                            listed(
+                                json!([{"name": "a", "formula": SAFE, "outcome": "violated"}]),
+                                json!([]),
+                            ),
+                            "violated",
+                            "violated",
+                        ),
+                        (
+                            "every violation from a free start",
+                            listed(
+                                json!([{"name": "a", "formula": SAFE, "outcome": "violated"},
+                                       {"name": "r", "formula": RECOVERS, "outcome": "holds"}]),
+                                json!([free_start(Some("a"))]),
+                            ),
+                            "violated",
+                            "unknown",
+                        ),
+                        (
+                            "one violation from a free start, one not",
+                            listed(
+                                json!([{"name": "a", "formula": SAFE, "outcome": "violated"},
+                                       {"name": "a2", "formula": SAFE, "outcome": "violated"}]),
+                                json!([free_start(Some("a"))]),
+                            ),
+                            "violated",
+                            "violated",
+                        ),
+                        (
+                            "a row not decided",
+                            listed(
+                                json!([{"name": "a", "formula": SAFE, "outcome": "unknown"},
+                                       {"name": "r", "formula": RECOVERS, "outcome": "holds"}]),
+                                json!([]),
+                            ),
+                            "unknown",
+                            "unknown",
+                        ),
+                    ],
+                    PropertyClass::NotRtl => vec![
+                        ("holds", single("holds", json!([])), "holds", "holds"),
+                        (
+                            "violated",
+                            single("violated", json!([free_start(None)])),
+                            "violated",
+                            "violated",
+                        ),
+                    ],
+                };
+                for (case, report, outcome, strict_undeclared) in reports {
+                    let v = RunVerdict::derive(&report, &declared);
+                    let at = format!("`{}`, declared: {label}, {case}", verb.cli);
+                    // The outcome is never what the strict reading changes.
+                    assert_eq!(v.outcome.as_str(), outcome, "{at}");
+                    let want = if undeclared {
+                        strict_undeclared
+                    } else {
+                        outcome
+                    };
+                    assert_eq!(v.strict_outcome.as_str(), want, "{at}");
+                    assert_eq!(v.strict_reason.is_some(), want != outcome, "{at}");
+                    if let Some(reason) = &v.strict_reason {
+                        assert!(reason.starts_with("no reset declared"), "{at}: {reason}");
+                        // The remedy is one the verb has, or the text says there is none.
+                        assert_eq!(
+                            reason.contains("--reset SIGNAL=low|high")
+                                && reason.contains("`resets`"),
+                            verb.declares_reset,
+                            "{at}: {reason}"
+                        );
+                        assert_eq!(
+                            reason.contains("a mununu limitation"),
+                            !verb.declares_reset,
+                            "{at}: {reason}"
+                        );
+                    }
+                    // The object says both, always.
+                    let doc = serde_json::to_value(&v).unwrap_or_default();
+                    assert_eq!(doc["strict_outcome"], json!(want), "{at}");
+                    assert_eq!(doc.get("strict_reason").is_some(), want != outcome, "{at}");
+                    seen += 1;
+                }
+            }
+        }
+        // 11 verbs x 3 declarations, each with the rows of its class.
+        assert_eq!(
+            seen,
+            3 * (7 + 3 + 6 * 5 + 3 * 2),
+            "the table covers every verb"
+        );
+        // The property class of every verb, pinned: a verb moved to another class moves rows.
+        let classes: Vec<(&str, PropertyClass, bool)> = VERDICT_VERBS
+            .iter()
+            .map(|v| (v.cli, v.property, v.declares_reset))
+            .collect();
+        use PropertyClass::*;
+        assert_eq!(
+            classes,
+            vec![
+                ("sv verify-auto", ByFormula, true),
+                ("sv verify-liveness", NotUniversalSafety, false),
+                ("sv verify-recoverability", NotUniversalSafety, true),
+                ("btor2 verify", UniversalSafety, false),
+                ("btor2 verify-liveness", NotUniversalSafety, false),
+                ("btor2 verify-recoverability", NotUniversalSafety, true),
+                ("btor2 verify-liveness --justice", NotUniversalSafety, false),
+                ("btor2 game", NotUniversalSafety, true),
+                ("verify", NotRtl, false),
+                ("context eval", NotRtl, false),
+                ("context synth", NotRtl, false),
+            ]
+        );
+        for verb in VERDICT_VERBS {
+            assert_eq!(verb.rtl, verb.property != NotRtl, "`{}`", verb.cli);
+        }
+    }
+
+    #[test]
+    fn x1410_a_verdict_withheld_where_it_was_computed_gives_the_run_its_reason() {
+        // The recoverability report of a run held in reset: the verb reports `unknown`, and an
+        // engine's abstention beside it is not the reason.
+        let kind = WITHHELD_NOTE_KINDS[0];
+        let report = json!({
+            "outcome": "unknown",
+            "exact_abstention": "over the bit cap",
+            "lift_notes": [{
+                "kind": kind,
+                "level": "soundness-caveat",
+                "summary": "the run holds the design in reset: `rst_n` is tied to 0",
+            }],
+        });
+        let v = RunVerdict::derive(
+            &report,
+            &DeclaredInputs::rtl(&VERDICT_VERBS[2], &["rst_n=high".to_string()], &[]),
+        );
+        assert_eq!(v.outcome, PropertyVerdict::Unknown);
+        assert_eq!(
+            v.reason.as_deref(),
+            Some("the run holds the design in reset: `rst_n` is tied to 0")
+        );
+        // A reset was declared, so the strict reading has nothing to add.
+        assert_eq!(v.strict_outcome, PropertyVerdict::Unknown);
+        assert_eq!(v.strict_reason, None);
+        assert!(v.notes.iter().any(|l| l.starts_with(kind)), "{:?}", v.notes);
+        // A violation under the same note is reported as it is: the note withdraws nothing.
+        let mut violated = report.clone();
+        violated["outcome"] = json!("violated");
+        let v = RunVerdict::derive(
+            &violated,
+            &DeclaredInputs::rtl(&VERDICT_VERBS[2], &["rst_n=high".to_string()], &[]),
+        );
+        assert_eq!(v.outcome, PropertyVerdict::Violated);
+        assert_eq!(v.reason, None);
     }
 }

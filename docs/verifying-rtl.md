@@ -633,13 +633,13 @@ mununu --quiet sv verify-auto design.sv --source design_sva.sv --top design --re
 
 ```bash
 # every property and its verdict
-mununu --quiet sv verify-auto design.sv --json | jq -r '.properties[] | "\(.name) \(.outcome)"'
+mununu --quiet sv verify-auto design.sv --reset rst_ni=low --json | jq -r '.properties[] | "\(.name) \(.outcome)"'
 
 # did anything fail to translate, and why?
-mununu --quiet sv verify-auto design.sv --json | jq -r '.unsupported[] | "\(.name): \(.reason)"'
+mununu --quiet sv verify-auto design.sv --reset rst_ni=low --json | jq -r '.unsupported[] | "\(.name): \(.reason)"'
 
 # act on a scope caveat without string-matching prose
-mununu --quiet sv verify-auto design.sv --json | jq '[.notes[] | select(.level=="scope-caveat")]'
+mununu --quiet sv verify-auto design.sv --reset rst_ni=low --json | jq '[.notes[] | select(.level=="scope-caveat")]'
 ```
 
 `unsupported[]` carries mununu's own **reason** for every assertion it could not translate (`"unsupported binary op: Divide"`, `"dynamic bit-select …"`). An assertion that does not appear in `properties[]` is not being checked, and this is where it says why.
@@ -663,7 +663,7 @@ The key is absent when no portfolio ran on the row.
 
 ```bash
 # which member decided each rescued row, and who refused it
-mununu --quiet sv verify-auto design.sv --json \
+mununu --quiet sv verify-auto design.sv --reset rst_ni=low --json \
   | jq -r '.properties[] | select(.portfolio) | "\(.name) \(.outcome) by=\(.portfolio.decided_by) refused=\([.portfolio.refused[].member])"'
 ```
 
@@ -1044,10 +1044,10 @@ A verification gate never wants "did it pass". It wants **"did exactly this happ
 mununu sv verify-auto dut.sv --source dut_sva.sv --top dut --reset rst_ni=low --expect-all-hold --expect-count 8
 
 # a contrast twin: these must be VIOLATED, and every other property must still HOLD
-mununu sv verify-auto faulty.sv --source dut_sva.sv --top dut --expect-violated dut_sva_sva_1
+mununu sv verify-auto faulty.sv --reset rst_ni=low --source dut_sva.sv --top dut --expect-violated dut_sva_sva_1
 
 # exact per-property claims; unnamed properties are ignored, but an unnamed VIOLATED still fails
-mununu sv verify-auto dut.sv --source dut_sva.sv --top dut \
+mununu sv verify-auto dut.sv --reset rst_ni=low --source dut_sva.sv --top dut \
     --expect 'dut_sva_sva_0=holds,dut_sva_sva_1=unknown'
 ```
 
@@ -1097,7 +1097,7 @@ so far. Under `check` each assumption is instead checked like an assertion and c
 (the behaviour before 2026-10-15); `ignore` drops them.
 
 ```bash
-mununu sv verify-auto prim_arbiter_ppc.sv --top prim_arbiter_ppc ... --json \
+mununu sv verify-auto prim_arbiter_ppc.sv --reset rst_ni=low --top prim_arbiter_ppc ... --json \
   | jq '.assumptions'
 # {"mode":"precondition","applied":["ReqStaysHighUntilGranted0_M"],"unapplied":[],
 #  "unguarded":[],"consistency":"consistent"}
@@ -1145,7 +1145,7 @@ but leaves slang nothing to extract. `--lift-override NAME=PATH` replaces the so
 for the **lift only**; extraction still reads the original:
 
 ```bash
-mununu sv verify-auto prim_esc_sender.sv --top prim_esc_sender \
+mununu sv verify-auto prim_esc_sender.sv --reset rst_ni=low --top prim_esc_sender \
   --source prim_assert.sv --source prim_assert_standard_macros.svh \
   --lift-override prim_assert.sv=shim/prim_assert.sv \
   --lift-override prim_assert_standard_macros.svh=/dev/null
@@ -1792,9 +1792,9 @@ of 2026-10-22). The posture puts the adversary the check was written for into th
 # the countermeasures' own sites: for every error → alert chain, the cells its flag compares
 mununu sv verify-auto edn.sv --top edn … --fault-model sec-cm --reset rst_ni=low --pin alert_rx_i=85
 # the "before" instrument: select the sites, inject nothing, run the antecedent-vacuity check
-mununu sv verify-auto edn.sv --top edn … --fault-model sec-cm:0
+mununu sv verify-auto edn.sv --reset rst_ni=low --top edn … --fault-model sec-cm:0
 # named sites, one global budget of two injections after a 10-cycle warm-up
-mununu sv verify-auto top.sv --top top --fault state_q --fault cnt_q:2 --fault-warmup 10
+mununu sv verify-auto top.sv --reset rst_ni=low --top top --fault state_q --fault cnt_q:2 --fault-warmup 10
 # the rewrite as a file, for another engine
 mununu btor2 inject-fault design.btor2 --fault state_q:1 -o faulted.btor2
 mununu btor2 verify design.btor2 --fault state_q:1          # `violated` = an attack reaches `bad`
@@ -2002,7 +2002,7 @@ Every `bottom_reason` now carries **`determinism`** — `reproducible` · `host-
 
 ```bash
 # the ⊥s you can honestly pin, and what to raise
-mununu --quiet sv verify-auto design.sv --json \
+mununu --quiet sv verify-auto design.sv --reset rst_ni=low --json \
   | jq '[.properties[] | select(.bottom_reason.determinism == "reproducible")
          | {property: .name, budget: .bottom_reason.budget, raise: .bottom_reason.budget_knob}]'
 ```
@@ -2153,7 +2153,7 @@ The report says so in two kinds of note:
 
 ```bash
 # the rows whose verdict may need an `x` of the design at a particular value
-mununu --quiet sv verify-auto design.sv --json \
+mununu --quiet sv verify-auto design.sv --reset rst_ni=low --json \
   | jq '[.notes[] | select(.kind == "verdict-over-x") | .property]'
 ```
 
@@ -2415,7 +2415,7 @@ portfolio report** now, where verdicts from different engines meet; until this c
 engine's report was checked against itself and the merge was not.
 
 ```bash
-mununu --quiet sv verify-auto design.sv --json \
+mununu --quiet sv verify-auto design.sv --reset rst_ni=low --json \
   | jq '[.properties[] | select(.vacuity != null)
          | {property: .name, outcome, kind: .vacuity.kind, witness: .vacuity.witness}]'
 ```
@@ -2516,6 +2516,114 @@ pin). A `violated` is never withheld, and a `cover` under such a disable is unre
   show (a signal the design itself never lowers). An implication under it is still caught by the
   antecedent check; an assertion with no antecedent keeps its `holds`.
 
+### The reset is declared, never inferred; what a result without it means
+
+> Source of truth: [`strict_reading`](../crates/mununu-core/src/run_verdict.rs) + [`is_universal_safety`](../crates/mununu-core/src/run_verdict.rs) + [`gate_code`](../crates/mununu-cli/src/main.rs) — surface: (CLI+API)
+
+**The rule** (the maintainer's ruling of 2026-12-30 on mununu#1410). The design's reset is
+declared with `--reset SIGNAL=low|high` (API `resets`). Nothing is inferred: not from a signal's
+name, not from the design's structure, not from a `disable iff`. The level is the one at which
+the reset is ACTIVE, read from the reset branch of the RTL (`if (!rst_n)` is `low`, `if (rst)` is
+`high`), not from the signal's name.
+
+With no `--reset`, the reset is a free input like any other and the run starts from the design's
+initial values (any value for a register the design does not initialise). What such a result says
+about the design after reset depends on the property:
+
+| the property | a `holds` with no reset declared | under `--strict` |
+|---|---|---|
+| a universal safety assertion, "at every reachable state, P" (an `assert property` with no eventuality; every property of `btor2 verify`) | carries over: asserting the reset and releasing it is one of the runs checked, so every state reached after reset was checked | `holds` |
+| recoverability `AG EF`, response liveness, justice, a `cover`, a game | does not: the answer can rest on the environment asserting the free reset (every state "recovers" by pulsing it), or on something that happened before it | `unknown`, and `verdict.strict_reason` names `--reset` |
+
+A `violated` with no reset declared stays `violated`, except when every violated property reads a
+register that starts at any value (`violated-from-free-start`): the counterexample may start
+from a state the reset never leaves the design in, and the strict outcome is `unknown`.
+
+By default `outcome` and the exit code are what they were. `verdict.strict_outcome` is always in
+the report, `verdict.strict_reason` when it differs, and `--strict` (`MUNUNU_STRICT=1`) exits by
+it and prints the reason on stderr.
+
+```bash
+# the reset free: `holds` by the reset escape; `verdict.strict_outcome` is `unknown`, exit 0
+mununu sv verify-recoverability lnk_bug.sv --target "state == 0"
+# the same, as a gate: exit 3, and stderr says to declare the reset
+mununu --strict sv verify-recoverability lnk_bug.sv --target "state == 0"
+# the reset declared: the trap state is found, `violated`, exit 2
+mununu sv verify-recoverability lnk_bug.sv --target "state == 0" --reset rst_n=low
+```
+
+The exit codes above are the ones the gate's table test pins
+(`strict_exits_by_the_strict_outcome_and_the_default_exit_is_unchanged`); the three runs on this
+design are the image test `e2e_x1410_the_stuck_check_pair_under_every_reset_declaration`, not
+yet taken from a run in the image.
+
+`sv verify-liveness`, `btor2 verify-liveness` and `btor2 verify-liveness --justice` take no reset
+declaration: a mununu limitation. Their `holds` is never a strict `holds`, and the reason says
+so. `btor2 verify` takes none either and needs none for the strict reading: its properties are
+universal safety assertions.
+
+**What the established tools do, and where this goes beyond them.** What was consulted:
+SymbiYosys has no reset command, infers nothing, treats the reset as a free input and stays
+silent about it (YosysHQ AP011, "Design initialisation"; AppNote 120 on vacuity by `cover`).
+JasperGold declares the reset with `reset -expression`, has `reset -none` as the explicit free
+form, and prints an informational count of the flops the reset assigned (the Cadence FMCAD'22
+tutorial slides; the OpenTitan JasperGold script). VC Formal declares it with
+`create_reset -sense low|high` and reports a vacuous proof under its own `vacuous` status (the
+OpenTitan VC Formal script; a public VC Formal log). No public source shows any of them warning
+or refusing on a reset that has no effect, and nothing citable says which results can be
+returned with the reset free. Declaring the reset and inferring nothing is the settled practice,
+and mununu follows it. The strict reading above, and the `unknown` of a run held in reset below,
+go beyond documented practice, on the maintainer's ruling.
+
+### A run held in reset
+
+> Source of truth: [`held_in_reset`](../crates/mununu-core/src/adapter/btor2/held_in_reset.rs) + [`verify_recoverability_explained`](../crates/mununu-core/src/adapter/recoverability.rs) + [`flag_held_in_reset`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) — surface: (CLI+API)
+
+A declared reset is held at the level opposite to the one declared. Declare the wrong level
+(`--reset rst_n=high` on a reset that is active low) and the run holds the design IN reset for
+every cycle; so does a pin of the reset at its active level (`--pin rst_n=0`). Every register the
+reset writes then sits at its reset value, and a `holds` says nothing about the design out of
+reset. On every surface, with or without `--strict`, that `holds` is reported **`unknown`**:
+
+```bash
+# active-low reset declared active high: held at 0, the design never leaves reset
+mununu sv verify-recoverability lnk_ok.sv --target "state == 0" --reset rst_n=high
+```
+
+- `sv verify-recoverability`, `btor2 verify-recoverability` (CLI and API): `outcome: "unknown"`,
+  and a `held-in-reset` note in `lift_notes` (a soundness caveat) whose summary is
+  `verdict.reason`: the tied signal, the registers it freezes, and what to declare
+  (`--reset SIGNAL=low|high` at the level of the RTL's reset branch; drop the `--pin`).
+- `sv verify-auto`: the row is `unknown` with `bottom_reason.kind: "held-in-reset"`
+  (`vacuity.kind: "held-in-reset"`), and the report carries the note once. This is the wrong
+  level on assertions with **no** `disable iff`; with `disable iff (!rst_n)` the row is already
+  `never-checked-disable-iff` (above).
+- A `violated` is never withheld. On a run held in reset with no reset declared for the start
+  state, registers start at any value, so an assertion can be violated at the first cycle; that
+  is reported as it is, with its `violated-from-free-start` note.
+
+**What is shown, and on what.** The fact is decided on the model the verdict is computed on,
+after the declared resets are held and the pins tied. For a tied 1-bit input `r` at value `v`:
+some register's next value reads `r`; with `r = v` the next value of every such register is one
+constant, whatever the state and the other inputs; with `r` at the other level at least one of
+them is not constant; and the property reads one of them.
+
+- engine: none. A syntactic constant propagation over the BTOR2 operand DAG of the tied model,
+  run twice per tie that has readers; role: a guard on a `holds`, never a decider. Linear in the
+  model.
+- **Not withheld, by construction:** a right declaration on a design whose reset writes no
+  register (nothing reads the tie); a design whose only reset register is a flag that is constant
+  at both levels; a tie that freezes a block the property does not read. These are rows of
+  `x1410_held_in_reset_cases`.
+- **Open, reported as before (`holds`):** a register that loads a non-constant value while in
+  reset (`if (!rst_n) q <= d_i;`), so the next value is not a constant; a design held in reset
+  through logic the propagation cannot fold; the wrong level on `sv verify-liveness` and the
+  `btor2` liveness verbs, which take no reset declaration and no pin; `btor2 game`.
+- **Withheld with no way to keep it:** a deliberate pin of a sub-block's reset at its active
+  level, when the property reads a register of that block. There is no flag that keeps the
+  `holds`: a mununu limitation. Rare shape that is withheld wrongly: a register that takes a
+  constant out of reset and loads an input in reset, under the right declaration.
+
 ### Process-wide memory ceiling: `MUNUNU_MAX_PROCESS_MEMORY_BYTES` (mununu#490, default revised in #504)
 
 > Source of truth: [`adapter::memory_budget::check_process_memory_budget`](../crates/mununu-core/src/adapter/memory_budget.rs) — surface: (CLI+API+UI, env var — process-global)
@@ -2535,10 +2643,10 @@ The four exact-engine budgets above (`BIT_CAP` / `NODE` / `ITERATION` / `WALL-CL
 
 ```bash
 # Explicit — cap at 24 GiB:
-MUNUNU_MAX_PROCESS_MEMORY_BYTES=25769803776 mununu sv verify-auto design.sv
+MUNUNU_MAX_PROCESS_MEMORY_BYTES=25769803776 mununu sv verify-auto design.sv --reset rst_ni=low
 
 # Opt OUT of the auto ceiling entirely:
-MUNUNU_MAX_PROCESS_MEMORY_BYTES=0 mununu sv verify-auto design.sv
+MUNUNU_MAX_PROCESS_MEMORY_BYTES=0 mununu sv verify-auto design.sv --reset rst_ni=low
 ```
 
 **Why the default moved.** The ceiling converts an allocator `abort()` — which kills every property in the invocation — into per-property abstentions. Defaulting it off meant the protection was absent exactly where it is needed most: a containerised CI lane, whose operator has no reason to know the variable exists until a run has already crashed.
@@ -2562,7 +2670,7 @@ in-house meant hand-rebuilding the augmented model from a guessed base list, whi
 settle whether the reconstruction matched the real lift. That cost two definite answers.
 
 ```bash
-MUNUNU_SHADOW_BTOR2_DUMP=/tmp/repro.btor2 mununu sv verify-auto design.sv
+MUNUNU_SHADOW_BTOR2_DUMP=/tmp/repro.btor2 mununu sv verify-auto design.sv --reset rst_ni=low
 ```
 
 One file, written once per run, carrying both halves of a reproducer: the BTOR2 **and** every
@@ -2591,7 +2699,7 @@ The memory ceiling above degrades gracefully when mununu can observe its own tro
 Point `MUNUNU_VERIFY_AUTO_PARTIAL_JSON` at a path and `sv verify-auto` appends one JSON object per property, flushing after every write. The record is written at the **top of the NEXT property's iteration** — flushing before the dangerous work is what makes the breadcrumb survive a death mid-property — **so the property that killed the process is the first one ABSENT from the file, not the last one present** (mununu#549):
 
 ```bash
-MUNUNU_VERIFY_AUTO_PARTIAL_JSON=/tmp/verdicts.ndjson mununu sv verify-auto design.sv
+MUNUNU_VERIFY_AUTO_PARTIAL_JSON=/tmp/verdicts.ndjson mununu sv verify-auto design.sv --reset rst_ni=low
 ```
 
 ```json
@@ -2625,8 +2733,8 @@ carries the same `estimate` under each row's `routing`, beside the measured `wal
 checks its own plan.
 
 ```bash
-mununu sv verify-auto design.sv --source design_sva.sv --top design --plan-only
-mununu sv verify-auto design.sv --plan-only --json | jq '.bands'      # {"minutes": 18, "seconds": 49}
+mununu sv verify-auto design.sv --reset rst_ni=low --source design_sva.sv --top design --plan-only
+mununu sv verify-auto design.sv --reset rst_ni=low --plan-only --json | jq '.bands'      # {"minutes": 18, "seconds": 49}
 ```
 
 **The table is keyed by static shape, and measured.** Width does not predict cost (EXP-0031); the
@@ -2678,8 +2786,8 @@ fails the plan the same way. The estimate is a scheduler hint; nothing reads it 
 The breadcrumb is also the next run's input. `--resume-from FILE` reads it back, takes the **last record per property**, and every property whose last record is a definite verdict (`holds` / `violated`) is **not re-run**: the row carries that verdict with `decided_by: "resumed"` and `resumed_from: "<build tag>"` in `--json`, and a `resumed: from the breadcrumb of build …` line in the transcript. Every other row — `unknown`, `skipped`, absent from the file — runs as usual. The API takes the file's **content** in `resume_from` (the server has no access to the client's disk).
 
 ```bash
-MUNUNU_VERIFY_AUTO_PARTIAL_JSON=verdicts.ndjson mununu sv verify-auto design.sv   # killed at property 18 of 25
-mununu sv verify-auto design.sv --resume-from verdicts.ndjson --json \
+MUNUNU_VERIFY_AUTO_PARTIAL_JSON=verdicts.ndjson mununu sv verify-auto design.sv --reset rst_ni=low   # killed at property 18 of 25
+mununu sv verify-auto design.sv --reset rst_ni=low --resume-from verdicts.ndjson --json \
   | jq -r '.properties[] | "\(.name) \(.outcome) \(.resumed_from // "fresh")"'
 ```
 
@@ -2872,7 +2980,7 @@ module *and* decides one property in one call:
 > Source of truth: [`sv_verify::sv_verify_recoverability_explained`](../crates/mununu-core/src/adapter/sv_verify.rs#L344) — surface: (CLI+API+UI)
 
 ```bash
-mununu sv verify-recoverability my_module.sv --target "state_q == 3"
+mununu sv verify-recoverability my_module.sv --reset rst_ni=low --target "state_q == 3"
 mununu sv verify-liveness      my_module.sv --request "req == 1" --grant "grant == 1"
 ```
 
@@ -3518,12 +3626,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          mununu --quiet sv verify-recoverability rtl/fsm.sv \
+          mununu --quiet sv verify-recoverability rtl/fsm.sv --reset rst_ni=low \
             --target "state_q == 0"   # exit 2 ⇒ step fails
 ```
 
 For a whole module's assertions in one gate, `mununu --quiet sv verify-auto rtl/mod.sv
---json` exits non-zero iff any property is violated; the JSON on
+--reset rst_ni=low --json` exits non-zero iff any property is violated; the JSON on
 stdout carries the per-property detail for a summary step. `verify-auto` also
 **auto-escalates** a *safety* property the cube abstraction leaves `⊥` to the
 multi-engine reachability portfolio (`--no-rescue` opts out), recording a
