@@ -2538,13 +2538,27 @@ fn attach_testbenches(
                 .map(|f| f.name.clone()),
         )
         .collect();
+    // mununu#1323 — the request's sources are staged by name beside the Makefile, so each
+    // name's own directory is where an `include of its neighbours resolves; the files the
+    // bench compiles are the ones no other includes, packages first.
+    let include_dirs = crate::adapter::verilator::replay::include_dirs(&sources, &[]);
+    let texts = std::iter::once(request.lift.source.as_str()).chain(
+        request
+            .lift
+            .additional_sources
+            .iter()
+            .map(|f| f.content.as_str()),
+    );
+    let listed: Vec<(String, &str)> = sources.iter().cloned().zip(texts).collect();
+    let units = crate::adapter::verilator::replay::compile_units(&listed);
     let design = ReplayDesign {
         top: &top,
         clock: &clock,
         resets: &resets,
         unread_resets: &unread_resets,
         free_start: &report.diagnostics.free_start_registers,
-        sources: &sources,
+        sources: &units,
+        include_dirs: &include_dirs,
         both_edges: report.one_step_per_clock_period(),
     };
     // mununu#1176 — whether a bench can be generated at all is a property of the request's

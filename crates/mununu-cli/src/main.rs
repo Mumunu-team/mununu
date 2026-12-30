@@ -10547,13 +10547,41 @@ fn emit_replay_testbenches(
             .unwrap_or("top")
             .to_string()
     });
+    // mununu#1323 — `--include-dir` reaches the bench as it reaches the lift, resolved like
+    // the sources.
+    let given: Vec<String> = args
+        .lift
+        .include_dirs
+        .iter()
+        .map(|p| {
+            std::fs::canonicalize(p)
+                .unwrap_or(p.clone())
+                .display()
+                .to_string()
+        })
+        .collect();
+    let include_dirs = mununu_core::adapter::verilator::replay::include_dirs(&paths, &given);
+    // The files the bench compiles: the ones no other listed file includes, packages first.
+    // Each path's own text is read here (the lift's list can hold files this Makefile does not
+    // name); one that cannot be read is kept as a file to compile, and Verilator says why.
+    let texts: Vec<String> = paths
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+        .collect();
+    let listed: Vec<(String, &str)> = paths
+        .iter()
+        .cloned()
+        .zip(texts.iter().map(String::as_str))
+        .collect();
+    let units = mununu_core::adapter::verilator::replay::compile_units(&listed);
     let design = ReplayDesign {
         top: &top,
         clock: &clock,
         resets: &resets,
         unread_resets: &unread_resets,
         free_start: &report.diagnostics.free_start_registers,
-        sources: &paths,
+        sources: &units,
+        include_dirs: &include_dirs,
         both_edges: report.one_step_per_clock_period(),
     };
     // mununu#1176 — whether a bench can be generated at all depends on the design's names, not

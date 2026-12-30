@@ -62,6 +62,11 @@ pub struct ReplayDesign<'a> {
     pub free_start: &'a [String],
     /// The RTL sources, as the Makefile passes them to Verilator (bound SVA files included).
     pub sources: &'a [String],
+    /// mununu#1323 — the directories Verilator searches for an `` `include `` ([`include_dirs`]:
+    /// each source's own directory, then the ones the caller gave the lift). Without them a
+    /// macro a design's assertion takes from a header in another directory is undefined, and
+    /// the bench does not compile.
+    pub include_dirs: &'a [String],
     /// mununu#1256 — the design has storage cells on both edges of the clock and the trace has
     /// one step per clock period ([`crate::adapter::btor2::both_edges`]): a state is the
     /// design at the instant before a rising edge, and an input named `name$fall` is the
@@ -240,6 +245,79 @@ pub enum BenchRefusal {
     Reset(String),
 }
 
+/// mununu#1323 — the directories a replay bench gives Verilator for `` `include ``, from the
+/// sources as the Makefile names them and the include directories the caller gave the lift:
+/// each source's own directory first (`.` for a bare file name), in source order, then the
+/// caller's, each once. The lift searches the same places, so a header the lift found the
+/// bench finds too. One function for both surfaces: the CLI's sources are paths, the API's
+/// are names staged beside the Makefile.
+pub fn include_dirs(sources: &[String], given: &[String]) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    let own = sources.iter().map(|s| match s.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(at) => s[..at].to_string(),
+        None => ".".to_string(),
+    });
+    for d in own.chain(given.iter().cloned()) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
+/// mununu#1323 — the files of a design that the bench compiles, as the Makefile names them,
+/// from the listed sources `(name, text)` in the caller's order. Verilator reads every file it
+/// is given as ONE compilation unit, top to bottom, where the lift reads each file as a unit of
+/// its own; two things follow, and both stopped the bench of a design that lifts:
+///
+/// - **A file another listed file `` `include``s is not compiled by itself.** It is read where
+///   it is included ([`include_dirs`] has its directory). Compiled as well, its macros replace
+///   the ones the including file chose (OpenTitan lists the three `prim_assert_*_macros.svh`
+///   beside `prim_assert.sv`: the last one listed won, and every `` `ASSERT `` became a form
+///   Verilator does not parse).
+/// - **A file that declares a package comes before the others**, which otherwise keep the
+///   caller's order: a type is declared before a port uses it, and the caller's order has the
+///   file of the top module first.
+///
+/// An include is matched by file name, the way the lift's flat staging resolves it; a line is an
+/// include when it starts with the directive, so one in a comment is not.
+pub fn compile_units(sources: &[(String, &str)]) -> Vec<String> {
+    let file_name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    let included: std::collections::BTreeSet<String> = sources
+        .iter()
+        .flat_map(|(_, text)| text.lines())
+        .filter_map(|line| line.trim_start().strip_prefix("`include"))
+        .filter_map(|rest| {
+            let rest = rest.trim_start();
+            let close = match rest.chars().next()? {
+                '"' => '"',
+                '<' => '>',
+                _ => return None,
+            };
+            let name = &rest[1..];
+            name.find(close).map(|end| file_name(&name[..end]))
+        })
+        .collect();
+    let declares_package = |text: &str| {
+        text.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix("package")
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        })
+    };
+    let units = || {
+        sources
+            .iter()
+            .filter(|(name, _)| !included.contains(&file_name(name)))
+    };
+    units()
+        .filter(|(_, text)| declares_package(text))
+        .chain(units().filter(|(_, text)| !declares_package(text)))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 /// What the caller's surface offers for the refusals that have a remedy: the CLI's sources are
 /// files and its clock a flag, the API's are names and a field of the request.
 #[derive(Debug, Clone, Copy)]
@@ -263,8 +341,8 @@ impl BenchRefusal {
                  design"
             ),
             BenchRefusal::Sources(bad) => format!(
-                "the bench's Makefile takes a source path made of ASCII letters, digits and \
-                 `_` `-` `.` `/` only, and {} not: {} — {source_remedy}",
+                "the bench's Makefile takes a source path or include directory made of ASCII \
+                 letters, digits and `_` `-` `.` `/` only, and {} not: {} — {source_remedy}",
                 if bad.len() == 1 {
                     "this one is"
                 } else {
@@ -307,9 +385,11 @@ pub fn bench_refusal(design: &ReplayDesign<'_>) -> Option<BenchRefusal> {
     if !crate::adapter::yosys::is_valid_module_name(design.top) || design.top.contains('$') {
         return Some(BenchRefusal::Top(design.top.to_string()));
     }
+    // An include directory is a Makefile word like a source path (mununu#1323).
     let bad: Vec<String> = design
         .sources
         .iter()
+        .chain(design.include_dirs)
         .filter(|s| !crate::adapter::yosys::is_valid_source_name(s))
         .cloned()
         .collect();
@@ -636,19 +716,27 @@ pub fn counterexample_testbench(
     let makefile = format!(
         "# Generated by mununu `sv verify-auto --emit-testbench`.\n\
          VERILATOR ?= verilator\n\
-         SOURCES = {srcs}\n\n\
+         SOURCES = {srcs}\n\
+         # Where an `include is looked up: each source's directory, then the lift's own.\n\
+         INCDIRS = {incs}\n\n\
          run: obj_dir/V{top}\n\t./obj_dir/V{top}\n\n\
          obj_dir/V{top}: tb.cpp $(SOURCES)\n\
          \t\"$(VERILATOR)\" --cc --exe --build --assert --public-flat-rw -Wno-fatal \\\n\
-         \t  --top-module {top} $(SOURCES) tb.cpp -o V{top}\n\n\
+         \t  --top-module {top} $(INCDIRS) $(SOURCES) tb.cpp -o V{top}\n\n\
          # The same replay, writing replay.vcd for GTKWave (gtkwave replay.vcd).\n\
          trace: obj_dir_trace/V{top}\n\t./obj_dir_trace/V{top}; test -s replay.vcd && echo \"wrote replay.vcd\"\n\n\
          obj_dir_trace/V{top}: tb.cpp $(SOURCES)\n\
          \t\"$(VERILATOR)\" --cc --exe --build --assert --public-flat-rw -Wno-fatal --trace \\\n\
          \t  -CFLAGS -DMUNUNU_TRACE --Mdir obj_dir_trace \\\n\
-         \t  --top-module {top} $(SOURCES) tb.cpp -o V{top}\n\n\
+         \t  --top-module {top} $(INCDIRS) $(SOURCES) tb.cpp -o V{top}\n\n\
          clean:\n\trm -rf obj_dir obj_dir_trace replay.vcd\n\n.PHONY: run trace clean\n",
-        srcs = design.sources.join(" ")
+        srcs = design.sources.join(" "),
+        incs = design
+            .include_dirs
+            .iter()
+            .map(|d| format!("+incdir+{d}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     );
     Some(ReplayBench {
         tb_cpp: tb,
@@ -689,6 +777,9 @@ mod tests {
             unreachable_target: vec![],
         };
         let sources = vec!["/abs/rod.sv".to_string(), "/abs/rod_sva.sv".to_string()];
+        // mununu#1323 — the directories an `include is looked up in reach both builds.
+        let dirs = include_dirs(&sources, &["/abs/inc".to_string()]);
+        assert_eq!(dirs, ["/abs", "/abs/inc"]);
         let b = counterexample_testbench(
             &ReplayDesign {
                 top: "rod",
@@ -697,11 +788,19 @@ mod tests {
                 unread_resets: &[],
                 free_start: &[],
                 sources: &sources,
+                include_dirs: &dirs,
                 both_edges: false,
             },
             &cex,
         )
         .unwrap();
+        assert!(
+            b.makefile
+                .contains("INCDIRS = +incdir+/abs +incdir+/abs/inc\n")
+                && b.makefile.matches("$(INCDIRS) $(SOURCES) tb.cpp").count() == 2,
+            "{}",
+            b.makefile
+        );
         assert!(b.tb_cpp.contains("dut->rst_n = 0;"), "{}", b.tb_cpp);
         assert!(
             b.tb_cpp.contains("dut->go = 1ull;"),
@@ -755,6 +854,7 @@ mod tests {
                     unread_resets: &[],
                     free_start: &[],
                     sources: &sources,
+                    include_dirs: &[],
                     both_edges,
                 },
                 &cex,
@@ -814,6 +914,7 @@ mod tests {
                 unread_resets: &[],
                 free_start: &[],
                 sources: &sources,
+                include_dirs: &[],
                 both_edges: false,
             },
             &cex,
@@ -858,6 +959,7 @@ mod tests {
                     unread_resets: &[],
                     free_start: &[],
                     sources: &[],
+                    include_dirs: &[],
                     both_edges: false,
                 },
                 &cex
@@ -878,6 +980,236 @@ mod tests {
         }
     }
 
+    /// mununu#1323 — the bench of a design whose assertions come from macros in two headers,
+    /// one beside the source and one in a directory the caller named: with the include
+    /// directories the build finds both, the registers follow the trace and the assertion
+    /// fails under Verilator. Without them (the Makefile as it was) Verilator, which does not
+    /// search the including file's own directory, stops at the first header and the bench
+    /// gives no verdict.
+    #[test]
+    #[ignore = "requires the mununu-sva image (verilator + make); run by the e2e sweep"]
+    fn e2e_x1323_the_bench_finds_headers_beside_the_source_and_where_the_caller_said() {
+        let root = crate::adapter::verilator::scratch_root().expect("a scratch root");
+        let dir = tempfile::Builder::new()
+            .prefix("x1323")
+            .tempdir_in(root)
+            .expect("tempdir");
+        let at = |rel: &str| dir.path().join(rel);
+        for d in ["rtl", "inc", "with", "without"] {
+            std::fs::create_dir_all(at(d)).expect("mkdir");
+        }
+        std::fs::write(
+            at("rtl/defs.svh"),
+            "`define CHECK_BELOW(name, sig, lim) name: assert property (@(posedge clk) sig != lim);\n",
+        )
+        .expect("write");
+        std::fs::write(
+            at("rtl/w_pkg.sv"),
+            "package w_pkg;\n  typedef logic [1:0] count_t;\nendpackage\n",
+        )
+        .expect("write");
+        std::fs::write(
+            at("inc/other.svh"),
+            "`define CHECK_OTHER(name, sig, lim) name: assert property (@(posedge clk) sig <= lim);\n",
+        )
+        .expect("write");
+        std::fs::write(
+            at("rtl/top.sv"),
+            "`include \"defs.svh\"\n`include \"other.svh\"\n\
+             module top(input logic clk, input logic rst_n, output w_pkg::count_t c);\n\
+             always_ff @(posedge clk or negedge rst_n) if (!rst_n) c <= 2'd0; else c <= c + 2'd1;\n\
+             `CHECK_BELOW(a_c_below_three, c, 2'd3)\n\
+             `CHECK_OTHER(a_c_at_most_three, c, 2'd3)\n\
+             endmodule\n",
+        )
+        .expect("write");
+        let cex = ExactCounterexample {
+            prefix: (0..4).map(|n| vec![("c".into(), v(n, 2))]).collect(),
+            cycle: vec![],
+            inputs: vec![vec![]; 3],
+            unreachable_target: vec![],
+        };
+        // Listed as the caller lists them: the top first, then the header it includes (which
+        // must not be compiled by itself) and the package its port needs (which must come first).
+        let listed: Vec<(String, String)> = ["rtl/top.sv", "rtl/defs.svh", "rtl/w_pkg.sv"]
+            .iter()
+            .map(|f| {
+                (
+                    at(f).display().to_string(),
+                    std::fs::read_to_string(at(f)).expect("read"),
+                )
+            })
+            .collect();
+        let borrowed: Vec<(String, &str)> = listed
+            .iter()
+            .map(|(n, t)| (n.clone(), t.as_str()))
+            .collect();
+        let sources = compile_units(&borrowed);
+        assert_eq!(
+            sources,
+            [
+                at("rtl/w_pkg.sv").display().to_string(),
+                at("rtl/top.sv").display().to_string()
+            ]
+        );
+        let all: Vec<String> = listed.iter().map(|(n, _)| n.clone()).collect();
+        let given = vec![at("inc").display().to_string()];
+        let run = |name: &str, dirs: &[String]| {
+            let bench = counterexample_testbench(
+                &ReplayDesign {
+                    top: "top",
+                    clock: "clk",
+                    resets: &[("rst_n".to_string(), 0)],
+                    unread_resets: &[],
+                    free_start: &[],
+                    sources: &sources,
+                    include_dirs: dirs,
+                    both_edges: false,
+                },
+                &cex,
+            )
+            .expect("a bench");
+            std::fs::write(at(name).join("tb.cpp"), &bench.tb_cpp).expect("write");
+            std::fs::write(at(name).join("Makefile"), &bench.makefile).expect("write");
+            run_replay(&at(name), false)
+        };
+        let with = run("with", &include_dirs(&all, &given)).expect("the bench ran");
+        assert_eq!(with.parse.matched, Some(true), "{}", with.output);
+        assert!(
+            with.parse
+                .assertions
+                .iter()
+                .any(|a| a.contains("a_c_below_three")),
+            "the design's own assertion fails on the last state: {}",
+            with.output
+        );
+        // The Makefile as it was before: no include directory.
+        match run("without", &[]) {
+            Ok(r) => {
+                assert_eq!(r.parse.matched, None, "{}", r.output);
+                assert!(
+                    r.output.contains("Cannot find include file"),
+                    "{}",
+                    r.output
+                );
+            }
+            Err(stop) => assert!(
+                stop.reason.contains("Cannot find include file"),
+                "{}",
+                stop.reason
+            ),
+        }
+    }
+
+    /// mununu#1323 — the reason of a build with no verdict leads with the first error.
+    #[test]
+    fn x1323_a_failed_build_s_reason_leads_with_its_first_error() {
+        let long = "%Error: top.sv:1:10: Cannot find include file: 'defs.svh'\na\nb\nc\n\
+                    %Error: top.sv:6:1: Define or directive not defined\nd\ne\nf\ng\nmake: Error 1";
+        assert_eq!(
+            first_error_and_tail(long),
+            "%Error: top.sv:1:10: Cannot find include file: 'defs.svh' | … | \
+             %Error: top.sv:6:1: Define or directive not defined | d | e | f | g | make: Error 1"
+        );
+        // Short output is given whole, once.
+        assert_eq!(
+            first_error_and_tail("%Error: x\nmake: Error 1"),
+            "%Error: x | make: Error 1"
+        );
+        assert_eq!(first_error_and_tail(""), "");
+    }
+
+    /// mununu#1323 — what varies: what a listed file is to the others. An included file is not
+    /// compiled by itself (by name, whatever its directory or extension; not when the include
+    /// is in a comment); a package file comes first; everything else keeps the caller's order.
+    #[test]
+    fn x1323_an_included_file_is_not_a_unit_and_a_package_comes_first() {
+        let units = |files: &[(&str, &str)]| {
+            let files: Vec<(String, &str)> =
+                files.iter().map(|(n, t)| (n.to_string(), *t)).collect();
+            compile_units(&files)
+        };
+        let top = "`include \"prim_assert.sv\"\n  `include <flop.sv>\nmodule top; endmodule\n";
+        let got = units(&[
+            ("/d/top.sv", top),
+            ("/d/a_pkg.sv", "// types\npackage a_pkg;\nendpackage\n"),
+            ("/d/prim_assert.sv", "`include \"std.svh\"\n"),
+            ("/d/inc/std.svh", "`define ASSERT(x)\n"),
+            ("/d/flop.sv", "`define FLOP\n"),
+            (
+                "/d/sub.sv",
+                "// `include \"b_pkg.sv\"\nmodule sub; endmodule\n",
+            ),
+            ("/d/b_pkg.sv", "  package b_pkg;\nendpackage\n"),
+            ("/d/lonely.svh", "`define X\n"),
+            (
+                "/d/packager.sv",
+                "module packager; endmodule // not a package\n",
+            ),
+        ]);
+        assert_eq!(
+            got,
+            [
+                "/d/a_pkg.sv",
+                "/d/b_pkg.sv",
+                "/d/top.sv",
+                "/d/sub.sv",
+                "/d/lonely.svh",
+                "/d/packager.sv"
+            ]
+        );
+        assert_eq!(units(&[("top.sv", "module top; endmodule\n")]), ["top.sv"]);
+        assert!(units(&[]).is_empty());
+    }
+
+    /// mununu#1323 — what varies: where a source sits. A bare name is searched beside the
+    /// Makefile; a path gives its directory, once however many sources share it; the caller's
+    /// directories follow, without repeating one already there. An include directory the
+    /// Makefile cannot carry is refused with the sources.
+    #[test]
+    fn x1323_every_source_s_directory_and_the_callers_are_include_directories_once() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let rows: [(&[&str], &[&str], &[&str]); 6] = [
+            (&["top.sv"], &[], &["."]),
+            (&["top.sv", "sva.sv"], &[], &["."]),
+            (
+                &["rtl/top.sv", "rtl/sub/a.sv", "top_sva.sv"],
+                &[],
+                &["rtl", "rtl/sub", "."],
+            ),
+            (
+                &["/d/rtl/top.sv", "/d/rtl/b.sv"],
+                &["/d/inc", "/d/rtl"],
+                &["/d/rtl", "/d/inc"],
+            ),
+            (&["/top.sv"], &[], &["/"]),
+            (&[], &["inc"], &["inc"]),
+        ];
+        for (sources, given, want) in rows {
+            assert_eq!(
+                include_dirs(&s(sources), &s(given)),
+                s(want),
+                "{sources:?} {given:?}"
+            );
+        }
+        let sources = s(&["/abs/top.sv"]);
+        let dirs = include_dirs(&sources, &s(&["/abs/my headers"]));
+        let design = ReplayDesign {
+            top: "top",
+            clock: "clk",
+            resets: &[],
+            unread_resets: &[],
+            free_start: &[],
+            sources: &sources,
+            include_dirs: &dirs,
+            both_edges: false,
+        };
+        assert_eq!(
+            bench_refusal(&design),
+            Some(BenchRefusal::Sources(s(&["/abs/my headers"])))
+        );
+    }
+
     /// mununu#1176 — the cases of "no bench for this design", each with its reason: a source
     /// path the Makefile cannot name carries the path and the caller's own remedy; a top name it
     /// cannot write says whose limit it is; a design it can write is not refused. The generator
@@ -893,6 +1225,7 @@ mod tests {
                 unread_resets: &[],
                 free_start: &[],
                 sources,
+                include_dirs: &[],
                 both_edges: false,
             }
         }
@@ -959,6 +1292,7 @@ mod tests {
                     unread_resets: &[],
                     free_start: &[],
                     sources: &sources,
+                    include_dirs: &[],
                     both_edges: false,
                 },
                 &one_step(),
@@ -1017,6 +1351,7 @@ mod tests {
                     unread_resets: unread,
                     free_start: &[],
                     sources: &sources,
+                    include_dirs: &[],
                     both_edges: false,
                 },
                 &one_step(),
@@ -1095,6 +1430,7 @@ mod tests {
                     unread_resets: &[],
                     free_start,
                     sources: &sources,
+                    include_dirs: &[],
                     both_edges: false,
                 },
                 &cex,
@@ -1164,6 +1500,7 @@ mod tests {
                 unread_resets: &[],
                 free_start: &[],
                 sources,
+                include_dirs: &[],
                 both_edges: false,
             }
         }
@@ -1325,6 +1662,7 @@ mod tests {
             unread_resets: &[],
             free_start: &[],
             sources: &sources,
+            include_dirs: &[],
             both_edges: false,
         };
         let state = |x: u64| -> Vec<(String, CexValue)> {
@@ -1384,6 +1722,7 @@ mod tests {
                 unread_resets: &[],
                 free_start: &[],
                 sources: &sources,
+                include_dirs: &[],
                 both_edges: false,
             },
             &one_step(),
@@ -1579,6 +1918,24 @@ pub fn run_replay(dir: &std::path::Path, with_trace: bool) -> Result<ReplayRun, 
     run_replay_within(dir, with_trace, crate::adapter::tool_timeout())
 }
 
+/// What a build that gave no verdict printed, for the reason: the last lines, led by the first
+/// error when the tail does not hold it. The first error is the cause (mununu#1323: "Cannot
+/// find include file" came first and the tail showed only the undefined macro that followed).
+fn first_error_and_tail(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let tail_from = lines.len().saturating_sub(6);
+    let first = lines[..tail_from]
+        .iter()
+        .find(|l| l.trim_start().starts_with("%Error"));
+    first
+        .into_iter()
+        .chain(first.map(|_| &"…"))
+        .chain(&lines[tail_from..])
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 /// [`run_replay`] with the tool wall given: the seam its test drives without the environment.
 fn run_replay_within(
     dir: &std::path::Path,
@@ -1623,11 +1980,10 @@ fn run_replay_within(
     let mut output = run(None)?;
     let mut parse = parse_replay_output(&output);
     if parse.matched.is_none() {
-        let tail: Vec<&str> = output.lines().rev().take(6).collect();
         return Err(format!(
             "the bench did not reach its verdict (verilator {}): {}",
             verilator.version,
-            tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+            first_error_and_tail(&output)
         )
         .into());
     }
@@ -1956,6 +2312,7 @@ mod run_tests {
             unread_resets: &[],
             free_start: &[],
             sources: &sources,
+            include_dirs: &[],
             both_edges: false,
         };
         let gtkw = gtkwave_save(&design, &cex);
