@@ -64,7 +64,7 @@ COPY deploy/mununu.toml /etc/mununu/mununu.toml
 # The notices (THIRD_PARTY.md § "Bundled in the on-prem image", deploy/NOTICE.md): mununu's own
 # licence texts; the suite's are already in /opt/oss-cad-suite/license and Debian's in
 # /usr/share/doc/<package>/copyright; the UI's come with its build.
-COPY LICENSE THIRD_PARTY.md deploy/NOTICE.md /usr/share/doc/mununu/
+COPY LICENSE NOTICE THIRD_PARTY.md deploy/NOTICE.md /usr/share/doc/mununu/
 COPY LICENSES/ /usr/share/doc/mununu/LICENSES/
 COPY docs/licensing.md /usr/share/doc/mununu/LICENSING.md
 RUN useradd -m -u 1000 mununu && mkdir -p /work && chown mununu /work /etc/mununu

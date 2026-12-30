@@ -16,7 +16,7 @@ has — smoke-tests each pair on its own OS, and publishes the five archives on 
 | `x86_64-pc-windows-msvc.zip` | `windows-latest` | `libz3.dll` from the official Z3 release zip |
 
 Each archive carries `mununu`, `mununu-extract`, the Z3 shared library beside them (MIT,
-`LICENSES/Z3-MIT.txt`), `LICENSE`, `THIRD_PARTY.md`, `LICENSES/` and `LICENSING.md` (the
+`LICENSES/Z3-MIT.txt`), `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `LICENSES/` and `LICENSING.md` (the
 licence-file page), plus a `.sha256` beside it. **The archives are self-contained**: nothing is
 installed first. The workflow proves it on every runner by removing the runner's own Z3 before
 the packaged binary runs the smoke (v0.5.10 linked the runner's Z3 by install name and failed to

@@ -33,7 +33,7 @@ echo "== tarball"
 mkdir -p "$out"
 docker save "mununu-bundle:$ver" | gzip > "$out/mununu-bundle-$ver.tar.gz"
 ( cd "$out" && shasum -a 256 "mununu-bundle-$ver.tar.gz" > "mununu-bundle-$ver.tar.gz.sha256" )
-cp deploy/compose.yaml deploy/mununu.toml deploy/README.md deploy/NOTICE.md LICENSE THIRD_PARTY.md "$out/"
+cp deploy/compose.yaml deploy/mununu.toml deploy/README.md deploy/NOTICE.md LICENSE NOTICE THIRD_PARTY.md "$out/"
 cp docs/licensing.md "$out/LICENSING.md"
 mkdir -p "$out/LICENSES" && cp LICENSES/* "$out/LICENSES/"
 echo "== done"
