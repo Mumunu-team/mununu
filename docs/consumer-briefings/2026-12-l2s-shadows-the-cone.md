@@ -40,7 +40,7 @@ mununu#1210. Measured in `mununu-sva`, 2026-12-30, debug build of `main` eb5d2ff
 
 No row contradicts its oracle.
 
-<sweep>
+Image sweep (`make e2e` in `mununu-sva`) on the code head f3160213: 155 passed, 0 failed, 0 CRASHED. The full wall-class matrix on the same head: 4 tests passed in 2,920 s, no lever contradicts an oracle.
 
 ## Not covered here
 
