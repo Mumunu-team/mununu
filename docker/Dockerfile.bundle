@@ -66,6 +66,9 @@ COPY deploy/mununu.toml /etc/mununu/mununu.toml
 COPY LICENSE NOTICE THIRD_PARTY.md deploy/NOTICE.md /usr/share/doc/mununu/
 COPY LICENSES/ /usr/share/doc/mununu/LICENSES/
 COPY docs/licensing.md /usr/share/doc/mununu/LICENSING.md
+# The first-run example of docs/install.md and deploy/README.md (first-party, lifted from
+# examples/btor2/safety_demo.sv); scripts/bundle.sh runs the documented command on it.
+COPY examples/btor2/safety_demo.btor /usr/share/mununu/examples/first-run/safety_demo.btor
 RUN useradd -m -u 1000 mununu && mkdir -p /work && chown mununu /work /etc/mununu
 USER mununu
 WORKDIR /work

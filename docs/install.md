@@ -25,16 +25,19 @@ Download the archive for your OS and architecture from the [GitHub release](http
 how they were built are in [`release.md`](release.md)). Each archive holds `mununu`,
 `mununu-extract`, the Z3 shared library they load (`libz3.so.4` / `libz3.<v>.dylib` /
 `libz3.dll`; MIT, `LICENSES/Z3-MIT.txt`), `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `LICENSES/` and
-`LICENSING.md`. Nothing is installed first — keep the library beside the binaries.
+`LICENSING.md`, and the first-run example `examples/first-run/safety_demo.btor`. Nothing is installed first — keep the library beside the binaries.
 (v0.5.10's Linux and macOS archives were the exception: they linked the system Z3 by install name
 and need `libz3.so.4` / Homebrew z3 5.1; its release notes say so.)
 
-**The first run.** No licence file, account or key is needed. Two commands show that the install
-works: `--version` (the binary starts and loads Z3), then one verdict on an example of the
-repository, a two-counter BTOR2 design whose `bad` state is reachable. The verdict is
-`"outcome": "violated"` and the exit code is `2` (the code of a violated property, not a failure).
-The commands below fetch that one file; from a checkout of the repository use
-`examples/btor2/btor2tools_suite/twocount2c.btor2` instead.
+**The first run.** No licence file, account, key or network is needed. Two commands show that
+the install works: `--version` (the binary starts and loads Z3), then one verdict on the example
+packaged in the archive, `examples/first-run/safety_demo.btor`: a 2-bit counter whose assertion
+`cnt != 3` fails every fourth cycle (the BTOR2 lift of
+[`examples/btor2/safety_demo.sv`](../examples/btor2/safety_demo.sv), both written in this
+repository). Run it from the folder that holds the binary. It prints a JSON summary with the line
+`"outcome": "violated"` and exits with code `2`, the code of a violated property, not a failure.
+[`scripts/release_smoke.sh`](../scripts/release_smoke.sh) runs this same command on the packaged
+copy before every archive is published.
 
 ### Linux (x86_64, aarch64)
 
@@ -44,8 +47,7 @@ The commands below fetch that one file; from a checkout of the repository use
 tar xzf mununu-<version>-x86_64-unknown-linux-gnu.tar.gz   # glibc ≥ 2.39 (Ubuntu 24.04 or newer)
 cd mununu-<version>-x86_64-unknown-linux-gnu
 ./mununu --version
-curl -sSfO https://raw.githubusercontent.com/Mumunu-team/mununu/main/examples/btor2/btor2tools_suite/twocount2c.btor2
-./mununu --quiet btor2 verify twocount2c.btor2      # "outcome": "violated", exit code 2
+./mununu --quiet btor2 verify examples/first-run/safety_demo.btor      # "outcome": "violated", exit code 2
 ```
 
 ### macOS (Intel, Apple silicon)
@@ -57,8 +59,7 @@ tar xzf mununu-<version>-aarch64-apple-darwin.tar.gz   # or x86_64-apple-darwin 
 cd mununu-<version>-aarch64-apple-darwin
 xattr -d com.apple.quarantine mununu mununu-extract    # the binaries are not notarised; Gatekeeper quarantines downloads
 ./mununu --version
-curl -sSfO https://raw.githubusercontent.com/Mumunu-team/mununu/main/examples/btor2/btor2tools_suite/twocount2c.btor2
-./mununu --quiet btor2 verify twocount2c.btor2      # "outcome": "violated", exit code 2
+./mununu --quiet btor2 verify examples/first-run/safety_demo.btor      # "outcome": "violated", exit code 2
 ```
 
 ### Windows (x86_64)
@@ -70,8 +71,7 @@ Unzip `mununu-<version>-x86_64-pc-windows-msvc.zip`; `libz3.dll` is in the folde
 
 ```powershell
 .\mununu.exe --version
-curl.exe -sSfO https://raw.githubusercontent.com/Mumunu-team/mununu/main/examples/btor2/btor2tools_suite/twocount2c.btor2
-.\mununu.exe --quiet btor2 verify twocount2c.btor2      # "outcome": "violated", exit code 2
+.\mununu.exe --quiet btor2 verify examples\first-run\safety_demo.btor      # "outcome": "violated", exit code 2
 ```
 
 SmartScreen may ask once; the binaries are not signed.
@@ -105,6 +105,7 @@ a `docker save` tarball with its checksum for air-gapped sites. Built by
 docker load -i mununu-bundle-<version>.tar.gz && sha256sum -c mununu-bundle-<version>.tar.gz.sha256
 mkdir mununu && cd mununu && cp /path/to/{compose.yaml,mununu.toml} . && mkdir work
 docker compose up -d && docker compose exec mununu mununu --version
+docker compose exec mununu mununu --quiet btor2 verify /usr/share/mununu/examples/first-run/safety_demo.btor   # "outcome": "violated", exit code 2
 open http://localhost:8080                                                     # the UI; /api/v1 beside it
 docker compose exec mununu mununu sv verify-auto /work/design.sv --source /work/design_sva.sv --top design --reset rst_ni=low --json
 ```

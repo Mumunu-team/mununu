@@ -32,6 +32,11 @@ another repository consumes are described one by one under
   `days_left`, `source`, `reason`, `evaluation` and `ledger` are gone
   ([`docs/licensing.md`](docs/licensing.md),
   [the briefing](docs/consumer-briefings/2026-12-licence-gate-removed.md)).
+- The release archives and the on-prem bundle carry a first-run example,
+  `examples/first-run/safety_demo.btor` (in the image:
+  `/usr/share/mununu/examples/first-run/`). The first run in
+  [`docs/install.md`](docs/install.md) is `mununu --version` and one verdict on that file, with no
+  network; the release smoke runs the same command on the packaged copy.
 - **The usage ledger is removed.** `MUNUNU_USAGE_LEDGER` and `[licensing] ledger` are ignored, no
   record is written and an existing ledger file is left as it is; while either is set,
   `sv verify-auto` says so in one stderr `warning:` line.

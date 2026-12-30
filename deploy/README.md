@@ -23,6 +23,8 @@ mkdir work                                            # your designs go here (mo
 # 3. up
 docker compose up -d
 docker compose exec mununu mununu --version
+# the first run: one verdict on the example in the image ("outcome": "violated", exit code 2)
+docker compose exec mununu mununu --quiet btor2 verify /usr/share/mununu/examples/first-run/safety_demo.btor
 ```
 
 Then **http://localhost:8080** is the UI and `http://localhost:8080/api/v1/…` the API. The port is
