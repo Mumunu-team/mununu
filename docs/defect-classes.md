@@ -428,6 +428,21 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 
 **Enumerating test:** `policy::unconfirmed_paths_reach_every_report_1175` derives the producers (every `pub` function whose return type names a `ReachOutcome`) and the readers (every file that calls one, with the number of calls) from the source, and holds one row per reader with the call that carries the list into its report; a new producer, a new reader or one more call in a listed reader fails it. `x1175_a_path_the_simulator_did_not_confirm_reaches_the_verify_auto_row` is the reproducer; `x1175_an_unconfirmed_path_says_whether_the_result_rests_on_it_alone` pins the one wording.
 
+### `portfolio-driver-parity`
+
+**What varies:** the reach portfolio has two drivers (the full one, `decide_with_members_using`, and the owned-only one, `decide_reach_owned_only_with_witness`) and every member runs under either. A behaviour the module's header promises of "the portfolio" has to hold per driver and per member: a definite verdict stops the other members, and the outcome's lists do not depend on which thread finished first.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| a member's definite verdict raises the shared stop flag — full driver: exact, native, sat-bmc, ic3, btormc, pono, ric3, ric3-bmc | already correct | — |
+| the same, full driver, the interpolation member | raises it (was: did not, so the call waited for the slowest remaining member or its budget) | mununu#1166 |
+| the same, owned-only driver, every member | already correct | — |
+| `refused`, `abstained`, `undecided`, `trace_replay_failed` in the fixed engine order — full driver | already correct (`collect`) | — |
+| the same — owned-only driver | all four through the one function both drivers call, `in_engine_order` (was: the first three in finishing order, the fourth by rank alone) | mununu#1167 |
+| the members that decided (`reachable_by`, `unreachable_by`) | the full driver lists them in engine order; the owned-only driver in arrival order, which is the order the first verdict and its grace produce: open, not changed here | — |
+
+**Enumerating test:** `scripted::the_first_verdict_is_credited_alone_and_a_member_it_stopped_is_in_no_list` (one row per member of the full driver, the interpolation member's two verdicts among them: every other scripted member waits for the flag, so a member that does not raise it never returns) and its owned-only twin; `scripted::owned::with_no_verdict_each_member_is_listed_under_its_own_stop` (the first member of the engine order finishes last, and the lists are compared unsorted).
+
 ### `server-side-file-read`
 
 **What varies:** how a request to a `[server] file_root` server can name a file the server then reads, or a program it then runs.
