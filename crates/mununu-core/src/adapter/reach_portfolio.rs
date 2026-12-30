@@ -1346,25 +1346,22 @@ fn collect(m: Members) -> ReachOutcome {
         }
     }
     let mut out = ReachOutcome::from_sets(reachable_by, unreachable_by);
-    // The refusals arrive in FINISHING order (each member on its own thread); report them in the
-    // fixed engine order so two runs of one design produce one outcome (the drivers' equality
-    // tests compare whole outcomes).
-    let rank = member_rank;
-    let mut refused = m.refused;
-    refused.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
-    out.refused = refused;
-    let mut abstained = m.abstained;
-    abstained.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
-    out.abstained = abstained;
-    let mut undecided = m.undecided;
-    undecided.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
-    out.undecided = undecided;
+    out.refused = in_engine_order(m.refused);
+    out.abstained = in_engine_order(m.abstained);
+    out.undecided = in_engine_order(m.undecided);
     // N5.4 — the carried trace: the first in the fixed order among the members that brought one.
     out.trace = pick_carried(m.traces);
-    let mut replay_failed = m.replay_failed;
-    replay_failed.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
-    out.trace_replay_failed = replay_failed;
+    out.trace_replay_failed = in_engine_order(m.replay_failed);
     out
+}
+
+/// A list of per-member notes in the fixed engine order ([`member_rank`], then the name). The
+/// notes arrive in FINISHING order (each member on its own thread); both drivers report them
+/// through this one function so two runs of one design produce one outcome (mununu#1167: the
+/// owned-only driver copied three of its four lists as they arrived).
+fn in_engine_order(mut notes: Vec<(&'static str, String)>) -> Vec<(&'static str, String)> {
+    notes.sort_by(|(a, _), (b, _)| member_rank(a).cmp(&member_rank(b)).then_with(|| a.cmp(b)));
+    notes
 }
 
 /// A member's position in the fixed engine order (the outcome lists' order, and the pick among
@@ -2121,11 +2118,13 @@ fn decide_with_members_using(
             })
         });
         // Owned McMillan interpolation — now a FIRST-CLASS concurrent member (was
-        // last-resort). Polls `decided` and bails out early once a faster member decides.
+        // last-resort). Polls `decided` and bails out early once a faster member decides; its
+        // own verdict stops its peers like any other member's (mununu#1166: it did not, so the
+        // call waited for the slowest remaining member).
         let interp_h = members.interp.then(|| {
             scope.spawn(move || {
                 let _g = crate::adapter::run_budget::enter(budget);
-                timed("interp", || {
+                let v = timed("interp", || {
                     interp_member(
                         refused,
                         abstained,
@@ -2134,7 +2133,11 @@ fn decide_with_members_using(
                         (runners.interp_available)(),
                         || (runners.interp_search)(file, decided, t),
                     )
-                })
+                });
+                if v.is_some() {
+                    stop.raise(StopCause::PeerDecided);
+                }
+                v
             })
         });
         // The exact member reports on its channel; wait for it no longer than the others need.
@@ -2729,15 +2732,14 @@ fn decide_owned_only_using(
         }
     }
     let mut out = ReachOutcome::from_sets(reachable_by, unreachable_by);
-    out.refused = refused.lock().map(|g| g.clone()).unwrap_or_default();
-    out.abstained = abstained.lock().map(|g| g.clone()).unwrap_or_default();
-    out.undecided = undecided.lock().map(|g| g.clone()).unwrap_or_default();
+    out.refused = in_engine_order(refused.lock().map(|g| g.clone()).unwrap_or_default());
+    out.abstained = in_engine_order(abstained.lock().map(|g| g.clone()).unwrap_or_default());
+    out.undecided = in_engine_order(undecided.lock().map(|g| g.clone()).unwrap_or_default());
     // N5.4 — what the carrying members had left by now (a member still running carries nothing
     // into this outcome, as it is not cross-checked either).
-    let (traces, mut replay_failed) = carried_store.take();
+    let (traces, replay_failed) = carried_store.take();
     out.trace = pick_carried(traces);
-    replay_failed.sort_by_key(|(a, _)| member_rank(a));
-    out.trace_replay_failed = replay_failed;
+    out.trace_replay_failed = in_engine_order(replay_failed);
     out
 }
 
@@ -5415,19 +5417,34 @@ mod tests {
 
         /// Whichever member decides first is credited alone, and every member its verdict
         /// stopped is in no list: a cancelled owned member, a cancelled interpolation search, a
-        /// killed child and the abandoned exact member alike. (The interpolation member is not
-        /// a row: its verdict does not raise the stop flag, so its peers run on.)
+        /// killed child and the abandoned exact member alike. The interpolation member is a row
+        /// since mununu#1166: its verdict did not raise the stop flag, so its peers ran on (on
+        /// the parent that row never returns — every other scripted member waits for the flag).
         #[test]
         fn the_first_verdict_is_credited_alone_and_a_member_it_stopped_is_in_no_list() {
             let reach = |m| ReachOutcome::from_sets(vec![m], vec![]);
             let safe = |m| ReachOutcome::from_sets(vec![], vec![m]);
-            let cases: [(Runners, ReachOutcome); 9] = [
+            let cases: [(Runners, ReachOutcome); 11] = [
                 (
                     Runners {
                         exact: |_| Ok(Some(true)),
                         ..ALL_RUNNING
                     },
                     reach("exact"),
+                ),
+                (
+                    Runners {
+                        interp_search: |_, _, _| InterpSafetyVerdict::Safe { iterations: 1 },
+                        ..ALL_RUNNING
+                    },
+                    safe("interp"),
+                ),
+                (
+                    Runners {
+                        interp_search: |_, _, _| InterpSafetyVerdict::Unsafe { depth: 7 },
+                        ..ALL_RUNNING
+                    },
+                    reach("interp"),
                 ),
                 (
                     Runners {
@@ -5702,12 +5719,6 @@ mod tests {
                 owned_members().contains(&"ic3")
             }
 
-            /// This driver's lists are in finishing order; compared sorted.
-            fn sorted(mut notes: Vec<(&'static str, String)>) -> Vec<(&'static str, String)> {
-                notes.sort();
-                notes
-            }
-
             #[test]
             fn the_first_verdict_is_credited_alone_and_a_member_it_stopped_is_in_no_list() {
                 let reach = |m| ReachOutcome::from_sets(vec![m], vec![]);
@@ -5768,7 +5779,11 @@ mod tests {
             #[test]
             fn with_no_verdict_each_member_is_listed_under_its_own_stop() {
                 let stops = Runners {
-                    exact: |_| Err("exact: over the cap".into()),
+                    // The first member of the engine order is the last to finish.
+                    exact: |_| {
+                        std::thread::sleep(Duration::from_millis(200));
+                        Err("exact: over the cap".into())
+                    },
                     native: |_, _, _, _| Err(MemberStop::Undecided("searched to depth 40".into())),
                     sat_bmc: |_, _, _, _, _| Err(MemberStop::Refused("sat-bmc: arrays".into())),
                     ic3: |_, _, _, _, _, _| Err(MemberStop::Abstained("frame budget spent".into())),
@@ -5779,8 +5794,10 @@ mod tests {
                 let out = run(&stops);
                 let note = |m, why: &str| (m, why.to_string());
                 assert_eq!(out.verdict, ReachVerdict::Unknown, "{out:?}");
+                // mununu#1167 — the lists are in the fixed engine order, whichever member finished
+                // first (they were in finishing order, which differs from run to run).
                 assert_eq!(
-                    sorted(out.refused),
+                    out.refused,
                     vec![
                         note("exact", "exact: over the cap"),
                         note("interp", "no cvc5"),
@@ -5788,11 +5805,12 @@ mod tests {
                     ]
                 );
                 assert_eq!(out.undecided, vec![note("native", "searched to depth 40")]);
-                let mut abstained = vec![note("cex", "query budget spent")];
+                let mut abstained = vec![];
                 if ic3_starts() {
                     abstained.push(note("ic3", "frame budget spent"));
                 }
-                assert_eq!(sorted(out.abstained), abstained);
+                abstained.push(note("cex", "query budget spent"));
+                assert_eq!(out.abstained, abstained);
             }
 
             /// mununu#1022 — at the deadline, every member that has not reported is named, with
@@ -5806,8 +5824,8 @@ mod tests {
                     "{out:?}"
                 );
                 assert_eq!(
-                    sorted(out.abstained),
-                    sorted(unreported_at_deadline(
+                    out.abstained,
+                    in_engine_order(unreported_at_deadline(
                         &owned_members(),
                         &[],
                         50,
