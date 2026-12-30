@@ -10,7 +10,7 @@ Work on this repository runs in sessions on more than one machine. A **sensitive
 
 A pull request is sensitive when either holds:
 
-- it adds or removes at least `min-changed-lines` lines under the prefixes of [`scripts/review-sensitive-paths.txt`](../../scripts/review-sensitive-paths.txt) — the code that decides or reports a verdict, what a server reads or runs for a caller, the licence check, and the gates themselves;
+- it adds or removes at least `min-changed-lines` lines under the prefixes of [`scripts/review-sensitive-paths.txt`](../../scripts/review-sensitive-paths.txt) — the code that decides or reports a verdict, what a server reads or runs for a caller, and the gates themselves;
 - it carries the `soundness` label.
 
 Three lines carry the record:

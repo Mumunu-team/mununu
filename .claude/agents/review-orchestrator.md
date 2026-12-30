@@ -41,7 +41,7 @@ Read `$ARGUMENTS`:
 - **a path list** — review those files as a slice of the tree (no range; tier A's range-dependent gates report `n/a — no range`).
 - **`--baseline <path>`** — a subsystem review with no diff (the whole of `crates/mununu-core/src/planner/`, say). Tier A skips the range gates; tier B runs every skill on the path.
 
-Classify the files in scope once, because tiers A and B route on it: Rust under `adapter/`, `planner/`, `mu_calculus/`, `verify/`, `clts/`, `composition/`, `abstraction/`, `context_dsl/`, `contract/`, `codesign/`, `api/`, `licence.rs`, `usage_ledger.rs`; the CLI (`crates/mununu-cli/src/main.rs`); tests (`crates/*/tests/**`, `#[cfg(test)]`); Markdown under `docs/`, `wiki/`, `README.md`, `examples/**/README.md`, `CLAUDE.md`, the agents and skills; CI and hooks (`.github/workflows/`, `scripts/`, `Makefile`); manifests (`Cargo.toml`, `Cargo.lock`, `deny.toml`); Docker (`docker/`); the UI (`mununu-ui/src/**`, a sibling checkout, when present).
+Classify the files in scope once, because tiers A and B route on it: Rust under `adapter/`, `planner/`, `mu_calculus/`, `verify/`, `clts/`, `composition/`, `abstraction/`, `context_dsl/`, `contract/`, `codesign/`, `api/`, `licence.rs`; the CLI (`crates/mununu-cli/src/main.rs`); tests (`crates/*/tests/**`, `#[cfg(test)]`); Markdown under `docs/`, `wiki/`, `README.md`, `examples/**/README.md`, `CLAUDE.md`, the agents and skills; CI and hooks (`.github/workflows/`, `scripts/`, `Makefile`); manifests (`Cargo.toml`, `Cargo.lock`, `deny.toml`); Docker (`docker/`); the UI (`mununu-ui/src/**`, a sibling checkout, when present).
 
 ## 2. Tier A — the mechanical policy gates (always; cheap; each result is a row)
 
@@ -76,7 +76,7 @@ Invoke each skill with the file list for its paths; embed its Markdown table or 
 | `/rust-best-practices` | any `.rs` | §Rust |
 | `/design-principles` | any `.rs` (the whole subsystem under `--baseline`) | §Design |
 | `/test-coverage` | any `.rs`, any test | §Tests |
-| `/security-audit` | `api/**`, `licence.rs`, `usage_ledger.rs`, a subprocess driver (`adapter/{yosys,btormc,pono,ric3,verilator,cvc5}/`, `Command::new`), `context_dsl/` import paths, `adapter/resume.rs`, `unsafe`, `Cargo.toml`, `Cargo.lock`, `deny.toml`, `docker/` — else one line `no security-relevant paths in scope` | §Security |
+| `/security-audit` | `api/**`, `licence.rs`, a subprocess driver (`adapter/{yosys,btormc,pono,ric3,verilator,cvc5}/`, `Command::new`), `context_dsl/` import paths, `adapter/resume.rs`, `unsafe`, `Cargo.toml`, `Cargo.lock`, `deny.toml`, `docker/` — else one line `no security-relevant paths in scope` | §Security |
 | `/soundness-check` | `adapter/**`, `abstraction/**`, `mu_calculus/**`, `clts/**`, `composition/**`, `contract/**`, `codesign/**`, `context_dsl/**`, `guard/**` | §Soundness |
 | `/failure-path-audit` | `adapter/**`, `planner/**`, `mu_calculus/**`, `verify/**`; class C also on `composition/**`, `api/**`, `crates/mununu-cli/**` | §Failure Paths — a site the change ADDED is a finding at any severity; a remedy the change adds or edits is checked against every verb that reaches it |
 | `/parity-check` | the CLI, `api/{handlers,models,server,ops,mcp}.rs`, `mununu-ui/src/**` | §CLI / API / UI Parity — UI column `n/a` unless the subject is a CTXDSL model |
