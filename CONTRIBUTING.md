@@ -65,8 +65,18 @@ Open an issue on GitHub with:
 - Steps to reproduce (for bugs)
 - The `.ctxdsl` file that triggers the issue (if applicable)
 
-## License
+## Licence of contributions
 
-By contributing, you agree that your contributions will be licensed under the same [Mununu Non-Commercial License](LICENSE) as the project.
+Mununu is licensed under the [Apache License 2.0](LICENSE). Contributions are accepted under the
+same licence: as section 5 of the licence says, a contribution you intentionally submit for
+inclusion is under the terms of the Apache License 2.0, with no additional terms. There is no
+contributor licence agreement to sign.
 
-**External contributions need a contributor licence agreement first.** Mununu is also offered under a commercial licence, which only the copyright holder can grant, and it can grant it only for code it holds the rights to. A pull request from outside the maintainers is therefore not merged until a contributor licence agreement is in force and the contributor has signed it. The agreement is being drafted; until it is published here, open an issue to discuss a change instead of a pull request.
+Only contribute work you have the right to submit. If a change brings in code or data written by
+someone else, say so in the pull request, keep its licence header and notices unchanged, and add
+it to [`THIRD_PARTY.md`](THIRD_PARTY.md) (and to [`NOTICE`](NOTICE) when its licence asks for a
+notice to be carried).
+
+The name and the logo are covered by [`TRADEMARKS.md`](TRADEMARKS.md), not by the licence. To
+report a vulnerability, follow [`SECURITY.md`](SECURITY.md) instead of opening an issue.
+Other questions: mariano@mununu.dev.
