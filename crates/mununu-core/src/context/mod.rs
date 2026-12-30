@@ -591,6 +591,27 @@ impl Context {
             ));
         }
 
+        // mununu#1412 — the one place the reading of the game is chosen, before the mode is
+        // read: every caller (CLI, API, a `controller` declaration, the exports) passes here.
+        let may_disable_all = options.may_disable_all
+            || options
+                .evaluation
+                .is_some_and(|evaluation| evaluation.controller_may_idle);
+        let idle_evaluation: EvaluationOptions;
+        let options = if may_disable_all {
+            refuse_may_disable_all_where_unsupported(effective_mode, formula)?;
+            let mut evaluation = options.evaluation.cloned().unwrap_or_default();
+            evaluation.controller_may_idle = true;
+            idle_evaluation = evaluation;
+            ControllerSynthesisOptions {
+                evaluation: Some(&idle_evaluation),
+                may_disable_all: true,
+                ..options
+            }
+        } else {
+            options
+        };
+
         // When strategy extraction is requested, use witness-guided evaluation
         let (keep_bits, witness_map) = if effective_mode != ControllerMode::Projection {
             let (bits, wm) =
@@ -613,17 +634,24 @@ impl Context {
 
         // If no satisfying initial state is reachable, the controller is unrealizable.
         if visited.not_any() {
-            return build_unrealizable_initials_synthesis(
+            let mut synthesis = build_unrealizable_initials_synthesis(
                 self,
                 clts,
                 formula,
                 &keep_bits,
                 &violating_initials,
                 &options,
-            );
+            )?;
+            if may_disable_all {
+                note_may_disable_all(&mut synthesis.diagnostics, formula);
+            }
+            return Ok(synthesis);
         }
 
         let mut diagnostics = ControllerDiagnostics::default();
+        if may_disable_all {
+            note_may_disable_all(&mut diagnostics, formula);
+        }
         let ad = formula.alternation_depth();
         let pc = formula.property_class();
         diagnostics.alternation_depth = Some(ad);
@@ -652,6 +680,17 @@ impl Context {
                 property_class: Some(format!("{pc:?}")),
                 ..Default::default()
             };
+            if may_disable_all {
+                note_may_disable_all(&mut diagnostics, formula);
+                // No least fixpoint here (refused above otherwise): the product controller
+                // keeps one controllable move into the winning region wherever there is one.
+                report_disabled_controllable_moves(&mut diagnostics, clts, &visited, |state| {
+                    clts.outgoing(state).iter().any(|t| {
+                        t.is_controllable(clts)
+                            && visited.get(t.target().index()).is_some_and(|bit| *bit)
+                    })
+                });
+            }
             let wm = witness_map
                 .as_ref()
                 .expect("ProductGame mode requires witness map");
@@ -835,6 +874,19 @@ impl Context {
                             }
                         }
                     }
+                    // mununu#1412 — under the opt-in reading the controller idles rather than
+                    // take a move that worsens its rank: a state the evaluation kept by idling
+                    // (it must STAY where it is) has no controllable move of rank at most its
+                    // own, and a state kept by a real move always has one.
+                    // SOUNDNESS: pinned by `x1412_functional_idles_rather_than_leave`
+                    // (tests/ctxdsl/synth_may_disable_all_1412.rs).
+                    if may_disable_all
+                        && best_sig
+                            .as_ref()
+                            .is_some_and(|best| *best > wm.signature(original.index(), &nesting))
+                    {
+                        best_trans_idx = None;
+                    }
                     if let Some(idx) = best_trans_idx {
                         let transition = &clts.outgoing(*original)[idx];
                         let target_mapped = mapping[&transition.target()];
@@ -892,6 +944,16 @@ impl Context {
         // label was unclassified and a disabled one interleaved freely.
         builder.declare_alphabet_of(clts);
         let mut controller = builder.build().map_err(ContextError::Controller)?;
+        if may_disable_all {
+            report_disabled_controllable_moves(&mut diagnostics, clts, &visited, |state| {
+                mapping.get(&state).is_some_and(|mapped| {
+                    controller
+                        .outgoing(*mapped)
+                        .iter()
+                        .any(|t| t.is_controllable(&controller))
+                })
+            });
+        }
 
         diagnostics
             .messages
@@ -1503,6 +1565,34 @@ pub struct ControllerSynthesisOptions<'a> {
     /// Legacy alias: when `true`, equivalent to `mode = Functional`.
     /// Deprecated — use `mode` directly.
     pub extract_strategy: bool,
+    /// mununu#1412 — the opt-in reading of the game: the controller may withhold every
+    /// controllable move of a state and idle there. Off by default (the controller must leave
+    /// one controllable move wherever the plant has one). Surfaces: the CTXDSL clause
+    /// `may_disable_all = true;` of a `controller`, `options.may_disable_all` on the API,
+    /// `--may-disable-all` on `context synth`. Synthesis reads it in one place
+    /// ([`Context::synthesise_controller_with_options`]) and sets
+    /// [`EvaluationOptions::controller_may_idle`] for the evaluation, so no caller sets both.
+    pub may_disable_all: bool,
+}
+
+/// What a caller does with a request's `may_disable_all` and the clause a `controller`
+/// declaration carries (mununu#1412): the request may only opt in. A declaration that says
+/// `may_disable_all = false;` is not overridden by a request that says `true`; that is an error
+/// naming both. `declared` is `None` when no declaration applies or it has no clause.
+pub fn resolve_may_disable_all(
+    declared: Option<(&str, bool)>,
+    requested: bool,
+) -> Result<bool, ContextError> {
+    match declared {
+        Some((controller, false)) if requested => Err(ContextError::Unsupported(format!(
+            "the request asks for `may_disable_all` but the controller `{controller}` declares \
+             `may_disable_all = false;`. The model's clause is not overridden by a request: \
+             drop the option from the request, or change the clause to \
+             `may_disable_all = true;`."
+        ))),
+        Some((_, declared)) => Ok(declared),
+        None => Ok(requested),
+    }
 }
 
 /// Result of controller synthesis, including diagnostics metadata.
@@ -1563,6 +1653,19 @@ pub struct ControllerDiagnostics {
     /// Prototype counterstrategy covering the losing region.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counterstrategy: Option<CounterStrategy>,
+    /// mununu#1412 — `true` when the synthesis ran under the opt-in reading in which the
+    /// controller may withhold every controllable move of a state. Absent under the default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub may_disable_all: bool,
+    /// Under `may_disable_all`: the controller states in which the plant has a controllable
+    /// move and the controller allows none of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub all_controllable_disabled: Vec<String>,
+    /// Under `may_disable_all`: the states of `all_controllable_disabled` in which the plant has
+    /// no uncontrollable move either, so the closed loop stops there (a deadlock the reading
+    /// accepts for a safety objective; nonblocking is a separate property).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub closed_loop_deadlocks: Vec<String>,
 }
 
 /// A lasso trace: finite prefix followed by an infinitely repeating cycle.
@@ -2157,6 +2260,112 @@ impl CounterExampleExplorer {
 /// same obligation-advance rule. The strategy guarantees fairness across
 /// all mu-obligations: each obligation is serviced infinitely often along
 /// any infinite play.
+/// mununu#1412 — the modes and formula shapes the opt-in reading is not implemented for are
+/// refused with what to do instead, never answered under the default reading.
+fn refuse_may_disable_all_where_unsupported(
+    mode: ControllerMode,
+    formula: &Formula,
+) -> Result<(), ContextError> {
+    match mode {
+        ControllerMode::ParityGame => Err(ContextError::Unsupported(
+            "`may_disable_all` is not available in controller mode `parity-game`: that solver \
+             reads the game its own way and has no idle move. A mununu limitation. Use one of \
+             the modes `projection`, `functional`, `signature-memory` or `permissive`, or drop \
+             `may_disable_all`."
+                .to_string(),
+        )),
+        ControllerMode::ProductGame if !formula.mu_obligations().is_empty() => {
+            Err(ContextError::Unsupported(
+                "`may_disable_all` is available in controller mode `product-game` only for a \
+                 formula with no least fixpoint (a safety objective): its obligation memory has \
+                 no idle move. A mununu limitation. Use one of the modes `projection`, \
+                 `functional`, `signature-memory` or `permissive`, or drop `may_disable_all`."
+                    .to_string(),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// mununu#1412 — records that the synthesis ran under the opt-in reading, and which steps of
+/// the formula it does not change (they keep the default reading; silence would be a defect).
+fn note_may_disable_all(diagnostics: &mut ControllerDiagnostics, formula: &Formula) {
+    use crate::mu_calculus::{Control, ModalKind, Node};
+    diagnostics.may_disable_all = true;
+    diagnostics.messages.push(
+        "Reading: may_disable_all. The controller may withhold every controllable move of a \
+         state and idle there; idling counts as a step that stays in the state."
+            .to_owned(),
+    );
+    let mut diamond = false;
+    let mut restricted = false;
+    for node in formula.nodes() {
+        if let Node::Modal { kind, guard, .. } = node
+            && matches!(guard.control, Control::Controllable)
+        {
+            match kind {
+                ModalKind::Diamond => diamond = true,
+                ModalKind::Box => {
+                    restricted |= !guard.labels.is_empty() || guard.max_steps.is_some();
+                }
+            }
+        }
+    }
+    if diamond {
+        diagnostics.messages.push(
+            "may_disable_all does not change a controllable diamond `<(ctrl = controllable)>`: \
+             it asks for a move that is taken, so idling does not satisfy it."
+                .to_owned(),
+        );
+    }
+    if restricted {
+        diagnostics.messages.push(
+            "may_disable_all does not change a controllable box that names labels or a step \
+             bound: idling is not a step on those labels or within that bound, so such a box \
+             keeps the default reading."
+                .to_owned(),
+        );
+    }
+}
+
+/// mununu#1412 — under the opt-in reading, the reachable winning plant states in which the
+/// plant has a controllable move and the controller keeps none (`keeps_controllable` says
+/// whether it keeps one), and those of them where the plant has no uncontrollable move either.
+fn report_disabled_controllable_moves(
+    diagnostics: &mut ControllerDiagnostics,
+    clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+    visited: &BitVec<usize, Lsb0>,
+    keeps_controllable: impl Fn(StateId<DefaultStateIdx>) -> bool,
+) {
+    for state in clts.states() {
+        if !visited.get(state.index()).is_some_and(|bit| *bit) {
+            continue;
+        }
+        let outgoing = clts.outgoing(state);
+        if !outgoing.iter().any(|t| t.is_controllable(clts)) || keeps_controllable(state) {
+            continue;
+        }
+        let name = clts.state_name(state).unwrap_or("state").to_owned();
+        if outgoing.iter().all(|t| t.is_controllable(clts)) {
+            diagnostics.closed_loop_deadlocks.push(name.clone());
+        }
+        diagnostics.all_controllable_disabled.push(name);
+    }
+    if !diagnostics.all_controllable_disabled.is_empty() {
+        diagnostics.messages.push(format!(
+            "The controller disables every controllable move in: {}.",
+            diagnostics.all_controllable_disabled.join(", ")
+        ));
+    }
+    if !diagnostics.closed_loop_deadlocks.is_empty() {
+        diagnostics.messages.push(format!(
+            "The closed loop can stop (no move at all) in: {}. may_disable_all accepts this for \
+             a safety objective; to rule it out, ask for progress in the formula.",
+            diagnostics.closed_loop_deadlocks.join(", ")
+        ));
+    }
+}
+
 fn build_product_game_controller(
     clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
     visited: &BitVec<usize, Lsb0>,
@@ -3162,6 +3371,9 @@ context paths {{
                     labels: vec!["tick".into()],
                 }],
             }),
+            may_disable_all: false,
+            all_controllable_disabled: Vec::new(),
+            closed_loop_deadlocks: Vec::new(),
         };
 
         let json = diagnostics.to_json_string_pretty()?;

@@ -201,6 +201,7 @@ Synthesize a controller for a given automaton and mu-calculus formula. The contr
 | `extract_strategy` | `boolean` | `false` | **Legacy** — equivalent to `controller_mode: "functional"`. When `controller_mode` is set, that takes precedence. |
 | `controller_mode` | `string \| null` | `null` (= `"projection"`, or `"functional"` if `extract_strategy=true`) | Controller extraction mode. One of `"projection"`, `"functional"`, `"permissive"`, `"signature-memory"`, `"product-game"`, `"parity-game"`. Case-insensitive; dashes/underscores interchangeable. Unknown values return `400 Bad Request`. See [Controller Modes](Controller-Modes.md) for the full reference. |
 | `output_format` | `string \| null` | `null` | Native controller export format: `"xstate"` or `"systemverilog"`/`"sv"`. When set, the response includes a `controller_native` field. |
+| `may_disable_all` | `boolean` | `false` | Let the controller withhold every controllable move of a state and idle there (by default it leaves one wherever the plant has one). Same as the CTXDSL clause `may_disable_all = true;` of a `controller`. It only opts in: with a controller declared for the same automaton and formula that says `may_disable_all = false;` the request is a `400` naming it. `400` too with `controller_mode` `"parity-game"` or `"gr1"`, and with `"product-game"` for a formula with a least fixpoint. See [Controller Synthesis](Controller-Synthesis.md). |
 
 **DiagnosticsOptions**
 
@@ -235,6 +236,9 @@ Synthesize a controller for a given automaton and mu-calculus formula. The contr
 | `lasso_traces` | `Trace[]` | Liveness counterexamples: `lasso` traces, `loop_start` marking where the cycle begins. |
 | `minimization` | `MinimizationReport \| null` | Minimization statistics (if `minimize` was `true`). |
 | `proof_obligations` | `ProofObligation[]` | Per-state proof obligations. |
+| `may_disable_all` | `boolean` | Present (`true`) only when the answer was computed under `may_disable_all`. |
+| `all_controllable_disabled` | `string[]` | Under `may_disable_all`: the states where the plant has a controllable move and the controller allows none. Omitted when empty. |
+| `closed_loop_deadlocks` | `string[]` | Under `may_disable_all`: those of them where the plant has no uncontrollable move either, so the closed loop stops there. Omitted when empty. |
 
 Every path is a `Trace` (0.5): `{kind, steps: [{cycle, state_name, labels}], loop_start}`, where `steps[i].labels` are the labels of the transition out of `steps[i]` and, in a lasso, the last step's labels close the loop back to `steps[loop_start]`. RTL verbs use the same type with register `state` cells (see [`docs/api-schemas/verdict.md`](https://github.com/Mumunu-team/mununu/blob/main/docs/api-schemas/verdict.md#trace)).
 

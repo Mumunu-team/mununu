@@ -144,6 +144,7 @@ fn to_ir(spec: &parser::TlsfSpec, options: &AdapterOptions) -> Result<AdapterIR,
         name: "synth".into(),
         source_automaton: "Signals".into(),
         formula_name: "syntcomp_prop".into(),
+        may_disable_all: None,
     });
 
     Ok(AdapterIR {

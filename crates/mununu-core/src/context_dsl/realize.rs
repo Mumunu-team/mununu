@@ -253,6 +253,38 @@ pub enum FormulaTargetsKind {
 }
 
 impl RealizedContext {
+    /// mununu#1412 — the reading a synthesis of `formula` over `source` runs under: what the
+    /// `controller` declarations for that pair say (`may_disable_all = <bool>;`), joined with
+    /// what the request asks. A request may only opt in: it does not override a declaration
+    /// that says `false`, and two declarations for the same pair that disagree are refused.
+    /// Every surface that synthesises (CLI, API, declared-controller graphs) asks here.
+    pub fn may_disable_all_for(
+        &self,
+        source: &str,
+        formula: &str,
+        requested: bool,
+    ) -> Result<bool, crate::context::ContextError> {
+        let mut declared: Vec<(&str, bool)> = self
+            .controllers
+            .values()
+            .filter(|c| c.source == source && c.formula == formula)
+            .filter_map(|c| Some((c.name.as_str(), c.options.may_disable_all()?)))
+            .collect();
+        declared.sort();
+        if let (Some((no, _)), Some((yes, _))) = (
+            declared.iter().find(|(_, value)| !value),
+            declared.iter().find(|(_, value)| *value),
+        ) {
+            return Err(crate::context::ContextError::Unsupported(format!(
+                "the controllers `{yes}` (`may_disable_all = true;`) and `{no}` \
+                 (`may_disable_all = false;`) are declared for the same automaton `{source}` \
+                 and formula `{formula}` and disagree. Make the two clauses agree, or give \
+                 the controllers different formulas."
+            )));
+        }
+        crate::context::resolve_may_disable_all(declared.first().copied(), requested)
+    }
+
     /// A composition's member automata (transitively expanded), `None` for an automaton.
     pub fn members_of(&self, name: &str) -> Option<&[String]> {
         self.composition_members.get(name).map(Vec::as_slice)

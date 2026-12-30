@@ -428,6 +428,48 @@ controllers {
 
 - `source` -- the automaton (or composition) to synthesize over.
 - `satisfying` -- the mu-calculus formula the controller must enforce.
+- `minimize = true;` -- optional: minimise the synthesized controller.
+- `may_disable_all = true;` -- optional: the controller may withhold every controllable move of a state and idle there.
+
+### `may_disable_all`
+
+> Source of truth: [`parse_controller_entry`](../crates/mununu-core/src/context_dsl/parser.rs), [`ControllerSynthesisOptions::may_disable_all`](../crates/mununu-core/src/context/mod.rs) — surface: CLI+API
+
+By default a controller leaves at least one controllable move wherever the plant has one, so a state whose every controllable move is bad cannot be kept. `may_disable_all = true;` lets the controller withhold them all there; it then idles, and idling counts as a step that stays in the state (so a safety objective is kept, and a goal is never "reached" by stopping).
+
+```
+context mixed {
+    alphabet { label tick; label bad; }
+    automata {
+        automaton M {
+            controllable { label bad; }
+            states { state Ok initial; state Bad; }
+            transitions {
+                transition Ok -> Ok on label tick;
+                transition Ok -> Bad on label bad;
+                transition Bad -> Bad on label tick;
+            }
+        }
+    }
+    mu_formulas {
+        formula safe { over M; body = ltl G (!Bad); }
+    }
+    controllers {
+        controller keep_ok {
+            source M;
+            satisfying safe;
+            may_disable_all = true;
+        }
+    }
+}
+```
+
+`mununu context synth --automaton M --formula safe mixed.ctxdsl` answers `Realizable: yes` and notes `The controller disables every controllable move in: Ok.`; without the clause it answers `Realizable: no`.
+
+- The value is `true` or `false`; with no clause the default applies. `may_disable_all = false;` says the default explicitly, and a request (`--may-disable-all`, the API's `options.may_disable_all`) may then not override it.
+- The clause applies to a synthesis over the same `source` and `satisfying` formula, on the CLI and the API.
+- `may_disable_all` is not a reserved word: a state or a label may still be called so.
+- Modes, limits and the result fields: [`docs/synthesis.md`](../docs/synthesis.md), "May the controller disable every controllable move?".
 
 The synthesized controller preserves all uncontrollable transitions. If the property is unrealizable (no controller can enforce it), Mununu reports the result and can generate counterstrategy diagnostics via the CLI (`--counterexample`).
 

@@ -572,6 +572,20 @@
     "SynthesisDiagnostics": {
       "description": "Synthesis diagnostics (matches ControllerDiagnostics structure)",
       "properties": {
+        "all_controllable_disabled": {
+          "description": "Under `may_disable_all`: the states in which the plant has a controllable move and the controller allows none.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "closed_loop_deadlocks": {
+          "description": "Under `may_disable_all`: the states of `all_controllable_disabled` in which the plant has no uncontrollable move either, so the closed loop can stop there.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "counterexample": {
           "anyOf": [
             {
@@ -603,6 +617,10 @@
             "$ref": "#/definitions/Trace"
           },
           "type": "array"
+        },
+        "may_disable_all": {
+          "description": "mununu#1412 — `true` when the answer was computed under `may_disable_all`. Absent under the default reading.",
+          "type": "boolean"
         },
         "messages": {
           "default": [],

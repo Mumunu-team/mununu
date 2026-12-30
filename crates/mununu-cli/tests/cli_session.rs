@@ -404,6 +404,100 @@ context interlock {
     Ok(())
 }
 
+/// mununu#1412 — `context synth --may-disable-all`: off by default; with it the controller may
+/// idle; a `controller` clause is honoured without the flag, and its `false` is not overridden;
+/// `parity-game` and `gr1` refuse the flag; the JSON summary names the states.
+#[test]
+fn x1412_context_synth_may_disable_all_is_an_opt_in() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("mixed.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context mixed {
+    alphabet { label tick; label bad; }
+    automata {
+        automaton M {
+            controllable { label bad; }
+            states { state Ok initial; state Bad; }
+            transitions {
+                transition Ok -> Ok on label tick;
+                transition Ok -> Bad on label bad;
+                transition Bad -> Bad on label tick;
+            }
+        }
+    }
+    mu_formulas {
+        formula safe { over M; body = nu X. ((!Bad) && [(ctrl = controllable)] X); }
+        formula declared { over M; body = ltl G (!Bad); }
+        formula strict { over M; body = nu X. ((!Bad) && [(ctrl = controllable)] X); }
+    }
+    controllers {
+        controller idler { source M; satisfying declared; may_disable_all = true; }
+        controller mover { source M; satisfying strict; may_disable_all = false; }
+    }
+}
+"#,
+    )?;
+    let file = path.to_str().unwrap();
+    let synth = |formula: &str, extra: &[&str]| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.args([
+            "--quiet",
+            "context",
+            "synth",
+            "--automaton",
+            "M",
+            "--formula",
+            formula,
+        ]);
+        cmd.args(extra);
+        cmd.arg(file);
+        cmd
+    };
+    synth("safe", &[])
+        .assert()
+        .stdout(predicate::str::contains("Realizable: no"))
+        .stdout(predicate::str::contains("may_disable_all").not());
+    let json = temp.path().join("out.json");
+    synth(
+        "safe",
+        &["--may-disable-all", "--dump-json", json.to_str().unwrap()],
+    )
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("Realizable: yes"))
+    .stdout(predicate::str::contains(
+        "disables every controllable move in: Ok",
+    ));
+    let summary = fs::read_to_string(&json)?;
+    assert!(
+        summary.contains("all_controllable_disabled") && summary.contains("may_disable_all"),
+        "{summary}"
+    );
+    synth("declared", &[])
+        .assert()
+        .stdout(predicate::str::contains("Realizable: yes"));
+    synth("strict", &["--may-disable-all"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("mover"))
+        .stderr(predicate::str::contains("may_disable_all = false;"));
+    synth(
+        "safe",
+        &["--may-disable-all", "--controller-mode", "parity-game"],
+    )
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("parity-game"))
+    .stderr(predicate::str::contains("functional"));
+    synth("safe", &["--may-disable-all", "--controller-mode", "gr1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--may-disable-all"));
+    Ok(())
+}
+
 /// mununu#1353 (the synthesis sibling) — a controller synthesised over the second automaton of a
 /// context carries that automaton's label names and classes in its `--emit-dsl` snapshot. Before,
 /// it was built over the context's shared label store, where the plant's label ids name another

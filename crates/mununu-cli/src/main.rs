@@ -3051,6 +3051,14 @@ struct ContextSynthesizeArgs {
     /// `--extract-strategy` when set.
     #[arg(long = "controller-mode", value_name = "NAME")]
     controller_mode: Option<String>,
+    /// Let the controller withhold every controllable move of a state and idle there
+    /// (off by default: it must leave one wherever the plant has one). Same as the CTXDSL
+    /// clause `may_disable_all = true;` of a `controller` and the API's
+    /// `options.may_disable_all`. It only opts in: a declaration for the same automaton and
+    /// formula that says `may_disable_all = false;` makes the flag an error. Not available
+    /// in the modes `parity-game` and `gr1`.
+    #[arg(long = "may-disable-all")]
+    may_disable_all: bool,
     /// Emit counterexample/counterstrategy diagnostics when unrealizable.
     #[arg(long)]
     counterexample: bool,
@@ -9279,6 +9287,10 @@ const GR1_UNSUPPORTED_FLAGS: &[(&str, &str)] = &[
         "no structural minimisation pass is implemented for the emitted Mealy module",
     ),
     (
+        "--may-disable-all",
+        "the GR(1) game is solved over the specification's inputs and outputs, where the system always answers; there is no controllable move to withhold",
+    ),
+    (
         "--counterexample",
         "gr1 reports realizability; an unrealizability WITNESS is `btor2 game --objective recurrence`'s stall lasso, not this verb",
     ),
@@ -9330,6 +9342,7 @@ fn gr1_rejected_flags(args: &ContextSynthesizeArgs) -> Vec<&'static (&'static st
         ("--template-arg", !args.template_args.is_empty()),
         ("--no-partitions", args.no_partitions),
         ("--minimize", args.minimize),
+        ("--may-disable-all", args.may_disable_all),
         ("--counterexample", args.counterexample),
         ("--deadlock-traces", args.deadlock_traces),
         ("--max-counter-traces", args.max_counter_traces.is_some()),
@@ -9519,6 +9532,11 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
 
     let diagnostics_ref = diagnostics_enabled.then_some(diagnostics);
 
+    // mununu#1412 — the reading: the model's clause joined with the flag (which only opts in).
+    let may_disable_all = realized
+        .may_disable_all_for(&args.automaton, &formula_name, args.may_disable_all)
+        .map_err(|err| err.to_string())?;
+
     let synthesis = realized
         .context
         .synthesise_controller_with_options(
@@ -9531,6 +9549,7 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
                 minimize: args.minimize,
                 extract_strategy: args.extract_strategy,
                 mode: parse_cli_controller_mode(&args.controller_mode, args.extract_strategy)?,
+                may_disable_all,
             },
         )
         .map_err(|err| format!("controller synthesis failed: {err}"))?;
@@ -11111,6 +11130,7 @@ mod gr1_flag_guard_tests {
             "--minimize",
             "--extract-strategy",
             "--controller-mode",
+            "--may-disable-all",
             "--counterexample",
             "--deadlock-traces",
             "--max-counter-traces",
@@ -11176,6 +11196,7 @@ mod gr1_flag_guard_tests {
             minimize: false,
             extract_strategy: false,
             controller_mode: Some("gr1".into()),
+            may_disable_all: false,
             counterexample: false,
             deadlock_traces: false,
             max_counter_traces: None,
@@ -11220,6 +11241,7 @@ mod gr1_flag_guard_tests {
             minimize: false,
             extract_strategy: false,
             controller_mode: Some("gr1".into()),
+            may_disable_all: false,
             counterexample: false,
             deadlock_traces: false,
             max_counter_traces: None,

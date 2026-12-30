@@ -117,6 +117,7 @@ mununu context synth <CONTEXT> [options]
 | `--max-counter-traces <N>` | Cap the number of counterstrategy traces collected |
 | `--extract-strategy` | Legacy flag — equivalent to `--controller-mode functional`. Kept for backwards compatibility. When `--controller-mode` is also provided, `--controller-mode` wins. |
 | `--controller-mode <NAME>` | Controller extraction mode. One of `projection` (default), `functional`, `permissive`, `signature-memory`, `product-game`, `parity-game`. See [Controller Modes](Controller-Modes.md) for the full reference. |
+| `--may-disable-all` | Let the controller withhold every controllable move of a state and idle there (by default it leaves one wherever the plant has one). Same as the CTXDSL clause `may_disable_all = true;`. It only opts in: an error if a controller declared for the same automaton and formula says `may_disable_all = false;`. Not available with `--controller-mode parity-game` or `gr1`. See [Controller Synthesis](Controller-Synthesis.md). |
 | `--no-proof-obligations` | Skip proof obligation emission for violating initial states |
 | `--adapter <FORMAT>` | Translate from an external format before processing. Supported: `tlsf`, `aiger`, `btor2` (or `btor`), `promela`, `xstate`, `systemverilog` (or `sv`, hand-written parser), `sv-yosys` (or `yosys`, Yosys-driven elaboration), `extraction`, `auto` |
 | `--dump-json <FILE>` | Write a JSON summary of the synthesis result to a file |

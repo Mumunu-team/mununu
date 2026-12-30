@@ -6,6 +6,7 @@ use super::ast::{ControllerOptions, DiagnosticsConfig};
 #[derive(Debug, Default, Clone)]
 pub struct ResolvedControllerOptions {
     minimize: bool,
+    may_disable_all: Option<bool>,
     diagnostics: Option<DiagnosticsOptions>,
 }
 
@@ -20,6 +21,7 @@ impl ResolvedControllerOptions {
 
         Self {
             minimize,
+            may_disable_all: options.may_disable_all,
             diagnostics,
         }
     }
@@ -34,6 +36,12 @@ impl ResolvedControllerOptions {
         self.minimize
     }
 
+    /// The `may_disable_all` clause as written (mununu#1412): `None` when the declaration has
+    /// none, so a caller can tell "not said" from an explicit `false`.
+    pub fn may_disable_all(&self) -> Option<bool> {
+        self.may_disable_all
+    }
+
     /// Produces a borrowed `ControllerSynthesisOptions` that can be passed directly to
     /// `Context::synthesise_controller_with_options`.
     pub fn as_synthesis_options(&self) -> ControllerSynthesisOptions<'_> {
@@ -43,6 +51,7 @@ impl ResolvedControllerOptions {
             minimize: self.minimize,
             extract_strategy: false,
             mode: crate::context::ControllerMode::default(),
+            may_disable_all: self.may_disable_all.unwrap_or(false),
         }
     }
 }
