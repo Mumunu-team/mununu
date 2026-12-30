@@ -630,6 +630,10 @@ impl RunVerdict {
                     report,
                     &[crate::adapter::btor2::held_in_reset::RESET_TIED_NOT_DECLARED],
                 ),
+                controller_does_not_enforce: note_summary(
+                    report,
+                    &[crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE],
+                ),
             },
         );
         RunVerdict {
@@ -924,6 +928,9 @@ struct StrictRows<'a> {
     /// The summary of the report's `reset-tied-not-declared` note, when it has one
     /// (mununu#1431).
     tied_not_declared: Option<String>,
+    /// The summary of the report's `controller-does-not-enforce` note, when it has one
+    /// (mununu#1433).
+    controller_does_not_enforce: Option<String>,
 }
 
 /// mununu#1410 — the strict reading of a run's outcome, and the reason when it differs. The one
@@ -938,17 +945,26 @@ struct StrictRows<'a> {
 /// | RTL, no reset declared | `violated` otherwise | `violated` |
 /// | RTL, no reset declared | `unknown`, `skipped` | the same |
 /// | any, with a `reset-tied-not-declared` note (mununu#1431) | `holds` | `unknown` |
+/// | synthesis, with a `controller-does-not-enforce` note (mununu#1433) | `holds` | `unknown` |
 ///
 /// A reset tied with a pin is not a declaration: `resets` is what counts. A pin that holds the
 /// design in reset is caught where the verdict is computed, on every surface. A pin that holds
 /// a reset of the design at its running level, on a register whose start value that reset
-/// would replace, is the last row: the report's note is the reason.
+/// would replace, is the row before last: the report's note is the reason.
+///
+/// The last row: a synthesis whose objective is realizable and whose returned controller
+/// leaves a run that violates it (the closed-loop check of
+/// [`crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE`]). `outcome` stays `holds`, because it
+/// answers "does a controller exist"; a caller that asks for no caveat is asking for a
+/// controller it can use, and the run did not produce one. A `controller-not-checked` note is
+/// a scope caveat like any other: carried in `notes`, it changes neither reading.
 // SOUNDNESS: the reading only ever turns `holds` or `violated` into `unknown`, so it cannot
 // report a property the design violates as holding. The one row it keeps as `holds` with no
 // reset declared is the universal safety assertion, by the argument at [`is_universal_safety`].
 // Cases: verb x declaration x property class x outcome, in
 // `x1410_the_strict_reading_for_every_verb_declaration_class_and_outcome`; the last row in
-// `x1431_a_holds_beside_a_reset_tied_and_not_declared_is_a_strict_unknown`.
+// `x1431_a_holds_beside_a_reset_tied_and_not_declared_is_a_strict_unknown`, the synthesis
+// row in `x1433_a_realizable_beside_a_controller_that_does_not_enforce_is_a_strict_unknown`.
 fn strict_reading(
     outcome: PropertyVerdict,
     declared: &DeclaredInputs,
@@ -962,6 +978,13 @@ fn strict_reading(
     // in it, and the argument at [`is_universal_safety`] needs them.
     if outcome == PropertyVerdict::Holds
         && let Some(reason) = &rows.tied_not_declared
+    {
+        return (PropertyVerdict::Unknown, Some(reason.clone()));
+    }
+    // mununu#1433 — realizable, and the controller the run returned does not enforce the
+    // objective: the strict reading has no controller to stand on.
+    if outcome == PropertyVerdict::Holds
+        && let Some(reason) = &rows.controller_does_not_enforce
     {
         return (PropertyVerdict::Unknown, Some(reason.clone()));
     }
@@ -1068,7 +1091,11 @@ fn strict_reading(
 pub const NOTE_LISTS: &[&str] = &["notes", "lift_notes", "safety_cube_notes"];
 
 /// The levels of a typed note that reach `verdict.notes`.
-pub const CARRIED_LEVELS: &[&str] = &["soundness-caveat", SCOPE_CAVEAT];
+pub const CARRIED_LEVELS: &[&str] = &[SOUNDNESS_CAVEAT, SCOPE_CAVEAT];
+
+/// The level of a note that says a verdict or an artifact is not what it suggests, as every
+/// report spells it.
+pub const SOUNDNESS_CAVEAT: &str = "soundness-caveat";
 
 /// The level of a note that narrows what a verdict is about, as every report spells it.
 pub const SCOPE_CAVEAT: &str = "scope-caveat";
@@ -2067,5 +2094,70 @@ mod tests {
             }
         }
         assert!(seen >= 12, "the table ran: {seen}");
+    }
+
+    /// mununu#1433 — a synthesis that is realizable and whose report carries
+    /// `controller-does-not-enforce` is a strict `unknown` with the note as the reason:
+    /// `outcome` and `realizable` are unchanged, the note is in `notes`. A
+    /// `controller-not-checked` note is carried and changes neither reading, and neither note
+    /// changes an outcome that is not `holds`.
+    #[test]
+    fn x1433_a_realizable_beside_a_controller_that_does_not_enforce_is_a_strict_unknown() {
+        let violates = "the controller of mode `projection` does not enforce the objective";
+        let unchecked =
+            "the controller of mode `parity-game` was not checked against the objective";
+        let note = |kind: &str, level: &str, summary: &str| json!({"kind": kind, "level": level, "summary": summary, "detail": "…"});
+        let does_not_enforce = note(
+            crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE,
+            SOUNDNESS_CAVEAT,
+            violates,
+        );
+        let not_checked = note(
+            crate::context::NOTE_CONTROLLER_NOT_CHECKED,
+            SCOPE_CAVEAT,
+            unchecked,
+        );
+        let declared = DeclaredInputs::not_rtl();
+        for (outcome, realizable) in [("holds", true), ("violated", false), ("unknown", false)] {
+            let run = |notes: Value| {
+                RunVerdict::derive(
+                    &json!({"outcome": outcome, "realizable": realizable, "notes": notes}),
+                    &declared,
+                )
+            };
+            let plain = run(json!([]));
+            assert_eq!(plain.strict_outcome.as_str(), outcome);
+            assert!(plain.strict_reason.is_none());
+
+            let v = run(json!([does_not_enforce]));
+            assert_eq!(
+                v.outcome.as_str(),
+                outcome,
+                "the note never changes the outcome"
+            );
+            assert_eq!(v.realizable, plain.realizable, "{outcome}");
+            assert!(
+                v.notes.iter().any(|n| n.contains(violates)),
+                "{:?}",
+                v.notes
+            );
+            if outcome == "holds" {
+                assert_eq!(v.strict_outcome.as_str(), "unknown");
+                assert_eq!(v.strict_reason.as_deref(), Some(violates));
+            } else {
+                assert_eq!(v.strict_outcome, plain.strict_outcome, "{outcome}");
+                assert_eq!(v.strict_reason, plain.strict_reason, "{outcome}");
+            }
+
+            let v = run(json!([not_checked]));
+            assert_eq!(v.outcome.as_str(), outcome);
+            assert_eq!(v.strict_outcome, plain.strict_outcome, "{outcome}");
+            assert_eq!(v.strict_reason, plain.strict_reason, "{outcome}");
+            assert!(
+                v.notes.iter().any(|n| n.contains(unchecked)),
+                "{:?}",
+                v.notes
+            );
+        }
     }
 }

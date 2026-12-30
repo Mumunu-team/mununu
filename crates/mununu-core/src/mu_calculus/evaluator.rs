@@ -414,11 +414,26 @@ impl IterationRanks {
         Self { rows: Vec::new() }
     }
 
+    /// Forget the ranks of `var`: a new solve of its fixpoint begins (mununu#1433).
+    ///
+    /// A fixpoint nested in another is solved once per iteration of the outer one, each time
+    /// under a different value of the outer variable. The ranks a strategy is read from are
+    /// those of the LAST solve, which is the one under the outer fixpoint's final value. Kept
+    /// from the first solve (the outer variable at its starting value: every state, for a
+    /// `nu`), a rank counted the steps to the nearest goal state even when that goal lies
+    /// outside the winning region, and `functional` followed it in a circle
+    /// (`x1433_the_rank_a_strategy_follows_is_the_rank_in_the_winning_region`).
+    pub fn begin_solve(&mut self, var: super::FormulaVarId) {
+        if let Some(row) = self.rows.get_mut(var.index()) {
+            row.fill(u32::MAX);
+        }
+    }
+
     /// Record that `state_idx` entered the fixpoint bound to `var` at
-    /// `iteration`. First-write-wins (subsequent writes for the same
+    /// `iteration`. First-write-wins within one solve (subsequent writes for the same
     /// (var, state) are silently dropped, matching the HashMap-era
     /// `if now_in && !was_in` semantics: a state only enters a fixpoint
-    /// once during a single fixpoint solve).
+    /// once during a single fixpoint solve). [`Self::begin_solve`] starts the next solve.
     pub fn record(
         &mut self,
         var: super::FormulaVarId,
@@ -1517,6 +1532,11 @@ impl EvalDomain for BoolDom {
     ) {
         // == the 2v fixpoint loop's strategy-witness recording: for each state
         // newly entering the iterate, record its first-entry iteration rank.
+        if let Some(ref mut wm) = ctx.witness_map
+            && iteration == 1
+        {
+            wm.iteration_ranks.begin_solve(var);
+        }
         if ctx.witness_map.is_some() {
             let state_count = next.len();
             for state_idx in 0..state_count {

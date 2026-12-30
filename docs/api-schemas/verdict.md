@@ -75,13 +75,16 @@ A script that gates on mununu passes `--strict` and reads `verdict.strict_outcom
 
 | the run | `outcome` | `strict_outcome` |
 |---|---|---|
-| not RTL (`verify`, `context eval`, `context synth`), or a reset declared | any | the same |
+| not RTL (`verify`, `context eval`, `context synth`), or a reset declared | any | the same (one exception for `context synth`, last row) |
 | RTL, no reset declared | `holds`, and every property that holds is a universal safety assertion | `holds` |
 | RTL, no reset declared | `holds`, and a property that holds is not one | `unknown` |
 | RTL, no reset declared | `violated`, and every violated property carries a `violated-from-free-start` note | `unknown` |
 | RTL, no reset declared | `violated` otherwise | `violated` |
 | RTL, no reset declared | `unknown`, `skipped` | the same |
 | any RTL run whose report carries a `reset-tied-not-declared` note | `holds` | `unknown` |
+| a synthesis whose report carries a `controller-does-not-enforce` note (mununu#1433) | `holds` | `unknown` |
+
+**A synthesis whose controller does not enforce the objective** (mununu#1433): `outcome` and `realizable` say that a controller exists; the controller the run returned was model-checked against the objective and leaves a run that violates it (`diagnostics.controller_check: "violates"`, the typed note in `notes` and `verdict.notes`). The strict reading is `unknown` with the note's summary as `strict_reason`, and `--strict` exits `3`: a caller that accepts no caveat is asking for a controller it can use. The note's `detail` says how to ask for the mode whose controller enforces. A `controller-not-checked` note (a `parity-game` controller) is a scope caveat: it is in `verdict.notes` and changes neither reading.
 
 A **universal safety assertion** is "at every reachable state, P": on `sv verify-auto`, a row whose `formula` is `nu X. (P && [] X)` with no `<>` and no `mu` in it (an `assert property` with no eventuality); every property of `btor2 verify`. It keeps its `holds` because the run that asserts the reset and then releases it is one of the runs the model has, so every state the design reaches after reset was checked. Recoverability (`AG EF`), response liveness, justice, a `cover` and a game are not universal safety assertions: their `holds` can rest on the environment asserting the free reset, or on something that happened before it.
 

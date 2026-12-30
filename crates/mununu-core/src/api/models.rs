@@ -134,10 +134,17 @@ pub struct SynthesisOptions {
     /// backwards compatibility.
     #[serde(default)]
     pub extract_strategy: bool,
-    /// Controller extraction mode. Case-insensitive. One of:
-    /// `"projection"` (default), `"functional"`, `"permissive"`,
-    /// `"signature-memory"`, `"product-game"`, `"parity-game"`.
-    /// When `Some`, overrides `extract_strategy`.
+    /// Controller extraction mode. Case-insensitive. One of: `"projection"`, `"functional"`,
+    /// `"permissive"`, `"signature-memory"`, `"product-game"`, `"parity-game"`, `"gr1"`.
+    /// When `Some`, overrides `extract_strategy`. Absent or `null` (mununu#1433), the mode
+    /// follows the objective: `"projection"` (every move between winning states) for an
+    /// objective with no least fixpoint, such as `ltl G b`; `"functional"` (one move per
+    /// state, by progress) for one with a least fixpoint, such as `ltl F b`, `G F b` or
+    /// `G (a -> F b)`; `"product-game"` for one with two or more (`"functional"` under
+    /// `may_disable_all`). The controller is checked against the objective
+    /// (`diagnostics.controller_check`); with no mode named, one that fails the check is
+    /// replaced by the first controller of another mode that passes it. The mode that ran is
+    /// `diagnostics.controller_mode`.
     #[serde(default)]
     pub controller_mode: Option<String>,
     /// Output format for the controller: "ctxdsl" (default), "xstate", "systemverilog".
@@ -210,8 +217,12 @@ pub struct ContextSynthesizeResponse {
     /// stands, not about a controller), `may-disable-all` when the synthesis ran under
     /// `options.may_disable_all`, `may-disable-all-would-change` when the answer is
     /// unrealizable and that option would make it realizable, `objective-not-read` when the
-    /// outcome is `unknown` because the `ltl` objective is not read as a game. Empty, and
-    /// omitted, otherwise. The same texts are in `diagnostics.messages`.
+    /// outcome is `unknown` because the `ltl` objective is not read as a game,
+    /// `controller-does-not-enforce` (level `soundness-caveat`, mununu#1433) when a controller
+    /// exists and the one built in the mode that ran leaves a run that violates the objective
+    /// (`verdict.strict_outcome` is then `unknown`), `controller-not-checked` when the
+    /// controller was not checked against the objective, with the reason. Empty, and omitted,
+    /// otherwise. The same texts are in `diagnostics.messages`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::context::SynthesisNote>,
 }
@@ -281,6 +292,17 @@ pub struct SynthesisDiagnostics {
     /// has no uncontrollable move either, so the closed loop can stop there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closed_loop_deadlocks: Vec<String>,
+    /// mununu#1433 — the mode the controller was built in, as `options.controller_mode`
+    /// spells it: the one the request named, or the one chosen for the objective. Absent when no
+    /// controller was built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_mode: Option<String>,
+    /// mununu#1433 — what the closed-loop check of the controller found: `enforces` (every
+    /// run the controller leaves satisfies the objective), `violates` (some run does not; the
+    /// note `controller-does-not-enforce` says what to do) or `not-checked` (the note
+    /// `controller-not-checked` says why). Absent when no controller was built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_check: Option<String>,
 }
 
 /// Minimization report

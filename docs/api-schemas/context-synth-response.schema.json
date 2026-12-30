@@ -845,6 +845,20 @@
           },
           "type": "array"
         },
+        "controller_check": {
+          "description": "mununu#1433 — what the closed-loop check of the controller found: `enforces` (every run the controller leaves satisfies the objective), `violates` (some run does not; the note `controller-does-not-enforce` says what to do) or `not-checked` (the note `controller-not-checked` says why). Absent when no controller was built.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "controller_mode": {
+          "description": "mununu#1433 — the mode the controller was built in, as `options.controller_mode` spells it: the one the request named, or the one chosen for the objective. Absent when no controller was built.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "counterexample": {
           "anyOf": [
             {
@@ -923,11 +937,11 @@
           "type": "string"
         },
         "kind": {
-          "description": "Machine-stable category, kebab-case: [`NOTE_NO_CONTROLLABLE_STEP`], [`NOTE_MAY_DISABLE_ALL`], [`NOTE_MAY_DISABLE_ALL_WOULD_CHANGE`], [`NOTE_OBJECTIVE_NOT_READ`].",
+          "description": "Machine-stable category, kebab-case: [`NOTE_NO_CONTROLLABLE_STEP`], [`NOTE_MAY_DISABLE_ALL`], [`NOTE_MAY_DISABLE_ALL_WOULD_CHANGE`], [`NOTE_OBJECTIVE_NOT_READ`], [`NOTE_CONTROLLER_DOES_NOT_ENFORCE`], [`NOTE_CONTROLLER_NOT_CHECKED`].",
           "type": "string"
         },
         "level": {
-          "description": "`\"scope-caveat\"`: the note says what the answer is about.",
+          "description": "`\"scope-caveat\"`: the note says what the answer is about. `\"soundness-caveat\"`: the note says the artifact is not what the answer suggests.",
           "type": "string"
         },
         "summary": {
@@ -1301,7 +1315,7 @@
       "$ref": "#/definitions/SynthesisDiagnostics"
     },
     "notes": {
-      "description": "What the answer is read with, typed (`kind`, `level`, `summary`, `detail`), and carried into `verdict.notes`: `no-controllable-step` when the answer is unrealizable and the formula restricts no controllable move (the answer is then about the plant as it stands, not about a controller), `may-disable-all` when the synthesis ran under `options.may_disable_all`, `may-disable-all-would-change` when the answer is unrealizable and that option would make it realizable, `objective-not-read` when the outcome is `unknown` because the `ltl` objective is not read as a game. Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.",
+      "description": "What the answer is read with, typed (`kind`, `level`, `summary`, `detail`), and carried into `verdict.notes`: `no-controllable-step` when the answer is unrealizable and the formula restricts no controllable move (the answer is then about the plant as it stands, not about a controller), `may-disable-all` when the synthesis ran under `options.may_disable_all`, `may-disable-all-would-change` when the answer is unrealizable and that option would make it realizable, `objective-not-read` when the outcome is `unknown` because the `ltl` objective is not read as a game, `controller-does-not-enforce` (level `soundness-caveat`, mununu#1433) when a controller exists and the one built in the mode that ran leaves a run that violates the objective (`verdict.strict_outcome` is then `unknown`), `controller-not-checked` when the controller was not checked against the objective, with the reason. Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.",
       "items": {
         "$ref": "#/definitions/SynthesisNote"
       },

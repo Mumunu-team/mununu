@@ -3507,14 +3507,21 @@ struct ContextSynthesizeArgs {
     #[arg(long)]
     minimize: bool,
     /// Extract a positional strategy: keep only one controllable transition per state.
-    /// Legacy flag — equivalent to `--mode functional`. When `--mode` is also
-    /// provided, `--mode` wins.
+    /// Legacy flag — equivalent to `--controller-mode functional`. When
+    /// `--controller-mode` is also provided, `--controller-mode` wins.
     #[arg(long = "extract-strategy")]
     extract_strategy: bool,
-    /// Controller extraction mode. Case-insensitive. One of:
-    /// `projection` (default), `functional`, `permissive`,
-    /// `signature-memory`, `product-game`, `parity-game`. Overrides
-    /// `--extract-strategy` when set.
+    /// Controller extraction mode. Case-insensitive. One of: `projection`, `functional`,
+    /// `permissive`, `signature-memory`, `product-game`, `parity-game`, `gr1`. Overrides
+    /// `--extract-strategy` when set. Left out, the mode follows the objective:
+    /// `projection` (every move between winning states) for an objective with no least
+    /// fixpoint, such as `ltl G b`; `functional` (one move per state, by progress) for one
+    /// with a least fixpoint, such as `ltl F b`, `G F b` or `G (a -> F b)`; `product-game`
+    /// for one with two or more (`functional` under `--may-disable-all`). The controller
+    /// is then checked against the objective. With no mode named, a controller that fails
+    /// the check is replaced by the first one of another mode that passes it. The report
+    /// names the mode that ran and says when the controller does not enforce the objective
+    /// (`diagnostics.controller_check` and `notes` in `--dump-json`).
     #[arg(long = "controller-mode", value_name = "NAME")]
     controller_mode: Option<String>,
     /// Let the controller withhold every controllable move of a state and idle there
@@ -3692,24 +3699,20 @@ fn known_automata(realized: &RealizedContext, wanted: &str) -> String {
 /// Precedence:
 /// 1. `--mode <name>` (if `Some`) is parsed case-insensitively.
 /// 2. Else, `--extract-strategy` → `Functional` (legacy mapping).
-/// 3. Else, `Projection` (default).
+/// 3. Else, `None`: synthesis chooses by the objective (mununu#1433) — `projection` for an
+///    objective with no least fixpoint, `functional` for one with a least fixpoint.
+///
+/// The precedence itself is `ControllerMode::requested`, shared with the API.
 fn parse_cli_controller_mode(
     mode: &Option<String>,
     extract_strategy: bool,
-) -> Result<mununu_core::context::ControllerMode, String> {
+) -> Result<Option<mununu_core::context::ControllerMode>, String> {
     use mununu_core::context::ControllerMode;
-    if let Some(name) = mode {
-        return ControllerMode::from_normalized_name(name).map_err(|other| {
-            format!(
-                "unknown controller mode '{other}' (valid: {})",
-                ControllerMode::names().join(", ")
-            )
-        });
-    }
-    Ok(if extract_strategy {
-        ControllerMode::Functional
-    } else {
-        ControllerMode::Projection
+    ControllerMode::requested(mode.as_deref(), extract_strategy).map_err(|other| {
+        format!(
+            "unknown controller mode '{other}' (valid: {})",
+            ControllerMode::names().join(", ")
+        )
     })
 }
 
@@ -3719,18 +3722,15 @@ mod cli_controller_mode_tests {
     use mununu_core::context::ControllerMode;
 
     #[test]
-    fn default_is_projection() {
-        assert_eq!(
-            parse_cli_controller_mode(&None, false).unwrap(),
-            ControllerMode::Projection
-        );
+    fn no_mode_named_leaves_the_choice_to_the_objective() {
+        assert_eq!(parse_cli_controller_mode(&None, false).unwrap(), None);
     }
 
     #[test]
     fn extract_strategy_maps_to_functional() {
         assert_eq!(
             parse_cli_controller_mode(&None, true).unwrap(),
-            ControllerMode::Functional
+            Some(ControllerMode::Functional)
         );
     }
 
@@ -3738,7 +3738,7 @@ mod cli_controller_mode_tests {
     fn explicit_mode_wins_over_extract_strategy() {
         assert_eq!(
             parse_cli_controller_mode(&Some("projection".into()), true).unwrap(),
-            ControllerMode::Projection
+            Some(ControllerMode::Projection)
         );
     }
 
@@ -3757,7 +3757,7 @@ mod cli_controller_mode_tests {
         for (name, expected) in cases {
             assert_eq!(
                 parse_cli_controller_mode(&Some(name.into()), false).unwrap(),
-                expected,
+                Some(expected),
                 "name `{name}`"
             );
         }
@@ -9909,6 +9909,11 @@ fn finish_synthesis<T: serde::Serialize>(
     let declared = mununu_core::run_verdict::DeclaredInputs::not_rtl();
     if as_json {
         emit_report(report, &declared, true)?;
+    } else {
+        // mununu#1433 — the text output has the same run-level verdict as the document, so
+        // `--strict` reads the report's notes (a controller that does not enforce its
+        // objective) on both output forms.
+        record_report_verdict(report, &declared)?;
     }
     ci_gate_exit(outcome, FailOn::None);
     Ok(())
@@ -10030,7 +10035,7 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
     // (assumptions + guarantees + signal directions) from the adapter IR, not
     // the combined μ-calculus formula the standard path realizes.
     let cli_mode = parse_cli_controller_mode(&args.controller_mode, args.extract_strategy)?;
-    if cli_mode == mununu_core::context::ControllerMode::Gr1 {
+    if cli_mode == Some(mununu_core::context::ControllerMode::Gr1) {
         return context_synthesize_gr1(&args);
     }
     // mununu#1415 — under `--json` stdout is the one JSON document; the prose goes to stderr.
@@ -10197,19 +10202,29 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
         hash = controller.structural_hash()
     );
 
+    // mununu#1433 — the mode that ran (the default follows the objective) and what the
+    // closed-loop check of its controller found. The check is decided per run, so it replaces
+    // the warning that used to be printed for every formula of alternation depth 2 ("the
+    // positional controller may not cycle through obligations"). A controller that does not
+    // enforce the objective, or was not checked, has its reason among the diagnostics below
+    // and, typed, in the report's `notes` and `verdict.notes`.
+    if let Some(mode) = synthesis.diagnostics.controller_mode {
+        say!("  Controller mode: {mode}");
+    }
+    if let Some(check) = &synthesis.diagnostics.controller_check {
+        say!(
+            "  Controller against the objective: {}",
+            match check {
+                mununu_core::context::ControllerCheck::Enforces => "enforces it (checked)",
+                mununu_core::context::ControllerCheck::Violates => "DOES NOT enforce it",
+                mununu_core::context::ControllerCheck::NotChecked(_) => "not checked",
+            }
+        );
+    }
+
     // Under `--json` the document carries the diagnostics.
     if !as_json {
         render_controller_diagnostics(&synthesis.diagnostics);
-    }
-
-    // Soundness trust-level warning for liveness on over-approximate models
-    if realized_formula.alternation_depth >= 2 {
-        eprintln!(
-            "  [SOUNDNESS WARNING] Trust level: LOW — formula has alternation depth {} \
-             (class: {:?}). The winning region is correct, but the positional controller \
-             may not cycle through obligations for liveness/GR(1) properties.",
-            realized_formula.alternation_depth, realized_formula.property_class
-        );
     }
 
     if args.soundness_report {
@@ -10527,7 +10542,8 @@ struct ControllerSynthesisJson {
     detail: Option<String>,
     controller: ControllerJson,
     diagnostics: Value,
-    /// What the answer is read with, typed; the run-level `verdict.notes` carries them.
+    /// What the answer is read with, typed (`kind`, `level`, `summary`, `detail`); the
+    /// run-level `verdict.notes` carries them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<mununu_core::context::SynthesisNote>,
 }
