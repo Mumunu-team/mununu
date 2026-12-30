@@ -1,7 +1,9 @@
 name: Review gate
 
-# A sensitive pull request carries a review written on the other machine, and a fix says which
-# defect class it belongs to (docs/policies/cross-host-review.md, docs/policies/fix-the-class.md).
+# A `soundness` pull request carries a review written on the other machine, of the head its
+# `Review-ready` line declares final, and a fix says which defect class it belongs to
+# (docs/policies/cross-host-review.md, docs/policies/fix-the-class.md). A run on a stack's top
+# pull request also posts the status of the pull requests its `Review-ready` line covers.
 # The verdict is posted as the commit status `review-gate` on the pull request's head, so that
 # branch protection can require it. The negative controls run first: a green gate is not vacuous.
 #
