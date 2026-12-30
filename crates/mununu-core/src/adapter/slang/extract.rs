@@ -53,6 +53,18 @@ pub fn extract_sva_with_declarations(
     sources: &[(String, String)],
     params: &[(String, String)],
 ) -> Result<(TranslationReport, Declarations), AdapterError> {
+    extract_sva_with_declarations_in(sources, params, &[])
+}
+
+/// [`extract_sva_with_declarations`] with the directories an `` `include `` is also looked up
+/// in, after the staged sources: the ones the lift of the same run searches (mununu#1445 — the
+/// lift read `--include-dir` and this front end did not, so a design the lift could read
+/// stopped here with "No such file or directory").
+pub fn extract_sva_with_declarations_in(
+    sources: &[(String, String)],
+    params: &[(String, String)],
+    more_include_dirs: &[PathBuf],
+) -> Result<(TranslationReport, Declarations), AdapterError> {
     if sources.is_empty() {
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
@@ -84,8 +96,9 @@ pub fn extract_sva_with_declarations(
         files.push(path);
     }
 
-    // The staging dir doubles as the include search path.
-    let include_dirs = vec![dir.path().to_path_buf()];
+    // The staging dir doubles as the include search path; the caller's directories follow it.
+    let mut include_dirs = vec![dir.path().to_path_buf()];
+    include_dirs.extend(more_include_dirs.iter().cloned());
     // mununu#722 — the preprocessed text rides along, so a hierarchical reference into a module
     // instantiated more than once can be read from the source it was written in.
     let (json, source) = run_ast_json_with_source(&bin, &files, &include_dirs, params)?;
@@ -170,5 +183,35 @@ mod tests {
                 .any(|t| t.recoverability_companion.is_some()),
             "the cover should carry an AG-EF recoverability companion"
         );
+    }
+    /// mununu#1445 — a header in a directory the caller named (`--include-dir`) is found by
+    /// the extraction, as the lift of the same run finds it. Without the directory the same
+    /// sources stop at the include, which is what the verb did before with the flag given.
+    #[test]
+    #[ignore = "requires the mununu-sva image (slang); run by the e2e sweep"]
+    fn e2e_x1445_the_extraction_reads_a_header_from_a_directory_the_caller_named() {
+        let inc = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            inc.path().join("checks.svh"),
+            "`define CHECK(name, a, b) name: assert property (@(posedge clk) a |-> b);\n",
+        )
+        .expect("write");
+        let sources = [(
+            "tiny.sv".to_string(),
+            "`include \"checks.svh\"\n\
+             module tiny (input logic clk, input logic a, input logic b);\n\
+             `CHECK(ap, a, b)\n\
+             endmodule\n"
+                .to_string(),
+        )];
+        let (report, _) =
+            extract_sva_with_declarations_in(&sources, &[], &[inc.path().to_path_buf()])
+                .expect("the header is found");
+        assert_eq!(report.total(), 1, "the macro's assertion");
+        assert_eq!(report.unsupported.len(), 0);
+        let Err(err) = extract_sva_with_declarations_in(&sources, &[], &[]) else {
+            panic!("no directory, no header");
+        };
+        assert!(err.message.contains("checks.svh"), "{}", err.message);
     }
 }

@@ -6051,13 +6051,20 @@ pub(crate) struct SharedExtraction {
 pub(crate) fn extract_front(
     sources: &[(String, String)],
     opts: &VerifyAutoOptions,
-    params: &[(String, String)],
-    top: Option<&str>,
+    yosys_opts: &YosysOptions,
 ) -> Result<SharedExtraction, AdapterError> {
+    let (params, top) = (&yosys_opts.params[..], yosys_opts.top.as_deref());
+    // mununu#1445 — the directories the lift of this run is given for an `include
+    // (`--include-dir`): a header the lift finds there, this front end finds too.
+    let include_dirs = &yosys_opts.extra_include_dirs;
     // mununu#717 — the SAME `--param` overrides the lift applies, or the SVA describes the design
     // at its parameter defaults.
     let (mut extraction, declarations) =
-        crate::adapter::slang::extract::extract_sva_with_declarations(sources, params)?;
+        crate::adapter::slang::extract::extract_sva_with_declarations_in(
+            sources,
+            params,
+            include_dirs,
+        )?;
     // mununu#988 / mununu#1001 — the immediate assertions with the lines the user wrote, before
     // anything reads them: the assumption plan and the notes then name the same statements alike.
     extraction.immediate_assertions =
@@ -6277,7 +6284,7 @@ pub(crate) fn prepare_model(
         declarations,
         ann_scan,
         predicate_hints,
-    } = extract_front(sources, opts, &yosys_opts.params, yosys_opts.top.as_deref())?;
+    } = extract_front(sources, opts, yosys_opts)?;
     // Phase 4 — `assume` statements: split off, guarantees relativized (the monitor itself is
     // emitted below, once the expressions it reads are minted); a row whose annotation head says
     // `assumes=ignore` keeps its formula.
