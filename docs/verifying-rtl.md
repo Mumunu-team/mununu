@@ -1125,9 +1125,39 @@ guarantees are checked without it — the stronger obligation. Every lossy step 
 WEAKER, never stronger: an obligation that reads `$past` is enforced only once that history is
 filled, and a `disable iff` voids the attempt at any of its cycles.
 
-**Vacuity.** `consistency` is decided by the engines: `contradictory` means no trace satisfies all
-applied assumptions — every HOLDS is then vacuous and each such property gets an
-`assumptions-contradictory` note. `consistent` means some trace satisfies them forever.
+**Vacuity: contradictory assumptions (mununu#1449).** `consistency` is decided by the engines, as
+one more property of the run (`AF ¬ok`: "every run eventually breaks an applied assumption"), on
+the model the run decides on, so with the declared reset held inactive and every `--pin` in place.
+`consistent` means some run satisfies the assumptions for ever. `contradictory` means none does:
+the assumptions contradict each other (`assume property (req && !req)`), the declared reset
+(`assume property (!rst_n)` under `--reset rst_n=low`), a pin (`assume property (req)` under
+`--pin req=0`), or the design itself from some cycle on (`assume property (!phase)` on a `phase`
+that toggles). A property that the engines answer HOLDS for under such assumptions was judged on no
+complete run, and it is **not reported as `holds`**: the row is `unknown` with
+`bottom_reason.kind = "contradictory-assumptions"` (`determinism: "reproducible"`) and
+`vacuity.kind = "assumptions-contradictory"`, the run's `verdict.outcome` and
+`verdict.strict_outcome` are `unknown`, and the exit code is the one of an undecided run, with or
+without `--strict`. The reason names the assumptions applied and what to do: `--assumes check` to
+see which assumption fails and at which cycle, `--assumes ignore` to judge the properties without
+them, or correct the `--reset` / `--pin` an assumption contradicts. Each such row also gets an
+`assumptions-contradictory` note and the `vacuous-guarantee` note every withheld pass gets.
+
+What is left as answered: a `violated` (an assumption that can be kept for some cycles leaves real
+prefixes on which an assertion can fail; a `cover` or an `EF` row is refuted when nothing is
+reachable under the assumptions, which says nothing about the design either: read it with the
+`assumptions` note beside it); a row that was not judged under the assumptions (`assumes=ignore`,
+or listed in `assumptions.unguarded`); and every row when the check itself did not decide
+(`consistency: "unknown"`: the verdicts stand, and the `assumptions` note says the consistency is
+unknown). `sv mutate` and a `verify` project's `sv-yosys` sources run this verb and read the same
+rows.
+
+The check is this verb's, for SVA `assume` statements. No other restriction is checked for
+leaving a run: a BTOR2 `constraint` that is never true (`btor2 verify`,
+`btor2 verify-recoverability`, `btor2 verify-liveness`), a `--fairness` atom that never recurs
+(`btor2 verify-liveness`, `sv verify-liveness`) and a `@mununu_assume GF` atom on this verb still
+give `holds` with nothing said (a mununu limitation); `btor2 verify-liveness --justice` is `holds`
+when no fair path exists, which is the HWMCC reading. `sv verify-liveness` and
+`sv verify-recoverability` do not apply the design's `assume` statements.
 
 **The report.** Assumptions never appear among `properties`, so `--expect-*`, `--fail-on` and the
 pass/fail totals count guarantees only. A note of kind `assumptions` lists what was applied: every
@@ -2510,7 +2540,7 @@ holds exactly when no reachable state starts a match of the antecedent.
 | no implication (`assert property (c)`), a `cover`, an `assume` | nothing to check |
 | a security-countermeasure chain under a fault posture | checked by the posture's own question (§"The fault-injection posture"), and reported the same way |
 | a `@mununu_guarantee` / template row, a row taken from `--resume-from` | not checked |
-| contradictory `assume` statements | an implication is withheld (no state satisfies its antecedent under them); every other HOLDS keeps the `assumptions-contradictory` caveat |
+| contradictory `assume` statements | every HOLDS judged under them is withheld (mununu#1449, §"Vacuity: contradictory assumptions"): an implication as `vacuous-antecedent` when this check reaches it first (no state satisfies its antecedent under them), every other one as `contradictory-assumptions` |
 | any assertion under a `disable iff` that is true at every cycle of the run | not asked: the row is withheld as `never-checked-disable-iff` (next section) |
 
 `btor2 verify` and the `verify` project path take a formula the user wrote, with no antecedent to

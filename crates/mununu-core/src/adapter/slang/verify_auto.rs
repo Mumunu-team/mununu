@@ -408,6 +408,13 @@ pub enum VacuityKind {
     /// ([`crate::adapter::btor2::held_in_reset::held_in_reset`]). Nothing out of reset was
     /// checked. Established from the model the run decided on, with no engine question.
     HeldInReset,
+    /// mununu#1449 (the ruling of 2026-12-30) — the row was judged under the applied `assume`
+    /// statements, and the run's own consistency check found them contradictory: every run of
+    /// the design, as the run set it up (declared reset, pins), eventually breaks one. A HOLDS
+    /// relativized to them is a statement about no complete run. Established by
+    /// [`finish_assumptions`] from [`AssumptionReport::consistency`], with no further engine
+    /// question.
+    AssumptionsContradictory,
 }
 
 impl VacuityKind {
@@ -419,9 +426,15 @@ impl VacuityKind {
             Self::AntecedentUnreachable => "antecedent-unreachable",
             Self::DisableNeverEnabled => DISABLE_IFF_NEVER_ENABLED,
             Self::HeldInReset => crate::adapter::btor2::held_in_reset::HELD_IN_RESET,
+            Self::AssumptionsContradictory => ASSUMPTIONS_CONTRADICTORY,
         }
     }
 }
+
+/// The tag of [`VacuityKind::AssumptionsContradictory`], and the kind of the per-row note.
+pub const ASSUMPTIONS_CONTRADICTORY: &str = "assumptions-contradictory";
+/// The tag of [`BottomReason::ContradictoryAssumptions`].
+pub const CONTRADICTORY_ASSUMPTIONS: &str = "contradictory-assumptions";
 
 /// A concrete counterexample for a `Violated` property: a `prefix` from the reset state,
 /// each state a list of `(register, value)` pairs in register order — into a repeating
@@ -841,7 +854,8 @@ pub struct AssumptionReport {
     /// Guarantees checked WITHOUT the assumptions because their formula could not be relativized.
     pub unguarded: Vec<(String, String)>,
     /// `consistent` (some trace satisfies every applied assumption forever), `contradictory`
-    /// (none does: every HOLDS is vacuous) or `unknown`; `None` when nothing was applied.
+    /// (none does: a HOLDS judged under them is vacuous and is withheld, mununu#1449) or
+    /// `unknown`; `None` when nothing was applied.
     pub consistency: Option<String>,
     /// Rows whose annotation head says `assumes=ignore` (2026-10-30), by ROW NAME, with what the
     /// modifier did in this run: under `--assumes precondition` with applied assumptions the row
@@ -1072,7 +1086,10 @@ fn plan_concurrent_assumptions(
 
 /// Phase 4 — turn the internal consistency property into [`AssumptionReport::consistency`],
 /// remove it from the report, and scope the verdicts: a `contradictory` set of assumptions makes
-/// every HOLDS vacuous, which each such property is told.
+/// every HOLDS under them vacuous, and each is withheld ([`flag_contradictory_assumptions`],
+/// mununu#1449). The one place the run's assumption summary is folded: every path of
+/// `sv verify-auto` (single engine, portfolio, resumed) passes through it once, with the
+/// report's verdicts final.
 pub(crate) fn finish_assumptions(report: &mut AutoVerifyReport) {
     if let Some(i) = report
         .properties
@@ -1092,6 +1109,13 @@ pub(crate) fn finish_assumptions(report: &mut AutoVerifyReport) {
     report
         .notes
         .retain(|n| n.property.as_deref() != Some(ASSUMPTION_CONSISTENCY_PROPERTY));
+    // A resumed run overlays the row before it is folded (mununu#1449): it is not a row of
+    // the report, so it is not listed among the resumed ones either.
+    report.resumed.remove(ASSUMPTION_CONSISTENCY_PROPERTY);
+    for n in &mut report.notes {
+        n.items
+            .retain(|i| !i.starts_with(ASSUMPTION_CONSISTENCY_PROPERTY));
+    }
     let a = &report.assumptions;
     if a.mode.is_empty() {
         return;
@@ -1148,8 +1172,9 @@ pub(crate) fn finish_assumptions(report: &mut AutoVerifyReport) {
         kind: "assumptions".to_string(),
         level: NoteLevel::ScopeCaveat,
         summary: match a.consistency.as_deref() {
-            Some("contradictory") => "the applied assumptions are CONTRADICTORY: no trace \
-                                      satisfies them all, so every HOLDS is vacuous"
+            Some("contradictory") => "the applied assumptions are CONTRADICTORY: no run \
+                                      satisfies them all, so a HOLDS under them is vacuous \
+                                      and is reported unknown"
                 .to_string(),
             Some(c) => format!(
                 "{} assumption(s) applied as preconditions (consistency: {c})",
@@ -1162,27 +1187,75 @@ pub(crate) fn finish_assumptions(report: &mut AutoVerifyReport) {
         property: None,
     });
     if contradictory {
-        let holds: Vec<String> = report
-            .properties
-            .iter()
-            .filter(|p| matches!(p.outcome, VerifyOutcome::Holds))
-            .map(|p| p.name.clone())
-            .collect();
-        for name in holds {
-            report.notes.push(VerificationNote {
-                kind: "assumptions-contradictory".to_string(),
-                level: NoteLevel::ScopeCaveat,
-                summary: format!("{name}: HOLDS vacuously — the assumptions admit no trace"),
-                detail: "Every trace eventually breaks an applied assumption, so a guarantee \
-                         relativized to them holds on nothing. Fix the assumptions or run with \
-                         --assumes check on `sv verify-auto` to see which one fails."
-                    .to_string(),
-                items: Vec::new(),
-                property: Some(name),
-            });
-        }
+        flag_contradictory_assumptions(report);
     }
     refresh_coverage_summary(report);
+}
+
+/// The text of an `assumptions-contradictory` finding (mununu#1449): what was shown and what
+/// the user can change, in the user's own terms (Failure Paths, rule 4).
+fn contradictory_assumptions_detail(applied: &[String]) -> String {
+    format!(
+        "VACUOUS — the `assume` statements applied to this run ({}) contradict each other or \
+         the run's set-up: every run of the design eventually breaks one of them, so this \
+         property was judged on no complete run and holds whatever it says. Run with \
+         --assumes check on `sv verify-auto` to see which assumption fails and at which cycle, \
+         or with --assumes ignore on `sv verify-auto` to judge the properties without them; \
+         if an assumption contradicts the declared reset (`--reset`) or a pinned input \
+         (`--pin`), correct the \
+         one that is wrong.",
+        applied.join(", ")
+    )
+}
+
+/// mununu#1449 (the ruling of 2026-12-30) — a HOLDS under assumptions the run found
+/// contradictory is withheld: each row that holds and was judged under the assumptions (its
+/// formula reads the monitor signal; an `assumes=ignore` row and a row whose formula could not
+/// be guarded were judged on every run and keep their verdict) gets the
+/// `assumptions-contradictory` finding, and [`withhold_vacuous_passes`] reports it `unknown`
+/// (`contradictory-assumptions`). It overrides an earlier finding on the row: "judged on no
+/// run" is the stronger fact. Only a HOLDS is touched. Starts no search; idempotent.
+///
+/// A VIOLATED is left as answered, and one is possible: the consistency property is
+/// `AF ¬ok` ("every run eventually breaks an assumption"), and a guarantee is judged on the
+/// prefixes along which the assumptions have held so far ([`super::assume_guarantee`]), so
+/// assumptions that can be kept for some cycles and then cannot leave real prefixes on which
+/// an assertion can fail, and an existential row (`cover`, `EF`) is refuted when nothing is
+/// reachable under them.
+// SOUNDNESS: withholding a HOLDS cannot report a property the design violates as holding (the
+// argument at [`reported_outcome`]). Cases: every outcome beside the finding, and the rows
+// that are not judged under the assumptions, in
+// `x1449_a_holds_under_contradictory_assumptions_is_withheld_and_nothing_else_is`.
+fn flag_contradictory_assumptions(report: &mut AutoVerifyReport) {
+    use crate::adapter::btor2::assume_monitor::ASSUME_OK_SYMBOL;
+    let detail = contradictory_assumptions_detail(&report.assumptions.applied);
+    let mut flagged: Vec<String> = Vec::new();
+    for p in report.properties.iter_mut().filter(|p| {
+        matches!(p.outcome, VerifyOutcome::Holds) && p.formula.contains(ASSUME_OK_SYMBOL)
+    }) {
+        p.vacuity = Some(VacuityFinding {
+            kind: VacuityKind::AssumptionsContradictory,
+            witness: p.name.clone(),
+            detail: detail.clone(),
+        });
+        flagged.push(p.name.clone());
+    }
+    withhold_vacuous_passes(report);
+    refresh_vacuity_notes(report);
+    report.notes.retain(|n| n.kind != ASSUMPTIONS_CONTRADICTORY);
+    for name in flagged {
+        report.notes.push(VerificationNote {
+            kind: ASSUMPTIONS_CONTRADICTORY.to_string(),
+            level: NoteLevel::ScopeCaveat,
+            summary: format!(
+                "{name}: the engines' HOLDS is withheld (reported unknown) — the assumptions \
+                 admit no run"
+            ),
+            detail: detail.clone(),
+            items: Vec::new(),
+            property: Some(name),
+        });
+    }
 }
 
 impl AutoVerifyReport {
@@ -2171,6 +2244,8 @@ pub(super) fn refresh_vacuity_notes(report: &mut AutoVerifyReport) {
                             "its `disable iff` is true at every cycle of this run — never checked",
                         VacuityKind::HeldInReset =>
                             "the run holds the design in reset — nothing out of reset was checked",
+                        VacuityKind::AssumptionsContradictory =>
+                            "the applied assumptions admit no run — checked on nothing",
                     },
                     v.witness
                 ),
@@ -7200,6 +7275,7 @@ pub(crate) fn is_withheld_vacuous(p: &PropertyVerdict) -> bool {
             BottomReason::VacuousAntecedent { .. }
                 | BottomReason::NeverCheckedDisableIff { .. }
                 | BottomReason::HeldInReset { .. }
+                | BottomReason::ContradictoryAssumptions { .. }
         )
     )
 }
@@ -7213,12 +7289,16 @@ pub(crate) fn is_withheld_vacuous(p: &PropertyVerdict) -> bool {
 /// | `antecedent-unreachable` | withheld, `vacuous-antecedent` (mununu#1411) |
 /// | `disable-iff-never-enabled` | withheld, `never-checked-disable-iff` (mununu#1426) |
 /// | `held-in-reset` | withheld, `held-in-reset` (mununu#1410, the ruling of 2026-12-30) |
+/// | `assumptions-contradictory` | withheld, `contradictory-assumptions` (mununu#1449, the ruling of 2026-12-30) |
 /// | `invariant-target`, `witness-refuted` | kept: a recoverability guarantee, not covered by the rule as stated (open for a ruling) |
 pub(crate) fn withheld_reason(kind: VacuityKind, detail: String) -> Option<BottomReason> {
     match kind {
         VacuityKind::AntecedentUnreachable => Some(BottomReason::VacuousAntecedent { detail }),
         VacuityKind::DisableNeverEnabled => Some(BottomReason::NeverCheckedDisableIff { detail }),
         VacuityKind::HeldInReset => Some(BottomReason::HeldInReset { detail }),
+        VacuityKind::AssumptionsContradictory => {
+            Some(BottomReason::ContradictoryAssumptions { detail })
+        }
         VacuityKind::InvariantTarget | VacuityKind::WitnessRefuted => None,
     }
 }
@@ -10433,6 +10513,15 @@ pub enum BottomReason {
         /// The tie, the registers it freezes, and what to declare instead.
         detail: String,
     },
+    /// mununu#1449 — the row was judged under `assume` statements the run's own consistency
+    /// check found contradictory (no run of the design keeps them all for ever). The engines'
+    /// answer was HOLDS; it is withheld by the same rule as [`Self::VacuousAntecedent`] and
+    /// settled the same way ([`is_withheld_vacuous`]). The row keeps its
+    /// `assumptions-contradictory` finding.
+    ContradictoryAssumptions {
+        /// The assumptions applied and what the user can change.
+        detail: String,
+    },
     NotAttempted,
 }
 
@@ -10679,6 +10768,7 @@ impl BottomReason {
             | Self::VacuousAntecedent { .. }
             | Self::NeverCheckedDisableIff { .. }
             | Self::HeldInReset { .. }
+            | Self::ContradictoryAssumptions { .. }
             | Self::RescueNotRun { .. }
             | Self::NotAttempted => BottomDeterminism::Reproducible,
         }
@@ -10708,6 +10798,7 @@ impl BottomReason {
             Self::VacuousAntecedent { .. } => "vacuous-antecedent",
             Self::NeverCheckedDisableIff { .. } => "never-checked-disable-iff",
             Self::HeldInReset { .. } => crate::adapter::btor2::held_in_reset::HELD_IN_RESET,
+            Self::ContradictoryAssumptions { .. } => CONTRADICTORY_ASSUMPTIONS,
             Self::RecoverabilityNotDecided { .. } => "recoverability-not-decided",
             Self::RescueNotRun { .. } => "rescue-not-run",
             Self::NotAttempted => "not-attempted",
@@ -19638,6 +19729,7 @@ module uart_tx(); endmodule"#;
             Some(VacuityKind::AntecedentUnreachable),
             Some(VacuityKind::DisableNeverEnabled),
             Some(VacuityKind::HeldInReset),
+            Some(VacuityKind::AssumptionsContradictory),
         ];
         for o in &outcomes {
             for k in kinds {
@@ -19646,7 +19738,8 @@ module uart_tx(); endmodule"#;
                     Some(
                         VacuityKind::AntecedentUnreachable
                         | VacuityKind::DisableNeverEnabled
-                        | VacuityKind::HeldInReset,
+                        | VacuityKind::HeldInReset
+                        | VacuityKind::AssumptionsContradictory,
                     ) => {
                         matches!(o, VerifyOutcome::Holds)
                     }
@@ -20210,12 +20303,14 @@ module uart_tx(); endmodule"#;
             VacuityKind::AntecedentUnreachable,
             VacuityKind::DisableNeverEnabled,
             VacuityKind::HeldInReset,
+            VacuityKind::AssumptionsContradictory,
         ];
         let expected = |k: VacuityKind| match k {
             // Exhaustive: a new source must say here what its pass is reported as.
             VacuityKind::AntecedentUnreachable => Some("vacuous-antecedent"),
             VacuityKind::DisableNeverEnabled => Some("never-checked-disable-iff"),
             VacuityKind::HeldInReset => Some("held-in-reset"),
+            VacuityKind::AssumptionsContradictory => Some("contradictory-assumptions"),
             VacuityKind::InvariantTarget | VacuityKind::WitnessRefuted => None,
         };
         let outcomes = [
@@ -20282,6 +20377,277 @@ module uart_tx(); endmodule"#;
                 }
             }
         }
+    }
+
+    /// The rows of the mununu#1449 seam tests: `name`, the formula as the run judged it, the
+    /// engines' answer.
+    fn x1449_row(name: &str, formula: &str, outcome: VerifyOutcome) -> PropertyVerdict {
+        PropertyVerdict {
+            name: name.into(),
+            label: None,
+            kind: SvaKind::Assert,
+            formula: formula.into(),
+            outcome,
+            seeded_predicates: Vec::new(),
+            counterexample: None,
+            bottom_reason: None,
+            decided_by: Some("exact-symbolic".into()),
+            vacuity: None,
+            portfolio: None,
+        }
+    }
+
+    /// A report as the engines leave it: the rows of every outcome judged under the
+    /// assumptions, a row judged on every run (`assumes=ignore`: its formula does not read the
+    /// monitor), and the internal consistency row with `consistency_row` for its answer.
+    fn x1449_report(consistency_row: VerifyOutcome) -> AutoVerifyReport {
+        const GUARDED: &str = "nu X. (((!(mununu_assume_ok)) || q == 0) && [] X)";
+        AutoVerifyReport {
+            properties: vec![
+                x1449_row("holds_under", GUARDED, VerifyOutcome::Holds),
+                x1449_row(
+                    "violated_under",
+                    GUARDED,
+                    VerifyOutcome::Violated { false_cells: 1 },
+                ),
+                x1449_row(
+                    "unknown_under",
+                    GUARDED,
+                    VerifyOutcome::Unknown { unknown_cells: 0 },
+                ),
+                x1449_row(
+                    "skipped_under",
+                    GUARDED,
+                    VerifyOutcome::Skipped { reason: "r".into() },
+                ),
+                x1449_row(
+                    "holds_on_every_run",
+                    "nu X. ((q == 0) && [] X)",
+                    VerifyOutcome::Holds,
+                ),
+                x1449_row(
+                    ASSUMPTION_CONSISTENCY_PROPERTY,
+                    "mu Y. ((!(mununu_assume_ok)) || [] Y)",
+                    consistency_row,
+                ),
+            ],
+            assumptions: AssumptionReport {
+                mode: "precondition".into(),
+                applied: vec!["m_on".into(), "m_off".into()],
+                exempt: vec![("holds_on_every_run".into(), "judged on every trace".into())],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// mununu#1449 — the rule at the place every path of `sv verify-auto` folds the
+    /// assumption summary. With the consistency check answering "every run breaks an
+    /// assumption", the one HOLDS judged under the assumptions is reported `unknown` with
+    /// `contradictory-assumptions`, keeps its finding and is settled (no re-plan takes it); a
+    /// VIOLATED, an undecided row, a skipped row and a HOLDS judged on every run are reported
+    /// as answered. With the check answering "consistent", or not deciding, nothing is
+    /// withheld: an abstention of the check is not a vacuous pass. A second fold changes
+    /// nothing. The run-level object, derived as the CLI and the route derive it, is `unknown`
+    /// in both readings. On the parent commit the row shipped `holds` beside a note that said
+    /// it was vacuous.
+    #[test]
+    fn x1449_a_holds_under_contradictory_assumptions_is_withheld_and_nothing_else_is() {
+        use crate::run_verdict::{DeclaredInputs, RunVerdict, verb_for_cli};
+        let labels = |r: &AutoVerifyReport| -> Vec<(String, &'static str, Option<&'static str>)> {
+            r.properties
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        p.outcome.label(),
+                        p.bottom_reason.as_ref().map(BottomReason::tag),
+                    )
+                })
+                .collect()
+        };
+        let answered = |r: &AutoVerifyReport| -> Vec<(String, &'static str, Option<&'static str>)> {
+            r.properties
+                .iter()
+                .filter(|p| p.name != ASSUMPTION_CONSISTENCY_PROPERTY)
+                .map(|p| (p.name.clone(), p.outcome.label(), None))
+                .collect()
+        };
+        let verb = verb_for_cli("sv verify-auto").expect("a verdict verb");
+        let run_verdict = |report: &AutoVerifyReport| {
+            let doc = serde_json::json!({
+                "properties": report.properties.iter().map(|p| serde_json::json!({
+                    "name": p.name, "formula": p.formula, "outcome": p.outcome.label(),
+                })).collect::<Vec<_>>(),
+                "unsupported": [],
+                "notes": report.notes.iter().map(|n| serde_json::json!({
+                    "kind": n.kind, "level": n.level.label(), "summary": n.summary,
+                    "property": n.property,
+                })).collect::<Vec<_>>(),
+            });
+            RunVerdict::derive(
+                &doc,
+                &DeclaredInputs::rtl(verb, &["rst_n=low".to_string()], &[]),
+            )
+        };
+
+        // Contradictory.
+        let mut contra = x1449_report(VerifyOutcome::Holds);
+        finish_assumptions(&mut contra);
+        assert_eq!(
+            contra.assumptions.consistency.as_deref(),
+            Some("contradictory")
+        );
+        assert_eq!(
+            labels(&contra),
+            vec![
+                (
+                    "holds_under".to_string(),
+                    "unknown",
+                    Some("contradictory-assumptions")
+                ),
+                ("violated_under".to_string(), "violated", None),
+                ("unknown_under".to_string(), "unknown", None),
+                ("skipped_under".to_string(), "skipped", None),
+                ("holds_on_every_run".to_string(), "holds", None),
+            ]
+        );
+        let withheld = &contra.properties[0];
+        assert!(is_withheld_vacuous(withheld));
+        assert_eq!(
+            withheld.vacuity.as_ref().map(|v| v.kind.tag()),
+            Some("assumptions-contradictory")
+        );
+        let reason = withheld
+            .bottom_reason
+            .as_ref()
+            .map(BottomReason::one_line)
+            .unwrap_or_default();
+        // The remedy is one the verb has, in the user's names (Failure Paths, rule 4).
+        for needle in [
+            "m_on, m_off",
+            "--assumes check",
+            "--assumes ignore",
+            "--reset",
+            "--pin",
+        ] {
+            assert!(reason.contains(needle), "{needle}: {reason}");
+        }
+        for kind in ["assumptions-contradictory", "vacuous-guarantee"] {
+            let about: Vec<_> = contra
+                .notes
+                .iter()
+                .filter(|n| n.kind == kind)
+                .map(|n| n.property.as_deref())
+                .collect();
+            assert_eq!(about, vec![Some("holds_under")], "{kind}");
+        }
+        assert!(
+            contra
+                .notes
+                .iter()
+                .all(|n| !n.summary.contains("HOLDS vacuously")),
+            "no note calls a withheld row a HOLDS"
+        );
+        // A run of only the withheld row is `unknown` in both readings; so is the whole
+        // report's default reading short of its violation.
+        let mut alone = contra.clone();
+        alone.properties.truncate(1);
+        let v = run_verdict(&alone);
+        assert_eq!(v.outcome, crate::verdict::PropertyVerdict::Unknown);
+        assert_eq!(v.strict_outcome, crate::verdict::PropertyVerdict::Unknown);
+        // Idempotent.
+        let once = contra.clone();
+        finish_assumptions(&mut contra);
+        assert_eq!(labels(&contra), labels(&once));
+        assert_eq!(contra.notes.len(), once.notes.len());
+
+        // Consistent, and a check that did not decide: every row as answered.
+        for (row, consistency) in [
+            (VerifyOutcome::Violated { false_cells: 1 }, "consistent"),
+            (VerifyOutcome::Unknown { unknown_cells: 0 }, "unknown"),
+            (VerifyOutcome::Skipped { reason: "r".into() }, "unknown"),
+        ] {
+            let mut report = x1449_report(row);
+            let before = answered(&report);
+            finish_assumptions(&mut report);
+            assert_eq!(report.assumptions.consistency.as_deref(), Some(consistency));
+            assert_eq!(labels(&report), before, "{consistency}");
+            assert!(
+                report
+                    .notes
+                    .iter()
+                    .all(|n| n.kind != "assumptions-contradictory"),
+                "{consistency}"
+            );
+        }
+        let mut holds_alone = x1449_report(VerifyOutcome::Violated { false_cells: 1 });
+        finish_assumptions(&mut holds_alone);
+        holds_alone.properties.truncate(1);
+        assert_eq!(
+            run_verdict(&holds_alone).strict_outcome,
+            crate::verdict::PropertyVerdict::Holds,
+            "a legitimate assumption keeps its holds"
+        );
+    }
+
+    /// mununu#1449 — a resumed run. The killed run's breadcrumb decided the consistency row
+    /// (HOLDS: contradictory) and `holds_under`; the resumed run skips both, the overlay
+    /// brings their verdicts back, and the fold that follows withholds the HOLDS. Folded
+    /// before the overlay (the parent's order), the consistency read `unknown` and the resumed
+    /// HOLDS shipped. The internal row is not listed among the resumed ones.
+    #[test]
+    fn x1449_a_resumed_holds_under_contradictory_assumptions_is_withheld() {
+        use crate::adapter::resume::{ResumePlan, ResumedVerdict};
+        let build = "e7a5b21c0ffee0000000000000000000000000000".to_string();
+        let mut plan = ResumePlan {
+            build: build.clone(),
+            ..ResumePlan::default()
+        };
+        for name in ["holds_under", ASSUMPTION_CONSISTENCY_PROPERTY] {
+            plan.resumed.insert(
+                name.into(),
+                ResumedVerdict {
+                    outcome: VerifyOutcome::Holds,
+                    build: build.clone(),
+                    phase: "merged".into(),
+                },
+            );
+        }
+        let mut report = x1449_report(VerifyOutcome::Unknown { unknown_cells: 0 });
+        for p in report
+            .properties
+            .iter_mut()
+            .filter(|p| plan.resumed.contains_key(&p.name))
+        {
+            p.outcome = VerifyOutcome::Unknown { unknown_cells: 0 };
+            p.bottom_reason = Some(BottomReason::NotAttempted);
+        }
+        // The order of `planner::entry::verify_auto_with`.
+        apply_resume(&mut report, &plan);
+        finish_assumptions(&mut report);
+        assert_eq!(
+            report.assumptions.consistency.as_deref(),
+            Some("contradictory")
+        );
+        let row = &report.properties[0];
+        assert_eq!(row.name, "holds_under");
+        assert_eq!(row.outcome.label(), "unknown");
+        assert_eq!(
+            row.bottom_reason.as_ref().map(BottomReason::tag),
+            Some("contradictory-assumptions")
+        );
+        assert_eq!(
+            report.resumed.keys().collect::<Vec<_>>(),
+            vec!["holds_under"]
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .all(|n| n.items.iter().all(|i| !i.contains("mununu_assumption"))),
+            "the internal row is named nowhere"
+        );
     }
 
     /// mununu#1426 — which properties a never-enabled `disable iff` leaves unchecked, and what
@@ -23977,7 +24343,7 @@ endmodule
     ///   VIOLATED); under `assume req |=> req`, `held |-> req` HOLDS; the set is `consistent`.
     /// - check: the guarantees are VIOLATED and each assumption is checked (VIOLATED).
     /// - ignore: the guarantees are VIOLATED and the assumptions are listed as not applied.
-    /// - `assume req` + `assume !req`: `contradictory`, and every HOLDS is flagged vacuous.
+    /// - `assume req` + `assume !req`: `contradictory`, and every HOLDS is withheld (mununu#1449).
     #[test]
     #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
     fn e2e_assumes_are_applied_as_preconditions() {
@@ -24078,6 +24444,133 @@ endmodule
                 .iter()
                 .any(|n| n.kind == "assumptions-contradictory"),
             "every vacuous HOLDS is flagged"
+        );
+        // mununu#1449 — and none of them is reported: no row holds, the false twin included.
+        for p in &contra.properties {
+            assert!(
+                matches!(p.outcome, VerifyOutcome::Unknown { .. }) && is_withheld_vacuous(p),
+                "{:?}: {:?} {:?}",
+                p.label,
+                p.outcome,
+                p.bottom_reason
+            );
+        }
+    }
+
+    /// mununu#1449 — a HOLDS under assumptions the run finds contradictory is `unknown` with
+    /// `contradictory-assumptions`, through the verb's own entry and on the default portfolio.
+    /// The issue's module: a lock state `3` the design reaches by `abort`, so `p_nolock`
+    /// (`state != 3`) is false of the design. The ways the assumptions come to admit no run:
+    ///
+    /// - alone (`assume property (req && !req)`);
+    /// - against the declared reset (`assume property (!rst_n)` under `--reset rst_n=low`);
+    /// - against a pin (`assume property (req)` under `--pin req=0`);
+    /// - only after the first cycle (`assume property (!phase)`: `phase` starts at 0 and
+    ///   toggles, so the assumption holds at cycle 0 and can never hold at cycle 1).
+    ///
+    /// In each the consistency is `contradictory` and the row is not `holds`. A legitimate
+    /// assumption (`assume property (!abort)`, which makes `p_nolock` true) is `consistent`
+    /// and the row HOLDS. Without the assumptions (`--assumes ignore`) the row is VIOLATED.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1449_a_holds_under_contradictory_assumptions_is_unknown() {
+        let module = |assume: &str| {
+            format!(
+                "module h5 (input logic clk, input logic rst_n, input logic req,\n\
+                 input logic ack, input logic abort, output logic idle);\n\
+                   logic [1:0] state; logic phase; logic [1:0] cnt;\n\
+                   always_ff @(posedge clk) begin\n\
+                     if (!rst_n) begin state <= 2'd0; phase <= 1'b0; cnt <= 2'd0; end\n\
+                     else begin\n\
+                       phase <= ~phase;\n\
+                       case (state)\n\
+                         2'd0: if (req) state <= 2'd1;\n\
+                         2'd1: if (ack && phase) begin state <= 2'd2; cnt <= 2'd3; end\n\
+                               else if (abort) state <= 2'd3;\n\
+                         2'd2: if (cnt == 2'd0) state <= 2'd0; else cnt <= cnt - 2'd1;\n\
+                         2'd3: state <= 2'd3;\n\
+                       endcase\n\
+                     end\n\
+                   end\n\
+                   assign idle = (state == 2'd0);\n\
+                   a_env: assume property (@(posedge clk) {assume});\n\
+                   p_nolock: assert property (@(posedge clk) state != 2'd3);\n\
+                 endmodule\n"
+            )
+        };
+        let run = |assume: &str, pins: &[(&str, u64)], mode: AssumeMode| {
+            let sources = vec![("h5.sv".to_string(), module(assume))];
+            let yopts = YosysOptions {
+                top: Some("h5".to_string()),
+                ..Default::default()
+            };
+            let opts = VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                config_values: pins.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+                portfolio: Some(PortfolioMode::Sequential),
+                assume_mode: mode,
+                ..Default::default()
+            };
+            let report = verify_auto(&sources, &yopts, &opts).expect("verify_auto runs");
+            eprintln!("--- `{assume}` {pins:?} {mode:?}: {:?}", report.assumptions);
+            for p in &report.properties {
+                eprintln!(
+                    "  {:?}: {:?} {:?}",
+                    p.label,
+                    p.outcome,
+                    p.bottom_reason.as_ref().map(BottomReason::tag)
+                );
+            }
+            assert_eq!(report.properties.len(), 1, "the one assertion");
+            report
+        };
+        for (way, assume, pins) in [
+            ("alone", "req && !req", &[][..]),
+            ("against the declared reset", "!rst_n", &[][..]),
+            ("against a pin", "req", &[("req", 0)][..]),
+            ("only after the first cycle", "!phase", &[][..]),
+        ] {
+            let report = run(assume, pins, AssumeMode::Precondition);
+            assert_eq!(
+                report.assumptions.consistency.as_deref(),
+                Some("contradictory"),
+                "{way}"
+            );
+            let row = &report.properties[0];
+            assert!(
+                matches!(row.outcome, VerifyOutcome::Unknown { .. }),
+                "{way}: {:?}",
+                row.outcome
+            );
+            assert_eq!(
+                row.bottom_reason.as_ref().map(BottomReason::tag),
+                Some(CONTRADICTORY_ASSUMPTIONS),
+                "{way}"
+            );
+            assert_eq!(
+                row.vacuity.as_ref().map(|v| v.kind),
+                Some(VacuityKind::AssumptionsContradictory),
+                "{way}"
+            );
+        }
+        let legitimate = run("!abort", &[], AssumeMode::Precondition);
+        assert_eq!(
+            legitimate.assumptions.consistency.as_deref(),
+            Some("consistent")
+        );
+        assert!(
+            matches!(legitimate.properties[0].outcome, VerifyOutcome::Holds),
+            "{:?}",
+            legitimate.properties[0].outcome
+        );
+        let ignored = run("req && !req", &[], AssumeMode::Ignore);
+        assert!(
+            matches!(
+                ignored.properties[0].outcome,
+                VerifyOutcome::Violated { .. }
+            ),
+            "{:?}",
+            ignored.properties[0].outcome
         );
     }
 

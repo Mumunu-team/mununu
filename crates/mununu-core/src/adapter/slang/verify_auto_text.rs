@@ -1501,7 +1501,8 @@ impl BottomReason {
             ),
             Self::VacuousAntecedent { detail }
             | Self::NeverCheckedDisableIff { detail }
-            | Self::HeldInReset { detail } => {
+            | Self::HeldInReset { detail }
+            | Self::ContradictoryAssumptions { detail } => {
                 format!(
                     "the engines answered HOLDS, and it is withheld: {detail} Re-running \
                      cannot change it."

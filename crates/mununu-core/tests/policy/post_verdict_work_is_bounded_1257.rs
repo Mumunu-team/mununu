@@ -47,6 +47,8 @@ const BUDGET_MARKERS: &[&str] = &[
 /// The `crate::adapter::` paths a pass that starts no search may name: parsing, cone walks,
 /// shape reductions and the resume plan. Each is a prefix.
 const NO_SEARCH_PATHS: &[&str] = &[
+    // The name of the monitor signal: a constant.
+    "btor2::assume_monitor::ASSUME_OK_SYMBOL",
     "btor2::ast::",
     "btor2::dep_graph::",
     // One pass over the model per tie, and a constant fold; no engine.
@@ -78,6 +80,7 @@ enum Time {
 /// Every pass of the file, in the file's order.
 const PASSES: &[(&str, Time)] = &[
     ("finish_assumptions", Time::NoSearch),
+    ("flag_contradictory_assumptions", Time::NoSearch),
     ("refresh_coverage_summary", Time::NoSearch),
     ("attach_engine_failure_reason", Time::NoSearch),
     ("flag_self_contradictory_verdicts", Time::NoSearch),
