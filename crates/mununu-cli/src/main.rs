@@ -10143,6 +10143,7 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
                 extract_strategy: args.extract_strategy,
                 mode: parse_cli_controller_mode(&args.controller_mode, args.extract_strategy)?,
                 may_disable_all,
+                surface: mununu_core::context::SynthesisSurface::Cli,
             },
         )
         .map_err(|err| format!("controller synthesis failed: {err}"))?;
@@ -10158,9 +10159,14 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
         formula_name,
         args.automaton
     );
+    // mununu#1427 — "not decided" is its own answer, never printed as "no".
     say!(
         "  Realizable: {}",
-        if synthesis.realizable { "yes" } else { "no" }
+        match (&synthesis.not_decided, synthesis.realizable) {
+            (Some(_), _) => "not decided",
+            (None, true) => "yes",
+            (None, false) => "no",
+        }
     );
     say!(
         "  Controller states: {} (initial: {})",
@@ -10499,9 +10505,12 @@ fn ensure_parent_dir(path: &Path) -> io::Result<()> {
 struct ControllerSynthesisJson {
     automaton: String,
     formula: String,
-    /// The verdict envelope: `holds` iff a controller exists.
+    /// The verdict envelope: `holds` iff a controller exists, `violated` when none does,
+    /// `unknown` when synthesis gave no answer (the reason is `detail`).
     outcome: &'static str,
     realizable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
     controller: ControllerJson,
     diagnostics: Value,
     /// What the answer is read with, typed; the run-level `verdict.notes` carries them.
@@ -10614,8 +10623,9 @@ fn controller_synthesis_json(
     ControllerSynthesisJson {
         automaton: automaton.to_owned(),
         formula: formula.to_owned(),
-        outcome: mununu_core::api::models::realizable_outcome(synthesis.realizable),
+        outcome: synthesis.outcome(),
         realizable: synthesis.realizable,
+        detail: synthesis.not_decided.clone(),
         controller: ControllerJson {
             state_count: controller.state_count(),
             initial_state_count: initial_states.len(),

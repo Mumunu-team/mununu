@@ -234,8 +234,8 @@ fn x1412_model_checking_an_ltl_body_still_reads_every_path() {
     let path = ltl::translate(&ltl::parse("G (!(Firing && key == 0))").unwrap()).unwrap();
     assert_eq!(rf.formula, path, "the formula `context eval` checks");
     assert_ne!(
-        rf.objective_for_synthesis(),
-        &rf.formula,
+        rf.objective_for_synthesis().formula(),
+        Some(&rf.formula),
         "synthesis solves another formula"
     );
     let env = r.environment_for("Modes");
@@ -282,21 +282,26 @@ fn x1412_the_game_fragment_shape_by_shape() {
     }
 }
 
-/// Outside the game fragment the body is synthesised as written, as before, and an
-/// unrealizable answer carries the note. `eltl` keeps its some-path reading.
+/// A mu-calculus or `eltl` body is synthesised as written. An `ltl` body is never solved as its
+/// every-path formula: it has a game reading (response gained one in mununu#1427) or synthesis
+/// gives no answer (`tests/ctxdsl/synth_ltl_liveness_1427.rs` enumerates the shapes).
 #[test]
-fn x1412_an_ltl_shape_outside_the_game_fragment_is_synthesised_as_written() {
+fn x1412_a_body_that_is_not_ltl_is_synthesised_as_written() {
     let r = realized(&modes(CONTROLLABLE));
-    for name in ["ltl_response", "eltl_safety", "box_plain", "box_game"] {
+    for name in ["eltl_safety", "box_plain", "box_game"] {
         let rf = r.formulas.get(name).unwrap();
-        assert_eq!(rf.objective_for_synthesis(), &rf.formula, "{name}");
+        assert_eq!(
+            rf.objective_for_synthesis().formula(),
+            Some(&rf.formula),
+            "{name}"
+        );
     }
-    for mode in MODES {
-        let (ok, _, msgs) = synth(&r, "Modes", "ltl_response", mode, false);
-        // `Armed -> F Standby` fails over every path (`fault` leads to `Safe`, a deadlock).
-        assert!(!ok, "{mode:?}");
-        assert!(has_note(&msgs), "{mode:?}: {msgs:?}");
-    }
+    let response = r.formulas.get("ltl_response").unwrap();
+    assert!(response.synthesis_objective.is_some());
+    assert_ne!(
+        response.objective_for_synthesis().formula(),
+        Some(&response.formula)
+    );
 }
 
 /// Part 2: a mu-calculus body with no controllability guard, on a plant with controllable
@@ -348,7 +353,12 @@ fn x1412_without_controllable_labels_the_game_reading_changes_nothing() {
             .unwrap();
         let game = free
             .context
-            .evaluate_mu("Modes", rf.objective_for_synthesis(), &env, None)
+            .evaluate_mu(
+                "Modes",
+                rf.objective_for_synthesis().formula().expect("a game"),
+                &env,
+                None,
+            )
             .unwrap();
         assert_eq!(path, game, "{name}: the same states");
     }

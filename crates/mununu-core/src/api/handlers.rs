@@ -343,6 +343,7 @@ fn context_synthesize_handler_impl(
             success: true,
             outcome: g.outcome,
             realizable: g.realizable,
+            detail: None,
             controller: None,
             controller_native: g.controller_sv.map(|content| FileContent {
                 name: format!("{module}.sv"),
@@ -460,6 +461,7 @@ fn context_synthesize_handler_impl(
                     request.options.extract_strategy,
                 )?,
                 may_disable_all,
+                surface: crate::context::SynthesisSurface::Api,
             },
         )
         .map_err(|e| match e {
@@ -497,26 +499,36 @@ fn context_synthesize_handler_impl(
     // mununu#1412 — not under `may_disable_all`: the counterstrategy is computed on the default
     // game, where the environment may rely on the controller being made to move; the
     // diagnostics say it was not computed.
-    let counterstrategy =
-        if !synthesis.realizable && request.options.diagnostics.counterstrategy && !may_disable_all
+    // mununu#1427 — and not for an objective synthesis did not read (`formula()` is `None`):
+    // there is no game the environment could be shown winning.
+    let counterstrategy = match realized_formula.objective_for_synthesis().formula() {
+        Some(objective)
+            if !synthesis.realizable
+                && request.options.diagnostics.counterstrategy
+                && !may_disable_all =>
         {
             compute_counterstrategy_result(
                 realized,
                 &request.automaton,
                 // mununu#1412: the objective the answer was computed on, so the environment's
                 // strategy shown is against the same game.
-                realized_formula.objective_for_synthesis(),
+                objective,
                 &env,
                 &eval_options,
                 request.options.minimize,
             )
-        } else {
-            None
-        };
+        }
+        _ => None,
+    };
 
     // Convert diagnostics
     let mut diagnostics = convert_diagnostics(&synthesis.diagnostics);
-    if may_disable_all && !synthesis.realizable && request.options.diagnostics.counterstrategy {
+    // mununu#1427: a run that did not decide has no losing game to explain.
+    if may_disable_all
+        && !synthesis.realizable
+        && synthesis.not_decided.is_none()
+        && request.options.diagnostics.counterstrategy
+    {
         diagnostics.messages.push(
             "No counterstrategy graph is computed under may_disable_all: a mununu limitation \
              (the graph is built for the default reading only). The traces above are paths \
@@ -554,8 +566,9 @@ fn context_synthesize_handler_impl(
 
     Ok(Json(ContextSynthesizeResponse {
         success: true,
-        outcome: realizable_outcome(synthesis.realizable).to_string(),
+        outcome: synthesis.outcome().to_string(),
         realizable: synthesis.realizable,
+        detail: synthesis.not_decided.clone(),
         controller: controller_content,
         controller_native,
         diagnostics,
@@ -3337,6 +3350,7 @@ fn context_graphs_handler_impl(
                     // mununu#1412 — the declaration's own clause: the graph shows the
                     // controller the model declares.
                     may_disable_all: rc.options.may_disable_all().unwrap_or(false),
+                    surface: crate::context::SynthesisSurface::Model,
                 },
             ) else {
                 continue;
@@ -5044,6 +5058,119 @@ context interlock {
             checked.results[0].initial_violating,
             vec!["Armed".to_string()],
             "model checking reads every path: the plant can fire"
+        );
+    }
+
+    /// mununu#1427 — the synth route: recurrence and response are games; an `ltl` shape with
+    /// no game reading is `outcome: "unknown"` with the reason in `detail`, no controller and
+    /// no counterstrategy; an unrealizable answer the opt-in would change names the request
+    /// option; a `controller` declared over a shape that is not read has no graph.
+    #[tokio::test]
+    async fn x1427_the_synth_route_reports_not_decided() {
+        const MODEL: &str = r#"
+context mixed {
+    alphabet { label tick; label bad; label back; }
+    automata {
+        automaton M {
+            controllable { label bad; }
+            states { state Ok initial; state Bad; }
+            transitions {
+                transition Ok -> Ok on label tick;
+                transition Ok -> Bad on label bad;
+                transition Bad -> Ok on label back;
+            }
+        }
+    }
+    mu_formulas {
+        formula safe { over M; body = ltl G (!Bad); }
+        formula recur { over M; body = ltl G F Ok; }
+        formula respond { over M; body = ltl G (Bad -> F Ok); }
+        formula two { over M; body = ltl (G (Ok || Bad)) && (F Ok); }
+    }
+    controllers {
+        controller c_two { source M; satisfying two; }
+        controller c_recur { source M; satisfying recur; }
+    }
+}
+"#;
+        let run = |formula: &'static str, options: serde_json::Value| {
+            let request: ContextSynthesizeRequest = serde_json::from_value(serde_json::json!({
+                "context": { "name": "mixed.ctxdsl", "content": MODEL },
+                "automaton": "M",
+                "formula": formula,
+                "options": options,
+            }))
+            .expect("the request deserializes");
+            context_synthesize_handler(Json(request))
+        };
+
+        // `Bad` is left by the environment's `back`: both liveness games are won by default.
+        for formula in ["recur", "respond"] {
+            let Json(won) = run(formula, serde_json::json!({})).await.unwrap();
+            assert_eq!(
+                (won.outcome.as_str(), won.realizable, &won.detail),
+                ("holds", true, &None),
+                "{formula}: {:?}",
+                won.diagnostics.messages
+            );
+            assert!(serde_json::to_value(&won).unwrap().get("detail").is_none());
+        }
+
+        // Not read: not decided, in both readings, whatever the diagnostics asked for.
+        for options in [
+            serde_json::json!({}),
+            serde_json::json!({ "may_disable_all": true }),
+            serde_json::json!({ "controller_mode": "functional" }),
+        ] {
+            let Json(open) = run("two", options.clone()).await.unwrap();
+            assert_eq!(
+                (open.outcome.as_str(), open.realizable),
+                ("unknown", false),
+                "{options}"
+            );
+            let detail = open.detail.as_deref().expect("the reason");
+            assert!(
+                detail.contains("mununu limitation")
+                    && detail.contains("`G F b` and `G (b -> F c)`")
+                    && detail.contains("[(ctrl = controllable)]"),
+                "{detail}"
+            );
+            assert!(open.controller.is_none() && open.counterstrategy.is_none());
+            assert_eq!(open.diagnostics.messages, [detail]);
+        }
+
+        // Unrealizable by default, realizable if the controller may idle: the API's own name.
+        let Json(lost) = run("safe", serde_json::json!({})).await.unwrap();
+        assert_eq!(
+            (lost.outcome.as_str(), lost.realizable),
+            ("violated", false)
+        );
+        let hint = lost
+            .diagnostics
+            .messages
+            .iter()
+            .find(|m| m.contains("may disable every controllable move"))
+            .unwrap_or_else(|| panic!("{:?}", lost.diagnostics.messages));
+        assert!(
+            hint.contains("set `options.may_disable_all` to `true` in the request")
+                && hint.contains("in Ok ")
+                && !hint.contains("--may-disable-all")
+                && !hint.contains("`controller` block"),
+            "{hint}"
+        );
+
+        // A declared controller over a shape that is not read has no graph; the game has one.
+        let graphs: ContextGraphsRequest = serde_json::from_value(serde_json::json!({
+            "context": { "name": "mixed.ctxdsl", "content": MODEL },
+            "include_controllers": true,
+        }))
+        .expect("the request deserializes");
+        let Json(resp) = context_graphs_handler(Json(graphs)).await.unwrap();
+        let names: Vec<&String> = resp.graphs.iter().map(|g| &g.automaton).collect();
+        assert!(
+            names.iter().any(|n| *n == "c_recur_controller")
+                && !names.iter().any(|n| *n == "c_two_controller"),
+            "{names:?}"
         );
     }
 

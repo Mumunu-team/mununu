@@ -82,15 +82,20 @@ pub(crate) fn bfs_reachable_states(
 /// has moves a controller could withhold. Such a formula is evaluated on the plant as written
 /// (its `[]` ranges over every move), so "unrealizable" there means "the plant does not satisfy
 /// it", and the user needs to be told which syntax states a game.
-pub(crate) const NO_CONTROLLABLE_STEP_NOTE: &str = "The formula restricts no controllable move: no step of it is the controllable box, so its \
-     `[]` ranges over every move of the plant and nothing is withheld. This answer says the \
-     plant as it stands does not satisfy the formula, not that no controller exists. To ask \
-     whether a controller can keep it by withholding controllable labels, write the step as \
-     `[(ctrl = controllable)] X`, e.g. `nu X. (safe && [(ctrl = controllable)] X)`. An `ltl` \
-     body is read that way for `G b`, `F b`, `b U c`, `b W c` and `X` over those (b, c without \
-     temporal operators); other `ltl` shapes are synthesised as written.";
+pub(crate) fn no_controllable_step_note() -> String {
+    format!(
+        "The formula restricts no controllable move: no step of it is the controllable box, so \
+         its `[]` ranges over every move of the plant and nothing is withheld. This answer says \
+         the plant as it stands does not satisfy the formula, not that no controller exists. \
+         To ask whether a controller can keep it by withholding controllable labels, write the \
+         step as `[(ctrl = controllable)] X`, e.g. `nu X. (safe && [(ctrl = controllable)] X)`. \
+         An `ltl` body is read that way for {}; for any other `ltl` shape synthesis gives no \
+         answer.",
+        crate::ltl::universal::GAME_SHAPES
+    )
+}
 
-/// What is said of a trace shown with a result that carries [`NO_CONTROLLABLE_STEP_NOTE`].
+/// What is said of a trace shown with a result that carries [`no_controllable_step_note`].
 pub(crate) const PLANT_PATH_NOTE: &str = "The trace and strategy shown with this result are a path of the plant that violates the \
      formula as written. They take moves the plant declares controllable, so they are not a \
      strategy of the environment against a controller.";
@@ -185,17 +190,16 @@ pub(crate) fn build_unrealizable_initials_synthesis(
     }
 
     if restricts_no_controllable_move(formula) && has_controllable_move(clts) {
-        diagnostics
-            .messages
-            .push(NO_CONTROLLABLE_STEP_NOTE.to_owned());
+        let note = no_controllable_step_note();
         // The same, typed, for the run-level verdict: what this `violated` is about.
         diagnostics.notes.push(super::SynthesisNote::scope(
             super::NOTE_NO_CONTROLLABLE_STEP,
             "the formula restricts no controllable move, so the answer says that the plant as \
              it stands does not satisfy it, not that no controller exists; write the step as \
              `[(ctrl = controllable)] X` to ask about a controller",
-            NO_CONTROLLABLE_STEP_NOTE,
+            &note,
         ));
+        diagnostics.messages.push(note);
         if options.diagnostics.is_some_and(|diag| diag.counterexample) {
             diagnostics.messages.push(PLANT_PATH_NOTE.to_owned());
         }
@@ -203,6 +207,7 @@ pub(crate) fn build_unrealizable_initials_synthesis(
 
     Ok(ControllerSynthesis {
         controller,
+        not_decided: None,
         realizable: false,
         diagnostics,
     })

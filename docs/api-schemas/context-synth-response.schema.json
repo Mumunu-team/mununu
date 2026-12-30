@@ -1290,6 +1290,13 @@
       ],
       "description": "Counterstrategy graph for unrealizable cases (environment's winning strategy)."
     },
+    "detail": {
+      "description": "Why the outcome is `unknown`. Present exactly then.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "diagnostics": {
       "$ref": "#/definitions/SynthesisDiagnostics"
     },
@@ -1301,10 +1308,11 @@
       "type": "array"
     },
     "outcome": {
-      "description": "The verdict envelope: `holds` iff a controller exists (`realizable`), else `violated`.",
+      "description": "The verdict envelope: `holds` iff a controller exists (`realizable`); `violated` when none exists; `unknown` when synthesis gave no answer (mununu#1427: an `ltl` objective it does not read as a game), with the reason in `detail`.",
       "type": "string"
     },
     "realizable": {
+      "description": "Whether a controller exists. `false` under `outcome: \"unknown\"` is NOT \"none exists\".",
       "type": "boolean"
     },
     "success": {

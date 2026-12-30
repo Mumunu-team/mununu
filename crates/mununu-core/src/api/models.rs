@@ -187,9 +187,15 @@ impl Default for DiagnosticsOptions {
 pub struct ContextSynthesizeResponse {
     /// The request ran. It says nothing about the verdict: read `verdict.outcome`.
     pub success: bool,
-    /// The verdict envelope: `holds` iff a controller exists (`realizable`), else `violated`.
+    /// The verdict envelope: `holds` iff a controller exists (`realizable`); `violated` when
+    /// none exists; `unknown` when synthesis gave no answer (mununu#1427: an `ltl` objective it
+    /// does not read as a game), with the reason in `detail`.
     pub outcome: String,
+    /// Whether a controller exists. `false` under `outcome: "unknown"` is NOT "none exists".
     pub realizable: bool,
+    /// Why the outcome is `unknown`. Present exactly then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub controller: Option<FileContent>,
     /// Controller in the requested native format (xstate, systemverilog).
     #[serde(skip_serializing_if = "Option::is_none")]
