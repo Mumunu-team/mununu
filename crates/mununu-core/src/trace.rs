@@ -520,6 +520,7 @@ impl TraceReplay {
             result: replay_requested.then(|| {
                 ReplayResultView::from_run(
                     0,
+                    None,
                     Err(format!("the testbench was not generated: {why}")),
                 )
             }),
@@ -534,7 +535,10 @@ impl TraceReplay {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "api", derive(schemars::JsonSchema))]
 pub struct ReplayResultView {
-    /// `"match"` | `"mismatch"` | `"unavailable"`.
+    /// What the comparison of the registers says: `"match"` (at least one comparison, none
+    /// disagrees) | `"mismatch"` | `"nothing-compared"` (the bench ran and compared no
+    /// register: every cell the trace names was left out, see `testbench.skipped` —
+    /// mununu#1207, it used to read `match`) | `"unavailable"`.
     pub outcome: String,
     /// Why the replay could not run (`unavailable`): Verilator or `make` missing, a compile error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -546,6 +550,18 @@ pub struct ReplayResultView {
     pub first_mismatch: Option<ReplayMismatchView>,
     /// Verilator's `Assertion failed` lines: the design's own assertion firing on the final state.
     pub assertions: Vec<String>,
+    /// mununu#1255 — on a row that is a violated `assert` of the design with a finite path,
+    /// whether Verilator reported that assertion failing: `"fired"` | `"not-fired"` |
+    /// `"another-fired"` (assertions failed, none at this row's source line). Absent on any
+    /// other row (an annotation, a `cover`, a lasso), where no assertion is expected, and when
+    /// the replay is `unavailable`. An empty `assertions` alone does not tell "did not fire"
+    /// from "none expected".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertion: Option<String>,
+    /// What a reader must not conclude from `outcome` alone: set when nothing was compared, and
+    /// when the row's assertion did not fire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// `replay.vcd`'s size in bytes, when `make trace` wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vcd_bytes: Option<u64>,
@@ -566,33 +582,71 @@ pub struct ReplayMismatchView {
 }
 
 impl ReplayResultView {
-    /// The view of a run, or of the reason it could not happen.
+    /// The view of a run, or of the reason it could not happen. `expected` is the row's own
+    /// assertion when the replay should show it failing
+    /// ([`crate::adapter::verilator::replay::ExpectedAssertion`]). The one place both surfaces
+    /// build the view, so what a replay confirmed is said the same on each.
     pub fn from_run(
         checks: usize,
+        expected: Option<&crate::adapter::verilator::replay::ExpectedAssertion>,
         run: Result<crate::adapter::verilator::replay::ReplayRun, String>,
     ) -> Self {
+        use crate::adapter::verilator::replay::{AssertionSeen, assertion_seen};
         match run {
-            Ok(r) => ReplayResultView {
-                outcome: if r.parse.matched == Some(true) {
-                    "match"
-                } else {
-                    "mismatch"
+            Ok(r) => {
+                let outcome = match r.parse.matched {
+                    Some(true) if checks == 0 => "nothing-compared",
+                    Some(true) => "match",
+                    _ => "mismatch",
+                };
+                let seen = expected.map(|e| assertion_seen(e, &r.parse.assertions));
+                let mut notes: Vec<String> = Vec::new();
+                if outcome == "nothing-compared" {
+                    notes.push(
+                        "the testbench compared no register with the trace (each cell the trace \
+                         names was left out, with its reason, in the testbench's `skipped`), so \
+                         this replay does not show that the design follows the trace"
+                            .to_string(),
+                    );
                 }
-                .to_string(),
-                reason: None,
-                checks,
-                mismatches: r.parse.mismatches,
-                first_mismatch: r.parse.first_mismatch.map(|m| ReplayMismatchView {
-                    cycle: m.cycle,
-                    register: m.register,
-                    got: m.got,
-                    expected: m.expected,
-                }),
-                assertions: r.parse.assertions,
-                vcd_bytes: r.vcd_bytes,
-                verilator: Some(r.verilator_version),
-                log: r.log,
-            },
+                let at = expected
+                    .and_then(|e| e.at.as_ref())
+                    .map(|l| format!(" ({}:{})", l.file, l.line))
+                    .unwrap_or_default();
+                match seen {
+                    Some(AssertionSeen::NotFired) if outcome != "mismatch" => notes.push(format!(
+                        "Verilator did not report this row's assertion{at} failing on the edge \
+                         after the last state. The replay cannot tell which of two it is: the \
+                         design does not violate the property on this run (the trace is then a \
+                         run of the model the design does not have — a mununu defect, please \
+                         report it with the testbench), or Verilator does not check this \
+                         assertion as written"
+                    )),
+                    Some(AssertionSeen::AnotherFired) => notes.push(format!(
+                        "an assertion of the design failed in the replay, but none at this \
+                         row's source line{at}: the failure shown is not evidence for this row"
+                    )),
+                    _ => {}
+                }
+                ReplayResultView {
+                    outcome: outcome.to_string(),
+                    reason: None,
+                    checks,
+                    mismatches: r.parse.mismatches,
+                    first_mismatch: r.parse.first_mismatch.map(|m| ReplayMismatchView {
+                        cycle: m.cycle,
+                        register: m.register,
+                        got: m.got,
+                        expected: m.expected,
+                    }),
+                    assertions: r.parse.assertions,
+                    assertion: seen.map(|s| s.tag().to_string()),
+                    note: (!notes.is_empty()).then(|| notes.join("; ")),
+                    vcd_bytes: r.vcd_bytes,
+                    verilator: Some(r.verilator_version),
+                    log: r.log,
+                }
+            }
             Err(reason) => ReplayResultView {
                 outcome: "unavailable".to_string(),
                 reason: Some(reason),
@@ -600,6 +654,8 @@ impl ReplayResultView {
                 mismatches: 0,
                 first_mismatch: None,
                 assertions: Vec::new(),
+                assertion: None,
+                note: None,
                 vcd_bytes: None,
                 verilator: None,
                 log: String::new(),

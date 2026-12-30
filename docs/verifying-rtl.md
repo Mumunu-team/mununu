@@ -744,15 +744,19 @@ and one it cannot write (wider than 64 bits, a name it cannot spell) is listed a
 reason. It then drives the inputs of every
 cycle from the trace, compares every design register the trace names against its value and prints
 `MATCH` or the first `MISMATCH`, then clocks one more cycle so that the bound SVA, compiled with
-`--assert`, fires on the violating state. Internal registers are read through `--public-flat-rw`;
+`--assert`, fires on the violating state. Internal registers are read through `--public-flat-rw`,
+a register under a generate loop or an instance of an instance array (`g$0.r`, `u$1.cnt` in the
+trace) through Verilator's name for that scope;
 synthetic cells (`__past` shadows, inputs-in-the-state cells, monitor latches) have no RTL
 counterpart and are listed as skipped. The clock is the first port named `clk`, `clk_i`, `clock`,
 `i_clk`, `aclk` or `clk_sys`; `--tb-clock PORT` names another. The testbench writes names as they
 are, so each is held to what it can write: a clock (or pinned reset) that is not a port name — a
 letter or `_`, then letters, digits and `_` — means no testbench, and the row says why
 (`replay testbench: not written — …`, `trace.replay.not_generated`); an input port outside that, or
-a register whose flat name is not such names joined by `.` with element indices at the end
-(`u_sub.cnt`, `mem[3]`), is left out of the replay and listed as skipped.
+a register whose flat name is not such names joined by `.`, each scope with its constant indices
+(`g$0`), with element indices at the end (`u_sub.cnt`, `mem[3]`, `g$0.h$1.r`), is left out of the
+replay and listed as skipped with the reason: a cell the verifier added is "not an RTL signal", any
+other is a register the testbench cannot read.
 
 ```bash
 mununu sv verify-auto rod.sv --source rod_sva.sv --top rod --emit-testbench tb
@@ -790,10 +794,28 @@ row, so the transcript carries the replay instead of leaving it to the reader:
 
 A `mismatch` names the first disagreeing comparison (`first at cycle 3: state_q = 0x2, trace says
 0x1`); an assertion that fires on the final state is a `replay assertion:` line; everything `make`
-printed is in `DIR/<property>/replay.log`. When the replay cannot run — Verilator or `make`
+printed is in `DIR/<property>/replay.log`.
+
+**What a replay confirmed.** `match` says one thing: the bench made at least one comparison and no
+register disagreed with the trace. Two more things are said beside it, never left to the absence of
+a line:
+
+- A bench that compared nothing (every cell the trace names was left out) reports
+  `replay: nothing compared — 0 checks`, `outcome: "nothing-compared"`, not `match`.
+- On a row that is a violated `assert` written in the RTL, with a finite path, Verilator is expected
+  to report that assertion failing. `result.assertion` says what it did: `"fired"`; `"not-fired"`
+  (`replay assertion: did not fire`); or `"another-fired"` (assertions failed, none at the row's
+  source line). When it did not fire, `result.note` (`replay note:`) says what that leaves open:
+  either the design does not violate the property on this run, so the trace is a run of the model
+  the design does not have (a mununu defect: please report it with the testbench), or Verilator
+  does not check this assertion as written; the replay cannot tell which. The field is absent on a
+  row with no assertion to expect: a `@mununu_guarantee` annotation, a template row, a `cover`, a
+  lasso.
+
+A counterexample is confirmed on the RTL when the outcome is `match` and the assertion `fired`. When the replay cannot run — Verilator or `make`
 missing, a compile error — the row says `replay: unavailable — <reason>`, never nothing. `--json`
 carries the same object under `trace.replay.result` (`outcome`, `reason`, `checks`, `mismatches`,
-`first_mismatch`, `assertions`, `vcd_bytes`, `verilator`, `log`), beside `trace.replay.testbench`,
+`first_mismatch`, `assertions`, `assertion`, `note`, `vcd_bytes`, `verilator`, `log`), beside `trace.replay.testbench`,
 `trace.replay.dir` and `trace.replay.gtkw`; over HTTP, `replay: true` with `emit_testbench: true`
 runs the bench in a scratch directory on the server and returns the same `result` (no `dir`).
 

@@ -1240,6 +1240,27 @@ impl AutoVerifyReport {
         Some(trace)
     }
 
+    /// The assertion of the design a replay of `p`'s counterexample should show failing
+    /// (mununu#1255), or `None` when none is expected: `p` is not a violated `assert`, it is
+    /// an annotation or a template row (nothing Verilator compiles), or its counterexample is
+    /// a lasso or has no path. Asked by every surface that runs a replay.
+    pub fn replay_expected_assertion(
+        &self,
+        p: &PropertyVerdict,
+    ) -> Option<crate::adapter::verilator::replay::ExpectedAssertion> {
+        let cex = p.counterexample.as_ref()?;
+        let written_in_the_rtl =
+            !p.name.contains("ann_guarantee_") && self.template_form(&p.name).is_none();
+        (p.kind == SvaKind::Assert
+            && matches!(p.outcome, VerifyOutcome::Violated { .. })
+            && written_in_the_rtl
+            && !cex.prefix.is_empty()
+            && cex.cycle.is_empty())
+        .then(|| crate::adapter::verilator::replay::ExpectedAssertion {
+            at: self.property_source(&p.name).cloned(),
+        })
+    }
+
     pub fn property_source(&self, name: &str) -> Option<&crate::trace::SourceLoc> {
         self.diagnostics
             .property_sources
@@ -1304,6 +1325,9 @@ pub(crate) fn fill_declarations(
 ) {
     let mut undeclared: Vec<String> = Vec::new();
     let mut unassigned: Vec<String> = Vec::new();
+    // A cell is named as the model names it (`g$0.r`); the AST's index may spell a generate
+    // loop's index in brackets.
+    let flat = |n: &str| crate::adapter::btor2::parser::flat_name(n);
     match declarations {
         Ok(index) => {
             for s in &mut names.sources {
@@ -1311,14 +1335,19 @@ pub(crate) fn fill_declarations(
                     s.declared = index
                         .declared
                         .iter()
-                        .find(|(n, _)| *n == s.cell)
+                        .find(|(n, _)| *n == s.cell || flat(n) == s.cell)
                         .map(|(_, l)| l.clone());
                     if s.declared.is_none() {
                         undeclared.push(s.cell.clone());
                     }
                 }
                 if s.kind == "register" && s.assigned.is_empty() {
-                    s.assigned = index.flop_blocks.get(&s.cell).cloned().unwrap_or_default();
+                    s.assigned = index
+                        .flop_blocks
+                        .iter()
+                        .find(|(n, _)| **n == s.cell || flat(n) == s.cell)
+                        .map(|(_, l)| l.clone())
+                        .unwrap_or_default();
                     if s.assigned.is_empty() {
                         unassigned.push(s.cell.clone());
                     }

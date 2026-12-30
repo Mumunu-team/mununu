@@ -5714,14 +5714,35 @@ fn render_verify_auto_text(
                                 )
                             })
                             .unwrap_or_default();
-                        println!(
-                            "        replay: {outcome} — {} of {} checks disagree{first}; verilator {}",
-                            result.mismatches,
-                            result.checks,
-                            result.verilator.as_deref().unwrap_or("?")
-                        );
+                        if outcome == "nothing-compared" {
+                            println!(
+                                "        replay: nothing compared — 0 checks; verilator {}",
+                                result.verilator.as_deref().unwrap_or("?")
+                            );
+                        } else {
+                            println!(
+                                "        replay: {outcome} — {} of {} checks disagree{first}; verilator {}",
+                                result.mismatches,
+                                result.checks,
+                                result.verilator.as_deref().unwrap_or("?")
+                            );
+                        }
                         for a in &result.assertions {
                             println!("        replay assertion: {a}");
+                        }
+                        // mununu#1255 — the row's assertion not failing is a line, not the
+                        // absence of one.
+                        match result.assertion.as_deref() {
+                            Some("not-fired") => {
+                                println!("        replay assertion: did not fire")
+                            }
+                            Some("another-fired") => {
+                                println!("        replay assertion: this row's did not fire")
+                            }
+                            _ => {}
+                        }
+                        if let Some(note) = &result.note {
+                            println!("        replay note: {note}");
                         }
                         match result.vcd_bytes {
                             Some(b) => println!(
@@ -10601,7 +10622,11 @@ fn emit_replay_testbenches(
             if let Ok(r) = &run {
                 let _ = std::fs::write(out.join("replay.log"), &r.output);
             }
-            mununu_core::trace::ReplayResultView::from_run(bench.checks, run)
+            mununu_core::trace::ReplayResultView::from_run(
+                bench.checks,
+                report.replay_expected_assertion(p).as_ref(),
+                run,
+            )
         });
         emitted.insert(
             p.name.clone(),
