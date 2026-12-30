@@ -6741,9 +6741,10 @@ pub(crate) fn start_constants(file: &Btor2File) -> std::collections::HashMap<Nid
 /// The value of every node that no free state cell and no free input can change, in one cycle.
 ///
 /// `inputs` gives the inputs that are held (a reset at its asserted level); every other input
-/// is unknown. With `honor_init` a state cell has the value of its `init` line (the start of a
-/// run); without it every state cell is unknown (any cycle, or a reset cycle entered from any
-/// power-up state).
+/// is unknown. It may also give state cells a value, by node id (a register shown to keep one
+/// value, mununu#1432); such a cell has that value. With `honor_init` any other state cell has
+/// the value of its `init` line (the start of a run); without it every other state cell is
+/// unknown (any cycle, or a reset cycle entered from any power-up state).
 ///
 /// The rule is the one of [`start_constants`], plus two that need one operand only: an `and`
 /// with a known all-zero operand is zero, and an `or` with a known all-ones operand is all
@@ -6779,6 +6780,7 @@ pub(crate) fn known_values(
         let value = match &line.node {
             Node::Const { .. } => continue,
             Node::Input { .. } => inputs.get(&line.nid).cloned(),
+            Node::State { .. } if inputs.contains_key(&line.nid) => inputs.get(&line.nid).cloned(),
             Node::State { .. } if honor_init => init_of
                 .get(&line.nid)
                 .and_then(|op| read_operand(&env, *op)),
@@ -10704,6 +10706,11 @@ mod tests {
                                          4 constd 2 1\n5 constd 2 2\n6 input 1 clear\n\
                                          7 ite 2 6 4 5\n8 next 2 3 7\n9 ones 2\n10 eq 1 3 9\n\
                                          11 bad 10\n";
+        // `RESET` with the declaration initializer 3: `logic [1:0] q = 3;`.
+        const RESET_AND_INITIALISED: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 state 2 q\n\
+                                             4 constd 2 1\n5 constd 2 2\n6 input 1 rst\n\
+                                             7 ite 2 6 4 5\n8 next 2 3 7\n9 ones 2\n\
+                                             10 eq 1 3 9\n11 bad 10\n12 init 2 3 9\n";
         // `q` holds through the reset: `next = ite(rst, q, 2)`.
         const HOLDS_THROUGH_RESET: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 state 2 q\n\
                                            4 constd 2 2\n5 input 1 rst\n6 ite 2 5 3 4\n\
@@ -10753,6 +10760,25 @@ mod tests {
                 sidecar: None,
                 resets: &[("rst", 0)],
                 starts: &["s1"],
+                warns: None,
+                bounded: None,
+            },
+            Case {
+                what: "a declaration initializer of 3 on a register the declared reset loads \
+                       with 1: the reset value (mununu#1431; it started at the initializer)",
+                btor2: RESET_AND_INITIALISED,
+                sidecar: None,
+                resets: &[("rst", 0)],
+                starts: &["s1"],
+                warns: None,
+                bounded: None,
+            },
+            Case {
+                what: "the same register with no reset declared: its initializer",
+                btor2: RESET_AND_INITIALISED,
+                sidecar: None,
+                resets: &[],
+                starts: &["s3"],
                 warns: None,
                 bounded: None,
             },

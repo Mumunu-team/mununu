@@ -1925,6 +1925,92 @@ mod tests {
         }
     }
 
+    /// mununu#1432 — the issue's design through `sv verify-recoverability`: the reset reaches
+    /// the FSM through a two-flop synchroniser, and `LOCK` is a trap. Measured on the build of
+    /// this change in an image with the SystemVerilog toolchain (the CLI, `--target "idle ==
+    /// 1"`):
+    ///
+    /// | run | before | now |
+    /// |---|---|---|
+    /// | `--reset rst_n=high` (the wrong level) | `holds` | `unknown`, `held-in-reset` naming `cnt`, `phase`, `state` |
+    /// | `--pin rst_n=0` | `holds` | `unknown`, `held-in-reset` |
+    /// | `--reset rst_n=low` | `violated` | `violated` |
+    /// | `--pin rst_n=1` | `violated` | `violated` |
+    /// | no reset | `holds` (the reset escape; strict `unknown`) | the same |
+    ///
+    /// On `sv verify-auto` the wrong level was never a `holds` on this design: the registers
+    /// behind the synchroniser start at any value, and `state != LOCK` is `violated` at the
+    /// first cycle, with its `violated-from-free-start` note, at either level.
+    #[test]
+    #[ignore = "requires the mununu-sva image (yosys + slang + z3); run by the e2e sweep"]
+    fn e2e_x1432_a_wrong_level_behind_a_reset_synchroniser_is_unknown() {
+        use crate::adapter::btor2::held_in_reset::HELD_IN_RESET;
+        use PropertyVerdict::{Holds, Unknown, Violated};
+        const A2: &str = "\
+module a2 (input logic clk, input logic rst_n, input logic req, input logic ack,
+           input logic abort, output logic idle);
+    typedef enum logic [1:0] { IDLE, WAIT, DRAIN, LOCK } state_t;
+    state_t state; logic phase; logic [1:0] cnt;
+    logic s1, rst_s;
+    always_ff @(posedge clk) begin s1 <= rst_n; rst_s <= s1; end
+    always_ff @(posedge clk) begin
+        if (!rst_s) begin state <= IDLE; phase <= 1'b0; cnt <= 2'd0; end
+        else begin
+            phase <= ~phase;
+            case (state)
+                IDLE:  if (req) state <= WAIT;
+                WAIT:  if (ack && phase) begin state <= DRAIN; cnt <= 2'd3; end
+                       else if (abort) state <= LOCK;
+                DRAIN: if (cnt == 2'd0) state <= IDLE; else cnt <= cnt - 2'd1;
+                LOCK:  state <= LOCK;
+                default: state <= IDLE;
+            endcase
+        end
+    end
+    assign idle = (state == IDLE);
+endmodule
+";
+        let lift = lift_of(A2);
+        // (the flags, the declared resets as pins, the pins, the verdict, held in reset?)
+        type Row<'a> = (
+            &'a str,
+            &'a [(&'a str, u64)],
+            &'a [(&'a str, u64)],
+            PropertyVerdict,
+            bool,
+        );
+        let rows: &[Row] = &[
+            ("--reset rst_n=high", &[("rst_n", 0)], &[], Unknown, true),
+            ("--pin rst_n=0", &[], &[("rst_n", 0)], Unknown, true),
+            ("--reset rst_n=low", &[("rst_n", 1)], &[], Violated, false),
+            ("--pin rst_n=1", &[], &[("rst_n", 1)], Violated, false),
+            ("no reset", &[], &[], Holds, false),
+        ];
+        for (flags, resets, pins, want, held) in rows {
+            let own = |v: &[(&str, u64)]| -> Vec<(String, u64)> {
+                v.iter().map(|(n, x)| (n.to_string(), *x)).collect()
+            };
+            let lifted = sv_verify_recoverability_explained(
+                &lift,
+                "idle == 1",
+                &[],
+                &own(pins),
+                &own(resets),
+            )
+            .unwrap_or_else(|e| panic!("{flags}: {e}"));
+            let (verdict, _, _) = &lifted.result;
+            eprintln!("  {flags}: {verdict:?}");
+            assert_eq!(verdict, want, "{flags}");
+            let note = lifted.lift_notes.iter().find(|n| n.kind == HELD_IN_RESET);
+            assert_eq!(note.is_some(), *held, "{flags}: {:?}", lifted.lift_notes);
+            if let Some(note) = note {
+                for register in ["cnt", "phase", "state"] {
+                    assert!(note.summary.contains(register), "{flags}: {}", note.summary);
+                }
+            }
+        }
+    }
+
     // P2 industrial anchor — recoverability on REAL OpenTitan RTL. From every reachable
     // state the AES cipher-control FSM can return to CIPHER_CTRL_IDLE (= 6'b001001 = 9):
     // `AG EF (aes_cipher_ctrl_cs == 9)`, the branching νμ property SVA cannot express,

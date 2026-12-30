@@ -624,6 +624,10 @@ impl RunVerdict {
                 holding: &holding,
                 violated: &violated,
                 from_free_start: &free_start_violations(report),
+                tied_not_declared: note_summary(
+                    report,
+                    &[crate::adapter::btor2::held_in_reset::RESET_TIED_NOT_DECLARED],
+                ),
             },
         );
         RunVerdict {
@@ -807,11 +811,16 @@ fn typed_notes(report: &Value) -> impl Iterator<Item = &serde_json::Map<String, 
 }
 
 fn withheld_note(report: &Value) -> Option<String> {
+    note_summary(report, WITHHELD_NOTE_KINDS)
+}
+
+/// The summary of the first typed note of `report` whose kind is one of `kinds`.
+fn note_summary(report: &Value, kinds: &[&str]) -> Option<String> {
     typed_notes(report)
         .find(|o| {
             o.get("kind")
                 .and_then(Value::as_str)
-                .is_some_and(|k| WITHHELD_NOTE_KINDS.contains(&k))
+                .is_some_and(|k| kinds.contains(&k))
         })
         .and_then(|o| o.get("summary").and_then(Value::as_str))
         .filter(|s| !s.is_empty())
@@ -899,6 +908,9 @@ struct StrictRows<'a> {
     violated: &'a [String],
     /// [`free_start_violations`].
     from_free_start: &'a [Option<String>],
+    /// The summary of the report's `reset-tied-not-declared` note, when it has one
+    /// (mununu#1431).
+    tied_not_declared: Option<String>,
 }
 
 /// mununu#1410 — the strict reading of a run's outcome, and the reason when it differs. The one
@@ -912,20 +924,34 @@ struct StrictRows<'a> {
 /// | RTL, no reset declared | `violated`, every violated property noted [`VIOLATED_FROM_FREE_START`] | `unknown` |
 /// | RTL, no reset declared | `violated` otherwise | `violated` |
 /// | RTL, no reset declared | `unknown`, `skipped` | the same |
+/// | any, with a `reset-tied-not-declared` note (mununu#1431) | `holds` | `unknown` |
 ///
 /// A reset tied with a pin is not a declaration: `resets` is what counts. A pin that holds the
-/// design in reset is caught where the verdict is computed, on every surface.
+/// design in reset is caught where the verdict is computed, on every surface. A pin that holds
+/// a reset of the design at its running level, on a register whose start value that reset
+/// would replace, is the last row: the report's note is the reason.
 // SOUNDNESS: the reading only ever turns `holds` or `violated` into `unknown`, so it cannot
 // report a property the design violates as holding. The one row it keeps as `holds` with no
 // reset declared is the universal safety assertion, by the argument at [`is_universal_safety`].
 // Cases: verb x declaration x property class x outcome, in
-// `x1410_the_strict_reading_for_every_verb_declaration_class_and_outcome`.
+// `x1410_the_strict_reading_for_every_verb_declaration_class_and_outcome`; the last row in
+// `x1431_a_holds_beside_a_reset_tied_and_not_declared_is_a_strict_unknown`.
 fn strict_reading(
     outcome: PropertyVerdict,
     declared: &DeclaredInputs,
     rows: &StrictRows<'_>,
 ) -> (PropertyVerdict, Option<String>) {
     let same = (outcome, None);
+    // mununu#1431 — a tie that keeps the run out of a reset of the design, with a register
+    // the property reads left at a start value that reset would replace
+    // (`held_in_reset::tied_not_declared`). Whatever else is declared, a HOLDS of that run is
+    // not a result about the design after reset: the runs that go through the reset are not
+    // in it, and the argument at [`is_universal_safety`] needs them.
+    if outcome == PropertyVerdict::Holds
+        && let Some(reason) = &rows.tied_not_declared
+    {
+        return (PropertyVerdict::Unknown, Some(reason.clone()));
+    }
     let (Some(verb), Some(resets)) = (declared.verb, declared.resets.as_ref()) else {
         return same;
     };
@@ -1898,5 +1924,61 @@ mod tests {
         );
         assert_eq!(v.outcome, PropertyVerdict::Violated);
         assert_eq!(v.reason, None);
+    }
+
+    /// mununu#1431 — a HOLDS beside a `reset-tied-not-declared` note (a pin keeps the run out
+    /// of a reset whose registers start elsewhere) is a strict `unknown` on every RTL verb,
+    /// whatever else is declared, with the note as the reason; `outcome` is unchanged, and so
+    /// is every other outcome.
+    #[test]
+    fn x1431_a_holds_beside_a_reset_tied_and_not_declared_is_a_strict_unknown() {
+        const SAFE: &str = "nu X. ((q != 3) && [] X)";
+        let summary = "`rst_n` is tied (rst_n=1) and is not declared as a reset";
+        let note = json!({
+            "kind": crate::adapter::btor2::held_in_reset::RESET_TIED_NOT_DECLARED,
+            "level": "scope-caveat",
+            "summary": summary,
+        });
+        let declarations: [(&[&str], &[&str]); 2] =
+            [(&[], &["rst_n=1"]), (&["por_n=low"], &["rst_n=1"])];
+        let mut seen = 0;
+        for verb in VERDICT_VERBS.iter().filter(|v| v.rtl) {
+            for (resets, pins) in declarations {
+                let resets: Vec<String> = resets.iter().map(|s| s.to_string()).collect();
+                let pins: Vec<String> = pins.iter().map(|s| s.to_string()).collect();
+                let declared = DeclaredInputs::rtl(verb, &resets, &pins);
+                for outcome in ["holds", "violated", "unknown"] {
+                    for noted in [true, false] {
+                        let notes = if noted { json!([note]) } else { json!([]) };
+                        let report = match verb.property {
+                            PropertyClass::ByFormula => json!({
+                                "properties": [{"name": "a", "formula": SAFE, "outcome": outcome}],
+                                "notes": notes,
+                            }),
+                            _ => json!({"outcome": outcome, "notes": notes}),
+                        };
+                        let v = RunVerdict::derive(&report, &declared);
+                        let at = format!("`{}`, {resets:?}, {outcome}, noted: {noted}", verb.cli);
+                        assert_eq!(v.outcome.as_str(), outcome, "{at}");
+                        if noted && outcome == "holds" {
+                            assert_eq!(v.strict_outcome.as_str(), "unknown", "{at}");
+                            assert_eq!(v.strict_reason.as_deref(), Some(summary), "{at}");
+                            assert!(v.notes.iter().any(|n| n.contains(summary)), "{at}");
+                        } else if outcome != "holds" {
+                            // The note changes nothing that is not a HOLDS.
+                            let plain = RunVerdict::derive(
+                                &json!({"outcome": outcome, "notes": []}),
+                                &declared,
+                            );
+                            if !matches!(verb.property, PropertyClass::ByFormula) {
+                                assert_eq!(v.strict_outcome, plain.strict_outcome, "{at}");
+                            }
+                        }
+                        seen += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen >= 12, "the table ran: {seen}");
     }
 }
