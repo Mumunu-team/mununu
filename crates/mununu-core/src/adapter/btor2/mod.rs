@@ -25,6 +25,7 @@ pub mod antecedent_propagation;
 pub mod array_prophecy;
 pub mod assume_monitor;
 pub mod ast;
+pub mod atom_names;
 pub mod bad_monitor;
 pub mod bit_blast;
 pub mod bit_interaction;

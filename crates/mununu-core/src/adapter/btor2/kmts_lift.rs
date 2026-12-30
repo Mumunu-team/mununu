@@ -2629,17 +2629,21 @@ fn resolve_predicate_registers(
                 return Err(AdapterError {
                     kind: crate::adapter::AdapterErrorKind::IrConsistencyError,
                     location: None,
+                    // mununu#1413 — in the user's words, and with every name this lift
+                    // binds: the list was the registers and inputs only, so an output the
+                    // lift accepts (`idle`) was missing from it; it led with a module path.
                     message: format!(
-                        "adapter/btor2/predicate_cube_lift: predicate `{}` references unknown register `{}` (known: {})",
+                        "predicate `{}` names `{}`, and the design has no register, input, \
+                         output or named net of that name. Names it has: {}",
                         pred.name,
                         pred.register,
-                        symbols
-                            .values()
-                            .collect::<std::collections::BTreeSet<_>>()
-                            .into_iter()
-                            .map(|s| format!("`{s}`"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        crate::adapter::candidate_list(
+                            &pred.register,
+                            symbols
+                                .values()
+                                .map(String::as_str)
+                                .chain(combinational.iter().map(|s| s.as_str())),
+                        )
                     ),
                 });
             }

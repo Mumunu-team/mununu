@@ -4054,10 +4054,16 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         "file": args.file.display().to_string(),
         "property": recoverability_property_str(&args.target),
     });
-    // mununu#1285 — the registers the decided model starts at any value.
+    // mununu#1285 — the registers the decided model starts at any value; mununu#1413 — a
+    // constant of the request no value of its signal reaches.
     attach_lift_notes(
         &mut summary,
-        &mununu_core::adapter::recoverability::start_value_notes(&content, &resets),
+        &mununu_core::adapter::recoverability::request_notes(
+            &content,
+            &resets,
+            &args.target,
+            &extra,
+        ),
     )?;
     if !applied_pins.is_empty() {
         summary["pins"] = serde_json::json!(applied_pins);
@@ -4257,7 +4263,8 @@ fn btor2_verify_liveness_merged(a: Btor2VerifyLivenessArgs) -> Result<(), String
 
 fn btor2_verify_liveness(args: Btor2LivenessOneArgs) -> Result<(), String> {
     use mununu_core::adapter::liveness_rescue::{
-        parse_response_atom, response_liveness_rescue_atoms,
+        atom_range_notes, parse_response_atom, request_grant_roles, response_liveness_rescue_atoms,
+        unbuilt_monitor_message,
     };
     use mununu_core::verdict::PropertyVerdict;
 
@@ -4265,22 +4272,19 @@ fn btor2_verify_liveness(args: Btor2LivenessOneArgs) -> Result<(), String> {
         .map_err(|e| format!("Failed to read BTOR2 '{}': {e}", args.file.display()))?;
     let request = parse_response_atom(&args.request)?;
     let grant = parse_response_atom(&args.grant)?;
+    let atoms = request_grant_roles(&request, &grant, &[]);
 
     let (verdict, outcome) = response_liveness_rescue_atoms(&content, &request, &grant, false)
-        .ok_or_else(|| {
-            format!(
-                "could not build the liveness monitor for '{}' — an atom likely binds no signal",
-                args.file.display()
-            )
-        })?;
+        .ok_or_else(|| unbuilt_monitor_message(&content, &atoms))?;
 
-    let summary = serde_json::json!({
+    let mut summary = serde_json::json!({
         "file": args.file.display().to_string(),
         "property": format!("AG(({}) -> AF ({}))", args.request, args.grant),
         "outcome": PropertyVerdict::from(verdict).as_str(),
         "decided_by": outcome.reachable_by.iter().chain(outcome.unreachable_by.iter())
             .collect::<Vec<_>>(),
     });
+    attach_lift_notes(&mut summary, &atom_range_notes(&content, &atoms))?;
     let summary = with_member_notes(summary, &outcome);
     println!(
         "{}",
@@ -4296,28 +4300,26 @@ fn btor2_verify_liveness(args: Btor2LivenessOneArgs) -> Result<(), String> {
 /// `decided_by` as JSON. Surface peer of `POST /api/v1/btor2/verify-liveness`.
 fn btor2_verify_liveness_all(args: Btor2VerifyLivenessAllArgs) -> Result<(), String> {
     use mununu_core::adapter::liveness_rescue::{
-        parse_response_pairs, response_conjunction_property, response_liveness_rescue_conjunction,
+        atom_range_notes, parse_response_pairs, response_conjunction_property,
+        response_liveness_rescue_conjunction, response_roles, unbuilt_monitor_message,
     };
     use mununu_core::verdict::PropertyVerdict;
 
     let content = std::fs::read_to_string(&args.file)
         .map_err(|e| format!("Failed to read BTOR2 '{}': {e}", args.file.display()))?;
     let pairs = parse_response_pairs(&args.responses)?;
+    let atoms = response_roles(&pairs);
 
     let (verdict, outcomes) = response_liveness_rescue_conjunction(&content, &pairs, false)
-        .ok_or_else(|| {
-            format!(
-                "could not build the liveness monitor for '{}' — an atom likely binds no signal",
-                args.file.display()
-            )
-        })?;
+        .ok_or_else(|| unbuilt_monitor_message(&content, &atoms))?;
 
-    let summary = serde_json::json!({
+    let mut summary = serde_json::json!({
         "file": args.file.display().to_string(),
         "property": response_conjunction_property(&args.responses),
         "outcome": PropertyVerdict::from(verdict).as_str(),
         "responses": per_response_decided_by(&args.responses, &outcomes),
     });
+    attach_lift_notes(&mut summary, &atom_range_notes(&content, &atoms))?;
     println!(
         "{}",
         serde_json::to_string_pretty(&summary).map_err(|e| format!("serialize summary: {e}"))?
@@ -4334,7 +4336,8 @@ fn btor2_verify_liveness_under_fairness(
     args: Btor2VerifyLivenessUnderFairnessArgs,
 ) -> Result<(), String> {
     use mununu_core::adapter::liveness_rescue::{
-        parse_fairness_atoms, parse_response_atom, response_liveness_rescue_under_fairness,
+        atom_range_notes, parse_fairness_atoms, parse_response_atom, request_grant_roles,
+        response_liveness_rescue_under_fairness, unbuilt_monitor_message,
     };
     use mununu_core::verdict::PropertyVerdict;
 
@@ -4343,16 +4346,11 @@ fn btor2_verify_liveness_under_fairness(
     let request = parse_response_atom(&args.request)?;
     let grant = parse_response_atom(&args.grant)?;
     let fairness = parse_fairness_atoms(&args.fairness)?;
+    let atoms = request_grant_roles(&request, &grant, &fairness);
 
     let (verdict, outcome) =
         response_liveness_rescue_under_fairness(&content, &request, &grant, &fairness, false)
-            .ok_or_else(|| {
-                format!(
-                    "could not build the fair-cycle liveness monitor for '{}' — an atom likely \
-                     binds no signal",
-                    args.file.display()
-                )
-            })?;
+            .ok_or_else(|| unbuilt_monitor_message(&content, &atoms))?;
 
     let property = if args.fairness.is_empty() {
         format!("AG(({}) -> AF ({}))", args.request, args.grant)
@@ -4368,7 +4366,7 @@ fn btor2_verify_liveness_under_fairness(
             args.request, args.grant
         )
     };
-    let summary = serde_json::json!({
+    let mut summary = serde_json::json!({
         "file": args.file.display().to_string(),
         "property": property,
         "outcome": PropertyVerdict::from(verdict).as_str(),
@@ -4376,6 +4374,7 @@ fn btor2_verify_liveness_under_fairness(
         "decided_by": outcome.reachable_by.iter().chain(outcome.unreachable_by.iter())
             .collect::<Vec<_>>(),
     });
+    attach_lift_notes(&mut summary, &atom_range_notes(&content, &atoms))?;
     let summary = with_member_notes(summary, &outcome);
     println!(
         "{}",
