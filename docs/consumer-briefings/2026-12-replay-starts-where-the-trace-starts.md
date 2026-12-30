@@ -45,7 +45,7 @@
 - **Engine:** none decides here. The replay is the cross-check of a counterexample any member produced (exact-symbolic ROBDD, the owned IC3 / BMC path search, a subprocess member's witness): an independent simulator, Verilator, on the RTL sources; role: cross-check.
 - **Tests:** `x1341_the_bench_drives_every_reset_the_run_held`, `x1347_a_register_that_starts_free_is_written_from_the_trace`, `e2e_x1341_x1347_the_replay_starts_the_rtl_where_the_trace_starts`.
 - **Measured:** the two designs of `e2e_x1341_x1347_the_replay_starts_the_rtl_where_the_trace_starts` in `mununu-sva` (Verilator 5.055), 2026-12-29. On `main` 8e375c1e the test fails and the replays print the *before* column of the table above; on this change it passes (`MATCH` on both).
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 152 passed, 0 failed, 0 CRASHED — head 4853ac94 (`make e2e` in `mununu-sva`, on `main` 8e375c1e).
 
 ## Not covered here
 
