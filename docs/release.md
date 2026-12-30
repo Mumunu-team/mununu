@@ -16,8 +16,8 @@ has — smoke-tests each pair on its own OS, and publishes the five archives on 
 | `x86_64-pc-windows-msvc.zip` | `windows-latest` | `libz3.dll` from the official Z3 release zip |
 
 Each archive carries `mununu`, `mununu-extract`, the Z3 shared library beside them (MIT,
-`LICENSES/Z3-MIT.txt`), `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `LICENSES/` and `LICENSING.md` (the
-licence-file page), plus a `.sha256` beside it. **The archives are self-contained**: nothing is
+`LICENSES/Z3-MIT.txt`), `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `LICENSES/` and `LICENSING.md` (what the
+binary reports about its licence), plus a `.sha256` beside it. **The archives are self-contained**: nothing is
 installed first. The workflow proves it on every runner by removing the runner's own Z3 before
 the packaged binary runs the smoke (v0.5.10 linked the runner's Z3 by install name and failed to
 start on a host with another version — found on a real host after publishing; its release notes
@@ -33,8 +33,8 @@ licence`. SystemVerilog verification (`sv verify-auto`) needs the SV toolchain, 
 [`scripts/release_smoke.sh <mununu> [<mununu-extract>]`](../scripts/release_smoke.sh) runs on every
 runner against the **packaged** binaries, after the runner's Z3 is removed, and on any install
 afterwards. It proves the binary starts and links its
-libraries (`--version` loads `libz3` on every OS), the licence surface answers (`licence status`,
-`missing` on a fresh host), the CTXDSL front end and the μ-calculus engines run (a summary of the
+libraries (`--version` loads `libz3` on every OS), `licence status` answers (`Apache-2.0`,
+with no licence file on the host), the CTXDSL front end and the μ-calculus engines run (a summary of the
 counters example), and the BTOR2 verb decides a tiny design (`twocount2c`, which reaches `bad`). A
 smoke that did not run the engines would have passed on an archive carrying the wrong binary —
 which is what the workflow that produced v0.4.0 did: it built the workspace root's legacy

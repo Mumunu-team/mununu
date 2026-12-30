@@ -132,18 +132,19 @@ fn check_verify_auto_engine(value: Option<&str>) -> ApiResult<()> {
     )
 }
 
-/// Health check endpoint. `licence` is the three-field summary (state, tier, expires) so
-/// mununu-ui and an orchestrator read the licence state with no second call (Track H1).
+/// Health check endpoint. `licence` is the constant summary (`open-source`, `Apache-2.0`): no
+/// licence file is read, and the field stays so a client that reads it keeps finding it.
 pub async fn health_check() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
         "service": "mununu-api",
-        "licence": crate::licence::status().summary(),
+        "licence": crate::licence::summary(),
     }))
 }
 
-/// `GET /api/v1/licence` — the deployment's licence status, the same type `mununu licence
-/// status --json` prints (Track H1). Informational: every state answers 200.
+/// `GET /api/v1/licence` — the licence mununu is under, the same document `mununu licence
+/// status --json` prints, with a note per setting of the removed licence file or usage ledger
+/// this deployment still carries.
 pub async fn licence_handler() -> Json<crate::licence::LicenceStatus> {
     Json(crate::licence::status())
 }
@@ -2759,17 +2760,11 @@ fn sv_verify_auto_handler_impl(
     use crate::planner::verify_auto;
 
     let (sources, yopts, opts) = sv_verify_auto_inputs(&request)?;
-    let started = std::time::Instant::now();
     let outcome = verify_auto(&sources, &yopts, &opts);
-    // Track H3 — one usage-ledger record per run, success or failure; a failed write reaches the
-    // operator in the server log and never the client (the run is unaffected).
-    if let Some(lost) = crate::usage_ledger::record_run(
-        "sv verify-auto",
-        crate::usage_ledger::Surface::Api,
-        outcome.as_ref().ok(),
-        started,
-    ) {
-        tracing::warn!("{lost}");
+    // A deployment that still asks for the removed usage ledger is told in the server log,
+    // where the failed write used to be reported; never the client.
+    if let Some(note) = crate::licence::retired_ledger_note() {
+        tracing::warn!("{note}");
     }
     let report = outcome.map_err(|e| ApiError::BadRequest {
         message: format!("verify-auto: {}", e.message),

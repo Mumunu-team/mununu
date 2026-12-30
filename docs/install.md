@@ -12,7 +12,7 @@ says, per OS, which has been measured and how — nothing here is promised that 
 | **T3 — the native SV toolchain** | `sv verify-auto` end to end on the host: T2 + yosys with `read_slang`, slang, sv2v, Verilator, btormc, pono, cvc5 from [oss-cad-suite](https://github.com/YosysHQ/oss-cad-suite-build) | the image is this, pinned; a bare host is possible and **unmeasured** | possible, **unmeasured** | oss-cad-suite ships no Verilator for Windows, so counterexample replay needs WSL2 or T1 — **unmeasured** |
 
 "Smoke-tested" means [`scripts/release_smoke.sh`](../scripts/release_smoke.sh) ran on that OS: the
-binary starts and links Z3, `licence status` answers, a CTXDSL model is summarised, and a BTOR2
+binary starts and links Z3, `licence status` answers (`Apache-2.0`), a CTXDSL model is summarised, and a BTOR2
 design is decided by the engine portfolio including the native (Z3) engine. "Same verdicts" means
 the e2e smoke subset passed inside the image with the verdicts the native-Linux host pins.
 
@@ -29,6 +29,13 @@ how they were built are in [`release.md`](release.md)). Each archive holds `munu
 (v0.5.10's Linux and macOS archives were the exception: they linked the system Z3 by install name
 and need `libz3.so.4` / Homebrew z3 5.1; its release notes say so.)
 
+**The first run.** No licence file, account or key is needed. Two commands show that the install
+works: `--version` (the binary starts and loads Z3), then one verdict on an example of the
+repository, a two-counter BTOR2 design whose `bad` state is reachable. The verdict is
+`"outcome": "violated"` and the exit code is `2` (the code of a violated property, not a failure).
+The commands below fetch that one file; from a checkout of the repository use
+`examples/btor2/btor2tools_suite/twocount2c.btor2` instead.
+
 ### Linux (x86_64, aarch64)
 
 > Source of truth: [`release.yml`](../.github/workflows/release.yml#L15) (the `x86_64` / `aarch64-unknown-linux-gnu` lanes) — surface: CLI+API
@@ -36,7 +43,9 @@ and need `libz3.so.4` / Homebrew z3 5.1; its release notes say so.)
 ```bash
 tar xzf mununu-<version>-x86_64-unknown-linux-gnu.tar.gz   # glibc ≥ 2.39 (Ubuntu 24.04 or newer)
 cd mununu-<version>-x86_64-unknown-linux-gnu
-./mununu --version && ./mununu licence status
+./mununu --version
+curl -sSfO https://raw.githubusercontent.com/Mumunu-team/mununu/main/examples/btor2/btor2tools_suite/twocount2c.btor2
+./mununu --quiet btor2 verify twocount2c.btor2      # "outcome": "violated", exit code 2
 ```
 
 ### macOS (Intel, Apple silicon)
@@ -47,7 +56,9 @@ cd mununu-<version>-x86_64-unknown-linux-gnu
 tar xzf mununu-<version>-aarch64-apple-darwin.tar.gz   # or x86_64-apple-darwin on Intel
 cd mununu-<version>-aarch64-apple-darwin
 xattr -d com.apple.quarantine mununu mununu-extract    # the binaries are not notarised; Gatekeeper quarantines downloads
-./mununu --version && ./mununu licence status
+./mununu --version
+curl -sSfO https://raw.githubusercontent.com/Mumunu-team/mununu/main/examples/btor2/btor2tools_suite/twocount2c.btor2
+./mununu --quiet btor2 verify twocount2c.btor2      # "outcome": "violated", exit code 2
 ```
 
 ### Windows (x86_64)
@@ -58,7 +69,9 @@ Unzip `mununu-<version>-x86_64-pc-windows-msvc.zip`; `libz3.dll` is in the folde
 `mununu.exe`, so nothing else is installed. In PowerShell:
 
 ```powershell
-.\mununu.exe --version; .\mununu.exe licence status
+.\mununu.exe --version
+curl.exe -sSfO https://raw.githubusercontent.com/Mumunu-team/mununu/main/examples/btor2/btor2tools_suite/twocount2c.btor2
+.\mununu.exe --quiet btor2 verify twocount2c.btor2      # "outcome": "violated", exit code 2
 ```
 
 SmartScreen may ask once; the binaries are not signed.
@@ -84,14 +97,14 @@ It prints `release-smoke: ok` or says which of the four steps failed. The BTOR2 
 **The on-prem bundle** ([`deploy/README.md`](../deploy/README.md)) is the supported self-serve
 install: one image — the `mununu` binary, the pinned oss-cad-suite toolchain (yosys with
 `read_slang`, slang, Verilator, btormc, pono, cvc5) and the web UI served from the same origin as
-the API — one port, three files (`compose.yaml`, `mununu.toml`, your `mununu.lic`), delivered as
+the API — one port, two files (`compose.yaml`, `mununu.toml`), delivered as
 a `docker save` tarball with its checksum for air-gapped sites. Built by
 [`scripts/bundle.sh`](../scripts/bundle.sh) from [`docker/Dockerfile.bundle`](../docker/Dockerfile.bundle).
 
 ```bash
 docker load -i mununu-bundle-<version>.tar.gz && sha256sum -c mununu-bundle-<version>.tar.gz.sha256
-mkdir mununu && cd mununu && cp /path/to/{compose.yaml,mununu.toml} . && cp /path/to/your/mununu.lic . && mkdir work
-docker compose up -d && docker compose exec mununu mununu licence status      # → valid
+mkdir mununu && cd mununu && cp /path/to/{compose.yaml,mununu.toml} . && mkdir work
+docker compose up -d && docker compose exec mununu mununu --version
 open http://localhost:8080                                                     # the UI; /api/v1 beside it
 docker compose exec mununu mununu sv verify-auto /work/design.sv --source /work/design_sva.sv --top design --reset rst_ni=low --json
 ```
@@ -132,14 +145,14 @@ presumed vacuous until reproduced in `mununu-sva`.
 
 ## Memory, licence, where things are set
 
-> Source of truth: [`MEMORY_BUDGET_ENV`](../crates/mununu-core/src/adapter/memory_budget.rs#L44), [`licence::locate`](../crates/mununu-core/src/licence.rs#L625), [`deployment::install`](../crates/mununu-core/src/deployment.rs#L137) — surface: CLI+API
+> Source of truth: [`MEMORY_BUDGET_ENV`](../crates/mununu-core/src/adapter/memory_budget.rs#L44), [`licence::status`](../crates/mununu-core/src/licence.rs#L190), [`deployment::install`](../crates/mununu-core/src/deployment.rs#L121) — surface: CLI+API
 
 - **Memory ceiling** — `MUNUNU_MAX_PROCESS_MEMORY_BYTES` ([`env-vars.md`](env-vars.md)): auto from the
   cgroup limit inside a container; on a native macOS or Windows host there is no cgroup, so the
   ceiling is off unless you set it. Past it, the remaining properties abstain with a note; nothing
   is silently dropped.
-- **Licence** — `mununu licence status` reads `[licensing] file` in `mununu.toml`,
-  `MUNUNU_LICENSE_FILE`, or `/etc/mununu/mununu.lic` ([`licensing.md`](licensing.md)); every state
-  runs, and no state touches a verdict.
+- **Licence** — Apache-2.0. No licence file is needed or read, and nothing stops running after a
+  number of days. A `mununu.lic`, `MUNUNU_LICENSE_FILE` or `[licensing]` table left from 0.5.12 or
+  earlier is ignored; `mununu licence status` lists what it found ([`licensing.md`](licensing.md)).
 - **Deployment configuration** — `mununu.toml` via `--deployment-config`, `mununu server --config`
-  or `MUNUNU_DEPLOYMENT_CONFIG` (template packs, enabled domains, the licence file).
+  or `MUNUNU_DEPLOYMENT_CONFIG` (template packs, enabled domains).

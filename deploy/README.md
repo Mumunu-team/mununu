@@ -5,8 +5,8 @@
 Everything mununu does, on your machines, in one container on one port: the `mununu` binary, the
 SystemVerilog toolchain it drives (yosys with `read_slang`, slang, Verilator, btormc, pono, cvc5 —
 one pinned oss-cad-suite release, the one the e2e suite validates in), and the web UI served from
-the same origin as the API (no CORS, no second port). The install is three files: the image
-tarball, `mununu.toml`, and your `mununu.lic`.
+the same origin as the API (no CORS, no second port). The install is two files and the image
+tarball: `compose.yaml` and `mununu.toml`.
 
 ## Install (air-gapped or not)
 
@@ -16,14 +16,13 @@ tarball, `mununu.toml`, and your `mununu.lic`.
 # 1. the image — from the tarball you received (no internet needed) …
 docker load -i mununu-bundle-<version>.tar.gz
 sha256sum -c mununu-bundle-<version>.tar.gz.sha256
-# 2. the three files beside each other
+# 2. the two files beside each other
 mkdir mununu && cd mununu
 cp /path/to/compose.yaml /path/to/mununu.toml .     # from the bundle
-cp /path/to/your/mununu.lic .                         # the licence you were issued
 mkdir work                                            # your designs go here (mounted at /work)
 # 3. up
 docker compose up -d
-docker compose exec mununu mununu licence status      # → licence: valid
+docker compose exec mununu mununu --version
 ```
 
 Then **http://localhost:8080** is the UI and `http://localhost:8080/api/v1/…` the API. The port is
@@ -71,18 +70,18 @@ Not in it: sv2v (the dev-only differential oracle), the e2e suite, any Rust tool
 
 The licences of everything in the image, and where each text is inside it: [`NOTICE.md`](NOTICE.md), shipped beside the tarball and at `/usr/share/doc/mununu/NOTICE.md`.
 
-## Memory and the licence
+## Memory, and no licence file
 
-> Source of truth: [`compose.yaml`](compose.yaml#L24) (`mem_limit`), [`MEMORY_BUDGET_ENV`](../crates/mununu-core/src/adapter/memory_budget.rs#L44), [`licence::locate`](../crates/mununu-core/src/licence.rs#L625) — surface: CLI+API
+> Source of truth: [`compose.yaml`](compose.yaml#L20) (`mem_limit`), [`MEMORY_BUDGET_ENV`](../crates/mununu-core/src/adapter/memory_budget.rs#L44), [`licence::status`](../crates/mununu-core/src/licence.rs#L190) — surface: CLI+API
 
 - `mem_limit` in `compose.yaml`: the memory ceiling (`MUNUNU_MAX_PROCESS_MEMORY_BYTES`, auto) fires
   at 80 % of it and the remaining properties abstain with a note — raise the limit, not the ceiling.
-- The licence file is mounted at `/etc/mununu/mununu.lic` and named by `mununu.toml`. Without it the
-  bundle runs as a 30-day evaluation counted from the container's first start ([`docs/licensing.md`](../docs/licensing.md)).
-- The usage ledger is **off** by default. To keep one (one JSON line per verification run: counts,
-  build, licence — never design content), uncomment `ledger = …` in `mununu.toml` and the
-  `./ledger:/var/lib/mununu` volume in `compose.yaml`, then `mkdir ledger`
-  ([`docs/licensing.md` § The usage ledger](../docs/licensing.md#the-usage-ledger-opt-in-local)).
+- mununu is under Apache-2.0: the bundle needs no licence file and has no evaluation term. An
+  installation made for 0.5.12 or earlier, with a `mununu.lic` mount in its `compose.yaml` and a
+  `[licensing]` table in its `mununu.toml`, starts and runs as before: both are ignored, and
+  `docker compose exec mununu mununu licence status` lists them so they can be deleted. The usage
+  ledger was removed with the licence file; no record is written
+  ([`docs/licensing.md`](../docs/licensing.md)).
 
 ## Building the bundle (maintainers)
 

@@ -22,5 +22,16 @@ another repository consumes are described one by one under
 - The release archives and the on-prem bundle carry `NOTICE` beside `LICENSE`.
 - [`THIRD_PARTY.md`](THIRD_PARTY.md): the caliptra-rtl files are pinned to their upstream commits,
   and the lift of the OpenCores I2C core carries that core's notice.
-- Not changed yet: the binary still performs the licence-file check described in
-  [`docs/licensing.md`](docs/licensing.md).
+- **The binary no longer checks a licence file.** No `mununu.lic` is read, no first-run date is
+  kept and nothing stops running after 30 days; `mununu server` always starts. An installation
+  that still has a `mununu.lic`, `MUNUNU_LICENSE_FILE`, a licence mount or a `[licensing]` table
+  in `mununu.toml` keeps working: each is ignored, and `mununu licence status` lists the ones it
+  finds. `mununu licence status`, `GET /api/v1/licence` and the `licence` field of
+  `/api/v1/health` and of the `sv verify-auto` report stay, with one constant answer
+  (`{"state": "open-source", "licence": "Apache-2.0"}`); the fields `tier`, `expires`, `claims`,
+  `days_left`, `source`, `reason`, `evaluation` and `ledger` are gone
+  ([`docs/licensing.md`](docs/licensing.md),
+  [the briefing](docs/consumer-briefings/2026-12-licence-gate-removed.md)).
+- **The usage ledger is removed.** `MUNUNU_USAGE_LEDGER` and `[licensing] ledger` are ignored, no
+  record is written and an existing ledger file is left as it is; while either is set,
+  `sv verify-auto` says so in one stderr `warning:` line.

@@ -1,140 +1,13 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
-    "EvaluationTerm": {
-      "description": "The evaluation term a host without a licence file is on.",
-      "properties": {
-        "days_left": {
-          "description": "Days until `ends`: `0` on the last day, negative after it.",
-          "format": "int64",
-          "type": "integer"
-        },
-        "ends": {
-          "description": "The last day of the term, inclusive.",
-          "type": "string"
-        },
-        "started": {
-          "description": "The first run on this host, `YYYY-MM-DD` (the stamp's content).",
-          "type": "string"
-        }
-      },
-      "required": [
-        "days_left",
-        "ends",
-        "started"
-      ],
-      "type": "object"
-    },
-    "LicenceClaims": {
-      "description": "What the issuer signed.",
-      "properties": {
-        "expires": {
-          "description": "The last day the licence is valid, `YYYY-MM-DD` (UTC), inclusive.",
-          "type": "string"
-        },
-        "grace_days": {
-          "default": 0,
-          "description": "Days after `expires` during which the state is `grace` rather than `expired`.",
-          "format": "uint32",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "issued": {
-          "description": "The issue date, `YYYY-MM-DD` (UTC). A date after today is reported as a tamper note.",
-          "type": "string"
-        },
-        "key_id": {
-          "description": "Which issuer key signed this file.",
-          "type": "string"
-        },
-        "licensee": {
-          "description": "The legal licensee.",
-          "type": "string"
-        },
-        "team_id": {
-          "description": "The team the licence is for (one licence, one team).",
-          "type": "string"
-        },
-        "tier": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/Tier"
-            }
-          ],
-          "description": "The tier."
-        }
-      },
-      "required": [
-        "expires",
-        "issued",
-        "key_id",
-        "licensee",
-        "team_id",
-        "tier"
-      ],
-      "type": "object"
-    },
     "LicenceState": {
-      "description": "The state a licence is in. Every state is reported; none changes what the engines compute.",
+      "description": "The licence state. One value: the binary has no other.",
       "oneOf": [
         {
-          "description": "Signed by a trusted key and within its term.",
+          "description": "Open source: no licence file is needed, read or checked.",
           "enum": [
-            "valid"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Past `expires`, within `grace_days`.",
-          "enum": [
-            "grace"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Past `expires` and past its grace days.",
-          "enum": [
-            "expired"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "A file was found but is not a licence this binary accepts; `reason` says why. The evaluation term governs what runs (`evaluation` carries it).",
-          "enum": [
-            "invalid"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "No licence file; within the evaluation term counted from this host's first run.",
-          "enum": [
-            "evaluation"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "No licence file and the first run could not be recorded (the home directory is not writable), so no term can be counted; `reason` says so.",
-          "enum": [
-            "missing"
-          ],
-          "type": "string"
-        }
-      ]
-    },
-    "Tier": {
-      "description": "The licence tier.",
-      "oneOf": [
-        {
-          "description": "A time-boxed evaluation, full features.",
-          "enum": [
-            "evaluation"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "One team, unlimited users and runs, CI included.",
-          "enum": [
-            "team"
+            "open-source"
           ],
           "type": "string"
         }
@@ -143,63 +16,16 @@
   },
   "description": "The full status, as `mununu licence status --json` and `GET /api/v1/licence` report it.",
   "properties": {
-    "claims": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/LicenceClaims"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "The claims, when the payload parsed (present for `invalid` too when the file was readable as claims, so a wrong-key or expired file still says whose it is)."
+    "licence": {
+      "description": "The SPDX identifier of the licence: `Apache-2.0`.",
+      "type": "string"
     },
-    "days_left": {
-      "description": "Days until `expires`: `0` on the last valid day, negative after it. Present when the dates parsed.",
-      "format": "int64",
-      "type": [
-        "integer",
-        "null"
-      ]
-    },
-    "evaluation": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/EvaluationTerm"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "The evaluation term this host is on when no valid file governs (`evaluation`, `invalid`, and `expired` with no claims); absent when a valid or expired file governs or no term could be counted."
-    },
-    "ledger": {
-      "description": "Track H3 — the local usage ledger this deployment writes (`[licensing] ledger` or `MUNUNU_USAGE_LEDGER`), as a path; absent when the ledger is off. Filled by [`status`] only: the ledger is a deployment fact, not a property of the licence file.",
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "note": {
-      "description": "A tamper note: `issued` is after today, so the file or the host clock is wrong.",
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "reason": {
-      "description": "Why the state is `invalid` or `missing`.",
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "source": {
-      "description": "The file the status describes; absent when `missing`.",
-      "type": [
-        "string",
-        "null"
-      ]
+    "notes": {
+      "description": "One line per setting of the removed licence file or usage ledger that this deployment still carries, and per deployment configuration that could not be read. Each setting named is ignored. Absent when there is none.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
     },
     "state": {
       "allOf": [
@@ -207,10 +33,11 @@
           "$ref": "#/definitions/LicenceState"
         }
       ],
-      "description": "The state."
+      "description": "The state: always `open-source`."
     }
   },
   "required": [
+    "licence",
     "state"
   ],
   "title": "LicenceStatus",

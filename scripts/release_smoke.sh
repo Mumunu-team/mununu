@@ -5,8 +5,8 @@
 #   scripts/release_smoke.sh <path-to-mununu> [<path-to-mununu-extract>]
 #
 # It proves four things, each a line of output: the binary starts and links its libraries
-# (`--version` loads libz3 on every OS); the licence surface answers in every state (`missing`
-# here, exit 0); the CTXDSL front end and the μ-calculus engines run (a summary of the counters
+# (`--version` loads libz3 on every OS); `licence status` answers with no licence file on the
+# host (exit 0); the CTXDSL front end and the μ-calculus engines run (a summary of the counters
 # example); the BTOR2 verb and the engine portfolio decide a tiny design (twocount2c, which
 # reaches `bad`). A smoke that does not run the engines would have passed on an archive that
 # carried the wrong binary — which is what the release workflow shipped before I2.
@@ -17,10 +17,10 @@ cd "$(dirname "$0")/.."
 
 echo "== version"
 "$M" --version
-echo "== licence status (missing is the expected state on a fresh host)"
+echo "== licence status (no licence file is needed)"
 out=$("$M" --quiet licence status)
 echo "$out"
-grep -q '^licence: ' <<<"$out"
+grep -q '^licence: Apache-2.0 ' <<<"$out"
 echo "== CTXDSL: context summarize examples/counters/counters.ctxdsl"
 "$M" --quiet context summarize examples/counters/counters.ctxdsl | head -5
 echo "== BTOR2: btor2 verify examples/btor2/btor2tools_suite/twocount2c.btor2 (JSON summary)"

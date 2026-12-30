@@ -357,61 +357,23 @@
       "type": "object"
     },
     "LicenceState": {
-      "description": "The state a licence is in. Every state is reported; none changes what the engines compute.",
+      "description": "The licence state. One value: the binary has no other.",
       "oneOf": [
         {
-          "description": "Signed by a trusted key and within its term.",
+          "description": "Open source: no licence file is needed, read or checked.",
           "enum": [
-            "valid"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Past `expires`, within `grace_days`.",
-          "enum": [
-            "grace"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Past `expires` and past its grace days.",
-          "enum": [
-            "expired"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "A file was found but is not a licence this binary accepts; `reason` says why. The evaluation term governs what runs (`evaluation` carries it).",
-          "enum": [
-            "invalid"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "No licence file; within the evaluation term counted from this host's first run.",
-          "enum": [
-            "evaluation"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "No licence file and the first run could not be recorded (the home directory is not writable), so no term can be counted; `reason` says so.",
-          "enum": [
-            "missing"
+            "open-source"
           ],
           "type": "string"
         }
       ]
     },
     "LicenceSummary": {
-      "description": "The three-field summary `/api/v1/health` and every report carry next to `build`.",
+      "description": "The summary `/api/v1/health` and every `sv verify-auto` report carry next to `build`.",
       "properties": {
-        "expires": {
-          "description": "The expiry date, when the claims parsed.",
-          "type": [
-            "string",
-            "null"
-          ]
+        "licence": {
+          "description": "The SPDX identifier of the licence: `Apache-2.0`.",
+          "type": "string"
         },
         "state": {
           "allOf": [
@@ -419,21 +381,11 @@
               "$ref": "#/definitions/LicenceState"
             }
           ],
-          "description": "The state."
-        },
-        "tier": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/Tier"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The tier, when the claims parsed."
+          "description": "The state: always `open-source`."
         }
       },
       "required": [
+        "licence",
         "state"
       ],
       "type": "object"
@@ -1374,25 +1326,6 @@
       ],
       "type": "object"
     },
-    "Tier": {
-      "description": "The licence tier.",
-      "oneOf": [
-        {
-          "description": "A time-boxed evaluation, full features.",
-          "enum": [
-            "evaluation"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "One team, unlimited users and runs, CI included.",
-          "enum": [
-            "team"
-          ],
-          "type": "string"
-        }
-      ]
-    },
     "Trace": {
       "description": "What a [`Trace`] is written as: the same fields, with `length` always, and on a long path `encoding: \"runs\"`, `runs` in place of `steps`, and `slice` entries that span cycles.",
       "properties": {
@@ -1883,7 +1816,7 @@
           "$ref": "#/definitions/LicenceSummary"
         }
       ],
-      "description": "Track H1 — the deployment's licence state when this report was produced (`valid`, `grace`, `expired`, `invalid`, `missing`), with the tier and expiry when a file parsed. Informational, like `build`: no state changes a verdict."
+      "description": "The licence mununu is under: always `{\"state\": \"open-source\", \"licence\": \"Apache-2.0\"}`. No licence file is read; the field stays so a reader of it keeps finding it."
     },
     "notes": {
       "default": [],
