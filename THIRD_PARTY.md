@@ -1,9 +1,10 @@
 # Third-party files in this repository
 
 > Scope: every directory below holds files that are the work of others, or derived from it.
-> They are **not** under the [Mununu Non-Commercial License](LICENSE); each stays under the
-> licence named in its row, whose text is in [`LICENSES/`](LICENSES/) or beside the files. Everything
-> not listed here is first-party and under `LICENSE`. The test
+> Each stays under the licence named in its row, whose text is in [`LICENSES/`](LICENSES/) or
+> beside the files. Everything not listed here is first-party and under the Apache License 2.0
+> ([`LICENSE`](LICENSE)); [`NOTICE`](NOTICE) carries the copyright line and the notices the works
+> below ask a redistributor to keep. The test
 > `crates/mununu-core/tests/policy/third_party_inventory_g1.rs` fails when a directory with a
 > third-party licence header or a provenance file is missing from this page.
 
@@ -11,7 +12,8 @@
 licence. For Apache-2.0 (OpenTitan, Ibex, Caliptra) the terms are
 [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt), §4 of which asks a redistributor to carry the
 licence text, the notices and a note of any change: the pin file in each directory lists the
-files, their upstream paths and every local change. For BSD-3-Clause (nrfx) the text is beside the
+files, their upstream paths and every local change, and [`NOTICE`](NOTICE) reproduces the upstream
+`NOTICE` files of OpenTitan and Ibex (caliptra-rtl has none). For BSD-3-Clause (nrfx) the text is beside the
 files; for MIT (btor2tools) it is quoted in the suite's `PROVENANCE.md`.
 
 Rust crate dependencies are not vendored; `cargo deny` (`deny.toml`) checks their licences at CI.
@@ -56,7 +58,7 @@ directory is named after.
 | `examples/verify/v10_opentitan_nested_count_recoverability/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 2 Apache-2.0 files; 3 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/v8_opentitan_fifo_recoverability/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 3 Apache-2.0 files; 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/v9_opentitan_count_recoverability/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 2 Apache-2.0 files; 3 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
-| `examples/verify/sv_yosys_caliptra_rtl_150/source` | chipsalliance/caliptra-rtl | not recorded | Apache-2.0 | 3 Apache-2.0 files (the `soc_ifc` boot FSM before and after caliptra-rtl #150, and its package); 4 first-party stubs | `UPSTREAM_COMMIT.txt` (commit unknown; says so) |
+| `examples/verify/sv_yosys_caliptra_rtl_150/source` | chipsalliance/caliptra-rtl | `b436906f0b16` (the pre-fix FSM and the package), `1cb532cbe5fa` (the post-fix FSM) | Apache-2.0 | 3 Apache-2.0 files, each byte for byte an upstream file (the `soc_ifc` boot FSM before and after caliptra-rtl #150, and its package); 4 first-party stubs | `UPSTREAM_COMMIT.txt` |
 
 ## Derived works of vendored RTL
 
@@ -64,7 +66,7 @@ directory is named after.
 |---|---|---|---|---|
 | `examples/verify/v7b_uart_recoverability/source` | `examples/verify/m1_opentitan_uart_tx/source` (lowRISC/opentitan `21f062eb`) | Apache-2.0 | `uart_tx_stuck.sv`: upstream `uart_tx.sv` with one planted bug | `UPSTREAM_COMMIT.txt` |
 | `examples/recoverability` | the `dc_opentitan_*` directories above (lowRISC/opentitan `558921cc`) | Apache-2.0 | `csrng_main_sm_fsm.sv`, `edn_boot_sm.sv`, `otbn_start_stop_fsm.sv`, `rom_ctrl_fsm.sv`: OpenTitan FSMs extracted for isolated verification, each header naming its source file; `compute_engine*.sv` are first-party (clean-room, see README) | the file headers |
-| `crates/mununu-core/tests/fixtures/wall_classes` | the `dc_opentitan_*` directories and `examples/recoverability` above; one OpenCores core | Apache-2.0 (OpenTitan lifts); OpenCores notice (`i2c_scl_padoen.btor`) | Yosys BTOR2 lifts of RTL modules, used as class representatives by the wall-class matrix | `PROVENANCE.md` in the directory |
+| `crates/mununu-core/tests/fixtures/wall_classes` | the `dc_opentitan_*` directories and `examples/recoverability` above; one OpenCores core | Apache-2.0 (OpenTitan lifts); the OpenCores I2C core's own notice (`i2c_scl_padoen.btor`), reproduced in the fixture's header, in `PROVENANCE.md` and in [`NOTICE`](NOTICE) | Yosys BTOR2 lifts of RTL modules, used as class representatives by the wall-class matrix | `PROVENANCE.md` in the directory |
 | `crates/mununu-core/tests/data` | lowRISC/ibex | Apache-2.0 | `ibex_register_file_fpga_16x4.btor2`: a Yosys lift of `rtl/ibex_register_file_fpga.sv`, the source line named on every BTOR2 line | the file's header |
 
 ## Other third-party material
@@ -82,9 +84,17 @@ and `v6_controllability_kmts` hold hand-written fixtures; their headers say so (
 
 ## Known gaps
 
-- The caliptra-rtl commit was not recorded when the files were vendored; the pin file says so.
-- `i2c_scl_padoen.btor` is a lift of an OpenCores core whose RTL is not in this repository; the
-  lift does not reproduce the core's copyright notice. See the fixture directory's `PROVENANCE.md`.
+- The caliptra-rtl commits were not recorded when the files were vendored. They were established
+  on 2026-12-30 by comparing each file's git blob hash with the upstream history of its path: the
+  pin file names both commits and the hashes. The three files do not come from one commit (the
+  package is the pre-fix commit's, not the post-fix one's).
+- `i2c_scl_padoen.btor` is a lift of an OpenCores core whose RTL is not in this repository. The
+  core's notice is now carried in the fixture's header, but the revision of the core that was
+  lifted is not established. See the fixture directory's `PROVENANCE.md`.
+- The four OpenTitan extracts in `examples/recoverability` and the BTOR2 lifts of OpenTitan and
+  Ibex modules name the file they derive from and its licence, but do not repeat the upstream
+  line `Copyright lowRISC contributors (OpenTitan project)` in their own headers; `NOTICE`
+  carries it for them.
 - Pin files are not all in one format (some carry only the commit): roadmap item G2.
 
 ## Bundled in the release archives, not in this repository
@@ -105,7 +115,7 @@ says where each one is.
 
 | what | in the image | licence | texts |
 |---|---|---|---|
-| mununu's own notices | `/usr/share/doc/mununu/` | the [Mununu Non-Commercial License](LICENSE); Z3 MIT | `LICENSE`, `THIRD_PARTY.md`, `LICENSES/`, `LICENSING.md` there and beside the tarball |
+| mununu's own notices | `/usr/share/doc/mununu/` | Apache-2.0 ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)); Z3 MIT | `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `LICENSES/`, `LICENSING.md` there and beside the tarball |
 | oss-cad-suite, one pinned release (`OSS_CAD_SUITE_TAG` in the Dockerfile; the image label `io.github.mumunu-team.oss-cad-suite.tag`) | `/opt/oss-cad-suite/`, unmodified, as YosysHQ publishes it | per component: 57 texts. Most are permissive (yosys and the slang plugin ISC, cvc5 and pono BSD, btor2tools and Bitwuzla MIT). Several are copyleft: Verilator (LGPL-3 or Artistic-2), yices, rIC3 and the ghdl-yosys plugin (GPL-3), ghdl, iverilog and dfu-util (GPL-2), gtkwave and openocd (GPL), libpoly and xdot (LGPL-3), libusb (LGPL-2.1), libftdi (LGPL-2) | `/opt/oss-cad-suite/license/LICENSE.<component>`; the suite's own `share/manifest.json` maps files to components |
 | Debian trixie-slim base and the packages the Dockerfile installs (`libz3-4`, `g++`, `make`, `perl`, `curl`, `ca-certificates`) | the system tree | per package (the GNU toolchain GPL-3 with the GCC runtime exception, Perl GPL or Artistic, Z3 MIT, curl's own licence, …) | `/usr/share/doc/<package>/copyright` |
 | mununu-ui's static build and the npm packages compiled into it | `/srv/mununu-ui/` | mununu-ui's `LICENSE`; per npm package | `/srv/mununu-ui/LICENSE.txt` and `/srv/mununu-ui/THIRD_PARTY_NOTICES.txt` (generated at build time; `scripts/bundle.sh` refuses a UI build without them) |

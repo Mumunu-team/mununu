@@ -1,10 +1,15 @@
-# chipsalliance/caliptra-rtl @ (commit not recorded when these files were vendored; see README.md)
+# chipsalliance/caliptra-rtl @ b436906f0b16ae0cfbb160e927499b79800ec9ce (pre-fix FSM, package) and 1cb532cbe5fa994e0cf41b8480172edbc92f7099 (post-fix FSM)
 # The three files below are the Apache-2.0 upstream RTL around caliptra-rtl issue #150
 # (https://github.com/chipsalliance/caliptra-rtl/issues/150): the boot FSM before and after
 # its fix, and the package it depends on. Upstream paths follow the caliptra-rtl layout.
-# <file>  <upstream path>
-soc_ifc_boot_fsm_pre_fix.sv  src/soc_ifc/rtl/soc_ifc_boot_fsm.sv  (the variant with the bug)
-soc_ifc_boot_fsm_post_fix.sv  src/soc_ifc/rtl/soc_ifc_boot_fsm.sv  (the variant with the fix)
-soc_ifc_pkg.sv  src/soc_ifc/rtl/soc_ifc_pkg.sv
+# The commits were not recorded when the files were vendored. They were established on
+# 2026-12-30 by comparing each file's git blob hash (`git hash-object`) with the upstream
+# history of its path: each file is byte for byte the upstream file at the commit named, and
+# 1cb532cb is the first commit on upstream `main` at which the boot FSM has the post-fix
+# content. The package is the one of the pre-fix commit, not of the post-fix commit.
+# <file>  <upstream path>  <upstream commit>  <git blob hash>
+soc_ifc_boot_fsm_pre_fix.sv  src/soc_ifc/rtl/soc_ifc_boot_fsm.sv  b436906f0b16ae0cfbb160e927499b79800ec9ce  eee1cbdbe529b443081aad957112a189bd63a992  (the variant with the bug)
+soc_ifc_boot_fsm_post_fix.sv  src/soc_ifc/rtl/soc_ifc_boot_fsm.sv  1cb532cbe5fa994e0cf41b8480172edbc92f7099  27bd118ca7e63bf77b726713564afdf49b693e9d  (the variant with the fix)
+soc_ifc_pkg.sv  src/soc_ifc/rtl/soc_ifc_pkg.sv  b436906f0b16ae0cfbb160e927499b79800ec9ce  f71430ec24cf88ecbd3bcd397be015926f04fa4f
 # LOCAL, first-party (NOT vendored; their headers say so): caliptra_2ff_sync.sv, caliptra_sva.svh,
 # caliptra_top_reg_defines.svh, soc_ifc_reg_pkg.sv — stubs that let the boot FSM elaborate.
