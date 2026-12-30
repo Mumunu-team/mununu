@@ -18,7 +18,9 @@
 //! - `save` (fresh 1-bit input) and `saved` (latch, init 0): a nondeterministic,
 //!   at-most-once snapshot trigger — `save_en = save ∧ ¬saved ∧ pending` (only
 //!   snapshot when a request is outstanding); `next(saved) = saved ∨ save_en`.
-//! - a **shadow** copy `sh_i` of every original state cell `s_i`:
+//! - a **shadow** copy `sh_i` of every original state cell `s_i` in the cone of influence of
+//!   the request, the grant and the fairness atoms (mununu#1210; `cells_in_the_cone` has the
+//!   argument for leaving the other cells out):
 //!   `next(sh_i) = save_en ? s_i : sh_i` (no init — free, only read after a save).
 //! - `looped = saved ∧ ⋀_i (s_i == sh_i)` — the snapshotted state has recurred, so
 //!   a cycle closed.
@@ -266,6 +268,72 @@ pub fn emit_l2s_monitor_from_formula(
     )
 }
 
+/// mununu#1210 — the cone of influence of the monitor's observations, of which the monitor
+/// shadows the design's own cells: the request and grant nodes already emitted (`observed`) and the
+/// fairness atoms. The cone is [`backward_cone`](crate::adapter::btor2::bit_blast::backward_cone):
+/// closed under operands, each cell's `init` / `next`, and every `constraint`.
+///
+/// SOUNDNESS: exact for both verdicts; the over- and under-approximation directions do not
+/// arise. *A reachable `bad` is a genuine violation:* the cells of the cone evolve as a function
+/// of themselves and of the inputs alone (no cell outside feeds one inside — that is what
+/// closing the cone under `next` means), and the request, the grant and the fairness atoms read
+/// only the cone. A path on which the cone's cells return to the saved valuation with a request
+/// pending and no grant in between can therefore be continued for ever by replaying the same
+/// inputs on the cone, whatever the cells outside it do: they always have a next value, and no
+/// `constraint` reads them without having pulled them into the cone. That infinite path never
+/// grants the request. *An unreachable `bad` is a proof:* every lasso of the whole design is a
+/// lasso of the cone's cells, so comparing fewer cells accepts every loop the full comparison
+/// accepted. A register the property cannot observe used to have to repeat as well, which on a
+/// design with a free-running datapath beside the handshake put the lasso out of every
+/// member's reach. Pinned by `x1210_the_monitor_shadows_the_cells_its_atoms_depend_on` (which
+/// cells) and `x1210_a_register_the_property_cannot_observe_changes_no_verdict` (both verdicts
+/// against the design without the register).
+fn cells_in_the_cone(
+    content: &str,
+    file: &crate::adapter::btor2::ast::Btor2File,
+    emitted: &Emit,
+    bool_sort: Nid,
+    observed: &[Nid],
+    fairness_atoms: &[(&str, CmpOp, u128)],
+    reset_pinned: bool,
+) -> Result<std::collections::HashSet<Nid>, AdapterError> {
+    // The fairness atoms are emitted further down (their place in the text is pinned by the
+    // tests of the byte-identical plain monitor); here they are emitted into a scratch copy
+    // only to learn what they read.
+    let mut probe = Emit {
+        next: emitted.next,
+        lines: emitted.lines.clone(),
+    };
+    let mut seeds: Vec<Nid> = observed.to_vec();
+    for (i, fair) in fairness_atoms.iter().enumerate() {
+        seeds.push(emit_atom(
+            file,
+            &mut probe,
+            bool_sort,
+            *fair,
+            reset_pinned,
+            &format!("fairness_atom_{i}"),
+        )?);
+    }
+    // The emitted nodes are text; parsed with the design they read, their operands are known
+    // exactly (a constant's value is not mistaken for a node).
+    let mut text = String::with_capacity(content.len() + probe.lines.len() * 24);
+    text.push_str(content.trim_end());
+    for line in &probe.lines {
+        text.push('\n');
+        text.push_str(line);
+    }
+    text.push('\n');
+    let with_atoms = parser::parse(&text).map_err(|mut e| {
+        e.message = format!("adapter/btor2/l2s_monitor: {}", e.message);
+        e
+    })?;
+    Ok(crate::adapter::btor2::bit_blast::backward_cone(
+        &with_atoms,
+        seeds,
+    ))
+}
+
 /// The l2s construction shared by both entry points; `request_grant` emits the 1-bit request and
 /// grant nodes and returns their NIDs.
 fn emit_l2s_core(
@@ -306,6 +374,22 @@ fn emit_l2s_core(
     // Request / grant nodes.
     let (a_now, b) = request_grant(&file, &mut e, bool_sort)?;
 
+    // mununu#1210 — the cells the monitor shadows: the ones in the cone of influence of the
+    // request, the grant and the fairness atoms, not every cell of the design.
+    let cone = cells_in_the_cone(
+        content,
+        &file,
+        &e,
+        bool_sort,
+        &[a_now, b],
+        fairness_atoms,
+        reset_pinned,
+    )?;
+    let states: Vec<(Nid, Nid)> = states
+        .into_iter()
+        .filter(|(cell, _)| cone.contains(cell))
+        .collect();
+
     // A fresh `zero` of the boolean sort for the 1-bit latch inits.
     let zero1 = e.push(format!("zero {bool_sort}"));
 
@@ -336,7 +420,7 @@ fn emit_l2s_core(
     let next_saved = e.push(format!("or {bool_sort} {saved} {save_en}"));
     e.push(format!("next {bool_sort} {saved} {next_saved}"));
 
-    // Shadow copy of each original state cell + per-cell equality.
+    // Shadow copy of each original state cell in the cone + per-cell equality.
     let mut eq_terms: Vec<Nid> = Vec::new();
     for (s_nid, s_sort) in &states {
         let sh = e.push(format!("state {s_sort} mununu_l2s_sh_{s_nid}"));
@@ -455,6 +539,121 @@ mod tests {
 7 ite 1 2 3 5
 8 next 1 2 7
 ";
+
+    /// A free-running 16-bit counter no other line reads: 21 is its cell.
+    const ACC: &str = "\
+20 sort bitvec 16
+21 state 20 acc
+22 zero 20
+23 init 20 21 22
+24 one 20
+25 add 20 21 24
+26 next 20 21 25
+";
+
+    /// The cells a monitor of `design` shadows, by the node id in the shadow's name.
+    fn shadowed(design: &str, fairness: &[(&str, CmpOp, u128)]) -> Vec<u64> {
+        let out = emit_response_l2s_monitor_under_fairness(
+            design,
+            ("req", CmpOp::Eq, 1),
+            ("st", CmpOp::Eq, 1),
+            fairness,
+            false,
+        )
+        .expect("emit");
+        let mut cells: Vec<u64> = out
+            .split("mununu_l2s_sh_")
+            .skip(1)
+            .map(|rest| {
+                rest.split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .expect("a node id")
+            })
+            .collect();
+        cells.sort_unstable();
+        cells
+    }
+
+    /// mununu#1210 — what varies: how a cell relates to what the monitor observes. A cell the
+    /// request, the grant and the fairness atoms do not depend on is not shadowed; one they read,
+    /// one that feeds a cell they read, one a fairness atom reads and one a `constraint` reads
+    /// are.
+    #[test]
+    fn x1210_the_monitor_shadows_the_cells_its_atoms_depend_on() {
+        // Only `st` (2) is observed.
+        assert_eq!(shadowed(RESPONDER, &[]), [2]);
+        // A register nothing observed reads.
+        let beside = format!("{RESPONDER}{ACC}");
+        assert_eq!(shadowed(&beside, &[]), [2]);
+        // The same register read by a fairness atom.
+        assert_eq!(shadowed(&beside, &[("acc", CmpOp::Eq, 7)]), [2, 21]);
+        // The same register under a `constraint`: which paths exist depends on it.
+        let constrained = format!("{beside}27 eq 1 21 22\n28 constraint 27\n");
+        assert_eq!(shadowed(&constrained, &[]), [2, 21]);
+        // A register that feeds `st`: `st` loads `gate` (31) when idle.
+        let feeding = "\
+1 sort bitvec 1
+2 state 1 st
+3 zero 1
+4 init 1 2 3
+5 input 1 req
+30 input 1 d
+31 state 1 gate
+32 init 1 31 3
+33 next 1 31 30
+34 and 1 5 31
+7 ite 1 2 3 34
+8 next 1 2 7
+";
+        assert_eq!(shadowed(&format!("{feeding}{ACC}"), &[]), [2, 31]);
+        // A register that `st` feeds, and nothing observed reads.
+        let fed = format!("{RESPONDER}40 state 1 echo\n41 next 1 40 2\n");
+        assert_eq!(shadowed(&fed, &[]), [2]);
+    }
+
+    /// mununu#1210 — a register the property cannot observe changes no verdict, on a design
+    /// that holds and on one that is violated: each monitor is decided with and without the
+    /// counter beside the handshake. (With every cell shadowed the violated one needed the
+    /// counter to come back to a value it had, 65,536 steps here; the owned members still find
+    /// that, so this test pins the verdicts and not the reach. The reach is the
+    /// `response_fallback_marginal_reach` rows of `tests/wall_class_matrix.rs`, where the
+    /// register beside the handshake is a 32-bit mid-square.)
+    #[test]
+    fn x1210_a_register_the_property_cannot_observe_changes_no_verdict() {
+        use crate::adapter::reach_portfolio::{ReachVerdict, decide_reach_owned_only};
+        // `st` never leaves 0, so a request is never granted.
+        const STUCK: &str = "\
+1 sort bitvec 1
+2 state 1 st
+3 zero 1
+4 init 1 2 3
+5 input 1 req
+8 next 1 2 3
+";
+        let verdict = |design: &str| {
+            let monitored = emit_response_l2s_monitor(
+                design,
+                ("req", CmpOp::Eq, 1),
+                ("st", CmpOp::Eq, 1),
+                false,
+            )
+            .expect("emit");
+            let file = parser::parse(&monitored).expect("parse");
+            decide_reach_owned_only(&file, 20_000).verdict
+        };
+        for (design, want) in [
+            (RESPONDER, ReachVerdict::Unreachable),
+            (STUCK, ReachVerdict::Reachable),
+        ] {
+            assert_eq!(verdict(design), want, "alone:\n{design}");
+            assert_eq!(
+                verdict(&format!("{design}{ACC}")),
+                want,
+                "with the counter beside it:\n{design}"
+            );
+        }
+    }
 
     #[test]
     fn emitted_monitor_parses_and_has_bad_and_latches() {

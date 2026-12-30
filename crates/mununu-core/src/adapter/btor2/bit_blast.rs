@@ -1193,9 +1193,6 @@ fn try_per_cluster_blast(
 /// `pub(crate)` since N0.1: the per-row cone identity in `verify_auto::attach_involves` hashes
 /// this slice's text.
 pub(crate) fn cone_slice(file: &Btor2File, atoms: &[String]) -> Btor2File {
-    use std::collections::HashSet;
-
-    let mut keep: HashSet<Nid> = HashSet::new();
     let mut work: Vec<Nid> = Vec::new();
 
     // Seed from each atom's defining line (output / op / state / input
@@ -1223,6 +1220,72 @@ pub(crate) fn cone_slice(file: &Btor2File, atoms: &[String]) -> Btor2File {
         }
     }
 
+    let mut keep = backward_cone(file, work);
+
+    // Forward-observation pass (fixpoint). The backward closure above keeps
+    // what FEEDS the cone, but the bit-blaster also needs the named
+    // combinational OBSERVATIONS computed FROM the cone: Yosys emits a
+    // register's name on a `uext` alias line (`<nid> uext W <reg> 0 cnt_x`)
+    // that `collect_symbols` traces to attach the symbol to the state cell
+    // — without it the cell stays anonymous and emits no predicate. We
+    // therefore additionally keep any symbol-bearing `Op` and any
+    // property/output line whose operands are ALL already in-cone, iterating
+    // to a fixpoint so chained aliases survive. This keeps the other
+    // clusters' outputs out (their operands are out-of-cone) so no dangling
+    // reference can result.
+    loop {
+        let mut added = false;
+        for line in &file.lines {
+            if keep.contains(&line.nid) {
+                continue;
+            }
+            let refs: Vec<Nid> = match &line.node {
+                Node::Op {
+                    symbol: Some(_),
+                    args,
+                    ..
+                } => args.iter().map(|a| a.nid()).collect(),
+                Node::Output { signal, .. }
+                | Node::Bad { signal }
+                | Node::Constraint { signal }
+                | Node::Fair { signal } => vec![signal.nid()],
+                Node::Justice { signals } => signals.iter().map(|s| s.nid()).collect(),
+                _ => continue,
+            };
+            if !refs.is_empty() && refs.iter().all(|n| keep.contains(n)) {
+                keep.insert(line.nid);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    let new_lines: Vec<Line> = file
+        .lines
+        .iter()
+        .filter(|l| matches!(l.node, Node::Sort { .. }) || keep.contains(&l.nid))
+        .cloned()
+        .collect();
+    let by_nid = new_lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.nid, i))
+        .collect();
+    Btor2File {
+        lines: new_lines,
+        by_nid,
+    }
+}
+
+/// The backward cone of influence of `seeds` in `file`: every line the seeds depend on through
+/// operands and through a state's `init` / `next`, closed under `constraint` / `fair` /
+/// `justice` co-occurrence. The closure [`cone_slice`] keeps, and the cells the l2s monitor
+/// shadows (mununu#1210).
+pub(crate) fn backward_cone(file: &Btor2File, seeds: Vec<Nid>) -> std::collections::HashSet<Nid> {
+    let mut keep: std::collections::HashSet<Nid> = std::collections::HashSet::new();
+    let mut work = seeds;
     // Transitive closure over operands, interleaved with constraint /
     // fairness pullback, iterated to a joint fixpoint.
     //
@@ -1299,62 +1362,7 @@ pub(crate) fn cone_slice(file: &Btor2File, atoms: &[String]) -> Btor2File {
             break;
         }
     }
-
-    // Forward-observation pass (fixpoint). The backward closure above keeps
-    // what FEEDS the cone, but the bit-blaster also needs the named
-    // combinational OBSERVATIONS computed FROM the cone: Yosys emits a
-    // register's name on a `uext` alias line (`<nid> uext W <reg> 0 cnt_x`)
-    // that `collect_symbols` traces to attach the symbol to the state cell
-    // — without it the cell stays anonymous and emits no predicate. We
-    // therefore additionally keep any symbol-bearing `Op` and any
-    // property/output line whose operands are ALL already in-cone, iterating
-    // to a fixpoint so chained aliases survive. This keeps the other
-    // clusters' outputs out (their operands are out-of-cone) so no dangling
-    // reference can result.
-    loop {
-        let mut added = false;
-        for line in &file.lines {
-            if keep.contains(&line.nid) {
-                continue;
-            }
-            let refs: Vec<Nid> = match &line.node {
-                Node::Op {
-                    symbol: Some(_),
-                    args,
-                    ..
-                } => args.iter().map(|a| a.nid()).collect(),
-                Node::Output { signal, .. }
-                | Node::Bad { signal }
-                | Node::Constraint { signal }
-                | Node::Fair { signal } => vec![signal.nid()],
-                Node::Justice { signals } => signals.iter().map(|s| s.nid()).collect(),
-                _ => continue,
-            };
-            if !refs.is_empty() && refs.iter().all(|n| keep.contains(n)) {
-                keep.insert(line.nid);
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-    }
-
-    let new_lines: Vec<Line> = file
-        .lines
-        .iter()
-        .filter(|l| matches!(l.node, Node::Sort { .. }) || keep.contains(&l.nid))
-        .cloned()
-        .collect();
-    let by_nid = new_lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| (l.nid, i))
-        .collect();
-    Btor2File {
-        lines: new_lines,
-        by_nid,
-    }
+    keep
 }
 
 /// Push the operand NIDs a node references onto `work` (for the
