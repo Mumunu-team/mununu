@@ -1498,6 +1498,172 @@ fn model_files_under(root: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
+/// The lines of `text` that state a result: how many states satisfy, how many initial states do,
+/// and the verdict (trimmed; the state lists between them are left out).
+fn result_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.starts_with("states satisfying:")
+                || lower.starts_with("initial states satisfying:")
+                || lower.starts_with("verdict:")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The block of a transcript that starts at the line containing `header`, up to the next blank
+/// line.
+fn transcript_block(transcript: &str, header: &str) -> String {
+    transcript
+        .lines()
+        .skip_while(|l| !l.contains(header))
+        .take_while(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// mununu#1408 — the `codesign_uart` example and its recipe record verdicts in two committed
+/// transcripts, and its README and write-up quote them. Nothing ran them, so when the bare
+/// diamond became existential (mununu#125) the recorded `VIOLATED` stopped being what the tool
+/// gives. Every formula the two scripts evaluate is run here, and its result lines are the
+/// transcript's.
+#[test]
+fn x1408_the_codesign_uart_transcripts_record_what_the_tool_gives() -> Result<(), Box<dyn Error>> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/industrial/codesign_uart")
+        .canonicalize()?;
+    let run = |args: &[&str]| -> Result<String, Box<dyn Error>> {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("mununu")
+            .arg("--quiet")
+            .args(args)
+            .current_dir(&dir)
+            .output()?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+
+    let transcript = fs::read_to_string(dir.join("transcript.txt"))?;
+    for formula in [
+        "init_reachable",
+        "safety_protocol_respected",
+        "sending_reachable",
+    ] {
+        let out = run(&[
+            "codesign",
+            "verify",
+            "register_map.json",
+            "firmware.ctxdsl",
+            "--formula",
+            formula,
+        ])?;
+        let got = result_lines(&out);
+        assert_eq!(got.len(), 3, "{formula}: three result lines in:\n{out}");
+        let recorded = transcript_block(&transcript, &format!("formula `{formula}` over"));
+        assert_eq!(
+            result_lines(&recorded),
+            got,
+            "{formula}: transcript.txt records another result"
+        );
+    }
+    // The verdict the README and the write-up are built on.
+    assert!(
+        transcript.contains("states satisfying: 8/16")
+            && transcript.contains("verdict: VIOLATED at initial state(s)"),
+        "the chaotic-stub verdict of `sending_reachable`"
+    );
+
+    let recipe = fs::read_to_string(dir.join("extract_verify_recipe/transcript.txt"))?;
+    for (formula, automaton) in [
+        ("firmware_reaches_sending", "Uart_send_byte"),
+        ("peripheral_transmits", "UartPeripheral"),
+        ("safety_protocol_respected", "UartProtocolSystem"),
+    ] {
+        let out = run(&[
+            "context",
+            "eval",
+            "extract_verify_recipe/verify.ctxdsl",
+            "--formula",
+            formula,
+            "--automaton",
+            automaton,
+        ])?;
+        let got = result_lines(&out);
+        assert_eq!(got.len(), 2, "{formula}: two result lines in:\n{out}");
+        let recorded = transcript_block(
+            &recipe,
+            &format!("Formula '{formula}' over automaton '{automaton}'"),
+        );
+        assert_eq!(
+            result_lines(&recorded),
+            got,
+            "{formula}: the recipe's transcript.txt records another result"
+        );
+    }
+    Ok(())
+}
+
+/// mununu#1408 — the example of `wiki/Mu-Calculus-Reference.md` §"Nondeterminism and
+/// Controllability": one controllable label with two outcomes. The bare diamond is the
+/// existential one (some outcome reaches `Good`); the diamond scoped to the controller is the
+/// Skolem one (every outcome of the label it picks must).
+#[test]
+fn x1408_the_bare_diamond_asks_for_a_path_and_the_scoped_one_for_a_strategy()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let model = dir.path().join("risky.ctxdsl");
+    fs::write(
+        &model,
+        "context Risky {
+    alphabet { label risky; }
+    automata {
+        automaton M {
+            controllable { label risky; }
+            states { state S0 initial; state Good; state Bad; }
+            transitions {
+                transition S0 -> Good on label risky;
+                transition S0 -> Bad on label risky;
+            }
+        }
+    }
+    mu_formulas {
+        formula bare { over M; body = mu X. (Good || <> X); }
+        formula scoped { over M; body = mu X. (Good || <(ctrl = controllable)> X); }
+        formula scoped_both { over M; body = mu X. (Good || Bad || <(ctrl = controllable)> X); }
+    }
+}
+",
+    )?;
+    for (formula, states, initial) in [
+        (
+            "bare",
+            "States satisfying: 2/3",
+            "Initial states satisfying: 1/1",
+        ),
+        (
+            "scoped",
+            "States satisfying: 1/3",
+            "Initial states satisfying: 0/1",
+        ),
+        (
+            "scoped_both",
+            "States satisfying: 3/3",
+            "Initial states satisfying: 1/1",
+        ),
+    ] {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("mununu")
+            .arg("--quiet")
+            .arg("context")
+            .arg("eval")
+            .arg(&model)
+            .args(["--formula", formula, "--automaton", "M"])
+            .output()?;
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(result_lines(&out), [states, initial], "{formula}:\n{out}");
+    }
+    Ok(())
+}
+
 /// mununu#1307 / mununu#1308 — every model the repository ships loads. Four did not, and no
 /// test read any of them: an XState example whose formula named a state by a name the adapter
 /// does not give it (and was refused or accepted depending on a hashed order), two "fixed"

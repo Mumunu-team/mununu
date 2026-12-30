@@ -33,7 +33,7 @@ The setup has three pieces:
 
 2. **The firmware as a state machine.** Init → Polling → Ready → Sending → Init, plus an explicit reset edge from every state. The state names match what the C source's control flow would do: poll until peripheral is idle, write data, raise tx_start, return.
 
-3. **A property to verify.** Three of them, in fact: `init_reachable` (smoke test), `safety_protocol_respected` (every reachable state respects the protocol), and `sending_reachable` (the firmware can actually send a byte).
+3. **A property to verify.** Three of them, in fact: `init_reachable` (smoke test), `safety_protocol_respected` (every reachable state respects the protocol), and `sending_reachable` (the firmware can force its way to sending a byte, whatever the peripheral does).
 
 Run it:
 
@@ -64,7 +64,7 @@ $ mununu codesign verify register_map.json firmware.ctxdsl --formula safety_prot
 
 Every reachable composed state respects the protocol. Useful, but not surprising — the formula is `nu X. ([] X)`, which is essentially well-formedness. Safety under over-approximation is sound: if it holds in the chaotic-stub composition, it holds in any real device whose peripheral behaves at least as chaotically as the stub.
 
-Now the interesting one. Run `sending_reachable`, which asks: "is there a path from `Init` to `Sending`?"
+Now the interesting one. Run `sending_reachable`, which asks: "can the firmware force its way from `Init` to `Sending`, whatever the peripheral does?" (The formula is `mu X. (Sending || <(ctrl = controllable)> X)`. The diamond is scoped to the controller on purpose: a bare `<> X` would ask only whether *some* path exists, and one does.)
 
 ```text
 $ mununu codesign verify register_map.json firmware.ctxdsl --formula sending_reachable
@@ -75,7 +75,7 @@ $ mununu codesign verify register_map.json firmware.ctxdsl --formula sending_rea
     verdict: VIOLATED at initial state(s)
 ```
 
-**VIOLATED.** Half the composed states satisfy the property — they can reach Sending. The initial state cannot.
+**VIOLATED.** From half the composed states the firmware can force its way to Sending. From the initial state it cannot.
 
 ## What the verdict is actually saying
 

@@ -69,6 +69,8 @@ the same commit must produce identical output.
 
 ## Reading the transcript
 
+Step 1.6 of the transcript ends in `label-alphabet mismatch` with five peripheral-only labels. That is the gate doing its job on this firmware, which uses three of the register map's eight accesses; the recipe goes on, because the peripheral spec in the template is written for those three.
+
 The script evaluates three formulas:
 
 1. **`firmware_reaches_sending` over `Uart_send_byte`** — verifies that
@@ -83,8 +85,11 @@ The script evaluates three formulas:
    ```
 
    This is the **Skolem-paradigm result**, not a "may-reach" reachability check.
-   mununu's `<>` modal evaluates as "the controller has a strategy that
-   forces reaching Sending against an adversarial environment". From `Polling`
+   The formula is `mu X. (Sending || <(ctrl = controllable)> X)`: the diamond
+   scoped to the controller evaluates as "the controller has a strategy that
+   forces reaching Sending against an adversarial environment". (A bare `<> X`
+   is the plain existential diamond and would hold on every state here: a path
+   to `Sending` exists from each.) From `Polling`
    and `Loop0` the only outgoing transitions are uncontrollable
    `rd_status_tx_busy` reads — the environment can keep the polling loop
    running indefinitely, so the controller cannot **force** Sending from
