@@ -819,6 +819,93 @@ pub fn response_liveness_rescue_conjunction(
     Some((verdict, outcomes))
 }
 
+/// An atom of a liveness request with the part of the request it came from, for
+/// [`unbuilt_monitor_message`] and [`atom_range_notes`].
+pub type RoledAtom<'a> = (&'static str, &'a Atom);
+
+/// The atoms of a `--request` / `--grant` / `--fairness` request, each with its role.
+pub fn request_grant_roles<'a>(
+    request: &'a Atom,
+    grant: &'a Atom,
+    fairness: &'a [Atom],
+) -> Vec<RoledAtom<'a>> {
+    let mut atoms = vec![("request atom", request), ("grant atom", grant)];
+    atoms.extend(fairness.iter().map(|f| ("fairness atom", f)));
+    atoms
+}
+
+/// The atoms of a `--response "ANTE => CONS"` request, each with its role.
+pub fn response_roles(pairs: &[(Atom, Atom)]) -> Vec<RoledAtom<'_>> {
+    pairs
+        .iter()
+        .flat_map(|(a, c)| [("response antecedent", a), ("response consequent", c)])
+        .collect()
+}
+
+fn atom_text(atom: &Atom) -> String {
+    format!("{} {} {}", atom.signal, atom.op.symbol(), atom.value)
+}
+
+/// mununu#1413 — why a liveness verb's monitor could not be built, for the error every
+/// liveness surface returns when a rescue function gives `None`. It names the atom the monitor
+/// cannot bind and what it could have been: the verbs said "an atom likely binds no signal",
+/// naming neither the atom nor a candidate.
+///
+/// The atom is found by the monitor itself: each one is given alone to
+/// [`emit_response_l2s_monitor`], so the atom named is one the monitor refuses, not one this
+/// function guesses at.
+pub fn unbuilt_monitor_message(design_btor2: &str, atoms: &[RoledAtom<'_>]) -> String {
+    if atoms.is_empty() {
+        return "no response was given: a liveness request names at least one request and \
+                grant (`--request` and `--grant`, or `--response \"REQ => GRANT\"`; API \
+                `request` and `grant`, or `responses`)"
+            .to_string();
+    }
+    let file = match crate::adapter::btor2::parser::parse(design_btor2) {
+        Ok(file) => file,
+        Err(e) => return format!("the model could not be read as BTOR2: {}", e.message),
+    };
+    for (role, atom) in atoms {
+        let one = (atom.signal.as_str(), atom.op, atom.value);
+        if emit_response_l2s_monitor(design_btor2, one, one, false).is_err() {
+            return crate::adapter::btor2::atom_names::monitor_name_error(
+                &file,
+                role,
+                &atom_text(atom),
+                &atom.signal,
+            );
+        }
+    }
+    "the liveness monitor could not be built, and every atom of the request names a \
+     register, an input or an output of the design. A mununu defect: please report it with \
+     the model. Nothing was run."
+        .to_string()
+}
+
+/// mununu#1413 — one `constant-out-of-range` note per atom of a liveness request whose
+/// constant the signal's width cannot hold
+/// ([`crate::adapter::btor2::atom_names::comparison_range_notes`]). The verdict is the
+/// monitor's, unchanged: it reads such a comparison as the constant it is (mununu#1012).
+pub fn atom_range_notes(
+    design_btor2: &str,
+    atoms: &[RoledAtom<'_>],
+) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
+    let Ok(file) = crate::adapter::btor2::parser::parse(design_btor2) else {
+        return Vec::new();
+    };
+    atoms
+        .iter()
+        .flat_map(|(role, atom)| {
+            crate::adapter::btor2::atom_names::comparison_range_notes(
+                &file,
+                role,
+                &atom_text(atom),
+                &[(atom.signal.clone(), atom.op, atom.value)],
+            )
+        })
+        .collect()
+}
+
 /// Parse a request/grant atom string (`"REG op VALUE"`, e.g. `"st == 2"`) into an
 /// [`Atom`], for the CLI / API `verify-liveness` surface. Reuses the same predicate
 /// grammar as the classifier, so a relational (`reg ⋈ reg`) or malformed atom is

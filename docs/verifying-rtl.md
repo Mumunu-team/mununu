@@ -177,14 +177,36 @@ not an equality, predicates given on a design with wide arithmetic, an error of 
 loop (with the error), more predicates free at the start of a run than it enumerates, or an
 abstraction still undecided at a start state — each with what the request can change, or that
 it is a limit. An input error (a target that is not a register comparison, a model that does
-not parse) is an error with and without `--refine`, `--partition` and
-`--discover-assumptions`. Within
+not parse, a name the design does not have) is an error with and without `--refine`,
+`--partition` and `--discover-assumptions`. Within
 the cap the deciding width is the cone's *shape*, not its bit count — see
 ["What decides at what width"](#what-decides-at-what-width--the-measured-frontier).
 
 ```bash
 mununu btor2 verify-recoverability design.btor2 --target "state_q == 3" --reset rst_n=low
 ```
+
+**Names and constants in the request** (mununu#1413, [`check_atoms_bind`](../crates/mununu-core/src/adapter/btor2/atom_names.rs)).
+The target and every `--predicate` name signals of the design: a register, an input, an output or
+a named net. A name the design does not have is an error of the request, before any engine runs
+(exit 1; API 400), with the nearest name and the names it could have been:
+
+```console
+$ mununu btor2 verify-recoverability fsm.btor2 --target "idel == 1"
+Error: recoverability target `idel == 1` names `idel`, and the design has no register, input,
+output or named net of that name. Did you mean `idle`? Names it has: idle, req, st. Correct the
+name; nothing was run.
+```
+
+An enumeration's constant is such a name (`st == IDLE`): the model carries values, so write the
+number. A constant the signal's width cannot hold is not an error. `st == 7` on a 2-bit `st` is
+never true, the verdict is the one computed (`violated` for this target), and `lift_notes` carries
+a `constant-out-of-range` note (level `scope-caveat`) whose `items` are `signal=st`, `width=2`,
+`constant=7` and `comparison=never true` (or `always true`, for `!=`, `<`, `<=`), so a program can
+tell a mistyped value from a trap in the design. A value that fits the width and is no member of
+the register's enumeration is not noted. The liveness verbs do both for `--request`, `--grant`,
+`--response` and `--fairness`; their atoms name a register, an input or an output, and an internal
+net is refused with that reason.
 
 **Declare the reset** ([`apply_pins`](../crates/mununu-core/src/adapter/recoverability.rs)). A
 free reset input is one more way back: every state "recovers" by pulsing it, so without a
@@ -2030,7 +2052,7 @@ $ mununu --quiet sv verify-recoverability design.sv --target "state == 0" --json
 
 $ mununu --quiet sv verify-liveness design.sv --request "a == 1" --grant "b == 1" --json   # exit 1
 { "verb": "sv-verify-liveness", "file": "design.sv",
-  "error": "could not build the liveness monitor — an atom likely binds no signal in the design" }
+  "error": "request atom `a == 1` names `a`, and the design has no register, input or output of that name. Names it has: … Correct the name; nothing was run." }
 ```
 
 The error document goes to **stdout**, beside the success document, so a consumer reads one stream;

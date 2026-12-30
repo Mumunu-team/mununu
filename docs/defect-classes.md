@@ -998,6 +998,39 @@ The seams and controls, same file unless said:
 
 **Still `unclassified-bottom`:** a row a step searched on within its budget and returned nothing for, where the step keeps no reason of its own (a safety or `EF` row the portfolio's members decided nothing on is attributed; a formula that does not parse is not). That tag now means what its text says: the cause is not established.
 
+### `unbound-name-in-a-request-atom`
+
+**What varies:** two things. The verb that takes an atom from the request (the recoverability verbs' `--target` and `--predicate`, the liveness verbs' `--request`, `--grant`, `--response` and `--fairness`, on `btor2` and on `sv`, CLI and API), and the kind of name the atom writes: a register, an input, an output, a named internal net, a memory, a name the design does not have (a misspelling, an enum constant, a name that existed only before flattening). The names come from one place, [`bindable_signals`](../crates/mununu-core/src/adapter/btor2/atom_names.rs): the symbols of the model's `state`, `input`, `output` and named operator lines, which is what the engines bind.
+
+**The rule** (mununu#1413, the practice of the established tools; consulted 2026-12-29: yosys-slang 0.68, the front end SymbiYosys reads SystemVerilog with here, stops elaboration on `use of undeclared identifier 'idel'` and runs nothing; Verilator 5.051 says `Can't find definition of variable: 'idel'` with `Suggested alternative: 'idle'`; IEEE 1800-2017 §6.10 declares no implicit net for a name used in an expression, which is the rule the commercial front ends elaborate properties under. Those were not run). A name that is no signal of the design is an error of the request, said before any engine runs, with the candidates and the nearest name. It is never an `unknown`. A constant the signal's width cannot hold is not an error: the comparison is a constant and the verdict is the one computed, with a `constant-out-of-range` note (yosys-slang elaborates `st != 7` on a 2-bit `st` without a diagnostic; Verilator warns about the width under `-Wall`).
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| `btor2` / `sv verify-recoverability --target`, a name the design lacks (with and without `--refine`, `--partition`, `--discover-assumptions`; CLI and API) | an input error: exit 1 / 400, the atom, the name, the nearest name, the candidates (outputs and named nets among them). Was `unknown`, exit 0, with a `ladder_stop` that quoted the cube lift's error (a module path, a candidate list without the outputs) and said nothing in the request could change it | mununu#1413 |
+| … `--predicate` (API `predicates`), a name the design lacks | the same error. Was dropped without a word whenever the exact engine decided, and the `unknown` above when it did not | mununu#1413 |
+| … a register, an input, an output, a named net | bound | already correct (`x1413_every_kind_of_name_the_model_carries_binds`) |
+| … an enum constant written as a name (`st == IDLE`) | the same error: the model carries values, not the enumeration's names. Write the number | mununu#1413 |
+| … a name that existed only before flattening | the same error; the candidates are the flattened names | mununu#1413 (by the same check; not run on a lifted design) |
+| … a name an engine gives a line of the model that carries none (`st_n4`) | left to the engine that gave it, when the line it numbers is unnamed | already correct (`x1413_a_name_an_engine_gives_an_unnamed_line_is_left_to_the_engine`) |
+| … a memory compared as a bit-vector | not refused by the name check; the engines answer | open |
+| `btor2` / `sv verify-liveness`, `--request`, `--grant`, `--fairness`, `--response`: a name the design lacks | was already an error (exit 1 / 400), saying "an atom likely binds no signal". It names the atom, its role, the nearest name and the registers, inputs and outputs it could have been | mununu#1413 |
+| … an internal net | refused with the reason: the monitor compares a register, an input or an output (a net that only renames a register binds as that register) | refused (mununu#1413 for the message) |
+| … a memory | refused with the reason | refused (mununu#1413 for the message) |
+| `btor2` / `sv verify-justice`, `btor2 verify` | take no atom: the properties are lines of the model | not applicable |
+| `--pin`, `--partition`, `--reset` on a name that is no input | refused, listing the inputs | already correct (`x1342_a_partition_over_a_held_reset_a_pin_or_no_input_is_refused`, `apply_pins`) |
+| `btor2 cegar --predicate` on a name the design lacks | was already an error; the cube lift's message drops its module path and lists every name the lift binds | mununu#1413 |
+| `btor2 cegar --formula`, an atom over a name the model lacks | an error (the evaluator's refusal of mununu#1106); it lists no candidate and its remedy speaks of a CTXDSL variable | open |
+| `btor2 verify --fault … --target`, `sv verify-auto --predicate` | not examined | open |
+| a formula of a CTXDSL model or a `verify` project that names something no state carries | refused at evaluation or at load | already correct: the class [`atom-binds-to-nothing`](#atom-binds-to-nothing) (mununu#1106 item 7, mununu#1398, mununu#1400) and its tests |
+| a constant past the signal's width, in a recoverability target or predicate or a liveness atom | the verdict as computed, and a `constant-out-of-range` note in `lift_notes` (level `scope-caveat`; `items`: `signal=`, `width=`, `constant=`, `comparison=never true` or `always true`) | mununu#1413 |
+| a value that fits the width and is no member of the signal's enumeration | not seen: the model carries widths, not enumerations | open |
+
+**Enumerating tests:** `x1413_every_property_entry_refuses_a_name_the_design_lacks` (`adapter/btor2/atom_names.rs`: every core entry the verbs call, every role of an atom), `x1413_every_btor2_property_route_answers_400_for_a_name_the_design_lacks` (`api/handlers.rs`), `x1413_a_name_the_design_lacks_is_an_input_error_on_every_btor2_property_verb` (`crates/mununu-cli/tests/cli_session.rs`, the reproducer). The note: `x1413_a_constant_past_the_signals_width_is_noted_and_one_that_fits_is_not`, `x1413_the_range_note_reaches_both_families_and_the_verdict_stands`, `x1413_a_constant_past_the_signals_width_is_a_typed_note_beside_the_verdict`. The `sv` verbs lift and then call the same entries; no test runs them on a lifted design.
+
+**The remedy sentence.** `LadderStop::one_line` said "A mununu limitation: nothing in the design or the request changes it" of every error of the ladder's refinement loop, a misspelt name among them. It now says the error is the reason. The one other stop that carries the sentence (the exact engine undecided on the array-free model) keeps it: that stop is not reached through a name, and whether a request can change it was not measured here.
+
+**Landed:** mununu#1413.
+
 ### `atom-binds-to-nothing`
 
 **What varies:** two things. The shape of an atom of a formula that names something the model does not carry — a bare name (`busy`), or a comparison over a variable (`a == 1`) — and whether any state of the model carries per-state values (an unrolled CTXDSL model and an explicit lift with named registers do; a model of states and predicates alone, and an explicit lift none of whose cells has a name, do not). The readers are every evaluation of a formula on a realized context: `context eval`, `verify project`, the API routes over them. An atom read as false is not conservative: its negation is true at every state, and a `nu X. !(atom) && [] X` holds.

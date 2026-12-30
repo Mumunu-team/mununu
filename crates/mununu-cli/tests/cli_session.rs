@@ -1836,6 +1836,165 @@ fn x1263_btor2_cegar_says_that_a_sidecars_reset_simulation_is_not_read()
     Ok(())
 }
 
+/// mununu#1413 — a target or an atom that names no signal of the design is an input error on
+/// every `btor2` property verb that takes one: exit 1, the name, the nearest name and the
+/// candidates on stderr, and nothing on stdout. `btor2 verify-recoverability` printed
+/// `"outcome": "unknown"` with a `ladder_stop` that said nothing in the request could change
+/// it, and exited 0; the liveness verbs exited 1 and named neither the atom nor a candidate.
+/// The controls: the same requests spelt right decide; a `--pin` on no input was refused
+/// already; a constant the signal cannot hold keeps its verdict and gains a typed note.
+#[test]
+fn x1413_a_name_the_design_lacks_is_an_input_error_on_every_btor2_property_verb()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let model = temp.path().join("fsm.btor2");
+    fs::write(
+        &model,
+        "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 req\n4 state 2 st\n5 zero 2\n\
+         6 init 2 4 5\n7 one 2\n8 eq 1 4 5\n9 ite 2 3 7 4\n10 ite 2 8 9 5\n\
+         11 next 2 4 10\n12 output 8 idle\n",
+    )?;
+    let run = |verb: &str, args: &[&str]| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.args(["btor2", verb]).arg(&model).args(args);
+        cmd.args(["--fail-on", "none"]);
+        cmd.output()
+    };
+    let range_note = |report: &serde_json::Value| -> Option<serde_json::Value> {
+        report["lift_notes"]
+            .as_array()?
+            .iter()
+            .find(|n| n["kind"] == "constant-out-of-range")
+            .cloned()
+    };
+    // (verb, the request, what the error names, the nearest name).
+    let refused: &[(&str, &[&str], &str, &str)] = &[
+        (
+            "verify-recoverability",
+            &["--target", "idel == 1"],
+            "recoverability target `idel == 1` names `idel`",
+            "idle",
+        ),
+        (
+            "verify-recoverability",
+            &["--target", "idel == 1", "--refine"],
+            "recoverability target `idel == 1` names `idel`",
+            "idle",
+        ),
+        (
+            "verify-recoverability",
+            &["--target", "st == 0", "--predicate", "p:stt == 1"],
+            "predicate `stt == 1` names `stt`",
+            "st",
+        ),
+        (
+            "verify-liveness",
+            &["--request", "stt == 1", "--grant", "st == 0"],
+            "request atom `stt == 1` names `stt`",
+            "st",
+        ),
+        (
+            "verify-liveness",
+            &["--request", "st == 1", "--grant", "stt == 0"],
+            "grant atom `stt == 0` names `stt`",
+            "st",
+        ),
+        (
+            "verify-liveness",
+            &[
+                "--request",
+                "st == 1",
+                "--grant",
+                "st == 0",
+                "--fairness",
+                "rq == 1",
+            ],
+            "fairness atom `rq == 1` names `rq`",
+            "req",
+        ),
+        (
+            "verify-liveness",
+            &["--response", "st == 1 => stt == 0"],
+            "response consequent `stt == 0` names `stt`",
+            "st",
+        ),
+    ];
+    for (verb, args, names, nearest) in refused {
+        let output = run(verb, args)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{verb} {args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{verb} {args:?}: {output:?}");
+        assert!(
+            stderr.contains(names)
+                && stderr.contains(&format!("Did you mean `{nearest}`?"))
+                && stderr.contains("idle, req, st"),
+            "{verb} {args:?}: {stderr}"
+        );
+        for banned in ["adapter/", "mununu limitation", "nothing in the design"] {
+            assert!(
+                !stderr.contains(banned),
+                "{verb} {args:?}: `{banned}` in {stderr}"
+            );
+        }
+    }
+    let decided: &[(&str, &[&str], &str)] = &[
+        ("verify-recoverability", &["--target", "idle == 1"], "holds"),
+        ("verify-recoverability", &["--target", "st == 0"], "holds"),
+        (
+            "verify-liveness",
+            &["--request", "st == 1", "--grant", "st == 0"],
+            "holds",
+        ),
+    ];
+    for (verb, args, outcome) in decided {
+        let output = run(verb, args)?;
+        assert!(output.status.success(), "{verb} {args:?}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["outcome"], *outcome, "{verb} {args:?}: {report}");
+        assert!(range_note(&report).is_none(), "{verb} {args:?}: {report}");
+    }
+    let pinned = run(
+        "verify-recoverability",
+        &["--target", "st == 0", "--pin", "rq=1"],
+    )?;
+    assert_eq!(pinned.status.code(), Some(1), "{pinned:?}");
+    assert!(
+        String::from_utf8_lossy(&pinned.stderr).contains("no input of the model is named rq"),
+        "{pinned:?}"
+    );
+
+    // A constant past the signal's width: the verdict as computed, and the typed note.
+    for (verb, args, outcome) in [
+        (
+            "verify-recoverability",
+            &["--target", "st == 7"][..],
+            "violated",
+        ),
+        (
+            "verify-liveness",
+            &["--request", "st == 1", "--grant", "st == 7"][..],
+            "violated",
+        ),
+    ] {
+        let output = run(verb, args)?;
+        assert!(output.status.success(), "{verb}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["outcome"], outcome, "{verb}: {report}");
+        let note = range_note(&report).ok_or_else(|| format!("{verb}: no note in {report}"))?;
+        assert_eq!(
+            note["items"],
+            serde_json::json!([
+                "signal=st",
+                "width=2",
+                "constant=7",
+                "comparison=never true"
+            ]),
+            "{verb}: {report}"
+        );
+    }
+    Ok(())
+}
+
 /// mununu#1384 — `btor2 verify-recoverability`: under `--refine` a target that is not a register
 /// comparison is the error it is without the flag (it printed `"outcome": "unknown"` and exited
 /// by the gate), and an `unknown` the cube ladder answers says where the ladder stopped.
