@@ -119,33 +119,34 @@ planner-wiring step, measured separately.
 **Where the fallback adds reach** (mununu#1145). The wall-class matrix carries a response family,
 `response_fallback_marginal_reach` in `crates/mununu-core/tests/wall_class_matrix.rs`: a timed
 handshake (`AG(pending == 1 -> AF ack == 1)`, acknowledged `n` cycles after the request), alone or
-with a 32-bit register `acc` beside it, and three columns. Measured 2026-11-22 on `b821c044` plus
-the test, debug build in `mununu-sva`; `H` holds, `V` violated, `⊥` undecided:
+with a 32-bit register `acc` beside it, and three columns. Measured 2026-12-30 on `eb5d2ffb` plus
+the change of mununu#1210, debug build in `mununu-sva`; `H` holds, `V` violated, `⊥` undecided:
 
 | row | what it is | oracle | l2s alone | fallback alone | shipped |
 |---|---|---|---|---|---|
-| `hs_n10` | the handshake, `n = 10` | holds | H 1 s | H `k=15` 1 s | H 1 s |
-| `hs_add32_n10` | an adder over a free input beside it | holds | H 4 s | H `k=15` 1 s | H 5 s |
-| `hs_midsq32_n10` | a mid-square multiplier beside it | holds | ⊥ 61 s | H `k=15` 1 s | **H 62 s** |
-| `hs_gated_midsq32_n10` | the request is taken only while `acc[0]` is set | holds | ⊥ 61 s | H `k=15` 2 s | **H 63 s** |
-| `hs_midsq32_n200` | `n = 200` beside the multiplier | holds | ⊥ 61 s | ⊥ 61 s | ⊥ 121 s |
-| `hs_stall_n10` | the counter advances only on a free `go` | violated | V 0 s | ⊥ 64 s | V 0 s |
-| `hs_stall_midsq32_n10` | the same beside the multiplier | violated | ⊥ 60 s | ⊥ 61 s | ⊥ 124 s |
+| `hs_n10` | the handshake, `n = 10` | holds | H 2 s | H `k=15` 1 s | H 1 s |
+| `hs_add32_n10` | an adder over a free input beside it | holds | H 1 s | H `k=15` 1 s | H 1 s |
+| `hs_midsq32_n10` | a mid-square multiplier beside it | holds | H 1 s | H `k=15` 1 s | H 1 s |
+| `hs_gated_midsq32_n10` | the request is taken only while `acc[0]` is set | holds | ⊥ 61 s | H `k=15` 2 s | **H 61 s** |
+| `hs_midsq32_n200` | `n = 200` beside the multiplier | holds | ⊥ 60 s | ⊥ 61 s | ⊥ 121 s |
+| `hs_stall_n10` | the counter advances only on a free `go` | violated | V 0 s | ⊥ 57 s | V 0 s |
+| `hs_stall_midsq32_n10` | the same beside the multiplier | violated | V 0 s | ⊥ 64 s | V 0 s |
 | `hs_stall_fair_n10` | the same under `GF go == 1` | holds | H 1 s | H `k=15` 1 s | H 1 s |
-| `hs_stall_fair_midsq32_n10` | the same beside the multiplier | holds | ⊥ 61 s | H `k=15` 1 s | **H 61 s** |
+| `hs_stall_fair_midsq32_n10` | the same beside the multiplier | holds | H 1 s | H `k=15` 1 s | H 1 s |
 
 How to read it:
 
-- **The fallback proves three rows l2s leaves undecided** (bold). On two of them the multiplier is
-  outside the property's cone, and l2s is undecided only because its monitor shadows every
-  register; a cone slice before l2s would decide those (mununu#1210). On `hs_gated_midsq32_n10`
-  the multiplier is in the cone, so that row is the fallback's own reach.
+- **A register the property cannot observe costs nothing** (mununu#1210). The l2s monitor shadows
+  the registers in the cone of influence of the request, the grant and the fairness atoms, so the
+  rows with the multiplier beside the handshake read like the rows without it. Until that change
+  it shadowed every register: those three rows were undecided by l2s after a minute, and the
+  violated one was `unknown` on the verb, because the loop it accepted also had to repeat `acc`.
+- **The fallback proves one row l2s leaves undecided** (bold): on `hs_gated_midsq32_n10` the
+  multiplier is in the cone, so that row is the fallback's own reach.
 - **A proof by the fallback costs l2s's budgets first**: about a minute before a proof that takes
   one or two seconds (mununu#1211).
-- **Two rows stay undecided.** With `n = 200` the ladder shows `k=15` reachable and no member
-  decides `k=255`. The violated row beside the multiplier has a two-state lasso that l2s does not
-  find, because the loop it accepts must also repeat `acc` (mununu#1210); the fallback cannot
-  report a violation.
+- **One row stays undecided.** With `n = 200` the ladder shows `k=15` reachable and no member
+  decides `k=255`, and l2s does not close its proof in its budgets.
 - **On a violated row the fallback only spends time**: it climbs every width. The shipped order
   never runs it there when l2s finds the lasso.
 

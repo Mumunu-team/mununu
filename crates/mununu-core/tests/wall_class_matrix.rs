@@ -1885,7 +1885,8 @@ fn response_cases() -> Vec<ResponseCase> {
             gated: false,
             fair: NO_FAIR,
             oracle: Oracle::Violated,
-            decided: false,
+            // Decided since mununu#1210: the monitor no longer asks `acc` to repeat.
+            decided: true,
         },
         ResponseCase {
             name: "hs_stall_fair_n10",
@@ -1929,16 +1930,21 @@ fn response_cases() -> Vec<ResponseCase> {
 /// fails, l2s decides everything the fallback does here, and the fallback is retired or given a
 /// new class representative.
 ///
-/// What the rows say about l2s is as much the point. The monitor compares every state cell with
-/// its shadow, so a register the property never reads is in the cone of `bad`; beside a
-/// multiplier that costs the proof and, on the violated row, the two-state lasso (the
-/// counterexample must also close a cycle of `acc`). A cone reduction before l2s would turn the
-/// beside-multiplier rows into the control rows (mununu#1210); `hs_gated_midsq32_n10` is the row
-/// it cannot touch, so that row is the one the fallback's justification rests on.
+/// What the rows say about l2s is as much the point. Until mununu#1210 the monitor compared every
+/// state cell with its shadow, so a register the property never reads was in the cone of `bad`;
+/// beside a multiplier that cost the proof and, on the violated row, the two-state lasso (the
+/// counterexample also had to close a cycle of `acc`). The monitor now shadows the cells in the
+/// cone of the request, the grant and the fairness atoms, and the beside-multiplier rows are the
+/// control rows; `hs_gated_midsq32_n10`, where `acc` is in the cone, is the row that cannot
+/// change, so that row is the one the fallback's justification rests on.
 ///
 /// Measured 2026-11-22 on `b821c044` plus this test (debug build, `mununu-sva`, 939 s): the
 /// fallback proved the three `decided` multiplier rows at `k=15` in 1–2 s each, and l2s left each
-/// of them undecided at its 60 s member budget.
+/// of them undecided at its 60 s member budget. Measured again 2026-12-30 on `eb5d2ffb` plus the
+/// change of mununu#1210 (debug build, `mununu-sva`, 504 s): l2s decides `hs_midsq32_n10` and
+/// `hs_stall_fair_midsq32_n10` (holds, 1 s each) and `hs_stall_midsq32_n10` (violated, 0 s);
+/// `hs_gated_midsq32_n10` is the one row the fallback proves and l2s does not (61 s), and
+/// `hs_midsq32_n200` stays undecided on both.
 #[test]
 #[ignore = "manual: the response levers on the timed-handshake family; an undecided column waits out its 60 s member budgets, about 16 min in all; run with --ignored --nocapture in mununu-sva"]
 fn response_fallback_marginal_reach() {
