@@ -794,6 +794,14 @@ Over HTTP, `emit_testbench: true` (and optionally `tb_clock`) on `POST /api/v1/s
 the same files in each row's `trace.replay.testbench` (`tb_cpp`, `makefile`, `checks`, `skipped`); the
 Makefile's `SOURCES` names `<top>.sv` and the additional sources as the request named them.
 
+**What the Makefile compiles (mununu#1323).** Verilator reads all the files it is given as one
+compilation unit and does not look for an `` `include `` beside the including file, so the Makefile
+is not the source list as given: `SOURCES` leaves out a listed file that another listed file
+includes (it is read where it is included), and puts the files that declare a package first; the
+rest keep your order. `INCDIRS` has the directory of every listed source, then any `--include-dir`.
+When the build still gives no verdict the row is `replay: unavailable` and its reason starts with
+Verilator's first error.
+
 **`make trace` — the same replay as a VCD for GTKWave (2026-10-27).** The generated Makefile has a
 second target that builds the testbench with Verilator's `--trace` and `-DMUNUNU_TRACE` in its own
 `obj_dir_trace`, runs it, and leaves `replay.vcd` beside `tb.cpp`: every signal of the design, two

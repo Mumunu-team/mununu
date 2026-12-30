@@ -1048,6 +1048,26 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 
 **Enumerating test:** `x1207_every_kind_of_cell_name_is_read_or_left_out_with_a_true_reason` (the names, the bench's text and the save file) and `x1207_x1255_a_replay_says_what_it_compared_and_whether_the_assertion_fired` (the evidence, eleven cases) in `adapter/verilator/replay.rs`; `e2e_x1207_registers_under_generate_scopes_are_replayed_on_the_rtl` (`api/handlers.rs`: a nested generate loop and an instance array through `sv/verify-auto` and Verilator).
 
+### `replay-bench-compile`
+
+**What varies:** how a design's sources reach the replay bench's compile. The lift reads each listed file as a compilation unit of its own and finds an `` `include `` among the files it staged; Verilator reads every file the Makefile names as one unit, top to bottom, and looks an include up in its working directory and the directories it is given, not in the including file's own. A design that lifts can therefore fail to compile in the bench, and the replay is `unavailable`. The Makefile's file list and include directories are made in one place for both surfaces (`compile_units`, `include_dirs`, `adapter/verilator/replay.rs`).
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| a single file; several files with no include between them | compiled in the caller's order | already correct |
+| an include of a file beside the including source, sources given as paths (the CLI) | found: each listed source's directory is an include directory (was: "Cannot find include file", then every macro undefined) | mununu#1323 |
+| the same over HTTP, where the sources are staged by name beside the Makefile | found (Verilator searches its working directory); a name with a directory gives that directory too | already correct; the directory is mununu#1323 |
+| a header in another directory, listed with `--source` | found: its directory is an include directory | mununu#1323 |
+| a listed file that another listed file includes (a `.svh`, or a `.sv` such as OpenTitan's `prim_assert.sv`) | not compiled by itself; read where it is included (was: compiled as well, so the last macro header listed replaced the macros the including file chose) | mununu#1323 |
+| a file that declares a package, listed after a file that uses it | compiled first; the other files keep the caller's order (was: "Reference to … before declaration" with the top module's file first) | mununu#1323 |
+| a package that depends on a package listed after it | the caller's order among packages is kept, so this fails in the bench as it would in any single-unit compile: open, the row is `unavailable` with Verilator's first error | — |
+| an include directory given with `--include-dir` | passed to the bench; `sv verify-auto`'s own extraction does not read the flag (mununu#1445), so the run does not get this far today | mununu#1323; mununu#1445 open |
+| a file the lift reads through `--lift-override` | the bench compiles the file as written, not the override: the override exists for the lift's front end | already correct |
+| a design whose assertion macros compile to nothing under Verilator (OpenTitan's `prim_assert.sv` picks its dummy macros when `VERILATOR` is defined) | the bench compiles and the registers are compared; the row's `assertion` is `not-fired` with the note of `replay-result-reading` | already correct once the bench compiles |
+| a build that gives no verdict | `unavailable`, and the reason leads with Verilator's first error, then the last lines (was: the last six lines, which showed the undefined macro and not the include that was not found) | mununu#1323 |
+
+**Enumerating test:** `x1323_an_included_file_is_not_a_unit_and_a_package_comes_first`, `x1323_every_source_s_directory_and_the_callers_are_include_directories_once` and `x1323_a_failed_build_s_reason_leads_with_its_first_error` (unit); `e2e_x1323_the_bench_finds_headers_beside_the_source_and_where_the_caller_said` builds and runs a bench under Verilator for a design with a listed header, a header in a second directory and a package listed after its user, and runs the Makefile as it was before as the control (all in `adapter/verilator/replay.rs`).
+
 ### `atom-binds-to-nothing`
 
 **What varies:** two things. The shape of an atom of a formula that names something the model does not carry — a bare name (`busy`), or a comparison over a variable (`a == 1`) — and whether any state of the model carries per-state values (an unrolled CTXDSL model and an explicit lift with named registers do; a model of states and predicates alone, and an explicit lift none of whose cells has a name, do not). The readers are every evaluation of a formula on a realized context: `context eval`, `verify project`, the API routes over them. An atom read as false is not conservative: its negation is true at every state, and a `nu X. !(atom) && [] X` holds.
