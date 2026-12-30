@@ -7171,6 +7171,46 @@ mod context_sanity_tests {
         assert_eq!(rep.labels_never_fired, vec!["unused".to_string()]);
     }
 
+    /// mununu#1414 — a violated "the target stays reachable" invariant names, in the response,
+    /// one reachable state from which the target is unreachable, with a shortest path to it; a
+    /// formula that holds carries no witness, and the verdicts are what they were.
+    #[test]
+    fn x1414_context_verify_names_the_trap_state_of_a_violated_invariant() {
+        let content = "context m {\n  alphabet { label go; label slip; label ok; }\n  automata {\n    automaton A {\n      states { state Init initial; state Work; state Stuck; state Done; }\n      transitions {\n        transition Init -> Work on label go;\n        transition Work -> Done on label ok;\n        transition Work -> Stuck on label slip;\n        transition Done -> Init on label go;\n      }\n    }\n  }\n  mu_formulas {\n    formula always_can_finish { over A; body = nu Y. ((mu X. (Done || <> X)) && [] Y); }\n    formula can_finish { over A; body = mu X. (Done || <> X); }\n  }\n}\n";
+        let request: ContextVerifyRequest = serde_json::from_value(serde_json::json!({
+            "context": { "name": "m.ctxdsl", "content": content }
+        }))
+        .expect("request");
+        let resp = crate::api::ops::context_verify(request).expect("verifies");
+        let by_name = |n: &str| {
+            resp.results
+                .iter()
+                .find(|r| r.formula_name == n)
+                .unwrap_or_else(|| panic!("result for {n}"))
+        };
+        let violated = by_name("always_can_finish");
+        assert_eq!(violated.outcome, "violated");
+        let w = violated.witness.as_ref().expect("a witness");
+        assert_eq!(w.state, "Stuck");
+        assert!(w.deadlock);
+        assert_eq!(w.path_text(), "Init -go-> Work -slip-> Stuck");
+        let json = serde_json::to_value(violated).expect("serializes");
+        assert_eq!(json["witness"]["kind"], "target-unreachable");
+        assert_eq!(json["witness"]["path"]["kind"], "finite");
+        assert_eq!(json["witness"]["path"]["steps"][2]["state_name"], "Stuck");
+
+        let holds = by_name("can_finish");
+        assert_eq!(holds.outcome, "holds");
+        assert!(holds.witness.is_none());
+        assert!(
+            serde_json::to_value(holds)
+                .expect("serializes")
+                .get("witness")
+                .is_none(),
+            "the key is absent when there is nothing to show"
+        );
+    }
+
     /// mununu#994 — under a `file_root`, an inline source's `` `include `` may name only a file
     /// sent with the request; the refusal names each directive by source and line. Without a
     /// root the source is taken as given. On the parent the absolute include went through to

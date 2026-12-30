@@ -491,6 +491,7 @@ Evaluate mu-calculus formulas over automata and report which initial states sati
 | `initial_satisfying` | `string[]` | Initial states that satisfy the formula. |
 | `initial_violating` | `string[]` | Initial states that violate the formula. |
 | `satisfying_state_names` | `string[]` | All satisfying state names (sorted). |
+| `witness` | `object` | Present only on a `violated` invariant `nu Y. (psi && [] Y)` with an unguarded box: `kind` (`target-unreachable` \| `invariant-violated`), `state`, `deadlock`, `path` (a finite trace from an initial state to `state`), `reachable_states_like_it`, `summary`. See [the modelling guide, §12](../docs/ctxdsl-modelling-guide.md). |
 | `counterstrategy` | `CounterstrategyResult \| null` | Present when requested and formula is not satisfied. |
 
 **CounterstrategyResult**

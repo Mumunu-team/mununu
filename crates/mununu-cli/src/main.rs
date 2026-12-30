@@ -9090,6 +9090,21 @@ fn context_eval_impl(args: ContextEvalArgs) -> Result<(), String> {
         })
         .collect();
 
+    // mununu#1414 — a violated invariant names one reachable state where it fails, with a
+    // shortest path to it. It reads the set just computed and changes no verdict; for every
+    // other formula shape there is no witness and the output is what it was.
+    let witness = if initial_violating.is_empty() {
+        None
+    } else {
+        mununu_core::context::witness::violation_witness(
+            &formula.formula,
+            eval_clts,
+            &env,
+            &options,
+            &result,
+        )
+    };
+
     // GAP-009: vacuous-property warning. Surfaced by the 2026-05-04
     // compositional validations on MCP-001 / MCP-005, where per-instance
     // automata collapsed to 1 state and verdicts numerically matched the
@@ -9116,6 +9131,7 @@ fn context_eval_impl(args: ContextEvalArgs) -> Result<(), String> {
             initial_violating: initial_violating.iter().map(|(n, _)| n.clone()).collect(),
             satisfying_state_names: satisfying.clone(),
             counterstrategy: None,
+            witness,
         };
         return print_context_eval_json(
             vec![result],
@@ -9182,6 +9198,17 @@ fn context_eval_impl(args: ContextEvalArgs) -> Result<(), String> {
                 }
                 _ => println!("    {name}"),
             }
+        }
+    }
+    if let Some(w) = &witness {
+        println!("  Witness ({}):", w.kind_text());
+        println!("    {}", w.summary);
+        println!("    path: {}", w.path_text());
+        if w.reachable_states_like_it > 1 {
+            println!(
+                "    {} reachable states fail the same way; this is a nearest one",
+                w.reachable_states_like_it
+            );
         }
     }
     println!(

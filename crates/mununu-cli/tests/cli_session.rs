@@ -273,6 +273,107 @@ context repro_bug {
     Ok(())
 }
 
+/// mununu#1414 — a violated "the target stays reachable" invariant prints the state from which
+/// the target is unreachable and a shortest path to it, and carries the same in `--json`; the
+/// verdict and the exit code are what they were, and a formula of another shape gets no witness.
+#[test]
+fn x1414_context_eval_names_the_trap_state_of_a_violated_invariant() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("trap_1414.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context m {
+    alphabet { label go; label slip; label ok; }
+    automata {
+        automaton A {
+            states { state Init initial; state Work; state Stuck; state Done; }
+            transitions {
+                transition Init -> Work on label go;
+                transition Work -> Done on label ok;
+                transition Work -> Stuck on label slip;
+                transition Done -> Init on label go;
+            }
+        }
+    }
+    mu_formulas {
+        formula always_can_finish { over A; body = nu Y. ((mu X. (Done || <> X)) && [] Y); }
+        formula finishes_whatever_happens { over A; body = mu X. (Done || (<> true && [] X)); }
+    }
+}
+"#,
+    )?;
+    let file = path.to_str().unwrap();
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "eval",
+            "--automaton",
+            "A",
+            "--formula",
+            "always_can_finish",
+            file,
+        ])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("Initial states violating: 1/1"))
+        .stdout(predicate::str::contains("Witness (target-unreachable):"))
+        .stdout(predicate::str::contains(
+            "`Stuck` is reachable and has no outgoing transition (a deadlock)",
+        ))
+        .stdout(predicate::str::contains(
+            "path: Init -go-> Work -slip-> Stuck",
+        ));
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "eval",
+            "--automaton",
+            "A",
+            "--formula",
+            "always_can_finish",
+            "--json",
+            file,
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let doc: serde_json::Value = serde_json::from_slice(&out)?;
+    assert_eq!(doc["outcome"], "violated");
+    let w = &doc["results"][0]["witness"];
+    assert_eq!(w["kind"], "target-unreachable");
+    assert_eq!(w["state"], "Stuck");
+    assert_eq!(w["deadlock"], true);
+    assert_eq!(w["path"]["steps"][0]["state_name"], "Init");
+    assert_eq!(w["path"]["steps"][1]["labels"][0], "slip");
+
+    // Another shape (a least fixpoint at the root): violated as before, and no witness.
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "eval",
+            "--automaton",
+            "A",
+            "--formula",
+            "finishes_whatever_happens",
+            "--json",
+            file,
+        ])
+        .assert()
+        .get_output()
+        .stdout
+        .clone();
+    let doc: serde_json::Value = serde_json::from_slice(&out)?;
+    assert_eq!(doc["results"][0]["outcome"], "violated");
+    assert!(doc["results"][0].get("witness").is_none());
+    Ok(())
+}
+
 /// mununu#1353 — `context eval --minimize` evaluates on a model that keeps its label names: a
 /// guarded box over a label that fires from the start is violated, as it is without
 /// `--minimize`. Before, the minimised model had no label names, so `[labels = {go}] false`
