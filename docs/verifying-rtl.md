@@ -1868,7 +1868,7 @@ posture note.
 **The antecedent-vacuity check.** Under any posture, every countermeasure chain row that HOLDS is asked
 whether its flag can rise at all: `EF (X && !X__past)` on the reach portfolio under the rescue slice.
 Proved unreachable ⇒ the row carries `vacuity.kind = "antecedent-unreachable"` and a `vacuous-guarantee`
-note; reachable ⇒ an Info `antecedent-reachable` note naming the deciding engines; inconclusive ⇒
+note, and since mununu#1411 it is reported `unknown` (`bottom_reason.kind = "vacuous-antecedent"`), not `holds`; reachable ⇒ an Info `antecedent-reachable` note naming the deciding engines; inconclusive ⇒
 an Info `antecedent-check-inconclusive` note that says whether the question stopped at its time
 limit (and then names the setting, `MUNUNU_RESCUE_SLICE_MS` by default) or ended undecided before it. `--fault-model sec-cm:0` is the instrument on the un-faulted model: on OpenTitan's lifts the
 FSM fault flags are synthesis constants (`prim_sparse_fsm_flop.unused_err_o`, see the `edn` README), so
@@ -2452,6 +2452,102 @@ mununu --quiet sv verify-auto design.sv --json \
          | {property: .name, outcome, kind: .vacuity.kind, witness: .vacuity.witness}]'
 ```
 
+### A pass over an antecedent that never happens: `vacuous-antecedent` (mununu#1411)
+
+> Source of truth: [`check_assertion_antecedents`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`reported_outcome`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`TranslatedAssertion::antecedent_never`](../crates/mununu-core/src/adapter/slang/translate.rs) — surface: (CLI+API)
+
+**The rule.** An assertion that is an implication (`a |-> c`, `a |=> c`) and whose antecedent no
+reachable state satisfies is reported **`unknown`**, never `holds`. Such an assertion is true
+whatever its consequent says: `req |-> 1'b0` passes as well. The usual causes are a reset left
+out of the declaration or declared with the wrong polarity, an input pinned to a value that
+disables the logic, an `assume` that removes the stimulus, and an antecedent over a value the
+signal never takes.
+
+```
+  UNKNOWN  fifo_ctl_sva_p_bad_drain
+        bottom-reason [vacuous-antecedent]: the engines answered HOLDS, and it is withheld: VACUOUS — no
+        reachable state satisfies this assertion's antecedent (the condition left of `|->` / `|=>`) …
+        vacuity [antecedent-unreachable] witness=fifo_ctl_sva_p_bad_drain: …
+```
+
+On the API the row carries `outcome: "unknown"`, `bottom_reason.kind: "vacuous-antecedent"`
+(`determinism: "reproducible"`: a re-run cannot change it) and `vacuity.kind:
+"antecedent-unreachable"`; the report has a `vacuous-guarantee` note that says the HOLDS was
+withheld. `--fail-on unknown` and `--expect-all-hold` fail on the row, as on any other `unknown`.
+
+**How it is decided.** For every `assert` that HOLDS and is an implication, the translator forms
+a second formula: the assertion with `false` for its consequent, under the same clock, the same
+kept `disable iff`, the same reset pins, `--pin` values and `assume` preconditions. That formula
+holds exactly when no reachable state starts a match of the antecedent.
+
+- engine: `exact-symbolic` (full-state ROBDD, bit-blast μ-fixpoint, the ladder of the exact path,
+  under `MUNUNU_PROPERTY_BUDGET_MS` per question); role: decider of the vacuity fact.
+- The question holds ⇒ the row is withheld as above. The question is violated ⇒ the antecedent
+  is reachable, the HOLDS stands, and an Info `antecedent-reachable` note says so. The engine
+  does not finish ⇒ the HOLDS stands and an Info `antecedent-check-inconclusive` note says the
+  row is shown neither vacuous nor non-vacuous, with the engine's reason.
+- Cost: one more question per HOLDS implication, of the assertion's own shape. Not yet measured
+  on a large design; the time is charged to the row's wall time.
+
+**What is checked, and what is not.**
+
+| the assertion | the check |
+|---|---|
+| `a \|-> c`, `a \|=> c` | checked |
+| a sequence antecedent (`a ##1 b \|-> c`, `(a or b) \|-> c`) | checked: the question is whether the whole sequence can match |
+| under a clocking event, or a `disable iff` the run keeps | checked, under the same event and the same disable |
+| `p and q`, both implications | checked: withheld when neither antecedent can match |
+| `p and q` with a member that is not an implication, a nested implication's inner antecedent | not checked; the HOLDS is reported as before |
+| no implication (`assert property (c)`), a `cover`, an `assume` | nothing to check |
+| a security-countermeasure chain under a fault posture | checked by the posture's own question (§"The fault-injection posture"), and reported the same way |
+| a `@mununu_guarantee` / template row, a row taken from `--resume-from` | not checked |
+| contradictory `assume` statements | an implication is withheld (no state satisfies its antecedent under them); every other HOLDS keeps the `assumptions-contradictory` caveat |
+| any assertion under a `disable iff` that is true at every cycle of the run | not asked: the row is withheld as `never-checked-disable-iff` (next section) |
+
+`btor2 verify` and the `verify` project path take a formula the user wrote, with no antecedent to
+ask about; they are unchanged.
+
+### A pass under a `disable iff` that is never false: `never-checked-disable-iff` (mununu#1426)
+
+> Source of truth: [`flag_never_enabled_disables`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`withheld_reason`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`TranslationReport::property_disables`](../crates/mununu-core/src/adapter/slang/translate.rs) — surface: (CLI+API)
+
+**The rule, applied to a disable.** An assertion under a `disable iff` whose condition is true at
+every cycle of the run is never checked, and the engines answer HOLDS for it whatever the design
+does. It is reported **`unknown`**, never `holds`. The condition is true at every cycle when it
+reads a signal the run holds: a declared reset, held at its inactive value, or an input held by
+`--pin`. The usual cause is a reset declared with the wrong active level:
+
+```bash
+# `disable iff (!rst_n)` on an active-low reset, declared active high: `rst_n` is held at 0
+mununu sv verify-auto fifo_simple.sv --reset rst_n=high
+```
+
+```
+  UNKNOWN  fifo_ctl_sva_a_bound
+        bottom-reason [never-checked-disable-iff]: the engines answered HOLDS, and it is withheld: NEVER
+        CHECKED — this assertion stands under a `disable iff` whose condition, `(!(rst_n))` as the
+        property reads it, is true at every cycle of this run: `rst_n` is held at 0 by the reset
+        declaration `--reset rst_n=high` (API `resets`). … To have it checked: if `rst_n` is active
+        low, declare it so (`--reset rst_n=low`); …
+```
+
+The transcript above is the form of the row, written from the code and not yet taken from a run
+in the image. With `--reset rst_n=low` the same assertions are checked: the issue's `a_bound`
+(`count <= 2` on a FIFO that fills to 4) is `violated`.
+
+On the API the row carries `outcome: "unknown"`, `bottom_reason.kind:
+"never-checked-disable-iff"` (`determinism: "reproducible"`) and `vacuity.kind:
+"disable-iff-never-enabled"`; the report keeps its `disable-iff-never-enabled` soundness caveat,
+which lists the conditions. The same holds for a signal held by `--pin` (the reason names the
+pin). A `violated` is never withheld, and a `cover` under such a disable is unreachable, as before.
+
+- engine: none. The fact is read off the run's set-up: the condition, with the held values in
+  place, folds to true. No question is asked, and the antecedent check above is not run on a
+  row that was never checked.
+- What is not covered: a condition that is true at every cycle for a reason the set-up does not
+  show (a signal the design itself never lowers). An implication under it is still caught by the
+  antecedent check; an assertion with no antecedent keeps its `holds`.
+
 ### Process-wide memory ceiling: `MUNUNU_MAX_PROCESS_MEMORY_BYTES` (mununu#490, default revised in #504)
 
 > Source of truth: [`adapter::memory_budget::check_process_memory_budget`](../crates/mununu-core/src/adapter/memory_budget.rs) — surface: (CLI+API+UI, env var — process-global)
@@ -2969,7 +3065,9 @@ with no effect, and refused together with `--reset`. When a
 disable is true at the held values (a wrong-polarity condition such as `disable iff (rst_ni)` on
 an active-low reset, alone or inside a compound) it is true at every cycle of the run: the
 property is never checked, and the report carries a **`disable-iff-never-enabled`** soundness
-caveat listing the conditions; a HOLDS there says nothing about the design. A `cover` under a disable is read as "some run reaches the body while
+caveat listing the conditions; a HOLDS there says nothing about the design, and since mununu#1426
+it is not reported: the row is `unknown` with `bottom_reason.kind = "never-checked-disable-iff"`
+(§"A pass under a `disable iff` that is never false"). A `cover` under a disable is read as "some run reaches the body while
 not disabled" (`!c && body`); it was read as "reaches the disable or the body", reached wherever
 the disable was. A cover whose sequence has a cycle with nothing to guard (`a ##1 b ##2 c`)
 is refused under a disable: a hit disabled in the gap would count.

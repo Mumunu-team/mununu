@@ -211,6 +211,16 @@ pub struct TranslatedAssertion {
     /// showcase). Forming it is XL.2; auto-checking it on a TRUE cover and
     /// attaching the I.1 countertrace is the XL.6 endpoint's job.
     pub recoverability_companion: Option<String>,
+    /// mununu#1411 — the question whose answer says the assertion's pass would be vacuous: the
+    /// assertion's own lowering with `false` in place of the consequent, `nu X. ((…) && [] X)`.
+    /// It HOLDS exactly when no reachable state starts a match of the antecedent (outside the
+    /// `disable iff`), and then the assertion holds whatever its consequent says.
+    ///
+    /// `Some` only for an `assert` whose property is an implication (`|->`, `|=>`), possibly
+    /// under a clock, a kept `disable iff` or a property `and` of implications. `None` for every
+    /// other row (no antecedent: nothing to be vacuous about) — see [`antecedent_never_formula`].
+    /// Every pass that rewrites [`Self::formula`] rewrites this one the same way.
+    pub antecedent_never: Option<String>,
     /// `Some` when the author wrote the property in another language than the mu-calculus in
     /// [`Self::formula`] — today an `@mununu_guarantee ltl …` body. `None` for an SVA row (its
     /// source is the assertion itself, named by [`Self::label`]) and for a mu-calculus body.
@@ -283,6 +293,11 @@ pub struct TranslationReport {
     /// source of a pin (mununu#1339): `sv verify-auto` reads it to say when the pinned
     /// resets leave a condition true at every cycle.
     pub disable_conditions: Vec<String>,
+    /// mununu#1426 — which translated property stands under which of those conditions, as
+    /// `(property name, condition)`: one pair per kept `disable iff` of the property (a constant
+    /// condition is not listed). `sv verify-auto` reads it to say WHICH rows a condition that
+    /// is true at every cycle leaves unchecked.
+    pub property_disables: Vec<(String, String)>,
     /// mununu#897 — every instance occurrence in the elaborated design as `(module, prefix)`:
     /// the body's definition name and the hierarchical prefix its registers carry after the
     /// flatten (`""` for the top, `"u_rx."`, `"gen_cnts[1].u_ack_sm."`). What lets an annotation
@@ -668,8 +683,23 @@ pub fn translate_ast_json_with_source(
             m.exprs.clear();
             m.shadows.clear();
         });
-        match translate_one(spec, kind, &mut report.disable_conditions) {
+        // The conditions of this property alone; the report keeps the deduplicated union, and
+        // (mununu#1426) which translated property each one guards.
+        let mut own_disables: Vec<String> = Vec::new();
+        let translated = translate_one(spec, kind, &mut own_disables);
+        for cond in &own_disables {
+            if !report.disable_conditions.contains(cond) {
+                report.disable_conditions.push(cond.clone());
+            }
+        }
+        match translated {
             Ok(formula) => {
+                report
+                    .property_disables
+                    .extend(own_disables.into_iter().map(|c| (name.clone(), c)));
+                // mununu#1411 — before the minted expressions are taken below: the antecedent's
+                // atoms are the formula's own, so this mints nothing the formula did not.
+                let antecedent_never = antecedent_never_formula(spec, kind);
                 // Phase 2: the expressions (and their `$past` shadows) this formula reads.
                 let (exprs, shadows) = MINT.with(|m| {
                     let mut m = m.borrow_mut();
@@ -729,6 +759,7 @@ pub fn translate_ast_json_with_source(
                     kind,
                     formula,
                     recoverability_companion,
+                    antecedent_never,
                     written: None,
                 });
             }
@@ -2259,6 +2290,66 @@ fn translate_one(
         ))
     })?;
     Ok(formula)
+}
+
+/// mununu#1411 — the vacuity question of an `assert`: its lowering with `false` as the
+/// consequent, under the same `nu X. (… && [] X)` wrapper. `None` when the property has no
+/// antecedent, or has a part this function does not reduce (then the pass is not checked for
+/// vacuity, and the report says nothing about it).
+///
+/// SOUNDNESS: [`antecedent_implies`] writes "the consequent holds at every match end of the
+/// antecedent"; with `false` there it reads "the antecedent has no match end", on every run
+/// from the state it is evaluated at. Under the `nu` wrapper: no reachable state starts a
+/// match. That is exact for the lowering the assertion itself is decided by, because it IS
+/// that lowering. A kept `disable iff` is applied by the same function the assertion uses
+/// ([`super::assume_guarantee::guard_with_disable`]), so a match that only occurs while the
+/// property is disabled does not count as one. Holds for: `|->`, `|=>`, a sequence-`or`
+/// antecedent, a property `and` whose members are all implications. Not reduced (`None`):
+/// a property with no implication, an `and` with a member that has none.
+/// Tests: `x1411_the_vacuity_question_is_the_assertion_with_a_false_consequent`.
+fn antecedent_never_formula(spec: &Value, kind: SvaKind) -> Option<String> {
+    if kind != SvaKind::Assert {
+        return None;
+    }
+    let body = antecedent_never_body(spec)?;
+    let formula = format!("nu X. (({body}) && [] X)");
+    crate::mu_calculus::parser::parse(&formula).ok()?;
+    Some(formula)
+}
+
+/// The body of [`antecedent_never_formula`], mirroring [`property_body_as`] arm by arm.
+fn antecedent_never_body(spec: &Value) -> Option<String> {
+    match spec.get("kind").and_then(Value::as_str)? {
+        "Clocking" => antecedent_never_body(child(spec, "expr").ok()?),
+        "DisableIff" => {
+            let cond_node = child(spec, "condition").ok()?;
+            match constant_disable(cond_node) {
+                // Never checked at all: `translate_one` has refused it already.
+                Some(true) => None,
+                Some(false) => antecedent_never_body(child(spec, "expr").ok()?),
+                None => {
+                    let inner = antecedent_never_body(child(spec, "expr").ok()?)?;
+                    let cond = bool_expr(cond_node).ok()?;
+                    Some(
+                        super::assume_guarantee::guard_with_disable(&inner, &cond, false)
+                            .unwrap_or_else(|_| format!("({cond} || {inner})")),
+                    )
+                }
+            }
+        }
+        "Binary" => match spec.get("op").and_then(Value::as_str)? {
+            "And" => {
+                let l = antecedent_never_body(child(spec, "left").ok()?)?;
+                let r = antecedent_never_body(child(spec, "right").ok()?)?;
+                Some(format!("({l} && {r})"))
+            }
+            "OverlappedImplication" | "NonOverlappedImplication" => {
+                antecedent_implies_any(child(spec, "left").ok()?, "false").ok()
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// mununu#1279 — the body of a `cover`, read over SOME run.
@@ -5010,6 +5101,114 @@ mod tests {
         assert!(err.contains("a mununu limitation"), "got: {err}");
     }
 
+    /// mununu#1411 — the vacuity question of an assertion is that assertion with `false` for its
+    /// consequent, for every construct that gives an assertion an antecedent; a property with
+    /// none has no question. The table is the class's case list on the translator's side:
+    /// `|->`, `|=>`, a sequence antecedent, a sequence `or` antecedent, a clock, a kept
+    /// `disable iff`, a constant-false `disable iff`, a property `and` of implications — and,
+    /// with no question: no implication, an `and` with a member that has none, a `cover`, an
+    /// `assume`.
+    #[test]
+    fn x1411_the_vacuity_question_is_the_assertion_with_a_false_consequent() {
+        let nv = |addr: u64, name: &str| serde_json::json!({"kind": "NamedValue", "symbol": format!("{addr} {name}")});
+        let simple =
+            |addr: u64, name: &str| serde_json::json!({"kind": "Simple", "expr": nv(addr, name)});
+        let imp = |op: &str, left: Value| serde_json::json!({"kind": "Binary", "op": op, "left": left, "right": simple(9, "c")});
+        let seq = serde_json::json!({"kind": "SequenceConcat", "elements": [
+            {"sequence": simple(1, "a"), "min": 0, "max": 0},
+            {"sequence": simple(2, "b"), "min": 1, "max": 1}
+        ]});
+        let seq_or = serde_json::json!({"kind": "Binary", "op": "Or",
+            "left": simple(1, "a"), "right": simple(2, "b")});
+        // (what, spec, the question's body)
+        let with_question: Vec<(&str, Value, &str)> = vec![
+            (
+                "a |-> c",
+                imp("OverlappedImplication", simple(1, "a")),
+                "(!(a) || false)",
+            ),
+            (
+                "a |=> c",
+                imp("NonOverlappedImplication", simple(1, "a")),
+                "(!(a) || false)",
+            ),
+            (
+                "(a ##1 b) |-> c",
+                imp("OverlappedImplication", seq.clone()),
+                "(!(a) || [] (!(b) || false))",
+            ),
+            (
+                "(a or b) |-> c",
+                imp("OverlappedImplication", seq_or),
+                "((!(a) || false) && (!(b) || false))",
+            ),
+            (
+                "@(posedge clk) a |-> c",
+                serde_json::json!({"kind": "Clocking", "expr": imp("OverlappedImplication", simple(1, "a"))}),
+                "(!(a) || false)",
+            ),
+            (
+                "(a |-> c) and (b |-> c)",
+                serde_json::json!({"kind": "Binary", "op": "And",
+                    "left": imp("OverlappedImplication", simple(1, "a")),
+                    "right": imp("OverlappedImplication", simple(2, "b"))}),
+                "((!(a) || false) && (!(b) || false))",
+            ),
+        ];
+        for (what, spec, body) in &with_question {
+            let q = antecedent_never_formula(spec, SvaKind::Assert)
+                .unwrap_or_else(|| panic!("{what}: has an antecedent, so it has a question"));
+            assert_eq!(q, format!("nu X. (({body}) && [] X)"), "{what}");
+            crate::mu_calculus::parser::parse(&q).expect("parses");
+            // The question is the assertion's own lowering: where the consequent is the atom
+            // `c` at the match end, putting `false` there gives the question.
+            let f = translate_one(spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
+            if !what.contains("|=>") {
+                assert_eq!(f.replace("|| c)", "|| false)"), q, "{what}: {f}");
+            }
+            // Only an `assert` is a verdict row that can pass vacuously.
+            assert_eq!(
+                antecedent_never_formula(spec, SvaKind::Cover),
+                None,
+                "{what}"
+            );
+            assert_eq!(
+                antecedent_never_formula(spec, SvaKind::Assume),
+                None,
+                "{what}"
+            );
+        }
+        // A kept `disable iff`: the question is guarded by the function that guards the
+        // assertion, so a match while disabled is no match.
+        let disabled = serde_json::json!({"kind": "DisableIff", "condition": nv(5, "d"),
+            "expr": imp("OverlappedImplication", simple(1, "a"))});
+        let q = antecedent_never_formula(&disabled, SvaKind::Assert).expect("a question");
+        let f = translate_one(&disabled, SvaKind::Assert, &mut Vec::new()).expect("translates");
+        assert_eq!(f.replace("|| c)", "|| false)"), q, "{f}");
+        assert!(q.contains('d'), "the disable guards the question: {q}");
+        // No antecedent, or a member without one: no question (the pass is not vacuous by an
+        // antecedent, and is not checked for it).
+        let none: Vec<(&str, Value)> = vec![
+            ("c", simple(9, "c")),
+            (
+                "(a |-> c) and c",
+                serde_json::json!({"kind": "Binary", "op": "And",
+                    "left": imp("OverlappedImplication", simple(1, "a")), "right": simple(9, "c")}),
+            ),
+            (
+                "s_eventually c",
+                serde_json::json!({"kind": "Unary", "op": "SEventually", "expr": simple(9, "c")}),
+            ),
+        ];
+        for (what, spec) in &none {
+            assert_eq!(
+                antecedent_never_formula(spec, SvaKind::Assert),
+                None,
+                "{what}"
+            );
+        }
+    }
+
     #[test]
     fn xl5_sequence_antecedent() {
         // (a ##1 b) |-> c  →  a → X(b → c)  →  (!(a) || [] (!(b) || c)).
@@ -6065,6 +6264,19 @@ mod tests {
                 vec![D.to_string()],
                 "a compound condition is recorded like any other: {at}"
             );
+            // mununu#1426 — and each property is recorded under it, by name.
+            let under: Vec<(&str, &str)> = report
+                .property_disables
+                .iter()
+                .map(|(name, cond)| (name.as_str(), cond.as_str()))
+                .collect();
+            let expected: Vec<(&str, &str)> = report
+                .translated
+                .iter()
+                .map(|t| (t.name.as_str(), D))
+                .collect();
+            assert_eq!(report.translated.len(), 3, "{at}");
+            assert_eq!(under, expected, "{at}");
         }
     }
 

@@ -3628,7 +3628,10 @@ fn e2e_opentitan_ip_edn_sec_cm_posture() {
         ("FpvSecCmGenCmdFifoRptrCheck_A", 1, "holds"),
         ("FpvSecCmGenCmdFifoWptrCheck_A", 1, "holds"),
         ("FpvSecCmMainFsmCheck_A", 1, "holds"),
-        ("FpvSecCmRegWeOnehotCheck_A", 1, "holds"),
+        // Its flag cannot rise under the posture either (asserted below), so since mununu#1411
+        // the row is reported `unknown` (`vacuous-antecedent`), not `holds`. Not yet measured
+        // on this head: the pin follows from the assertion below, the sweep confirms it.
+        ("FpvSecCmRegWeOnehotCheck_A", 1, "unknown"),
         ("FpvSecCmResCmdFifoRptrCheck_A", 1, "holds"),
         ("FpvSecCmResCmdFifoWptrCheck_A", 1, "holds"),
     ];

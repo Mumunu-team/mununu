@@ -118,9 +118,15 @@ const PASSES: &[(&str, Time)] = &[
         "check_antecedent_vacuity_within",
         Time::Bounded("under_slice_naming_its_stop("),
     ),
+    ("withhold_vacuous_passes", Time::NoSearch),
+    ("flag_never_enabled_disables", Time::NoSearch),
+    (
+        "check_assertion_antecedents",
+        Time::Bounded("Budget::child("),
+    ),
     (
         "finish_fault_posture",
-        Time::Through(&["check_antecedent_vacuity"]),
+        Time::Through(&["check_antecedent_vacuity", "check_assertion_antecedents"]),
     ),
     ("reopen_violations_decided_without_fairness", Time::NoSearch),
     (

@@ -273,8 +273,10 @@ pub(crate) fn gate_reset_ignored_note() -> VerificationNote {
 /// `conditions` are the `disable iff` conditions that fold to true once the pinned resets
 /// have their values (`disables_true_under`): a wrong polarity, `disable iff (rst_ni)` on an
 /// active-low reset, alone or in a compound (`rst_ni || flush_i`). The property is never
-/// checked: an assert under it HOLDS with nothing examined and a cover under it is
-/// unreachable. SOUNDNESS: such a HOLDS is no statement about the design, so the note is a
+/// checked: an assert under it is answered HOLDS with nothing examined and a cover under it
+/// is unreachable. SOUNDNESS: such a HOLDS is no statement about the design, so it is not
+/// reported (mununu#1426: the row is `unknown`, `never-checked-disable-iff`,
+/// `flag_never_enabled_disables`), the note is a
 /// soundness caveat and the notes that say a verdict transfers to the RTL defer to it
 /// (`defer_transfer_claims_to_the_caveats`). Cases: single and compound wrong polarity on
 /// either reset polarity (noted); right polarity, a signal that is not pinned, no pin at all
@@ -294,8 +296,9 @@ pub(crate) fn disable_never_enabled_note(conditions: &[String]) -> Option<Verifi
         ),
         detail: "The run holds each declared reset at its inactive value and each pinned input \
                  at its pin, and with those values the listed conditions are true. Every \
-                 property under one of them is disabled for the whole run: an assert HOLDS \
-                 with nothing examined and a cover is unreachable. If a condition's polarity \
+                 property under one of them is disabled for the whole run: an assert that \
+                 would hold with nothing examined is reported unknown \
+                 (`never-checked-disable-iff`) and a cover is unreachable. If a condition's polarity \
                  is a mistake, invert it in the `disable iff` (or in the `default disable \
                  iff`) and run again. To check the property while the signal is active, as \
                  written, do not hold it: drop its `--reset` (API `resets`) or its `--pin` \
@@ -1496,6 +1499,12 @@ impl BottomReason {
                  where the half that looked broken was the correct one. Escalate this rather than \
                  re-running it."
             ),
+            Self::VacuousAntecedent { detail } | Self::NeverCheckedDisableIff { detail } => {
+                format!(
+                    "the engines answered HOLDS, and it is withheld: {detail} Re-running \
+                     cannot change it."
+                )
+            }
             Self::NotAttempted => {
                 "never attempted — filtered out before any engine ran".to_string()
             }

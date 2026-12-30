@@ -250,12 +250,14 @@ fn replan_once(
             .filter(|p| {
                 outcome_definite(&p.outcome).is_none()
                     && !matches!(p.bottom_reason, Some(BottomReason::NotAttempted))
+                    // mununu#1411 — a withheld vacuous pass is settled, not undecided.
+                    && !crate::adapter::slang::verify_auto::is_withheld_vacuous(p)
             })
             .count()
     };
     // PR A1 — the fault posture's post-pass runs on the merged report whether or not a row is
     // undecided (every row may be definite and still vacuous).
-    crate::adapter::slang::verify_auto::finish_fault_posture(&mut merged, prepared);
+    crate::adapter::slang::verify_auto::finish_fault_posture(&mut merged, prepared, opts);
     // mununu#1073 — a response row a member refuted without the run's `GF` fairness is undecided:
     // reopened here, before the count, so a report whose every row "is decided" still re-plans it.
     crate::adapter::slang::verify_auto::reopen_violations_decided_without_fairness(
@@ -274,7 +276,7 @@ fn replan_once(
     );
     // …and again after it: the rows the re-plan decided (the counter chains, by the reach
     // rescue) are HOLDS only now. Idempotent.
-    crate::adapter::slang::verify_auto::finish_fault_posture(&mut merged, prepared);
+    crate::adapter::slang::verify_auto::finish_fault_posture(&mut merged, prepared, opts);
     let decided = before - undecided(&merged);
     merged.notes.push(VerificationNote {
         kind: "portfolio-replan".to_string(),
