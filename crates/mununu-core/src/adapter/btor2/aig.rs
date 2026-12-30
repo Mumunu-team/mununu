@@ -107,6 +107,14 @@ pub enum BuildStop {
     Cancelled { nodes: u32 },
 }
 
+/// How [`BuildStop::Deadline`] starts. The driver that set the deadline reads it to close the
+/// member's report with the setting that deadline follows (mununu#1243).
+pub const BUILD_DEADLINE: &str = "aig: the member's deadline expired";
+
+/// The reason SAT BMC and IC3 give for a stop at the deadline their caller set, read the same
+/// way (mununu#1243).
+pub const DEADLINE_REACHED: &str = "deadline reached";
+
 impl std::fmt::Display for BuildStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -127,8 +135,7 @@ impl std::fmt::Display for BuildStop {
             // and "the verb's timeout" named a setting most verbs do not have.
             BuildStop::Deadline { nodes } => write!(
                 f,
-                "aig: the member's deadline expired while the model was being built ({nodes} \
-                 nodes so far)"
+                "{BUILD_DEADLINE} while the model was being built ({nodes} nodes so far)"
             ),
             BuildStop::RunBudget { nodes, set_by } => write!(
                 f,

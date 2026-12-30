@@ -6051,13 +6051,20 @@ pub(crate) struct SharedExtraction {
 pub(crate) fn extract_front(
     sources: &[(String, String)],
     opts: &VerifyAutoOptions,
-    params: &[(String, String)],
-    top: Option<&str>,
+    yosys_opts: &YosysOptions,
 ) -> Result<SharedExtraction, AdapterError> {
+    let (params, top) = (&yosys_opts.params[..], yosys_opts.top.as_deref());
+    // mununu#1445 — the directories the lift of this run is given for an `include
+    // (`--include-dir`): a header the lift finds there, this front end finds too.
+    let include_dirs = &yosys_opts.extra_include_dirs;
     // mununu#717 — the SAME `--param` overrides the lift applies, or the SVA describes the design
     // at its parameter defaults.
     let (mut extraction, declarations) =
-        crate::adapter::slang::extract::extract_sva_with_declarations(sources, params)?;
+        crate::adapter::slang::extract::extract_sva_with_declarations_in(
+            sources,
+            params,
+            include_dirs,
+        )?;
     // mununu#988 / mununu#1001 — the immediate assertions with the lines the user wrote, before
     // anything reads them: the assumption plan and the notes then name the same statements alike.
     extraction.immediate_assertions =
@@ -6277,7 +6284,7 @@ pub(crate) fn prepare_model(
         declarations,
         ann_scan,
         predicate_hints,
-    } = extract_front(sources, opts, &yosys_opts.params, yosys_opts.top.as_deref())?;
+    } = extract_front(sources, opts, yosys_opts)?;
     // Phase 4 — `assume` statements: split off, guarantees relativized (the monitor itself is
     // emitted below, once the expressions it reads are minted); a row whose annotation head says
     // `assumes=ignore` keeps its formula.
@@ -7439,6 +7446,48 @@ mod isolated_row_tests {
     use super::*;
     use crate::adapter::engine_isolate::{Isolated, IsolatedStop};
 
+    /// mununu#1243 — the note of a child the parent ended: a spent budget names the one setting
+    /// that set the deadline that bound, under every setter; a cancelled run names none and
+    /// does not say that time ran out.
+    #[test]
+    fn x1243_an_ended_child_names_the_one_setting_or_says_the_run_was_cancelled() {
+        use crate::adapter::run_budget::SetBy;
+        for set_by in SetBy::ALL {
+            for given_ms in [0, 250] {
+                let note = isolated_engine_stopped_note(
+                    "p",
+                    IsolatedStop::BudgetSpent { given_ms, set_by },
+                );
+                assert!(
+                    note.detail.contains(&set_by.remedy()),
+                    "{set_by:?}: {}",
+                    note.detail
+                );
+                for other in SetBy::ALL {
+                    if let Some(setting) = other.setting() {
+                        assert_eq!(
+                            note.detail.contains(setting),
+                            other == set_by,
+                            "under {set_by:?}, naming {setting}: {}",
+                            note.detail
+                        );
+                    }
+                }
+            }
+        }
+        let note = isolated_engine_stopped_note("p", IsolatedStop::RunCancelled);
+        assert!(
+            note.detail.contains("no time limit was reached") && !note.detail.contains("ran out"),
+            "{}",
+            note.detail
+        );
+        for by in SetBy::ALL {
+            if let Some(setting) = by.setting() {
+                assert!(!note.detail.contains(setting), "{}", note.detail);
+            }
+        }
+    }
+
     /// mununu#1196 — the seam between the isolation layer and the report: every way the child
     /// can end, and what the row says. A stop and a death are both `unknown`, and are told
     /// apart by the reason on the row and by the note's kind.
@@ -7462,11 +7511,17 @@ mod isolated_row_tests {
                 Some(("unknown", Some("engine-crashed"), Some("engine-isolation"))),
             ),
             (
-                Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms: 250 }),
+                Isolated::Stopped(IsolatedStop::BudgetSpent {
+                    given_ms: 250,
+                    set_by: crate::adapter::run_budget::SetBy::PropertyBudgetEnv,
+                }),
                 Some(stopped),
             ),
             (
-                Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms: 0 }),
+                Isolated::Stopped(IsolatedStop::BudgetSpent {
+                    given_ms: 0,
+                    set_by: crate::adapter::run_budget::SetBy::PropertyBudgetEnv,
+                }),
                 Some(stopped),
             ),
             (Isolated::Stopped(IsolatedStop::RunCancelled), Some(stopped)),

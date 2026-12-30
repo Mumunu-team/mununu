@@ -121,7 +121,7 @@ impl Stop {
         {
             "cancelled".to_string()
         } else if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            "deadline reached".to_string()
+            super::aig::DEADLINE_REACHED.to_string()
         } else {
             otherwise.to_string()
         }

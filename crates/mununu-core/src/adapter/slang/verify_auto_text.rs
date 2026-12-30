@@ -2316,10 +2316,10 @@ pub(super) fn isolated_engine_stopped_note(
 ) -> VerificationNote {
     use crate::adapter::engine_isolate::IsolatedStop;
     let what = match stop {
-        IsolatedStop::BudgetSpent { given_ms: 0 } => {
+        IsolatedStop::BudgetSpent { given_ms: 0, .. } => {
             "was not started: the property's budget was already spent".to_string()
         }
-        IsolatedStop::BudgetSpent { given_ms } => {
+        IsolatedStop::BudgetSpent { given_ms, .. } => {
             format!("was ended after the {given_ms} ms the property's budget had left")
         }
         IsolatedStop::RunCancelled => {
@@ -2330,17 +2330,25 @@ pub(super) fn isolated_engine_stopped_note(
         kind: "time-budget-exceeded".into(),
         level: NoteLevel::ScopeCaveat,
         summary: format!("`{name}`: `exact-symbolic` (first pass, in a child process) {what}"),
-        detail: format!(
-            "The engine ran in a child process because `{}` is set. The child has the time the \
-             property has left (`{}`, within the run's `{}`) and is ended at that deadline, or \
-             when the run that asked for the verdict is cancelled. The engine did not crash: \
-             the property is `unknown` because its time ran out. The stop is a wall clock, so \
-             this abstention is host-dependent. A larger budget may let the engine finish; \
-             `--engine explicit` skips it.",
-            crate::adapter::engine_isolate::ISOLATE_ENV,
-            crate::adapter::run_budget::PROPERTY_BUDGET_ENV,
-            crate::adapter::run_budget::RUN_BUDGET_ENV
-        ),
+        // mununu#1243 — one text per stop: a cancelled run did not run out of time, and a
+        // spent budget names the one setting that set the deadline that bound.
+        detail: match stop {
+            IsolatedStop::BudgetSpent { set_by, .. } => format!(
+                "The engine ran in a child process because `{}` is set. The child has the time \
+                 the property has left and is ended at that deadline. The engine did not crash: \
+                 the property is `unknown` because its time ran out. The stop is a wall clock, \
+                 so this abstention is host-dependent; {}. `--engine explicit` skips this engine.",
+                crate::adapter::engine_isolate::ISOLATE_ENV,
+                set_by.remedy()
+            ),
+            IsolatedStop::RunCancelled => format!(
+                "The engine ran in a child process because `{}` is set. The child is ended when \
+                 the run that asked for the verdict is cancelled, which happens when the request \
+                 that started the run is gone. The engine did not crash and no time limit was \
+                 reached: the property is `unknown` because nothing was waiting for its verdict.",
+                crate::adapter::engine_isolate::ISOLATE_ENV
+            ),
+        },
         items: Vec::new(),
         property: Some(name.to_string()),
     }
