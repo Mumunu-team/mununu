@@ -94,8 +94,8 @@ jobs:
         with:
           tool: cargo-deny
       # Copyleft gate on the LINKED crate graph (deny.toml). Fails if any
-      # dependency's license isn't in the permissive allow-list — protects the
-      # Mununu Non-Commercial License from GPL/AGPL/LGPL contamination. External
+      # dependency's license isn't in the permissive allow-list — keeps GPL/AGPL/LGPL
+      # out of binaries distributed under Apache-2.0. External
       # CLI tools (yosys/cvc5/Verilator/slang; sv2v as the dev-only oracle) are subprocesses, not linked,
       # so they're out of scope here (see docs/external-tools.md).
       - name: Check dependency licenses
