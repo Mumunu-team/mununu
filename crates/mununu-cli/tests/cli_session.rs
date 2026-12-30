@@ -483,6 +483,152 @@ context mixed {
     Ok(())
 }
 
+/// mununu#1433 — the reproducer. `context synth` on the automaton of the issue, objective
+/// `ltl G (Work -> F Idle)`, no mode named: the controller keeps `finish` from `Work` and not
+/// `stall`, which leads to `Stuck` and never back. Before, the default mode (`projection`) kept
+/// every move between winning states, `Work -> Stuck` among them, and handed that out as the
+/// controller of an objective it reported realizable. `projection` by name still returns that
+/// controller, and the report says, typed, that it does not enforce the objective and which
+/// flag asks for one that does.
+#[test]
+fn x1433_context_synth_default_controller_enforces_the_response_of_the_issue()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let path = temp.path().join("cyc.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context cyc {
+    alphabet { label start; label finish; label stall; }
+    automata {
+        automaton Ctl {
+            controllable { label finish; label stall; }
+            states { state Idle initial; state Work; state Stuck; }
+            transitions {
+                transition Idle -> Work on label start;
+                transition Work -> Idle on label finish;
+                transition Work -> Stuck on label stall;
+                transition Stuck -> Stuck on label stall;
+            }
+        }
+    }
+    mu_formulas {
+        formula resp { over Ctl; body = ltl G (Work -> F Idle); }
+        formula safe { over Ctl; body = ltl G (!Stuck); }
+    }
+}
+"#,
+    )?;
+    let file = path.to_str().unwrap();
+    let json = temp.path().join("out.json");
+    let synth =
+        |formula: &str, extra: &[&str]| -> Result<(String, serde_json::Value), Box<dyn Error>> {
+            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+            cmd.args([
+                "--quiet",
+                "context",
+                "synth",
+                "--automaton",
+                "Ctl",
+                "--formula",
+                formula,
+                "--dump-json",
+                json.to_str().unwrap(),
+            ]);
+            cmd.args(extra);
+            cmd.arg(file);
+            let out = cmd.assert().success().get_output().stdout.clone();
+            let summary = serde_json::from_str(&fs::read_to_string(&json)?)?;
+            Ok((String::from_utf8(out)?, summary))
+        };
+    // The moves the controller keeps, as `source -label-> target`.
+    let moves = |summary: &serde_json::Value| -> Vec<String> {
+        let mut moves: Vec<String> = summary["controller"]["transitions"]
+            .as_array()
+            .expect("the transitions")
+            .iter()
+            .map(|t| {
+                format!(
+                    "{} -{}-> {}",
+                    t["source"].as_str().unwrap_or("?"),
+                    t["labels"][0][0].as_str().unwrap_or("?"),
+                    t["target"].as_str().unwrap_or("?")
+                )
+            })
+            .collect();
+        moves.sort();
+        moves
+    };
+    let kinds = |summary: &serde_json::Value| -> Vec<String> {
+        summary["notes"]
+            .as_array()
+            .map(|notes| {
+                notes
+                    .iter()
+                    .filter_map(|n| n["kind"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // No mode named: the controller of the objective.
+    let (stdout, summary) = synth("resp", &[])?;
+    assert_eq!(summary["realizable"], true, "{summary}");
+    assert_eq!(
+        moves(&summary),
+        // `Stuck` is winning (no `Work` there) and never entered; its loop stays.
+        [
+            "Idle -start-> Work",
+            "Stuck -stall-> Stuck",
+            "Work -finish-> Idle"
+        ],
+        "the default controller must not keep `Work -stall-> Stuck`: {summary}"
+    );
+    assert_eq!(summary["diagnostics"]["controller_mode"], "functional");
+    assert_eq!(summary["diagnostics"]["controller_check"], "enforces");
+    assert!(kinds(&summary).is_empty(), "{summary}");
+    assert!(stdout.contains("Controller mode: functional"), "{stdout}");
+    assert!(stdout.contains("enforces it (checked)"), "{stdout}");
+
+    // `projection` by name: the same answer, the winning region as before, and the typed note.
+    let (stdout, summary) = synth("resp", &["--controller-mode", "projection"])?;
+    assert_eq!(summary["realizable"], true, "{summary}");
+    assert!(
+        moves(&summary).contains(&"Work -stall-> Stuck".to_owned()),
+        "{summary}"
+    );
+    assert_eq!(summary["diagnostics"]["controller_check"], "violates");
+    assert_eq!(
+        kinds(&summary),
+        ["controller-does-not-enforce"],
+        "{summary}"
+    );
+    let note = &summary["notes"][0];
+    assert_eq!(note["level"], "soundness-caveat", "{note}");
+    for part in [
+        "mode `projection`",
+        "`functional`",
+        "pass `--controller-mode functional`, or leave the flag out",
+    ] {
+        assert!(
+            note["detail"].as_str().is_some_and(|d| d.contains(part)),
+            "`{part}` in {note}"
+        );
+        assert!(stdout.contains(part), "`{part}` in {stdout}");
+    }
+    assert!(stdout.contains("DOES NOT enforce it"), "{stdout}");
+    // The remedy is the CLI's own: no request option, no Rust name.
+    assert!(!stdout.contains("options.controller_mode"), "{stdout}");
+    assert!(!stdout.contains("ControllerMode"), "{stdout}");
+
+    // A safety objective keeps its default: every move between winning states.
+    let (_, summary) = synth("safe", &[])?;
+    assert_eq!(summary["diagnostics"]["controller_mode"], "projection");
+    assert_eq!(summary["diagnostics"]["controller_check"], "enforces");
+    assert!(kinds(&summary).is_empty(), "{summary}");
+    Ok(())
+}
+
 /// mununu#1412 — `context synth --may-disable-all`: off by default; with it the controller may
 /// idle; a `controller` clause is honoured without the flag, and its `false` is not overridden;
 /// `parity-game` and `gr1` refuse the flag; the JSON summary names the states.

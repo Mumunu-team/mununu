@@ -129,6 +129,8 @@ impl Drop for Context {
 }
 
 mod diagnostics;
+mod enforcement;
+pub use enforcement::ControllerCheck;
 pub mod sanity;
 
 use crate::context::diagnostics::{
@@ -595,13 +597,62 @@ impl Context {
                 });
             }
         };
-        // Resolve effective mode (legacy extract_strategy maps to Functional)
-        let effective_mode =
-            if options.extract_strategy && options.mode == ControllerMode::Projection {
-                ControllerMode::Functional
-            } else {
-                options.mode
+        // mununu#1433 — the one place the mode is chosen when the request names none: by the
+        // objective ([`ControllerMode::default_for`]). The legacy `extract_strategy` asks for
+        // `functional` when no mode is named, as before.
+        let may_disable_all = options.may_disable_all
+            || options
+                .evaluation
+                .is_some_and(|evaluation| evaluation.controller_may_idle);
+        if options.mode.is_none() && !options.extract_strategy {
+            // The default is a mode whose controller enforces the objective. The mode chosen
+            // by the objective is built and checked first; when its controller fails the
+            // check, the other checked modes are tried in turn and the first controller that
+            // passes is returned, with a message that says which mode built it and why. When
+            // none passes, the first one is returned with its typed note. The extra builds
+            // happen only after a failed check.
+            let first = ControllerMode::default_for(formula, may_disable_all);
+            let named = |mode| ControllerSynthesisOptions {
+                mode: Some(mode),
+                ..options
             };
+            let mut chosen =
+                self.synthesise_controller_with_options(source, formula, env, named(first))?;
+            let mut tried = vec![first.name()];
+            if chosen.diagnostics.controller_check != Some(ControllerCheck::Violates) {
+                return Ok(chosen);
+            }
+            for other in DEFAULT_FALLBACKS {
+                if other == first {
+                    continue;
+                }
+                // A mode that refuses this request (`product-game` under `may_disable_all`)
+                // is no candidate; the refusal belongs to a request that names the mode.
+                let Ok(mut built) =
+                    self.synthesise_controller_with_options(source, formula, env, named(other))
+                else {
+                    continue;
+                };
+                tried.push(other.name());
+                if built.diagnostics.controller_check == Some(ControllerCheck::Enforces) {
+                    built.diagnostics.messages.push(format!(
+                        "The mode chosen first for this objective, `{}`, built a controller \
+                         that does not enforce it; this controller is built in mode `{}` and \
+                         enforces it (checked).",
+                        first.name(),
+                        other.name()
+                    ));
+                    return Ok(built);
+                }
+            }
+            no_mode_enforces(&mut chosen.diagnostics, first, &tried);
+            return Ok(chosen);
+        }
+        let effective_mode = match options.mode {
+            Some(mode) => mode,
+            None if options.extract_strategy => ControllerMode::Functional,
+            None => ControllerMode::default_for(formula, may_disable_all),
+        };
 
         // GR(1) synthesis needs the STRUCTURED LTL spec (assumptions + guarantees
         // + signal directions), not the combined μ-calculus formula this path
@@ -615,12 +666,8 @@ impl Context {
             ));
         }
 
-        // mununu#1412 — the one place the reading of the game is chosen, before the mode is
-        // read: every caller (CLI, API, a `controller` declaration, the exports) passes here.
-        let may_disable_all = options.may_disable_all
-            || options
-                .evaluation
-                .is_some_and(|evaluation| evaluation.controller_may_idle);
+        // mununu#1412 — the one place the reading of the game is chosen (`may_disable_all`,
+        // above): every caller (CLI, API, a `controller` declaration, the exports) passes here.
         let idle_evaluation: EvaluationOptions;
         let options = if may_disable_all {
             refuse_may_disable_all_where_unsupported(effective_mode, formula)?;
@@ -689,13 +736,6 @@ impl Context {
         let pc = formula.property_class();
         diagnostics.alternation_depth = Some(ad);
         diagnostics.property_class = Some(format!("{pc:?}"));
-        if ad >= 2 && options.extract_strategy {
-            diagnostics.messages.push(format!(
-                "Warning: positional strategy extraction used on alternation depth {ad} formula \
-                 (class: {pc:?}). The winning region is correct, but the controller may not \
-                 cycle through obligations. Consider this a best-effort approximation."
-            ));
-        }
         let proof_obligations_enabled = options
             .diagnostics
             .is_none_or(|diag| diag.proof_obligations);
@@ -727,12 +767,23 @@ impl Context {
             let wm = witness_map
                 .as_ref()
                 .expect("ProductGame mode requires witness map");
-            let mut controller =
+            let (mut controller, origin) =
                 build_product_game_controller(clts, &visited, wm, formula, &nesting)?;
             let kept_states = controller.state_count();
+            let check = self.check_closed_loop(
+                source,
+                clts,
+                formula,
+                env,
+                options.evaluation,
+                &controller,
+                &origin,
+                may_disable_all,
+            );
+            record_controller_check(&mut diagnostics, check, effective_mode, formula, &options);
             diagnostics
                 .messages
-                .push(format!("Controller mode: {:?}.", effective_mode));
+                .push(format!("Controller mode: `{}`.", effective_mode.name()));
             diagnostics.messages.push(format!(
                 "Product-game controller: {} states across {} mu-obligation(s).",
                 kept_states,
@@ -789,7 +840,7 @@ impl Context {
             let kept = controller.state_count();
             diagnostics
                 .messages
-                .push(format!("Controller mode: {:?}.", effective_mode));
+                .push(format!("Controller mode: `{}`.", effective_mode.name()));
             diagnostics.messages.push(format!(
                 "Parity-game controller: {} positions in winning region.",
                 kept
@@ -814,6 +865,20 @@ impl Context {
                 diagnostics.minimization = Some(report.clone());
                 controller = minimized;
             }
+            // The controller's states are positions of the solver's own game, not plant
+            // states with the plant's moves between them, so the closed-loop check does not
+            // read it; the report says so.
+            record_controller_check(
+                &mut diagnostics,
+                ControllerCheck::NotChecked(
+                    "the controller of mode `parity-game` is a graph of game positions, which \
+                     the check does not read"
+                        .to_owned(),
+                ),
+                effective_mode,
+                formula,
+                &options,
+            );
             return Ok(ControllerSynthesis {
                 controller,
                 not_decided: None,
@@ -979,6 +1044,26 @@ impl Context {
         // label was unclassified and a disabled one interleaved freely.
         builder.declare_alphabet_of(clts);
         let mut controller = builder.build().map_err(ContextError::Controller)?;
+        let mut origin = vec![None; controller.state_count()];
+        for (plant_state, mapped) in &mapping {
+            if let Some(slot) = origin.get_mut(mapped.index()) {
+                *slot = Some(*plant_state);
+            }
+        }
+        // Every controller state was created from one plant state above; a gap would make
+        // the check refuse the controller rather than read a wrong state.
+        let origin: Vec<StateId<DefaultStateIdx>> = origin.into_iter().flatten().collect();
+        let check = self.check_closed_loop(
+            source,
+            clts,
+            formula,
+            env,
+            options.evaluation,
+            &controller,
+            &origin,
+            may_disable_all,
+        );
+        record_controller_check(&mut diagnostics, check, effective_mode, formula, &options);
         if may_disable_all {
             report_disabled_controllable_moves(&mut diagnostics, clts, &visited, |state| {
                 mapping.get(&state).is_some_and(|mapped| {
@@ -992,7 +1077,7 @@ impl Context {
 
         diagnostics
             .messages
-            .push(format!("Controller mode: {:?}.", effective_mode));
+            .push(format!("Controller mode: `{}`.", effective_mode.name()));
         diagnostics.messages.push(format!(
             "Controller realizable: retained {} of {} states.",
             mapping.len(),
@@ -1439,10 +1524,15 @@ impl Default for DiagnosticsOptions {
 }
 
 /// Controller extraction mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+///
+/// There is no `Default`: the mode a request does not name is chosen by the objective
+/// ([`ControllerMode::default_for`], mununu#1433), in one place
+/// ([`Context::synthesise_controller_with_options`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControllerMode {
-    /// Projection: keep all transitions between winning states (default).
-    #[default]
+    /// Projection: keep all transitions between winning states. The default for an objective
+    /// with no least fixpoint. For an objective with one it keeps moves that never make
+    /// progress, so its controller is not one for the objective; the closed-loop check says so.
     Projection,
     /// Functional: one signature-decreasing controllable transition per state.
     /// Produces a deterministic controller that guarantees liveness progress.
@@ -1531,6 +1621,18 @@ impl ControllerMode {
         }
     }
 
+    /// The mode a request asks for, the same on every surface (mununu#1433): the named mode;
+    /// else `functional` under the legacy `extract_strategy`; else `None`, and synthesis
+    /// chooses by the objective ([`Self::default_for`]). `Err` carries the normalized name
+    /// that is not a mode, for the caller's own message.
+    pub fn requested(name: Option<&str>, extract_strategy: bool) -> Result<Option<Self>, String> {
+        match name {
+            Some(name) => Self::from_normalized_name(name).map(Some),
+            None if extract_strategy => Ok(Some(Self::Functional)),
+            None => Ok(None),
+        }
+    }
+
     /// Every mode, in the order the CLI and the API list them.
     pub const ALL: [ControllerMode; 7] = [
         ControllerMode::Projection,
@@ -1553,6 +1655,37 @@ impl ControllerMode {
             ControllerMode::ProductGame => "product-game",
             ControllerMode::ParityGame => "parity-game",
             ControllerMode::Gr1 => "gr1",
+        }
+    }
+
+    /// The mode synthesis runs when the request names none (mununu#1433, the maintainer's
+    /// ruling of 2026-12-30: for an objective with a least fixpoint the default mode is one
+    /// that enforces the objective).
+    ///
+    /// - No least fixpoint (`nu X. (safe && [(ctrl = controllable)] X)`, `ltl G b`,
+    ///   `ltl b W c`): `projection`, the most permissive controller, as before.
+    /// - One least fixpoint (`ltl F b`, `b U c`, `G F b`, `G (b -> F c)`, a `mu` written by
+    ///   hand): `functional`, which keeps, in each state, the one controllable move of best
+    ///   progress rank. `projection` there keeps every move between winning states, among them
+    ///   moves that never make progress (mununu#1433: `Work -> Stuck` under
+    ///   `G (Work -> F Idle)`).
+    /// - Two or more least fixpoints (two recurrences in one `nu`): `product-game`, whose
+    ///   controller remembers which obligation it is serving; one move per plant state cannot
+    ///   serve two goals in turn. Under `may_disable_all` that mode refuses a least fixpoint,
+    ///   so the default there is `functional`, and the closed-loop check reports the
+    ///   controller when it does not enforce the objective.
+    ///
+    /// `parity-game` refuses `may_disable_all` and is held to no agreement with the other
+    /// modes yet (mununu#1420), so it is never the default. Whatever mode runs, the controller
+    /// is then checked in closed loop ([`Context::check_closed_loop`]); the rule is measured
+    /// per objective shape by `x1433_every_mode_enforces_the_objective_or_says_it_does_not`
+    /// (`tests/ctxdsl`).
+    pub fn default_for(formula: &Formula, may_disable_all: bool) -> Self {
+        match formula.mu_obligations().len() {
+            0 => ControllerMode::Projection,
+            1 => ControllerMode::Functional,
+            _ if may_disable_all => ControllerMode::Functional,
+            _ => ControllerMode::ProductGame,
         }
     }
 
@@ -1633,6 +1766,37 @@ pub enum SynthesisSurface {
 }
 
 impl SynthesisSurface {
+    /// How this surface asks for the controller mode `mode` (mununu#1433). A `controller`
+    /// declaration names no mode, so there the mode is always the default for its objective.
+    fn controller_mode_remedy(self, mode: ControllerMode) -> String {
+        match self {
+            SynthesisSurface::Model => format!(
+                "a `controller` declaration is always built in the default mode; a caller of \
+                 the library asks for `{}` by name",
+                mode.name()
+            ),
+            SynthesisSurface::Cli => format!(
+                "pass `--controller-mode {}`, or leave the flag out",
+                mode.name()
+            ),
+            SynthesisSurface::Api => format!(
+                "set `options.controller_mode` to `\"{}\"` in the request, or leave it out",
+                mode.name()
+            ),
+        }
+    }
+
+    /// How this surface asks for no mode in particular (mununu#1433).
+    fn no_mode_remedy(self) -> &'static str {
+        match self {
+            SynthesisSurface::Model => {
+                "a `controller` declaration names no mode; a caller of the library passes none"
+            }
+            SynthesisSurface::Cli => "leave `--controller-mode` out",
+            SynthesisSurface::Api => "leave `options.controller_mode` out of the request",
+        }
+    }
+
     /// How this surface asks for the `may_disable_all` reading.
     fn may_disable_all_remedy(self) -> &'static str {
         match self {
@@ -1646,15 +1810,16 @@ impl SynthesisSurface {
 }
 
 /// Extended controller synthesis configuration, combining evaluation, diagnostics, and post-processing knobs.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct ControllerSynthesisOptions<'a> {
     pub evaluation: Option<&'a EvaluationOptions>,
     pub diagnostics: Option<&'a DiagnosticsOptions>,
     /// When `true`, run a structural minimisation pass over the synthesised controller.
     pub minimize: bool,
-    /// Controller extraction mode. See [`ControllerMode`] for options.
-    pub mode: ControllerMode,
-    /// Legacy alias: when `true`, equivalent to `mode = Functional`.
+    /// Controller extraction mode, when the request names one. `None`: the mode is chosen by
+    /// the objective ([`ControllerMode::default_for`], mununu#1433).
+    pub mode: Option<ControllerMode>,
+    /// Legacy alias: when `true` and no mode is named, equivalent to `mode = Functional`.
     /// Deprecated — use `mode` directly.
     pub extract_strategy: bool,
     /// mununu#1412 — the opt-in reading of the game: the controller may withhold every
@@ -1780,7 +1945,68 @@ pub struct ControllerDiagnostics {
     /// accepts for a safety objective; nonblocking is a separate property).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub closed_loop_deadlocks: Vec<String>,
+    /// mununu#1433 — the mode the controller was built in, in the spelling of
+    /// `--controller-mode` / `options.controller_mode` ([`ControllerMode::name`]): the one the
+    /// request named, or the default for the objective. Absent when no controller was built.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller_mode: Option<&'static str>,
+    /// mununu#1433 — what the closed-loop check of the controller found: `enforces` (every run
+    /// the controller leaves satisfies the objective), `violates` (some run does not; the note
+    /// `controller-does-not-enforce` says what to do) or `not-checked` (the note
+    /// `controller-not-checked` says why). Absent when no controller was built.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_controller_check"
+    )]
+    pub controller_check: Option<ControllerCheck>,
+    /// What the answer is read with, typed ([`SynthesisNote`]). Filled where the fact is
+    /// established; each surface prints the list as the report's top-level `notes`. Not
+    /// serialised here, so a report says it once.
+    #[serde(skip)]
+    pub notes: Vec<SynthesisNote>,
 }
+
+fn serialize_controller_check<S: serde::Serializer>(
+    check: &Option<ControllerCheck>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match check {
+        Some(check) => serializer.serialize_str(check.name()),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// One typed note of a synthesis result, in the shape every report's typed notes have (`kind`,
+/// `level`, `summary`, `detail`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "api", derive(schemars::JsonSchema))]
+pub struct SynthesisNote {
+    /// Machine-stable category, kebab-case: [`NOTE_CONTROLLER_DOES_NOT_ENFORCE`],
+    /// [`NOTE_CONTROLLER_NOT_CHECKED`].
+    pub kind: String,
+    /// `"soundness-caveat"`: the note says the artifact is not what the answer suggests.
+    /// `"scope-caveat"`: the note says what the answer is about.
+    pub level: String,
+    /// One line.
+    pub summary: String,
+    /// The explanation, with what to do where there is something to do.
+    pub detail: String,
+}
+
+/// The kind of the note of a controller that does not enforce its objective (mununu#1433):
+/// the objective is realizable, and the controller built in the mode that ran leaves a run
+/// that violates it. Level `soundness-caveat`.
+pub const NOTE_CONTROLLER_DOES_NOT_ENFORCE: &str = "controller-does-not-enforce";
+
+/// The kind of the note of a controller the closed-loop check did not read (mununu#1433), with
+/// the reason. Level `scope-caveat`.
+pub const NOTE_CONTROLLER_NOT_CHECKED: &str = "controller-not-checked";
+
+/// The level of a note that says the artifact is not what the answer suggests.
+pub const SOUNDNESS_CAVEAT: &str = "soundness-caveat";
+
+/// The level of a note that narrows what the answer is about.
+pub const SCOPE_CAVEAT: &str = "scope-caveat";
 
 /// A lasso trace: finite prefix followed by an infinitely repeating cycle.
 /// Represents an infinite counterexample path: `prefix ++ cycle^ω`. Serialized as a `lasso`
@@ -2468,6 +2694,133 @@ fn refuse_may_disable_all_where_unsupported(
     }
 }
 
+/// mununu#1433 — records the mode that ran and what the closed-loop check of its controller
+/// found, on the diagnostics every surface reads. A controller that does not enforce the
+/// objective, and one the check did not read, each get a typed note and the same text among
+/// the messages; a remedy is named in the words of the surface that asked.
+fn record_controller_check(
+    diagnostics: &mut ControllerDiagnostics,
+    check: ControllerCheck,
+    mode: ControllerMode,
+    formula: &Formula,
+    options: &ControllerSynthesisOptions<'_>,
+) {
+    let default = ControllerMode::default_for(formula, options.may_disable_all);
+    let note = match &check {
+        ControllerCheck::Enforces => None,
+        ControllerCheck::Violates => {
+            let remedy = if mode == default {
+                format!(
+                    "`{}` is the mode chosen first for this objective. With no mode named, the \
+                     other modes are tried when its controller fails this check: {}.",
+                    mode.name(),
+                    options.surface.no_mode_remedy()
+                )
+            } else {
+                format!(
+                    "The default mode for this objective is `{}`, and its controller is checked \
+                     the same way: {}.",
+                    default.name(),
+                    options.surface.controller_mode_remedy(default)
+                )
+            };
+            Some(SynthesisNote {
+                kind: NOTE_CONTROLLER_DOES_NOT_ENFORCE.to_owned(),
+                level: SOUNDNESS_CAVEAT.to_owned(),
+                summary: format!(
+                    "the controller of mode `{}` does not enforce the objective",
+                    mode.name()
+                ),
+                detail: format!(
+                    "A controller exists, but the one built in mode `{}` is not it: it leaves a \
+                     run that violates the objective (checked on the controller in closed \
+                     loop, the objective read over every run it leaves). {remedy}",
+                    mode.name()
+                ),
+            })
+        }
+        ControllerCheck::NotChecked(why) => {
+            let remedy = if mode == ControllerMode::ParityGame {
+                format!(
+                    "The modes {} build a controller the check reads: {}.",
+                    CHECKED_MODES,
+                    options.surface.controller_mode_remedy(default)
+                )
+            } else {
+                "A mununu limitation; nothing is wrong with the model.".to_owned()
+            };
+            Some(SynthesisNote {
+                kind: NOTE_CONTROLLER_NOT_CHECKED.to_owned(),
+                level: SCOPE_CAVEAT.to_owned(),
+                summary: format!(
+                    "the controller of mode `{}` was not checked against the objective",
+                    mode.name()
+                ),
+                detail: format!(
+                    "The controller was not checked against the objective in closed loop: \
+                     {why}. The realizability answer does not depend on the check. {remedy}"
+                ),
+            })
+        }
+    };
+    if let Some(note) = note {
+        diagnostics.messages.push(note.detail.clone());
+        diagnostics.notes.push(note);
+    }
+    diagnostics.controller_mode = Some(mode.name());
+    diagnostics.controller_check = Some(check);
+}
+
+/// mununu#1433 — the modes tried, in this order, when no mode is named and the controller of
+/// the mode chosen by the objective fails the closed-loop check. `signature-memory` selects
+/// as `functional` does and `parity-game` is not checked, so neither is a candidate.
+const DEFAULT_FALLBACKS: [ControllerMode; 4] = [
+    ControllerMode::Functional,
+    ControllerMode::ProductGame,
+    ControllerMode::Permissive,
+    ControllerMode::Projection,
+];
+
+/// mununu#1433 — with no mode named, every candidate mode built a controller that fails the
+/// check: the note of the first one says so, in place of a remedy that does not exist.
+fn no_mode_enforces(
+    diagnostics: &mut ControllerDiagnostics,
+    first: ControllerMode,
+    tried: &[&str],
+) {
+    let modes = tried
+        .iter()
+        .map(|mode| format!("`{mode}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let detail = format!(
+        "The objective is reported realizable, but no mode builds a controller that enforces \
+         it: each of {modes} leaves a run that violates the objective (checked on each \
+         controller in closed loop, the objective read over every run it leaves). The \
+         controller returned is the one of mode `{}`. A mununu limitation: either the mode \
+         that would enforce this objective is missing, or the formula, which is evaluated \
+         state by state, accepts a plant on which no single controller wins; synthesis does \
+         not tell the two apart, and no option of this request changes it.",
+        first.name()
+    );
+    for note in &mut diagnostics.notes {
+        if note.kind != NOTE_CONTROLLER_DOES_NOT_ENFORCE {
+            continue;
+        }
+        for message in &mut diagnostics.messages {
+            if *message == note.detail {
+                message.clone_from(&detail);
+            }
+        }
+        note.summary = "no mode builds a controller that enforces the objective".to_owned();
+        note.detail.clone_from(&detail);
+    }
+}
+
+/// The modes whose controller the closed-loop check reads, as a message lists them.
+const CHECKED_MODES: &str =
+    "`projection`, `functional`, `permissive`, `signature-memory` and `product-game`";
+
 /// mununu#1412 — records that the synthesis ran under the opt-in reading, and which steps of
 /// the formula it does not change (they keep the default reading; silence would be a defect).
 fn note_may_disable_all(diagnostics: &mut ControllerDiagnostics, formula: &Formula) {
@@ -2547,13 +2900,19 @@ fn report_disabled_controllable_moves(
     }
 }
 
+/// A controller and, per controller state, the plant state it stands on.
+type ControllerWithOrigin = (
+    Clts<DefaultStateIdx, DefaultLabelIdx>,
+    Vec<StateId<DefaultStateIdx>>,
+);
+
 fn build_product_game_controller(
     clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
     visited: &BitVec<usize, Lsb0>,
     wm: &crate::mu_calculus::WitnessMap,
     formula: &Formula,
     nesting: &[(crate::mu_calculus::FormulaVarId, bool)],
-) -> Result<Clts<DefaultStateIdx, DefaultLabelIdx>, ContextError> {
+) -> Result<ControllerWithOrigin, ContextError> {
     let obligations = formula.mu_obligations();
     let n_obligs = obligations.len().max(1);
 
@@ -2606,8 +2965,13 @@ fn build_product_game_controller(
     // For each product state, emit transitions according to the strategy
     for ((original, oblig_idx), mapped) in &mapping {
         let source_oblig_rank = rank_for_oblig(original.index(), *oblig_idx);
-        // Advance memory if the current obligation is already satisfied at the source
-        let next_oblig = if source_oblig_rank == 0 {
+        // Advance memory if the current obligation is already satisfied at the source: the
+        // state entered the obligation's fixpoint in its first iteration, which is rank 1
+        // (iterations count from 1). mununu#1433: the test was `== 0`, which no state meets, so
+        // the memory never advanced and the controller served its first obligation only.
+        // SOUNDNESS: pinned by the row "two recurrences" of
+        // `x1433_every_mode_enforces_the_objective_or_says_it_does_not` (`tests/ctxdsl`).
+        let next_oblig = if source_oblig_rank <= 1 {
             (oblig_idx + 1) % n_obligs
         } else {
             *oblig_idx
@@ -2656,7 +3020,15 @@ fn build_product_game_controller(
 
     // mununu#1353 — the plant's alphabet with its classes (see `synthesise_controller_with_options`).
     builder.declare_alphabet_of(clts);
-    builder.build().map_err(ContextError::Controller)
+    let controller = builder.build().map_err(ContextError::Controller)?;
+    // mununu#1433 — the plant state each product state stands on, for the closed-loop check.
+    let mut origin = vec![None; controller.state_count()];
+    for ((plant_state, _), mapped) in &mapping {
+        if let Some(slot) = origin.get_mut(mapped.index()) {
+            *slot = Some(*plant_state);
+        }
+    }
+    Ok((controller, origin.into_iter().flatten().collect()))
 }
 
 /// Build a parity-game controller for `ControllerMode::ParityGame`.
@@ -2956,7 +3328,7 @@ context two {{
                     &f.formula,
                     &env,
                     ControllerSynthesisOptions {
-                        mode,
+                        mode: Some(mode),
                         minimize: round % 2 == 1,
                         ..Default::default()
                     },
@@ -3010,7 +3382,7 @@ context two {{
             &f.formula,
             &env,
             ControllerSynthesisOptions {
-                mode: ControllerMode::ParityGame,
+                mode: Some(ControllerMode::ParityGame),
                 ..Default::default()
             },
         )?;
@@ -3555,6 +3927,9 @@ context paths {{
             may_disable_all: false,
             all_controllable_disabled: Vec::new(),
             closed_loop_deadlocks: Vec::new(),
+            controller_mode: None,
+            controller_check: None,
+            notes: Vec::new(),
         };
 
         let json = diagnostics.to_json_string_pretty()?;

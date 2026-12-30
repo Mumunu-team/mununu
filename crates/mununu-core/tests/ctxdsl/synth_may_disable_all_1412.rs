@@ -215,7 +215,7 @@ fn synth(
         rf.objective_for_synthesis(),
         &env,
         ControllerSynthesisOptions {
-            mode,
+            mode: Some(mode),
             may_disable_all,
             ..Default::default()
         },

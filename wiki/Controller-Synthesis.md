@@ -292,9 +292,9 @@ This encoding doubles the state space (2^(N+1) vs 2^N) but produces semantically
 
 ### Strategy vs Projection
 
-Current controllers are **projections** of the winning region — they retain all transitions between winning states. For safety properties, this IS a valid strategy (any move within the region preserves the invariant). For liveness/GR(1), the controller may include transitions that don't guarantee progress.
+For a safety objective the default controller is the **projection** of the winning region — it retains all transitions between winning states, which is a valid strategy there (any move within the region preserves the invariant). For an objective with a least fixpoint (reachability, liveness, GR(1)) the projection may include transitions that never make progress, so the default is a strategy instead (mununu#1433), and every controller is checked against its objective: see [Controller Modes](Controller-Modes.md).
 
-Use `--extract-strategy` to produce a **positional strategy** that keeps only ONE controllable transition per state:
+`--controller-mode functional` (or the legacy `--extract-strategy`) asks by name for the **positional strategy** that keeps only ONE controllable transition per state:
 
 ```bash
 mununu context synth example.ctxdsl --formula F --automaton A --extract-strategy

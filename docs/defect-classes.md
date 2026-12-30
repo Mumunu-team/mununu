@@ -856,6 +856,63 @@ The seams and controls, same file unless said:
 - `x1427_an_unrealizable_answer_names_the_opt_in_of_its_own_surface`;
 - `x1427_the_synth_route_reports_not_decided` (`api/handlers.rs`) and `x1427_context_synth_reports_not_decided_and_names_its_own_flag` (`mununu-cli/tests/cli_session.rs`) — one model through the readers.
 
+### `controller-does-not-enforce`
+
+**What varies:** the objective's shape × the controller mode × whether the controller may disable every controllable move (`may_disable_all`). Synthesis decides realizability once, on the plant; the mode then decides which moves of the winning region the controller keeps ([`synthesise_controller_with_options`](../crates/mununu-core/src/context/mod.rs)). The default mode, `projection`, keeps every move between winning states. That enforces an objective with no least fixpoint and does not enforce one with a least fixpoint: on the automaton of mununu#1433, `ltl G (Work -> F Idle)` was reported realizable and the controller returned kept `Work -> Stuck`, from which `Idle` is never reached. **The rule** (the maintainer's ruling on mununu#1433): for an objective with a least fixpoint, the default controller mode is one that enforces the objective; `projection` stays available by name. The default is chosen in one place from the objective ([`ControllerMode::default_for`](../crates/mununu-core/src/context/mod.rs)): `projection` with no least fixpoint, `functional` with one, `product-game` with more (`functional` under `may_disable_all`, which `product-game` refuses there); when the controller of that mode fails the check, the other checked modes are tried and the first controller that passes is returned. Every controller, in every mode, is checked against its objective after it is built ([`Context::check_closed_loop`](../crates/mununu-core/src/context/enforcement.rs)): the objective with each controllable box read as the plain box is model-checked on the controller. A controller that fails is still returned, with the typed note `controller-does-not-enforce` (level `soundness-caveat`) that names the mode and how to ask for the default on the surface that ran; a controller the check does not read gets `controller-not-checked`.
+
+Measured by composing each controller with its plant and model-checking the objective over every path of the composition (`E` enforces, `V` violates and the note says so, `R` the mode refuses the request, `U` unrealizable); first without, then with `may_disable_all`:
+
+| objective shape | default | `projection` | `functional` | `permissive` | `signature-memory` | `product-game` |
+|---|---|---|---|---|---|---|
+| propositional; `ltl G b`, `b W c`, `b R c`; `nu` by hand | E / E | E / E | E / E | E / E | E / E | E / E |
+| `ltl G b` where every controllable move is bad | U / E | U / E | U / E | U / E | U / E | U / E |
+| `ltl X b` (a first step outside any fixpoint) | E / E (`projection` fails, `functional` is returned) | V / V | E / E | V / V | E / E | E / E |
+| `ltl F b`, `b U c`, `X F b`, `a \|\| F b`; `mu` by hand; `nu && mu` by hand | E / E | V / V | E / E | E / E | E / E | E / R |
+| `ltl G F b`, `ltl G (a -> F b)` | E / E | V / V | E / E | E / E | E / E | E / R |
+| `ltl G F b` where every controllable move is bad | U / E | U / E | U / E | U / E | U / E | U / R |
+| `ltl G F b` on a plant where some goal states lose | E / E | V / V | E / E | E / E | E / E | E / R |
+| `ltl G (a -> F b)` on the same plant | E / E | V / V | E / E | V / V | E / E | E / R |
+| GR(1) nest by hand (`nu mu nu`) | E / E | V / V | E / E | V / V | E / E | E / R |
+| two recurrences by hand (`nu Y. (mu X1 … && mu X2 …)`) | E / **V** | V / V | V / V | V / V | V / V | E / R |
+| two reachabilities by hand (`mu … && mu …`) | **V / V** | V / V | V / V | V / V | V / V | V / R |
+| the response fixpoint with a bare goal (mununu#1427's `Trap`) | **V / V** | V / V | V / V | V / V | V / V | V / R |
+
+`parity-game`: its controller is a graph of game positions, which neither the composition nor the check reads; every realizable cell carries `controller-not-checked`, and it refuses `may_disable_all`. `gr1` does not pass through this code (it reads the structured specification).
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| no mode named, an objective with one least fixpoint | `functional`; enforces in every measured cell. Before: `projection`, which violated in every one | mununu#1433 |
+| no mode named, two or more least fixpoints, default reading of the box | `product-game`; enforces two recurrences. Its counter never advanced (it compared a rank that starts at 1 with 0), so before it too looped on one goal; fixed here | mununu#1433 |
+| no mode named, no least fixpoint | `projection`, as before; enforces | as before |
+| `projection` (or any mode) by name whose controller violates | returned as before, with the typed note naming the mode, the default mode and the flag or request option that asks for it. Before: no word, or for depth ≥ 2 a "Trust level: LOW" line on the CLI only that named `product-game` whether or not it would help | mununu#1433 |
+| a `controller` declaration | always the default for its objective (it has no mode clause); its graph and exports follow | mununu#1433 |
+| `functional` / `signature-memory` / `permissive` on a recurrence where some goal states lose | followed the ranks of the FIRST solve of the inner least fixpoint, in which the losing goals still count; looped between two states that are never a goal. The ranks are now those of the last solve (`IterationRanks::begin_solve`). `permissive` still keeps rank-tied moves and can violate (reported) | mununu#1433 |
+| no mode named, the mode chosen by the objective fails the check | the modes `functional`, `product-game`, `permissive`, `projection` are tried in that order and the first controller that passes is returned, with a message naming the mode. Measured on `ltl X b`: `projection` (no least fixpoint) fails, `functional` passes. A named mode is never replaced | mununu#1433 |
+| **open:** no mode named, two or more least fixpoints under `may_disable_all` | every candidate fails; the first is returned with the note "no mode builds a controller that enforces the objective … a mununu limitation". `product-game` has no idle step | — |
+| **open:** a hand-written conjunction of reachabilities; the response fixpoint with a bare goal | no controller exists; `realizable` is the per-state reading of the formula. Reported by the note in every mode, and with no mode named by "no mode builds a controller that enforces the objective". The `ltl` forms of these are either not read (`F a && F b`, not decided) or written so the problem does not arise (response) | — |
+| `parity-game` | not checked, and says so | mununu#1433 |
+| the check itself cannot read the objective (a controllable diamond, a negated controllable box, an environment step; under `may_disable_all` a box with state guards) | `controller-not-checked` with the reason | mununu#1433 |
+
+**Readers of the default mode**, from the uses of `ControllerSynthesisOptions::mode` and of the two name resolvers:
+
+- `context synth` (CLI): `--controller-mode` left out is `None`; the help says how the default is chosen; the run prints the mode and the check;
+- `POST /api/v1/context/synth`: `options.controller_mode` absent is `None`; `diagnostics.controller_mode`, `diagnostics.controller_check`, `notes`;
+- the controller graphs of a `controllers { }` block (`POST /api/v1/context/graphs` with `include_controllers`): `None`;
+- a `controller` declaration ([`as_synthesis_options`](../crates/mununu-core/src/context_dsl/runtime.rs)): `None`;
+- `--extract-strategy` / `options.extract_strategy`: `functional`, as before;
+- the CLI and the API parsed a mode name in two functions with two default arms; both now call [`ControllerMode::requested`](../crates/mununu-core/src/context/mod.rs);
+- MCP: no synthesis tool;
+- mununu-ui: sends `controller_mode: "projection"` by name on every request and labels it the default. Not changed here; filed as mununu-ui#97.
+
+**Enumerating test:** `x1433_every_mode_enforces_the_objective_or_says_it_does_not` (`tests/ctxdsl/synth_controller_enforces_1433.rs`) runs the table above: 22 shapes on six plants × the default and six modes × both readings; every cell is composed and model-checked, held to agree with the check synthesis ran, and held to carry the note exactly when it violates. The cells in which the default violates are a named list in the test.
+
+The seams and controls:
+
+- `x1433_context_synth_default_controller_enforces_the_response_of_the_issue` (`mununu-cli/tests/cli_session.rs`) — the reproducer, on the built binary;
+- `x1433_the_synth_route_defaults_to_a_controller_that_enforces` (`api/handlers.rs`) — the route, the remedy in the request's words, the graph of a declared controller;
+- `x1433_the_rank_a_strategy_follows_is_the_rank_in_the_winning_region` (same file as the enumeration) — the stale ranks;
+- `x1433_the_every_run_reading_*` (`context/enforcement.rs`) — the rewriting the check evaluates, and what it refuses to read.
+
 ### `shipped-example-unloaded`
 
 **What varies:** the model files the repository ships under `examples/` (`.ctxdsl`, `.xstate.json`), and for a model translated from another format, what the adapter makes of the names and the targets its author wrote. A shipped example is a claim that the command beside it in a README works. Until mununu#1307 no test loaded any of them.

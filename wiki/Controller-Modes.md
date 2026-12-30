@@ -6,22 +6,36 @@ Pick a mode based on what you want from the controller: a maximally permissive s
 
 | Mode | Default | Determinism | Memory | Best for |
 |---|---|---|---|---|
-| `projection` | ✅ default | non-deterministic (keeps all winning transitions) | none | Inspecting the winning region |
-| `functional` | | deterministic (one per state) | none | Standard Mealy controller for safety / single-mu reachability |
+| `projection` | for an objective with no least fixpoint (safety) | non-deterministic (keeps all winning transitions) | none | Inspecting the winning region |
+| `functional` | for an objective with a least fixpoint | deterministic (one per state) | none | Standard Mealy controller for safety / single-mu reachability |
 | `permissive` | | non-deterministic | none | Composable Ramadge-Wonham supervisor |
 | `signature-memory` | | deterministic | none (annotation only) | Like `functional` but state names expose obligation rank |
-| `product-game` | | deterministic | mu-obligation index | GR(1) / Buchi (alternation 2) — fair across multiple mu-obligations |
+| `product-game` | for two or more least fixpoints | deterministic | mu-obligation index | GR(1) / Buchi (alternation 2) — fair across multiple mu-obligations |
 | `parity-game` | | deterministic | full formula sub-node | Arbitrary alternation depth (parity properties) |
+
+## The default follows the objective, and the controller is checked
+
+> Source of truth: [`ControllerMode::default_for`](../crates/mununu-core/src/context/mod.rs), [`Context::check_closed_loop`](../crates/mununu-core/src/context/enforcement.rs) — surface: CLI+API
+
+With no `--controller-mode`, the mode is chosen from the objective (mununu#1433): `projection` when it has no least fixpoint, `functional` when it has one, `product-game` when it has more (`functional` under `--may-disable-all`). If that mode's controller fails the check below, the other modes are tried and the first controller that passes is returned. The run prints the mode it used.
+
+Whatever the mode, the controller is then model-checked against the objective, over every run it leaves, and the run prints the result:
+
+```
+  Controller mode: functional
+  Controller against the objective: enforces it (checked)
+```
+
+A controller that fails the check is still written out, with a note that names the mode and the flag that asks for the default (`notes` in `--dump-json` and in the API response, kind `controller-does-not-enforce`). Asking for `projection` by name on a liveness objective is the usual way to see it: the winning region contains the moves that stay in it for ever without making progress. The table of what was measured, shape by mode, is in [`docs/synthesis.md`](../docs/synthesis.md).
 
 ## Mode reference
 
-### Projection (default)
+### Projection (`--controller-mode projection`)
 
-Keeps every transition between winning states. The controller is **not a strategy** — it's the winning region as a sub-CLTS. Useful for inspection but not deployable as a deterministic Mealy machine.
+Keeps every transition between winning states. The controller is **not a strategy** — it's the winning region as a sub-CLTS. It enforces a safety objective; for an objective with a least fixpoint it is a way to inspect the winning region, and the run says it does not enforce the objective.
 
 ```bash
-mununu context synth model.ctxdsl --formula safety --automaton M
-# (no flag, or --controller-mode projection)
+mununu context synth model.ctxdsl --formula safety --automaton M --controller-mode projection
 ```
 
 ### Functional (`--controller-mode functional`)
@@ -70,7 +84,7 @@ If you don't know the alternation depth, `parity-game` always works but produces
 ## CLI usage
 
 ```bash
-# Default (projection)
+# Default: the mode follows the objective
 mununu context synth elevator.ctxdsl --formula door_always_closes --automaton Elevator
 
 # Memory-aware Mealy
@@ -100,7 +114,7 @@ The legacy `--extract-strategy` flag still works (equivalent to `--controller-mo
 }
 ```
 
-`controller_mode` accepts the same names as the CLI, case-insensitive (dashes/underscores interchangeable). When omitted and `extract_strategy=true`, falls back to `functional`. Otherwise defaults to `projection`. Unknown values return `400 Bad Request` with a list of valid names.
+`controller_mode` accepts the same names as the CLI, case-insensitive (dashes/underscores interchangeable). When omitted and `extract_strategy=true`, it is `functional`. Otherwise the mode follows the objective (see above); the response names it in `diagnostics.controller_mode`, gives the check in `diagnostics.controller_check`, and carries the typed notes in `notes`. Unknown values return `400 Bad Request` with a list of valid names.
 
 ## UI usage
 
@@ -136,7 +150,7 @@ State counts across the modes (representative output):
 | product-game | 8 (= plant × 2 mu-obligations) |
 | parity-game | 78 (= plant × formula sub-nodes in winning region) |
 
-All modes happen to agree on realizability for this small system because it admits a positional strategy. Parity-game's larger state space reflects the explicit product game over `(plant_state, formula_subnode)` pairs — the canonical encoding for arbitrary alternation. Lower modes emit a `[SOUNDNESS WARNING] Trust level: LOW` for alt ≥ 2 formulas, signaling that their strategy isn't proven correct in general at that depth.
+All modes happen to agree on realizability for this small system because it admits a positional strategy. Parity-game's larger state space reflects the explicit product game over `(plant_state, formula_subnode)` pairs — the canonical encoding for arbitrary alternation. Each controller but `parity-game`'s is checked against the objective after it is built, and on this model each passes (`Controller against the objective: enforces it (checked)`); with no mode named the run uses `product-game`, the mode for an objective with two least fixpoints.
 
 ## Example: dual-channel arbiter — memory + strategy selection
 
@@ -151,7 +165,7 @@ Mode-by-mode results on the 16-state composed system:
 |---|---|---|---|
 | `projection` | 16 | 48 | Keeps every winning controllable — not a strategy |
 | `functional` | 16 | **31** | Picks one controllable per state — disables 17 transitions |
-| `product-game` | 64 | 128 | Plant × 4 mu-obligations (YA, WA, YB, WB) |
+| `product-game` | 64 | 124 | Plant × 4 mu-obligations (YA, WA, YB, WB); the mode used when none is named |
 | `parity-game` | 585 | 729 | Full game graph, parity-correct strategy |
 
 Run it:

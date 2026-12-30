@@ -6,12 +6,46 @@
 
 Several modes control how synthesis extracts a strategy from the winning region:
 
-- **Projection** (default). Keeps **all** transitions between winning states. Not a strategy — just the winning region as a sub-CLTS.
-- **Functional** (`--extract-strategy`). Picks **one** controllable transition per state — the one whose target has the lexicographically smallest signature (best mu-progress). Deterministic. **Sound for a single objective, but UNSOUND for conjunctive safety+liveness (GR(1)) objectives**: it can pick different controllable moves for different obligations at the same plant state, and the underlying model-checking evaluation over-approximates the winning region (conjuncts are intersected pointwise — "can force each" ≠ "can force both"). For reactive assume/guarantee specs, use **Gr1**. (Oracle-confirmed on `examples/tlsf/request_grant.tlsf`: the Functional/ProductGame controller violates `G(grant → X !grant)`.)
+- **Projection** (`--controller-mode projection`; the default for an objective with no least fixpoint). Keeps **all** transitions between winning states. Not a strategy — just the winning region as a sub-CLTS. It enforces a safety objective (any move inside the region keeps the invariant) and in general does not enforce an objective with a least fixpoint: staying in the region is not the same as making progress (mununu#1433).
+- **Functional** (`--controller-mode functional`, legacy `--extract-strategy`; the default for an objective with a least fixpoint). Picks **one** controllable transition per state — the one whose target has the lexicographically smallest signature (best mu-progress). Deterministic. **Sound for a single objective, but UNSOUND for conjunctive safety+liveness (GR(1)) objectives**: it can pick different controllable moves for different obligations at the same plant state, and the underlying model-checking evaluation over-approximates the winning region (conjuncts are intersected pointwise — "can force each" ≠ "can force both"). For reactive assume/guarantee specs, use **Gr1**. (Oracle-confirmed on `examples/tlsf/request_grant.tlsf`: the Functional/ProductGame controller violates `G(grant → X !grant)`.)
 - **Permissive**. Keeps **all** controllable transitions whose target signature is ≤ the source's. Maximally permissive supervisor (Ramadge-Wonham canonical). Nondeterministic, composable with other supervisors.
 - **Gr1** (`--controller-mode gr1`). **Sound** reactive controller synthesis from an LTL assume/guarantee spec, via the direct GR(1) fixpoint (Piterman–Pnueli–Sá'ar) over a monitor-augmented game where the safety guarantees **constrain the game arena** rather than being intersected as denotational conjuncts. So both the realizability verdict and the extracted strategy are sound for conjunctive safety+liveness. Needs the **structured** LTL spec (assumptions + guarantees + input/output signals), so it is driven from the adapter IR rather than the combined μ-calculus formula: CLI `context synth --controller-mode gr1 [--emit-sv FILE]`, API `POST /api/v1/context/synth` with `options.controller_mode: "gr1"` (the controller SV in `controller_native`; 0.5 folded `/synth/gr1` here), UI `synthesizeGr1`. Currently supports TLSF sources and the fragment {invariant safety, transition safety `G(pre → X post)`, input fairness `GF p`, response `G(trig → F resp)`}; ≥2 system guarantees give a sound verdict but no emitted controller yet (multi-guarantee strategy memory is future work).
 
 > Source of truth: [`ControllerMode`](../crates/mununu-core/src/context/mod.rs) · GR(1): [`synthesise_gr1`](../crates/mununu-core/src/mu_calculus/gr1_build.rs), [`gr1_win`](../crates/mununu-core/src/mu_calculus/gr1.rs), [`synthesise_gr1_from_ir`](../crates/mununu-core/src/adapter/gr1_synth.rs), [`gr1_synthesize_handler`](../crates/mununu-core/src/api/handlers.rs) — surface: CLI+API+UI
+
+### The default mode follows the objective, and every controller is checked against it
+
+> Source of truth: [`ControllerMode::default_for`](../crates/mununu-core/src/context/mod.rs), [`Context::check_closed_loop`](../crates/mununu-core/src/context/enforcement.rs), [`SynthesisNote`](../crates/mununu-core/src/context/mod.rs), test [`x1433_every_mode_enforces_the_objective_or_says_it_does_not`](../crates/mununu-core/tests/ctxdsl/synth_controller_enforces_1433.rs) — surface: CLI+API
+
+**The rule** (mununu#1433): for an objective with a least fixpoint, the default controller mode is one that enforces the objective. `projection` stays available by name.
+
+With no mode named (`--controller-mode` left out, `options.controller_mode` absent, and always for a `controller` declaration), the mode is chosen from the objective:
+
+| the objective, as synthesis reads it | default mode | default mode under `may_disable_all` |
+|---|---|---|
+| no least fixpoint (propositional, `G b`, `b W c`, `b R c`, a hand-written `nu`) | `projection` | `projection` |
+| one least fixpoint (`F b`, `b U c`, `G F b`, `G (a -> F b)`, a hand-written reachability, Büchi or GR(1) nest) | `functional` | `functional` |
+| two or more least fixpoints | `product-game` | `functional` (`product-game` has no idle step) |
+
+**When the controller of that mode fails the check below, the others are tried.** With no mode named, the modes `functional`, `product-game`, `permissive`, `projection` are built in that order (a mode that refuses the request is skipped) and the first controller that passes the check is returned; a message says which mode built it. `ltl X b` is the measured case: `projection` is chosen first, fails, and `functional` passes. The extra builds happen only after a failed check. When none passes, the controller of the first mode is returned with the note of the next paragraph, which then says that no mode builds a controller that enforces the objective.
+
+`parity-game` is not a default: it can disagree with the other modes on a plant that mixes controllable and uncontrollable moves (mununu#1420), and it has no idle step.
+
+**The check.** After a controller is built, in any mode, synthesis model-checks the objective on that controller over every run it leaves: each controllable box of the objective is read as the plain box, and the atoms keep the values they have on the plant. The result is in `diagnostics.controller_check` (`enforces`, `violates`, `not-checked`), next to `diagnostics.controller_mode` (the mode that ran); the CLI prints both. The cost is one more fixpoint evaluation, on the controller, which is no larger than the plant in every mode but `product-game` (plant × least fixpoints).
+
+When the check fails the controller is still returned, and the report carries a typed note in `notes` — on the API response and in `--dump-json`, with the same fields as the notes of the run verdict (`kind`, `level`, `summary`, `detail`):
+
+| `kind` | `level` | when |
+|---|---|---|
+| `controller-does-not-enforce` | `soundness-caveat` | the controller leaves a run that violates the objective. The text names the mode, the default mode for the objective and how to ask for it on the surface that ran |
+| `controller-not-checked` | `scope-caveat` | the check does not read this controller (`parity-game`: its states are game positions) or this objective (a controllable diamond, a negated controllable box) |
+
+The answer `realizable` is not changed by the check: it says a controller exists; the note says the one returned is not it.
+
+**Where no mode named still returns a controller that does not enforce** (measured; each is reported by the note, none is silent):
+
+- two or more least fixpoints under `may_disable_all` (`product-game`, the mode with one counter per goal, has no idle step).
+- a hand-written conjunction of two reachabilities, and the response fixpoint with a bare goal (see the next section): the formula is evaluated per state, so it can accept a plant on which no single controller wins. There `realizable` is the branching-time reading of the formula, and no mode enforces it.
 
 ## What a formula means under synthesis
 
