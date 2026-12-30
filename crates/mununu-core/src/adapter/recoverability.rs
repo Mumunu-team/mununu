@@ -1555,6 +1555,19 @@ pub fn request_notes(
             &held,
         ));
     }
+    // mununu#1431 — a pin that keeps the run out of a reset the design has, with a register
+    // the target reads left at a start value that reset would replace: the strict reading of
+    // a HOLDS is `unknown` (`run_verdict::strict_reading`), and this note is its reason.
+    if let Ok(reach) = mu_parser::parse(&format!("mu X. (({target}) || <> X)")) {
+        let declared: Vec<String> = resets.iter().map(|(name, _)| name.clone()).collect();
+        if let Some(tied) = crate::adapter::btor2::held_in_reset::tied_not_declared(
+            model,
+            &crate::adapter::btor2::symbolic_bitblast::formula_seed_atoms(&reach),
+            &declared,
+        ) {
+            notes.push(crate::adapter::btor2::held_in_reset::tied_not_declared_note(&tied));
+        }
+    }
     // A model or a target that does not parse is the verb's error, said by the verb.
     let Ok(file) = crate::adapter::btor2::parser::parse(model) else {
         return notes;

@@ -6852,6 +6852,93 @@ members = ["x"]
         assert!(held.realizable, "declared, it is the posture's");
     }
 
+    /// mununu#1431 — what the start state of a run under a declared reset means changed for a
+    /// register with a declaration initializer: it starts at the value the reset gives it. One
+    /// fixture through the place every reader holds a declared reset at
+    /// (`hold_declared_resets`: `check-fsm`, the CDC lint and the routes below call it) and
+    /// through the two `btor2` verdict routes that take a declaration; the `sv` routes read
+    /// the same model after the lift, in the image.
+    ///
+    /// `q` has the initializer 0; the reset loads 3; out of reset it counts up to 2 and stops,
+    /// and it never leaves 3. From the initializer `q` is never 3; from the reset it is always 3.
+    #[tokio::test]
+    async fn x1431_every_reader_of_the_start_state_starts_the_register_at_its_reset_value() {
+        const U1: &str = "1 sort bitvec 1\n2 input 1 clk\n3 input 1 rst_n\n4 input 1 step\n\
+5 sort bitvec 2\n6 const 5 00\n7 state 5 q\n8 init 5 7 6\n10 const 5 11\n11 const 5 01\n\
+12 add 5 7 11\n13 const 5 10\n14 ult 1 7 13\n15 and 1 4 14\n16 ite 5 15 12 7\n\
+17 ite 5 3 16 10\n18 next 5 7 17\n";
+
+        // The one place every reader holds a declared reset.
+        let held =
+            crate::adapter::btor2::reset_init::hold_declared_resets(U1, &[("rst_n".into(), 1)])
+                .expect("the declaration names an input");
+        let file = crate::adapter::btor2::parser::parse(&held).expect("parses");
+        let starts = crate::adapter::btor2::bit_blast::start_constants(&file);
+        assert_eq!(
+            starts
+                .get(&7)
+                .map(|v| v.to_biguint().to_string())
+                .as_deref(),
+            Some("3"),
+            "`q` starts at its reset value:\n{held}"
+        );
+
+        // `verify-recoverability`: `AG EF (q == 3)`. Declared, the run starts at 3 and stays
+        // (it was `violated`: from the initializer 0, `q` never reaches 3). Pinned, the run
+        // starts at the initializer: `violated`, and the note names the pin.
+        let rec = |pins: &[&str], resets: &[&str]| {
+            serde_json::from_value::<Btor2VerifyRecoverabilityRequest>(serde_json::json!({
+                "content": U1, "target": "q == 3", "pins": pins, "resets": resets,
+            }))
+            .expect("a recoverability request")
+        };
+        let Json(declared) = btor2_verify_recoverability_handler(Json(rec(&[], &["rst_n=low"])))
+            .await
+            .expect("runs");
+        assert_eq!(declared.outcome, "holds", "{declared:?}");
+        let Json(pinned) = btor2_verify_recoverability_handler(Json(rec(&["rst_n=1"], &[])))
+            .await
+            .expect("runs");
+        assert_eq!(
+            pinned.outcome, "violated",
+            "a pin writes no start: {pinned:?}"
+        );
+        // The same with the target the initializer satisfies for ever: a HOLDS that is not a
+        // result about the design after reset, said in a note the strict reading takes.
+        let below = serde_json::from_value::<Btor2VerifyRecoverabilityRequest>(serde_json::json!({
+            "content": U1, "target": "q != 3", "pins": ["rst_n=1"],
+        }))
+        .expect("a recoverability request");
+        let Json(pinned) = btor2_verify_recoverability_handler(Json(below))
+            .await
+            .expect("runs");
+        assert_eq!(pinned.outcome, "holds", "{pinned:?}");
+        let body = serde_json::to_value(&pinned).expect("serialises");
+        assert!(
+            body["lift_notes"]
+                .as_array()
+                .is_some_and(|notes| notes
+                    .iter()
+                    .any(|n| n["kind"]
+                        == crate::adapter::btor2::held_in_reset::RESET_TIED_NOT_DECLARED)),
+            "{body}"
+        );
+
+        // `game`: `good` is `q == 3`. From the reset the design is there and stays; from the
+        // initializer it never is, whatever `step` does.
+        let game = |resets: &[&str]| {
+            serde_json::from_value::<Btor2GameRequest>(serde_json::json!({
+                "content": U1, "good": "q == 3", "controllable": ["step"],
+                "assume_clock_reset": true, "resets": resets,
+            }))
+            .expect("a game request")
+        };
+        let Json(declared) = btor2_game_handler(Json(game(&["rst_n=low"])))
+            .await
+            .expect("runs");
+        assert!(declared.realizable, "from the reset `q` is 3 and stays");
+    }
+
     /// A trap only the reset clears: with `rst_n` free every state recovers by pulsing it, so
     /// `AG EF (trapped == 0)` holds; pinned inactive (`pins: ["rst_n=1"]`), one `go` traps the
     /// design for good. The pin reaches the canonical verdict, not only a partition cell, and is

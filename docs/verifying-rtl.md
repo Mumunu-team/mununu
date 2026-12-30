@@ -2073,7 +2073,48 @@ The success documents are schema-pinned and drift-tested like `sv verify-auto`'s
 A register starts at a value only when the design text gives it one: a declaration initializer
 (`logic q = 1'b0;`, an `initial` block), or the value the reset leaves in it. mununu does not make
 one up. Every other register is **free at cycle 0**: each of its values is a start state of the
-model. That covers a register no reset reaches (`always_ff @(posedge clk) if (en) q <= d;`), one
+model.
+
+**Under a declared reset the reset wins** (mununu#1431, the maintainer's ruling of 2026-12-30).
+`--reset SIGNAL=low|high` (API `resets`) is applied before the run starts, as the established
+formal tools do it (below), so a register the reset assigns starts at its reset value, and a
+declaration initializer does not override it. A register the declared reset does not assign
+keeps the start value it has. One reset cycle is read, with every other input and every
+power-up value unknown:
+
+| the register | starts at |
+|---|---|
+| the reset loads a constant (`if (!rst_n) q <= 3;`), with or without an initializer, synchronous or asynchronous, active low or high | the reset value |
+| an initializer, and no reset reaches the register, or it holds or counts from its own value through reset | the initializer |
+| an initializer, and in reset the register loads something that is not a constant and not its own value (`if (!rst_n) q <= d_i;`) | any value: the initializer does not survive the reset |
+| no initializer and no constant reset value | any value |
+| an initializer, behind a register that carries the reset (the second stage of a reset synchroniser, and what it resets) | the initializer: the one reset cycle does not reach it. The first stage starts at the asserted value, so the reset arrives during the run |
+
+Until this change a register with an initializer kept it under a declared reset, with the reset
+held inactive from the first cycle: `logic [1:0] q = 0;` beside `if (!rst_n) q <= 3;` started at
+0, and an assertion false in the first cycle after reset (`q != 3`) was `holds` while the report
+said `start_condition: "post-reset-of-declared-resets"`. With no reset declared nothing
+changes: the run starts from the design's own initial values and the reset is a free input.
+
+What was consulted for the rule. YosysHQ AppNote 011 ("Design initialisation"): "SBY does not
+consider reset signals special", and the proof is started from reset by an assumption that
+enforces the reset sequence, `initial assume(reset);`. The OpenTitan VC Formal script:
+`create_reset rst_ni -sense low`, then `sim_run -stable` and `sim_save_reset` under "Run design
+initialization". The OpenTitan JasperGold script: `reset -expr {!rst_ni}`. In each the declared
+reset is applied before the proof starts; under it a register with a reset branch has taken
+its reset value when the proof begins, whatever its initial value was. None of these pages
+discusses a register that has both an initial value and a reset branch: the row for it is what
+applying the reset first gives, not a quoted statement. The VC Formal script runs the reset
+until the design is stable; mununu reads one reset cycle, which leaves more registers free (the
+sound side for `holds`).
+
+**A reset tied with `--pin` is not a declaration, and writes no start state.** With
+`--pin rst_n=1` and no `--reset`, a register with an initializer starts at the initializer and
+the reset branch is never taken. The verdict is correct for the design as pinned and is not
+changed; when a register the property reads starts at a value that reset would replace, the
+report carries a `reset-tied-not-declared` note (a scope caveat: the tied signal, the register,
+both values, and `--reset` as the remedy), and `verdict.strict_outcome` of a `holds` is
+`unknown` with the note as `strict_reason`. That covers a register no reset reaches (`always_ff @(posedge clk) if (en) q <= d;`), one
 that holds through reset (`next = ite(rst, d, q)`), one whose reset value is read from a memory
 word, and every register of a design with no reset at all.
 
@@ -2604,20 +2645,31 @@ mununu sv verify-recoverability lnk_ok.sv --target "state == 0" --reset rst_n=hi
 
 **What is shown, and on what.** The fact is decided on the model the verdict is computed on,
 after the declared resets are held and the pins tied. For a tied 1-bit input `r` at value `v`:
-some register's next value reads `r`; with `r = v` the next value of every such register is one
-constant, whatever the state and the other inputs; with `r` at the other level at least one of
-them is not constant; and the property reads one of them.
+some register reads `r`; with `r = v` every such register settles at one constant, whatever the
+start state and the other inputs; with `r` at the other level at least one of them does not;
+and the property reads one of them.
+
+**The tie is followed through the registers that only carry it** (mununu#1432). A register that
+reads the tie and settles at one constant at each level of it, at two different values, is a
+carrier: a stage of a reset synchroniser, an inverted copy, the asynchronous-assert /
+synchronous-deassert shape, a "reset done" flag. What reads a carrier reads the tie. So the
+wrong level on a design whose reset goes through a two-flop synchroniser is `unknown` with
+`held-in-reset`, naming the registers behind it; until this change the only reader of the tie
+was the first stage, constant at both levels, and the run was `holds`, also under `--strict`.
+The right level on the same design is not withheld.
 
 - engine: none. A syntactic constant propagation over the BTOR2 operand DAG of the tied model,
-  run twice per tie that has readers; role: a guard on a `holds`, never a decider. Linear in the
-  model.
+  repeated until no further register settles (at most 16 passes: one per register a constant
+  travels through), at both levels of each tie that has readers; role: a guard on a `holds`,
+  never a decider.
 - **Not withheld, by construction:** a right declaration on a design whose reset writes no
   register (nothing reads the tie); a design whose only reset register is a flag that is constant
   at both levels; a tie that freezes a block the property does not read. These are rows of
   `x1410_held_in_reset_cases`.
 - **Open, reported as before (`holds`):** a register that loads a non-constant value while in
-  reset (`if (!rst_n) q <= d_i;`), so the next value is not a constant; a design held in reset
-  through logic the propagation cannot fold; the wrong level on `sv verify-liveness` and the
+  reset (`if (!rst_n) q <= d_i;`), so the next value is not a constant; a register behind the
+  synchroniser that counts while in reset; a design held in reset through logic the propagation
+  cannot fold; the wrong level on `sv verify-liveness` and the
   `btor2` liveness verbs, which take no reset declaration and no pin; `btor2 game`.
 - **Withheld with no way to keep it:** a deliberate pin of a sub-block's reset at its active
   level, when the property reads a register of that block. There is no flag that keeps the
