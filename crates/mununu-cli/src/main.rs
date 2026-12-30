@@ -10487,7 +10487,7 @@ fn emit_replay_testbenches(
 ) -> Result<std::collections::BTreeMap<String, CliReplayRow>, String> {
     use mununu_core::adapter::verilator::replay::{
         BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench, gtkwave_save,
-        has_path, run_replay,
+        has_path, held_resets, run_replay,
     };
     let mut emitted = std::collections::BTreeMap::new();
     let clock = match &args.tb_clock {
@@ -10504,11 +10504,9 @@ fn emit_replay_testbenches(
             .ok_or("--emit-testbench: no clock port found; name it with --tb-clock")?,
     };
     // `rst_n=1` is the reset pinned INACTIVE: active is the other value.
-    let reset = report.diagnostics.gated_resets.first().and_then(|g| {
-        let (name, inactive) = g.split_once('=')?;
-        let inactive: u64 = inactive.trim().parse().ok()?;
-        Some((name.trim().to_string(), u64::from(inactive == 0)))
-    });
+    // mununu#1341 — every reset the run held, through the one conversion (`rst_n=1` is the
+    // reset pinned INACTIVE: active is the other value).
+    let (resets, unread_resets) = held_resets(&report.diagnostics.gated_resets);
     let file = args
         .lift
         .file
@@ -10527,7 +10525,9 @@ fn emit_replay_testbenches(
     let design = ReplayDesign {
         top: &top,
         clock: &clock,
-        reset: reset.as_ref().map(|(n, a)| (n.as_str(), *a)),
+        resets: &resets,
+        unread_resets: &unread_resets,
+        free_start: &report.diagnostics.free_start_registers,
         sources: &paths,
         both_edges: report.one_step_per_clock_period(),
     };

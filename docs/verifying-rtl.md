@@ -729,13 +729,19 @@ of that second search that PROVES `bad` unreachable is a contradiction, not a no
 
 ### Replaying a counterexample under Verilator: `--emit-testbench` (2026-10-24)
 
-> Source of truth: [`counterexample_testbench`](../crates/mununu-core/src/adapter/verilator/replay.rs#L213) — surface: (CLI+API)
+> Source of truth: [`counterexample_testbench`](../crates/mununu-core/src/adapter/verilator/replay.rs#L253) — surface: (CLI+API)
 
 `--emit-testbench DIR` writes, for every property that carries a counterexample, a Verilator
 testbench under `DIR/<property>/` (`tb.cpp` and a `Makefile`). The testbench is built from the RTL
 sources, not from the lifted netlist, so it is an independent cross-check of the engine's trace in
-the sense of the [claims policy](policies/claims-integrity.md). It holds the reset active for one
-cycle (the reset and its polarity come from `diagnostics.gated_resets`), drives the inputs of every
+the sense of the [claims policy](policies/claims-integrity.md). It holds every reset the run held
+active for one cycle and then releases them all (the resets and their polarities come from
+`diagnostics.gated_resets`; with none declared there is no reset cycle). A register the model
+starts at any value (the `free-start-values` note: the design does not initialise it and no held
+reset gives it a value) has the trace's start value written into it before the first comparison,
+because the simulator would power it up at a value of its own; the bench prints how many it wrote,
+and one it cannot write (wider than 64 bits, a name it cannot spell) is listed as skipped with that
+reason. It then drives the inputs of every
 cycle from the trace, compares every design register the trace names against its value and prints
 `MATCH` or the first `MISMATCH`, then clocks one more cycle so that the bound SVA, compiled with
 `--assert`, fires on the violating state. Internal registers are read through `--public-flat-rw`;

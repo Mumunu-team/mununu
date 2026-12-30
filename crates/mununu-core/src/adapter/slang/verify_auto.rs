@@ -575,6 +575,11 @@ pub struct ModelDiagnostics {
     /// design and nothing from a `disable iff` (mununu#1339), which stays in its
     /// formula. Empty when no reset was declared.
     pub gated_resets: Vec<String>,
+    /// mununu#1347 — every register the model starts at any value, by the name the design
+    /// gives it: the whole list behind the `free-start-values` note (which shows the first
+    /// few). The replay bench writes the trace's start value into each. Empty when the design
+    /// initialises every register, and before the lift.
+    pub free_start_registers: Vec<String>,
     /// Flop-primitive modules that were cut (instantiated with no body) and for
     /// which verify-auto auto-injected a behavioral stub so the register
     /// survives the lift (H.C — e.g. OpenTitan's `prim_sparse_fsm_flop`). The
@@ -2516,6 +2521,7 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
         )
     };
     let all = named(&mut free.iter().copied());
+    report.diagnostics.free_start_registers = all.clone();
     report.notes.push(VerificationNote {
         kind: KIND.to_string(),
         level: NoteLevel::Info,
@@ -18726,6 +18732,7 @@ module uart_tx(); endmodule"#;
                 state_register_count: 3,
                 blackboxed_modules: vec!["prim_sparse_fsm_flop".into()],
                 gated_resets: vec!["rst_ni=1".into()],
+                free_start_registers: Vec::new(),
                 auto_provided_stubs: vec!["prim_flop".into()],
                 ..Default::default()
             },
@@ -19249,6 +19256,7 @@ module uart_tx(); endmodule"#;
                 state_register_count: 1,
                 blackboxed_modules: Vec::new(),
                 gated_resets: Vec::new(),
+                free_start_registers: Vec::new(),
                 auto_provided_stubs: Vec::new(),
                 ..Default::default()
             },
@@ -19313,6 +19321,7 @@ module uart_tx(); endmodule"#;
                 state_register_count: 1,
                 blackboxed_modules: Vec::new(),
                 gated_resets: Vec::new(),
+                free_start_registers: Vec::new(),
                 auto_provided_stubs: Vec::new(),
                 ..Default::default()
             },
@@ -20007,6 +20016,7 @@ module uart_tx(); endmodule"#;
             state_register_count: 0,
             blackboxed_modules: vec!["prim_sparse_fsm_flop".to_string()],
             gated_resets: Vec::new(),
+            free_start_registers: Vec::new(),
             auto_provided_stubs: Vec::new(),
             ..Default::default()
         };
@@ -20028,6 +20038,7 @@ module uart_tx(); endmodule"#;
             state_register_count: 0,
             blackboxed_modules: Vec::new(),
             gated_resets: Vec::new(),
+            free_start_registers: Vec::new(),
             auto_provided_stubs: Vec::new(),
             ..Default::default()
         };
@@ -20045,6 +20056,7 @@ module uart_tx(); endmodule"#;
             state_register_count: 3,
             blackboxed_modules: Vec::new(),
             gated_resets: Vec::new(),
+            free_start_registers: Vec::new(),
             auto_provided_stubs: Vec::new(),
             ..Default::default()
         };

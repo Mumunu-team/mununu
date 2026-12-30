@@ -47,8 +47,19 @@ pub struct ReplayBench {
 pub struct ReplayDesign<'a> {
     pub top: &'a str,
     pub clock: &'a str,
-    /// The reset input and its ACTIVE value (`rst_n` active 0).
-    pub reset: Option<(&'a str, u64)>,
+    /// Every reset input the run held inactive, with its ACTIVE value (`rst_n` active 0), from
+    /// [`held_resets`]. The bench asserts all of them for the reset cycle and releases all of
+    /// them after it (mununu#1341: it drove the first and left the others undriven).
+    pub resets: &'a [(String, u64)],
+    /// The entries of the report's held resets that are not `name=value` (the second list of
+    /// [`held_resets`]): not driven, and listed in the bench's `skipped`.
+    pub unread_resets: &'a [String],
+    /// mununu#1347 — the registers the model starts at any value (the report's
+    /// `free-start-values`: the design does not initialise them and no held reset gives them a
+    /// value). The simulator powers them up at a value of its own, so the bench WRITES the
+    /// trace's start value into each before the first comparison; every other register's start
+    /// value is still compared.
+    pub free_start: &'a [String],
     /// The RTL sources, as the Makefile passes them to Verilator (bound SVA files included).
     pub sources: &'a [String],
     /// mununu#1256 — the design has storage cells on both edges of the clock and the trace has
@@ -194,10 +205,33 @@ pub fn bench_refusal(design: &ReplayDesign<'_>) -> Option<BenchRefusal> {
     if !plain_name(design.clock) {
         return Some(BenchRefusal::Clock(design.clock.to_string()));
     }
-    match design.reset {
-        Some((reset, _)) if !plain_name(reset) => Some(BenchRefusal::Reset(reset.to_string())),
-        _ => None,
+    design
+        .resets
+        .iter()
+        .find(|(reset, _)| !plain_name(reset))
+        .map(|(reset, _)| BenchRefusal::Reset(reset.clone()))
+}
+
+/// The resets a run held inactive, as the bench drives them: per entry of the report's
+/// `diagnostics.gated_resets` (`rst_n=1` is the reset held INACTIVE at 1), the port and its
+/// ACTIVE value. The second list is the entries that are not `name=<number>`: the bench cannot
+/// drive those, and says so. The one conversion every surface that emits a bench passes through
+/// (mununu#1341: the CLI and the two API paths each took the first entry and dropped the rest).
+pub fn held_resets(gated: &[String]) -> (Vec<(String, u64)>, Vec<String>) {
+    let mut resets = Vec::new();
+    let mut unread = Vec::new();
+    for entry in gated {
+        let parsed = entry.split_once('=').and_then(|(name, inactive)| {
+            let inactive: u64 = inactive.trim().parse().ok()?;
+            Some((name.trim().to_string(), u64::from(inactive == 0)))
+        });
+        match parsed {
+            Some(reset) if !resets.iter().any(|(name, _)| *name == reset.0) => resets.push(reset),
+            Some(_) => {}
+            None => unread.push(entry.clone()),
+        }
     }
+    (resets, unread)
 }
 
 /// Why an input the trace drives is left undriven (the `skipped` entry after the name).
@@ -252,8 +286,13 @@ pub fn counterexample_testbench(
         writable
     });
     ports.remove(design.clock);
-    if let Some((r, _)) = design.reset {
+    for (r, _) in design.resets {
         ports.remove(r);
+    }
+    for entry in design.unread_resets {
+        skipped.push(format!(
+            "{entry}: a reset the run held inactive, not written as `name=value`; the bench does not drive it"
+        ));
     }
     let value = |v: &CexValue, what: &str, skipped: &mut Vec<String>| -> Option<u64> {
         let out = v.as_u64();
@@ -372,14 +411,17 @@ pub fn counterexample_testbench(
     if design.both_edges {
         tb.push_str("    dut->eval();\n");
     }
-    if let Some((r, active)) = design.reset {
-        tb.push_str(&format!("    dut->{r} = {active};\n"));
+    // The reset cycle: every held reset asserted, one tick, every one released. The model's
+    // reset state is the state after one cycle with all of them active.
+    if !design.resets.is_empty() {
+        for (r, active) in design.resets {
+            tb.push_str(&format!("    dut->{r} = {active};\n"));
+        }
         drive(&mut tb, 0, &mut skipped);
         tb.push_str("    tick();\n");
-        tb.push_str(&format!(
-            "    dut->{r} = {};\n",
-            if active == 0 { 1 } else { 0 }
-        ));
+        for (r, active) in design.resets {
+            tb.push_str(&format!("    dut->{r} = {};\n", u64::from(*active == 0)));
+        }
     }
     let compare = |tb: &mut String,
                    cyc: usize,
@@ -406,6 +448,45 @@ pub fn counterexample_testbench(
             }
         }
     };
+    // mununu#1347 — the start values the design leaves open: written from the trace, then the
+    // design settled, then the rest of the start state compared as before.
+    let mut written = 0usize;
+    for (name, v) in states[0] {
+        if !design.free_start.iter().any(|free| free == name)
+            || synthetic(name)
+            || ports.contains(name)
+            || name == design.clock
+        {
+            continue;
+        }
+        let cannot = if !readable_register(name) {
+            Some(UNREADABLE_REGISTER)
+        } else if v.as_u64().is_none() {
+            Some("wider than 64 bits")
+        } else {
+            None
+        };
+        if let Some(why) = cannot {
+            skipped.push(format!(
+                "{name}: starts at any value in the model, and the bench cannot write the \
+                 trace's start value ({why}): a mismatch may come from the simulator's own"
+            ));
+            continue;
+        }
+        if let Some(x) = v.as_u64() {
+            tb.push_str(&format!(
+                "    {} = {x}ull; // starts at any value: the trace's\n",
+                accessor(top, name, &ports)
+            ));
+            written += 1;
+        }
+    }
+    if written > 0 {
+        tb.push_str("    dut->eval();\n");
+        tb.push_str(&format!(
+            "    std::printf(\"start values written from the trace: {written} register(s) the design does not initialise\\n\");\n"
+        ));
+    }
     compare(&mut tb, 0, states[0], &mut skipped, &mut checks);
     for i in 0..states.len().saturating_sub(1) {
         step(&mut tb, i, &mut skipped);
@@ -498,7 +579,9 @@ mod tests {
             &ReplayDesign {
                 top: "rod",
                 clock: "clk",
-                reset: Some(("rst_n", 0)),
+                resets: &[("rst_n".to_string(), 0)],
+                unread_resets: &[],
+                free_start: &[],
                 sources: &sources,
                 both_edges: false,
             },
@@ -554,7 +637,9 @@ mod tests {
                 &ReplayDesign {
                     top: "fall_in",
                     clock: "clk",
-                    reset: None,
+                    resets: &[],
+                    unread_resets: &[],
+                    free_start: &[],
                     sources: &sources,
                     both_edges,
                 },
@@ -611,7 +696,9 @@ mod tests {
             &ReplayDesign {
                 top: "rod",
                 clock: "clk",
-                reset: None,
+                resets: &[],
+                unread_resets: &[],
+                free_start: &[],
                 sources: &sources,
                 both_edges: false,
             },
@@ -653,7 +740,9 @@ mod tests {
                 &ReplayDesign {
                     top: "t",
                     clock: "clk",
-                    reset: None,
+                    resets: &[],
+                    unread_resets: &[],
+                    free_start: &[],
                     sources: &[],
                     both_edges: false,
                 },
@@ -686,7 +775,9 @@ mod tests {
             ReplayDesign {
                 top,
                 clock: "clk",
-                reset: None,
+                resets: &[],
+                unread_resets: &[],
+                free_start: &[],
                 sources,
                 both_edges: false,
             }
@@ -750,7 +841,9 @@ mod tests {
                 &ReplayDesign {
                     top: "rod",
                     clock,
-                    reset: None,
+                    resets: &[],
+                    unread_resets: &[],
+                    free_start: &[],
                     sources: &sources,
                     both_edges: false,
                 },
@@ -775,6 +868,163 @@ mod tests {
         "caf\u{e9}",
     ];
 
+    /// REPRODUCER of mununu#1341: a run that held two resets inactive. The bench asserts both
+    /// for the reset cycle and releases both; it drove the first and never wrote the second.
+    /// Fails on the parent (the design carried one reset). The conversion from the report's
+    /// list is the one every surface uses:
+    ///
+    /// | entry of the held resets | the bench |
+    /// |---|---|
+    /// | `rst_n=1` (held at 1: active low) | asserted at 0, released to 1 |
+    /// | `clr=0` (held at 0: active high) | asserted at 1, released to 0 |
+    /// | the same reset twice | driven once |
+    /// | not `name=<number>` | not driven, and listed in `skipped` |
+    /// | none | no reset cycle |
+    #[test]
+    fn x1341_the_bench_drives_every_reset_the_run_held() {
+        let gated: Vec<String> = ["rst_n=1", "clr=0", "rst_n=1", "por", "scan=x"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (resets, unread) = held_resets(&gated);
+        assert_eq!(
+            resets,
+            vec![("rst_n".to_string(), 0), ("clr".to_string(), 1)]
+        );
+        assert_eq!(unread, vec!["por".to_string(), "scan=x".to_string()]);
+
+        let sources = vec!["/abs/rod.sv".to_string()];
+        let bench = |resets: &[(String, u64)], unread: &[String]| {
+            counterexample_testbench(
+                &ReplayDesign {
+                    top: "rod",
+                    clock: "clk",
+                    resets,
+                    unread_resets: unread,
+                    free_start: &[],
+                    sources: &sources,
+                    both_edges: false,
+                },
+                &one_step(),
+            )
+            .expect("a bench")
+        };
+        let b = bench(&resets, &unread);
+        let at = |needle: &str| {
+            b.tb_cpp
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is not in the bench:\n{}", b.tb_cpp))
+        };
+        // Both asserted before the reset tick, both released after it.
+        let tick = at("    tick();");
+        assert!(at("dut->rst_n = 0;") < tick && at("dut->clr = 1;") < tick);
+        assert!(at("dut->rst_n = 1;") > tick && at("dut->clr = 0;") > tick);
+        assert_eq!(b.tb_cpp.matches("dut->rst_n = 0;").count(), 1);
+        for entry in ["por", "scan=x"] {
+            assert!(
+                b.skipped
+                    .iter()
+                    .any(|s| s.starts_with(&format!("{entry}: a reset the run held inactive"))),
+                "{:?}",
+                b.skipped
+            );
+        }
+        // A held reset is never driven as an ordinary input of a step.
+        assert!(!b.tb_cpp.contains("dut->por"), "{}", b.tb_cpp);
+
+        let none = bench(&[], &[]);
+        assert!(!none.tb_cpp.contains("dut->rst_n"), "{}", none.tb_cpp);
+    }
+
+    /// mununu#1347 at the seam where the bench is written: a register the model starts at any
+    /// value has the trace's start value WRITTEN into it before the first comparison, and is
+    /// then compared like any other; a register the design does initialise is only compared.
+    /// Fails on the parent, where the bench compared the simulator's power-up value of a free
+    /// register with the trace's and printed MISMATCH with no reason.
+    ///
+    /// | a register of the trace's first state | the bench |
+    /// |---|---|
+    /// | starts at any value, readable, at most 64 bits | written, the design settled, then compared |
+    /// | initialised by the design | compared only |
+    /// | starts at any value, wider than 64 bits | not written; listed with the reason |
+    /// | starts at any value, a name outside the grammar | not written; listed with the reason |
+    /// | a synthetic cell (`x__past`) named free | neither written nor compared |
+    #[test]
+    fn x1347_a_register_that_starts_free_is_written_from_the_trace() {
+        let wide = CexValue::from_u128(u128::MAX >> 58, 70);
+        let cex = ExactCounterexample {
+            prefix: vec![
+                vec![
+                    ("u_sub.cnt".into(), v(5, 4)),
+                    ("armed".into(), v(1, 1)),
+                    ("big".into(), wide),
+                    ("a b".into(), v(1, 1)),
+                    ("cnt__past".into(), v(0, 4)),
+                ],
+                vec![("u_sub.cnt".into(), v(6, 4)), ("armed".into(), v(1, 1))],
+            ],
+            cycle: vec![],
+            inputs: vec![vec![]],
+            unreachable_target: vec![],
+        };
+        let sources = vec!["/abs/rod.sv".to_string()];
+        let free: Vec<String> = ["u_sub.cnt", "big", "a b", "cnt__past"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let bench = |free_start: &[String]| {
+            counterexample_testbench(
+                &ReplayDesign {
+                    top: "rod",
+                    clock: "clk",
+                    resets: &[],
+                    unread_resets: &[],
+                    free_start,
+                    sources: &sources,
+                    both_edges: false,
+                },
+                &cex,
+            )
+            .expect("a bench")
+        };
+        let b = bench(&free);
+        let write = "dut->rootp->rod__DOT__u_sub__DOT__cnt = 5ull;";
+        let check =
+            "check(0, \"u_sub.cnt\", (uint64_t)dut->rootp->rod__DOT__u_sub__DOT__cnt, 5ull);";
+        let at = |needle: &str| {
+            b.tb_cpp
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is not in the bench:\n{}", b.tb_cpp))
+        };
+        assert!(at(write) < at("dut->eval();\n    std::printf(\"start values written"));
+        assert!(at(write) < at(check), "written, then compared");
+        assert!(
+            b.tb_cpp
+                .contains("start values written from the trace: 1 register(s)"),
+            "{}",
+            b.tb_cpp
+        );
+        // The initialised register is compared and never written.
+        assert!(b.tb_cpp.contains("check(0, \"armed\""), "{}", b.tb_cpp);
+        assert!(!b.tb_cpp.contains("__DOT__armed = "), "{}", b.tb_cpp);
+        for name in ["big", "a b"] {
+            assert!(
+                b.skipped.iter().any(|s| s.starts_with(&format!(
+                    "{name}: starts at any value in the model, and the bench cannot write"
+                ))),
+                "{name}: {:?}",
+                b.skipped
+            );
+        }
+        assert!(!b.tb_cpp.contains("cnt__past = "), "{}", b.tb_cpp);
+
+        // No register named free: the bench of before, with no write.
+        let plain = bench(&[]);
+        assert!(!plain.tb_cpp.contains(write), "{}", plain.tb_cpp);
+        assert!(!plain.tb_cpp.contains("start values written"));
+        assert!(plain.tb_cpp.contains(check));
+    }
+
     /// Every name of the design that reaches a generated file, by where it comes from, with
     /// what happens to one outside its grammar: the top and a source (mununu#1176), the clock
     /// and the reset (no bench, with the reason — the clock's names the caller's own remedy,
@@ -788,13 +1038,22 @@ mod tests {
             sources: "copy them",
             clock: "name another",
         };
-        let design = |clock: &'static str, reset: Option<(&'static str, u64)>| ReplayDesign {
-            top: "rod",
-            clock,
-            reset,
-            sources: &sources,
-            both_edges: false,
-        };
+        fn design<'a>(
+            clock: &'a str,
+            resets: &'a [(String, u64)],
+            sources: &'a [String],
+        ) -> ReplayDesign<'a> {
+            ReplayDesign {
+                top: "rod",
+                clock,
+                resets,
+                unread_resets: &[],
+                free_start: &[],
+                sources,
+                both_edges: false,
+            }
+        }
+        let rst_n = vec![("rst_n".to_string(), 0)];
         // A name of that list appears in the `// not compared:` header (one comment line each, no
         // control character) and nowhere else in a generated file.
         let clean = |text: &str, outside: &str, what: &str| {
@@ -818,14 +1077,15 @@ mod tests {
         };
         for bad in OUTSIDE_NAMES {
             // The clock: refused, and the reason ends in the caller's remedy.
-            let d = design(bad, None);
+            let d = design(bad, &[], &sources);
             let r = bench_refusal(&d).expect("a clock outside the grammar");
             assert_eq!(r, BenchRefusal::Clock(bad.to_string()));
             assert!(r.message(&remedies).ends_with("— name another"));
             assert_eq!(gtkwave_save(&d, &one_step()), "");
 
             // The reset: refused, with no remedy offered.
-            let d = design("clk", Some((bad, 0)));
+            let bad_reset = vec![(bad.to_string(), 0)];
+            let d = design("clk", &bad_reset, &sources);
             let r = bench_refusal(&d).expect("a reset outside the grammar");
             assert_eq!(r, BenchRefusal::Reset(bad.to_string()));
             let line = r.message(&remedies);
@@ -847,7 +1107,7 @@ mod tests {
                 ]],
                 unreachable_target: vec![],
             };
-            let d = design("clk", Some(("rst_n", 0)));
+            let d = design("clk", &rst_n, &sources);
             let b = counterexample_testbench(&d, &cex).expect("the rest of the bench");
             clean(&b.tb_cpp, bad, "a trace name");
             assert_eq!(b.checks, 2, "state_q at both cycles, nothing else");
@@ -887,7 +1147,7 @@ mod tests {
         }
 
         // A design inside every grammar is not refused, and its save file is written.
-        let d = design("clk", Some(("rst_n", 0)));
+        let d = design("clk", &rst_n, &sources);
         assert_eq!(bench_refusal(&d), None);
         assert!(gtkwave_save(&d, &one_step()).contains("TOP.rod.clk"));
     }
@@ -902,7 +1162,9 @@ mod tests {
             &ReplayDesign {
                 top: "rod",
                 clock: "clk",
-                reset: None,
+                resets: &[],
+                unread_resets: &[],
+                free_start: &[],
                 sources: &sources,
                 both_edges: false,
             },
@@ -1059,6 +1321,7 @@ pub fn run_replay(dir: &std::path::Path, with_trace: bool) -> Result<ReplayRun, 
         .filter(|l| {
             *l == "MATCH"
                 || l.starts_with("MISMATCH (")
+                || l.starts_with("start values written from the trace")
                 || l.starts_with("cycle ")
                 || l.contains("Assertion failed")
                 || *l == "wrote replay.vcd"
@@ -1224,7 +1487,9 @@ mod run_tests {
         let design = ReplayDesign {
             top: "pump_pair",
             clock: "clk",
-            reset: None,
+            resets: &[],
+            unread_resets: &[],
+            free_start: &[],
             sources: &sources,
             both_edges: false,
         };
