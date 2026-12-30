@@ -1338,7 +1338,10 @@ pub struct Btor2VerifyLivenessResponse {
     /// `parameter-override` for the parameters set; `flop-stub` for a flop primitive the lift
     /// supplied a model for; `lift-retry` when the lift ran its script twice. Each says what it
     /// means for this result. Empty — and omitted — when the lift made none of these decisions, and
-    /// on the `btor2` routes, which lift nothing.
+    /// on the `btor2` routes, which lift nothing. One kind is not about the lift and can appear
+    /// on both: `constant-out-of-range`, an atom whose constant the signal's width cannot hold,
+    /// so that the comparison is always true or never true (mununu#1413); `items` carries
+    /// `signal=`, `width=`, `constant=` and `comparison=`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_notes: Vec<VerificationNoteView>,
 }
@@ -1478,6 +1481,9 @@ pub struct Btor2VerifyRecoverabilityResponse {
     /// means for this result. Empty — and omitted — when the lift made none of these decisions, and
     /// on the `btor2` routes, which lift nothing. One kind is not about the lift and can appear
     /// on both: `free-start-values`, the registers the model starts at any value (mununu#1285).
+    /// So can `constant-out-of-range`: the target or a predicate compares a signal with a
+    /// constant its width cannot hold, so that the comparison is always true or never true
+    /// (mununu#1413); `items` carries `signal=`, `width=`, `constant=` and `comparison=`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_notes: Vec<VerificationNoteView>,
 }

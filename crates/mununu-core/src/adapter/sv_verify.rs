@@ -29,8 +29,9 @@ use crate::adapter::btor2::predicate_expr::parse_predicate_expr;
 pub use crate::adapter::lift_decisions::LiftReader;
 use crate::adapter::lift_decisions::{LiftDecisions, cdc_lint_lift_lines, lift_decision_notes};
 use crate::adapter::liveness_rescue::{
-    Atom, LivenessVerdict, parse_response_atom, parse_response_pairs,
-    response_liveness_rescue_atoms, response_liveness_rescue_conjunction,
+    Atom, LivenessVerdict, atom_range_notes, parse_response_atom, parse_response_pairs,
+    request_grant_roles, response_liveness_rescue_atoms, response_liveness_rescue_conjunction,
+    response_roles, unbuilt_monitor_message,
 };
 use crate::adapter::reach_portfolio::ReachOutcome;
 use crate::adapter::slang::verify_auto::VerificationNote;
@@ -285,11 +286,11 @@ pub fn sv_verify_liveness(
     let ante: Atom = parse_response_atom(request)?;
     let cons: Atom = parse_response_atom(grant)?;
     lift.lift_with_notes(LiftReader::ResponseLiveness)?
-        .try_map(|btor2| {
-            response_liveness_rescue_atoms(&btor2, &ante, &cons, false).ok_or_else(|| {
-                "could not build the liveness monitor — an atom likely binds no signal in the design"
-                    .to_string()
-            })
+        .try_map_noting(|btor2| {
+            let atoms = request_grant_roles(&ante, &cons, &[]);
+            let decided = response_liveness_rescue_atoms(&btor2, &ante, &cons, false)
+                .ok_or_else(|| unbuilt_monitor_message(&btor2, &atoms))?;
+            Ok((decided, atom_range_notes(&btor2, &atoms)))
         })
 }
 
@@ -306,14 +307,13 @@ pub fn sv_verify_liveness_under_fairness(
     let cons: Atom = parse_response_atom(grant)?;
     let fair = crate::adapter::liveness_rescue::parse_fairness_atoms(fairness)?;
     lift.lift_with_notes(LiftReader::ResponseLiveness)?
-        .try_map(|btor2| {
-            crate::adapter::liveness_rescue::response_liveness_rescue_under_fairness(
+        .try_map_noting(|btor2| {
+            let atoms = request_grant_roles(&ante, &cons, &fair);
+            let decided = crate::adapter::liveness_rescue::response_liveness_rescue_under_fairness(
                 &btor2, &ante, &cons, &fair, false,
             )
-            .ok_or_else(|| {
-                "could not build the fair-cycle monitor — an atom likely binds no signal in the design"
-                    .to_string()
-            })
+            .ok_or_else(|| unbuilt_monitor_message(&btor2, &atoms))?;
+            Ok((decided, atom_range_notes(&btor2, &atoms)))
         })
 }
 
@@ -331,12 +331,11 @@ pub fn sv_verify_liveness_all(
 ) -> Result<Lifted<(LivenessVerdict, Vec<ReachOutcome>)>, String> {
     let pairs = parse_response_pairs(responses)?;
     lift.lift_with_notes(LiftReader::ResponseLiveness)?
-        .try_map(|btor2| {
-            response_liveness_rescue_conjunction(&btor2, &pairs, false).ok_or_else(|| {
-                "could not build a liveness monitor — an atom likely binds no signal in the design, \
-                 or no responses were given"
-                    .to_string()
-            })
+        .try_map_noting(|btor2| {
+            let atoms = response_roles(&pairs);
+            let decided = response_liveness_rescue_conjunction(&btor2, &pairs, false)
+                .ok_or_else(|| unbuilt_monitor_message(&btor2, &atoms))?;
+            Ok((decided, atom_range_notes(&btor2, &atoms)))
         })
 }
 
@@ -384,7 +383,12 @@ pub fn sv_verify_recoverability_explained(
         |(lifted, names)| -> Result<_, String> {
             let (btor2, applied) =
                 crate::adapter::recoverability::apply_pins(&lifted, resets, pins, &[])?;
-            let start = crate::adapter::recoverability::start_value_notes(&btor2, resets);
+            let start = crate::adapter::recoverability::request_notes(
+                &btor2,
+                resets,
+                target,
+                extra_predicates,
+            );
             let (verdict, mut attribution) =
                 crate::adapter::recoverability::verify_recoverability_explained(
                     &btor2,
@@ -449,7 +453,12 @@ pub fn sv_verify_recoverability_refined_explained(
         |(lifted, names)| -> Result<_, String> {
             let (btor2, applied) =
                 crate::adapter::recoverability::apply_pins(&lifted, resets, pins, config_specs)?;
-            let start = crate::adapter::recoverability::start_value_notes(&btor2, resets);
+            let start = crate::adapter::recoverability::request_notes(
+                &btor2,
+                resets,
+                target,
+                extra_predicates,
+            );
             let (verdict, refinement, mut attribution) =
                 crate::adapter::recoverability::verify_recoverability_refined_explained(
                     &btor2,

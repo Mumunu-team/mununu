@@ -1191,8 +1191,15 @@ impl LadderStop {
                 "Write the target as an equality if it can be; otherwise this is a mununu \
                  limitation."
             }
-            Self::ArrayFreeModelUndecided | Self::RefinementFailed(_) => {
+            Self::ArrayFreeModelUndecided => {
                 "A mununu limitation: nothing in the design or the request changes it."
+            }
+            // mununu#1413 — the loop's errors are of several kinds (a solver failure, the cube
+            // cap, a refusal of the lift), so no one remedy is true of all: the error is the
+            // reason, and it said "nothing in the request changes it" of a misspelt name.
+            Self::RefinementFailed(_) => {
+                "The error is the reason. When it names nothing of the request to correct, \
+                 this is a mununu limitation or a defect: please report it with the model."
             }
             Self::PredicatesOnWideArithmetic => {
                 "Run without `--predicate` (API `predicates`); the ladder then seeds its own."
@@ -1254,11 +1261,16 @@ pub fn verify_recoverability_explained(
 ) -> Result<(PropertyVerdict, RecoverabilityAttribution), String> {
     // Validate the atom up front for a target-specific error message (the µ-parser
     // would otherwise report it as a formula-syntax error).
-    parse_predicate_expr(good).map_err(|e| {
+    let target = parse_predicate_expr(good).map_err(|e| {
         format!(
             "recoverability target `{good}` is not a register-comparison atom (`REG op VALUE`): {e}"
         )
     })?;
+    // mununu#1413 — a name the design does not have is an error of the request, said before
+    // any engine runs. The exact engine used to step aside on it and the cube ladder to turn
+    // its own refusal into `unknown`; a caller's predicate on such a name was dropped when
+    // the exact engine decided. Every recoverability verb passes here.
+    check_request_names(btor2_content, good, &target, extra_predicates)?;
 
     // AG EF good = nu Y. ((mu X. (good || <> X)) && [] Y). The exact engine reads the
     // raw `REG == VALUE` atom directly.
@@ -1452,6 +1464,71 @@ pub fn verify_recoverability_refined_explained(
         }
     }
     Ok((verdict, refinement, attribution))
+}
+
+/// mununu#1413 — refuse a recoverability request whose target, or one of whose predicates,
+/// names no signal of the model ([`crate::adapter::btor2::atom_names`]).
+fn check_request_names(
+    model: &str,
+    target_text: &str,
+    target: &PredicateExpr,
+    extra_predicates: &[PredicateSpec],
+) -> Result<(), String> {
+    let predicates: Vec<(String, PredicateExpr)> = extra_predicates
+        .iter()
+        .map(|p| {
+            (
+                format!("{} == {}", p.register, p.value),
+                PredicateExpr::Cmp {
+                    register: p.register.clone(),
+                    op: CmpOp::Eq,
+                    value: p.value,
+                },
+            )
+        })
+        .collect();
+    let mut atoms = vec![("recoverability target", target_text, target)];
+    atoms.extend(
+        predicates
+            .iter()
+            .map(|(text, expr)| ("predicate", text.as_str(), expr)),
+    );
+    crate::adapter::btor2::atom_names::check_atoms_bind_in(model, &atoms)
+}
+
+/// The notes a recoverability report owes its reader about the request and the model it was
+/// decided on: [`start_value_notes`] (mununu#1285, mununu#1342), then one
+/// `constant-out-of-range` note per comparison of the target or of a predicate whose constant
+/// the signal's width cannot hold (mununu#1413). The four recoverability surfaces call this.
+pub fn request_notes(
+    model: &str,
+    resets: &[(String, u64)],
+    target: &str,
+    extra_predicates: &[PredicateSpec],
+) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
+    use crate::adapter::btor2::atom_names::{comparison_range_notes, constant_range_notes};
+    let mut notes = start_value_notes(model, resets);
+    // A model or a target that does not parse is the verb's error, said by the verb.
+    let Ok(file) = crate::adapter::btor2::parser::parse(model) else {
+        return notes;
+    };
+    if let Ok(expr) = parse_predicate_expr(target) {
+        notes.extend(constant_range_notes(
+            &file,
+            "recoverability target",
+            target,
+            &expr,
+        ));
+    }
+    for p in extra_predicates {
+        notes.extend(comparison_range_notes(
+            &file,
+            "predicate",
+            &format!("{} == {}", p.register, p.value),
+            &[(p.register.clone(), CmpOp::Eq, u128::from(p.value))],
+        ));
+    }
+    notes
 }
 
 /// mununu#1285 — the note a recoverability report owes its reader when some registers of the

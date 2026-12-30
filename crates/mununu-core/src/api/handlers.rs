@@ -1275,16 +1275,19 @@ fn btor2_verify_liveness_handler_impl(
     let ante = parse_response_atom(&req_atom).map_err(bad_req)?;
     let cons = parse_response_atom(&grant_atom).map_err(bad_req)?;
 
+    let atoms = crate::adapter::liveness_rescue::request_grant_roles(&ante, &cons, &[]);
     let (verdict, outcome) = response_liveness_rescue_atoms(&request.content, &ante, &cons, false)
         .ok_or_else(|| {
-            bad_req(
-            "could not build the liveness monitor — an atom likely binds no signal in the design"
-                .to_string(),
-        )
+            bad_req(crate::adapter::liveness_rescue::unbuilt_monitor_message(
+                &request.content,
+                &atoms,
+            ))
         })?;
 
     Ok(Json(Btor2VerifyLivenessResponse {
-        lift_notes: Vec::new(),
+        lift_notes: crate::api::models::lift_note_views(
+            &crate::adapter::liveness_rescue::atom_range_notes(&request.content, &atoms),
+        ),
         outcome: crate::verdict::PropertyVerdict::from(verdict)
             .as_str()
             .to_string(),
@@ -1317,17 +1320,19 @@ fn btor2_verify_liveness_all_handler_impl(
     let pairs = parse_response_pairs(&request.responses).map_err(bad_req)?;
     let property = response_conjunction_property(&request.responses);
 
+    let atoms = crate::adapter::liveness_rescue::response_roles(&pairs);
     let (verdict, outcomes) = response_liveness_rescue_conjunction(&request.content, &pairs, false)
         .ok_or_else(|| {
-            bad_req(
-                "could not build a liveness monitor — an atom likely binds no signal, or no \
-                 responses were given"
-                    .to_string(),
-            )
+            bad_req(crate::adapter::liveness_rescue::unbuilt_monitor_message(
+                &request.content,
+                &atoms,
+            ))
         })?;
 
     Ok(Json(Btor2VerifyLivenessResponse {
-        lift_notes: Vec::new(),
+        lift_notes: crate::api::models::lift_note_views(
+            &crate::adapter::liveness_rescue::atom_range_notes(&request.content, &atoms),
+        ),
         outcome: crate::verdict::PropertyVerdict::from(verdict)
             .as_str()
             .to_string(),
@@ -1367,15 +1372,15 @@ fn btor2_verify_liveness_under_fairness_handler_impl(
     let ante = parse_response_atom(&request.request).map_err(bad_req)?;
     let cons = parse_response_atom(&request.grant).map_err(bad_req)?;
     let fairness = parse_fairness_atoms(&request.fairness).map_err(bad_req)?;
+    let atoms = crate::adapter::liveness_rescue::request_grant_roles(&ante, &cons, &fairness);
 
     let (verdict, outcome) =
         response_liveness_rescue_under_fairness(&request.content, &ante, &cons, &fairness, false)
             .ok_or_else(|| {
-            bad_req(
-            "could not build the fair-cycle liveness monitor — an atom likely binds no signal in \
-             the design"
-                .to_string(),
-        )
+            bad_req(crate::adapter::liveness_rescue::unbuilt_monitor_message(
+                &request.content,
+                &atoms,
+            ))
         })?;
 
     let property = if request.fairness.is_empty() {
@@ -1394,7 +1399,9 @@ fn btor2_verify_liveness_under_fairness_handler_impl(
     };
 
     Ok(Json(Btor2VerifyLivenessResponse {
-        lift_notes: Vec::new(),
+        lift_notes: crate::api::models::lift_note_views(
+            &crate::adapter::liveness_rescue::atom_range_notes(&request.content, &atoms),
+        ),
         outcome: crate::verdict::PropertyVerdict::from(verdict)
             .as_str()
             .to_string(),
@@ -1486,10 +1493,16 @@ fn btor2_verify_recoverability_handler_impl(
         };
 
     Ok(Json(Btor2VerifyRecoverabilityResponse {
-        // A BTOR2 request has no lift; the one note it can owe is about the model's start
-        // values (mununu#1285).
+        // A BTOR2 request has no lift; the notes it can owe are about the model's start
+        // values (mununu#1285) and a constant of the request no value of its signal reaches
+        // (mununu#1413).
         lift_notes: crate::api::models::lift_note_views(
-            &crate::adapter::recoverability::start_value_notes(&content, &resets),
+            &crate::adapter::recoverability::request_notes(
+                &content,
+                &resets,
+                &request.target,
+                &extra,
+            ),
         ),
         outcome: verdict.as_str().to_string(),
         property: recoverability_property_str(&request.target),
@@ -8294,5 +8307,162 @@ mod reset_request_tests {
             parse_resets(&declared, Some(false)),
             Err(ApiError::BadRequest { .. })
         ));
+    }
+    /// mununu#1413 — the fixture of the reproducer: a 2-bit register `st`, an input `req` and
+    /// an output `idle`.
+    const X1413_MODEL: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 req\n\
+        4 state 2 st\n5 zero 2\n6 init 2 4 5\n7 one 2\n8 eq 1 4 5\n9 ite 2 3 7 4\n\
+        10 ite 2 8 9 5\n11 next 2 4 10\n12 output 8 idle\n";
+
+    fn x1413_bad_request<T: std::fmt::Debug>(result: ApiResult<T>, case: &str) -> String {
+        match result {
+            Err(ApiError::BadRequest { message, .. }) => message,
+            other => panic!("{case}: a 400 was due, got {other:?}"),
+        }
+    }
+
+    /// mununu#1413 — every `btor2` property route that takes an atom answers 400 for a name
+    /// the design lacks, with the name and the candidates (the output `idle` among them), and
+    /// decides the same request spelt right. Before, the recoverability route answered 200
+    /// `unknown` with a `ladder_stop` that said nothing in the request could change it, and
+    /// the liveness routes a 400 that named neither the atom nor a candidate.
+    #[test]
+    fn x1413_every_btor2_property_route_answers_400_for_a_name_the_design_lacks() {
+        let recoverability = |target: &str, predicates: &[&str], refine: bool| {
+            btor2_verify_recoverability_handler_impl(
+                serde_json::from_value(serde_json::json!({
+                    "content": X1413_MODEL,
+                    "target": target,
+                    "predicates": predicates,
+                    "refine": refine,
+                }))
+                .expect("the request deserialises"),
+            )
+        };
+        for refine in [false, true] {
+            let Json(ok) = recoverability("idle == 1", &[], refine).expect("the control decides");
+            assert_ne!(ok.outcome, "unknown", "refine={refine}");
+            let message = x1413_bad_request(recoverability("idel == 1", &[], refine), "target");
+            assert!(
+                message.starts_with("recoverability target `idel == 1` names `idel`")
+                    && message.contains("Did you mean `idle`?")
+                    && message.contains("idle, req, st"),
+                "refine={refine}: {message}"
+            );
+            let message = x1413_bad_request(
+                recoverability("st == 0", &["p:stt == 1"], refine),
+                "predicate",
+            );
+            assert!(
+                message.starts_with("predicate `stt == 1` names `stt`"),
+                "{message}"
+            );
+            for banned in ["adapter/", "::", "nothing in the design"] {
+                assert!(!message.contains(banned), "`{banned}` in: {message}");
+            }
+        }
+
+        let liveness = |body: serde_json::Value| {
+            let mut body = body;
+            body["content"] = serde_json::json!(X1413_MODEL);
+            btor2_verify_liveness_handler_impl(
+                serde_json::from_value(body).expect("the request deserialises"),
+            )
+        };
+        let Json(ok) = liveness(serde_json::json!({"request": "st == 1", "grant": "st == 0"}))
+            .expect("the control decides");
+        assert_eq!(ok.outcome, "holds");
+        for (case, body, role) in [
+            (
+                "request",
+                serde_json::json!({"request": "stt == 1", "grant": "st == 0"}),
+                "request atom",
+            ),
+            (
+                "grant",
+                serde_json::json!({"request": "st == 1", "grant": "stt == 1"}),
+                "grant atom",
+            ),
+            (
+                "fairness",
+                serde_json::json!({"request": "st == 1", "grant": "st == 0",
+                    "fairness": ["stt == 1"]}),
+                "fairness atom",
+            ),
+            (
+                "responses",
+                serde_json::json!({"responses": ["stt == 1 => st == 0"]}),
+                "response antecedent",
+            ),
+        ] {
+            let message = x1413_bad_request(liveness(body), case);
+            assert!(
+                message.starts_with(&format!("{role} `stt == 1` names `stt`"))
+                    && message.contains("Did you mean `st`?")
+                    && message.contains("idle, req, st"),
+                "{case}: {message}"
+            );
+        }
+    }
+
+    /// mununu#1413 — a constant the signal cannot hold: the verdict is the one computed, and
+    /// the response carries a `constant-out-of-range` note a program can read.
+    #[test]
+    fn x1413_a_constant_past_the_signals_width_is_a_typed_note_beside_the_verdict() {
+        let Json(response) = btor2_verify_recoverability_handler_impl(
+            serde_json::from_value(serde_json::json!({
+                "content": X1413_MODEL, "target": "st == 7",
+            }))
+            .expect("deserialises"),
+        )
+        .expect("the route decides");
+        assert_eq!(response.outcome, "violated");
+        let note = response
+            .lift_notes
+            .iter()
+            .find(|n| n.kind == "constant-out-of-range")
+            .expect("the note");
+        assert_eq!(note.level, "scope-caveat");
+        assert_eq!(
+            note.items,
+            vec![
+                "signal=st",
+                "width=2",
+                "constant=7",
+                "comparison=never true"
+            ]
+        );
+
+        let Json(response) = btor2_verify_liveness_handler_impl(
+            serde_json::from_value(serde_json::json!({
+                "content": X1413_MODEL, "request": "st == 1", "grant": "st == 7",
+            }))
+            .expect("deserialises"),
+        )
+        .expect("the route decides");
+        assert_eq!(response.outcome, "violated");
+        assert!(
+            response
+                .lift_notes
+                .iter()
+                .any(|n| n.kind == "constant-out-of-range"
+                    && n.summary.starts_with("The grant atom `st == 7`")),
+            "{:?}",
+            response.lift_notes
+        );
+
+        let Json(response) = btor2_verify_recoverability_handler_impl(
+            serde_json::from_value(serde_json::json!({
+                "content": X1413_MODEL, "target": "st == 3",
+            }))
+            .expect("deserialises"),
+        )
+        .expect("the route decides");
+        assert!(
+            response
+                .lift_notes
+                .iter()
+                .all(|n| n.kind != "constant-out-of-range")
+        );
     }
 }
