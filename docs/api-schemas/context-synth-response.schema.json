@@ -667,7 +667,7 @@
           "type": "string"
         },
         "realizable": {
-          "description": "Synthesis only: whether a controller exists. `outcome` is `holds` iff this is true.",
+          "description": "Synthesis only: whether a controller exists. `outcome` is `holds` iff this is true and `violated` iff it is false. Absent when synthesis did not decide (`outcome: unknown`, mununu#1427): the report's `realizable: false` beside it is not \"none exists\".",
           "type": [
             "boolean",
             "null"
@@ -923,7 +923,7 @@
           "type": "string"
         },
         "kind": {
-          "description": "Machine-stable category, kebab-case: [`NOTE_NO_CONTROLLABLE_STEP`], [`NOTE_MAY_DISABLE_ALL`].",
+          "description": "Machine-stable category, kebab-case: [`NOTE_NO_CONTROLLABLE_STEP`], [`NOTE_MAY_DISABLE_ALL`], [`NOTE_MAY_DISABLE_ALL_WOULD_CHANGE`], [`NOTE_OBJECTIVE_NOT_READ`].",
           "type": "string"
         },
         "level": {
@@ -1301,7 +1301,7 @@
       "$ref": "#/definitions/SynthesisDiagnostics"
     },
     "notes": {
-      "description": "What the answer is read with, typed (`kind`, `level`, `summary`, `detail`), and carried into `verdict.notes`: `no-controllable-step` when the answer is unrealizable and the formula restricts no controllable move (the answer is then about the plant as it stands, not about a controller), `may-disable-all` when the synthesis ran under `options.may_disable_all`. Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.",
+      "description": "What the answer is read with, typed (`kind`, `level`, `summary`, `detail`), and carried into `verdict.notes`: `no-controllable-step` when the answer is unrealizable and the formula restricts no controllable move (the answer is then about the plant as it stands, not about a controller), `may-disable-all` when the synthesis ran under `options.may_disable_all`, `may-disable-all-would-change` when the answer is unrealizable and that option would make it realizable, `objective-not-read` when the outcome is `unknown` because the `ltl` objective is not read as a game. Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.",
       "items": {
         "$ref": "#/definitions/SynthesisNote"
       },

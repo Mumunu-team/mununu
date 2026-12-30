@@ -572,11 +572,62 @@ context mixed {
             .is_some_and(|d| d.contains("Not decided")),
         "{summary}"
     );
+    // The run-level verdict of a run that is not decided: `unknown` with the reason, no
+    // `realizable`, the typed note; exit 0 by default and 3 when strict, in both output forms.
+    synth("two", &[]).assert().success();
+    synth("two", &[]).env("MUNUNU_STRICT", "1").assert().code(3);
+    let out = synth("two", &["--json"])
+        .env("MUNUNU_STRICT", "1")
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let doc: serde_json::Value = serde_json::from_slice(&out)?;
+    let verdict = &doc["verdict"];
+    assert_eq!(doc["realizable"], false, "{doc}");
+    assert_eq!(verdict["outcome"], "unknown", "{verdict}");
+    assert_eq!(verdict["strict_outcome"], "unknown", "{verdict}");
+    assert!(verdict.get("realizable").is_none(), "{verdict}");
+    assert!(
+        verdict["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("Not decided")),
+        "{verdict}"
+    );
+    assert!(
+        verdict["notes"]
+            .as_array()
+            .is_some_and(|n| n.iter().any(|l| l
+                .as_str()
+                .is_some_and(|l| l.starts_with("objective-not-read: ")))),
+        "{verdict}"
+    );
     synth("safe", &[])
         .assert()
         .stdout(predicate::str::contains("Realizable: no\n"))
         .stdout(predicate::str::contains("pass `--may-disable-all`"))
         .stdout(predicate::str::contains("options.may_disable_all").not());
+    // The hint is a note of the verdict too, and the answer stays `violated` (exit 2, strict).
+    let out = synth("safe", &["--json"])
+        .env("MUNUNU_STRICT", "1")
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let doc: serde_json::Value = serde_json::from_slice(&out)?;
+    let verdict = &doc["verdict"];
+    assert_eq!(verdict["realizable"], false, "{verdict}");
+    assert!(
+        verdict["notes"]
+            .as_array()
+            .is_some_and(|n| n.iter().any(|l| l
+                .as_str()
+                .is_some_and(|l| l.starts_with("may-disable-all-would-change: ")
+                    && l.contains("pass `--may-disable-all`")))),
+        "{verdict}"
+    );
     synth("safe", &["--may-disable-all"])
         .assert()
         .success()

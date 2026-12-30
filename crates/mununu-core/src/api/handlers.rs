@@ -5093,6 +5093,13 @@ context mixed {
     }
 }
 "#;
+        let run_verdict = |response: &ContextSynthesizeResponse| {
+            let doc = serde_json::to_value(response).expect("the response serialises");
+            crate::run_verdict::RunVerdict::derive(
+                &doc,
+                &crate::run_verdict::DeclaredInputs::not_rtl(),
+            )
+        };
         let run = |formula: &'static str, options: serde_json::Value| {
             let request: ContextSynthesizeRequest = serde_json::from_value(serde_json::json!({
                 "context": { "name": "mixed.ctxdsl", "content": MODEL },
@@ -5137,6 +5144,32 @@ context mixed {
             );
             assert!(open.controller.is_none() && open.counterstrategy.is_none());
             assert_eq!(open.diagnostics.messages, [detail]);
+            // The run-level verdict of the response: `unknown` with the reason, no
+            // `realizable`, and the reason as a typed note carried like any other.
+            assert_eq!(
+                open.notes
+                    .iter()
+                    .map(|n| n.kind.as_str())
+                    .collect::<Vec<_>>(),
+                vec![crate::context::NOTE_OBJECTIVE_NOT_READ]
+            );
+            assert_eq!(open.notes[0].detail, detail);
+            let verdict = run_verdict(&open);
+            assert_eq!(
+                (verdict.outcome.as_str(), verdict.strict_outcome.as_str()),
+                ("unknown", "unknown"),
+                "{options}"
+            );
+            assert_eq!(verdict.realizable, None, "{options}");
+            assert_eq!(verdict.reason.as_deref(), Some(detail));
+            assert!(
+                verdict
+                    .notes
+                    .iter()
+                    .any(|l| l.starts_with("objective-not-read: ")),
+                "{:?}",
+                verdict.notes
+            );
         }
 
         // Unrealizable by default, realizable if the controller may idle: the API's own name.
@@ -5157,6 +5190,29 @@ context mixed {
                 && !hint.contains("--may-disable-all")
                 && !hint.contains("`controller` block"),
             "{hint}"
+        );
+        // The same hint is a typed note, and the verdict carries it: still `violated`.
+        assert_eq!(
+            lost.notes
+                .iter()
+                .map(|n| n.kind.as_str())
+                .collect::<Vec<_>>(),
+            vec![crate::context::NOTE_MAY_DISABLE_ALL_WOULD_CHANGE]
+        );
+        assert_eq!(&lost.notes[0].detail, hint);
+        let verdict = run_verdict(&lost);
+        assert_eq!(
+            (verdict.outcome.as_str(), verdict.realizable),
+            ("violated", Some(false))
+        );
+        assert!(
+            verdict
+                .notes
+                .iter()
+                .any(|l| l.starts_with("may-disable-all-would-change: ")
+                    && l.contains("set `options.may_disable_all` to `true` in the request")),
+            "{:?}",
+            verdict.notes
         );
 
         // A declared controller over a shape that is not read has no graph; the game has one.

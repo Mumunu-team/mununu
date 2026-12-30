@@ -83,7 +83,9 @@ pub struct RunVerdict {
     /// Why `strict_outcome` is not `outcome`, and what to declare. Present exactly then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict_reason: Option<String>,
-    /// Synthesis only: whether a controller exists. `outcome` is `holds` iff this is true.
+    /// Synthesis only: whether a controller exists. `outcome` is `holds` iff this is true and
+    /// `violated` iff it is false. Absent when synthesis did not decide (`outcome: unknown`,
+    /// mununu#1427): the report's `realizable: false` beside it is not "none exists".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realizable: Option<bool>,
     /// How many properties the run found and what each did.
@@ -631,7 +633,18 @@ impl RunVerdict {
             reason,
             strict_outcome,
             strict_reason,
-            realizable,
+            // SOUNDNESS: the object says `realizable` only where the run decided it, so a
+            // synthesis that gave no answer (the report's `outcome: unknown` beside its
+            // `realizable: false`) is never read as "no controller exists". Cases: every
+            // outcome x both values, in `synthesis_maps_realizable_and_carries_it`.
+            realizable: realizable.filter(|r| {
+                outcome
+                    == if *r {
+                        PropertyVerdict::Holds
+                    } else {
+                        PropertyVerdict::Violated
+                    }
+            }),
             counts,
             assumptions: assumptions_of(report, declared),
             exhaustive,
@@ -1192,6 +1205,66 @@ mod tests {
         // A dump with `realizable` and no `outcome` reads the same.
         let v = derive(json!({"realizable": false}));
         assert_eq!(v.outcome, PropertyVerdict::Violated);
+        // The object carries `realizable` exactly where the outcome is that answer: every
+        // outcome a report can spell x both values.
+        for outcome in ["holds", "violated", "unknown", "skipped"] {
+            for realizable in [true, false] {
+                let v = derive(json!({"outcome": outcome, "realizable": realizable}));
+                let decided = outcome == if realizable { "holds" } else { "violated" };
+                assert_eq!(
+                    v.realizable,
+                    decided.then_some(realizable),
+                    "{outcome}, realizable {realizable}"
+                );
+                assert_eq!(v.outcome.as_str(), outcome);
+            }
+        }
+    }
+
+    /// mununu#1427 — a synthesis that gave no answer (an `ltl` shape not read as a game): the
+    /// run is `unknown` with the report's reason, the strict outcome is `unknown`, the object
+    /// has no `realizable`, and the typed notes of the report are its notes, by the rule every
+    /// verb's notes follow.
+    #[test]
+    fn x1427_a_synthesis_that_is_not_decided_is_unknown_and_says_no_realizable() {
+        const WHY: &str = "Not decided: controller synthesis does not read the `ltl` objective";
+        let report = json!({
+            "success": true, "outcome": "unknown", "realizable": false, "detail": WHY,
+            "controller": null, "diagnostics": {"messages": [WHY]},
+            "notes": [{"kind": "objective-not-read", "level": SCOPE_CAVEAT,
+                       "summary": "no answer", "detail": WHY}],
+        });
+        let v = derive(report.clone());
+        assert_eq!(
+            (v.outcome, v.strict_outcome, v.realizable),
+            (PropertyVerdict::Unknown, PropertyVerdict::Unknown, None)
+        );
+        assert_eq!(v.reason.as_deref(), Some(WHY));
+        assert_eq!(v.strict_reason, None);
+        assert!(!v.exhaustive && v.counterexample.is_none());
+        assert_eq!(
+            (v.counts.found, v.counts.unknown, v.counts.violated),
+            (1, 1, 0)
+        );
+        assert_eq!(v.notes, ["objective-not-read: no answer"]);
+        assert!(v.headline().starts_with("unknown: Not decided"));
+        let doc = serde_json::to_value(&v).unwrap_or_default();
+        assert!(doc.get("realizable").is_none(), "{doc}");
+        assert_eq!(doc["strict_outcome"], json!("unknown"));
+        // An unrealizable answer the opt-in would change stays `violated`, with its note.
+        let v = derive(json!({
+            "success": true, "outcome": "violated", "realizable": false,
+            "notes": [{"kind": "may-disable-all-would-change", "level": SCOPE_CAVEAT,
+                       "summary": "a controller exists if it may disable", "detail": "…"}],
+        }));
+        assert_eq!(
+            (v.outcome, v.realizable),
+            (PropertyVerdict::Violated, Some(false))
+        );
+        assert_eq!(
+            v.notes,
+            ["may-disable-all-would-change: a controller exists if it may disable"]
+        );
     }
 
     #[test]
@@ -1792,6 +1865,14 @@ mod tests {
                             "violated",
                             "violated",
                         ),
+                        (
+                            // mununu#1427: a synthesis that gave no answer.
+                            "not decided",
+                            json!({"outcome": "unknown", "realizable": false,
+                                   "detail": "Not decided: …", "notes": []}),
+                            "unknown",
+                            "unknown",
+                        ),
                     ],
                 };
                 for (case, report, outcome, strict_undeclared) in reports {
@@ -1825,6 +1906,12 @@ mod tests {
                     let doc = serde_json::to_value(&v).unwrap_or_default();
                     assert_eq!(doc["strict_outcome"], json!(want), "{at}");
                     assert_eq!(doc.get("strict_reason").is_some(), want != outcome, "{at}");
+                    // `realizable` is in the object only for a decided synthesis.
+                    assert_eq!(
+                        doc.get("realizable").is_some(),
+                        report.get("realizable").is_some() && v.exhaustive,
+                        "{at}"
+                    );
                     seen += 1;
                 }
             }
@@ -1832,7 +1919,7 @@ mod tests {
         // 11 verbs x 3 declarations, each with the rows of its class.
         assert_eq!(
             seen,
-            3 * (7 + 3 + 6 * 5 + 3 * 2),
+            3 * (7 + 3 + 6 * 5 + 3 * 3),
             "the table covers every verb"
         );
         // The property class of every verb, pinned: a verb moved to another class moves rows.

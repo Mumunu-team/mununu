@@ -787,6 +787,16 @@ mod ci_gate_tests {
         assert_eq!(gate_code("violated", FailOn::None, false, Some(&no)), 0);
         assert_eq!(gate_code("violated", FailOn::None, true, Some(&no)), 2);
         assert_eq!(gate_code("holds", FailOn::None, true, Some(&yes)), 0);
+        // mununu#1427 — a synthesis that gave no answer is `unknown`: `0` by default, `3`
+        // under `--strict`, with the document (`--json`) and without it (text output).
+        let open = run_of(serde_json::json!({
+            "outcome": "unknown", "realizable": false, "detail": "Not decided: …",
+        }));
+        assert_eq!(open.realizable, None);
+        for run in [Some(&open), None] {
+            assert_eq!(gate_code("unknown", FailOn::None, false, run), 0);
+            assert_eq!(gate_code("unknown", FailOn::None, true, run), 3);
+        }
     }
 
     /// mununu#1410, the ruling of 2026-12-30 — `--strict` exits by `verdict.strict_outcome`;
@@ -9893,17 +9903,14 @@ fn gr1_rejected_flags(args: &ContextSynthesizeArgs) -> Vec<&'static (&'static st
 /// specification exits `0` as it always did, and `2` (the table's `violated`) under `--strict`.
 fn finish_synthesis<T: serde::Serialize>(
     report: &T,
-    realizable: bool,
+    outcome: &str,
     as_json: bool,
 ) -> Result<(), String> {
     let declared = mununu_core::run_verdict::DeclaredInputs::not_rtl();
     if as_json {
         emit_report(report, &declared, true)?;
     }
-    ci_gate_exit(
-        mununu_core::api::models::realizable_outcome(realizable),
-        FailOn::None,
-    );
+    ci_gate_exit(outcome, FailOn::None);
     Ok(())
 }
 
@@ -10011,7 +10018,11 @@ fn context_synthesize_gr1(args: &ContextSynthesizeArgs) -> Result<(), String> {
             .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
         say!("  JSON report written to {}", path.display());
     }
-    finish_synthesis(&doc, synth.realizable, as_json)
+    finish_synthesis(
+        &doc,
+        mununu_core::api::models::realizable_outcome(synth.realizable),
+        as_json,
+    )
 }
 
 fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
@@ -10279,6 +10290,8 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
                     say!("\n--- Controller ({format}) ---\n{native_content}");
                 }
             }
+        } else if synthesis.not_decided.is_some() {
+            eprintln!("  Note: --output-format ignored (synthesis gave no answer: not decided)");
         } else {
             eprintln!("  Note: --output-format ignored (specification is unrealizable)");
         }
@@ -10291,7 +10304,8 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
 
     finish_synthesis(
         &controller_synthesis_json(&args.automaton, &formula_name, &synthesis),
-        synthesis.realizable,
+        // `unknown` for a synthesis that gave no answer (mununu#1427): `--strict` exits 3.
+        synthesis.outcome(),
         as_json,
     )
 }

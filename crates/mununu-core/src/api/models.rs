@@ -208,8 +208,10 @@ pub struct ContextSynthesizeResponse {
     /// into `verdict.notes`: `no-controllable-step` when the answer is unrealizable and the
     /// formula restricts no controllable move (the answer is then about the plant as it
     /// stands, not about a controller), `may-disable-all` when the synthesis ran under
-    /// `options.may_disable_all`. Empty, and omitted, otherwise. The same texts are in
-    /// `diagnostics.messages`.
+    /// `options.may_disable_all`, `may-disable-all-would-change` when the answer is
+    /// unrealizable and that option would make it realizable, `objective-not-read` when the
+    /// outcome is `unknown` because the `ltl` objective is not read as a game. Empty, and
+    /// omitted, otherwise. The same texts are in `diagnostics.messages`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::context::SynthesisNote>,
 }

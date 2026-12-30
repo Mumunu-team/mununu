@@ -363,6 +363,18 @@ fn x1427_a_shape_that_is_not_read_is_not_decided() {
                     assert_eq!(s.controller.state_count(), 0, "{at}");
                     let reason = s.not_decided.as_deref().expect("a reason");
                     assert_eq!(s.diagnostics.messages, [reason], "{at}");
+                    // The reason is the one typed note, for the run-level verdict.
+                    let notes: Vec<(&str, &str)> = s
+                        .diagnostics
+                        .notes
+                        .iter()
+                        .map(|n| (n.kind.as_str(), n.detail.as_str()))
+                        .collect();
+                    assert_eq!(
+                        notes,
+                        [(mununu_core::context::NOTE_OBJECTIVE_NOT_READ, reason)],
+                        "{at}"
+                    );
                     for part in [
                         "Not decided",
                         "mununu limitation",
@@ -519,6 +531,20 @@ fn x1427_an_unrealizable_answer_names_the_opt_in_of_its_own_surface() {
                 });
                 assert!(text.contains(remedy), "{surface:?}: {text}");
                 assert!(text.contains("Standby"), "the state is named: {text}");
+                // The hint is typed where it is established: one note, the same text.
+                let typed: Vec<&mununu_core::context::SynthesisNote> = s
+                    .diagnostics
+                    .notes
+                    .iter()
+                    .filter(|n| n.kind == mununu_core::context::NOTE_MAY_DISABLE_ALL_WOULD_CHANGE)
+                    .collect();
+                assert_eq!(typed.len(), 1, "{mode:?} {formula}");
+                assert_eq!(typed[0].detail, text);
+                assert!(
+                    typed[0].summary.contains(remedy) && typed[0].summary.contains("Standby"),
+                    "{}",
+                    typed[0].summary
+                );
                 for (other, theirs) in remedies {
                     assert!(
                         other == surface || !text.contains(theirs),
@@ -537,6 +563,13 @@ fn x1427_an_unrealizable_answer_names_the_opt_in_of_its_own_surface() {
             SynthesisSurface::Cli,
         );
         assert!(!lost.realizable && hint(&lost).is_none());
+        assert!(
+            !lost
+                .diagnostics
+                .notes
+                .iter()
+                .any(|n| n.kind == mununu_core::context::NOTE_MAY_DISABLE_ALL_WOULD_CHANGE)
+        );
         // Already taken, and realizable: nothing to say.
         let won = synth_on(&r, "Modes", "l_g", mode, true, SynthesisSurface::Cli);
         assert!(won.realizable && hint(&won).is_none());

@@ -591,6 +591,14 @@ impl Context {
                     not_decided: Some(reason.to_owned()),
                     diagnostics: ControllerDiagnostics {
                         messages: vec![reason.to_owned()],
+                        // The same, typed, for the run-level verdict.
+                        notes: vec![SynthesisNote::scope(
+                            NOTE_OBJECTIVE_NOT_READ,
+                            "synthesis does not read this `ltl` objective as a game and gives \
+                             no answer for it: the run is not decided, which does not say that \
+                             no controller exists",
+                            reason,
+                        )],
                         ..Default::default()
                     },
                 });
@@ -1796,7 +1804,8 @@ pub struct ControllerDiagnostics {
 #[cfg_attr(feature = "api", derive(schemars::JsonSchema))]
 pub struct SynthesisNote {
     /// Machine-stable category, kebab-case: [`NOTE_NO_CONTROLLABLE_STEP`],
-    /// [`NOTE_MAY_DISABLE_ALL`].
+    /// [`NOTE_MAY_DISABLE_ALL`], [`NOTE_MAY_DISABLE_ALL_WOULD_CHANGE`],
+    /// [`NOTE_OBJECTIVE_NOT_READ`].
     pub kind: String,
     /// `"scope-caveat"`: the note says what the answer is about.
     pub level: String,
@@ -1812,6 +1821,15 @@ pub const NOTE_NO_CONTROLLABLE_STEP: &str = "no-controllable-step";
 
 /// The kind of the note of a synthesis that ran under `may_disable_all` (mununu#1412).
 pub const NOTE_MAY_DISABLE_ALL: &str = "may-disable-all";
+
+/// The kind of the note of an unrealizable answer under the default reading that
+/// `may_disable_all` would turn realizable (mununu#1427): some state's controllable moves are
+/// all bad.
+pub const NOTE_MAY_DISABLE_ALL_WOULD_CHANGE: &str = "may-disable-all-would-change";
+
+/// The kind of the note of a synthesis that gave no answer because the `ltl` objective has no
+/// game reading (mununu#1427); the run is `unknown` and this is why.
+pub const NOTE_OBJECTIVE_NOT_READ: &str = "objective-not-read";
 
 impl SynthesisNote {
     /// A note that narrows what the answer is about.
@@ -2474,13 +2492,25 @@ impl Context {
             0 => String::new(),
             n => format!(" and {n} more"),
         };
-        diagnostics.messages.push(format!(
+        let remedy = options.surface.may_disable_all_remedy();
+        let message = format!(
             "A controller exists if it may disable every controllable move of a state: in \
              {shown}{more} every controllable move is bad, and by default a controller must \
              leave one controllable move wherever the plant has one. To let it withhold them \
-             all and stay in the state, {}.",
-            options.surface.may_disable_all_remedy()
+             all and stay in the state, {remedy}."
+        );
+        // The same, typed, for the run-level verdict: this `violated` is for the default
+        // reading.
+        diagnostics.notes.push(SynthesisNote::scope(
+            NOTE_MAY_DISABLE_ALL_WOULD_CHANGE,
+            &format!(
+                "the answer is for a controller that must leave one controllable move wherever \
+                 the plant has one; a controller exists if it may disable every controllable \
+                 move of a state ({shown}{more}): to allow that, {remedy}"
+            ),
+            &message,
         ));
+        diagnostics.messages.push(message);
     }
 }
 

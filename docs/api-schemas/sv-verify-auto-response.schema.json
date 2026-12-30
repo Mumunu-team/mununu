@@ -1317,7 +1317,7 @@
           "type": "string"
         },
         "realizable": {
-          "description": "Synthesis only: whether a controller exists. `outcome` is `holds` iff this is true.",
+          "description": "Synthesis only: whether a controller exists. `outcome` is `holds` iff this is true and `violated` iff it is false. Absent when synthesis did not decide (`outcome: unknown`, mununu#1427): the report's `realizable: false` beside it is not \"none exists\".",
           "type": [
             "boolean",
             "null"
