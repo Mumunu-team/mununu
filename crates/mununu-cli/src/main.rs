@@ -45,6 +45,13 @@ struct Cli {
     /// `MUNUNU_DEPLOYMENT_CONFIG`.
     #[arg(long = "deployment-config", global = true, value_name = "FILE")]
     deployment_config: Option<PathBuf>,
+    /// Exit non-zero unless the run's verdict is `holds`: an `unknown` or `skipped` run and a
+    /// run that found no property exit `3`, a violated property or an unrealisable synthesis
+    /// exits `2`. It is `--fail-on unknown` applied to the run-level `verdict.outcome`, on
+    /// every verb, and it overrides `--fail-on`. Also `MUNUNU_STRICT=1`. Without it the exit
+    /// codes are what they were.
+    #[arg(long, global = true)]
+    strict: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -255,11 +262,159 @@ fn worst_verdict<'a>(verdicts: impl IntoIterator<Item = &'a str>) -> &'static st
 }
 
 /// Exit the process with the CI-gate code for `verdict` under `fail_on` (no-op
-/// return when the code is `0`, so the caller falls through to `Ok`).
+/// return when the code is `0`, so the caller falls through to `Ok`). The ONE gate of every
+/// verb: `--strict` and the run-level verdict are applied here ([`gate_code`]).
 fn ci_gate_exit(verdict: &str, fail_on: FailOn) {
-    let code = ci_exit_code(verdict, fail_on);
+    let run = recorded_run_verdict();
+    let code = gate_code(verdict, fail_on, strict_mode(), run.as_ref());
     if code != 0 {
         std::process::exit(code);
+    }
+}
+
+/// `--strict` / `MUNUNU_STRICT=1`, set once in `main`.
+static STRICT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The run-level verdict of the report this process printed ([`emit_report`]), for the gate.
+static RUN_VERDICT: std::sync::Mutex<Option<mununu_core::run_verdict::RunVerdict>> =
+    std::sync::Mutex::new(None);
+
+fn strict_mode() -> bool {
+    STRICT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the run is strict: the flag, or `MUNUNU_STRICT` set to anything but empty, `0`,
+/// `false`, `no` or `off`.
+fn strict_from(flag: bool, env: Option<&str>) -> bool {
+    flag || env.is_some_and(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+fn record_run_verdict(verdict: mununu_core::run_verdict::RunVerdict) {
+    // A poisoned lock means a panic elsewhere already decided the exit; the gate then falls back
+    // to the verb's own verdict.
+    if let Ok(mut slot) = RUN_VERDICT.lock() {
+        *slot = Some(verdict);
+    }
+}
+
+fn recorded_run_verdict() -> Option<mununu_core::run_verdict::RunVerdict> {
+    RUN_VERDICT.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// The exit code of a run: the verb's own `verdict` under `fail_on`, as it always was, with the
+/// two things the run-level object adds.
+///
+/// * Not strict: [`ci_exit_code`], unchanged. One addition, asked for by mununu#1416: under
+///   `--fail-on unknown` a run that found no property exits `3` (it used to fold to a pass).
+/// * Strict: `--fail-on unknown` applied to the RUN's outcome, which counts a `skipped`
+///   property, an assertion that was not translated and an empty run as `unknown`. Expressed
+///   through the same table: `2` violated (an unrealisable synthesis is `violated`), `3` unknown.
+fn gate_code(
+    verdict: &str,
+    fail_on: FailOn,
+    strict: bool,
+    run: Option<&mununu_core::run_verdict::RunVerdict>,
+) -> i32 {
+    use mununu_core::verdict::PropertyVerdict;
+    if !strict {
+        let code = ci_exit_code(verdict, fail_on);
+        let empty_run = run.is_some_and(|r| {
+            r.outcome == PropertyVerdict::Unknown
+                && r.reason.as_deref() == Some(mununu_core::run_verdict::NO_PROPERTIES_FOUND)
+        });
+        return if code == 0 && fail_on == FailOn::Unknown && empty_run {
+            ci_exit_code("unknown", FailOn::Unknown)
+        } else {
+            code
+        };
+    }
+    // `skipped` is not a pass under the strict contract; the table has no code of its own for
+    // it, so it takes `unknown`'s.
+    let not_a_pass = |v: &str| match v {
+        "holds" => "holds",
+        "violated" => "violated",
+        _ => "unknown",
+    };
+    let own = not_a_pass(verdict);
+    let of_run = run.map_or(own, |r| not_a_pass(r.outcome.as_str()));
+    ci_exit_code(worst_verdict([own, of_run]), FailOn::Unknown)
+}
+
+/// Print a verdict verb's report with the run-level `verdict` object attached
+/// ([`mununu_core::run_verdict::RunVerdict::derive`], the one builder), and record the object
+/// for the gate. `report` is serialised as it always was: the object is its last member and
+/// nothing else moves.
+fn emit_report<T: serde::Serialize>(
+    report: &T,
+    declared: &mununu_core::run_verdict::DeclaredInputs,
+    pretty: bool,
+) -> Result<(), String> {
+    use mununu_core::run_verdict::{RunVerdict, splice_into};
+    let text = if pretty {
+        serde_json::to_string_pretty(report)
+    } else {
+        serde_json::to_string(report)
+    }
+    .map_err(|e| format!("serialize report: {e}"))?;
+    let value: serde_json::Value =
+        serde_json::to_value(report).map_err(|e| format!("serialize report: {e}"))?;
+    let verdict = RunVerdict::derive(&value, declared);
+    let out = splice_into(&text, &verdict, pretty).ok_or_else(|| {
+        "mununu defect (please report): the report is not a JSON object, so the run-level \
+         `verdict` could not be added"
+            .to_string()
+    })?;
+    println!("{out}");
+    record_run_verdict(verdict);
+    Ok(())
+}
+
+/// The run-level verdict of a report that is NOT printed as JSON (a verb's text output), recorded
+/// for the gate so `--strict` reads the same object on both output forms.
+fn record_report_verdict<T: serde::Serialize>(
+    report: &T,
+    declared: &mununu_core::run_verdict::DeclaredInputs,
+) -> Result<mununu_core::run_verdict::RunVerdict, String> {
+    let value = serde_json::to_value(report).map_err(|e| format!("serialize report: {e}"))?;
+    let verdict = mununu_core::run_verdict::RunVerdict::derive(&value, declared);
+    record_run_verdict(verdict.clone());
+    Ok(verdict)
+}
+
+/// The declarations of an RTL verb, for [`emit_report`].
+fn rtl_declared(resets: &[String], pins: &[String]) -> mununu_core::run_verdict::DeclaredInputs {
+    mununu_core::run_verdict::DeclaredInputs::rtl(resets, pins)
+}
+
+/// mununu#1410 item 2 — the first line of an RTL verb's human output when no reset is declared:
+/// what that means and the flag that declares one. `stdout_is_json` sends it to stderr, so a
+/// program reading the document on stdout is not handed prose. Nothing is inferred, so no
+/// candidate is named: the design's inputs are the candidates, and `--reset` on a name that is
+/// not an input lists them.
+fn announce_undeclared_reset(resets: &[String], reset_flag: Option<&str>, stdout_is_json: bool) {
+    if !resets.is_empty() {
+        return;
+    }
+    let line = match reset_flag {
+        Some(flag) => format!(
+            "no reset declared: a reset input is free like any other input, so this result is \
+             not about the design after reset. Declare it with `{flag} SIGNAL=low|high` (the \
+             level at which it is active)."
+        ),
+        None => "no reset declared, and this verb has no flag to declare one (a mununu \
+                 limitation, nothing to change in the design): a reset input is free like any \
+                 other input, so this result is not about the design after reset."
+            .to_string(),
+    };
+    if stdout_is_json {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
     }
 }
 
@@ -510,6 +665,90 @@ mod ci_gate_tests {
                     "the verdict gate must never produce the expectation code"
                 );
             }
+        }
+    }
+
+    fn run_of(report: serde_json::Value) -> mununu_core::run_verdict::RunVerdict {
+        mununu_core::run_verdict::RunVerdict::derive(
+            &report,
+            &mununu_core::run_verdict::DeclaredInputs::not_rtl(),
+        )
+    }
+
+    /// The exit contract over what varies: the verb's own verdict × `--fail-on` × strict × the
+    /// run-level verdict. Not strict, the code is `ci_exit_code`'s for every cell (the default
+    /// did not move); strict, everything but `holds` is non-zero.
+    #[test]
+    fn the_gate_is_unchanged_by_default_and_strict_fails_everything_but_holds() {
+        let runs = [
+            None,
+            Some(run_of(serde_json::json!({"outcome": "holds"}))),
+            Some(run_of(
+                serde_json::json!({"properties": [{"name": "p", "outcome": "holds"}]}),
+            )),
+            Some(run_of(serde_json::json!({"properties": [
+                {"name": "p", "outcome": "holds"}, {"name": "q", "outcome": "skipped"},
+            ]}))),
+            Some(run_of(serde_json::json!({
+                "properties": [{"name": "p", "outcome": "holds"}],
+                "unsupported": [{"name": "u"}],
+            }))),
+        ];
+        for verdict in ["holds", "violated", "unknown", "skipped"] {
+            for fail_on in [FailOn::Violated, FailOn::Unknown, FailOn::None] {
+                for run in &runs {
+                    assert_eq!(
+                        gate_code(verdict, fail_on, false, run.as_ref()),
+                        ci_exit_code(verdict, fail_on),
+                        "{verdict} under {fail_on:?}: the default exit code moved"
+                    );
+                    let strict = gate_code(verdict, fail_on, true, run.as_ref());
+                    let run_holds = run.as_ref().is_none_or(|r| r.outcome.as_str() == "holds");
+                    let want = match verdict {
+                        "violated" => 2,
+                        "holds" if run_holds => 0,
+                        _ => 3,
+                    };
+                    assert_eq!(strict, want, "{verdict} under {fail_on:?}, strict, {run:?}");
+                }
+            }
+        }
+    }
+
+    /// mununu#1416 — a run that found no property: `0` by default as before, `3` under
+    /// `--fail-on unknown` (asked for by the issue) and under `--strict`.
+    #[test]
+    fn a_run_that_found_no_property_fails_fail_on_unknown_and_strict() {
+        let empty = run_of(serde_json::json!({"properties": [], "unsupported": []}));
+        assert_eq!(gate_code("holds", FailOn::Violated, false, Some(&empty)), 0);
+        assert_eq!(gate_code("holds", FailOn::None, false, Some(&empty)), 0);
+        assert_eq!(gate_code("holds", FailOn::Unknown, false, Some(&empty)), 3);
+        for fail_on in [FailOn::Violated, FailOn::Unknown, FailOn::None] {
+            assert_eq!(gate_code("holds", fail_on, true, Some(&empty)), 3);
+        }
+    }
+
+    /// mununu#1415 — synthesis has no `--fail-on` (the gate is called with `none`): an
+    /// unrealisable specification exits `0` by default and `2` under `--strict`.
+    #[test]
+    fn an_unrealisable_synthesis_exits_zero_by_default_and_two_when_strict() {
+        let no = run_of(serde_json::json!({"outcome": "violated", "realizable": false}));
+        let yes = run_of(serde_json::json!({"outcome": "holds", "realizable": true}));
+        assert_eq!(gate_code("violated", FailOn::None, false, Some(&no)), 0);
+        assert_eq!(gate_code("violated", FailOn::None, true, Some(&no)), 2);
+        assert_eq!(gate_code("holds", FailOn::None, true, Some(&yes)), 0);
+    }
+
+    #[test]
+    fn strict_is_the_flag_or_the_variable() {
+        assert!(!strict_from(false, None));
+        assert!(strict_from(true, None));
+        for on in ["1", "true", "yes", " 1 "] {
+            assert!(strict_from(false, Some(on)), "{on:?}");
+        }
+        for off in ["", "0", "false", "no", "off", "FALSE"] {
+            assert!(!strict_from(false, Some(off)), "{off:?}");
+            assert!(strict_from(true, Some(off)), "the flag wins over {off:?}");
         }
     }
 
@@ -3074,6 +3313,12 @@ struct ContextSynthesizeArgs {
     /// Path where a JSON summary of the synthesis result should be written.
     #[arg(long = "dump-json", value_name = "FILE")]
     dump_json: Option<PathBuf>,
+    /// Print the synthesis report as ONE JSON document on stdout: what `--dump-json FILE`
+    /// writes, plus the run-level `verdict` object (`verdict.outcome`, `verdict.realizable`).
+    /// The prose this verb prints goes to stderr. An unrealisable specification exits `0`, as
+    /// it always did; under `--strict` it exits `2`.
+    #[arg(long)]
+    json: bool,
     /// Path where a controller-only DSL snapshot should be written.
     #[arg(long = "emit-dsl", value_name = "FILE")]
     emit_dsl: Option<PathBuf>,
@@ -3166,6 +3411,10 @@ fn main() {
         }
     }
     enforce_licence(&cli);
+    STRICT.store(
+        strict_from(cli.strict, std::env::var("MUNUNU_STRICT").ok().as_deref()),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     if let Err(err) = dispatch(cli.command) {
         eprintln!("{err}");
         std::process::exit(1);
@@ -3406,11 +3655,9 @@ fn handle_verify(args: VerifyArgs) -> Result<(), String> {
 
     let report = verify_project(&config, &base_dir).map_err(|e| format!("{e}"))?;
 
+    let declared = mununu_core::run_verdict::DeclaredInputs::not_rtl();
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
+        emit_report(&report, &declared, true)?;
     } else {
         println!("verify report — project `{}`:", report.project);
         println!(
@@ -3576,6 +3823,11 @@ fn handle_verify(args: VerifyArgs) -> Result<(), String> {
         }
     }
 
+    if !args.json {
+        // The run's verdict, last: a project that declares no property is not a pass.
+        let verdict = record_report_verdict(&report, &declared)?;
+        println!("verdict: {}", verdict.headline());
+    }
     // mununu#595 — a vacuous conditional verdict is not a pass either: it reads `unknown`.
     let worst = if report.property_verdicts.iter().any(|v| !v.satisfied()) {
         "violated"
@@ -3893,6 +4145,7 @@ fn liveness_json(inv: &[mununu_core::adapter::fsm_scan::FsmLivenessFinding]) -> 
 /// peer of the API `POST /api/v1/btor2/game`. Exits non-zero (via `--fail-on`) on `unrealizable` (mapped
 /// to the `violated` verdict class); `realizable` maps to `holds`.
 fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
+    announce_undeclared_reset(&args.reset, Some("--reset"), true);
     use mununu_core::adapter::btor2::symbolic_bitblast::{
         exact_two_player_buchi_realizable, exact_two_player_buchi_strategy,
         exact_two_player_reach_realizable, exact_two_player_recurrence_stall_lasso,
@@ -4026,7 +4279,7 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
                 .map_err(|e| format!("serialize holds_under: {e}"))?;
         }
     }
-    print_json_summary(&summary)?;
+    emit_report(&summary, &rtl_declared(&args.reset, &[]), true)?;
 
     ci_gate_exit(outcome, args.ci.fail_on);
     Ok(())
@@ -4036,6 +4289,7 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
 /// 3-valued engine and print the canonical verdict as JSON. Surface peer of the API
 /// `POST /api/v1/btor2/verify-recoverability`.
 fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<(), String> {
+    announce_undeclared_reset(&args.reset, Some("--reset"), true);
     use mununu_core::adapter::btor2::symbolic_bitblast::ExactSymbolicOptions;
     use mununu_core::adapter::recoverability::{
         parse_config_value_specs, parse_extra_predicate, recoverability_property_str,
@@ -4118,10 +4372,7 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         }
     }
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).map_err(|e| format!("serialize summary: {e}"))?
-    );
+    emit_report(&summary, &rtl_declared(&args.reset, &args.pin), true)?;
     ci_gate_exit(verdict.as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -4212,15 +4463,9 @@ fn btor2_verify_justice(args: Btor2VerifyJusticeArgs) -> Result<(), String> {
         })).collect::<Vec<_>>(),
     });
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string(&summary).map_err(|e| format!("serialize: {e}"))?
-        );
+        emit_report(&summary, &rtl_declared(&[], &[]), false)?;
     } else {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&summary).map_err(|e| format!("serialize: {e}"))?
-        );
+        emit_report(&summary, &rtl_declared(&[], &[]), true)?;
     }
     ci_gate_exit(worst, args.ci.fail_on);
     Ok(())
@@ -4294,10 +4539,7 @@ fn btor2_verify_liveness(args: Btor2LivenessOneArgs) -> Result<(), String> {
     });
     attach_lift_notes(&mut summary, &atom_range_notes(&content, &atoms))?;
     let summary = with_member_notes(summary, &outcome);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).map_err(|e| format!("serialize summary: {e}"))?
-    );
+    emit_report(&summary, &rtl_declared(&[], &[]), true)?;
     ci_gate_exit(PropertyVerdict::from(verdict).as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -4328,10 +4570,7 @@ fn btor2_verify_liveness_all(args: Btor2VerifyLivenessAllArgs) -> Result<(), Str
         "responses": per_response_decided_by(&args.responses, &outcomes),
     });
     attach_lift_notes(&mut summary, &atom_range_notes(&content, &atoms))?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).map_err(|e| format!("serialize summary: {e}"))?
-    );
+    emit_report(&summary, &rtl_declared(&[], &[]), true)?;
     ci_gate_exit(PropertyVerdict::from(verdict).as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -4384,10 +4623,7 @@ fn btor2_verify_liveness_under_fairness(
     });
     attach_lift_notes(&mut summary, &atom_range_notes(&content, &atoms))?;
     let summary = with_member_notes(summary, &outcome);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).map_err(|e| format!("serialize summary: {e}"))?
-    );
+    emit_report(&summary, &rtl_declared(&[], &[]), true)?;
     ci_gate_exit(PropertyVerdict::from(verdict).as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -4497,7 +4733,7 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
             "contradiction": false,
             "detail": detail,
         });
-        print_json_summary(&summary)?;
+        emit_report(&summary, &rtl_declared(&[], &[]), true)?;
         ci_gate_exit(verdict.as_str(), args.ci.fail_on);
         return Ok(());
     }
@@ -4542,11 +4778,7 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
                 .map(mununu_core::api::models::TraceReplayFailureView::from)
                 .collect::<Vec<_>>(),
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&summary)
-                .map_err(|e| format!("serialize summary: {e}"))?
-        );
+        emit_report(&summary, &rtl_declared(&[], &[]), true)?;
         ci_gate_exit(o.verdict, args.ci.fail_on);
         return Ok(());
     }
@@ -4649,11 +4881,14 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
             "bmc_depth": depth,
             "bmc_stopped": stopped,
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&summary)
-                .map_err(|e| format!("serialize summary: {e}"))?
-        );
+        emit_report(
+            &summary,
+            &mununu_core::run_verdict::DeclaredInputs {
+                bound: Some(u64::from(args.bmc_k)),
+                ..rtl_declared(&[], &[])
+            },
+            true,
+        )?;
         ci_gate_exit(verdict, args.ci.fail_on);
         return Ok(());
     }
@@ -4759,10 +4994,7 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
         "trace_unavailable_reason": trace_unavailable_reason,
         "trace_replay_failed": trace_replay_failed,
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).map_err(|e| format!("serialize summary: {e}"))?
-    );
+    emit_report(&summary, &rtl_declared(&[], &[]), true)?;
     ci_gate_exit(
         PropertyVerdict::from(outcome.verdict).as_str(),
         args.ci.fail_on,
@@ -5077,6 +5309,7 @@ fn read_lift_overrides(entries: &[String]) -> Result<Vec<(String, String)>, Stri
 }
 
 fn sv_verify_auto(args: SvVerifyAutoArgs) -> Result<(), String> {
+    announce_undeclared_reset(&args.reset, Some("--reset"), args.json);
     use mununu_core::adapter::btor2::kmts_lift::MustEdgeInference;
     use mununu_core::adapter::slang::verify_auto::{PortfolioMode, VerifyAutoOptions};
     use mununu_core::planner::verify_auto;
@@ -5222,11 +5455,18 @@ fn sv_verify_auto(args: SvVerifyAutoArgs) -> Result<(), String> {
         Some(dir) => emit_replay_testbenches(dir, &args, &sources, &report)?,
         None => std::collections::BTreeMap::new(),
     };
+    let declared = rtl_declared(&args.reset, &args.pin);
     if args.json {
-        render_verify_auto_json(&report, &expectation_result, &replays)?;
+        render_verify_auto_json(&report, &expectation_result, &replays, &declared)?;
     } else {
         render_verify_auto_text(&report, &replays);
         render_expectations_text(&expectation_result);
+        // The run's verdict, last: a run that found no property is not a pass (mununu#1416).
+        let verdict = record_report_verdict(
+            &mununu_core::api::models::SvVerifyAutoResponse::from(&report),
+            &declared,
+        )?;
+        println!("verdict: {}", verdict.headline());
     }
     // mununu#537 — when the caller DECLARED expectations, they supersede the verdict gate.
     //
@@ -5776,6 +6016,7 @@ fn render_verify_auto_json(
     report: &mununu_core::adapter::slang::verify_auto::AutoVerifyReport,
     expectations: &Option<mununu_core::adapter::slang::expectations::ExpectationResult>,
     replays: &std::collections::BTreeMap<String, CliReplayRow>,
+    declared: &mununu_core::run_verdict::DeclaredInputs,
 ) -> Result<(), String> {
     // mununu#536 — serialize the SAME type the HTTP API returns, via the one shared conversion
     // (`impl From<&AutoVerifyReport> for SvVerifyAutoResponse`).
@@ -5820,11 +6061,7 @@ fn render_verify_auto_json(
             });
         }
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&view).map_err(|e| format!("serialize report: {e}"))?
-    );
-    Ok(())
+    emit_report(&view, declared, true)
 }
 
 /// Shared CEGAR parameters for the CLI handlers. Both `btor2 cegar`
@@ -6478,7 +6715,15 @@ fn handle_context(command: ContextCommand) -> Result<(), String> {
         ContextCommand::Summarize(args) => context_summarize(args),
         ContextCommand::Predicates(args) => context_predicates(args),
         ContextCommand::Eval(args) => context_eval(args),
-        ContextCommand::Synth(args) => context_synthesize(args),
+        ContextCommand::Synth(args) => {
+            // mununu#1415 — under `--json` an error is a JSON document too, as on the other verbs.
+            let as_json = args.json;
+            let file = args.context.display().to_string();
+            match context_synthesize(args) {
+                Err(e) if as_json => exit_with_json_error("context-synth", &file, &e),
+                other => other,
+            }
+        }
         ContextCommand::Graph(args) => context_graph(args),
     }
 }
@@ -7649,6 +7894,7 @@ fn sv_verify_liveness(args: SvVerifyLivenessArgs) -> Result<(), String> {
 }
 
 fn sv_verify_liveness_impl(args: SvVerifyLivenessArgs) -> Result<(), String> {
+    announce_undeclared_reset(&[], None, true);
     use mununu_core::adapter::sv_verify::sv_verify_liveness as core_sv_verify_liveness;
     use mununu_core::verdict::PropertyVerdict;
 
@@ -7691,7 +7937,7 @@ fn sv_verify_liveness_impl(args: SvVerifyLivenessArgs) -> Result<(), String> {
         notes: mununu_core::adapter::liveness_rescue::member_notes(&outcome),
         lift_notes: mununu_core::api::models::lift_note_views(&lift_notes),
     };
-    print_typed_report(&report)?;
+    emit_report(&report, &rtl_declared(&[], &[]), true)?;
     ci_gate_exit(PropertyVerdict::from(verdict).as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -7715,6 +7961,7 @@ fn sv_verify_liveness_all(args: SvVerifyLivenessAllArgs) -> Result<(), String> {
 }
 
 fn sv_verify_liveness_all_impl(args: SvVerifyLivenessAllArgs) -> Result<(), String> {
+    announce_undeclared_reset(&[], None, true);
     use mununu_core::adapter::liveness_rescue::response_conjunction_property;
     use mununu_core::adapter::sv_verify::sv_verify_liveness_all as core_sv_verify_liveness_all;
     use mununu_core::verdict::PropertyVerdict;
@@ -7731,7 +7978,7 @@ fn sv_verify_liveness_all_impl(args: SvVerifyLivenessAllArgs) -> Result<(), Stri
         responses: per_response_decided_by(&args.responses, &outcomes),
         lift_notes: mununu_core::api::models::lift_note_views(&lift_notes),
     };
-    print_typed_report(&report)?;
+    emit_report(&report, &rtl_declared(&[], &[]), true)?;
     ci_gate_exit(PropertyVerdict::from(verdict).as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -7753,6 +8000,7 @@ fn sv_verify_recoverability(args: SvVerifyRecoverabilityArgs) -> Result<(), Stri
 }
 
 fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(), String> {
+    announce_undeclared_reset(&args.reset, Some("--reset"), true);
     use mununu_core::adapter::recoverability::{
         parse_config_value_specs, parse_extra_predicate, recoverability_property_str,
     };
@@ -7824,7 +8072,7 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
         report.trace = a.trace;
     }
 
-    print_typed_report(&report)?;
+    emit_report(&report, &rtl_declared(&args.reset, &args.pin), true)?;
     ci_gate_exit(verdict.as_str(), args.ci.fail_on);
     Ok(())
 }
@@ -8860,7 +9108,11 @@ fn print_context_eval_json(
     if !notes.is_empty() {
         doc["notes"] = serde_json::json!(notes);
     }
-    print_json_summary(&doc)?;
+    emit_report(
+        &doc,
+        &mununu_core::run_verdict::DeclaredInputs::not_rtl(),
+        true,
+    )?;
     ci_gate_exit(outcome, fail_on);
     Ok(())
 }
@@ -9387,7 +9639,33 @@ fn gr1_rejected_flags(args: &ContextSynthesizeArgs) -> Vec<&'static (&'static st
         .collect()
 }
 
+/// The end of `context synth`, both paths (mununu#1415): under `--json` the report with the
+/// run-level `verdict`, then the gate. Synthesis has no `--fail-on`: an unrealisable
+/// specification exits `0` as it always did, and `2` (the table's `violated`) under `--strict`.
+fn finish_synthesis<T: serde::Serialize>(
+    report: &T,
+    realizable: bool,
+    as_json: bool,
+) -> Result<(), String> {
+    let declared = mununu_core::run_verdict::DeclaredInputs::not_rtl();
+    if as_json {
+        emit_report(report, &declared, true)?;
+    }
+    ci_gate_exit(
+        mununu_core::api::models::realizable_outcome(realizable),
+        FailOn::None,
+    );
+    Ok(())
+}
+
 fn context_synthesize_gr1(args: &ContextSynthesizeArgs) -> Result<(), String> {
+    // mununu#1415 — under `--json` stdout is the one JSON document; the prose goes to stderr.
+    let as_json = args.json;
+    macro_rules! say {
+        ($($t:tt)*) => {
+            if as_json { eprintln!($($t)*) } else { println!($($t)*) }
+        };
+    }
     // mununu#541 — refuse what this path cannot do, rather than accepting it and exiting 0.
     let rejected = gr1_rejected_flags(args);
     if !rejected.is_empty() {
@@ -9420,69 +9698,71 @@ fn context_synthesize_gr1(args: &ContextSynthesizeArgs) -> Result<(), String> {
 
     let synth = mununu_core::adapter::gr1_synth::synthesise_gr1_from_ir(&ir, "gr1_controller")?;
 
-    println!("GR(1) controller synthesis ({}):", args.context.display());
+    say!("GR(1) controller synthesis ({}):", args.context.display());
     if !args.automaton.is_empty() {
         // Visible rather than silent, and a warning rather than an error, because clap REQUIRES the
         // flag for this subcommand — see the note above `read_to_string`.
-        println!(
+        say!(
             "  note: --automaton '{}' is ignored on the gr1 path (the game comes from the TLSF \
              spec, not a named automaton); it is required by the subcommand, so it is warned about \
              rather than refused",
             args.automaton
         );
     }
-    println!(
+    say!(
         "  Realizable: {}",
         if synth.realizable { "yes" } else { "no" }
     );
-    println!(
+    say!(
         "  Game: {} states, {} monitor bit(s)",
-        synth.n_game_states, synth.n_monitor_bits
+        synth.n_game_states,
+        synth.n_monitor_bits
     );
     for note in &synth.notes {
-        println!("  note: {note}");
+        say!("  note: {note}");
     }
     if let Some(sv) = &synth.controller_sv {
         if let Some(path) = &args.emit_sv {
             std::fs::write(path, sv)
                 .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
-            println!("  Controller SystemVerilog written to {}", path.display());
+            say!("  Controller SystemVerilog written to {}", path.display());
         } else {
-            println!(
+            say!(
                 "  Controller synthesized ({} lines of SV); pass --emit-sv <FILE> to write it",
                 sv.lines().count()
             );
         }
     } else if synth.realizable {
-        println!("  (no controller emitted — see notes)");
+        say!("  (no controller emitted — see notes)");
     }
     // mununu#541 — the machine-readable contract rosf consumes. Written LAST so a write failure
     // cannot mask a synthesis error, and reported so the file's absence is never silent: the defect
     // this closes was `--dump-json` accepted, exit 0, and no file on disk.
+    let doc = serde_json::json!({
+        "verb": "context-synth",
+        "controller_mode": "gr1",
+        "source": args.context.display().to_string(),
+        "outcome": mununu_core::api::models::realizable_outcome(synth.realizable),
+        "realizable": synth.realizable,
+        "game": {
+            "states": synth.n_game_states,
+            "monitor_bits": synth.n_monitor_bits,
+        },
+        "controller": {
+            "emitted": synth.controller_sv.is_some(),
+            "sv_lines": synth.controller_sv.as_ref().map(|sv| sv.lines().count()),
+            "written_to": args.emit_sv.as_ref().map(|p| p.display().to_string()),
+        },
+        "notes": synth.notes,
+    });
     if let Some(path) = args.dump_json.as_ref() {
-        let doc = serde_json::json!({
-            "verb": "context-synth",
-            "controller_mode": "gr1",
-            "source": args.context.display().to_string(),
-            "realizable": synth.realizable,
-            "game": {
-                "states": synth.n_game_states,
-                "monitor_bits": synth.n_monitor_bits,
-            },
-            "controller": {
-                "emitted": synth.controller_sv.is_some(),
-                "sv_lines": synth.controller_sv.as_ref().map(|sv| sv.lines().count()),
-                "written_to": args.emit_sv.as_ref().map(|p| p.display().to_string()),
-            },
-            "notes": synth.notes,
-        });
         let text = serde_json::to_string_pretty(&doc)
             .map_err(|e| format!("failed to serialise the synthesis report: {e}"))?;
         std::fs::write(path, text)
             .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
-        println!("  JSON report written to {}", path.display());
+        say!("  JSON report written to {}", path.display());
     }
-    Ok(())
+    finish_synthesis(&doc, synth.realizable, as_json)
 }
 
 fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
@@ -9492,6 +9772,44 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
     let cli_mode = parse_cli_controller_mode(&args.controller_mode, args.extract_strategy)?;
     if cli_mode == mununu_core::context::ControllerMode::Gr1 {
         return context_synthesize_gr1(&args);
+    }
+    // mununu#1415 — under `--json` stdout is the one JSON document; the prose goes to stderr.
+    let as_json = args.json;
+    macro_rules! say {
+        ($($t:tt)*) => {
+            if as_json { eprintln!($($t)*) } else { println!($($t)*) }
+        };
+    }
+    if as_json {
+        // Each of these prints to stdout, where `--json` puts the one document.
+        let to_stdout: &[(&str, bool, &str)] = &[
+            (
+                "--output-format",
+                args.output_format.is_some() && args.emit_native.is_none(),
+                "add `--emit-native FILE` so the controller goes to a file",
+            ),
+            (
+                "--print-structure",
+                matches!(args.print_structure, Some(None)),
+                "give it a file: `--print-structure FILE`",
+            ),
+            (
+                "--print-ctxdsl",
+                matches!(args.print_ctxdsl, Some(None)),
+                "give it a file: `--print-ctxdsl FILE`",
+            ),
+            (
+                "--soundness-report",
+                args.soundness_report,
+                "run it without `--json`",
+            ),
+        ];
+        if let Some((flag, _, remedy)) = to_stdout.iter().find(|(_, set, _)| *set) {
+            return Err(format!(
+                "`--json` prints one JSON document on stdout and `{flag}` prints there too: \
+                 {remedy}."
+            ));
+        }
     }
     let PreparedEvalContext {
         realized,
@@ -9586,19 +9904,21 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
     let initial_count = controller.initial_states().len();
     let state_count = controller.state_count();
 
-    println!(
+    say!(
         "Controller synthesis for formula '{}' over automaton '{}':",
-        formula_name, args.automaton
+        formula_name,
+        args.automaton
     );
-    println!(
+    say!(
         "  Realizable: {}",
         if synthesis.realizable { "yes" } else { "no" }
     );
-    println!(
+    say!(
         "  Controller states: {} (initial: {})",
-        state_count, initial_count
+        state_count,
+        initial_count
     );
-    println!(
+    say!(
         "  Alphabet: {}",
         if controllable_alphabet.is_empty() {
             "(none)".to_owned()
@@ -9606,12 +9926,15 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
             controllable_alphabet.join(", ")
         }
     );
-    println!(
+    say!(
         "  Structural hash: 0x{hash:016x}",
         hash = controller.structural_hash()
     );
 
-    render_controller_diagnostics(&synthesis.diagnostics);
+    // Under `--json` the document carries the diagnostics.
+    if !as_json {
+        render_controller_diagnostics(&synthesis.diagnostics);
+    }
 
     // Soundness trust-level warning for liveness on over-approximate models
     if realized_formula.alternation_depth >= 2 {
@@ -9636,7 +9959,7 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
 
     if let Some(path) = args.dump_json.as_ref() {
         write_controller_json(path, &args.automaton, &formula_name, &synthesis)?;
-        println!("  JSON summary written to {}", path.display());
+        say!("  JSON summary written to {}", path.display());
     }
 
     if let Some(path) = args.emit_dsl.as_ref() {
@@ -9647,7 +9970,7 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
             realized_formula.raw.as_str(),
             controller,
         )?;
-        println!("  Controller DSL written to {}", path.display());
+        say!("  Controller DSL written to {}", path.display());
     }
 
     if let Some(path) = args.dump_diagnostics.as_ref() {
@@ -9657,7 +9980,7 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
             .diagnostics
             .write_sidecar_dsl(path)
             .map_err(|err| format!("failed to write diagnostics sidecar: {err}"))?;
-        println!("  Diagnostics sidecar written to {}", path.display());
+        say!("  Diagnostics sidecar written to {}", path.display());
     }
 
     // Emit controller in native format if requested
@@ -9696,9 +10019,9 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
                         .map_err(|err| format!("failed to prepare native output path: {err}"))?;
                     std::fs::write(path, &native_content)
                         .map_err(|err| format!("failed to write native controller: {err}"))?;
-                    println!("  Controller ({format}) written to {}", path.display());
+                    say!("  Controller ({format}) written to {}", path.display());
                 } else {
-                    println!("\n--- Controller ({format}) ---\n{native_content}");
+                    say!("\n--- Controller ({format}) ---\n{native_content}");
                 }
             }
         } else {
@@ -9711,7 +10034,11 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
         print_context_structure(&realized.context, output_path)?;
     }
 
-    Ok(())
+    finish_synthesis(
+        &controller_synthesis_json(&args.automaton, &formula_name, &synthesis),
+        synthesis.realizable,
+        as_json,
+    )
 }
 
 fn print_soundness_report(
@@ -9963,7 +10290,19 @@ fn write_controller_json(
 ) -> Result<(), String> {
     ensure_parent_dir(path)
         .map_err(|err| format!("failed to prepare JSON output directory: {err}"))?;
+    let payload = controller_synthesis_json(automaton, formula, synthesis);
+    let rendered = serde_json::to_string_pretty(&payload)
+        .map_err(|err| format!("failed to serialise controller summary: {err}"))?;
+    fs::write(path, rendered).map_err(|err| format!("failed to write controller JSON: {err}"))?;
+    Ok(())
+}
 
+/// The synthesis report: what `--dump-json FILE` writes and `--json` prints.
+fn controller_synthesis_json(
+    automaton: &str,
+    formula: &str,
+    synthesis: &ControllerSynthesis,
+) -> ControllerSynthesisJson {
     let controller = &synthesis.controller;
     let mut controllable_alphabet = controller.alphabet();
     controllable_alphabet.sort();
@@ -10020,7 +10359,7 @@ fn write_controller_json(
             .then_with(|| a.target.cmp(&b.target))
     });
 
-    let payload = ControllerSynthesisJson {
+    ControllerSynthesisJson {
         automaton: automaton.to_owned(),
         formula: formula.to_owned(),
         outcome: mununu_core::api::models::realizable_outcome(synthesis.realizable),
@@ -10034,12 +10373,7 @@ fn write_controller_json(
             transitions,
         },
         diagnostics: synthesis.diagnostics.to_json_value(),
-    };
-
-    let rendered = serde_json::to_string_pretty(&payload)
-        .map_err(|err| format!("failed to serialise controller summary: {err}"))?;
-    fs::write(path, rendered).map_err(|err| format!("failed to write controller JSON: {err}"))?;
-    Ok(())
+    }
 }
 
 fn write_controller_ctxdsl(
@@ -11232,6 +11566,7 @@ mod gr1_flag_guard_tests {
             emit_sv: None,
             dump_diagnostics: None,
             print_structure: None,
+            json: false,
             print_ctxdsl: None,
             output_format: None,
             emit_native: None,
@@ -11277,6 +11612,7 @@ mod gr1_flag_guard_tests {
             emit_sv: None,
             dump_diagnostics: None,
             print_structure: None,
+            json: false,
             print_ctxdsl: None,
             output_format: None,
             emit_native: None,

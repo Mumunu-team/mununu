@@ -10,7 +10,7 @@ Every verdict is one of `holds` / `violated` / `unknown` / `skipped`; a definite
 
 ## 1. In CI: the verify verbs are gates
 
-> **Source of truth:** [`FailOn` / `ci_exit_code` / `worst_verdict`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-cli/src/main.rs) — surface: CLI.
+> **Source of truth:** [`FailOn` / `ci_exit_code` / `worst_verdict` / `gate_code`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-cli/src/main.rs) — surface: CLI.
 
 Every verify verb — `btor2 verify` / `verify-liveness` / `verify-recoverability`, the SV-direct `sv verify-liveness` / `verify-recoverability`, `sv verify-auto`, the structural checks `sv lint` / `check-fsm` / `cdc-lint`, and `context eval` (since 0.5: `holds` iff every initial state satisfies the formula, `--sanity` findings count as `unknown`) — maps its verdict to a **process exit code**, so a workflow step fails on a real violation with no JSON parsing.
 
@@ -24,6 +24,8 @@ Every verify verb — `btor2 verify` / `verify-liveness` / `verify-recoverabilit
 | `64` | **usage error** — the command line itself was rejected (an unknown flag, a missing argument, a bad value), `EX_USAGE`. Until 0.5 this was clap's `2`, the same code as VIOLATED. |
 
 - **`--fail-on <violated \| unknown \| none>`** picks the gate policy (default `violated`). An undecided `unknown` does **not** fail the build by default — it is "not decided," not "broken." Use `--fail-on unknown` for a strict gate that also fails on `⊥`, or `--fail-on none` for report-only (always exit `0`).
+- **`--strict`** (global; `MUNUNU_STRICT=1`) exits non-zero unless the run's verdict is `holds`: `3` for an `unknown` or `skipped` run and for a run that found no property, `2` for a violated property or an unrealisable `context synth`. It overrides `--fail-on`. Without it the exit codes are the table's, as before. A gate that must not pass on "not decided" passes `--strict`.
+- **Read `verdict.outcome`.** Every verdict verb's JSON carries one `verdict` object for the whole run: its `outcome`, the `reason` when that is `unknown` or `skipped`, the per-outcome `counts`, and the `assumptions` the result rests on (`resets` is `"none-declared"` when no `--reset` was passed, and the result is then not about the design after reset). An empty `properties` list is `unknown` with reason `no properties found`, not a pass. Full description: [`docs/api-schemas/verdict.md`](https://github.com/Mumunu-team/mununu/blob/main/docs/api-schemas/verdict.md) §"Reading a result".
 - **`--quiet`** (global) suppresses the `logs/mununu.log` workspace file and the startup banner — errors only to stderr, so the workspace stays clean and stdout is the JSON.
 
 ### A GitHub Actions workflow
@@ -43,15 +45,18 @@ jobs:
       # Fail the PR if the FSM can no longer get back to idle.
       - name: recoverability gate
         run: |
-          mununu --quiet sv verify-recoverability rtl/fsm.sv --target "state_q == 0"
+          mununu --quiet --strict sv verify-recoverability rtl/fsm.sv --reset rst_ni=low --target "state_q == 0"
       # Verify the module's own assertions; fail on any violation, allow ⊥.
+      # (`--strict` instead would also fail on ⊥, on a skipped property and on a module
+      # with no assertion.)
       - name: assertion gate
         run: |
           mununu --quiet sv verify-auto rtl/fsm.sv --reset rst_ni=low --json \
             | tee verify-auto.json
+          jq -e '.verdict.outcome != "violated"' verify-auto.json
 ```
 
-`sv verify-auto` gates on the **worst** property verdict (`violated` > `unknown` > `holds`; a `skipped` property counts as pass). The `--json` stream carries the per-property detail for a summary or `jq` step.
+`sv verify-auto` gates on the **worst** property verdict (`violated` > `unknown` > `holds`; a `skipped` property counts as pass). Under `--strict` it gates on `verdict.outcome`, where a `skipped` property, an assertion that was not translated and an empty run are `unknown`. The `--json` stream carries the per-property detail for a summary or `jq` step.
 
 ### The zero-input FSM auto-scan (`check-fsm`)
 
@@ -107,18 +112,23 @@ An RTL-writing agent has two request styles:
 ```jsonc
 POST /api/v1/sv/verify-auto
 { "lift": { "source": "module m(...); ... assert property (...); endmodule" },
+  "resets": ["rst_ni=low"],                   // the level at which the reset is ACTIVE
   "must_edge_inference": "smt-hyper-must" }   // sound νμ verdicts; every field but lift.source optional
 // → { "properties": [ { "name": "...", "outcome": "holds"|"violated"|"unknown"|"skipped" } ],
-//     "unsupported": [ ... ], "notes": [ ... ] }
+//     "unsupported": [ ... ], "notes": [ ... ],
+//     "verdict": { "outcome": "holds"|"violated"|"unknown", "reason": "...", "counts": { ... },
+//                  "assumptions": { "resets": [ { "signal": "rst_ni", "active": "low" } ], ... } } }
 ```
 
 **Name any property — including the branching ones SVA cannot express — in one call:**
 
 ```jsonc
 POST /api/v1/sv/verify-recoverability
-{ "lift": { "source": "module m(...); endmodule" }, "target": "state_q == 0" }
-// → { "outcome": "holds"|"violated"|"unknown", "property": "AG EF (state_q == 0)" }
+{ "lift": { "source": "module m(...); endmodule" }, "target": "state_q == 0", "resets": ["rst_ni=low"] }
+// → { "outcome": "holds"|"violated"|"unknown", "property": "AG EF (state_q == 0)", "verdict": { ... } }
 ```
+
+**The `verdict` object is the contract on this surface**: read `verdict.outcome`, and treat `unknown` (a module with no assertion included) as not passed. Without `resets` the response says `"resets": "none-declared"`, and its result is not about the design after reset.
 
 `POST /api/v1/sv/verify-liveness` (`{request, grant}`) and `/api/v1/sv/verify-recoverability` round out the family; the safety of a module's assertions is `POST /api/v1/sv/verify-auto` (`/sv/verify-bad` was removed in 2026-11: the lift reads the design with its assertions ignored, so nothing could reach the portfolio through it). All return the canonical `outcome`, so the agent gates on `outcome === "violated"`. Every `sv` route takes the design as one `lift` object (`source`, `additional_sources`, `top`, `params`, `lift_overrides`, `cutpoints`, `merge_clock_domains`), the API peer of the CLI's shared lift flags.
 

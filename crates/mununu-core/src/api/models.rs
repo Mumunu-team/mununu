@@ -185,6 +185,7 @@ impl Default for DiagnosticsOptions {
 /// Response from controller synthesis
 #[derive(Debug, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct ContextSynthesizeResponse {
+    /// The request ran. It says nothing about the verdict: read `verdict.outcome`.
     pub success: bool,
     /// The verdict envelope: `holds` iff a controller exists (`realizable`), else `violated`.
     pub outcome: String,
@@ -617,6 +618,7 @@ impl ContextVerifyRequest {
 /// Response from context verification
 #[derive(Debug, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct ContextVerifyResponse {
+    /// The request ran. It says nothing about the verdict: read `verdict.outcome`.
     pub success: bool,
     /// The worst `outcome` over `results`, with a sanity finding counting as `unknown` when no
     /// formula is `violated` (the same reading as `context eval`'s exit code).
@@ -3850,6 +3852,7 @@ pub struct VacuityView {
 /// viewer. Mirrors [`crate::adapter::btor2::cegar::CegarTrace`].
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Btor2CegarResponse {
+    /// The request ran. It says nothing about what the refinement decided.
     pub success: bool,
     /// Per-iteration refinement records (iteration 0 = initial evaluation).
     pub iterations: Vec<CegarIterationView>,

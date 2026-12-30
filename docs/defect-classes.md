@@ -1094,3 +1094,27 @@ The seams and controls, same file unless said:
 **Enumerating tests:** `x1411_only_a_holds_over_an_unreachable_antecedent_is_withheld` (every outcome × every vacuity kind, at the one function), `x1411_the_vacuity_question_is_the_assertion_with_a_false_consequent` (every assertion shape the translator forms a question for, and those it does not), `x1411_a_pass_over_an_unreachable_antecedent_is_reported_unknown_with_the_reason` (the check on a model: vacuous, reachable, no antecedent, violated, a portfolio member, a second pass); end to end `e2e_x1411_an_assertion_whose_antecedent_is_unreachable_is_not_reported_holds` (image only).
 
 **Why no gate saw it:** no test asked what a pass would say with its consequent replaced by `false`. The antecedent check existed since the fault posture and ran only for countermeasure chains under a posture, and it left the verdict as it was.
+
+### `run-result-read-from-parts`
+
+**What varies:** the verb, and with it where a caller has to look to learn what the run as a whole decided: a run-level `outcome`, a list of per-property outcomes it must fold itself, a `realizable` flag, the exit code. Each reading has a hole a correct report can fall into: an empty list folds to a pass, a `skipped` row is not a failure, an unrealisable synthesis exits `0`, and an assumption the verdict rests on (no reset declared) sits in a note beside it. The rule: every verdict verb's report carries one `verdict` object, built by one function from the report itself (`RunVerdict::derive`), and `unknown` and `skipped` are never a pass in it. No existing field or default exit code changes.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| `sv verify-auto` on a module with no assertion: `properties: []`, exit `0` | `verdict.outcome` `unknown`, reason `no properties found`; exit `3` under `--fail-on unknown` and `--strict` | mununu#1416 |
+| a `verify` project that declares no property | the same | mununu#1416 |
+| `btor2 verify-liveness --justice` on a design with no `justice` line | already an error (exit `1`) | already correct |
+| `context eval --sanity` with no formula | the report's run-level `outcome` is the sanity check's; the object mirrors it | already correct |
+| a property `skipped`, or an assertion not translated, beside properties that hold | `verdict.outcome` `unknown` with the count and the first one's reason; exit `0` by default as before, `3` under `--strict` | mununu#1416 |
+| an RTL verb with no reset declared (`sv verify-recoverability` `holds` on a design with a trap state) | the verdict is unchanged; `verdict.assumptions.resets` is `"none-declared"` and the first line of the human output says so and names `--reset` | mununu#1410 |
+| a reset declared | `verdict.assumptions.resets` lists it with its polarity | mununu#1410 |
+| a declared or pinned reset that leaves no reachable state outside reset (wrong polarity, `--pin rst_n=0`) | `holds`, with the assumption visible in the object; not detected | open (mununu#1410 item 3) |
+| `sv verify-liveness`, which takes no reset declaration | `"none-declared"`, and the line says the verb has no flag | open (mununu#1410) |
+| `context synth`: no `--json`; unrealisable exits `0` | `--json` prints what `--dump-json` writes plus the object; unrealisable exits `2` under `--strict`, `0` by default as before | mununu#1415 |
+| the single-property verbs (`sv`/`btor2` `verify-liveness`, `verify-recoverability`, `btor2 verify`, `btor2 game`) and `context eval` | the object mirrors their run-level `outcome` | here, no verdict moved |
+| the advisory verbs (`sv lint`, `cdc-lint`, `check-fsm`, `mutate`, `plan`, the `cegar` drivers) | no object: they report findings, not a verdict | out of the class |
+| a `safety_cube_results` row that is `violated` in a `verify` project while every `property_verdicts` row holds | the object says `violated`; the default exit code reads `property_verdicts` only and is unchanged | open |
+
+**Enumerating tests:** `the_run_outcome_is_the_worst_of_the_properties` and `a_run_that_found_no_property_is_unknown_with_the_reason` (the builder, every list a verb reports under), `the_reset_assumption_is_in_the_object_for_every_declaration_state`, `every_verdict_route_answers_with_the_run_verdict_and_it_agrees_with_the_report` (every HTTP route of `VERDICT_VERBS` this host can run; the table fails on a route with no row), `e2e_every_sv_verdict_route_answers_with_the_run_verdict` (the three routes that lift SystemVerilog, in the image), `every_verdict_verb_prints_the_run_verdict_and_default_exit_codes_are_unchanged` (the CLI), `the_gate_is_unchanged_by_default_and_strict_fails_everything_but_holds` (every outcome × every `--fail-on` × strict).
+
+**Why no gate saw it:** each verb's report was tested for its own shape, and no test asked the question a caller asks of all of them: "did the run pass". The trial that found it gave the same task to two outside sessions; both read `outcome` and the exit code and reported a design with a trap state recoverable.

@@ -172,6 +172,43 @@ fn tool_success<T: serde::Serialize>(value: &T, text: String) -> CallToolResult 
     result
 }
 
+/// The `context_eval` result: the HTTP body for the same request, `verdict` member included
+/// (the route gains it in [`crate::api::server`], this tool here, both from
+/// [`crate::run_verdict::RunVerdict::derive`]), and a text that LEADS with the run's verdict: an
+/// `unknown` run is never presented as a success.
+fn context_eval_success(response: &ContextVerifyResponse) -> CallToolResult {
+    let mut value = match serde_json::to_value(response) {
+        Ok(v) => v,
+        Err(e) => {
+            return tool_error(&ApiError::Internal {
+                message: format!("the response did not serialize: {e}"),
+                source: None,
+            });
+        }
+    };
+    let verdict = crate::run_verdict::RunVerdict::attach(
+        &mut value,
+        &crate::run_verdict::DeclaredInputs::not_rtl(),
+    );
+    let text = match &verdict {
+        // The summary's first line is the bare outcome; the run's verdict, with its reason,
+        // takes its place.
+        Some(v) => {
+            let summary = summary(response);
+            let rest = summary.split_once('\n').map_or("", |(_, rest)| rest);
+            if rest.is_empty() {
+                format!("verdict: {}", v.headline())
+            } else {
+                format!("verdict: {}\n{rest}", v.headline())
+            }
+        }
+        None => summary(response),
+    };
+    let mut result = CallToolResult::structured(value);
+    result.content = vec![ContentBlock::text(text)];
+    result
+}
+
 /// Run an op on the blocking pool under the call's budget. The budget changes what the tool
 /// REPORTS, never what the engine decides: a call over it is an error naming the budget, and the
 /// engine thread finishes on its own, as a timed-out HTTP request's does (`spawn_blocking` cannot
@@ -251,7 +288,7 @@ impl ServerHandler for MununuMcp {
                     })
                     .await
                     {
-                        Ok(response) => tool_success(&response, summary(&response)),
+                        Ok(response) => context_eval_success(&response),
                         Err(error) => tool_error(&error),
                     }
                 }
@@ -569,8 +606,17 @@ context violated_props {
                 Some(ContentBlock::Text(t)) => t.text.clone(),
                 other => panic!("{label}: a text block, got {other:?}"),
             };
-            let outcome = body["outcome"].as_str().expect("an outcome");
-            assert!(text.starts_with(outcome), "{label}: {text}");
+            // The text leads with the run's verdict, the one the structured content carries.
+            let outcome = body["verdict"]["outcome"].as_str().expect("a run verdict");
+            assert_eq!(
+                outcome,
+                body["outcome"].as_str().expect("an outcome"),
+                "{label}"
+            );
+            assert!(
+                text.starts_with(&format!("verdict: {outcome}")),
+                "{label}: {text}"
+            );
             assert_eq!(
                 text.lines().count(),
                 1 + body["results"].as_array().map(|r| r.len()).unwrap_or(0),

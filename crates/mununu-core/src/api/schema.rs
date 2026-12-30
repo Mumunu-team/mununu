@@ -37,6 +37,43 @@ use super::models::{
     SvVerifyLivenessRequest, SvVerifyRecoverabilityReport, SvVerifyRecoverabilityRequest,
 };
 
+/// JSON Schema for the run-level `verdict` object ([`crate::run_verdict::RunVerdict`]) that every
+/// verdict verb's report carries.
+pub fn run_verdict_schema() -> serde_json::Value {
+    serde_json::to_value(schema_for!(crate::run_verdict::RunVerdict))
+        .expect("RunVerdict schema must serialise as JSON")
+}
+
+/// A verdict verb's response schema with the `verdict` member it is served with. The Rust
+/// response type does not hold the member: it is added where the report is printed
+/// (`mununu_core::api::server`, the CLI's `emit_report`, the MCP tool), by one builder, so the
+/// schema gains it here, in one place too.
+fn with_run_verdict(mut schema: serde_json::Value) -> serde_json::Value {
+    let mut object = run_verdict_schema();
+    let definitions = object
+        .as_object_mut()
+        .and_then(|o| o.remove("definitions"))
+        .unwrap_or(serde_json::Value::Null);
+    if let Some(o) = object.as_object_mut() {
+        o.remove("$schema");
+        o.remove("title");
+    }
+    if let serde_json::Value::Object(definitions) = definitions {
+        for (name, definition) in definitions {
+            schema["definitions"][name] = definition;
+        }
+    }
+    schema["definitions"]["RunVerdict"] = object;
+    schema["properties"][crate::run_verdict::VERDICT_KEY] = serde_json::json!({
+        "description": "The run-level verdict: the answer for the whole run, built from this \
+            report by one function. Read `verdict.outcome`; `unknown` and `skipped` are not \
+            `holds`. Present on every response the CLI (`--json`), the HTTP API and the MCP \
+            tool serve.",
+        "allOf": [{ "$ref": "#/definitions/RunVerdict" }],
+    });
+    schema
+}
+
 /// JSON Schema (Draft 2019-09) for `POST /api/v1/sv/verify-auto` request bodies.
 pub fn sv_verify_auto_request_schema() -> serde_json::Value {
     serde_json::to_value(schema_for!(SvVerifyAutoRequest))
@@ -45,8 +82,10 @@ pub fn sv_verify_auto_request_schema() -> serde_json::Value {
 
 /// JSON Schema (Draft 2019-09) for `POST /api/v1/sv/verify-auto` responses.
 pub fn sv_verify_auto_response_schema() -> serde_json::Value {
-    serde_json::to_value(schema_for!(SvVerifyAutoResponse))
-        .expect("SvVerifyAutoResponse schema must serialise as JSON")
+    with_run_verdict(
+        serde_json::to_value(schema_for!(SvVerifyAutoResponse))
+            .expect("SvVerifyAutoResponse schema must serialise as JSON"),
+    )
 }
 
 /// JSON Schema for [`crate::api::models::SvPlanResponse`] (roadmap J2).
@@ -75,20 +114,26 @@ pub fn context_eval_request_schema() -> serde_json::Value {
 
 /// JSON Schema for `POST /api/v1/context/eval` responses and `mununu context eval --json` ([`ContextVerifyResponse`], 0.5).
 pub fn context_eval_response_schema() -> serde_json::Value {
-    serde_json::to_value(schema_for!(ContextVerifyResponse))
-        .expect("ContextVerifyResponse schema must serialise as JSON")
+    with_run_verdict(
+        serde_json::to_value(schema_for!(ContextVerifyResponse))
+            .expect("ContextVerifyResponse schema must serialise as JSON"),
+    )
 }
 
 /// JSON Schema for `POST /api/v1/context/synth` responses ([`ContextSynthesizeResponse`], 0.5).
 pub fn context_synth_response_schema() -> serde_json::Value {
-    serde_json::to_value(schema_for!(ContextSynthesizeResponse))
-        .expect("ContextSynthesizeResponse schema must serialise as JSON")
+    with_run_verdict(
+        serde_json::to_value(schema_for!(ContextSynthesizeResponse))
+            .expect("ContextSynthesizeResponse schema must serialise as JSON"),
+    )
 }
 
 /// JSON Schema for `POST /api/v1/btor2/game` responses ([`Btor2GameResponse`], 0.5).
 pub fn btor2_game_response_schema() -> serde_json::Value {
-    serde_json::to_value(schema_for!(Btor2GameResponse))
-        .expect("Btor2GameResponse schema must serialise as JSON")
+    with_run_verdict(
+        serde_json::to_value(schema_for!(Btor2GameResponse))
+            .expect("Btor2GameResponse schema must serialise as JSON"),
+    )
 }
 
 /// JSON Schema for `POST /api/v1/btor2/cegar` and `/sv/cegar` responses ([`Btor2CegarResponse`], 0.5).
@@ -122,20 +167,26 @@ pub fn licence_status_schema() -> serde_json::Value {
 /// parses is stdout. Publishing it here puts it under the same drift detector as the HTTP wire
 /// types, which is the point — an ad-hoc `json!` literal is exactly what it replaces.
 pub fn sv_verify_recoverability_report_schema() -> serde_json::Value {
-    serde_json::to_value(schema_for!(SvVerifyRecoverabilityReport))
-        .expect("SvVerifyRecoverabilityReport schema must serialise as JSON")
+    with_run_verdict(
+        serde_json::to_value(schema_for!(SvVerifyRecoverabilityReport))
+            .expect("SvVerifyRecoverabilityReport schema must serialise as JSON"),
+    )
 }
 
 /// mununu#541 — JSON Schema for the `sv verify-liveness` CLI report (`--json`).
 pub fn sv_verify_liveness_report_schema() -> serde_json::Value {
-    serde_json::to_value(schema_for!(SvVerifyLivenessReport))
-        .expect("SvVerifyLivenessReport schema must serialise as JSON")
+    with_run_verdict(
+        serde_json::to_value(schema_for!(SvVerifyLivenessReport))
+            .expect("SvVerifyLivenessReport schema must serialise as JSON"),
+    )
 }
 
 /// mununu#541 — JSON Schema for the `sv verify-liveness --response` CLI report (`--json`).
 pub fn sv_verify_liveness_all_report_schema() -> serde_json::Value {
-    serde_json::to_value(schema_for!(SvVerifyLivenessAllReport))
-        .expect("SvVerifyLivenessAllReport schema must serialise as JSON")
+    with_run_verdict(
+        serde_json::to_value(schema_for!(SvVerifyLivenessAllReport))
+            .expect("SvVerifyLivenessAllReport schema must serialise as JSON"),
+    )
 }
 
 /// JSON Schema for `POST /api/v1/btor2/verify` request bodies.
@@ -147,8 +198,10 @@ pub fn btor2_verify_request_schema() -> serde_json::Value {
 /// JSON Schema for `POST /api/v1/btor2/verify` responses. Also the response shape
 /// (the removed `POST /api/v1/sv/verify-bad` shared it — mununu#1074).
 pub fn btor2_verify_response_schema() -> serde_json::Value {
-    serde_json::to_value(schema_for!(Btor2VerifyResponse))
-        .expect("Btor2VerifyResponse schema must serialise as JSON")
+    with_run_verdict(
+        serde_json::to_value(schema_for!(Btor2VerifyResponse))
+            .expect("Btor2VerifyResponse schema must serialise as JSON"),
+    )
 }
 
 /// JSON Schema for `POST /api/v1/btor2/verify-liveness` request bodies.
@@ -161,8 +214,10 @@ pub fn btor2_verify_liveness_request_schema() -> serde_json::Value {
 /// shape for `/btor2/verify-liveness`, `/sv/verify-liveness`, and
 /// `/sv/verify-liveness`.
 pub fn btor2_verify_liveness_response_schema() -> serde_json::Value {
-    serde_json::to_value(schema_for!(Btor2VerifyLivenessResponse))
-        .expect("Btor2VerifyLivenessResponse schema must serialise as JSON")
+    with_run_verdict(
+        serde_json::to_value(schema_for!(Btor2VerifyLivenessResponse))
+            .expect("Btor2VerifyLivenessResponse schema must serialise as JSON"),
+    )
 }
 
 /// JSON Schema for `POST /api/v1/btor2/verify-recoverability` request bodies.
@@ -175,8 +230,10 @@ pub fn btor2_verify_recoverability_request_schema() -> serde_json::Value {
 /// response shape for `POST /api/v1/sv/verify-recoverability`. Includes the
 /// optional structured [`crate::verdict::VerdictRefinement`] tree.
 pub fn btor2_verify_recoverability_response_schema() -> serde_json::Value {
-    serde_json::to_value(schema_for!(Btor2VerifyRecoverabilityResponse))
-        .expect("Btor2VerifyRecoverabilityResponse schema must serialise as JSON")
+    with_run_verdict(
+        serde_json::to_value(schema_for!(Btor2VerifyRecoverabilityResponse))
+            .expect("Btor2VerifyRecoverabilityResponse schema must serialise as JSON"),
+    )
 }
 
 /// JSON Schema for `POST /api/v1/btor2/check-fsm` request bodies.
@@ -824,6 +881,14 @@ mod tests {
         drift_check(
             "docs/api-schemas/sv-verify-recoverability-request.schema.json",
             &sv_verify_recoverability_request_schema(),
+        );
+    }
+
+    #[test]
+    fn api_schema_drift_run_verdict() {
+        drift_check(
+            "docs/api-schemas/run-verdict.schema.json",
+            &run_verdict_schema(),
         );
     }
 

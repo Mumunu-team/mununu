@@ -18,6 +18,52 @@ Mununu's verify surfaces (CLI, HTTP API, UI) all speak one verdict vocabulary. T
 
 > **mununu#536 — this shape is also the CLI's.** `mununu sv verify-auto --json` emits the *same document* as the HTTP response; both go through one conversion, so the schema and the drift test cover both surfaces. Do not parse the human transcript: its layout is not a contract and has already broken a consumer's gate.
 
+## Reading a result
+
+> Source of truth: [`RunVerdict::derive`](../../crates/mununu-core/src/run_verdict.rs) · [`VERDICT_VERBS`](../../crates/mununu-core/src/run_verdict.rs) · [`gate_code`](../../crates/mununu-cli/src/main.rs) — surface: CLI+API (and the MCP tool `context_eval`)
+
+**Read `verdict.outcome`.** Every verdict verb's JSON carries one `verdict` object, the answer for the whole run, built by one function from the report it sits in. Nothing else in a report moved: the object is added as the last member. Its schema is [`run-verdict.schema.json`](run-verdict.schema.json).
+
+```json
+"verdict": {
+  "outcome": "unknown",
+  "reason": "no properties found",
+  "counts": { "found": 0, "holds": 0, "violated": 0, "unknown": 0, "skipped": 0, "unsupported": 0 },
+  "assumptions": { "resets": "none-declared", "pins": [], "start_condition": "design-initial-values", "assumes": [] },
+  "exhaustive": false,
+  "bound": null,
+  "notes": [],
+  "tool": { "version": "0.5.12", "build": "8e375c1e…" }
+}
+```
+
+| member | meaning |
+|---|---|
+| `outcome` | `holds`, `violated`, `unknown` or `skipped`. **`unknown` and `skipped` are not `holds`.** |
+| `reason` | present exactly when `outcome` is neither `holds` nor `violated`: why the run did not decide |
+| `realizable` | synthesis only (`context synth`, `btor2 game`): whether a controller exists. `outcome` is `holds` iff it is true |
+| `counts` | the properties the run found and what each did; `unsupported` counts the assertions it saw and did not translate |
+| `assumptions.resets` | the resets the run held inactive, as `[{ "signal", "active" }]` with `active` the level, `low` or `high`, at which the reset is active; `"none-declared"` on an RTL verb with no `--reset` / API `resets` (a reset input is then free like any other input, so the result is not about the design after reset); `"not-applicable"` on a verb that reads no RTL |
+| `assumptions.pins` | the inputs tied to a value |
+| `assumptions.start_condition` | `post-reset-of-declared-resets`, `design-initial-values` (no reset declared: each register at the initial value the design gives it, at any value where it gives none) or `model-initial-states` |
+| `assumptions.assumes` | the design's `assume` properties the run applied, by name |
+| `exhaustive` | true iff `outcome` is `holds` or `violated`: a statement about every run of the model. There is no bounded pass: a bounded search that finds nothing is `unknown` |
+| `bound` | `null` when `exhaustive`; the depth asked of a bounded search that did not decide (`btor2 verify --bmc-only --bmc-k N`) |
+| `counterexample` | when `violated`: the key path, in the same document, of the first counterexample (`properties[2].trace`, `trace`, `results[0].witness`) |
+| `notes` | scope information only, one line per scope note of the report. A note never withdraws a verdict |
+| `tool` | the version and build of the binary |
+
+The run's outcome is `violated` if any property is; else `unknown` if any property is `unknown` or `skipped`, if an assertion was not translated, or **if the run found no property** (reason `no properties found`); else `holds`. Where a report already has a run-level `outcome` (the single-property verbs, `context eval`, the synthesis verbs), the object says the same.
+
+The verbs that carry it: `sv verify-auto`, `sv verify-liveness`, `sv verify-recoverability`, `btor2 verify`, `btor2 verify-liveness`, `btor2 verify-recoverability`, `btor2 verify-liveness --justice`, `btor2 game`, `verify`, `context eval`, `context synth`, and the HTTP route of each (`btor2 verify-liveness --justice` has none). The advisory verbs (`sv lint`, `sv cdc-lint`, `sv check-fsm`, `btor2 check-fsm`, `sv mutate`, `sv plan`, `sv extract-sva`, the `cegar` drivers) do not: they report findings or the adequacy of a specification, not a verdict about a property of the design. An error document (`{ "verb", "file", "error" }`, exit `1`; an HTTP 4xx or 5xx) carries no `verdict`: the request did not run. `success`, where a response has it, means only that the request ran.
+
+**Exit codes.** They are unchanged by default: `0` unless a property is `violated` (`2`), `--fail-on unknown` adds `3` for an `unknown` property, and `1`, `4` and `64` mean a tool error, an unmet `--expect`, and a usage error. Two additions:
+
+- `--fail-on unknown` now also exits `3` when the run found no property.
+- **`--strict`** (any verb; `MUNUNU_STRICT=1`) exits non-zero unless `verdict.outcome` is `holds`: `3` for an `unknown` or `skipped` run, `2` for a violated property or an unrealisable synthesis. It is `--fail-on unknown` applied to the run's outcome rather than to each property, so it also fails a `skipped` property and an assertion that was not translated, and it overrides `--fail-on`. Expectations declared with `--expect…` still decide the exit code when present.
+
+A script that gates on mununu passes `--strict` and reads `verdict.outcome`.
+
 ### Which field is authoritative
 
 **`properties[]` is the verdict record. `notes[]` is commentary and must never be counted.**

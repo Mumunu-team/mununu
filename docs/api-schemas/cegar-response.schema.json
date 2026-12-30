@@ -860,6 +860,7 @@
       "type": "array"
     },
     "success": {
+      "description": "The request ran. It says nothing about what the refinement decided.",
       "type": "boolean"
     },
     "terminated_with": {

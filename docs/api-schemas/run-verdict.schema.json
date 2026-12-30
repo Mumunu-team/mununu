@@ -1,0 +1,264 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "DeclaredReset": {
+      "description": "One declared reset: the signal and the level at which it is ACTIVE (`low` or `high`). The run holds it at the other level.",
+      "properties": {
+        "active": {
+          "type": "string"
+        },
+        "signal": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "active",
+        "signal"
+      ],
+      "type": "object"
+    },
+    "ResetAssumption": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/definitions/DeclaredReset"
+          },
+          "type": "array"
+        },
+        {
+          "$ref": "#/definitions/ResetMarker"
+        }
+      ],
+      "description": "See [`RunAssumptions::resets`]."
+    },
+    "ResetMarker": {
+      "description": "See [`RunAssumptions::resets`].",
+      "enum": [
+        "none-declared",
+        "not-applicable"
+      ],
+      "type": "string"
+    },
+    "RunAssumptions": {
+      "description": "What a run assumed. Every member is something the caller declared or the report states.",
+      "properties": {
+        "assumes": {
+          "description": "The environment assumptions the run applied (the design's `assume` properties, by name).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "pins": {
+          "description": "The inputs the caller tied to a value, `SIGNAL=VALUE`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "resets": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ResetAssumption"
+            }
+          ],
+          "description": "The resets the run held inactive, or `\"none-declared\"` (an RTL run with no `--reset` / API `resets`: a reset is then an input like any other), or `\"not-applicable\"` (the verb reads no RTL)."
+        },
+        "start_condition": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/StartCondition"
+            }
+          ],
+          "description": "Where the runs of the model start."
+        }
+      },
+      "required": [
+        "assumes",
+        "pins",
+        "resets",
+        "start_condition"
+      ],
+      "type": "object"
+    },
+    "RunCounts": {
+      "description": "The per-outcome counts of a run. `found = holds + violated + unknown + skipped`; `unsupported` counts the assertions the run saw and did not translate, beside them.",
+      "properties": {
+        "found": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "holds": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "skipped": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unknown": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unsupported": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "violated": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "found",
+        "holds",
+        "skipped",
+        "unknown",
+        "unsupported",
+        "violated"
+      ],
+      "type": "object"
+    },
+    "StartCondition": {
+      "description": "Where the runs of the model start.",
+      "oneOf": [
+        {
+          "description": "RTL, a reset declared: the state the declared resets leave, each then held inactive. A register the reset does not write starts at any value.",
+          "enum": [
+            "post-reset-of-declared-resets"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "RTL, no reset declared: each register at the initial value the design gives it, at any value where it gives none; a reset input is free.",
+          "enum": [
+            "design-initial-values"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A model with declared initial states (CTXDSL, a `verify` project, a BTOR2 file's `init`).",
+          "enum": [
+            "model-initial-states"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ToolIdentity": {
+      "description": "The binary that produced a document.",
+      "properties": {
+        "build": {
+          "description": "The build tag (commit, `-dirty` when the tree was not clean); absent on a build with no recorded identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "One answer for a whole run. Added beside the report; no field of a report moved.",
+  "properties": {
+    "assumptions": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/RunAssumptions"
+        }
+      ],
+      "description": "What the run assumed about the environment and the start state."
+    },
+    "bound": {
+      "description": "The depth asked of a bounded search that did not decide (`btor2 verify --bmc-only --bmc-k N`). `null` when `exhaustive`, and when the run was not a bounded search.",
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "counterexample": {
+      "description": "When `violated`: the key path, in this document, of the first counterexample.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "counts": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/RunCounts"
+        }
+      ],
+      "description": "How many properties the run found and what each did."
+    },
+    "exhaustive": {
+      "description": "True iff the outcome is a statement about every run of the model: `holds` or `violated`. mununu has no bounded pass; a bounded search that finds nothing is `unknown`.",
+      "type": "boolean"
+    },
+    "notes": {
+      "description": "Scope information only: the report's scope notes, one line each.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "outcome": {
+      "description": "The run's outcome: the one field a caller needs. `unknown` and `skipped` are not `holds`.",
+      "enum": [
+        "holds",
+        "violated",
+        "unknown",
+        "skipped"
+      ],
+      "type": "string"
+    },
+    "realizable": {
+      "description": "Synthesis only: whether a controller exists. `outcome` is `holds` iff this is true.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "reason": {
+      "description": "Why the outcome is neither `holds` nor `violated`. Present exactly then.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tool": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ToolIdentity"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The binary that produced the document."
+    }
+  },
+  "required": [
+    "assumptions",
+    "counts",
+    "exhaustive",
+    "notes",
+    "outcome"
+  ],
+  "title": "RunVerdict",
+  "type": "object"
+}
