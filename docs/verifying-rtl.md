@@ -1136,8 +1136,8 @@ that toggles). A property that the engines answer HOLDS for under such assumptio
 complete run, and it is **not reported as `holds`**: the row is `unknown` with
 `bottom_reason.kind = "contradictory-assumptions"` (`determinism: "reproducible"`) and
 `vacuity.kind = "assumptions-contradictory"`, the run's `verdict.outcome` and
-`verdict.strict_outcome` are `unknown`, and the exit code is the one of an undecided run, with or
-without `--strict`. The reason names the assumptions applied and what to do: `--assumes check` to
+`verdict.strict_outcome` are `unknown`, and the exit code is the one of any undecided run (`3`
+under `--strict` or `--fail-on unknown`, `0` by default). The reason names the assumptions applied and what to do: `--assumes check` to
 see which assumption fails and at which cycle, `--assumes ignore` to judge the properties without
 them, or correct the `--reset` / `--pin` an assumption contradicts. Each such row also gets an
 `assumptions-contradictory` note and the `vacuous-guarantee` note every withheld pass gets.
