@@ -47,6 +47,11 @@ pub struct VerifyReport {
     pub safety_cube_notes: Vec<SafetyCubeNote>,
 }
 
+/// The level of a [`SafetyCubeNote`] read from a document that has none.
+fn info_level() -> String {
+    "info".to_string()
+}
+
 /// One note of a safety-cube run, with the source it belongs to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyCubeNote {
@@ -54,6 +59,11 @@ pub struct SafetyCubeNote {
     pub source_id: String,
     /// The note's category, as in the `sv verify-auto` report (`free-start-values`, …).
     pub kind: String,
+    /// `"info"` | `"scope-caveat"` | `"soundness-caveat"`, as in the `sv verify-auto` report.
+    /// The run's `verdict.notes` carries the notes at `scope-caveat` and above. A document
+    /// written before the member existed reads as `info`.
+    #[serde(default = "info_level")]
+    pub level: String,
     /// One line.
     pub summary: String,
     /// The explanation.

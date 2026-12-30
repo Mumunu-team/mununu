@@ -2085,8 +2085,10 @@ Both verdicts over a free start value are definite:
 
 The report says what was free, in two kinds of note:
 
-- `free-start-values`, once per run: how many registers start at any value, their names (the
-  first 32, then a count), and whether a reset was pinned.
+- `free-start-values`, once per run, a scope caveat (it was `info` until 2026-12-30; it is now
+  the level the other verbs give the same note, and the run's `verdict.notes` carries it): how
+  many registers start at any value, their names (the first 32, then a count), and whether a
+  reset was pinned.
   A storage cell the lift gives no name (a latch's state: yosys names the net the latch drives)
   is listed as `unnamed storage read by q`, by the named signals that read it, so the cell can
   be found in the RTL (mununu#1320; it was a BTOR2 node id, `n6`).

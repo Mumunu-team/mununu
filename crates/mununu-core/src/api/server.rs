@@ -132,6 +132,84 @@ fn port_ok(tail: &str) -> bool {
             .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// The request-body limit of the API, in bytes.
+pub const REQUEST_BODY_LIMIT: usize = 1_048_576;
+
+/// The run-level `verdict` object on every verdict route (mununu#1410, #1415, #1416): ONE place
+/// for all of them, so a route cannot answer without it. A successful JSON response of a route
+/// in [`crate::run_verdict::VERDICT_VERBS`] gains the object as its last member, built by
+/// [`crate::run_verdict::RunVerdict::derive`] from the response itself and from the request's
+/// `resets` / `pins` (a response does not echo them). Every byte the handler wrote stays where
+/// it was; an error response and every other route pass through untouched.
+async fn attach_run_verdict(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use crate::run_verdict::{DeclaredInputs, RunVerdict, splice_into, verb_for_route};
+    use axum::response::IntoResponse;
+
+    let Some(verb) = verb_for_route(request.uri().path()) else {
+        return next.run(request).await;
+    };
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, REQUEST_BODY_LIMIT).await else {
+        // The answer the JSON extractor gives a body past the limit.
+        return (
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "Failed to buffer the request body: length limit exceeded",
+        )
+            .into_response();
+    };
+    // A body that is not JSON is the handler's to refuse; it declares nothing.
+    let declared = DeclaredInputs::from_request(
+        verb,
+        &serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    );
+    let response = next
+        .run(axum::extract::Request::from_parts(
+            parts,
+            axum::body::Body::from(bytes),
+        ))
+        .await;
+    if !response.status().is_success() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return crate::api::error::ApiError::Internal {
+                message: format!("the response body could not be read: {e}"),
+                source: None,
+            }
+            .into_response();
+        }
+    };
+    let spliced = std::str::from_utf8(&bytes).ok().and_then(|text| {
+        let report: serde_json::Value = serde_json::from_str(text).ok()?;
+        splice_into(text, &RunVerdict::derive(&report, &declared), false)
+    });
+    match spliced {
+        Some(text) => {
+            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            axum::response::Response::from_parts(parts, axum::body::Body::from(text))
+        }
+        None => {
+            // Silence is a defect: a verdict route that answered something the object cannot be
+            // added to says so, in the log and in a header the caller can read.
+            tracing::warn!(
+                route = verb.route,
+                "the response is not a JSON object; no `verdict` member was added"
+            );
+            parts.headers.insert(
+                "x-mununu-verdict",
+                axum::http::HeaderValue::from_static("absent: the response is not a JSON object"),
+            );
+            axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
+        }
+    }
+}
+
 /// Create the API router. Public so the MCP seam test can drive a route in-process
 /// (`tower::ServiceExt::oneshot`) and compare its body with the tool's `structuredContent`.
 pub fn create_router() -> Router {
@@ -343,11 +421,12 @@ pub fn create_router_with_limits(limits: &ApiLimits) -> Router {
             post(handlers::codesign_emit_chaotic_stub_handler),
         )
         .merge(limit_tool_routes(tool_routes(), limits.max_tool_requests))
+        .layer(axum::middleware::from_fn(attach_run_verdict))
         .layer(
             ServiceBuilder::new()
                 .layer(TraceLayer::new_for_http())
                 .layer(cors)
-                .layer(DefaultBodyLimit::max(1_048_576))
+                .layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT))
                 // mununu#1147 — past the timeout the handler future is dropped, which cancels
                 // the budget its blocking body runs under (`handlers::blocking`).
                 .layer(TimeoutLayer::with_status_code(
@@ -591,5 +670,423 @@ mod limit_tests {
         });
         let (status, _) = get(app, "/api/v1/health").await;
         assert_eq!(status, StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod run_verdict_layer_tests {
+    //! The run-level `verdict` object at the HTTP seam (mununu#1410, #1415, #1416): one fixture
+    //! through every route of [`crate::run_verdict::VERDICT_VERBS`], the object on each and in
+    //! agreement with what the report itself says, and on nothing else. The routes that lift
+    //! SystemVerilog need yosys-slang: their half is the `e2e_` test, the image's.
+    use crate::run_verdict::{NO_PROPERTIES_FOUND, VERDICT_KEY, VERDICT_VERBS};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    /// A 2-bit register `st` (0 → 1 on `req`, 1 → 0), an input `req`, an output `idle`
+    /// (`st == 0`), and two `bad`s: `st == 2` (never) in `HOLDS`, `idle` (at once) in `VIOLATED`.
+    const MODEL: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 req\n\
+        4 state 2 st\n5 zero 2\n6 init 2 4 5\n7 one 2\n8 eq 1 4 5\n9 ite 2 3 7 4\n\
+        10 ite 2 8 9 5\n11 next 2 4 10\n12 output 8 idle\n";
+    const BAD_NEVER: &str = "13 constd 2 2\n14 eq 1 4 13\n15 bad 14\n";
+    const BAD_AT_ONCE: &str = "13 bad 8\n";
+
+    const COUNTERS: &str = include_str!("../../../../examples/counters/counters.ctxdsl");
+    const COUNTERS_PROPERTIES: &str =
+        include_str!("../../../../examples/counters/counters_properties.ctxdsl");
+    const NEVER_TRUE: &str = "context violated_props {\n    mu_formulas {\n        formula \
+        never_true {\n            over Counter;\n            body = false;\n        }\n    }\n}\n";
+
+    async fn post(route: &str, body: &Value) -> (StatusCode, Value) {
+        let response = super::create_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(route)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("a request"),
+            )
+            .await
+            .expect("the router answers");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn context_request(sidecars: &[&str], extra: Value) -> Value {
+        let mut req = json!({
+            "context": { "name": "counters.ctxdsl", "content": COUNTERS },
+            "sidecars": sidecars.iter().enumerate().map(|(i, s)| json!({
+                "name": format!("sidecar{i}.ctxdsl"), "content": s,
+            })).collect::<Vec<_>>(),
+        });
+        if let (Value::Object(r), Value::Object(e)) = (&mut req, extra) {
+            r.extend(e);
+        }
+        req
+    }
+
+    /// The run outcome read from the report's OWN members, by the rule and without the builder:
+    /// `violated` if any outcome is, else `unknown` if any is not `holds` or none was found,
+    /// else `holds`; a report with a run-level `outcome` says it itself.
+    fn outcome_by_hand(report: &Value) -> String {
+        if let Some(own) = report.get("outcome").and_then(Value::as_str) {
+            let listed_none = ["properties", "results", "property_verdicts"]
+                .iter()
+                .any(|k| {
+                    report
+                        .get(*k)
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                })
+                && report
+                    .get("sanity")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty);
+            return if listed_none { "unknown" } else { own }.to_string();
+        }
+        let mut outcomes: Vec<&str> = Vec::new();
+        for (list, key) in [
+            ("properties", "outcome"),
+            ("property_verdicts", "outcome"),
+            ("safety_cube_results", "verdict"),
+        ] {
+            for entry in report
+                .get(list)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                outcomes.push(entry.get(key).and_then(Value::as_str).unwrap_or("unknown"));
+            }
+        }
+        let unsupported = report
+            .get("unsupported")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if outcomes.contains(&"violated") {
+            "violated"
+        } else if outcomes.is_empty() || unsupported > 0 || outcomes.iter().any(|o| *o != "holds") {
+            "unknown"
+        } else {
+            "holds"
+        }
+        .to_string()
+    }
+
+    /// What every verdict response owes: the object, last-added and well-formed, agreeing with
+    /// the report. Returns the object.
+    fn check(case: &str, status: StatusCode, body: &Value) -> Value {
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let verdict = body.get(VERDICT_KEY).cloned().unwrap_or(Value::Null);
+        assert!(verdict.is_object(), "{case}: no `verdict` member in {body}");
+        let outcome = verdict["outcome"].as_str().unwrap_or("");
+        assert_eq!(outcome, outcome_by_hand(body), "{case}: {body}");
+        assert_eq!(
+            verdict.get("reason").is_some(),
+            !matches!(outcome, "holds" | "violated"),
+            "{case}: a reason exactly when the outcome is neither holds nor violated: {verdict}"
+        );
+        let counts = &verdict["counts"];
+        assert_eq!(
+            counts["found"].as_u64(),
+            ["holds", "violated", "unknown", "skipped"]
+                .iter()
+                .map(|k| counts[*k].as_u64())
+                .sum::<Option<u64>>(),
+            "{case}: {counts}"
+        );
+        assert_eq!(
+            verdict["exhaustive"].as_bool(),
+            Some(matches!(outcome, "holds" | "violated")),
+            "{case}"
+        );
+        assert!(verdict["bound"].is_null(), "{case}");
+        assert!(
+            verdict["assumptions"]["resets"].is_string()
+                || verdict["assumptions"]["resets"].is_array(),
+            "{case}"
+        );
+        if let Some(realizable) = body.get("realizable").and_then(Value::as_bool) {
+            assert_eq!(verdict["realizable"], json!(realizable), "{case}");
+            assert_eq!(outcome == "holds", realizable, "{case}");
+        }
+        if outcome == "violated"
+            && let Some(path) = verdict.get("counterexample").and_then(Value::as_str)
+        {
+            // The key path names a member that is there.
+            let mut at = body;
+            for part in path.split('.') {
+                at = match part.split_once('[') {
+                    Some((key, index)) => {
+                        let i: usize = index.trim_end_matches(']').parse().expect("an index");
+                        &at[key][i]
+                    }
+                    None => &at[part],
+                };
+            }
+            assert!(!at.is_null(), "{case}: `{path}` names nothing in {body}");
+        }
+        verdict
+    }
+
+    /// The routes this host can run: everything but the three that lift SystemVerilog.
+    const SV_ROUTES: &[&str] = &[
+        "/api/v1/sv/verify-auto",
+        "/api/v1/sv/verify-liveness",
+        "/api/v1/sv/verify-recoverability",
+    ];
+
+    #[tokio::test]
+    async fn every_verdict_route_answers_with_the_run_verdict_and_it_agrees_with_the_report() {
+        let project = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            project.path().join("light.ctxdsl"),
+            "context Light {\n    alphabet { label tick; }\n    automata {\n        automaton \
+             Light {\n            states { state lit initial; state dim; }\n            \
+             transitions {\n                transition lit -> dim on label tick;\n                \
+             transition dim -> lit on label tick;\n            }\n        }\n    }\n}\n",
+        )
+        .expect("the source");
+        let project_toml = |properties: &str| {
+            json!({
+                "config_toml": format!(
+                    "[project]\nname = \"P\"\n\n[[sources]]\nid = \"light\"\nadapter = \
+                     \"ctxdsl\"\nfiles = [\"light.ctxdsl\"]\n\n[composition]\nsemantics = \
+                     \"asynchronous\"\nmembers = [\"light\"]\nname = \"Sys\"\n{properties}"
+                ),
+                "base_dir": project.path().to_string_lossy(),
+            })
+        };
+        let property = |name: &str, formula: &str| {
+            format!(
+                "\n[[properties]]\nname = \"{name}\"\nformula = \"{formula}\"\nover = \"Sys\"\n"
+            )
+        };
+        let holds = format!("{MODEL}{BAD_NEVER}");
+        let violated = format!("{MODEL}{BAD_AT_ONCE}");
+        // (route, case, request, the outcome the fixture is built to give)
+        let cases: Vec<(&str, &str, Value, Option<&str>)> = vec![
+            (
+                "/api/v1/btor2/verify",
+                "bad never",
+                json!({"content": holds}),
+                Some("holds"),
+            ),
+            (
+                "/api/v1/btor2/verify",
+                "bad at once",
+                json!({"content": violated}),
+                Some("violated"),
+            ),
+            (
+                "/api/v1/btor2/verify-liveness",
+                "response",
+                json!({"content": MODEL, "request": "st == 1", "grant": "st == 0"}),
+                Some("holds"),
+            ),
+            (
+                "/api/v1/btor2/verify-recoverability",
+                "no reset",
+                json!({"content": MODEL, "target": "idle == 1"}),
+                Some("holds"),
+            ),
+            (
+                "/api/v1/btor2/verify-recoverability",
+                "reset declared",
+                json!({"content": MODEL, "target": "idle == 1", "resets": ["req=high"]}),
+                None,
+            ),
+            (
+                "/api/v1/btor2/game",
+                "game",
+                json!({"content": MODEL, "good": "idle == 1", "controllable": ["req"]}),
+                None,
+            ),
+            (
+                "/api/v1/verify",
+                "one property",
+                project_toml(&property("alive", "true")),
+                Some("holds"),
+            ),
+            (
+                "/api/v1/verify",
+                "a refuted property",
+                project_toml(&format!(
+                    "{}{}",
+                    property("alive", "true"),
+                    property("dead", "false")
+                )),
+                Some("violated"),
+            ),
+            (
+                "/api/v1/verify",
+                "no property",
+                project_toml(""),
+                Some("unknown"),
+            ),
+            (
+                "/api/v1/context/eval",
+                "all formulas",
+                context_request(&[COUNTERS_PROPERTIES], json!({})),
+                None,
+            ),
+            (
+                "/api/v1/context/eval",
+                "a refuted formula",
+                context_request(&[NEVER_TRUE], json!({})),
+                Some("violated"),
+            ),
+            (
+                "/api/v1/context/eval",
+                "sanity",
+                context_request(&[COUNTERS_PROPERTIES], json!({"sanity": true})),
+                None,
+            ),
+            (
+                "/api/v1/context/synth",
+                "synthesis",
+                context_request(
+                    &[COUNTERS_PROPERTIES],
+                    json!({"automaton": "Counter", "formula": "reachability"}),
+                ),
+                None,
+            ),
+        ];
+        // The table is exhaustive over the verbs: a verdict route with no row fails here.
+        for verb in VERDICT_VERBS {
+            let Some(route) = verb.route else { continue };
+            assert!(
+                SV_ROUTES.contains(&route) || cases.iter().any(|(r, ..)| *r == route),
+                "`{}` ({route}) has no fixture row",
+                verb.cli
+            );
+        }
+        for (route, case, request, want) in &cases {
+            let label = format!("{route} [{case}]");
+            let (status, body) = post(route, request).await;
+            let verdict = check(&label, status, &body);
+            if let Some(want) = want {
+                assert_eq!(verdict["outcome"], json!(want), "{label}: {body}");
+            }
+            let rtl = crate::run_verdict::verb_for_route(route).is_some_and(|v| v.rtl);
+            let resets = &verdict["assumptions"]["resets"];
+            match (rtl, request.get("resets")) {
+                (false, _) => assert_eq!(resets, &json!("not-applicable"), "{label}"),
+                (true, None) => assert_eq!(resets, &json!("none-declared"), "{label}"),
+                (true, Some(_)) => assert_eq!(
+                    resets,
+                    &json!([{"signal": "req", "active": "high"}]),
+                    "{label}"
+                ),
+            }
+        }
+        // mununu#1416's class on this surface: a project that declares no property.
+        let (_, body) = post("/api/v1/verify", &project_toml("")).await;
+        assert_eq!(
+            body[VERDICT_KEY]["reason"],
+            json!(NO_PROPERTIES_FOUND),
+            "{body}"
+        );
+        assert_eq!(body[VERDICT_KEY]["counts"]["found"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn the_object_is_on_verdict_routes_only_and_never_on_an_error() {
+        // A request the route refuses: the 400 body is the error's, with no verdict in it.
+        let (status, body) = post(
+            "/api/v1/btor2/verify-recoverability",
+            &json!({"content": MODEL, "target": "idel == 1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.get(VERDICT_KEY).is_none(), "{body}");
+        // An advisory route (a finding list, not a verdict about a property): untouched.
+        let (status, body) = post("/api/v1/btor2/check-fsm", &json!({"content": MODEL})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get(VERDICT_KEY).is_none(), "{body}");
+        // A body past the limit is refused as it was, before any handler runs.
+        let (status, _) = post(
+            "/api/v1/btor2/verify",
+            &json!({"content": "x".repeat(super::REQUEST_BODY_LIMIT + 1)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// The SystemVerilog half, in the image: mununu#1410's design (a trap state `LOCK`) and
+    /// mununu#1416's (a module with no assertion), through the three routes that lift.
+    #[tokio::test]
+    #[ignore = "requires yosys-slang + z3 (mununu-sva docker image); run with --ignored"]
+    async fn e2e_every_sv_verdict_route_answers_with_the_run_verdict() {
+        const LNK: &str = "module lnk_bug (\n    input  logic clk,\n    input  logic rst_n,\n    \
+            input  logic req,\n    input  logic ack,\n    input  logic abort,\n    output logic \
+            idle\n);\n    typedef enum logic [1:0] { IDLE, WAIT, DRAIN, LOCK } state_t;\n    \
+            state_t     state;\n    logic       phase;\n    logic [1:0] cnt;\n    always_ff \
+            @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            state \
+            <= IDLE; phase <= 1'b0; cnt <= 2'd0;\n        end else begin\n            phase <= \
+            ~phase;\n            case (state)\n                IDLE:  if (req) state <= WAIT;\n   \
+            \x20            WAIT:  if (ack && phase) begin state <= DRAIN; cnt <= 2'd3; end\n      \
+            \x20                else if (abort) state <= LOCK;\n                DRAIN: if (cnt == \
+            2'd0) state <= IDLE; else cnt <= cnt - 2'd1;\n                LOCK:  state <= LOCK;\n \
+            \x20              default: state <= IDLE;\n            endcase\n        end\n    end\n  \
+            \x20 assign idle = (state == IDLE);\nendmodule\n";
+        let lift = json!({"source": LNK, "source_name": "lnk_bug.sv", "top": "lnk_bug"});
+
+        // mununu#1416 — no assertion in the module: the run is `unknown`, not an empty pass.
+        let (status, body) = post("/api/v1/sv/verify-auto", &json!({"lift": lift})).await;
+        let verdict = check("verify-auto, no assertion", status, &body);
+        assert_eq!(body["properties"], json!([]), "{body}");
+        assert_eq!(verdict["outcome"], json!("unknown"));
+        assert_eq!(verdict["reason"], json!(NO_PROPERTIES_FOUND));
+        assert_eq!(verdict["assumptions"]["resets"], json!("none-declared"));
+
+        // mununu#1410 — the verdicts are what they were; the assumption is now beside them.
+        let recover =
+            |resets: Value| json!({"lift": lift, "target": "idle == 1", "resets": resets});
+        let (status, body) = post("/api/v1/sv/verify-recoverability", &recover(json!([]))).await;
+        let verdict = check("recoverability, no reset", status, &body);
+        assert_eq!(verdict["outcome"], json!("holds"), "{body}");
+        assert_eq!(verdict["assumptions"]["resets"], json!("none-declared"));
+        assert_eq!(
+            verdict["assumptions"]["start_condition"],
+            json!("design-initial-values")
+        );
+        assert!(
+            verdict["notes"]
+                .as_array()
+                .is_some_and(|n| n.iter().any(|l| l
+                    .as_str()
+                    .is_some_and(|l| l.starts_with("no-reset-declared")))),
+            "{verdict}"
+        );
+        let (status, body) = post(
+            "/api/v1/sv/verify-recoverability",
+            &recover(json!(["rst_n=low"])),
+        )
+        .await;
+        let verdict = check("recoverability, reset declared", status, &body);
+        assert_eq!(verdict["outcome"], json!("violated"), "{body}");
+        assert_eq!(
+            verdict["assumptions"]["resets"],
+            json!([{"signal": "rst_n", "active": "low"}])
+        );
+        assert_eq!(verdict["counterexample"], json!("trace"), "{body}");
+
+        let (status, body) = post(
+            "/api/v1/sv/verify-liveness",
+            &json!({"lift": lift, "request": "req == 1", "grant": "idle == 1"}),
+        )
+        .await;
+        let verdict = check("liveness", status, &body);
+        assert_eq!(verdict["assumptions"]["resets"], json!("none-declared"));
     }
 }

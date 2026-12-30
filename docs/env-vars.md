@@ -22,6 +22,7 @@ crates read has a row here, and every row names a variable something reads (a ro
 
 | variable | purpose |
 |---|---|
+| `MUNUNU_STRICT` | read by the CLI only: `1` (anything but empty, `0`, `false`, `no`, `off`) is `--strict` on every verb. The exit code is then non-zero unless the run's `verdict.outcome` is `holds`: `3` for an `unknown` or `skipped` run and for a run that found no property, `2` for a violated property or an unrealisable synthesis. It overrides `--fail-on`. Unset, the exit codes are what they were. The HTTP API and the MCP tools do not read it: there the `verdict` object is the contract. |
 | `MUNUNU_BUILD_SHA` | **build time only** (read by `crates/mununu-cli/build.rs`, never at run time): the commit to record as the binary's identity, for builds without `.git` (the production Dockerfile's build arg). Unset: the build script asks git; neither answering means no identity (mununu#715). |
 | `MUNUNU_BUILD_DIRTY` | **build time only**: `0` (tracked files matched the commit) or `1`, paired with `MUNUNU_BUILD_SHA`. Without it a given sha is not recorded — the dirty bit is never guessed. |
 | `RUST_LOG=mununu=info` | logging (`debug` prints the engine's per-stage lines: lift, bit-blast, fixpoint, squaring steps, portfolio members). |

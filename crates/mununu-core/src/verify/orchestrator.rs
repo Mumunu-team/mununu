@@ -601,6 +601,7 @@ fn sv_safety_cube_results(
         .extend(report.notes.iter().map(|n| SafetyCubeNote {
             source_id: src.id.clone(),
             kind: n.kind.clone(),
+            level: n.level.label().to_string(),
             summary: n.summary.clone(),
             detail: n.detail.clone(),
             property: n.property.clone(),

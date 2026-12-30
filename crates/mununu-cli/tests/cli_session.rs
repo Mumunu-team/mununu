@@ -2141,3 +2141,381 @@ fn x1384_verify_recoverability_reports_an_input_error_and_the_ladders_stop()
     }
     Ok(())
 }
+
+/// mununu#1410 / #1415 / #1416 — one fixture through every verdict verb of the CLI
+/// (`mununu_core::run_verdict::VERDICT_VERBS`): each prints the run-level `verdict` object as
+/// the last member of its JSON, the object agrees with what the report itself says, and the
+/// DEFAULT exit code is what it was (`0`, or `2` for a violated property; an unrealisable
+/// synthesis and a run with no property exit `0`). `--strict` then fails everything that is not
+/// `holds`. The three verbs that lift SystemVerilog need yosys-slang, which this tier does not
+/// have: their HTTP peers run in the image
+/// (`e2e_every_sv_verdict_route_answers_with_the_run_verdict`) and they print through the same
+/// function as the verbs here.
+#[test]
+fn every_verdict_verb_prints_the_run_verdict_and_default_exit_codes_are_unchanged()
+-> Result<(), Box<dyn Error>> {
+    use serde_json::Value;
+    const NEEDS_SLANG: &[&str] = &[
+        "sv verify-auto",
+        "sv verify-liveness",
+        "sv verify-recoverability",
+    ];
+    let temp = tempdir()?;
+    let dir = temp.path();
+    // A 2-bit register `st` (0 -> 1 on `req`, 1 -> 0), an input `req`, an output `idle`.
+    let model = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 req\n4 state 2 st\n5 zero 2\n\
+                 6 init 2 4 5\n7 one 2\n8 eq 1 4 5\n9 ite 2 3 7 4\n10 ite 2 8 9 5\n\
+                 11 next 2 4 10\n12 output 8 idle\n";
+    let write = |name: &str, text: String| -> Result<String, Box<dyn Error>> {
+        let path = dir.join(name);
+        fs::write(&path, text)?;
+        Ok(path.to_str().expect("a UTF-8 temp path").to_string())
+    };
+    let plain = write("m.btor2", model.to_string())?;
+    let bad_never = write(
+        "never.btor2",
+        format!("{model}13 constd 2 2\n14 eq 1 4 13\n15 bad 14\n"),
+    )?;
+    let bad_at_once = write("at_once.btor2", format!("{model}13 bad 8\n"))?;
+    let justice = write("justice.btor2", format!("{model}13 justice 1 8\n"))?;
+    let plant = write(
+        "plant.ctxdsl",
+        r"context plant {
+    alphabet { label tick; label bad; }
+    automata {
+        automaton M {
+            controllable { label bad; }
+            states { state Ok initial; state Bad; }
+            transitions {
+                transition Ok -> Ok on label tick;
+                transition Ok -> Bad on label bad;
+                transition Bad -> Bad on label tick;
+            }
+        }
+    }
+    mu_formulas {
+        formula avoid { over M; body = ltl G (!Bad); }
+        formula never { over M; body = false; }
+        formula always { over M; body = true; }
+    }
+}
+"
+        .to_string(),
+    )?;
+    write(
+        "light.ctxdsl",
+        "context Light {\n    alphabet { label tick; }\n    automata {\n        automaton Light \
+         {\n            states { state lit initial; state dim; }\n            transitions {\n   \
+         \x20            transition lit -> dim on label tick;\n                transition dim -> \
+         lit on label tick;\n            }\n        }\n    }\n}\n"
+            .to_string(),
+    )?;
+    let project = |name: &str, properties: &str| {
+        write(
+            name,
+            format!(
+                "[project]\nname = \"P\"\n\n[[sources]]\nid = \"light\"\nadapter = \
+                 \"ctxdsl\"\nfiles = [\"light.ctxdsl\"]\n\n[composition]\nsemantics = \
+                 \"asynchronous\"\nmembers = [\"light\"]\nname = \"Sys\"\n{properties}"
+            ),
+        )
+    };
+    let property = |name: &str, formula: &str| {
+        format!("\n[[properties]]\nname = \"{name}\"\nformula = \"{formula}\"\nover = \"Sys\"\n")
+    };
+    let holds_project = project("holds.toml", &property("alive", "true"))?;
+    let violated_project = project("violated.toml", &property("dead", "false"))?;
+    let empty_project = project("empty.toml", "")?;
+
+    // (verb, case, arguments, outcome, default exit code, exit code under `--strict`).
+    // `None` as the outcome: whatever the engine decides, checked for agreement only.
+    type Row<'a> = (&'a str, &'a str, Vec<&'a str>, Option<&'a str>, i32, i32);
+    let rows: Vec<Row> = vec![
+        (
+            "btor2 verify",
+            "bad never",
+            vec![&bad_never],
+            Some("holds"),
+            0,
+            0,
+        ),
+        (
+            "btor2 verify",
+            "bad at once",
+            vec![&bad_at_once],
+            Some("violated"),
+            2,
+            2,
+        ),
+        (
+            "btor2 verify-liveness",
+            "response",
+            vec![&plain, "--request", "st == 1", "--grant", "st == 0"],
+            Some("holds"),
+            0,
+            0,
+        ),
+        (
+            "btor2 verify-recoverability",
+            "no reset",
+            vec![&plain, "--target", "idle == 1"],
+            Some("holds"),
+            0,
+            0,
+        ),
+        (
+            "btor2 verify-recoverability",
+            "reset declared",
+            vec![&plain, "--target", "idle == 1", "--reset", "req=high"],
+            Some("holds"),
+            0,
+            0,
+        ),
+        (
+            "btor2 verify-liveness --justice",
+            "justice",
+            vec![&justice],
+            None,
+            -1,
+            -1,
+        ),
+        (
+            "btor2 game",
+            "game",
+            vec![&plain, "--good", "idle == 1", "--controllable", "req"],
+            Some("holds"),
+            0,
+            0,
+        ),
+        (
+            "verify",
+            "one property",
+            vec![&holds_project, "--json"],
+            Some("holds"),
+            0,
+            0,
+        ),
+        (
+            "verify",
+            "a refuted property",
+            vec![&violated_project, "--json"],
+            Some("violated"),
+            2,
+            2,
+        ),
+        (
+            "verify",
+            "no property",
+            vec![&empty_project, "--json"],
+            Some("unknown"),
+            0,
+            3,
+        ),
+        (
+            "context eval",
+            "holds",
+            vec![&plant, "--automaton", "M", "--formula", "always", "--json"],
+            Some("holds"),
+            0,
+            0,
+        ),
+        (
+            "context eval",
+            "refuted",
+            vec![&plant, "--automaton", "M", "--formula", "never", "--json"],
+            Some("violated"),
+            2,
+            2,
+        ),
+        (
+            "context synth",
+            "realisable",
+            vec![&plant, "--automaton", "M", "--formula", "always", "--json"],
+            Some("holds"),
+            0,
+            0,
+        ),
+        (
+            "context synth",
+            "unrealisable",
+            vec![&plant, "--automaton", "M", "--formula", "never", "--json"],
+            Some("violated"),
+            0,
+            2,
+        ),
+    ];
+    for verb in mununu_core::run_verdict::VERDICT_VERBS {
+        assert!(
+            NEEDS_SLANG.contains(&verb.cli) || rows.iter().any(|r| r.0 == verb.cli),
+            "`{}` has no fixture row",
+            verb.cli
+        );
+    }
+    let run = |verb: &str, args: &[&str], strict: bool| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.current_dir(dir)
+            .env_remove("MUNUNU_STRICT")
+            .arg("--quiet");
+        if strict {
+            cmd.arg("--strict");
+        }
+        cmd.args(verb.split(' ')).args(args);
+        cmd.output().expect("the binary runs")
+    };
+    for (verb, case, args, want, default_code, strict_code) in &rows {
+        let label = format!("{verb} [{case}]");
+        let output = run(verb, args, false);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let report: Value = serde_json::from_str(&stdout).map_err(|e| {
+            format!("{label}: stdout is not one JSON document ({e}): {stdout}\n{stderr}")
+        })?;
+        let verdict = &report["verdict"];
+        assert!(verdict.is_object(), "{label}: no `verdict` in {report}");
+        assert!(
+            stdout.trim_end().ends_with("}\n}") || stdout.trim_end().ends_with("}}"),
+            "{label}: `verdict` is the last member as printed"
+        );
+        let outcome = verdict["outcome"].as_str().unwrap_or("");
+        if let Some(want) = want {
+            assert_eq!(outcome, *want, "{label}: {report}");
+        }
+        // Agreement with the report's own members.
+        if let Some(own) = report.get("outcome").and_then(Value::as_str) {
+            assert_eq!(outcome, own, "{label}");
+        }
+        if let Some(list) = report.get("property_verdicts").and_then(Value::as_array) {
+            let folded = if list.iter().any(|p| p["outcome"] == "violated") {
+                "violated"
+            } else if list.is_empty() || list.iter().any(|p| p["outcome"] != "holds") {
+                "unknown"
+            } else {
+                "holds"
+            };
+            assert_eq!(outcome, folded, "{label}");
+            assert_eq!(verdict["counts"]["found"], list.len(), "{label}");
+        }
+        if let Some(realizable) = report.get("realizable").and_then(Value::as_bool) {
+            assert_eq!(verdict["realizable"], realizable, "{label}");
+            assert_eq!(outcome == "holds", realizable, "{label}");
+        }
+        assert_eq!(
+            verdict.get("reason").is_some(),
+            !matches!(outcome, "holds" | "violated"),
+            "{label}: {verdict}"
+        );
+        // The reset assumption (mununu#1410), by what the caller declared.
+        let rtl = mununu_core::run_verdict::verb_for_cli(verb).is_some_and(|v| v.rtl);
+        let resets = &verdict["assumptions"]["resets"];
+        if !rtl {
+            assert_eq!(resets, "not-applicable", "{label}");
+        } else if args.contains(&"--reset") {
+            assert_eq!(resets[0]["signal"], "req", "{label}");
+            assert_eq!(resets[0]["active"], "high", "{label}");
+            assert!(!stderr.contains("no reset declared"), "{label}: {stderr}");
+        } else {
+            assert_eq!(resets, "none-declared", "{label}");
+        }
+        if matches!(*verb, "btor2 verify-recoverability" | "btor2 game")
+            && !args.contains(&"--reset")
+        {
+            assert!(
+                stderr
+                    .lines()
+                    .next()
+                    .is_some_and(|l| l.starts_with("no reset declared")
+                        && l.contains("`--reset SIGNAL=low|high`")),
+                "{label}: the first line names the flag: {stderr}"
+            );
+        }
+        // The exit codes: the default is what it was; strict fails everything but `holds`.
+        let strict = run(verb, args, true);
+        if *default_code >= 0 {
+            assert_eq!(
+                output.status.code(),
+                Some(*default_code),
+                "{label}, default: {stderr}"
+            );
+            assert_eq!(
+                strict.status.code(),
+                Some(*strict_code),
+                "{label}, --strict"
+            );
+        } else {
+            let by_outcome = |strict: bool| match outcome {
+                "holds" => 0,
+                "violated" => 2,
+                _ if strict => 3,
+                _ => 0,
+            };
+            assert_eq!(
+                output.status.code(),
+                Some(by_outcome(false)),
+                "{label}, default"
+            );
+            assert_eq!(
+                strict.status.code(),
+                Some(by_outcome(true)),
+                "{label}, --strict"
+            );
+        }
+    }
+
+    // `MUNUNU_STRICT=1` is `--strict`; `--fail-on unknown` alone also fails the empty run.
+    let by_env = assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .current_dir(dir)
+        .env("MUNUNU_STRICT", "1")
+        .args(["--quiet", "verify", &empty_project, "--json"])
+        .output()?;
+    assert_eq!(by_env.status.code(), Some(3), "{by_env:?}");
+    let by_fail_on = run(
+        "verify",
+        &[&empty_project, "--json", "--fail-on", "unknown"],
+        false,
+    );
+    assert_eq!(by_fail_on.status.code(), Some(3), "{by_fail_on:?}");
+    // The text form says it too, last.
+    let text = run("verify", &[&empty_project], false);
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert_eq!(
+        stdout.lines().last(),
+        Some("verdict: unknown: no properties found"),
+        "{stdout}"
+    );
+    assert_eq!(
+        text.status.code(),
+        Some(0),
+        "the default exit code is unchanged"
+    );
+
+    // mununu#1415 — `--dump-json` keeps working, and `--json` is that document plus `verdict`.
+    let dump = dir.join("synth.json");
+    let dumped = run(
+        "context synth",
+        &[
+            &plant,
+            "--automaton",
+            "M",
+            "--formula",
+            "avoid",
+            "--dump-json",
+            dump.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert_eq!(dumped.status.code(), Some(0), "{dumped:?}");
+    let file: Value = serde_json::from_str(&fs::read_to_string(&dump)?)?;
+    assert!(file.get("verdict").is_none(), "the file is what it was");
+    let printed = run(
+        "context synth",
+        &[&plant, "--automaton", "M", "--formula", "avoid", "--json"],
+        false,
+    );
+    let mut printed: Value = serde_json::from_slice(&printed.stdout)?;
+    printed
+        .as_object_mut()
+        .expect("an object")
+        .remove("verdict");
+    assert_eq!(printed, file, "`--json` prints the `--dump-json` document");
+    Ok(())
+}
