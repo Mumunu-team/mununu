@@ -142,6 +142,14 @@ pub struct SynthesisOptions {
     pub controller_mode: Option<String>,
     /// Output format for the controller: "ctxdsl" (default), "xstate", "systemverilog".
     pub output_format: Option<String>,
+    /// mununu#1412 — opt in to the reading in which the controller may withhold every
+    /// controllable move of a state and idle there. Absent or `false`: the default reading
+    /// (one controllable move is left wherever the plant has one). It may only opt in: a
+    /// `controller` declaration for the same automaton and formula that says
+    /// `may_disable_all = false;` makes the request an error. Same name as the CTXDSL clause
+    /// and as `--may-disable-all`.
+    #[serde(default)]
+    pub may_disable_all: bool,
 }
 
 /// Diagnostics options
@@ -244,6 +252,18 @@ pub struct SynthesisDiagnostics {
     /// Lasso traces for liveness counterexamples (`lasso` [`Trace`]s with labels).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lasso_traces: Vec<Trace>,
+    /// mununu#1412 — `true` when the answer was computed under `may_disable_all`. Absent
+    /// under the default reading.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_disable_all: bool,
+    /// Under `may_disable_all`: the states in which the plant has a controllable move and the
+    /// controller allows none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all_controllable_disabled: Vec<String>,
+    /// Under `may_disable_all`: the states of `all_controllable_disabled` in which the plant
+    /// has no uncontrollable move either, so the closed loop can stop there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_loop_deadlocks: Vec<String>,
 }
 
 /// Minimization report

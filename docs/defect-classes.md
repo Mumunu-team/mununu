@@ -797,6 +797,50 @@ The seams:
 
 End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_reaches` (`mununu-cli/tests/cli_session.rs`).
 
+### `synthesis-objective-reading`
+
+**What varies:** how the body of a formula given to controller synthesis says which moves the controller may withhold. Synthesis evaluates the formula on the plant and keeps the satisfying states ([`synthesise_controller_with_options`](../crates/mununu-core/src/context/mod.rs)); the only step that lets a controller choose is the controllable box `[(ctrl = controllable)] X`. An `ltl` body was translated once, over every path, with the plain box ([`translate_universal`](../crates/mununu-core/src/ltl/universal.rs)), so under synthesis it withheld nothing: `ltl G safe` on a plant a controller keeps safe by withholding one label was "unrealizable" in all six modes, with a path of the plant shown as the environment's strategy. **The rule:** under synthesis an `ltl` body is a game objective, as in LTL realizability and supervisory control: the controller withholds controllable labels to keep it. Model checking (`context eval`, the verify route) reads the same body over every path. The realised formula carries both readings and every synthesis caller takes the objective from one accessor ([`RealizedFormula::objective_for_synthesis`](../crates/mununu-core/src/context_dsl/realize.rs)). The game reading is given only where it is exact — each step holds one obligation, so the controllable box of the whole is the controllable box of the part; elsewhere the formula is synthesised as written and an unrealizable answer says the formula restricts no controllable move.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| `ltl G b`, `F b`, `b U c`, `b W c`, `b R c`; `X` over those; `b && ψ`, `b \|\| ψ`; their negations (pushed inward first) — `b`, `c` without temporal operators | game objective under synthesis: each step is the controllable box (`F` and `U` also ask for a move, so a dead end does not count as reaching). Before: the every-path reading, which withholds nothing | mununu#1412 |
+| response `G (p -> F q)`, recurrence `G F p`, `G (p -> X q)`, `G (b \|\| X c)`, a conjunction of two temporal formulas | synthesised as written (every path). The controllable box per step would let the controller choose a different move per obligation and report a wrong "realizable". An unrealizable answer carries the note. Open: no game reading | — |
+| `ltl` shapes the every-path translation refuses (`F G p`, `G p \|\| G q`, `F (p && X q)`) | refused at realisation with the same message as before, under both verbs | as before |
+| an `eltl` body | synthesised as written (some path) | as before |
+| an `ltl` body over a composition with `fairness weak;` | synthesised as written (the fair every-path reading). Open: no fair game reading | — |
+| a μ-calculus body with a controllable or environment step | unchanged: the formula says its own game | as before |
+| a μ-calculus body with only plain steps, unrealizable, on a plant with controllable moves | the answer is unchanged; the result now says the formula restricts no controllable move and names `[(ctrl = controllable)] X`, and, with a counterexample asked for, that the trace is a path of the plant and not a strategy of the environment. Before: "unrealizable" with that path presented as the environment's | mununu#1412 |
+| the same body on a plant with nothing to withhold, or realizable | no note | as before |
+| the six controller modes (`projection`, `functional`, `permissive`, `signature-memory`, `product-game`, `parity-game`) | one objective for all: the choice is made before the mode is read. The `ltl` objective equals the hand-written controllable-box formula in every mode | mununu#1412 |
+| `gr1` mode | unchanged: it reads the structured assume/guarantee spec, not the formula | as before |
+| a composition whose label one member controls and another observes (mununu#592) | the `ltl` objective agrees with the hand-written controllable box over the product | mununu#1412 |
+| a plant with no controllable move | the game reading and the every-path reading give the same answer | mununu#1412 |
+| a state where every controllable move is bad and the environment's moves are good | default unchanged by rule (the founder's ruling of 2026-12-29): the controller leaves one controllable move wherever the plant has one, so `ltl G b` and the hand-written form are unrealizable there. Opt-in available: `may_disable_all` (the `controller` clause, `options.may_disable_all`, `--may-disable-all`) lets the controller withhold them all and idle; realizable in `projection`, `functional`, `signature-memory`, `permissive` and (safety) `product-game`, refused with a reason in `parity-game` and `gr1`. Cases and tests: `tests/ctxdsl/synth_may_disable_all_1412.rs`, [`docs/synthesis.md`](synthesis.md) | mununu#1412 |
+| `parity-game` on a plant whose states mix controllable and uncontrollable moves | can answer "unrealizable" for a hand-written controllable-box safety formula the other five modes realise. Open, older than this class; the `ltl` objective is held to agree with the hand-written form in that mode | — |
+| an adapter that writes `body = ltl …` into the model it emits (Promela) | follows the first rows: `context synth` on such a model now plays the game | mununu#1412 |
+
+**Readers of a formula under synthesis**, from the callers of `synthesise_controller` and `synthesise_controller_with_options` outside tests:
+
+- `context synth` (CLI) — the accessor;
+- `POST /api/v1/context/synth` — the accessor, for the answer and for the counterstrategy graph of an unrealizable one (for a formula with only plain steps that graph is a path of the plant, which the note says);
+- the controller graphs of a `controllers { }` block (`POST /api/v1/context/graphs` with `include_controllers`) — the accessor;
+- the SystemVerilog controller export — takes the controller the verb synthesised;
+- the XState and CTXDSL controller exports — take the controller the verb synthesised;
+- mununu-ui — calls the two routes; not run against this change.
+
+**Enumerating test:** `x1412_the_game_reading_covers_exactly_the_single_step_fragment` (`ltl/universal.rs`) lists the shapes inside the game fragment, the shapes outside it and the refused ones. `x1412_the_game_fragment_shape_by_shape` and `x1412_an_ltl_safety_objective_is_a_game_under_synthesis` (`tests/ctxdsl/synth_ltl_game_1412.rs`) hold each shape to the hand-written controllable-box formula in the six modes.
+
+The seams and controls, same file unless said:
+
+- `x1412_model_checking_an_ltl_body_still_reads_every_path` — `context eval` is unchanged;
+- `x1412_a_state_that_satisfied_the_path_reading_satisfies_the_game_reading` — no state is lost by the change;
+- `x1412_an_ltl_shape_outside_the_game_fragment_is_synthesised_as_written`;
+- `x1412_an_unrealizable_formula_that_restricts_no_controllable_move_says_so` — the note in six modes, with the two negative controls;
+- `x1412_without_controllable_labels_the_game_reading_changes_nothing`;
+- `x1412_over_a_composition_the_ltl_objective_agrees_with_the_controllable_box`;
+- `x1412_where_every_controllable_move_is_bad_the_ltl_objective_follows_the_box` — the default reading of that case, measured; the opt-in reading of it is `x1412_the_interlock_is_realizable_only_with_may_disable_all` and its siblings in `tests/ctxdsl/synth_may_disable_all_1412.rs`;
+- `x1412_the_synth_route_and_the_controller_graphs_read_the_ltl_game_objective` (`api/handlers.rs`) and `x1412_context_synth_reads_an_ltl_body_as_a_game_and_eval_does_not` (`mununu-cli/tests/cli_session.rs`) — one model through the readers.
+
 ### `shipped-example-unloaded`
 
 **What varies:** the model files the repository ships under `examples/` (`.ctxdsl`, `.xstate.json`), and for a model translated from another format, what the adapter makes of the names and the targets its author wrote. A shipped example is a claim that the command beside it in a README works. Until mununu#1307 no test loaded any of them.

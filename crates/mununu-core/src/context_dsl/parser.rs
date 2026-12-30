@@ -381,10 +381,29 @@ impl<'a> Parser<'a> {
                     let diagnostics = self.parse_controller_diagnostics_block()?;
                     options.diagnostics = Some(diagnostics);
                 }
+                // mununu#1412 — a clause name, not a reserved word: a model may still call
+                // a state or a label `may_disable_all`.
+                TokenKind::Identifier(name) if name == "may_disable_all" => {
+                    self.advance();
+                    self.expect_symbol(Symbol::Assign)?;
+                    let value = match self.parse_bool_literal() {
+                        Ok(value) => value,
+                        Err(ParseError::UnexpectedToken { found, span, .. }) => {
+                            return Err(ParseError::UnexpectedToken {
+                                found,
+                                expected: "`true` or `false` after `may_disable_all =`",
+                                span,
+                            });
+                        }
+                        Err(other) => return Err(other),
+                    };
+                    self.expect_symbol(Symbol::Semicolon)?;
+                    options.may_disable_all = Some(value);
+                }
                 other => {
                     return Err(ParseError::UnexpectedToken {
                         found: other.clone(),
-                        expected: "export, minimize, or diagnostics",
+                        expected: "export, minimize, may_disable_all, or diagnostics",
                         span: self.peek().span,
                     });
                 }

@@ -67,6 +67,26 @@ controllers {
 }
 ```
 
+### Letting the controller disable everything (`may_disable_all`)
+
+> Source of truth: [`ControllerSynthesisOptions::may_disable_all`](../crates/mununu-core/src/context/mod.rs) — surface: CLI+API
+
+By default the controller must leave one controllable move wherever the plant has one. At a state whose every controllable move is bad (an interlock whose only controllable move is the one to withhold) no controller exists under that reading. Opt in to let it withhold them all:
+
+```
+controllers {
+    controller interlock {
+        source Plant;
+        satisfying never_fires;
+        may_disable_all = true;
+    }
+}
+```
+
+The same option is `--may-disable-all` on `mununu context synth` and `"options": { "may_disable_all": true }` on `POST /api/v1/context/synth`. A request only opts in: it cannot override a controller that declares `may_disable_all = false;`.
+
+Under the opt-in the controller idles where it disables everything, and idling counts as staying in the state: a safety objective is kept, a goal is never reached by stopping. The result lists the states concerned in `diagnostics.all_controllable_disabled`, and in `diagnostics.closed_loop_deadlocks` those where the environment cannot move either (the closed loop stops there). It is not available in the modes `parity-game` and `gr1`, and in `product-game` only for a safety objective. Details: [`docs/synthesis.md`](../docs/synthesis.md).
+
 ## Realizability
 
 A specification is **realizable** when there exists a controller strategy that satisfies the property for all possible environment behaviors. A specification is **unrealizable** when no such controller exists -- the environment has a winning counterstrategy that forces the property to be violated.
@@ -143,7 +163,7 @@ context robot_arm {
 }
 ```
 
-The `safety_invariant` formula (`nu X. ([] X)`) is realizable -- the controller can keep the system in valid states. The `ctrl_return_home` formula uses game semantics: `[ (ctrl = controllable) ] X` means all uncontrollable transitions must stay in the winning region AND at least one controllable transition must progress toward `Home`.
+The `safety_invariant` formula (`nu X. ([] X)`) is realizable -- the controller can keep the system in valid states. Its plain box `[] X` ranges over every move of the plant, so a formula written with it asks whether the plant as it stands satisfies it and withholds nothing; to ask what a controller can keep by withholding controllable labels, write the step as `[ (ctrl = controllable) ] X`, or give the property as an `ltl` body (`ltl G safe`), which synthesis reads as a game for `G`, `F`, `U`, `W` and `X` over state conditions (see [`docs/synthesis.md`](../docs/synthesis.md), "What a formula means under synthesis"). The `ctrl_return_home` formula uses game semantics: `[ (ctrl = controllable) ] X` means all uncontrollable transitions must stay in the winning region AND at least one controllable transition must progress toward `Home`.
 
 **Synthesis output** (via CLI):
 

@@ -1072,6 +1072,9 @@ fn emit_controller(w: &mut DslWriter, ctrl: &ControllerSpec) {
     w.indent();
     w.write_line(&format!("source {};", sanitize(&ctrl.source_automaton)));
     w.write_line(&format!("satisfying {};", sanitize(&ctrl.formula_name)));
+    if let Some(may_disable_all) = ctrl.may_disable_all {
+        w.write_line(&format!("may_disable_all = {may_disable_all};"));
+    }
     w.deindent();
     w.write_line("}");
     w.deindent();

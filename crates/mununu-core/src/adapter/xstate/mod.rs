@@ -869,6 +869,7 @@ fn build_controller(
         name: "synth".to_string(),
         source_automaton: source,
         formula_name: first_prop.name.clone(),
+        may_disable_all: None,
     })
 }
 

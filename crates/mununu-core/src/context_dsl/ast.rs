@@ -34,6 +34,9 @@ pub struct EnumDecl {
 #[derive(Debug, Clone, Default)]
 pub struct ControllerOptions {
     pub minimize: Option<bool>,
+    /// mununu#1412 — `may_disable_all = <bool>;`: whether the controller may withhold every
+    /// controllable move of a state. `None` when the clause is absent (the default reading).
+    pub may_disable_all: Option<bool>,
     pub diagnostics: Option<DiagnosticsConfig>,
 }
 

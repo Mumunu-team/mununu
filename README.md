@@ -148,6 +148,8 @@ context handshake {
 }
 ```
 
+Under `controllers`, a formula's plain `[]` and `<>` range over every move of the plant and withhold nothing; the step a controller plays is `[(ctrl = controllable)] X`, and an `ltl` body such as `ltl G safe` is read as that game. See [What a formula means under synthesis](docs/synthesis.md#what-a-formula-means-under-synthesis).
+
 ## Architecture
 
 Mununu verifies by three orthogonal choices: **abstraction** (explicit-state vs

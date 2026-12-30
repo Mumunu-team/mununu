@@ -101,6 +101,7 @@ fn viability_simple_automaton_eval_synth() {
             name: "safe_light".to_string(),
             source_automaton: "TrafficLight".to_string(),
             formula_name: "safety_invariant".to_string(),
+            may_disable_all: None,
         }),
     };
 

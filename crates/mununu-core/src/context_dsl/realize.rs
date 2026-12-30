@@ -118,6 +118,24 @@ pub struct RealizedFormula {
     /// When the formula was written as `template ID { ... }`: the id, the bindings and the
     /// instantiated mu-calculus (`raw` holds the same text). `None` for a written-out body.
     pub template: Option<TemplateExpansion>,
+    /// The GAME reading of a `body = ltl …;` formula ([`ltl::universal::translate_game`]): what
+    /// controller synthesis solves in place of `formula`, which is the every-path reading that
+    /// `context eval` checks. `None` for a mu-calculus, `eltl` or template body, for an `ltl`
+    /// over a `fairness weak;` composition, and for an `ltl` shape outside the game fragment —
+    /// those are synthesised as written (mununu#1412).
+    pub synthesis_objective: Option<Formula>,
+}
+
+impl RealizedFormula {
+    /// The formula controller synthesis solves: the game reading of an `ltl` body where there
+    /// is one, the formula as written otherwise. Every caller that synthesises from a realised
+    /// formula reads it through here, so the readings cannot drift apart per caller.
+    ///
+    /// > Source of truth: this function — surface: (CLI+API), `context synth`,
+    /// > `POST /api/v1/context/synth`, the controller graphs and the SystemVerilog export.
+    pub fn objective_for_synthesis(&self) -> &Formula {
+        self.synthesis_objective.as_ref().unwrap_or(&self.formula)
+    }
 }
 
 /// How a formula written as a `template` clause was expanded at realization — what the CLI
@@ -235,6 +253,38 @@ pub enum FormulaTargetsKind {
 }
 
 impl RealizedContext {
+    /// mununu#1412 — the reading a synthesis of `formula` over `source` runs under: what the
+    /// `controller` declarations for that pair say (`may_disable_all = <bool>;`), joined with
+    /// what the request asks. A request may only opt in: it does not override a declaration
+    /// that says `false`, and two declarations for the same pair that disagree are refused.
+    /// Every surface that synthesises (CLI, API, declared-controller graphs) asks here.
+    pub fn may_disable_all_for(
+        &self,
+        source: &str,
+        formula: &str,
+        requested: bool,
+    ) -> Result<bool, crate::context::ContextError> {
+        let mut declared: Vec<(&str, bool)> = self
+            .controllers
+            .values()
+            .filter(|c| c.source == source && c.formula == formula)
+            .filter_map(|c| Some((c.name.as_str(), c.options.may_disable_all()?)))
+            .collect();
+        declared.sort();
+        if let (Some((no, _)), Some((yes, _))) = (
+            declared.iter().find(|(_, value)| !value),
+            declared.iter().find(|(_, value)| *value),
+        ) {
+            return Err(crate::context::ContextError::Unsupported(format!(
+                "the controllers `{yes}` (`may_disable_all = true;`) and `{no}` \
+                 (`may_disable_all = false;`) are declared for the same automaton `{source}` \
+                 and formula `{formula}` and disagree. Make the two clauses agree, or give \
+                 the controllers different formulas."
+            )));
+        }
+        crate::context::resolve_may_disable_all(declared.first().copied(), requested)
+    }
+
     /// A composition's member automata (transitively expanded), `None` for an automaton.
     pub fn members_of(&self, name: &str) -> Option<&[String]> {
         self.composition_members.get(name).map(Vec::as_slice)
@@ -1824,6 +1874,7 @@ fn collect_formulas(
                 });
             }
             let mut template: Option<TemplateExpansion> = None;
+            let mut synthesis_objective: Option<Formula> = None;
             let (parsed, parse_error, raw) = match &formula.body {
                 FormulaExpr::Template(spec) => {
                     let registry = match registry {
@@ -1929,6 +1980,11 @@ fn collect_formulas(
                             ),
                         )
                     } else {
+                        // The game reading controller synthesis solves (mununu#1412). An error
+                        // here is the path translation's own, reported just below.
+                        synthesis_objective = ltl::universal::translate_game(&ltl_expr.formula)
+                            .ok()
+                            .flatten();
                         ("ltl", ltl::translator::translate(&ltl_expr.formula))
                     };
                     match translated {
@@ -1976,6 +2032,7 @@ fn collect_formulas(
                     property_class,
                     alternation_depth,
                     template,
+                    synthesis_objective,
                 },
             );
             Ok::<(), RealizationError>(())
@@ -2449,6 +2506,7 @@ fn generate_structural_predicates(
                     property_class,
                     alternation_depth,
                     template: None,
+                    synthesis_objective: None,
                 },
             );
         }
@@ -2493,6 +2551,7 @@ fn generate_structural_predicates(
                     property_class,
                     alternation_depth,
                     template: None,
+                    synthesis_objective: None,
                 },
             );
         }
@@ -2577,6 +2636,7 @@ fn generate_structural_predicates(
                         property_class,
                         alternation_depth,
                         template: None,
+                        synthesis_objective: None,
                     },
                 );
             }

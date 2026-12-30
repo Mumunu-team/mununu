@@ -20,4 +20,6 @@ mod r5_0_subitem_4_6_audit;
 mod shared_label_controllability;
 mod sterile_batch_release;
 mod synchronous_examples;
+mod synth_ltl_game_1412;
+mod synth_may_disable_all_1412;
 mod tier1_features;

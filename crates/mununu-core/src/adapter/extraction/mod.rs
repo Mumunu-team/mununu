@@ -279,6 +279,7 @@ fn to_ir(
         name: def.name.clone(),
         source_automaton: def.source.clone(),
         formula_name: def.satisfying.clone(),
+        may_disable_all: None,
     });
 
     // Build description with provenance

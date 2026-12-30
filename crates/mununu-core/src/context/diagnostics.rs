@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use bitvec::prelude::{BitVec, Lsb0};
 
 use crate::clts::{Clts, CltsBuilder, DefaultLabelIdx, DefaultStateIdx, StateId};
+use crate::mu_calculus::{Control, Formula, Node};
 
 use super::{
     Context, ContextError, ControllerDiagnostics, ControllerSynthesis, ControllerSynthesisOptions,
@@ -76,11 +77,43 @@ pub(crate) fn bfs_reachable_states(
     }
 }
 
+/// The note an unrealizable result carries when the formula could not have asked the controller
+/// to withhold anything (mununu#1412): no modality of it is the controllable box, and the plant
+/// has moves a controller could withhold. Such a formula is evaluated on the plant as written
+/// (its `[]` ranges over every move), so "unrealizable" there means "the plant does not satisfy
+/// it", and the user needs to be told which syntax states a game.
+pub(crate) const NO_CONTROLLABLE_STEP_NOTE: &str = "The formula restricts no controllable move: no step of it is the controllable box, so its \
+     `[]` ranges over every move of the plant and nothing is withheld. This answer says the \
+     plant as it stands does not satisfy the formula, not that no controller exists. To ask \
+     whether a controller can keep it by withholding controllable labels, write the step as \
+     `[(ctrl = controllable)] X`, e.g. `nu X. (safe && [(ctrl = controllable)] X)`. An `ltl` \
+     body is read that way for `G b`, `F b`, `b U c`, `b W c` and `X` over those (b, c without \
+     temporal operators); other `ltl` shapes are synthesised as written.";
+
+/// What is said of a trace shown with a result that carries [`NO_CONTROLLABLE_STEP_NOTE`].
+pub(crate) const PLANT_PATH_NOTE: &str = "The trace and strategy shown with this result are a path of the plant that violates the \
+     formula as written. They take moves the plant declares controllable, so they are not a \
+     strategy of the environment against a controller.";
+
+/// No modality of `formula` is the controllable (or environment) box or diamond.
+fn restricts_no_controllable_move(formula: &Formula) -> bool {
+    !formula.nodes().iter().any(
+        |node| matches!(node, Node::Modal { guard, .. } if !matches!(guard.control, Control::All)),
+    )
+}
+
+/// The plant has a move a controller could withhold.
+fn has_controllable_move(clts: &Clts<DefaultStateIdx, DefaultLabelIdx>) -> bool {
+    clts.states()
+        .any(|state| clts.outgoing(state).iter().any(|t| t.is_controllable(clts)))
+}
+
 /// Builds a `ControllerSynthesis` for the case where no initial state satisfies
 /// the specification (i.e., the controller is unrealizable).
 pub(crate) fn build_unrealizable_initials_synthesis(
     ctx: &Context,
     clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+    formula: &Formula,
     keep_bits: &BitVec<usize, Lsb0>,
     violating_initials: &[StateId<DefaultStateIdx>],
     options: &ControllerSynthesisOptions<'_>,
@@ -148,6 +181,15 @@ pub(crate) fn build_unrealizable_initials_synthesis(
                 state: "initial_states".to_owned(),
                 detail: Some("No initial state satisfies the requested specification.".to_owned()),
             });
+        }
+    }
+
+    if restricts_no_controllable_move(formula) && has_controllable_move(clts) {
+        diagnostics
+            .messages
+            .push(NO_CONTROLLABLE_STEP_NOTE.to_owned());
+        if options.diagnostics.is_some_and(|diag| diag.counterexample) {
+            diagnostics.messages.push(PLANT_PATH_NOTE.to_owned());
         }
     }
 

@@ -13,6 +13,79 @@ Several modes control how synthesis extracts a strategy from the winning region:
 
 > Source of truth: [`ControllerMode`](../crates/mununu-core/src/context/mod.rs) · GR(1): [`synthesise_gr1`](../crates/mununu-core/src/mu_calculus/gr1_build.rs), [`gr1_win`](../crates/mununu-core/src/mu_calculus/gr1.rs), [`synthesise_gr1_from_ir`](../crates/mununu-core/src/adapter/gr1_synth.rs), [`gr1_synthesize_handler`](../crates/mununu-core/src/api/handlers.rs) — surface: CLI+API+UI
 
+## What a formula means under synthesis
+
+> Source of truth: [`RealizedFormula::objective_for_synthesis`](../crates/mununu-core/src/context_dsl/realize.rs), [`translate_game`](../crates/mununu-core/src/ltl/universal.rs), [`NO_CONTROLLABLE_STEP_NOTE`](../crates/mununu-core/src/context/diagnostics.rs) — surface: CLI+API
+
+Synthesis evaluates the formula on the plant and keeps the states that satisfy it. Which moves a controller may withhold is said by the formula's own steps, not by the verb:
+
+- **The controllable box `[(ctrl = controllable)] X` is the game step.** It holds at a state when every uncontrollable move leads into `X` and, where the state has controllable moves, at least one of them leads into `X`. A safety objective is `nu X. (safe && [(ctrl = controllable)] X)`; reaching a goal is `mu X. (goal || ([(ctrl = controllable)] X && <> true))`.
+- **The plain box `[] X` ranges over every move of the plant.** A formula with only plain steps restricts no controllable move, so synthesis answers whether the plant as it stands satisfies it. When such a formula is unrealizable on a plant that has controllable moves, the result says so and names the controllable box; the trace shown with it is a path of the plant, not a strategy of the environment (mununu#1412).
+- **An `ltl` body is a game objective** (mununu#1412): the controller withholds controllable labels to keep it, as in LTL realizability and supervisory control. `context eval` and the verify route still read the same body over every path. The game reading covers the shapes where each step holds one obligation: `G b`, `F b`, `b U c`, `b W c`, `b R c`, `X` over those, and `b && ψ`, `b || ψ` (`b`, `c` without temporal operators; negations are pushed inward first).
+- **Other `ltl` shapes are synthesised as written**, over every path: response `G (p -> F q)`, recurrence `G F p`, `G (p -> X q)`, a conjunction of two temporal formulas, an `eltl` body, and an `ltl` body over a composition with `fairness weak;`. Replacing each of their steps by the controllable box would let the controller pick a different move for each obligation and call the objective realizable when it is not, so they keep the path reading and the note above when unrealizable. Use `--controller-mode gr1` for response and recurrence under assumptions, or write the game in μ-calculus.
+
+One limit of the controllable box, measured and open:
+
+- On a plant whose states mix controllable and uncontrollable moves, **`parity-game` can disagree with the other five modes** on a hand-written controllable-box safety formula (mununu#1420). The `ltl` objective is held to agree with the hand-written form in that mode, not to be realizable.
+
+### May the controller disable every controllable move? (`may_disable_all`)
+
+> Source of truth: [`ControllerSynthesisOptions::may_disable_all`](../crates/mununu-core/src/context/mod.rs), [`EvaluationOptions::controller_may_idle`](../crates/mununu-core/src/mu_calculus/evaluator.rs), [`RealizedContext::may_disable_all_for`](../crates/mununu-core/src/context_dsl/realize.rs) — surface: CLI+API (UI: follow-up, see the briefing)
+
+**By default, no** (the founder's rule of 2026-12-29, mununu#1412): where the plant has controllable moves the controller leaves at least one, so at a state where **every controllable move is bad** the controllable box is false, even when the environment's moves there are all good. An interlock whose only controllable move at a state is the one to withhold is the common case, and it is unrealizable by default.
+
+**The opt-in** lets the controller withhold every controllable move of a state and idle there. It has one name on every surface:
+
+| surface | how |
+|---|---|
+| CTXDSL | `may_disable_all = true;` in a `controller { … }` |
+| HTTP API | `"options": { "may_disable_all": true }` on `POST /api/v1/context/synth` |
+| CLI | `mununu context synth … --may-disable-all` |
+| MCP | no synthesis tool exists (`context_eval` and `templates` only), so there is nothing to set |
+
+**What it means.** Under the opt-in the controllable box `[(ctrl = controllable)] X` holds at a state `s` when every uncontrollable move leads into `X` and one of: `s` has no controllable move; a controllable move leads into `X`; **`s` itself is in `X`**. Idling is a step that stays in `s`. That one rule gives each kind of objective its expected reading:
+
+- **Safety** (`nu X. (safe && [(ctrl = controllable)] X)`): a safe state may justify itself, so "disable everything and stay" keeps it. This is the supervisor of supervisory control, which only ever disables.
+- **Reaching a goal** (`mu X. (goal || [(ctrl = controllable)] X)`): a state enters `X` only through a move into `X` or by being a goal, never through its own idle step. A controller cannot reach anything by stopping, so the opt-in does not make a progress objective hold vacuously.
+- The opt-in keeps every state the default keeps: it never turns a realizable objective unrealizable. Where no state has to idle (no controllable move, or a good one beside the bad ones) the two readings give the same states.
+
+**The closed loop may stop.** Where the controller disables everything and the environment has no move either, the closed loop deadlocks. For a safety objective the opt-in accepts that (nonblocking is a separate property in supervisory control, and here it is asked for in the formula). The result says where, in fields a program reads, present only under the opt-in:
+
+| field of `diagnostics` | content |
+|---|---|
+| `may_disable_all` | `true` |
+| `all_controllable_disabled` | the states where the plant has a controllable move and the controller allows none |
+| `closed_loop_deadlocks` | those of them where the plant has no uncontrollable move either |
+
+**Precedence: a request only opts in.** The reading is the clause of the `controller` declared for the same automaton and formula, if it has one; otherwise the request. A request for `may_disable_all` against a declaration that says `may_disable_all = false;` is an error naming the controller and the clause; so are two declarations for one automaton and formula that disagree.
+
+**Where it applies.**
+
+| | under `may_disable_all` |
+|---|---|
+| modes `projection`, `functional`, `signature-memory`, `permissive` | supported. `functional` and `signature-memory` idle rather than take a controllable move that worsens the state's rank |
+| mode `product-game` | supported for a formula with no least fixpoint; refused otherwise, naming the modes above |
+| mode `parity-game` | refused, naming the modes above (its solver has no idle move) |
+| mode `gr1` | refused: the GR(1) game is solved over the specification's inputs and outputs |
+| an `ltl` body in the game fragment | follows the controllable box, as by default |
+| a composition | supported; a label one member controls and another carries stays uncontrollable (mununu#592) |
+| a controllable diamond `<(ctrl = controllable)>`, a controllable box that names labels or a step bound | keep the default reading; the diagnostics say so |
+| the 3-valued (may/must) evaluation | refused |
+| an unrealizable answer on the API | no counterstrategy graph (it is built for the default reading only); the diagnostics say so |
+| XState, SystemVerilog and CTXDSL exports | the state is exported without the disabled moves |
+
+```
+controllers {
+    controller interlock {
+        source Modes;
+        satisfying never_fire_unkeyed;
+        may_disable_all = true;
+    }
+}
+```
+
+Consulted for the rule: Ramadge & Wonham, *Supervisory control of a class of discrete event processes* (SIAM J. Control Optim. 25(1), 1987, doi:10.1137/0325013), where a supervisor disables controllable events and nonblocking is a separate requirement; *Supervisory Control Theory with Event Forcing* (arXiv:2404.08469), which states the same of the standard theory before adding forcing; the SYNTCOMP conventions (arXiv:1611.07626), where the system always answers, which is the default here. Tests: `tests/ctxdsl/synth_may_disable_all_1412.rs`.
+
 ## Signatures
 
 The **signature** of a state is its tuple of iteration ranks per fixpoint variable (outermost first). For mu-variables, smaller rank = closer to goal. The functional strategy picks the most progressive move; the permissive supervisor enables all non-regressive moves.

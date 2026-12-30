@@ -266,4 +266,7 @@ pub struct ControllerSpec {
     pub source_automaton: String,
     /// Formula name to satisfy.
     pub formula_name: String,
+    /// mununu#1412 — the `may_disable_all` clause of the emitted `controller`; `None` emits no
+    /// clause (the default reading).
+    pub may_disable_all: Option<bool>,
 }
