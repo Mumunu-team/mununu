@@ -21,12 +21,12 @@ fn examples_root() -> PathBuf {
 }
 
 /// What the record says of one project.
-#[derive(Debug, PartialEq)]
-enum Recorded {
+#[derive(Debug, Default, PartialEq)]
+struct Recorded {
     /// `(property, outcome)` in the order of the record.
-    Verdicts(Vec<(String, String)>),
-    /// The project needs this tool; no verdict is recorded.
-    Needs(String),
+    verdicts: Vec<(String, String)>,
+    /// The tool the project needs beyond the binary (`<project> needs <tool>`), when it does.
+    needs: Option<String>,
 }
 
 /// The record, by project directory (relative to `examples/verify`, `/`-separated).
@@ -43,21 +43,19 @@ fn recorded() -> BTreeMap<String, Recorded> {
         let [project, second, third] = fields[..] else {
             panic!("a line of the record is `<project> <property> <outcome>`: `{line}`");
         };
+        let entry = out.entry(project.to_string()).or_default();
         if second == "needs" {
-            let earlier = out.insert(project.to_string(), Recorded::Needs(third.to_string()));
-            assert!(
-                earlier.is_none(),
-                "`{project}` has a `needs` line and others"
-            );
-            continue;
+            let earlier = entry.needs.replace(third.to_string());
+            assert!(earlier.is_none(), "`{project}` has two `needs` lines");
+        } else {
+            entry.verdicts.push((second.to_string(), third.to_string()));
         }
-        match out
-            .entry(project.to_string())
-            .or_insert_with(|| Recorded::Verdicts(Vec::new()))
-        {
-            Recorded::Verdicts(rows) => rows.push((second.to_string(), third.to_string())),
-            Recorded::Needs(_) => panic!("`{project}` has a `needs` line and others"),
-        }
+    }
+    for (project, record) in &out {
+        assert!(
+            !record.verdicts.is_empty(),
+            "`{project}` has no verdict recorded"
+        );
     }
     out
 }
@@ -114,49 +112,50 @@ fn clang_available() -> bool {
 
 /// The differences between what `project` gives and what is recorded for it; empty when they
 /// agree.
+///
+/// A project that needs clang (mununu#1405) is held to its verdicts where a clang that writes
+/// the IR the extraction reads is on PATH. Where there is none, or an older one, the project
+/// is refused, and the refusal has to say so by name: that is what is checked there.
 fn differences(project: &str, expected: &Recorded) -> Vec<String> {
     let (config, dir) = config_of(project);
     let result = verify_project(&config, &dir);
-    match expected {
-        Recorded::Needs(tool) => {
-            assert_eq!(
-                tool, "clang",
-                "`{project}`: the only tool a record names is clang"
-            );
-            if clang_available() {
-                // No verdict is recorded for these: the image has no clang, and the one host
-                // measured with one (clang 10) gets no automaton from the firmware
-                // (mununu#1405). What it gives is printed, not judged.
-                eprintln!(
-                    "not judged: `{project}` with clang present: {}",
-                    match &result {
-                        Ok(report) => format!("{} verdict(s)", report.property_verdicts.len()),
-                        Err(err) => err.to_string(),
-                    }
-                );
-                return Vec::new();
-            }
-            match result {
-                Err(err) if err.to_string().contains("clang") => Vec::new(),
-                Err(err) => vec![format!("{project}: refused, and not for clang: {err}")],
-                Ok(_) => vec![format!("{project}: recorded as needing clang, and it ran")],
+    if let Some(tool) = &expected.needs {
+        assert_eq!(
+            tool, "clang",
+            "`{project}`: the only tool a record names is clang"
+        );
+        if let Err(err) = &result {
+            let why = err.to_string();
+            let for_the_tool = if clang_available() {
+                why.contains("typed pointers") && why.contains("clang 15 or newer")
+            } else {
+                why.contains("could not spawn clang")
+            };
+            return if for_the_tool && why.contains("clang = \"<path>\"") {
+                eprintln!("not run: `{project}`: {why}");
+                Vec::new()
+            } else {
+                vec![format!("{project}: refused, and not for its clang: {why}")]
+            };
+        }
+    }
+    match result {
+        Err(err) => vec![format!("{project}: no verdict: {err}")],
+        Ok(report) => {
+            let got: Vec<(String, String)> = report
+                .property_verdicts
+                .iter()
+                .map(|v| (v.name.clone(), v.outcome.clone()))
+                .collect();
+            if got == expected.verdicts {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "{project}: gives {got:?}, recorded {:?}",
+                    expected.verdicts
+                )]
             }
         }
-        Recorded::Verdicts(rows) => match result {
-            Err(err) => vec![format!("{project}: no verdict: {err}")],
-            Ok(report) => {
-                let got: Vec<(String, String)> = report
-                    .property_verdicts
-                    .iter()
-                    .map(|v| (v.name.clone(), v.outcome.clone()))
-                    .collect();
-                if &got == rows {
-                    Vec::new()
-                } else {
-                    vec![format!("{project}: gives {got:?}, recorded {rows:?}")]
-                }
-            }
-        },
     }
 }
 

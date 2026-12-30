@@ -1779,13 +1779,14 @@ enum CodesignCommand {
     /// each imported field start empty — CMSIS-SVD does not carry that
     /// information, and the user authors it post-import.
     ImportSvd(CodesignImportSvdArgs),
-    /// Extract C function declarations + their `@mununu_*` annotations
-    /// from a C source file via a `clang -ast-dump=json` shell-out.
+    /// Extract the functions of a C source file and their register
+    /// accesses, from the LLVM IR clang writes for it (`clang -O0
+    /// -emit-llvm`; clang 15 or newer).
     ///
-    /// Document C task C5, slice 2.a. Emits one record per function
-    /// (with attached annotations) plus a list of orphan annotations.
-    /// Function bodies are NOT modelled into an automaton yet — that's
-    /// slice 2.b.
+    /// Emits one record per function. With `--register-map`, each
+    /// function's volatile loads and stores are matched to the map's
+    /// registers; with `--synthesize-automaton` as well, each function
+    /// with such an access gets a CTXDSL automaton.
     ExtractC(CodesignExtractCArgs),
     /// Emit a CMSIS-DEVICE-style C header for one peripheral from an
     /// SVD file. Phase L8 — lets `mununu codesign extract-c` consume
@@ -6685,8 +6686,15 @@ fn codesign_extract_c(args: CodesignExtractCArgs) -> Result<(), String> {
         synthesize_automaton: args.synthesize_automaton,
         driver_mode: args.driver_mode,
     };
-    let extraction =
-        extract_c_via_llvm(&args.file, &opts).map_err(|e| format!("C extraction failed: {e}"))?;
+    let extraction = extract_c_via_llvm(&args.file, &opts).map_err(|e| {
+        // mununu#1405 — the setting named is this verb's own (mununu#1106).
+        let remedy = if e.wants_another_clang() {
+            " Put a clang 15 or newer first on PATH, or pass `--clang <path>`."
+        } else {
+            ""
+        };
+        format!("C extraction failed: {e}{remedy}")
+    })?;
     if args.strict && !extraction.warnings.is_empty() {
         for w in &extraction.warnings {
             eprintln!("warning: {w}");

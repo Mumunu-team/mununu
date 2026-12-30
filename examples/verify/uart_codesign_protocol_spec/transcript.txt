@@ -9,11 +9,15 @@
 # is unsound for racy access).
 
 === mununu verify (human-readable) ===
+WARN [mununu#592] label `wr_ctrl_tx_start` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UartProtocolSystem
+WARN [mununu#592] label `wr_data_byte` is controllable in `Uart_send_byte` but `UartPeripheral` carries it too, so in the composition it is UNCONTROLLABLE: a controller cannot withhold a step the partner takes, and a realizability verdict over the product can differ from one over `Uart_send_byte` alone. Keep a controllable decision and its effect in one automaton, or expose the effect through a follow-up uncontrollable label. composition=UartProtocolSystem
 verify report — project `UartCodesignProtocolSpec`:
   composition: asynchronous UartProtocolSystem { members = [Uart_send_byte, UartPeripheral] }
+  sources:
     - firmware (adapter = c-codesign, automaton = Uart_send_byte)
     - peripheral (adapter = ctxdsl, automaton = UartPeripheral)
-    firmware_reaches_sending: VIOLATED (2/5 states, 0/1 initial) [inline, over = Uart_send_byte]
+  properties (3):
+    firmware_reaches_sending: SATISFIED (4/5 states, 1/1 initial) [inline, over = Uart_send_byte]
     peripheral_reaches_transmitting: SATISFIED (3/3 states, 1/1 initial) [inline, over = UartPeripheral]
     safety_protocol_respected: SATISFIED (6/6 states, 1/1 initial) [inline, over = UartProtocolSystem]
 
@@ -22,6 +26,6 @@ project = UartCodesignProtocolSpec
 composition.name = UartProtocolSystem
 composition.semantics = asynchronous
 composition.members = Uart_send_byte, UartPeripheral
-  firmware_reaches_sending: VIOLATED (2/5 states, 0/1 initial) [over = Uart_send_byte]
+  firmware_reaches_sending: SATISFIED (4/5 states, 1/1 initial) [over = Uart_send_byte]
   peripheral_reaches_transmitting: SATISFIED (3/3 states, 1/1 initial) [over = UartPeripheral]
   safety_protocol_respected: SATISFIED (6/6 states, 1/1 initial) [over = UartProtocolSystem]
