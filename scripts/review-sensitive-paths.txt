@@ -36,10 +36,9 @@ crates/mununu-core/src/adapter/recoverability.rs
 crates/mununu-core/src/adapter/resume.rs
 crates/mununu-core/src/adapter/run_budget.rs
 crates/mununu-core/src/adapter/sts_ir.rs
-# What a server reads or runs on a caller's behalf, and the licence check:
+# What a server reads or runs on a caller's behalf:
 crates/mununu-core/src/deployment.rs
 crates/mununu-core/src/codesign/include_scan.rs
-crates/mununu-core/src/licence.rs
 # The gates themselves:
 .github/workflows/
 scripts/pr_review_gate.py

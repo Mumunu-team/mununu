@@ -9,11 +9,11 @@
 //!
 //! [templates]
 //! files = ["packs/rtl-safety.json"]        # template packs, relative to this file
-//!
-//! [licensing]
-//! file = "mununu.lic"                      # the signed licence file (Track H1, [`crate::licence`])
-//! ledger = "usage.ndjson"                  # opt-in local usage ledger (Track H3, [`crate::usage_ledger`])
 //! ```
+//!
+//! A `[licensing]` table, which up to 0.5.12 named the licence file and the usage ledger, is
+//! still accepted and ignored, whatever it holds: an installation that kept it starts as before.
+//! `mununu licence status` says that it does nothing ([`crate::licence`]).
 //!
 //! The configuration is process-wide: the CLI installs it once at start-up ([`install`]) and every
 //! template lookup reads it ([`current`]); without an installed file, `MUNUNU_DEPLOYMENT_CONFIG`
@@ -33,14 +33,10 @@ pub struct DeploymentConfig {
     pub template_files: Vec<PathBuf>,
     /// The template domains this deployment exposes (`None` = all).
     pub enabled_domains: Option<Vec<String>>,
-    /// The licence file `[licensing] file` names, resolved against this file's directory; the
-    /// first place [`crate::licence::locate`] looks.
-    pub licence_file: Option<PathBuf>,
-    /// Track H3 — the local usage ledger `[licensing] ledger` names (NDJSON, one record per
-    /// run, no design content), resolved against this file's directory; the first place
-    /// [`crate::usage_ledger::locate`] looks. `None` = the ledger is off unless the environment
-    /// names one.
-    pub usage_ledger: Option<PathBuf>,
+    /// The keys of a `[licensing]` table, when the file has one (`Some(vec![])` for an empty
+    /// table). The table is ignored: mununu reads no licence file and writes no usage ledger.
+    /// Kept only so `mununu licence status` can say so ([`crate::licence::status`]).
+    pub retired_licensing_keys: Option<Vec<String>>,
     /// mununu#934 — `[server] cors_origins`: browser origins allowed beside loopback, exactly as
     /// a browser sends them (`https://ui.example.com`). Empty = loopback only.
     pub cors_origins: Vec<String>,
@@ -58,8 +54,9 @@ struct RawConfig {
     enabled_domains: Option<Vec<String>>,
     #[serde(default)]
     templates: Option<RawTemplates>,
+    /// Accepted and ignored, with any content: the table of the removed licence file.
     #[serde(default)]
-    licensing: Option<RawLicensing>,
+    licensing: Option<toml::Table>,
     #[serde(default)]
     server: Option<RawServer>,
 }
@@ -78,15 +75,6 @@ struct RawServer {
 struct RawTemplates {
     #[serde(default)]
     files: Vec<PathBuf>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawLicensing {
-    #[serde(default)]
-    file: Option<PathBuf>,
-    #[serde(default)]
-    ledger: Option<PathBuf>,
 }
 
 impl DeploymentConfig {
@@ -110,10 +98,7 @@ impl DeploymentConfig {
             .into_iter()
             .map(resolve)
             .collect();
-        let (licence_file, usage_ledger) = match raw.licensing {
-            Some(l) => (l.file.map(resolve), l.ledger.map(resolve)),
-            None => (None, None),
-        };
+        let retired_licensing_keys = raw.licensing.map(|t| t.keys().cloned().collect());
         let (cors_origins, file_root) = match raw.server {
             Some(s) => (s.cors_origins, s.file_root.map(resolve)),
             None => (Vec::new(), None),
@@ -122,8 +107,7 @@ impl DeploymentConfig {
             source: Some(path.to_path_buf()),
             template_files,
             enabled_domains: raw.enabled_domains,
-            licence_file,
-            usage_ledger,
+            retired_licensing_keys,
             cors_origins,
             file_root,
         })
@@ -197,11 +181,6 @@ mod tests {
             Path::new("/etc/mununu/mununu.toml"),
         )
         .unwrap();
-        // H3 — the ledger path resolves like the licence file's.
-        assert_eq!(
-            c.usage_ledger,
-            Some(PathBuf::from("/etc/mununu/usage.ndjson"))
-        );
         assert_eq!(
             c.template_files,
             vec![
@@ -211,19 +190,26 @@ mod tests {
         );
         assert_eq!(c.enabled_domains, Some(vec!["rtl".to_string()]));
         assert_eq!(
-            c.licence_file,
-            Some(PathBuf::from("/etc/mununu/mununu.lic"))
+            c.retired_licensing_keys,
+            Some(vec!["file".to_string(), "ledger".to_string()])
         );
     }
 
+    /// The table of the removed licence file is accepted with any content, so a configuration
+    /// written for 0.5.12 or earlier still loads; only its keys are kept, for the status note.
     #[test]
-    fn a_licensing_table_names_only_the_file() {
-        let err =
-            DeploymentConfig::parse("[licensing]\nkey = \"x\"\n", Path::new("m.toml")).unwrap_err();
-        assert!(err.contains("key"), "{err}");
-        let none = DeploymentConfig::parse("[licensing]\n", Path::new("m.toml")).unwrap();
-        assert_eq!(none.licence_file, None);
-        assert_eq!(none.usage_ledger, None, "H3 — the ledger is opt-in");
+    fn a_licensing_table_is_accepted_and_ignored_whatever_it_holds() {
+        for (text, keys) in [
+            ("[licensing]\n", Some(vec![])),
+            ("[licensing]\nfile = \"mununu.lic\"\n", Some(vec!["file"])),
+            ("[licensing]\nledger = \"u.ndjson\"\n", Some(vec!["ledger"])),
+            ("[licensing]\nkey = 3\n", Some(vec!["key"])),
+            ("enabled_domains = []\n", None),
+        ] {
+            let c = DeploymentConfig::parse(text, Path::new("m.toml")).unwrap();
+            let keys = keys.map(|k| k.into_iter().map(str::to_string).collect::<Vec<_>>());
+            assert_eq!(c.retired_licensing_keys, keys, "{text}");
+        }
     }
 
     #[test]

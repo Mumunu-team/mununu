@@ -677,8 +677,8 @@ enum Commands {
         #[command(subcommand)]
         command: Box<Btor2Command>,
     },
-    /// The deployment's licence (Track H1): the signed `mununu.lic` file and its status. A
-    /// licence never touches a verdict; this reports, it does not gate.
+    /// The licence mununu is under (Apache-2.0). No licence file is read and nothing is gated;
+    /// this reports.
     #[command(alias = "license")]
     Licence {
         #[command(subcommand)]
@@ -688,9 +688,10 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 enum LicenceCommand {
-    /// Print the licence status: licensee, tier, expiry, days left, the signature verdict and
-    /// where the file was found (`[licensing] file` in mununu.toml, `MUNUNU_LICENSE_FILE`, or
-    /// `/etc/mununu/mununu.lic`). The same document as `GET /api/v1/licence`.
+    /// Print the licence (Apache-2.0, open source) and one note per setting of the removed
+    /// licence file or usage ledger this deployment still carries (`[licensing]` in mununu.toml,
+    /// `MUNUNU_LICENSE_FILE`, `/etc/mununu/mununu.lic`, `MUNUNU_USAGE_LEDGER`); each is ignored.
+    /// The same document as `GET /api/v1/licence`.
     Status {
         /// Output as JSON instead of human-readable text.
         #[arg(long)]
@@ -3158,36 +3159,9 @@ fn main() {
             std::process::exit(1);
         }
     }
-    enforce_licence(&cli);
     if let Err(err) = dispatch(cli.command) {
         eprintln!("{err}");
         std::process::exit(1);
-    }
-}
-
-/// Track H1b — the licence policy, applied once at start-up and nowhere else (a licence never
-/// touches a verdict): `valid` runs; the evaluation term and `grace` run with one stderr line;
-/// `expired` (a file past its grace days, or the evaluation term over) exits 1 with the renewal
-/// text — for `mununu server` that is "refuses to start". `mununu licence status` is never
-/// refused, so the reason is always readable. `--quiet` hides the evaluation line (it is
-/// informational and CI logs would carry it on every run), never the grace or refusal lines.
-fn enforce_licence(cli: &Cli) {
-    use mununu_core::licence::{Decision, LicenceState, decide, status};
-    if matches!(cli.command, Commands::Licence { .. }) {
-        return;
-    }
-    let status = status();
-    match decide(&status) {
-        Decision::Run => {}
-        Decision::Warn(line) => {
-            if !(cli.quiet && status.state == LicenceState::Evaluation) {
-                eprintln!("mununu: {line}");
-            }
-        }
-        Decision::Refuse(line) => {
-            eprintln!("mununu: {line}");
-            std::process::exit(1);
-        }
     }
 }
 
@@ -5209,18 +5183,11 @@ fn sv_verify_auto(args: SvVerifyAutoArgs) -> Result<(), String> {
         }
         return Ok(());
     }
-    let started = std::time::Instant::now();
     let outcome = verify_auto(&sources, &yopts, &opts);
-    // Track H3 — one usage-ledger record per run, success or failure, written HERE: below, the
-    // CI gate exits the process, and a record written after it would be lost on every red run.
-    // Counts and identities only, never design content (`usage_ledger`'s key-set test).
-    if let Some(lost) = mununu_core::usage_ledger::record_run(
-        "sv verify-auto",
-        mununu_core::usage_ledger::Surface::Cli,
-        outcome.as_ref().ok(),
-        started,
-    ) {
-        eprintln!("warning: {lost}");
+    // A deployment that still asks for the removed usage ledger is told on stderr, where the
+    // failed write used to be reported; stdout and the JSON report are free of it.
+    if let Some(note) = mununu_core::licence::retired_ledger_note() {
+        eprintln!("warning: {note}");
     }
     let report = outcome.map_err(|e| format!("sv verify-auto: {}", e.message))?;
 
@@ -10324,8 +10291,8 @@ fn handle_library(command: LibraryCommand) -> Result<(), String> {
     }
 }
 
-/// `mununu licence status [--json]` — Track H1. Every state exits 0, and this command is the one
-/// `enforce_licence` never refuses: the reason a run was refused is always readable here.
+/// `mununu licence status [--json]`: the licence mununu is under, and what this deployment still
+/// carries of the removed licence file and usage ledger. Always exits 0.
 fn handle_licence(command: LicenceCommand) -> Result<(), String> {
     let LicenceCommand::Status { json } = command;
     let status = mununu_core::licence::status();
@@ -10342,66 +10309,13 @@ fn handle_licence(command: LicenceCommand) -> Result<(), String> {
 
 /// The human-readable form of a licence status.
 fn render_licence_status(status: &mununu_core::licence::LicenceStatus) -> String {
-    use mununu_core::licence::{LicenceState, Tier};
+    use mununu_core::licence::LicenceState;
     let state = match status.state {
-        LicenceState::Valid => "valid",
-        LicenceState::Grace => "grace",
-        LicenceState::Expired => "expired",
-        LicenceState::Invalid => "invalid",
-        LicenceState::Evaluation => "evaluation",
-        LicenceState::Missing => "missing",
+        LicenceState::OpenSource => "open source; no licence file is needed or read",
     };
-    let mut out = match &status.reason {
-        Some(reason) => format!("licence: {state} — {reason}\n"),
-        None => format!("licence: {state}\n"),
-    };
-    if let Some(t) = &status.evaluation {
-        let left = if t.days_left >= 0 {
-            format!("{} days left", t.days_left)
-        } else {
-            format!("ended {} days ago", -t.days_left)
-        };
-        out.push_str(&format!(
-            "  evaluation: started {} (first run on this host), ends {} ({left})\n",
-            t.started, t.ends
-        ));
-    }
-    if let Some(c) = &status.claims {
-        let tier = match c.tier {
-            Tier::Evaluation => "evaluation",
-            Tier::Team => "team",
-        };
-        out.push_str(&format!(
-            "  licensee:  {} (team {})\n",
-            c.licensee, c.team_id
-        ));
-        out.push_str(&format!("  tier:      {tier}\n"));
-        out.push_str(&format!("  issued:    {}\n", c.issued));
-        match status.days_left {
-            Some(d) if d >= 0 => {
-                out.push_str(&format!("  expires:   {} ({d} days left)\n", c.expires))
-            }
-            Some(d) => out.push_str(&format!(
-                "  expires:   {} ({} days ago; {} grace days)\n",
-                c.expires, -d, c.grace_days
-            )),
-            None => out.push_str(&format!("  expires:   {}\n", c.expires)),
-        }
-        out.push_str(&format!("  key id:    {}\n", c.key_id));
-    }
-    if let Some(source) = &status.source {
-        out.push_str(&format!("  source:    {source}\n"));
-    }
-    if let Some(note) = &status.note {
+    let mut out = format!("licence: {} ({state})\n", status.licence);
+    for note in &status.notes {
         out.push_str(&format!("  note:      {note}\n"));
-    }
-    // H3 — the usage ledger is opt-in; say where it is, or how to turn it on.
-    match &status.ledger {
-        Some(path) => out.push_str(&format!("  ledger:    {path}\n")),
-        None => out.push_str(
-            "  ledger:    off (opt-in: `[licensing] ledger = \"usage.ndjson\"` in mununu.toml, or \
-             MUNUNU_USAGE_LEDGER)\n",
-        ),
     }
     out
 }
@@ -11575,71 +11489,31 @@ fn internal_engine_eval(args: InternalEngineEvalArgs) -> Result<(), String> {
 
 #[cfg(test)]
 mod build_identity_tests {
-    /// mununu#715 — the version line is the package version, then the short commit and a
-    /// `-dirty` marker when the build knew them, and nothing else.
     #[test]
-    fn the_licence_status_renders_every_field_it_has() {
-        use mununu_core::licence::{Day, LicenceClaims, LicenceState, LicenceStatus, Tier};
-        let missing = LicenceStatus::missing("cannot create /x/.mununu: read-only");
-        let text = crate::render_licence_status(&missing);
-        assert!(
-            text.starts_with("licence: missing — no licence file"),
-            "{text}"
-        );
-        assert!(!text.contains("licensee:"));
-        // The evaluation term renders its own line.
-        let today = Day::parse("2026-11-08").unwrap();
-        let eval = LicenceStatus::on_evaluation(today, Day(today.0 + 10));
-        let text = crate::render_licence_status(&eval);
-        assert!(
-            text.starts_with("licence: evaluation — no licence file"),
-            "{text}"
-        );
-        assert!(
-            text.contains("  evaluation: started 2026-11-08 (first run on this host), ends 2026-12-07 (19 days left)\n"),
-            "{text}"
-        );
-        let valid = LicenceStatus {
-            state: LicenceState::Valid,
-            source: Some("/etc/mununu/mununu.lic".into()),
-            claims: Some(LicenceClaims {
-                licensee: "Example Ltd".into(),
-                team_id: "example-hw".into(),
-                tier: Tier::Team,
-                issued: "2026-11-08".into(),
-                expires: "2027-11-08".into(),
-                grace_days: 14,
-                key_id: "mununu-2026-11".into(),
-            }),
-            days_left: Some(365),
-            reason: None,
-            note: None,
-            evaluation: None,
-            ledger: None,
+    fn the_licence_status_renders_the_licence_and_every_note() {
+        use mununu_core::licence::{LicenceState, LicenceStatus};
+        let mut status = LicenceStatus {
+            state: LicenceState::OpenSource,
+            licence: "Apache-2.0".into(),
+            notes: Vec::new(),
         };
-        let text = crate::render_licence_status(&valid);
-        for line in [
-            "licence: valid\n",
-            "  licensee:  Example Ltd (team example-hw)\n",
-            "  tier:      team\n",
-            "  expires:   2027-11-08 (365 days left)\n",
-            "  key id:    mununu-2026-11\n",
-            "  source:    /etc/mununu/mununu.lic\n",
-        ] {
-            assert!(text.contains(line), "missing {line:?} in:\n{text}");
-        }
-        let expired = LicenceStatus {
-            state: LicenceState::Expired,
-            days_left: Some(-20),
-            note: Some("issued 2099-01-01 is after today".into()),
-            ..valid
-        };
-        let text = crate::render_licence_status(&expired);
-        assert!(text.contains("licence: expired\n"), "{text}");
-        assert!(text.contains("(20 days ago; 14 grace days)"), "{text}");
-        assert!(text.contains("  note:      issued 2099-01-01"), "{text}");
+        assert_eq!(
+            crate::render_licence_status(&status),
+            "licence: Apache-2.0 (open source; no licence file is needed or read)\n"
+        );
+        status.notes = vec!["first".into(), "second".into()];
+        assert_eq!(
+            crate::render_licence_status(&status),
+            concat!(
+                "licence: Apache-2.0 (open source; no licence file is needed or read)\n",
+                "  note:      first\n",
+                "  note:      second\n",
+            )
+        );
     }
 
+    /// mununu#715 — the version line is the package version, then the short commit and a
+    /// `-dirty` marker when the build knew them, and nothing else.
     #[test]
     fn the_version_line_carries_the_build_identity_when_known() {
         let line = env!("MUNUNU_VERSION_LINE");

@@ -127,6 +127,10 @@ jobs:
           cp LICENSE NOTICE THIRD_PARTY.md "dist/$name/"
           cp LICENSES/* "dist/$name/LICENSES/"
           cp docs/licensing.md "dist/$name/LICENSING.md"
+          # The first-run example of docs/install.md: scripts/release_smoke.sh runs the documented
+          # command against this packaged copy. First-party (lifted from examples/btor2/safety_demo.sv).
+          mkdir -p "dist/$name/examples/first-run"
+          cp examples/btor2/safety_demo.btor "dist/$name/examples/first-run/"
           case "${{ matrix.z3 }}" in
             zip)
               cp "$Z3_BIN/libz3.dll" "dist/$name/" ;;
@@ -216,7 +220,8 @@ jobs:
             Five self-contained archives, each built and smoke-tested on its own OS with the runner's
             system Z3 removed first (`scripts/release_smoke.sh`). Each carries `mununu`, `mununu-extract`,
             the Z3 shared library beside them (`libz3.so.4` / `libz3.<v>.dylib` / `libz3.dll`, MIT —
-            `LICENSES/Z3-MIT.txt`), `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `LICENSES/` and `LICENSING.md`. Linux
+            `LICENSES/Z3-MIT.txt`), `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `LICENSES/`, `LICENSING.md` and the first-run
+            example `examples/first-run/safety_demo.btor`. Linux
             needs glibc ≥ 2.39 (built on Ubuntu 24.04). The engine-only tier: SystemVerilog
             verification needs the `mununu-sva` image (see `docs/install.md`, `docs/release.md`).
           files: artifacts/*

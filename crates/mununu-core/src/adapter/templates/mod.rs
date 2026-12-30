@@ -234,8 +234,7 @@ pub struct TemplateCatalog {
     /// The domains a pack targets (informative; each template still lists its own).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<TemplateDomain>,
-    /// The entitlement a pack requires. Parsed and reported, NOT enforced yet: signed packs and
-    /// license keys are later work.
+    /// The entitlement a pack requires. Parsed and reported, NOT enforced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entitlement: Option<String>,
     pub templates: Vec<PropertyTemplate>,

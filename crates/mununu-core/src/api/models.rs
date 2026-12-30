@@ -2696,9 +2696,8 @@ pub struct SvVerifyAutoResponse {
     /// Present exactly when `build` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_clean: Option<bool>,
-    /// Track H1 — the deployment's licence state when this report was produced (`valid`,
-    /// `grace`, `expired`, `invalid`, `missing`), with the tier and expiry when a file parsed.
-    /// Informational, like `build`: no state changes a verdict.
+    /// The licence mununu is under: always `{"state": "open-source", "licence": "Apache-2.0"}`.
+    /// No licence file is read; the field stays so a reader of it keeps finding it.
     pub licence: crate::licence::LicenceSummary,
     /// J4c — where the run's wall went: the whole run, the lift, the sum of the rows' `wall_ms`,
     /// and the remainder no row accounts for. Present when the run measured itself (every CLI
@@ -3005,7 +3004,7 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
         SvVerifyAutoResponse {
             build: build.map(|b| b.sha.clone()),
             build_clean: build.map(|b| b.clean),
-            licence: crate::licence::status().summary(),
+            licence: crate::licence::summary(),
             // J4c — the run's wall split; absent when the report did not measure itself.
             timing: RunTimingView::derive(report),
             assumptions,
@@ -4295,40 +4294,36 @@ mod bottom_reason_view_tests {
         assert!(json["properties"][1].get("routing").is_none());
     }
 
-    /// Track H1's falsifier at the report seam: the licence state reaches the report as its own
-    /// field, and nothing else in the document moves with it.
+    /// The report seam of the removed licence file: `licence` is one constant, and a leftover
+    /// licence file or ledger setting moves neither it nor anything else in the document.
     #[test]
-    fn the_report_carries_the_licence_state_and_nothing_else_moves_with_it() {
-        use crate::licence::ENV_VAR;
+    fn the_report_carries_one_constant_licence_whatever_an_old_deployment_still_sets() {
+        use crate::licence::{RETIRED_ENV_VAR, RETIRED_LEDGER_ENV_VAR};
         let report = AutoVerifyReport::default();
-        let split = |view: &SvVerifyAutoResponse| {
-            let mut json = serde_json::to_value(view).expect("the report serialises");
-            let licence = json
-                .as_object_mut()
-                .and_then(|o| o.remove("licence"))
-                .expect("every report carries `licence`");
-            (json, licence)
+        let json = |view: &SvVerifyAutoResponse| {
+            serde_json::to_value(view).expect("the report serialises")
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let not_a_licence = dir.path().join("mununu.lic");
         std::fs::write(&not_a_licence, "nonsense").expect("write");
-        let (rest_a, licence_a) = {
-            let _g = crate::adapter::env_var::override_for_test(
-                ENV_VAR,
+        let with_leftovers = {
+            let _a = crate::adapter::env_var::override_for_test(
+                RETIRED_ENV_VAR,
                 not_a_licence.to_str().expect("utf-8 path"),
             );
-            split(&SvVerifyAutoResponse::from(&report))
+            let _b = crate::adapter::env_var::override_for_test(RETIRED_LEDGER_ENV_VAR, "u.ndjson");
+            json(&SvVerifyAutoResponse::from(&report))
         };
-        assert_eq!(licence_a["state"], "invalid", "{licence_a}");
-        let (rest_b, licence_b) = {
-            let _g = crate::adapter::env_var::override_for_test(ENV_VAR, "");
-            split(&SvVerifyAutoResponse::from(&report))
+        let without = {
+            let _a = crate::adapter::env_var::override_for_test(RETIRED_ENV_VAR, "");
+            let _b = crate::adapter::env_var::override_for_test(RETIRED_LEDGER_ENV_VAR, "");
+            json(&SvVerifyAutoResponse::from(&report))
         };
-        assert!(licence_b["state"].is_string(), "{licence_b}");
         assert_eq!(
-            rest_a, rest_b,
-            "a licence state changed something other than `licence` in the report"
+            without["licence"],
+            serde_json::json!({"state": "open-source", "licence": "Apache-2.0"})
         );
+        assert_eq!(with_leftovers, without);
     }
 
     #[test]

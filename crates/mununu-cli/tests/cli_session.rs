@@ -1718,3 +1718,166 @@ fn x1384_verify_recoverability_reports_an_input_error_and_the_ladders_stop()
     }
     Ok(())
 }
+
+/// A `mununu` command on a host that carries nothing of the removed licence file: `home` is its
+/// home directory, and no variable of the developer's own shell reaches it.
+fn mununu_with_home(home: &Path) -> assert_cmd::Command {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env_remove("MUNUNU_LICENSE_FILE")
+        .env_remove("MUNUNU_USAGE_LEDGER")
+        .env_remove("MUNUNU_DEPLOYMENT_CONFIG");
+    cmd
+}
+
+/// The licence gate is gone. Up to 0.5.12 a host with no licence file ran for 30 days from the
+/// date in `~/.mununu/first-run` and then every verb exited 1 before doing anything. Here that
+/// date is years old and there is no licence file: the verb runs and exits by its verdict, says
+/// nothing about a licence, and neither rewrites the old date file nor creates one on a host
+/// that has none.
+#[test]
+fn a_verb_runs_with_no_licence_file_however_old_the_first_run_date_is() -> Result<(), Box<dyn Error>>
+{
+    let temp = tempdir()?;
+    let (context_path, sidecar_path) = write_simple_context(temp.path())?;
+    let eval = |home: &Path| {
+        mununu_with_home(home)
+            .current_dir(temp.path())
+            .args([
+                "context",
+                "eval",
+                context_path.to_str().unwrap(),
+                "--sidecar",
+                sidecar_path.to_str().unwrap(),
+                "--formula",
+                "reachability",
+                "--automaton",
+                "Simple",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("States satisfying: 2/2"))
+            .stderr(predicate::str::contains("licence").not())
+            .stderr(predicate::str::contains("evaluation").not())
+    };
+
+    let old_home = temp.path().join("old-home");
+    let stamp = old_home.join(".mununu").join("first-run");
+    fs::create_dir_all(stamp.parent().unwrap())?;
+    fs::write(&stamp, "2020-01-01\n")?;
+    eval(&old_home);
+    assert_eq!(fs::read_to_string(&stamp)?, "2020-01-01\n");
+
+    let fresh_home = temp.path().join("fresh-home");
+    fs::create_dir_all(&fresh_home)?;
+    eval(&fresh_home);
+    assert!(
+        !fresh_home.join(".mununu").exists(),
+        "a run must not record a first-run date"
+    );
+    Ok(())
+}
+
+/// A deployment written for 0.5.12 or earlier keeps working: a licence file that is not one, the
+/// variable that names it, a `[licensing]` table and the ledger variable are all ignored. The
+/// verb's stdout is the same with and without them; `licence status` names each as ignored; the
+/// ledger that was asked for is not written.
+#[test]
+fn an_old_licence_file_variable_and_licensing_table_are_ignored_and_the_status_says_so()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let (context_path, sidecar_path) = write_simple_context(temp.path())?;
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home)?;
+    let licence = temp.path().join("mununu.lic");
+    fs::write(&licence, "not a licence")?;
+    let ledger = temp.path().join("usage.ndjson");
+    let config = temp.path().join("mununu.toml");
+    fs::write(
+        &config,
+        "[licensing]\nfile = \"mununu.lic\"\nledger = \"usage.ndjson\"\n",
+    )?;
+    let eval_args = [
+        "context",
+        "eval",
+        context_path.to_str().unwrap(),
+        "--sidecar",
+        sidecar_path.to_str().unwrap(),
+        "--formula",
+        "reachability",
+        "--automaton",
+        "Simple",
+    ];
+    let plain = mununu_with_home(&home)
+        .current_dir(temp.path())
+        .args(eval_args)
+        .assert()
+        .success();
+    let with_leftovers = mununu_with_home(&home)
+        .current_dir(temp.path())
+        .env("MUNUNU_LICENSE_FILE", &licence)
+        .env("MUNUNU_USAGE_LEDGER", &ledger)
+        .arg("--deployment-config")
+        .arg(&config)
+        .args(eval_args)
+        .assert()
+        .success();
+    assert_eq!(
+        String::from_utf8(plain.get_output().stdout.clone())?,
+        String::from_utf8(with_leftovers.get_output().stdout.clone())?
+    );
+    assert!(!ledger.exists(), "no usage ledger is written");
+
+    let status = |json: bool| {
+        let mut cmd = mununu_with_home(&home);
+        cmd.current_dir(temp.path())
+            .env("MUNUNU_LICENSE_FILE", &licence)
+            .env("MUNUNU_USAGE_LEDGER", &ledger)
+            .arg("--deployment-config")
+            .arg(&config)
+            .args(["licence", "status"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.assert().success();
+        String::from_utf8(out.get_output().stdout.clone())
+    };
+    let text = status(false)?;
+    assert!(
+        text.starts_with("licence: Apache-2.0 (open source; no licence file is needed or read)\n"),
+        "{text}"
+    );
+    for needle in [
+        "`[licensing] file` and `[licensing] ledger` in",
+        "mununu.toml are ignored",
+        "MUNUNU_LICENSE_FILE is set and ignored",
+        "MUNUNU_USAGE_LEDGER is set and ignored",
+    ] {
+        assert!(text.contains(needle), "{needle:?} not in:\n{text}");
+    }
+    let json: serde_json::Value = serde_json::from_str(&status(true)?)?;
+    assert_eq!(json["state"], "open-source");
+    assert_eq!(json["licence"], "Apache-2.0");
+    // A host may also have the old system-wide file, which adds its own note.
+    let notes = |v: &serde_json::Value| -> Vec<String> {
+        let all = v["notes"].as_array().cloned().unwrap_or_default();
+        all.iter()
+            .filter_map(|n| n.as_str().map(str::to_string))
+            .filter(|n| !n.starts_with("/etc/mununu/mununu.lic"))
+            .collect()
+    };
+    assert_eq!(notes(&json).len(), 3, "{json}");
+
+    // With nothing left over, the document is the two constant fields.
+    let clean = mununu_with_home(&home)
+        .args(["licence", "status", "--json"])
+        .assert()
+        .success();
+    let clean: serde_json::Value = serde_json::from_slice(&clean.get_output().stdout)?;
+    assert_eq!(clean["state"], "open-source");
+    assert_eq!(clean["licence"], "Apache-2.0");
+    assert_eq!(notes(&clean), Vec::<String>::new(), "{clean}");
+    assert!(clean.as_object().is_some_and(|o| o.len() <= 3), "{clean}");
+    Ok(())
+}

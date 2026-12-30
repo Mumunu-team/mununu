@@ -13,5 +13,5 @@ has the full table.
 | Debian base system and installed packages | the system tree | `/usr/share/doc/<package>/copyright` |
 | the web UI | `/srv/mununu-ui/` | `/srv/mununu-ui/LICENSE.txt`, `/srv/mununu-ui/THIRD_PARTY_NOTICES.txt` |
 
-mununu itself is under the Apache License 2.0 (`LICENSE`, `NOTICE`). `LICENSING.md` describes the
-licence-file check this binary still performs.
+mununu itself is under the Apache License 2.0 (`LICENSE`, `NOTICE`). `LICENSING.md` says what
+the binary reports about it; no licence file is needed or read.

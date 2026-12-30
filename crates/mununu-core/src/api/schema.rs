@@ -109,7 +109,7 @@ pub fn sv_mutate_response_schema() -> serde_json::Value {
         .expect("SvMutateResponse schema must serialise as JSON")
 }
 
-/// Track H1 — JSON Schema for `GET /api/v1/licence` responses, which is also what
+/// JSON Schema for `GET /api/v1/licence` responses, which is also what
 /// `mununu licence status --json` prints.
 pub fn licence_status_schema() -> serde_json::Value {
     serde_json::to_value(schema_for!(crate::licence::LicenceStatus))
