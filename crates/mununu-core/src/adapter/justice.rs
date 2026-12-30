@@ -393,30 +393,65 @@ fn kliveness_rung(
             member_notes,
         } => (tried, member_notes),
     };
-    let mut note = match budget {
-        Some(b) => format!(
-            "kliveness: no fair-round bound proved within a {} ms budget ({})",
-            b.as_millis(),
-            if tried.is_empty() {
-                "no width attempted".to_string()
-            } else {
-                tried.join(", ")
-            }
+    let tried = if tried.is_empty() {
+        "no width attempted".to_string()
+    } else {
+        tried.join(", ")
+    };
+    // mununu#1243 — the note closes with the setting its limit follows on this run (the setter
+    // of the budget the rung entered), or that none does. At the members' defaults that is the
+    // setting that replaces them. Under a budget the clause is said when a member stopped at
+    // that budget — its own report ends with it — and once: a rung every member refused is not
+    // helped by more time.
+    use crate::adapter::reach_portfolio::LimitOrigin;
+    let (mut note, clause, always) = match budget {
+        Some(b) => (
+            format!(
+                "kliveness: no fair-round bound proved within a {} ms budget ({tried})",
+                b.as_millis()
+            ),
+            LimitOrigin::following(scoped.set_by()).remedy(),
+            false,
         ),
-        None => format!(
-            "kliveness: no fair-round bound proved at the members' default budgets ({}); a reachable bound is not a violation — l2s decides the lasso side",
-            if tried.is_empty() {
-                "no width attempted".to_string()
-            } else {
-                tried.join(", ")
-            }
+        None => (
+            format!(
+                "kliveness: no fair-round bound proved at the members' default budgets \
+                 ({tried}); a reachable bound is not a violation — l2s decides the lasso side"
+            ),
+            LimitOrigin::default_until_set(scoped.set_by()).remedy(),
+            true,
         ),
     };
-    for m in member_notes {
+    let (members, said) = without_closing_clause(member_notes.iter().map(String::as_str), &clause);
+    for m in members {
         note.push_str("; ");
-        note.push_str(&m);
+        note.push_str(m);
+    }
+    if always || said {
+        note.push_str("; ");
+        note.push_str(&clause);
     }
     (PropertyVerdict::Unknown, Vec::new(), vec![note])
+}
+
+/// mununu#1243 — the members' reasons with a closing `clause` removed, and whether any had it:
+/// a rung's note quotes several members stopped at one limit and names the setting once.
+fn without_closing_clause<'a>(
+    reasons: impl Iterator<Item = &'a str>,
+    clause: &str,
+) -> (Vec<&'a str>, bool) {
+    let suffix = format!("; {clause}");
+    let mut said = false;
+    let reasons = reasons
+        .map(|why| match why.strip_suffix(suffix.as_str()) {
+            Some(rest) => {
+                said = true;
+                rest
+            }
+            None => why,
+        })
+        .collect();
+    (reasons, said)
 }
 
 /// mununu#1175 — the l2s members whose lasso the concrete simulator did not confirm, one line each
@@ -438,9 +473,10 @@ fn l2s_unconfirmed_notes(outcome: &crate::adapter::reach_portfolio::ReachOutcome
 /// whose setting would set one). With no budget the members ran at their defaults, and the note
 /// closes that fact with the clause of a default that a given limit replaces (mununu#1197): the
 /// setting in the name of the surface that ran the verb, or that there is none. This arm used to
-/// spell the CLI's flag, and the API's route reaches it too. Under a budget the note states the
-/// fact alone: a member that refused is not helped by more time, and a member the portfolio's
-/// clock stopped closes its own reason with the clause.
+/// spell the CLI's flag, and the API's route reaches it too. Under a budget a member that
+/// refused is not helped by more time, so the note names the budget's setting only when a
+/// member stopped at the budget (its reason ends with the clause), and then once, with the
+/// members quoted without it (mununu#1243).
 ///
 /// [`Budget::set_by`]: crate::adapter::run_budget::Budget::set_by
 fn l2s_undecided_note(
@@ -448,21 +484,38 @@ fn l2s_undecided_note(
     set_by: crate::adapter::run_budget::SetBy,
     outcome: &crate::adapter::reach_portfolio::ReachOutcome,
 ) -> String {
+    use crate::adapter::reach_portfolio::LimitOrigin;
+    // mununu#1243 — under a budget the clause is the budget's, said once and only when a member
+    // stopped at that budget (its own report ends with the clause): a member that refused is
+    // not helped by more time.
+    let clause = match budget {
+        Some(_) => LimitOrigin::following(set_by).remedy(),
+        None => LimitOrigin::default_until_set(set_by).remedy(),
+    };
+    let (abstained, said) = without_closing_clause(
+        outcome.abstained.iter().map(|(_, why)| why.as_str()),
+        &clause,
+    );
     let mut note = match budget {
+        Some(b) if said => format!(
+            "l2s: the reachability portfolio left the fair-cycle monitor undecided within a {} \
+             ms budget; {clause}",
+            b.as_millis()
+        ),
         Some(b) => format!(
-            "l2s: the reachability portfolio left the fair-cycle monitor undecided within a {} ms budget",
+            "l2s: the reachability portfolio left the fair-cycle monitor undecided within a {} \
+             ms budget",
             b.as_millis()
         ),
         None => format!(
             "l2s: the reachability portfolio left the fair-cycle monitor undecided at the \
-             members' default budgets (60 s per subprocess member); {}",
-            crate::adapter::reach_portfolio::LimitOrigin::default_until_set(set_by).remedy()
+             members' default budgets (60 s per subprocess member); {clause}"
         ),
     };
     for (member, why) in &outcome.refused {
         note.push_str(&format!("; {member} refused: {why}"));
     }
-    for (member, why) in &outcome.abstained {
+    for ((member, _), why) in outcome.abstained.iter().zip(abstained) {
         note.push_str(&format!("; {member} abstained: {why}"));
     }
     // mununu#1022 — and how far each member that searched to its bound got.
@@ -1393,7 +1446,8 @@ mod policy_tests {
                 note.contains("native abstained: resource limit at depth 9"),
                 "{note}"
             );
-            // Under a budget the note states the bound and names no setting of its own.
+            // Under a budget the note states the bound, and names no setting while no member
+            // stopped at that budget: more time does not help a member that refused.
             let bounded = l2s_undecided_note(Some(std::time::Duration::from_secs(5)), by, &outcome);
             assert!(bounded.contains("5000 ms"), "{bounded}");
             for other in SetBy::ALL {
@@ -1401,6 +1455,31 @@ mod policy_tests {
                     assert!(!bounded.contains(setting), "{by:?}: {bounded}");
                 }
             }
+            // mununu#1243 — with members stopped at the budget, the budget's clause is said
+            // once, after the bound, and the members are quoted without it.
+            let clause = LimitOrigin::following(by).remedy();
+            let timed_out = crate::adapter::reach_portfolio::ReachOutcome {
+                abstained: vec![
+                    (
+                        "ic3",
+                        format!("IC3 stopped at frame 4 (deadline reached); {clause}"),
+                    ),
+                    ("btormc", format!("returned no verdict; {clause}")),
+                    ("native", "resource limit at depth 9".to_string()),
+                ],
+                ..Default::default()
+            };
+            let note = l2s_undecided_note(Some(std::time::Duration::from_secs(5)), by, &timed_out);
+            assert_eq!(
+                note,
+                format!(
+                    "l2s: the reachability portfolio left the fair-cycle monitor undecided \
+                     within a 5000 ms budget; {clause}; ic3 abstained: IC3 stopped at frame 4 \
+                     (deadline reached); btormc abstained: returned no verdict; native \
+                     abstained: resource limit at depth 9"
+                ),
+                "{by:?}"
+            );
         }
     }
 
