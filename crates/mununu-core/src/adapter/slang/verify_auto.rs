@@ -396,6 +396,12 @@ pub enum VacuityKind {
     /// instrument of the posture (`--fault-model sec-cm:0`): on the un-faulted lift the fault
     /// flags are synthesis constants, so every such row reads this way.
     AntecedentUnreachable,
+    /// mununu#1426 — the property stands under a `disable iff` whose condition is true at every
+    /// cycle of the run (it reads a declared reset at the value the run holds it at, or a
+    /// pinned input at its pin): the property is disabled for the whole run and was never
+    /// checked. Established from the run's own set-up ([`never_enabled_disables`]), with no
+    /// engine question.
+    DisableNeverEnabled,
 }
 
 impl VacuityKind {
@@ -405,6 +411,7 @@ impl VacuityKind {
             Self::InvariantTarget => "invariant-target",
             Self::WitnessRefuted => "witness-refuted",
             Self::AntecedentUnreachable => "antecedent-unreachable",
+            Self::DisableNeverEnabled => DISABLE_IFF_NEVER_ENABLED,
         }
     }
 }
@@ -1608,6 +1615,108 @@ fn disables_true_under(conditions: &[String], values: &[(String, u64)]) -> Vec<S
         .collect()
 }
 
+/// mununu#1426 — one translated property under a `disable iff` that is true at every cycle of
+/// the run, with what its row says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NeverEnabledDisable {
+    /// The property's `name`.
+    pub(crate) property: String,
+    /// The condition, as the property carries it.
+    pub(crate) condition: String,
+    /// The condition, what holds it true and what the user can change, in the user's terms.
+    pub(crate) detail: String,
+}
+
+/// mununu#1426 — the properties a never-enabled `disable iff` leaves unchecked: each
+/// `(property, condition)` of the translator whose condition is true with the held values in
+/// place ([`disables_true_under`]), with the text of its row. `held_resets` are the names the
+/// formulas read that denote a declared reset, each at the value the run holds it at
+/// ([`pinned_values_read_by`]); `declared` is the declaration itself (`--reset`, as `(input,
+/// inactive value)`); `pins` are the applied `--pin`s. A property is listed once, under its
+/// first such condition. Pure: the seam between the run's set-up and
+/// [`flag_never_enabled_disables`].
+///
+/// The text names the condition, each held signal it reads with its value and the declaration
+/// or pin that holds it, and what to change on `sv verify-auto` (Failure Paths, rule 4): the
+/// other polarity of the declaration, the pin, or the condition itself.
+fn never_enabled_disables(
+    property_disables: &[(String, String)],
+    held_resets: &[(String, u64)],
+    declared: &[(String, u64)],
+    pins: &[(String, u64)],
+) -> Vec<NeverEnabledDisable> {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '.';
+    // `--reset NAME=low` holds NAME at 1 (inactive), `NAME=high` at 0.
+    let level = |inactive: u64| if inactive == 0 { "high" } else { "low" };
+    let other = |inactive: u64| if inactive == 0 { "low" } else { "high" };
+    let mut held: Vec<(String, u64)> = held_resets.to_vec();
+    held.extend(pins.iter().cloned());
+    let mut out: Vec<NeverEnabledDisable> = Vec::new();
+    for (property, condition) in property_disables {
+        if out.iter().any(|n| n.property == *property)
+            || disables_true_under(std::slice::from_ref(condition), &held).is_empty()
+        {
+            continue;
+        }
+        let mut read: Vec<&str> = condition
+            .split(|c: char| !is_ident(c))
+            .filter(|t| !t.is_empty())
+            .collect();
+        read.sort_unstable();
+        read.dedup();
+        let mut holders: Vec<String> = Vec::new();
+        let mut remedies: Vec<String> = Vec::new();
+        for name in read {
+            if let Some((_, value)) = held_resets.iter().find(|(n, _)| n == name) {
+                if declared.iter().any(|(n, _)| n == name) {
+                    holders.push(format!(
+                        "`{name}` is held at {value} by the reset declaration `--reset \
+                         {name}={}` (API `resets`)",
+                        level(*value)
+                    ));
+                    remedies.push(format!(
+                        "if `{name}` is active {}, declare it so (`--reset {name}={}`)",
+                        other(*value),
+                        other(*value)
+                    ));
+                } else {
+                    holders.push(format!(
+                        "`{name}` is held at {value}: it is connected to a reset the run \
+                         declares (`--reset`, API `resets`)"
+                    ));
+                    remedies.push(format!(
+                        "if the reset behind `{name}` is declared with the wrong active level, \
+                         declare the other one (`--reset SIGNAL=low|high`)"
+                    ));
+                }
+            } else if let Some((_, value)) = pins.iter().find(|(n, _)| n == name) {
+                holders.push(format!(
+                    "`{name}` is held at {value} by `--pin {name}={value}` (API `pins`)"
+                ));
+                remedies.push(format!(
+                    "remove the pin of `{name}`, or pin it to a value at which the condition \
+                     is false"
+                ));
+            }
+        }
+        let detail = format!(
+            "NEVER CHECKED — this assertion stands under a `disable iff` whose condition, \
+             `{condition}` as the property reads it, is true at every cycle of this run: {}. \
+             The assertion is disabled for the whole run, so it holds whatever the design \
+             does. To have it checked: {}; or, if the condition itself has the wrong \
+             polarity, invert it in the `disable iff` (or the `default disable iff`).",
+            holders.join("; "),
+            remedies.join("; ")
+        );
+        out.push(NeverEnabledDisable {
+            property: property.clone(),
+            condition: condition.clone(),
+            detail,
+        });
+    }
+    out
+}
+
 /// H.J.b — token-aware substitution of concretized config inputs with their
 /// constants in a formula string. Each **whole-identifier** occurrence of a
 /// pinned signal name becomes its value (`cnt_q >= cfg_detect_timer_i` →
@@ -2039,6 +2148,8 @@ pub(super) fn refresh_vacuity_notes(report: &mut AutoVerifyReport) {
                             "a same-register reachability is refuted — not shown non-vacuous",
                         VacuityKind::AntecedentUnreachable =>
                             "its antecedent can never fire on this model — vacuous",
+                        VacuityKind::DisableNeverEnabled =>
+                            "its `disable iff` is true at every cycle of this run — never checked",
                     },
                     v.witness
                 ),
@@ -6202,6 +6313,10 @@ pub(crate) struct PreparedModel {
     ann_scan: AnnotationScan,
     /// The config inputs actually pinned (`--pin`), for the per-property substitution + note.
     applied_config_values: Vec<(String, u64)>,
+    /// mununu#1426 — the properties under a `disable iff` that is true at every cycle of the
+    /// run ([`never_enabled_disables`]); their HOLDS is withheld
+    /// ([`flag_never_enabled_disables`]).
+    never_enabled: Vec<NeverEnabledDisable>,
     /// The fault posture as applied (`--fault` / `--fault-model`), `None` without one.
     fault: Option<crate::adapter::btor2::fault::FaultApplied>,
     /// slang's source index of the design (or why that run failed): the `involves` post-pass maps
@@ -6697,7 +6812,8 @@ pub(crate) fn prepare_model(
     // same way (a pin is substituted per property below). A condition true under them never
     // enables its properties, whichever way the input came to be held.
     // The rebuild keeps the note (a kind it does not regenerate).
-    {
+    // mununu#1426 — and which properties stand under such a condition: their HOLDS is withheld.
+    let never_enabled = {
         let mut held = held_reset_values.clone();
         held.extend(applied_config_values.iter().cloned());
         report
@@ -6706,7 +6822,13 @@ pub(crate) fn prepare_model(
                 &extraction.disable_conditions,
                 &held,
             )));
-    }
+        never_enabled_disables(
+            &extraction.property_disables,
+            &held_reset_values,
+            &opts.resets,
+            &applied_config_values,
+        )
+    };
     if !unusable.is_empty() {
         let mut inputs: Vec<&str> = model_input_names.iter().map(String::as_str).collect();
         inputs.sort_unstable();
@@ -6803,6 +6925,7 @@ pub(crate) fn prepare_model(
         predicate_hints,
         ann_scan,
         applied_config_values,
+        never_enabled,
         fault,
         source_index: declarations,
     })))
@@ -7039,34 +7162,56 @@ mod fault_posture_debug {
     }
 }
 
-/// mununu#1411 — true for a row whose HOLDS was withheld as vacuous
-/// ([`BottomReason::VacuousAntecedent`]). Such a row is settled: the re-plan, the planner's
-/// count of undecided rows and the "every row is decided" tests all read it through here.
+/// mununu#1411, mununu#1426 — true for a row whose HOLDS was withheld because it says nothing
+/// about the design ([`BottomReason::VacuousAntecedent`],
+/// [`BottomReason::NeverCheckedDisableIff`]: the reasons [`withheld_reason`] gives). Such a row
+/// is settled: the re-plan, the planner's count of undecided rows and the "every row is
+/// decided" tests all read it through here.
 pub(crate) fn is_withheld_vacuous(p: &PropertyVerdict) -> bool {
     matches!(
         p.bottom_reason,
-        Some(BottomReason::VacuousAntecedent { .. })
+        Some(BottomReason::VacuousAntecedent { .. } | BottomReason::NeverCheckedDisableIff { .. })
     )
 }
 
-/// mununu#1411 — what a row reports, given what the engines answered and what is known of its
-/// antecedent. The one place the rule lives (the maintainer's, 2026-12-29): **a pass whose
-/// antecedent is unreachable is reported `unknown` with that reason, never `holds`.** Every
-/// other combination is reported as the engines answered it; in particular a check that did
-/// not decide (`None`) leaves a HOLDS a HOLDS — an abstention of the check is not a vacuous
-/// pass.
+/// mununu#1426 — the sources of "a pass that says nothing about the design", and the reason a
+/// HOLDS from each is withheld with; `None` for a finding that leaves the HOLDS as it is.
+/// Exhaustive over [`VacuityKind`], so a new kind has to say here which of the two it is.
+///
+/// | finding | a HOLDS beside it |
+/// |---|---|
+/// | `antecedent-unreachable` | withheld, `vacuous-antecedent` (mununu#1411) |
+/// | `disable-iff-never-enabled` | withheld, `never-checked-disable-iff` (mununu#1426) |
+/// | `invariant-target`, `witness-refuted` | kept: a recoverability guarantee, not covered by the rule as stated (open for a ruling) |
+pub(crate) fn withheld_reason(kind: VacuityKind, detail: String) -> Option<BottomReason> {
+    match kind {
+        VacuityKind::AntecedentUnreachable => Some(BottomReason::VacuousAntecedent { detail }),
+        VacuityKind::DisableNeverEnabled => Some(BottomReason::NeverCheckedDisableIff { detail }),
+        VacuityKind::InvariantTarget | VacuityKind::WitnessRefuted => None,
+    }
+}
+
+/// mununu#1411, mununu#1426 — what a row reports, given what the engines answered and what is
+/// known of the pass. The one place the rule lives (the maintainer's, 2026-12-29): **a pass
+/// that says nothing about the design — its antecedent is unreachable, or its `disable iff` is
+/// true at every cycle of the run — is reported `unknown` with that reason, never `holds`.**
+/// Which findings those are is [`withheld_reason`]'s table. Every other combination is
+/// reported as the engines answered it; in particular a check that did not decide (`None`)
+/// leaves a HOLDS a HOLDS — an abstention of the check is not a vacuous pass.
 ///
 /// SOUNDNESS: withholding a HOLDS can never report a property the design violates as holding;
 /// it only trades a true-but-empty statement for an abstention. A VIOLATED is never touched:
-/// a violation needs a match, so an unreachable antecedent beside one would be an engine
-/// contradiction, not a vacuity. Cases: the six rows of
-/// `x1411_only_a_holds_over_an_unreachable_antecedent_is_withheld`.
+/// a violation needs a match while the property is enabled, so one beside an unreachable
+/// antecedent or a never-enabled disable would be an engine contradiction, not a vacuity.
+/// Cases: every outcome × every finding, in
+/// `x1411_only_a_holds_over_an_unreachable_antecedent_is_withheld` and
+/// `x1426_every_source_of_a_pass_that_says_nothing_is_withheld_or_named_as_kept`.
 pub(crate) fn reported_outcome(
     engines: &VerifyOutcome,
     vacuity: Option<VacuityKind>,
 ) -> Option<VerifyOutcome> {
     match (engines, vacuity) {
-        (VerifyOutcome::Holds, Some(VacuityKind::AntecedentUnreachable)) => {
+        (VerifyOutcome::Holds, Some(kind)) if withheld_reason(kind, String::new()).is_some() => {
             Some(VerifyOutcome::Unknown { unknown_cells: 0 })
         }
         _ => None,
@@ -7081,15 +7226,47 @@ pub(crate) fn withhold_vacuous_passes(report: &mut AutoVerifyReport) {
         let Some(outcome) = reported_outcome(&p.outcome, p.vacuity.as_ref().map(|v| v.kind)) else {
             continue;
         };
-        let detail = p
+        let Some(reason) = p
             .vacuity
             .as_ref()
-            .map(|v| v.detail.clone())
-            .unwrap_or_default();
+            .and_then(|v| withheld_reason(v.kind, v.detail.clone()))
+        else {
+            continue;
+        };
         p.outcome = outcome;
         p.counterexample = None;
-        p.bottom_reason = Some(BottomReason::VacuousAntecedent { detail });
+        p.bottom_reason = Some(reason);
     }
+}
+
+/// mununu#1426 — a HOLDS under a `disable iff` that is true at every cycle of the run is
+/// withheld: each row `never` names gets the `disable-iff-never-enabled` finding with its text,
+/// and [`withhold_vacuous_passes`] reports it `unknown` (`never-checked-disable-iff`). Only a
+/// HOLDS is touched: a VIOLATED, an undecided row and an unreached `cover` stay as answered.
+/// It overrides an earlier finding on the row: "never checked at all" is the stronger fact.
+/// Starts no search (the fact comes from the run's set-up); idempotent. It runs before the
+/// antecedent checks, which then ask nothing about a row that is already withheld.
+///
+/// A portfolio member leaves it to the planner's pass over the merged report, as it leaves
+/// the antecedent check ([`finish_fault_posture`]).
+pub(crate) fn flag_never_enabled_disables(
+    report: &mut AutoVerifyReport,
+    never: &[NeverEnabledDisable],
+) {
+    for n in never {
+        for p in report
+            .properties
+            .iter_mut()
+            .filter(|p| p.name == n.property && matches!(p.outcome, VerifyOutcome::Holds))
+        {
+            p.vacuity = Some(VacuityFinding {
+                kind: VacuityKind::DisableNeverEnabled,
+                witness: p.name.clone(),
+                detail: n.detail.clone(),
+            });
+        }
+    }
+    withhold_vacuous_passes(report);
 }
 
 /// The text of an `antecedent-unreachable` finding on an assertion (mununu#1411): what was
@@ -7257,7 +7434,10 @@ pub(crate) fn finish_fault_posture(
         replan_defer: false,
         ..opts.clone()
     };
-    // The posture's chain check first: a row it answers is not asked again below.
+    // mununu#1426 — first of all, the rows a never-enabled `disable iff` leaves unchecked: no
+    // question is asked about a row that was never checked.
+    flag_never_enabled_disables(report, &prepared.never_enabled);
+    // The posture's chain check next: a row it answers is not asked again below.
     if let Some(applied) = prepared.fault.as_ref() {
         let reset_pinned = !report.diagnostics.gated_resets.is_empty();
         check_antecedent_vacuity(report, &prepared.btor2, reset_pinned, &applied.sec_cm_rows);
@@ -7795,6 +7975,7 @@ pub(crate) fn verify_auto_impl(
         predicate_hints,
         ann_scan,
         applied_config_values,
+        never_enabled,
         fault,
         source_index,
     } = match prepared {
@@ -9000,9 +9181,15 @@ pub(crate) fn verify_auto_impl(
     // post-pass, after the rescue/escalation ladder, so it sees every path's final verdicts.
     note_free_start_values(&mut report, &btor2);
     note_x_constants(&mut report, &btor2);
+    // mununu#1426 — a HOLDS under a `disable iff` that is true at every cycle of the run was
+    // never checked: withheld, before any question is asked about the row. A portfolio member
+    // leaves it to the planner, on the merged report.
+    if !opts.replan_defer {
+        flag_never_enabled_disables(&mut report, &never_enabled);
+    }
     // PR A1 — under a fault posture, the antecedent-vacuity check of every sec_cm chain row.
-    // It runs first: a chain row it answers (a finding or an `antecedent-*` note) is not asked
-    // a second time by the general check below.
+    // It runs before the general check: a chain row it answers (a finding or an `antecedent-*`
+    // note) is not asked a second time below.
     if let Some(applied) = fault.as_ref() {
         check_antecedent_vacuity(&mut report, &btor2, reset_pinned, &applied.sec_cm_rows);
     }
@@ -10127,6 +10314,15 @@ pub enum BottomReason {
         /// What was shown unreachable and what the user can change.
         detail: String,
     },
+    /// mununu#1426 — the property stands under a `disable iff` whose condition is true at every
+    /// cycle of the run (a declared reset held at the value that makes it true, or a pinned
+    /// input), so it was never checked. The engines' answer was HOLDS; it is withheld by the
+    /// same rule as [`Self::VacuousAntecedent`] and settled the same way
+    /// ([`is_withheld_vacuous`]). The row keeps its `disable-iff-never-enabled` finding.
+    NeverCheckedDisableIff {
+        /// The condition, the declaration or pin that holds it true, and what to change.
+        detail: String,
+    },
     NotAttempted,
 }
 
@@ -10371,6 +10567,7 @@ impl BottomReason {
             | Self::UnestablishedInitialCubes { .. }
             | Self::ReportSelfContradiction { .. }
             | Self::VacuousAntecedent { .. }
+            | Self::NeverCheckedDisableIff { .. }
             | Self::RescueNotRun { .. }
             | Self::NotAttempted => BottomDeterminism::Reproducible,
         }
@@ -10398,6 +10595,7 @@ impl BottomReason {
             }
             Self::ReportSelfContradiction { .. } => "report-self-contradiction",
             Self::VacuousAntecedent { .. } => "vacuous-antecedent",
+            Self::NeverCheckedDisableIff { .. } => "never-checked-disable-iff",
             Self::RecoverabilityNotDecided { .. } => "recoverability-not-decided",
             Self::RescueNotRun { .. } => "rescue-not-run",
             Self::NotAttempted => "not-attempted",
@@ -12414,6 +12612,7 @@ mod tests {
             predicate_hints: Vec::new(),
             ann_scan: AnnotationScan::default(),
             applied_config_values: Vec::new(),
+            never_enabled: Vec::new(),
             fault: None,
             source_index: Err("no source index in this test".to_string()),
         };
@@ -12672,6 +12871,7 @@ mod tests {
             predicate_hints: Vec::new(),
             ann_scan: AnnotationScan::default(),
             applied_config_values: Vec::new(),
+            never_enabled: Vec::new(),
             fault: None,
             source_index: Err("no source index in this test".to_string()),
         };
@@ -19324,12 +19524,13 @@ module uart_tx(); endmodule"#;
             Some(VacuityKind::InvariantTarget),
             Some(VacuityKind::WitnessRefuted),
             Some(VacuityKind::AntecedentUnreachable),
+            Some(VacuityKind::DisableNeverEnabled),
         ];
         for o in &outcomes {
             for k in kinds {
                 // Exhaustive: a new kind must be given a row here.
                 let withheld = match k {
-                    Some(VacuityKind::AntecedentUnreachable) => {
+                    Some(VacuityKind::AntecedentUnreachable | VacuityKind::DisableNeverEnabled) => {
                         matches!(o, VerifyOutcome::Holds)
                     }
                     Some(VacuityKind::InvariantTarget | VacuityKind::WitnessRefuted) | None => {
@@ -19524,6 +19725,452 @@ module uart_tx(); endmodule"#;
             .expect("a vacuous-guarantee note");
         assert!(note.summary.contains("withheld"), "{}", note.summary);
         assert!(!note.summary.contains("HOLDS, but"), "{}", note.summary);
+    }
+
+    /// mununu#1426 — the sources of "a pass that says nothing about the design", at the one
+    /// function that says what each is reported as, and through the pass that applies it.
+    /// Exhaustive over the findings: a HOLDS beside an unreachable antecedent or a
+    /// never-enabled `disable iff` is reported `unknown` with its own reason; a HOLDS beside
+    /// the two recoverability findings is kept (not covered by the rule as stated). No other
+    /// outcome is touched by any finding: a VIOLATED is never withheld.
+    #[test]
+    fn x1426_every_source_of_a_pass_that_says_nothing_is_withheld_or_named_as_kept() {
+        // (finding, the reason a HOLDS beside it is withheld with — `None`: the HOLDS is kept)
+        let sources = [
+            VacuityKind::InvariantTarget,
+            VacuityKind::WitnessRefuted,
+            VacuityKind::AntecedentUnreachable,
+            VacuityKind::DisableNeverEnabled,
+        ];
+        let expected = |k: VacuityKind| match k {
+            // Exhaustive: a new source must say here what its pass is reported as.
+            VacuityKind::AntecedentUnreachable => Some("vacuous-antecedent"),
+            VacuityKind::DisableNeverEnabled => Some("never-checked-disable-iff"),
+            VacuityKind::InvariantTarget | VacuityKind::WitnessRefuted => None,
+        };
+        let outcomes = [
+            VerifyOutcome::Holds,
+            VerifyOutcome::Violated { false_cells: 1 },
+            VerifyOutcome::Unknown { unknown_cells: 0 },
+            VerifyOutcome::Skipped { reason: "r".into() },
+        ];
+        for kind in sources {
+            let reason = withheld_reason(kind, "why".into());
+            assert_eq!(
+                reason.as_ref().map(BottomReason::tag),
+                expected(kind),
+                "{kind:?}"
+            );
+            if let Some(reason) = &reason {
+                assert_eq!(
+                    reason.determinism(),
+                    BottomDeterminism::Reproducible,
+                    "{kind:?}: a re-run cannot change it"
+                );
+                assert!(reason.one_line().contains("why"), "{}", reason.one_line());
+            }
+            for outcome in &outcomes {
+                let mut report = AutoVerifyReport {
+                    properties: vec![PropertyVerdict {
+                        name: "row".into(),
+                        label: None,
+                        kind: SvaKind::Assert,
+                        formula: "nu X. (true && [] X)".into(),
+                        outcome: outcome.clone(),
+                        seeded_predicates: Vec::new(),
+                        counterexample: None,
+                        bottom_reason: None,
+                        decided_by: Some("exact-symbolic".into()),
+                        vacuity: Some(VacuityFinding {
+                            kind,
+                            witness: "row".into(),
+                            detail: "why".into(),
+                        }),
+                        portfolio: None,
+                    }],
+                    ..Default::default()
+                };
+                withhold_vacuous_passes(&mut report);
+                let row = &report.properties[0];
+                let withheld = expected(kind).is_some() && matches!(outcome, VerifyOutcome::Holds);
+                let at = format!("{kind:?} beside {outcome:?}");
+                assert_eq!(is_withheld_vacuous(row), withheld, "{at}");
+                if withheld {
+                    assert!(
+                        matches!(row.outcome, VerifyOutcome::Unknown { .. }),
+                        "{at}: {:?}",
+                        row.outcome
+                    );
+                    assert_eq!(
+                        row.bottom_reason.as_ref().map(BottomReason::tag),
+                        expected(kind),
+                        "{at}"
+                    );
+                } else {
+                    assert_eq!(&row.outcome, outcome, "{at}: reported as answered");
+                    assert_eq!(row.bottom_reason, None, "{at}");
+                }
+            }
+        }
+    }
+
+    /// mununu#1426 — which properties a never-enabled `disable iff` leaves unchecked, and what
+    /// their rows say. The issue's FIFO: `disable iff (!rst_n)` with `rst_n` declared active
+    /// high (`--reset rst_n=high`), so the run holds it at 0 and the condition is true at
+    /// every cycle. The text names the condition, the declaration that holds it and the
+    /// declaration to write instead. The same through a `--pin`, and through an alias of a
+    /// declared reset. The right polarity, a free signal and a compound a free signal still
+    /// decides list nothing.
+    #[test]
+    fn x1426_a_property_under_a_never_enabled_disable_is_listed_with_its_remedy() {
+        let pairs = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            rows.iter()
+                .map(|(p, c)| (p.to_string(), c.to_string()))
+                .collect()
+        };
+        let held = |rows: &[(&str, u64)]| -> Vec<(String, u64)> {
+            rows.iter().map(|(n, v)| (n.to_string(), *v)).collect()
+        };
+        let fifo = pairs(&[("a_bound", "(!(rst_n))"), ("a_ok", "(!(rst_n))")]);
+
+        // `--reset rst_n=high`: held at 0, `!rst_n` is true at every cycle.
+        let wrong = held(&[("rst_n", 0)]);
+        let never = never_enabled_disables(&fifo, &wrong, &wrong, &[]);
+        assert_eq!(
+            never
+                .iter()
+                .map(|n| n.property.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a_bound", "a_ok"]
+        );
+        for n in &never {
+            assert_eq!(n.condition, "(!(rst_n))");
+            for needle in [
+                "`(!(rst_n))`",
+                "`rst_n` is held at 0",
+                "`--reset rst_n=high`",
+                "`--reset rst_n=low`",
+                "active low",
+                "`disable iff`",
+            ] {
+                assert!(n.detail.contains(needle), "no {needle} in: {}", n.detail);
+            }
+        }
+        // `--reset rst_n=low`: held at 1, the condition is false, the properties are checked.
+        let right = held(&[("rst_n", 1)]);
+        assert!(never_enabled_disables(&fifo, &right, &right, &[]).is_empty());
+        // Nothing declared, nothing pinned.
+        assert!(never_enabled_disables(&fifo, &[], &[], &[]).is_empty());
+
+        // The same shape through `--pin rst_n=0`.
+        let pin = held(&[("rst_n", 0)]);
+        let never = never_enabled_disables(&fifo, &[], &[], &pin);
+        assert_eq!(never.len(), 2);
+        for needle in ["`--pin rst_n=0`", "remove the pin of `rst_n`"] {
+            assert!(
+                never[0].detail.contains(needle),
+                "no {needle} in: {}",
+                never[0].detail
+            );
+        }
+        assert!(!never[0].detail.contains("--reset"), "{}", never[0].detail);
+
+        // An alias of a declared reset (a sub-instance's port): no flag is invented for it.
+        let alias = pairs(&[("u_rx.a", "u_rx.rst_ni")]);
+        let never = never_enabled_disables(
+            &alias,
+            &held(&[("u_rx.rst_ni", 1)]),
+            &held(&[("rst_ni", 1)]),
+            &[],
+        );
+        assert_eq!(never.len(), 1);
+        assert!(
+            never[0].detail.contains("`--reset SIGNAL=low|high`")
+                && !never[0].detail.contains("--reset u_rx.rst_ni="),
+            "{}",
+            never[0].detail
+        );
+
+        // A compound: true when the held reset alone decides it; not when a free signal does.
+        let compound = pairs(&[
+            ("decided", "(rst_ni || flush_i)"),
+            ("free", "(rst_ni && flush_i)"),
+            ("usual", "((!(rst_ni)) || flush_i)"),
+        ]);
+        let low = held(&[("rst_ni", 1)]);
+        let never = never_enabled_disables(&compound, &low, &low, &[]);
+        assert_eq!(
+            never
+                .iter()
+                .map(|n| n.property.as_str())
+                .collect::<Vec<_>>(),
+            vec!["decided"]
+        );
+    }
+
+    /// mununu#1426 — the withholding on a report, without the SystemVerilog front end. Four
+    /// rows under a never-enabled disable, as the engines answered them: a HOLDS with no
+    /// antecedent and a HOLDS implication are reported `unknown` with the
+    /// `never-checked-disable-iff` reason (the implication is not asked the antecedent
+    /// question, and does not read `vacuous-antecedent`); a VIOLATED and an undecided row stay
+    /// as answered. A HOLDS that is under no such disable stays HOLDS. A second pass and the
+    /// re-plan change nothing.
+    #[test]
+    fn x1426_a_holds_under_a_never_enabled_disable_is_reported_unknown_with_the_reason() {
+        use crate::adapter::slang::translate::TranslatedAssertion;
+        const STUCK: &str = "1 sort bitvec 2\n3 zero 1\n5 state 1 cnt\n6 init 1 5 3\n\
+                             8 next 1 5 5\n";
+        // The formulas as `prepare_model` leaves them: the held reset substituted (`true ||`).
+        let assertion = |name: &str, formula: &str, question: Option<&str>| TranslatedAssertion {
+            name: name.into(),
+            label: None,
+            kind: SvaKind::Assert,
+            formula: formula.into(),
+            recoverability_companion: None,
+            antecedent_never: question.map(String::from),
+            written: None,
+        };
+        let translated = vec![
+            assertion("plain", "nu X. ((true || cnt == 1) && [] X)", None),
+            assertion(
+                "implication",
+                "nu X. ((true || (!(cnt == 0) || cnt == 1)) && [] X)",
+                Some("nu X. ((true || (!(cnt == 0) || false)) && [] X)"),
+            ),
+            assertion("broken", "nu X. ((cnt == 1) && [] X)", None),
+            assertion("undecided", "nu X. ((true || cnt == 1) && [] X)", None),
+            assertion("enabled", "nu X. ((cnt == 0) && [] X)", None),
+        ];
+        let never: Vec<NeverEnabledDisable> = ["plain", "implication", "broken", "undecided"]
+            .iter()
+            .map(|p| NeverEnabledDisable {
+                property: (*p).to_string(),
+                condition: "(!(rst_n))".into(),
+                detail: "NEVER CHECKED — `(!(rst_n))`, `--reset rst_n=low`.".into(),
+            })
+            .collect();
+        let mut report = AutoVerifyReport {
+            properties: translated
+                .iter()
+                .map(|t| PropertyVerdict {
+                    name: t.name.clone(),
+                    label: None,
+                    kind: t.kind,
+                    formula: t.formula.clone(),
+                    outcome: match t.name.as_str() {
+                        "broken" => VerifyOutcome::Violated { false_cells: 1 },
+                        "undecided" => VerifyOutcome::Unknown { unknown_cells: 0 },
+                        _ => VerifyOutcome::Holds,
+                    },
+                    seeded_predicates: Vec::new(),
+                    counterexample: None,
+                    bottom_reason: None,
+                    decided_by: Some("exact-symbolic".into()),
+                    vacuity: None,
+                    portfolio: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let opts = VerifyAutoOptions::default();
+        let row = |r: &AutoVerifyReport, name: &str| {
+            r.properties
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("no `{name}`"))
+                .clone()
+        };
+
+        flag_never_enabled_disables(&mut report, &never);
+        check_assertion_antecedents(&mut report, STUCK, &translated, &[], &opts);
+        for name in ["plain", "implication"] {
+            let p = row(&report, name);
+            assert!(
+                matches!(p.outcome, VerifyOutcome::Unknown { .. }),
+                "`{name}` was never checked and is not reported holds: {:?}",
+                p.outcome
+            );
+            assert_eq!(
+                p.bottom_reason.as_ref().map(BottomReason::tag),
+                Some("never-checked-disable-iff"),
+                "`{name}`"
+            );
+            assert_eq!(
+                p.vacuity.as_ref().map(|v| v.kind.tag()),
+                Some(DISABLE_IFF_NEVER_ENABLED),
+                "`{name}`"
+            );
+            let reason = p.bottom_reason.as_ref().expect("a reason").one_line();
+            assert!(reason.contains("`--reset rst_n=low`"), "{reason}");
+            assert!(is_withheld_vacuous(&p), "`{name}`");
+        }
+        // No antecedent question was asked about a row that was never checked.
+        assert!(
+            !report
+                .notes
+                .iter()
+                .any(|n| n.kind.starts_with("antecedent-")),
+            "{:?}",
+            report.notes
+        );
+        let broken = row(&report, "broken");
+        assert!(
+            matches!(broken.outcome, VerifyOutcome::Violated { .. }),
+            "a violation is never withheld: {:?}",
+            broken.outcome
+        );
+        assert_eq!(broken.vacuity, None);
+        assert_eq!(broken.bottom_reason, None);
+        let undecided = row(&report, "undecided");
+        assert!(matches!(undecided.outcome, VerifyOutcome::Unknown { .. }));
+        assert_eq!(undecided.vacuity, None);
+        assert_eq!(undecided.bottom_reason, None);
+        let enabled = row(&report, "enabled");
+        assert!(matches!(enabled.outcome, VerifyOutcome::Holds));
+        assert_eq!(enabled.vacuity, None);
+
+        // Idempotent and settled.
+        let before = report.clone();
+        flag_never_enabled_disables(&mut report, &never);
+        withhold_vacuous_passes(&mut report);
+        for name in ["plain", "implication", "broken", "enabled"] {
+            assert_eq!(row(&report, name).outcome, row(&before, name).outcome);
+            assert_eq!(
+                row(&report, name).bottom_reason,
+                row(&before, name).bottom_reason
+            );
+        }
+        refresh_vacuity_notes(&mut report);
+        let note = report
+            .notes
+            .iter()
+            .find(|n| n.kind == "vacuous-guarantee" && n.property.as_deref() == Some("plain"))
+            .expect("a vacuous-guarantee note");
+        assert!(note.summary.contains("withheld"), "{}", note.summary);
+        assert!(note.summary.contains("never checked"), "{}", note.summary);
+    }
+
+    /// mununu#1426 — the issue's FIFO on the real lift. `a_bound` is false of the design
+    /// (`count` reaches 4) and `a_ok` true. With the reset declared at the wrong active level
+    /// (`--reset rst_n=high`) the run holds `rst_n` at 0, `disable iff (!rst_n)` is true at
+    /// every cycle and neither assertion is checked: both are reported `unknown` with the
+    /// `never-checked-disable-iff` reason, which names the declaration to write. On the parent
+    /// both were HOLDS beside a note. With the right level (`--reset rst_n=low`) `a_bound` is
+    /// VIOLATED and `a_ok` HOLDS.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1426_an_assertion_under_a_never_enabled_disable_is_not_reported_holds() {
+        const DESIGN: &str =
+            "module fifo_ctl(input logic clk, rst_n, push, pop, output logic [2:0] count);
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) count <= 0;
+    else if (push && !pop && count < 4) count <= count + 1;
+    else if (pop && !push && count > 0) count <= count - 1;
+  a_bound: assert property (@(posedge clk) disable iff (!rst_n) count <= 2);
+  a_ok:    assert property (@(posedge clk) disable iff (!rst_n) count <= 4);
+endmodule
+";
+        let sources = vec![("fifo_simple.sv".to_string(), DESIGN.to_string())];
+        let yopts = YosysOptions {
+            top: Some("fifo_ctl".to_string()),
+            ..Default::default()
+        };
+        // (exact-symbolic, symbolic): the full-state engine, the symbolic cube, the explicit cube.
+        for (exact_symbolic, symbolic_engine) in [(true, false), (false, true), (false, false)] {
+            let run = |inactive: u64| {
+                let opts = VerifyAutoOptions {
+                    exact_symbolic,
+                    symbolic_engine,
+                    resets: vec![("rst_n".to_string(), inactive)],
+                    ..Default::default()
+                };
+                verify_auto(&sources, &yopts, &opts).expect("verify_auto runs")
+            };
+            let row = |report: &AutoVerifyReport, label: &str| {
+                report
+                    .properties
+                    .iter()
+                    .find(|p| p.label.as_deref() == Some(label))
+                    .unwrap_or_else(|| panic!("no `{label}`"))
+                    .clone()
+            };
+            let at = format!("exact = {exact_symbolic}, symbolic = {symbolic_engine}");
+
+            // `--reset rst_n=high`: the wrong active level, held at 0.
+            let wrong = run(0);
+            assert!(
+                wrong
+                    .notes
+                    .iter()
+                    .any(|n| n.kind == DISABLE_IFF_NEVER_ENABLED),
+                "{at}: {:?}",
+                wrong.notes
+            );
+            for label in ["a_bound", "a_ok"] {
+                let p = row(&wrong, label);
+                eprintln!(
+                    "  {at}, rst_n=high: {label}: {:?} {:?}",
+                    p.outcome, p.bottom_reason
+                );
+                assert!(
+                    !matches!(p.outcome, VerifyOutcome::Holds),
+                    "{at}: `{label}` was never checked, so this is no pass"
+                );
+                assert!(
+                    !matches!(p.outcome, VerifyOutcome::Violated { .. }),
+                    "{at}: `{label}`: {:?}",
+                    p.outcome
+                );
+                // Where an engine answered the row, the answer is withheld with the reason.
+                if p.vacuity.is_some() || exact_symbolic {
+                    assert_eq!(
+                        p.bottom_reason.as_ref().map(BottomReason::tag),
+                        Some("never-checked-disable-iff"),
+                        "{at}: `{label}`"
+                    );
+                    let reason = p.bottom_reason.as_ref().expect("a reason").one_line();
+                    for needle in ["rst_n", "`--reset rst_n=high`", "`--reset rst_n=low`"] {
+                        assert!(reason.contains(needle), "{at}: no {needle} in: {reason}");
+                    }
+                }
+            }
+
+            // `--reset rst_n=low`: the design's reset; the assertions are checked.
+            let right = run(1);
+            assert!(
+                !right
+                    .notes
+                    .iter()
+                    .any(|n| n.kind == DISABLE_IFF_NEVER_ENABLED),
+                "{at}: {:?}",
+                right.notes
+            );
+            let bound = row(&right, "a_bound");
+            eprintln!("  {at}, rst_n=low: a_bound: {:?}", bound.outcome);
+            assert!(
+                !matches!(bound.outcome, VerifyOutcome::Holds),
+                "{at}: `count` reaches 4: {:?}",
+                bound.outcome
+            );
+            let ok = row(&right, "a_ok");
+            assert!(
+                !matches!(ok.outcome, VerifyOutcome::Violated { .. }),
+                "{at}: {:?}",
+                ok.outcome
+            );
+            if exact_symbolic {
+                assert!(
+                    matches!(bound.outcome, VerifyOutcome::Violated { .. }),
+                    "{at}: {:?}",
+                    bound.outcome
+                );
+                assert!(
+                    matches!(ok.outcome, VerifyOutcome::Holds),
+                    "{at}: {:?}",
+                    ok.outcome
+                );
+            }
+        }
     }
 
     /// mununu#1411 — the SystemVerilog path, on the issue's design: `count` never exceeds 4, so
@@ -21675,7 +22322,8 @@ endmodule
     /// with an active-low reset, its disable written once as `default disable iff` and once
     /// inline. The two forms are one property and give one verdict, for the wrong-polarity
     /// condition of the issue (`rst_ni`: true at every cycle of a run out of reset, so `!q_o`
-    /// HOLDS with nothing examined, the cover of `q_o` is unreachable, and the report says the
+    /// is never checked — reported `unknown` since mununu#1426, where it was HOLDS with
+    /// nothing examined — the cover of `q_o` is unreachable, and the report says the
     /// properties are never enabled) and for the right one (`!rst_ni`: the flop toggles, `!q_o`
     /// is VIOLATED and the cover reached). The reset is the declared one (`rst_ni`, active low)
     /// in all four runs, never taken from the disable (mununu#1339). On the parent of
@@ -21755,7 +22403,27 @@ endmodule
                     vec![pinned.to_string()],
                     "{at}"
                 );
-                assert_eq!(holds(&report, "a_low"), a_low, "a_low, {at}");
+                if held {
+                    // mununu#1426 — never checked: the engines' HOLDS is withheld, not shipped.
+                    let p = report
+                        .properties
+                        .iter()
+                        .find(|p| p.label.as_deref() == Some("a_low"))
+                        .unwrap_or_else(|| panic!("no `a_low`"));
+                    assert!(a_low, "the table: a never-enabled assert is answered HOLDS");
+                    assert!(
+                        matches!(p.outcome, VerifyOutcome::Unknown { .. }),
+                        "a_low, {at}: {:?}",
+                        p.outcome
+                    );
+                    assert_eq!(
+                        p.bottom_reason.as_ref().map(BottomReason::tag),
+                        Some("never-checked-disable-iff"),
+                        "a_low, {at}"
+                    );
+                } else {
+                    assert_eq!(holds(&report, "a_low"), a_low, "a_low, {at}");
+                }
                 assert_eq!(holds(&report, "c_high"), c_high, "c_high, {at}");
                 let caveat = report
                     .notes
@@ -21827,8 +22495,9 @@ endmodule
             );
         }
         // The same disable with its signal held by `--pin flush_i=1`: the guard is true at every
-        // cycle, the assert HOLDS with nothing examined, and the report says so — a pin reaches
-        // the never-enabled check as a declared reset does.
+        // cycle, the assert is never checked, and the report says so — a pin reaches the
+        // never-enabled check as a declared reset does. Since mununu#1426 the row is not
+        // reported HOLDS (asserted below; not yet measured on this head).
         let sources = vec![(
             "flush_seen.sv".to_string(),
             design("disable iff (flush_i) !seen_q"),
@@ -21844,6 +22513,22 @@ endmodule
             .find(|n| n.kind == DISABLE_IFF_NEVER_ENABLED)
             .unwrap_or_else(|| panic!("a pinned disable is never enabled and nothing says so"));
         assert_eq!(note.items, vec!["flush_i".to_string()], "{note:?}");
+        let row = report
+            .properties
+            .iter()
+            .find(|p| p.label.as_deref() == Some("a_never_seen"))
+            .expect("the row");
+        assert!(
+            !matches!(row.outcome, VerifyOutcome::Holds),
+            "never checked under the pin, so no pass: {:?}",
+            row.outcome
+        );
+        if row.vacuity.is_some() {
+            assert_eq!(
+                row.bottom_reason.as_ref().map(BottomReason::tag),
+                Some("never-checked-disable-iff")
+            );
+        }
     }
 
     /// mununu#1339 — a reset the run does not declare is an input like any other, on every
