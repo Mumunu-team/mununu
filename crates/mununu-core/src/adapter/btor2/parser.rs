@@ -54,7 +54,54 @@ pub fn parse(content: &str) -> Result<Btor2File, AdapterError> {
     }
 
     validate(&file)?;
+    name_inverted_outputs_as_nodes(&mut file);
     Ok(file)
+}
+
+/// mununu#1458 — `output -N name` becomes the operator `not <sort of N> N name` under the same
+/// id: the one place a named, inverted output is given a node of its own.
+///
+/// SOUNDNESS: BTOR2 writes "the inverse of node N" as the operand `-N`. A reader that binds a
+/// NAME to a node keeps the node and has nowhere to keep the sign, so `q_n` was read as `q`
+/// (`AG EF (q_n == 0)` held where `q_n` is 1 for ever). After this every name is the plain
+/// value of the node it is on, and a reader binds a named operator exactly as it binds the
+/// `not` yosys writes for `assign q_n = ~q`. The model is unchanged: the node computes what
+/// the line said, and a named operator is observed as an output's signal is. An output with no
+/// name binds nothing and is left as written. Cases and the test that pins them:
+/// `x1458_a_negated_output_is_decided_on_its_own_value`.
+fn name_inverted_outputs_as_nodes(file: &mut Btor2File) {
+    for i in 0..file.lines.len() {
+        let Node::Output {
+            signal,
+            symbol: Some(_),
+        } = &file.lines[i].node
+        else {
+            continue;
+        };
+        if !signal.is_negated() {
+            continue;
+        }
+        let plain = Operand(signal.nid());
+        let sort = match file.lookup(plain.nid()).map(|l| &l.node) {
+            Some(
+                Node::Input { sort, .. }
+                | Node::State { sort, .. }
+                | Node::Const { sort, .. }
+                | Node::Op { sort, .. },
+            ) => *sort,
+            // No value of a bit-vector sort to invert: `validate` has refused the rest.
+            _ => continue,
+        };
+        if let Node::Output { symbol, .. } = &mut file.lines[i].node {
+            let symbol = symbol.take();
+            file.lines[i].node = Node::Op {
+                op: Op::Not,
+                sort,
+                args: vec![plain],
+                symbol,
+            };
+        }
+    }
 }
 
 fn parse_node(kw: &str, args: &[&str], source_line: usize) -> Result<Node, AdapterError> {
@@ -536,8 +583,12 @@ pub fn collect_symbols(file: &Btor2File) -> HashMap<Nid, String> {
             symbol: Some(name),
             ..
         } = &line.node
-            && let Some(state_nid) =
-                follow_state_alias(file, line.nid, MuxReading::Constant, &mut HashSet::new())
+            && let Some(state_nid) = follow_state_alias(
+                file,
+                Operand(line.nid),
+                MuxReading::Constant,
+                &mut HashSet::new(),
+            )
         {
             let op_width = bv_width(file, *op_sort);
             let state_width = file.lookup(state_nid).and_then(|l| match &l.node {
@@ -581,12 +632,8 @@ pub fn collect_symbols(file: &Btor2File) -> HashMap<Nid, String> {
             signal,
             symbol: Some(name),
         } = &line.node
-            && let Some(state_nid) = follow_state_alias(
-                file,
-                signal.nid(),
-                MuxReading::Constant,
-                &mut HashSet::new(),
-            )
+            && let Some(state_nid) =
+                follow_state_alias(file, *signal, MuxReading::Constant, &mut HashSet::new())
         {
             let signal_width = bv_width_of_operand(file, *signal);
             let state_width = file.lookup(state_nid).and_then(|l| match &l.node {
@@ -1001,7 +1048,12 @@ pub fn resolve_state_alias(file: &Btor2File, symbol: &str, allow_reset_mux: bool
     } else {
         MuxReading::None
     };
-    follow_state_alias(file, named_node(file, symbol)?, mux, &mut HashSet::new())
+    follow_state_alias(
+        file,
+        Operand(named_node(file, symbol)?),
+        mux,
+        &mut HashSet::new(),
+    )
 }
 
 /// The register a name STANDS FOR, for a caller that picks a register by name (a mutation
@@ -1016,7 +1068,7 @@ pub fn resolve_state_alias(file: &Btor2File, symbol: &str, allow_reset_mux: bool
 pub fn resolve_register_behind(file: &Btor2File, symbol: &str) -> Option<Nid> {
     follow_state_alias(
         file,
-        named_node(file, symbol)?,
+        Operand(named_node(file, symbol)?),
         MuxReading::ConstantOrFreeInput,
         &mut HashSet::new(),
     )
@@ -1109,24 +1161,35 @@ enum MuxReading {
     ConstantOrFreeInput,
 }
 
+/// SOUNDNESS: every edge is taken as an OPERAND, sign included, and a negated one ends the
+/// walk: `output -7 armed_n` and `uext 1 -7 0 armed_n` are the bitwise inverse of node 7, not
+/// a second name for the register behind it. Read as a rename, `AG EF (q_n == 0)` was decided
+/// on `q` (mununu#1458: a false HOLDS and a false VIOLATED). This holds for all three
+/// [`MuxReading`]s: the register-naming walk refuses the inverted name too, so a name never
+/// picks a register whose value it does not show. Edges and the test that pins them:
+/// `x1458_a_negated_edge_is_never_a_rename`.
 fn follow_state_alias(
     file: &Btor2File,
-    nid: Nid,
+    at: Operand,
     mux: MuxReading,
     visited: &mut HashSet<Nid>,
 ) -> Option<Nid> {
     use crate::adapter::btor2::ast::Op;
+    if at.is_negated() {
+        return None;
+    }
+    let nid = at.nid();
     if !visited.insert(nid) {
         return None;
     }
     let line = file.lookup(nid)?;
     match &line.node {
         Node::State { .. } => Some(nid),
-        Node::Output { signal, .. } => follow_state_alias(file, signal.nid(), mux, visited),
+        Node::Output { signal, .. } => follow_state_alias(file, *signal, mux, visited),
         Node::Op { op, args, .. } => match op {
             // `uext`/`sext` by 0 = a pure rename (same width, same value).
             Op::Uext | Op::Sext if line.immediates.first() == Some(&0) && args.len() == 1 => {
-                follow_state_alias(file, args[0].nid(), mux, visited)
+                follow_state_alias(file, args[0], mux, visited)
             }
             // SOUNDNESS: an `ite` on a constant IS the branch the constant selects. On anything
             // else it is a function of its condition and no value alias, whatever its arms are
@@ -1134,18 +1197,16 @@ fn follow_state_alias(
             // on a free input, and no verdict reads a value through that walk.
             Op::Ite if mux != MuxReading::None && args.len() == 3 => {
                 match constant_condition(file, args[0]) {
-                    Some(true) => follow_state_alias(file, args[1].nid(), mux, visited)
-                        .filter(|_| !args[1].is_negated()),
-                    Some(false) => follow_state_alias(file, args[2].nid(), mux, visited)
-                        .filter(|_| !args[2].is_negated()),
+                    Some(true) => follow_state_alias(file, args[1], mux, visited),
+                    Some(false) => follow_state_alias(file, args[2], mux, visited),
                     None if mux == MuxReading::ConstantOrFreeInput
                         && is_primary_input(file, args[0]) =>
                     {
                         let (then_nid, else_nid) = (args[1].nid(), args[2].nid());
                         let then_state =
-                            follow_state_alias(file, then_nid, mux, &mut visited.clone());
+                            follow_state_alias(file, args[1], mux, &mut visited.clone());
                         let else_state =
-                            follow_state_alias(file, else_nid, mux, &mut visited.clone());
+                            follow_state_alias(file, args[2], mux, &mut visited.clone());
                         match (then_state, else_state) {
                             (Some(s), None) if resolves_to_const(file, else_nid) => Some(s),
                             (None, Some(s)) if resolves_to_const(file, then_nid) => Some(s),
@@ -1341,7 +1402,7 @@ pub fn canonical_register_names(file: &Btor2File) -> HashMap<Nid, String> {
             let mut visited = std::collections::HashSet::new();
             if let Some(cell) = follow_state_alias(
                 file,
-                line.nid,
+                Operand(line.nid),
                 MuxReading::ConstantOrFreeInput,
                 &mut visited,
             ) {
@@ -2527,5 +2588,85 @@ mod tests {
         file.lines[idx].node = Node::Bad { signal: Operand(3) };
         let e = check_sorts(&file).unwrap_err();
         assert!(e.contains("node 5") && e.contains("4 bit"), "{e}");
+    }
+
+    /// mununu#1458 — what varies is the EDGE an alias walk takes and its sign: an output's
+    /// operand, a `uext` / `sext` by 0, the arm a constant condition selects, the arm of a
+    /// reset-shaped mux on a free input (the register-naming walk only). Plain, the name is the
+    /// register; negated, it is the register's inverse and no walk follows it: not the value
+    /// alias, not the register a name picks, not the name a cell is shown under.
+    #[test]
+    fn x1458_a_negated_edge_is_never_a_rename() {
+        // node 5 is the register (unnamed), node 4 a pinned-inactive reset, node 9 a free input.
+        let design = |named: &str| {
+            format!(
+                "1 sort bitvec 1\n2 sort bitvec 4\n3 const 2 0000\n4 one 1 rst_n\n5 state 2\n\
+                 6 next 2 5 5\n7 ite 2 4 5 3\n8 ite 2 4 -5 3\n9 input 1 en\n10 ite 2 9 5 3\n\
+                 11 ite 2 9 -5 3\n{named}\n"
+            )
+        };
+        // (the edge, the line that names `x`, value alias, the register the name picks)
+        let rows: [(&str, &str, Option<Nid>, Option<Nid>); 10] = [
+            ("output", "20 output 5 x", Some(5), Some(5)),
+            ("output, negated", "20 output -5 x", None, None),
+            ("uext 0", "20 uext 2 5 0 x", Some(5), Some(5)),
+            ("uext 0, negated", "20 uext 2 -5 0 x", None, None),
+            ("sext 0, negated", "20 sext 2 -5 0 x", None, None),
+            ("constant mux", "20 output 7 x", Some(5), Some(5)),
+            ("constant mux, negated arm", "20 output 8 x", None, None),
+            ("constant mux, negated whole", "20 output -7 x", None, None),
+            ("free-input mux", "20 output 10 x", None, Some(5)),
+            ("free-input mux, negated arm", "20 output 11 x", None, None),
+        ];
+        for (edge, named, alias, picked) in rows {
+            let file = parse(&design(named)).expect("parse");
+            assert_eq!(
+                resolve_state_alias(&file, "x", true),
+                alias,
+                "{edge}: value alias"
+            );
+            assert_eq!(
+                resolve_register_behind(&file, "x"),
+                picked,
+                "{edge}: register"
+            );
+            // A named output never keeps a negated operand: it is a named `not` (same id).
+            assert!(
+                !file.lines.iter().any(|l| matches!(
+                    &l.node,
+                    Node::Output { signal, symbol: Some(_) } if signal.is_negated()
+                )),
+                "{edge}"
+            );
+            if named == "20 output -5 x" {
+                assert!(
+                    matches!(
+                        file.lookup(20).map(|l| &l.node),
+                        Some(Node::Op { op: Op::Not, args, symbol: Some(x), .. })
+                            if args[..] == [Operand(5)] && x == "x"
+                    ),
+                    "{edge}"
+                );
+                assert_eq!(named_signal(&file, "x"), Some(Operand(20)), "{edge}");
+            }
+            let shown = collect_symbols(&file).get(&5).cloned();
+            assert_eq!(
+                shown.as_deref() == Some("x"),
+                alias.is_some(),
+                "{edge}: shown as"
+            );
+            assert_eq!(
+                resolve_to_canonical_name(
+                    &file,
+                    "x",
+                    ResolveStrictness::Strict {
+                        allow_reset_mux: true
+                    }
+                )
+                .is_some(),
+                alias.is_some(),
+                "{edge}: canonical name"
+            );
+        }
     }
 }

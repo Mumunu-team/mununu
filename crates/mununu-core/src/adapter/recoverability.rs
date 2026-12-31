@@ -7080,4 +7080,36 @@ mod tests {
         assert_eq!(said(INITIALISED, &declared), 0);
         assert_eq!(said(ONE_UNRESET, &declared), 0);
     }
+
+    /// mununu#1458 — `q` stays 0, so the output written `-q` stays 1. Read as a rename of the
+    /// register, `AG EF (q_n == 0)` HELD and `AG EF (q_n == 1)` was VIOLATED. The same file
+    /// with a `not` node is the control: both spellings of the inverse give one answer.
+    #[test]
+    fn x1458_a_negated_output_is_decided_on_its_own_value() {
+        let design = |q_n: &str| {
+            format!(
+                "1 sort bitvec 1\n2 zero 1\n3 state 1 q_reg\n4 init 1 3 2\n5 next 1 3 3\n\
+                 6 output 3 q\n{q_n}\n"
+            )
+        };
+        for q_n in [
+            "7 output -3 q_n",
+            "7 not 1 3\n8 output 7 q_n",
+            "7 uext 1 -3 0 q_n",
+        ] {
+            let src = design(q_n);
+            for (good, want) in [
+                ("q == 0", PropertyVerdict::Holds),
+                ("q == 1", PropertyVerdict::Violated),
+                ("q_n == 1", PropertyVerdict::Holds),
+                ("q_n == 0", PropertyVerdict::Violated),
+            ] {
+                assert_eq!(
+                    verify_recoverability(&src, good).expect("exact decides"),
+                    want,
+                    "{q_n}: AG EF ({good})"
+                );
+            }
+        }
+    }
 }
