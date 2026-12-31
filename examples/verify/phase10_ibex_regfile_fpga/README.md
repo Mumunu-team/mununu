@@ -68,12 +68,13 @@ fixture-selection rationale + evidence is in the §10.1 precondition note
 
 ## Reproduce
 
-The ibex RTL is pulled at reproduction time (Apache-2.0), not vendored:
+The ibex RTL is pulled at reproduction time (Apache-2.0), not vendored. The commit is the one whose
+line numbers the checked-in fixture records; a newer Yosys numbers the BTOR2 nodes differently:
 
 ```bash
 cd examples/verify/phase10_ibex_regfile_fpga
 curl -sSL -o ibex_register_file_fpga.sv \
-  https://raw.githubusercontent.com/lowRISC/ibex/master/rtl/ibex_register_file_fpga.sv
+  https://raw.githubusercontent.com/lowRISC/ibex/8fda2d600993a87b2e55d21ea6c0cb83e03ca231/rtl/ibex_register_file_fpga.sv
 
 # (a) regenerate the BTOR2 fixture the mununu test consumes
 yosys -q emit_btor2.ys            # → ibex_register_file_fpga_16x4.btor2 (1 array sort)

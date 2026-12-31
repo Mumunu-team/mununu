@@ -27,4 +27,5 @@ soundness defect, not a vulnerability: open a public issue with the input.
 
 ## Supported versions
 
-Fixes are made on `main` and shipped in the next release. Earlier releases are not patched.
+Security fixes go to the latest release only: a fix is made on `main` and shipped as a new release.
+There are no backports to earlier releases.

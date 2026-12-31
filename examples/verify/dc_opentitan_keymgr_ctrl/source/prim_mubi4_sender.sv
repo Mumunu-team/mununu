@@ -1,3 +1,8 @@
+// Copyright lowRISC contributors (OpenTitan project).
+// Licensed under the Apache License, Version 2.0, see LICENSE for details.
+// SPDX-License-Identifier: Apache-2.0
+// Modified: the port list of hw/ip/prim/rtl/prim_mubi4_sender.sv (lowRISC/opentitan 558921ccc8ae) without its body.
+//
 // Stub of lowRISC OpenTitan `prim_mubi4_sender` standing in for a module this corpus entry never carried
 // (port list from `hw/ip/prim/rtl/prim_mubi4_sender.sv` at 558921cc, Apache-2.0 — see UPSTREAM_COMMIT.txt). sv-elab refuses an
 // instantiation with no definition (2026-11-04), where `read_verilog` lifted it with the cell

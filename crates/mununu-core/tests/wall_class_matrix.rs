@@ -291,8 +291,8 @@ const CRAIG_EMERGENT: &str = "\
 ";
 
 // RTL — lifted i2c (44 registers); the register-dominated cone (86% data-dependent, per the
-// register-width probe) that NO current lever decides. Reproduce: lift examples/… i2c with
-// `sv verify-auto --engine exact-symbolic` + MUNUNU_KEEP_YOSYS_TMP=1.
+// register-width probe) that NO current lever decides. Source revision
+// and lift recipe: fixtures/wall_classes/PROVENANCE.md.
 const I2C_SCL_PADOEN: &str = include_str!("fixtures/wall_classes/i2c_scl_padoen.btor");
 
 // RTL — lifted OpenTitan aes_cipher_control_fsm (5-state sparse FSM), via the Auto→slang

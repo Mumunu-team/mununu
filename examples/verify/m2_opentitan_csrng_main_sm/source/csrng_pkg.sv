@@ -1,3 +1,8 @@
+// Copyright lowRISC contributors (OpenTitan project).
+// Licensed under the Apache License, Version 2.0, see LICENSE for details.
+// SPDX-License-Identifier: Apache-2.0
+// Modified: reduced to two enums and their widths from hw/ip/csrng/rtl/csrng_pkg.sv (lowRISC/opentitan 558921ccc8ae).
+//
 // Minimal hand-written stub of OpenTitan's `csrng_pkg` for M.2.
 //
 // The upstream `csrng_pkg.sv` pulls in `csrng_reg_pkg::NumApps` and
