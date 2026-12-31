@@ -85,8 +85,15 @@ fn added_cell(name: &str) -> bool {
 /// A name the bench leaves alone without calling it unreadable: a cell the verifier added, or
 /// a name with a `$` that is not a scope index ([`member_path`]) — what the synthesis names its
 /// own cells (`$auto$…`, `u.sv2v_cast_2$result`).
+///
+/// mununu#1459 — and a cell the design gives no name, which a path lists under the model's own
+/// name (`state_<nid>`, `input_<nid>`): the design has no signal of that name.
 fn synthetic(name: &str) -> bool {
-    added_cell(name) || (name.contains('$') && member_path(name).is_none())
+    added_cell(name) || model_named(name) || (name.contains('$') && member_path(name).is_none())
+}
+
+fn model_named(name: &str) -> bool {
+    crate::adapter::btor2::parser::is_generated_cell_name(name)
 }
 
 /// Why a cell [`synthetic`] names is not compared (the `skipped` entry after the name). A cell
@@ -95,6 +102,8 @@ fn synthetic(name: &str) -> bool {
 fn synthetic_reason(name: &str) -> &'static str {
     if added_cell(name) {
         "not an RTL signal"
+    } else if model_named(name) {
+        NO_DESIGN_NAME
     } else {
         UNREADABLE_REGISTER
     }
@@ -432,6 +441,14 @@ pub fn held_resets(gated: &[String]) -> (Vec<(String, u64)>, Vec<String>) {
 const UNWRITABLE_INPUT: &str = "an input the testbench cannot drive (its name is not letters, \
      digits and `_`) — a mununu limitation";
 /// Why a register the trace names is not compared (the `skipped` entry after the name).
+const NO_DESIGN_NAME: &str = "a register with no name of its own in the design (this is the \
+     model's name for it), so the testbench has nothing to read; a mismatch may come from its \
+     start value when the design does not reset it — a mununu limitation";
+
+const NO_DESIGN_INPUT: &str = "a free value with no name of its own in the design (this is the \
+     model's name for it), so the testbench has no port to drive; a mismatch may come from it — \
+     a mununu limitation";
+
 const UNREADABLE_REGISTER: &str = "a register the testbench cannot read (its name is not \
      letters, digits, `_`, `.`, a scope index and a final `[N]`) — a mununu limitation";
 
@@ -473,6 +490,12 @@ pub fn counterexample_testbench(
         .filter(|n| !n.starts_with("mununu_") && !n.contains("__"))
         .collect();
     ports.retain(|n| {
+        // mununu#1459 — an input the design gives no name (a net the lift cut free) is in the
+        // path under the model's own name; the design has no port of that name to drive.
+        if model_named(n) {
+            skipped.push(format!("{n}: {NO_DESIGN_INPUT}"));
+            return false;
+        }
         let writable = plain_name(n);
         if !writable {
             skipped.push(format!("{n}: {UNWRITABLE_INPUT}"));
@@ -965,6 +988,63 @@ mod tests {
                 &cex
             )
             .is_none()
+        );
+    }
+
+    /// mununu#1459 — a path lists a register the design gives no name under the model's own
+    /// name. The bench compares the named register and leaves that one out, saying why: the
+    /// design has no signal `state_11` to read, and a `check` on it would not compile.
+    #[test]
+    fn x1459_a_register_under_the_models_own_name_is_not_compared_and_the_bench_says_so() {
+        let sources = vec!["/abs/rod.sv".to_string()];
+        let cex = ExactCounterexample {
+            prefix: vec![
+                vec![("state_q".into(), v(0, 3)), ("state_11".into(), v(5, 4))],
+                vec![("state_q".into(), v(1, 3)), ("state_11".into(), v(3, 4))],
+            ],
+            cycle: vec![],
+            inputs: vec![vec![("input_7".into(), v(1, 1))], vec![]],
+            unreachable_target: vec![],
+        };
+        let b = counterexample_testbench(
+            &ReplayDesign {
+                top: "rod",
+                clock: "clk",
+                resets: &[],
+                unread_resets: &[],
+                free_start: &[],
+                sources: &sources,
+                include_dirs: &[],
+                both_edges: false,
+            },
+            &cex,
+        )
+        .expect("a bench");
+        assert_eq!(b.checks, 2, "state_q at both cycles");
+        // Named only in the bench's "not compared" comment: no statement reads or drives it.
+        for line in b
+            .tb_cpp
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+        {
+            assert!(
+                !line.contains("state_11") && !line.contains("input_7"),
+                "{line}"
+            );
+        }
+        let said: Vec<&String> = b
+            .skipped
+            .iter()
+            .filter(|s| s.starts_with("state_11: "))
+            .collect();
+        assert_eq!(said.len(), 1, "{:?}", b.skipped);
+        assert!(said[0].contains(NO_DESIGN_NAME));
+        assert!(
+            b.skipped
+                .iter()
+                .any(|s| s.starts_with("input_7: ") && s.contains(NO_DESIGN_INPUT)),
+            "{:?}",
+            b.skipped
         );
     }
 

@@ -686,6 +686,34 @@ pub(crate) fn resolve_leaf_symbol(
         .unwrap_or_else(|| format!("{tag}_{nid}"))
 }
 
+/// mununu#1459 — the name a counterexample path lists a state cell or an input under: its
+/// symbol (alias-aware, [`collect_symbols`]), else the generated `state_<nid>` / `input_<nid>`
+/// of [`resolve_leaf_symbol`], the name the exact engine's paths already use. Every producer
+/// of a path names its cells here, so a cell with no name of its own is listed by all of them
+/// (its value at cycle 0 is what a signal that reads it needs) and under one name.
+pub(crate) fn path_cell_name(
+    symbols: &HashMap<Nid, String>,
+    nid: Nid,
+    raw_symbol: &Option<String>,
+    is_state: bool,
+) -> String {
+    resolve_leaf_symbol(
+        symbols,
+        nid,
+        raw_symbol,
+        if is_state { "state" } else { "input" },
+    )
+}
+
+/// Whether `name` has the form of the name [`path_cell_name`] generates for a cell with no
+/// symbol (`state_<nid>`, `input_<nid>`): the model's own name, which the design does not have.
+pub(crate) fn is_generated_cell_name(name: &str) -> bool {
+    ["state_", "input_"].iter().any(|tag| {
+        name.strip_prefix(tag)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 /// Resolve an Operand's bit-vector width by looking up its defining
 /// line and reading the sort. Returns `None` for unresolvable operands
 /// (off-graph references, array sorts).

@@ -54,9 +54,8 @@ pub struct SignalsAlong {
 }
 
 /// Why a signal has no value at a step: something it depends on has none.
-pub const NO_VALUE: &str = "its value at this cycle depends on a register or an input the path \
-     gives no value (one with no name of its own that starts at any value, or a memory); a \
-     mununu limitation, nothing to change in the design";
+pub const NO_VALUE: &str = "its value at this cycle depends on a register, an input or a memory \
+     the path gives no value; a mununu limitation, nothing to change in the design";
 
 /// The model's step from one cycle does not give the path's next cycle.
 fn step_mismatch(cell: &str, at: usize) -> String {
@@ -122,9 +121,10 @@ pub fn signals_along(
         let Some(op) = parser::named_signal(file, name) else {
             continue;
         };
-        // A rename of a cell is the cell, which the path lists. An output written negated is
-        // not one, though the alias walk follows it (it does not read the sign).
-        if !op.is_negated() && parser::resolve_state_alias(file, name, true).is_some() {
+        // A rename of a cell is the cell, which the path lists. An inverse is not one: the
+        // parser gives a named inverted output its own node and the alias walk stops at a
+        // negated edge (mununu#1458).
+        if parser::resolve_state_alias(file, name, true).is_some() {
             continue;
         }
         let width = file.lookup(op.nid()).and_then(|l| match &l.node {
@@ -416,5 +416,64 @@ mod tests {
         let found = signals_along(&file, &read, &states, &inputs);
         assert_eq!(found.steps, vec![Vec::new()]);
         assert!(found.gaps.is_empty());
+    }
+
+    /// mununu#1459 — what varies is the producer of a safety path. Each lists a register with
+    /// no name of its own under the one generated name, so a violation that depends on its
+    /// start value shows it: `b == 5` at cycle 0 needs the register behind `b` to start at 5,
+    /// and the path says so; `b` and `sum`, which read unnamed registers, have a value there
+    /// and no gap. The exact engine's lasso and trap path already list such a cell
+    /// (`StallLasso`, keyed by the same name).
+    #[test]
+    fn x1459_every_path_producer_lists_a_register_with_no_name() {
+        use crate::adapter::btor2::native_bmc::{BmcOutcome, BmcTrace, bmc_bad_reachable_witness};
+        use crate::adapter::btor2::witness::{Btor2Witness, trace_from_witness};
+        let src = format!("{MODEL}40 const 9 0101\n41 eq 1 12 40\n42 bad 41\n");
+        let file = parser::parse(&src).expect("parses");
+        let mut paths: Vec<(&str, BmcTrace)> = Vec::new();
+        let (outcome, trace) = bmc_bad_reachable_witness(&file, 3).expect("native BMC runs");
+        assert_eq!(outcome, BmcOutcome::Violated { depth: 0 });
+        paths.push(("native BMC", trace.expect("a path")));
+        // A bit-level member's witness: state #1 (node 11) starts at 5, input #1 is `clr_n`.
+        let witness = Btor2Witness {
+            bad: 0,
+            init: vec![(1, "0101".to_string())],
+            frames: vec![vec![(0, "0".to_string()), (1, "1".to_string())]],
+            states: Vec::new(),
+        };
+        paths.push((
+            "witness replay",
+            trace_from_witness(&file, &witness).expect("the witness replays"),
+        ));
+        #[cfg(feature = "boolector")]
+        {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let (outcome, trace) =
+                crate::adapter::btor2::native_boolector::bmc_bad_reachable_boolector(
+                    &file, 3, deadline, &cancel,
+                )
+                .expect("Boolector runs");
+            assert_eq!(outcome, BmcOutcome::Violated { depth: 0 });
+            paths.push(("Boolector", trace.expect("a path")));
+        }
+        for (producer, path) in paths {
+            let start = super::super::cex_value::u64_frames(&path.states[..1]).remove(0);
+            for cell in [("armed", 0), ("state_11", 5), ("state_31", 3)] {
+                assert!(
+                    start.contains(&(cell.0.to_string(), cell.1)),
+                    "{producer}: {cell:?} in {start:?}"
+                );
+            }
+            let found = signals_along(&file, &read(), &path.states, &path.inputs);
+            assert!(found.gaps.is_empty(), "{producer}: {:?}", found.gaps);
+            let at0 = shown(&found).remove(0);
+            for signal in [("b", 5), ("sum", 8), ("armed_n", 1)] {
+                assert!(
+                    at0.contains(&(signal.0.to_string(), signal.1)),
+                    "{producer}: {signal:?} in {at0:?}"
+                );
+            }
+        }
     }
 }

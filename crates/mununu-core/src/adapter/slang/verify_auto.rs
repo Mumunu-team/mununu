@@ -21626,6 +21626,20 @@ module uart_tx(); endmodule"#;
                         assert_eq!(b, Some(0), "{at}: clr_n is low at [{}]", step.cycle);
                     }
                 }
+                // mununu#1459 — the register behind `b` has no name of its own; the path lists
+                // it under the model's name from cycle 0, so `b` has a value at every step.
+                assert!(
+                    trace.signal_gaps.is_empty(),
+                    "{at}: {:?}",
+                    trace.signal_gaps
+                );
+                assert!(
+                    trace.steps[0].state.iter().any(|c| {
+                        crate::adapter::btor2::parser::is_generated_cell_name(&c.register)
+                    }),
+                    "{at}: the start state lists the register behind `b`: {:?}",
+                    trace.steps[0].state
+                );
                 let last = trace.steps.last().expect("a step");
                 assert_eq!(
                     cell(&last.signals, "b"),

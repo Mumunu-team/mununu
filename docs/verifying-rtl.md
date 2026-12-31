@@ -693,23 +693,30 @@ from the step's own registers and inputs. Only the names the row's property read
   [assert] two_resets_sva_0: VIOLATED (1 cell(s))
         formula: nu X. (((!(((armed && clr_n__past) && (!(clr_n)))) || (b == 3))) && [] X)
         counterexample (reset -> violation):
-          [0] armed=0
+          [0] armed=0, state_11=0
               in: clr_n=1
-          [1] armed=1
+              signals: b=0
+          [1] armed=1, state_11=3
               in: clr_n=0
               signals: b=0
-          signal b has no value at [0]: its value at this cycle depends on a register or an input the path gives no value (…)
 ```
 
-A signal has a value at a step only when the step's listed values fix it. Where they do not, the step
-has no entry for it and the trace's **`signal_gaps`** says so: `{signal, from, through, reason}`,
-one entry per run of steps. Above, `b` at cycle 0 is the unnamed register behind `clr_n`, which starts
-at any value (the report's `violated-from-free-start` note names it); at cycle 1 `clr_n` is low and
-`b` is 0 whatever the register holds. The path does not carry that register's start value
-(mununu#1459). A path written as runs carries the signals as cells of role `"signals"`.
+`state_11` is the register behind `b`: the design gives that cell no name of its own (its name is
+on the mux of `clr_n`), so the path lists it under the model's name, `state_<node id>`
+(mununu#1459). Every producer of a path lists such a cell, so a violation that depends on its start
+value shows the value: on `assert property (@(posedge clk) b != 4'd5)` the path is
+`[0] armed=0, state_11=5`, `signals: b=5`. At cycle 1 above `clr_n` is low and `b` is 0 whatever the
+register holds.
+
+A signal has a value at a step only when the step's listed values fix it. Where they do not (it
+reads a memory, or a cell the path does not list), the step has no entry for it and the trace's
+**`signal_gaps`** says so: `{signal, from, through, reason}`, one entry per run of steps. A path
+written as runs carries the signals as cells of role `"signals"`.
 
 The value is the model's: the Verilator replay compares registers, not these signals (mununu#1460),
-and the liveness and recoverability verbs do not list them yet (the same issue).
+and the liveness and recoverability verbs do not list them yet (the same issue). The replay leaves a
+cell under the model's name out of the comparison and says so; it does not write that cell's start
+value to the simulator (mununu#1475).
 
 **Each violated row's path search runs under a slice of its own (mununu#1257).** The verdicts are
 fixed before the search starts, so the search of one row takes at most the rescue slice
