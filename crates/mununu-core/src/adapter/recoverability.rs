@@ -1300,8 +1300,9 @@ pub fn verify_recoverability_explained(
                 exact_abstention: None,
                 exact_abstention_reason: None,
                 ladder_stop: None,
-                trace: witness
-                    .map(|w| crate::adapter::slang::verify_auto::lasso_trace(w, btor2_content)),
+                trace: witness.map(|w| {
+                    crate::adapter::slang::verify_auto::lasso_trace(w, btor2_content, &formula_str)
+                }),
             },
         )),
         // Over the bit cap (40 by default, auto-raised to 192) or an unsupported construct: escalate to the
@@ -7110,6 +7111,37 @@ mod tests {
                     "{q_n}: AG EF ({good})"
                 );
             }
+        }
+    }
+
+    /// mununu#1460 — the witness of a refuted `AG EF` lists the signals the target reads: `b`
+    /// is the mux of a free input over a register with no name, and the path shows its value
+    /// beside that register's.
+    #[test]
+    fn x1460_a_recoverability_witness_lists_the_signals_the_target_reads() {
+        let src = "1 sort bitvec 1\n2 input 1 clk\n3 input 1 clr_n\n9 sort bitvec 4\n\
+                   10 const 9 0000\n11 state 9\n12 ite 9 3 11 10\n13 output 12 b\n\
+                   17 const 9 0011\n18 ite 9 3 17 10\n19 next 9 11 18\n";
+        let (verdict, attribution) =
+            verify_recoverability_explained(src, "b == 5", &[], &ExactSymbolicOptions::default())
+                .expect("exact decides");
+        assert_eq!(verdict, PropertyVerdict::Violated);
+        let trace = attribution.trace.expect("a witness");
+        assert!(!trace.steps.is_empty());
+        assert!(trace.signal_gaps.is_empty(), "{:?}", trace.signal_gaps);
+        for step in &trace.steps {
+            let of = |cells: &[crate::trace::CexCellView], name: &str| {
+                cells
+                    .iter()
+                    .find(|c| c.register == name)
+                    .and_then(|c| c.value)
+            };
+            let b = of(&step.signals, "b").expect("`b` at every step");
+            let clr_n = of(&step.state, "clr_n")
+                .or_else(|| of(&step.inputs, "clr_n"))
+                .expect("clr_n");
+            let cell = of(&step.state, "state_11").expect("the register behind `b`");
+            assert_eq!(b, if clr_n == 1 { cell } else { 0 }, "{step:?}");
         }
     }
 }

@@ -10469,8 +10469,8 @@ fn emit_replay_testbenches(
     report: &mununu_core::adapter::slang::verify_auto::AutoVerifyReport,
 ) -> Result<std::collections::BTreeMap<String, CliReplayRow>, String> {
     use mununu_core::adapter::verilator::replay::{
-        BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench, gtkwave_save,
-        has_path, held_resets, run_replay,
+        BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench_with_signals,
+        gtkwave_save_with_signals, has_path, held_resets, run_replay, signal_names, step_signals,
     };
     let mut emitted = std::collections::BTreeMap::new();
     let clock = match &args.tb_clock {
@@ -10578,7 +10578,11 @@ fn emit_replay_testbenches(
             }
             continue;
         }
-        let Some(bench) = counterexample_testbench(&design, cex) else {
+        // mununu#1460 — the signals the row's property reads, as its trace lists them.
+        let row_trace = report.trace_of(p);
+        let signals = row_trace.as_ref().map(step_signals).unwrap_or_default();
+        let signal_names = row_trace.as_ref().map(signal_names).unwrap_or_default();
+        let Some(bench) = counterexample_testbench_with_signals(&design, cex, &signals) else {
             continue;
         };
         let label: String = p
@@ -10598,7 +10602,7 @@ fn emit_replay_testbenches(
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         std::fs::write(out.join("tb.cpp"), &bench.tb_cpp).map_err(|e| e.to_string())?;
         std::fs::write(out.join("Makefile"), &bench.makefile).map_err(|e| e.to_string())?;
-        let gtkw = gtkwave_save(&design, cex);
+        let gtkw = gtkwave_save_with_signals(&design, cex, &signal_names);
         std::fs::write(out.join("replay.gtkw"), &gtkw).map_err(|e| e.to_string())?;
         eprintln!(
             "replay testbench: {} ({} checks{})",

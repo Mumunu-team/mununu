@@ -713,10 +713,20 @@ reads a memory, or a cell the path does not list), the step has no entry for it 
 **`signal_gaps`** says so: `{signal, from, through, reason}`, one entry per run of steps. A path
 written as runs carries the signals as cells of role `"signals"`.
 
-The value is the model's: the Verilator replay compares registers, not these signals (mununu#1460),
-and the liveness and recoverability verbs do not list them yet (the same issue). The replay leaves a
-cell under the model's name out of the comparison and says so; it does not write that cell's start
-value to the simulator (mununu#1475).
+**Who else reads the signals (mununu#1460).** The witness of `sv verify-recoverability` and
+`btor2 verify-recoverability` lists the signals its target reads, the same way. `verify-liveness`
+returns a verdict and no path, so it has nothing to list them on. The Verilator replay compares
+them with the simulator: at each step it puts the step's inputs on the ports, lets the design
+settle, reads each signal and compares it with the trace, then ticks the clock. The failing
+cycle's inputs are driven before the last edge too, so an assertion that reads an input there
+(`q == 2 |-> q + d != 9`) fails under Verilator as it does in the model. `replay.gtkw` lists them
+under "signals the property reads". When the model takes one step per clock period (a property
+clocked on both edges) the signals are not compared, and the bench's `skipped` list says so.
+
+The replay leaves a cell under the model's name out of the comparison and says so. When the
+property reads the design's name for it (`b` above), the bench writes the register's start value
+from the signal at step 0, so the simulator starts where the trace starts (mununu#1475); a
+register with no name that the property does not read is not written.
 
 **Each violated row's path search runs under a slice of its own (mununu#1257).** The verdicts are
 fixed before the search starts, so the search of one row takes at most the rescue slice
