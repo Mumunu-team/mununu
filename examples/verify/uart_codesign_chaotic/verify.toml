@@ -19,7 +19,7 @@
 # real peripheral is sourced from `sv-yosys`, the register-map
 # rewriter (`is_sv_adapter` gate) drives SV-side renaming.
 #
-# Recreate the run (requires `clang` on PATH):
+# Recreate the run (requires `clang` 15 or newer on PATH):
 #   $ bash examples/verify/uart_codesign_chaotic/validate.sh
 
 [project]
@@ -53,9 +53,10 @@ name = "UART_LITESystem"
 [[properties]]
 # Firmware-side reachability: the extracted automaton reaches its
 # named `Sending` state. Same property as the protocol-spec
-# example; VIOLATED here too (the polling loop can stay in Loop0
-# indefinitely; the chaotic stub doesn't constrain firmware
-# progress).
+# example, and SATISFIED here too: `<>` is the plain diamond, so the
+# formula asks whether some run reaches `Sending` (one does), not
+# whether the firmware can force it past the uncontrollable status
+# reads of the polling loop.
 name = "firmware_reaches_sending"
 formula = "mu X. (Sending || <> X)"
 over = "Uart_send_byte"

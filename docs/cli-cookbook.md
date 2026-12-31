@@ -72,12 +72,13 @@ mununu templates --domain agentic     # list agentic-orchestration templates
 ## Read the licence status
 
 ```bash
-mununu licence status            # licensee, tier, expiry, days left, signature verdict, source
+mununu licence status            # licence: Apache-2.0 (open source; no licence file is needed or read)
 mununu licence status --json     # the same document as GET /api/v1/licence
 ```
 
-The file is `[licensing] file` in `mununu.toml`, `MUNUNU_LICENSE_FILE`, or `/etc/mununu/mununu.lic`;
-a licence never touches a verdict. See [`licensing.md`](licensing.md).
+mununu is under Apache-2.0 and reads no licence file. The verb also lists, one note each, the
+settings of the removed licence file and usage ledger an installation still carries; each is
+ignored. See [`licensing.md`](licensing.md).
 
 ## Agentic orchestration models
 

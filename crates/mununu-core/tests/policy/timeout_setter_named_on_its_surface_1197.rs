@@ -36,19 +36,11 @@ const HOMES: &[(&str, &str)] = &[
 const FLAG: &str = "--timeout-ms";
 
 /// Core product lines outside [`DEFINITION`] that spell [`FLAG`]: `(file, lines, why it stands)`.
-const FLAG_SPELLED_IN_CORE: &[(&str, usize, &str)] = &[
-    (
-        "crates/mununu-core/src/adapter/btor2/native_bmc.rs",
-        1,
-        "the stop at the deterministic query budget names the flag for the `btor2` verbs on \
-         every surface: open, mununu#1243",
-    ),
-    (
-        "crates/mununu-core/src/adapter/slang/verify_auto.rs",
-        1,
-        "the `sv verify-auto` note says the flag is not this verb's; it offers the variable",
-    ),
-];
+const FLAG_SPELLED_IN_CORE: &[(&str, usize, &str)] = &[(
+    "crates/mununu-core/src/adapter/slang/verify_auto.rs",
+    1,
+    "the `sv verify-auto` note says the flag is not this verb's; it offers the variable",
+)];
 
 /// How many product lines of `src` spell [`FLAG`] (test modules and comment lines dropped).
 fn flag_lines(src: &str) -> usize {

@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use mununu in your work, please cite it with the metadata below."
+type: software
+title: "mununu"
+abstract: >-
+  A formal verification tool for reactive systems: 3-valued modal mu-calculus
+  model checking, controller synthesis, and adapters for SystemVerilog, BTOR2
+  and the CTXDSL modelling language.
+authors:
+  - family-names: Cerrutti
+    given-names: Mariano
+contact:
+  - family-names: Cerrutti
+    given-names: Mariano
+    email: mariano@mununu.dev
+repository-code: "https://github.com/Mumunu-team/mununu"
+license: Apache-2.0
+keywords:
+  - formal verification
+  - model checking
+  - mu-calculus
+  - controller synthesis
+  - SystemVerilog

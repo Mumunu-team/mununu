@@ -159,6 +159,8 @@ args = { TRIGGER = "fw.Transmitting", RESPONSE = "fw.Idle" }
 assumptions = ["periph_acks"]
 ```
 
+A `c-codesign` source reads the LLVM IR clang writes for its file, so it needs clang 15 or newer: first on `PATH`, or named with `clang = "<path>"` in the source's options. An older clang writes typed pointers, and the source is refused naming the compiler. A firmware that gives no automaton is refused by its source, which says which functions were found and why none gave one (no access to a register of the map; `register_map` not set or not a `.json` map; `synthesize_automaton = false`). What the extraction dropped (an access it could not resolve or could not read) is in the report's `sources[].warnings`.
+
 ### Environment assumptions — fairness on the verify path (mununu#595)
 
 > **Source of truth:** [`verify::config::AssumptionSection`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/verify/config.rs) + [`verify::fairness`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/verify/fairness.rs) — surface: CLI+API+UI.

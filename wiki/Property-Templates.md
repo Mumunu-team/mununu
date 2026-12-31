@@ -385,7 +385,7 @@ enabled_domains = ["rtl"]          # keep rtl templates plus the universal ones
 files = ["packs/acme-rtl-safety.json"]   # relative to this file
 ```
 
-`mununu templates` and `GET /api/v1/templates` show each template's origin (`builtin`, `system (…)`, `deployment (acme-rtl-safety)`, `project (…)`). `entitlement` is reported, not enforced: signed packs and license keys are later work, and the `[licensing]` table in `mununu.toml` is reserved for them. A pack that does not read or parse, an unknown key in `mununu.toml` and an unknown domain name are errors naming the file or the value.
+`mununu templates` and `GET /api/v1/templates` show each template's origin (`builtin`, `system (…)`, `deployment (acme-rtl-safety)`, `project (…)`). `entitlement` is reported, not enforced. A `[licensing]` table in `mununu.toml` is accepted and ignored ([`docs/licensing.md`](../docs/licensing.md)). A pack that does not read or parse, an unknown key in `mununu.toml` and an unknown domain name are errors naming the file or the value.
 
 ## Adding Built-in Templates
 

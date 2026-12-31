@@ -107,14 +107,18 @@ context CoupledUartFirmware {
         }
 
         // -----------------------------------------------------------------
-        // Reachability: the firmware can reach Sending. Non-trivial —
-        // requires the peripheral's chaotic stub to admit the right
-        // sequence of `rd_status_tx_busy` events. Holds because the
-        // chaotic stub admits at least one path through.
+        // Forced reachability: the firmware can FORCE its way to Sending,
+        // whatever the peripheral does. The diamond is scoped to the
+        // controller (`<(ctrl = controllable)>`), so every outcome of the
+        // step it picks must make progress; a bare `<>` would only ask
+        // whether some path exists, and one does. Under the chaotic
+        // peripheral stub this is VIOLATED at the initial state: the stub
+        // may keep `tx_busy` set for ever, and nothing lets the firmware
+        // force it clear.
         // -----------------------------------------------------------------
         formula sending_reachable {
             over UartDriver;
-            body = mu X. (Sending || <> X);
+            body = mu X. (Sending || <(ctrl = controllable)> X);
         }
 
         // -----------------------------------------------------------------

@@ -88,9 +88,13 @@ fn regexes() -> &'static Regexes {
         // literals — `@.str = private unnamed_addr constant [N x i8]
         // c"…\00", align 1`. Captures the global name and the raw
         // string body (escape sequences left as-is; the unescaper
-        // runs after capture).
+        // runs after capture). The name is a plain identifier or a
+        // quoted one: for an MSVC target clang names a literal
+        // `@"??_C@_07LPCKBJPC@Polling?$AA@"` and writes
+        // `linkonce_odr dso_local unnamed_addr constant …, comdat`
+        // (mununu#1405); the name is stored without its quotes.
         string_constant: Regex::new(
-            r#"^\s*@([\w.]+)\s*=\s*[\w\s_]*?constant\s+\[\d+\s+x\s+i8\]\s+c"([^"]*)""#,
+            r#"^\s*@([\w.$-]+|"[^"]*")\s*=\s*[\w\s_]*?constant\s+\[\d+\s+x\s+i8\]\s+c"([^"]*)""#,
         )
         .unwrap(),
         define: Regex::new(r"^\s*define\s+(?:[^@]*?\s)?(\S+)\s+@([\w.]+)\((.*?)\)").unwrap(),
@@ -100,11 +104,11 @@ fn regexes() -> &'static Regexes {
         alloca: Regex::new(r"^\s*%(\w+)\s*=\s*alloca\s+([^,]+?)(?:,\s*align\s+(\d+))?\s*$")
             .unwrap(),
         load: Regex::new(
-            r"^\s*%(\w+)\s*=\s*load\s+(volatile\s+)?([^,]+?),\s*ptr\s+(.+?)(?:,\s*align\s+(\d+))?\s*$",
+            r"^\s*%(\w+)\s*=\s*load\s+(?:atomic\s+)?(volatile\s+)?([^,]+?),\s*ptr\s+(.+?)(?:,\s*align\s+(\d+))?\s*$",
         )
         .unwrap(),
         store: Regex::new(
-            r"^\s*store\s+(volatile\s+)?(\S+)\s+(\S+?),\s*ptr\s+(.+?)(?:,\s*align\s+(\d+))?\s*$",
+            r"^\s*store\s+(?:atomic\s+)?(volatile\s+)?(\S+)\s+(\S+?),\s*ptr\s+(.+?)(?:,\s*align\s+(\d+))?\s*$",
         )
         .unwrap(),
         gep: Regex::new(
@@ -199,7 +203,7 @@ pub fn parse_module(ir_text: &str) -> Result<Module, ParseError> {
             // Matched BEFORE the general global regex, which would
             // otherwise consume them.
             if let Some(caps) = r.string_constant.captures(line) {
-                let name = caps[1].to_string();
+                let name = caps[1].trim_matches('"').to_string();
                 let raw = caps[2].to_string();
                 let unescaped = unescape_llvm_c_string(&raw);
                 module.string_constants.insert(name, unescaped);

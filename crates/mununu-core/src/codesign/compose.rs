@@ -142,7 +142,7 @@ pub fn compose_codesign_ctxdsl(
 
     // Parse the firmware so we can discover member names.
     let firmware_doc = parse_ctxdsl(firmware_ctxdsl)
-        .map_err(|e| ComposeError::FirmwareParseFailed(format!("{e:?}")))?;
+        .map_err(|e| ComposeError::FirmwareParseFailed(e.to_string()))?;
     let discovered: Vec<String> = firmware_doc
         .automata
         .iter()
@@ -171,7 +171,7 @@ pub fn compose_codesign_ctxdsl(
 
     // Round-trip parse: never return a string we can't read back.
     parse_ctxdsl(&assembled).map_err(|e| ComposeError::PostSpliceParseFailed {
-        error: format!("{e:?}"),
+        error: e.to_string(),
         assembled: assembled.clone(),
     })?;
 

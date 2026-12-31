@@ -1,0 +1,138 @@
+mununu
+Copyright 2025-2026 Mariano Cerrutti
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not
+use this work except in compliance with the License. The text is in the file
+LICENSE and at http://www.apache.org/licenses/LICENSE-2.0
+
+This repository also holds files that are the work of others, or derived from
+it. Each stays under its own licence. THIRD_PARTY.md lists every directory,
+its upstream and the commit it was taken from; LICENSES/ holds the licence
+texts. The notices those works ask a redistributor to carry follow.
+
+======================================================================
+OpenTitan (https://github.com/lowRISC/opentitan), Apache License 2.0
+
+Where: the examples/verify/*/source directories that THIRD_PARTY.md lists
+with the upstream lowRISC/opentitan; uart_tx_stuck.sv in
+examples/verify/v7b_uart_recoverability/source; csrng_main_sm_fsm.sv,
+edn_boot_sm.sv, otbn_start_stop_fsm.sv and rom_ctrl_fsm.sv in
+examples/recoverability; and the BTOR2 lifts of OpenTitan modules in
+crates/mununu-core/tests/fixtures/wall_classes. The upstream files carry the
+line "Copyright lowRISC contributors (OpenTitan project)", which applies to
+the files derived from them as well. The changed and derived files are named,
+each with its change, in the pin file of its directory, in the file's own
+header, or in the fixture directory's PROVENANCE.md.
+
+The NOTICE file of lowRISC/opentitan, at the commits the files were taken
+from, reads:
+
+    The OpenTitan Project
+    Copyright 2024 lowRISC contributors (OpenTitan project).
+
+    This product includes hardware and/or software developed as part of the
+    OpenTitan(R) project (https://www.opentitan.org,
+    https://github.com/lowRISC/opentitan).
+
+    -
+
+    The Ibex Project
+    Copyright 2024 lowRISC contributors.
+
+    This product includes hardware and/or software developed as part of the
+    Ibex(R) (https://github.com/lowRISC/ibex) and OpenTitan(R) projects.
+
+    Ibex was originally developed by the PULP team at ETH Zurich and University of
+    Bologna under the name zero-riscy. Ibex verification, performance enhancement
+    and security hardening have been supported by the OpenTitan project
+    (https://www.opentitan.org).
+
+======================================================================
+Ibex (https://github.com/lowRISC/ibex), Apache License 2.0
+
+Where: examples/verify/dc_lowrisc_ibex_controller/source, and
+ibex_register_file_fpga_16x4.btor2 in crates/mununu-core/tests/data (a BTOR2
+lift of rtl/ibex_register_file_fpga.sv).
+
+The NOTICE file of lowRISC/ibex, at the commit the files were taken from,
+reads:
+
+    The Ibex Project
+    Copyright 2024 lowRISC contributors.
+
+    This product includes hardware and/or software developed as part of the
+    Ibex(R) (https://github.com/lowRISC/ibex) and OpenTitan(R) projects.
+
+    Ibex was originally developed by the PULP team at ETH Zurich and University of
+    Bologna under the name zero-riscy. Ibex verification, performance enhancement
+    and security hardening have been supported by the OpenTitan project
+    (https://www.opentitan.org).
+
+======================================================================
+Caliptra RTL (https://github.com/chipsalliance/caliptra-rtl), Apache License 2.0
+
+Where: soc_ifc_boot_fsm_pre_fix.sv, soc_ifc_boot_fsm_post_fix.sv and
+soc_ifc_pkg.sv in examples/verify/sv_yosys_caliptra_rtl_150/source, each
+byte for byte an upstream file (the two boot-FSM files under new names). The
+upstream repository has no NOTICE file at the commits the files were taken
+from; the files carry their Apache-2.0 header.
+
+======================================================================
+nrfx (https://github.com/NordicSemiconductor/nrfx), BSD-3-Clause
+
+Where: examples/industrial/codesign_nrf52_twim_i2c/upstream.
+Copyright (c) Nordic Semiconductor ASA. All rights reserved. Each file
+carries its own copyright line (the years run from 2010 to 2026). The licence
+text, with its conditions and disclaimer, is nrfx-LICENSE.txt in that
+directory and at the head of each file. nrfx_twim_buggy.c is a changed
+copy of nrfx_twim.c; a comment marks the change where it is made.
+
+======================================================================
+btor2tools (https://github.com/Boolector/btor2tools), MIT
+
+Where: examples/btor2/btor2tools_suite, unchanged from upstream.
+Copyright (c) 2012-2018 Armin Biere.
+Copyright (c) 2013-2018 Mathias Preiner.
+Copyright (c) 2015-2018 Aina Niemetz.
+The licence text is in PROVENANCE.md in that directory.
+
+======================================================================
+OpenCores I2C master core (http://www.opencores.org/projects/i2c/)
+
+Where: i2c_scl_padoen.btor in crates/mununu-core/tests/fixtures/wall_classes,
+a BTOR2 lift of the core's i2c_master_top, i2c_master_byte_ctrl and
+i2c_master_bit_ctrl modules. The notice of the core's source files:
+
+    Copyright (C) 2001 Richard Herveille
+                       richard@asics.ws
+
+    This source file may be used and distributed without
+    restriction provided that this copyright statement is not
+    removed from the file and that any derivative work contains
+    the original copyright notice and the associated disclaimer.
+
+        THIS SOFTWARE IS PROVIDED ``AS IS'' AND WITHOUT ANY
+    EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+    TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+    FOR A PARTICULAR PURPOSE. IN NO EVENT SHALL THE AUTHOR
+    OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+    INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+    (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+    GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR
+    BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+    LIABILITY, WHETHER IN  CONTRACT, STRICT LIABILITY, OR TORT
+    (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+    OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+    POSSIBILITY OF SUCH DAMAGE.
+
+======================================================================
+Linked into the released binaries, not held in this repository
+
+Z3 (https://github.com/Z3Prover/z3), MIT. Copyright (c) Microsoft
+Corporation. Text: LICENSES/Z3-MIT.txt.
+
+CaDiCaL (https://github.com/arminbiere/cadical), MIT. Text, with its
+copyright holders: LICENSES/CaDiCaL-MIT.txt.
+
+The Rust crates the binaries are built from are listed in Cargo.lock, each
+under the licence its own manifest names.

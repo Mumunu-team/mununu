@@ -28,9 +28,9 @@ context CoupledNrfTwimFirmware {
     automata {
         automaton Twim_init {
             controllable {
-                wr_frequency_frequency;
-                wr_enable_enable;
-                wr_intenset_stopped;
+                label wr_frequency_frequency;
+                label wr_enable_enable;
+                label wr_intenset_stopped;
             }
 
             states {
@@ -51,15 +51,15 @@ context CoupledNrfTwimFirmware {
     automata {
         automaton Twim_tx {
             controllable {
-                wr_address_address;
-                wr_txd_ptr_txd_ptr;
-                wr_txd_maxcnt_txd_maxcnt;
-                wr_shorts_lasttx_startrx;
-                wr_tasks_starttx_tasks_starttx;
-                wr_events_txstarted_events_txstarted;
-                wr_events_lasttx_events_lasttx;
-                wr_tasks_stop_tasks_stop;
-                wr_events_stopped_events_stopped;
+                label wr_address_address;
+                label wr_txd_ptr_txd_ptr;
+                label wr_txd_maxcnt_txd_maxcnt;
+                label wr_shorts_lasttx_startrx;
+                label wr_tasks_starttx_tasks_starttx;
+                label wr_events_txstarted_events_txstarted;
+                label wr_events_lasttx_events_lasttx;
+                label wr_tasks_stop_tasks_stop;
+                label wr_events_stopped_events_stopped;
             }
 
             states {
@@ -107,12 +107,12 @@ context CoupledNrfTwimFirmware {
     automata {
         automaton Twim_rx {
             controllable {
-                wr_address_address;
-                wr_rxd_ptr_rxd_ptr;
-                wr_rxd_maxcnt_rxd_maxcnt;
-                wr_shorts_lasttx_startrx;
-                wr_tasks_startrx_tasks_startrx;
-                wr_events_stopped_events_stopped;
+                label wr_address_address;
+                label wr_rxd_ptr_rxd_ptr;
+                label wr_rxd_maxcnt_rxd_maxcnt;
+                label wr_shorts_lasttx_startrx;
+                label wr_tasks_startrx_tasks_startrx;
+                label wr_events_stopped_events_stopped;
             }
 
             states {
@@ -144,13 +144,13 @@ context CoupledNrfTwimFirmware {
     automata {
         automaton Twim_txrx {
             controllable {
-                wr_address_address;
-                wr_tasks_resume_tasks_resume;
-                wr_txd_ptr_txd_ptr;
-                wr_txd_maxcnt_txd_maxcnt;
-                wr_rxd_ptr_rxd_ptr;
-                wr_rxd_maxcnt_rxd_maxcnt;
-                wr_shorts_lasttx_startrx;
+                label wr_address_address;
+                label wr_tasks_resume_tasks_resume;
+                label wr_txd_ptr_txd_ptr;
+                label wr_txd_maxcnt_txd_maxcnt;
+                label wr_rxd_ptr_rxd_ptr;
+                label wr_rxd_maxcnt_rxd_maxcnt;
+                label wr_shorts_lasttx_startrx;
             }
 
             states {
@@ -179,14 +179,14 @@ context CoupledNrfTwimFirmware {
     automata {
         automaton Driver {
             controllable {
-                call_twim_init;
-                return_twim_init;
-                call_twim_tx;
-                return_twim_tx;
-                call_twim_rx;
-                return_twim_rx;
-                call_twim_txrx;
-                return_twim_txrx;
+                label call_twim_init;
+                label return_twim_init;
+                label call_twim_tx;
+                label return_twim_tx;
+                label call_twim_rx;
+                label return_twim_rx;
+                label call_twim_txrx;
+                label return_twim_txrx;
             }
 
             states {

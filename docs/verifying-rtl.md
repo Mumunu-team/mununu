@@ -119,33 +119,34 @@ planner-wiring step, measured separately.
 **Where the fallback adds reach** (mununu#1145). The wall-class matrix carries a response family,
 `response_fallback_marginal_reach` in `crates/mununu-core/tests/wall_class_matrix.rs`: a timed
 handshake (`AG(pending == 1 -> AF ack == 1)`, acknowledged `n` cycles after the request), alone or
-with a 32-bit register `acc` beside it, and three columns. Measured 2026-11-22 on `b821c044` plus
-the test, debug build in `mununu-sva`; `H` holds, `V` violated, `⊥` undecided:
+with a 32-bit register `acc` beside it, and three columns. Measured 2026-12-30 on `eb5d2ffb` plus
+the change of mununu#1210, debug build in `mununu-sva`; `H` holds, `V` violated, `⊥` undecided:
 
 | row | what it is | oracle | l2s alone | fallback alone | shipped |
 |---|---|---|---|---|---|
-| `hs_n10` | the handshake, `n = 10` | holds | H 1 s | H `k=15` 1 s | H 1 s |
-| `hs_add32_n10` | an adder over a free input beside it | holds | H 4 s | H `k=15` 1 s | H 5 s |
-| `hs_midsq32_n10` | a mid-square multiplier beside it | holds | ⊥ 61 s | H `k=15` 1 s | **H 62 s** |
-| `hs_gated_midsq32_n10` | the request is taken only while `acc[0]` is set | holds | ⊥ 61 s | H `k=15` 2 s | **H 63 s** |
-| `hs_midsq32_n200` | `n = 200` beside the multiplier | holds | ⊥ 61 s | ⊥ 61 s | ⊥ 121 s |
-| `hs_stall_n10` | the counter advances only on a free `go` | violated | V 0 s | ⊥ 64 s | V 0 s |
-| `hs_stall_midsq32_n10` | the same beside the multiplier | violated | ⊥ 60 s | ⊥ 61 s | ⊥ 124 s |
+| `hs_n10` | the handshake, `n = 10` | holds | H 2 s | H `k=15` 1 s | H 1 s |
+| `hs_add32_n10` | an adder over a free input beside it | holds | H 1 s | H `k=15` 1 s | H 1 s |
+| `hs_midsq32_n10` | a mid-square multiplier beside it | holds | H 1 s | H `k=15` 1 s | H 1 s |
+| `hs_gated_midsq32_n10` | the request is taken only while `acc[0]` is set | holds | ⊥ 61 s | H `k=15` 2 s | **H 61 s** |
+| `hs_midsq32_n200` | `n = 200` beside the multiplier | holds | ⊥ 60 s | ⊥ 61 s | ⊥ 121 s |
+| `hs_stall_n10` | the counter advances only on a free `go` | violated | V 0 s | ⊥ 57 s | V 0 s |
+| `hs_stall_midsq32_n10` | the same beside the multiplier | violated | V 0 s | ⊥ 64 s | V 0 s |
 | `hs_stall_fair_n10` | the same under `GF go == 1` | holds | H 1 s | H `k=15` 1 s | H 1 s |
-| `hs_stall_fair_midsq32_n10` | the same beside the multiplier | holds | ⊥ 61 s | H `k=15` 1 s | **H 61 s** |
+| `hs_stall_fair_midsq32_n10` | the same beside the multiplier | holds | H 1 s | H `k=15` 1 s | H 1 s |
 
 How to read it:
 
-- **The fallback proves three rows l2s leaves undecided** (bold). On two of them the multiplier is
-  outside the property's cone, and l2s is undecided only because its monitor shadows every
-  register; a cone slice before l2s would decide those (mununu#1210). On `hs_gated_midsq32_n10`
-  the multiplier is in the cone, so that row is the fallback's own reach.
+- **A register the property cannot observe costs nothing** (mununu#1210). The l2s monitor shadows
+  the registers in the cone of influence of the request, the grant and the fairness atoms, so the
+  rows with the multiplier beside the handshake read like the rows without it. Until that change
+  it shadowed every register: those three rows were undecided by l2s after a minute, and the
+  violated one was `unknown` on the verb, because the loop it accepted also had to repeat `acc`.
+- **The fallback proves one row l2s leaves undecided** (bold): on `hs_gated_midsq32_n10` the
+  multiplier is in the cone, so that row is the fallback's own reach.
 - **A proof by the fallback costs l2s's budgets first**: about a minute before a proof that takes
   one or two seconds (mununu#1211).
-- **Two rows stay undecided.** With `n = 200` the ladder shows `k=15` reachable and no member
-  decides `k=255`. The violated row beside the multiplier has a two-state lasso that l2s does not
-  find, because the loop it accepts must also repeat `acc` (mununu#1210); the fallback cannot
-  report a violation.
+- **One row stays undecided.** With `n = 200` the ladder shows `k=15` reachable and no member
+  decides `k=255`, and l2s does not close its proof in its budgets.
 - **On a violated row the fallback only spends time**: it climbs every width. The shipped order
   never runs it there when l2s finds the lasso.
 
@@ -749,26 +750,61 @@ of that second search that PROVES `bad` unreachable is a contradiction, not a no
 `unknown` with `contradiction: true`, that member joins `unreachable_by` beside `reachable_by`, no trace ships, and
 `trace_unavailable_reason` says so; a `sv verify-auto` row goes to `unknown` with `bottom_reason: engine-contradiction`. That alarm is the row's verdict for the run: no later portfolio member and no rescue runs the row, and a verdict another member returned for it is named in the reason, not adopted (mununu#1368).
 
+### A long counterexample is written as runs (mununu#1258)
+
+> Source of truth: [`Trace::wire`](../crates/mununu-core/src/trace.rs#L933) — surface: (CLI+API) — every `--json` report and API response that carries a `trace`
+
+Every `trace` has **`length`**, the number of steps of the path. A path of at most 1,000 steps is
+written as before, one object per step in `steps`. A longer one is written whole in another form,
+and says so with **`encoding: "runs"`**:
+
+- `steps` is empty, and **`runs`** has one entry per cell — `register`, `role` (`"state"`,
+  `"inputs"` or `"monitor"`: where a step would list it), `bits`, and its `runs` over the path.
+- A run is `{from, through, value, hex}`: the cell holds that value from step `from` to step
+  `through`, inclusive. With **`stride`**, the cell counts: its value at step `from + k` is
+  `value + k × stride` modulo 2^`bits` (a down-counter's stride is 2^`bits` − 1). A cell wider than
+  64 bits has `value: null`, its value in `hex`, and never a stride. A step no run of a cell covers
+  does not show that cell.
+- A **`slice`** entry covers the cycles from `cycle` to **`through`** when the same lines decided
+  each of them.
+
+Nothing is left out: the steps can be rebuilt from the runs. `loop_start` and the cycles of
+`repair_candidates` index the path as before. A long path whose steps carry something that is not
+a cell — an injected fault, a CTXDSL label or state name — is written as steps whatever its length.
+The 419,201-step counterexample of `examples/verify/v13_video_timing_raster_twin` was an 806 MB
+report in the step form (2026-11-24, debug build). The text report is not changed: it prints every
+step.
+
 ### Replaying a counterexample under Verilator: `--emit-testbench` (2026-10-24)
 
-> Source of truth: [`counterexample_testbench`](../crates/mununu-core/src/adapter/verilator/replay.rs#L213) — surface: (CLI+API)
+> Source of truth: [`counterexample_testbench`](../crates/mununu-core/src/adapter/verilator/replay.rs#L253) — surface: (CLI+API)
 
 `--emit-testbench DIR` writes, for every property that carries a counterexample, a Verilator
 testbench under `DIR/<property>/` (`tb.cpp` and a `Makefile`). The testbench is built from the RTL
 sources, not from the lifted netlist, so it is an independent cross-check of the engine's trace in
-the sense of the [claims policy](policies/claims-integrity.md). It holds the reset active for one
-cycle (the reset and its polarity come from `diagnostics.gated_resets`), drives the inputs of every
+the sense of the [claims policy](policies/claims-integrity.md). It holds every reset the run held
+active for one cycle and then releases them all (the resets and their polarities come from
+`diagnostics.gated_resets`; with none declared there is no reset cycle). A register the model
+starts at any value (the `free-start-values` note: the design does not initialise it and no held
+reset gives it a value) has the trace's start value written into it before the first comparison,
+because the simulator would power it up at a value of its own; the bench prints how many it wrote,
+and one it cannot write (wider than 64 bits, a name it cannot spell) is listed as skipped with that
+reason. It then drives the inputs of every
 cycle from the trace, compares every design register the trace names against its value and prints
 `MATCH` or the first `MISMATCH`, then clocks one more cycle so that the bound SVA, compiled with
-`--assert`, fires on the violating state. Internal registers are read through `--public-flat-rw`;
+`--assert`, fires on the violating state. Internal registers are read through `--public-flat-rw`,
+a register under a generate loop or an instance of an instance array (`g$0.r`, `u$1.cnt` in the
+trace) through Verilator's name for that scope;
 synthetic cells (`__past` shadows, inputs-in-the-state cells, monitor latches) have no RTL
 counterpart and are listed as skipped. The clock is the first port named `clk`, `clk_i`, `clock`,
 `i_clk`, `aclk` or `clk_sys`; `--tb-clock PORT` names another. The testbench writes names as they
 are, so each is held to what it can write: a clock (or pinned reset) that is not a port name — a
 letter or `_`, then letters, digits and `_` — means no testbench, and the row says why
 (`replay testbench: not written — …`, `trace.replay.not_generated`); an input port outside that, or
-a register whose flat name is not such names joined by `.` with element indices at the end
-(`u_sub.cnt`, `mem[3]`), is left out of the replay and listed as skipped.
+a register whose flat name is not such names joined by `.`, each scope with its constant indices
+(`g$0`), with element indices at the end (`u_sub.cnt`, `mem[3]`, `g$0.h$1.r`), is left out of the
+replay and listed as skipped with the reason: a cell the verifier added is "not an RTL signal", any
+other is a register the testbench cannot read.
 
 ```bash
 mununu sv verify-auto rod.sv --source rod_sva.sv --top rod --emit-testbench tb
@@ -780,6 +816,14 @@ make -C tb/p_no_fault      # in mununu-sva
 Over HTTP, `emit_testbench: true` (and optionally `tb_clock`) on `POST /api/v1/sv/verify-auto` puts
 the same files in each row's `trace.replay.testbench` (`tb_cpp`, `makefile`, `checks`, `skipped`); the
 Makefile's `SOURCES` names `<top>.sv` and the additional sources as the request named them.
+
+**What the Makefile compiles (mununu#1323).** Verilator reads all the files it is given as one
+compilation unit and does not look for an `` `include `` beside the including file, so the Makefile
+is not the source list as given: `SOURCES` leaves out a listed file that another listed file
+includes (it is read where it is included), and puts the files that declare a package first; the
+rest keep your order. `INCDIRS` has the directory of every listed source, then any `--include-dir`.
+When the build still gives no verdict the row is `replay: unavailable` and its reason starts with
+Verilator's first error.
 
 **`make trace` — the same replay as a VCD for GTKWave (2026-10-27).** The generated Makefile has a
 second target that builds the testbench with Verilator's `--trace` and `-DMUNUNU_TRACE` in its own
@@ -806,10 +850,31 @@ row, so the transcript carries the replay instead of leaving it to the reader:
 
 A `mismatch` names the first disagreeing comparison (`first at cycle 3: state_q = 0x2, trace says
 0x1`); an assertion that fires on the final state is a `replay assertion:` line; everything `make`
-printed is in `DIR/<property>/replay.log`. When the replay cannot run — Verilator or `make`
-missing, a compile error — the row says `replay: unavailable — <reason>`, never nothing. `--json`
+printed is in `DIR/<property>/replay.log`.
+
+**What a replay confirmed.** `match` says one thing: the bench made at least one comparison and no
+register disagreed with the trace. Two more things are said beside it, never left to the absence of
+a line:
+
+- A bench that compared nothing (every cell the trace names was left out) reports
+  `replay: nothing compared — 0 checks`, `outcome: "nothing-compared"`, not `match`.
+- On a row that is a violated `assert` written in the RTL, with a finite path, Verilator is expected
+  to report that assertion failing. `result.assertion` says what it did: `"fired"`; `"not-fired"`
+  (`replay assertion: did not fire`); or `"another-fired"` (assertions failed, none at the row's
+  source line). When it did not fire, `result.note` (`replay note:`) says what that leaves open:
+  either the design does not violate the property on this run, so the trace is a run of the model
+  the design does not have (a mununu defect: please report it with the testbench), or Verilator
+  does not check this assertion as written; the replay cannot tell which. The field is absent on a
+  row with no assertion to expect: a `@mununu_guarantee` annotation, a template row, a `cover`, a
+  lasso.
+
+A counterexample is confirmed on the RTL when the outcome is `match` and the assertion `fired`. When the replay cannot run — Verilator or `make`
+missing, a compile error — the row says `replay: unavailable — <reason>`, never nothing. A build or
+a run that does not finish within the tool time limit (`MUNUNU_TOOL_TIMEOUT_MS`, 15 minutes) is
+stopped and the row says `replay: timed out — <reason>` (`outcome: "timed-out"`): nothing is known
+about the trace, and the reason names the variable that waits longer. `--json`
 carries the same object under `trace.replay.result` (`outcome`, `reason`, `checks`, `mismatches`,
-`first_mismatch`, `assertions`, `vcd_bytes`, `verilator`, `log`), beside `trace.replay.testbench`,
+`first_mismatch`, `assertions`, `assertion`, `note`, `vcd_bytes`, `verilator`, `log`), beside `trace.replay.testbench`,
 `trace.replay.dir` and `trace.replay.gtkw`; over HTTP, `replay: true` with `emit_testbench: true`
 runs the bench in a scratch directory on the server and returns the same `result` (no `dir`).
 

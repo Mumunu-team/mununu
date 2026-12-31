@@ -337,8 +337,13 @@ fn check_commit_match(spec: &super::ast::ExtractionSpec, source_path: &Path) -> 
 
     let mut git = std::process::Command::new("git");
     git.args(["rev-parse", "HEAD"]).current_dir(dir);
-    // mununu#1196 — through the adapter's one waiting helper, so a cancelled run ends it.
-    let (_status, stdout, _stderr) = crate::adapter::run_to_end(&mut git).ok()?;
+    // mununu#1196, mununu#1223 — through the adapter's one waiting helper, under the tool wall.
+    // A git that is missing, fails or is stopped at the wall leaves the commit unchecked
+    // (`commit_match` is null, and the text report has no commit line); the stop is logged, since
+    // `None` alone does not say why.
+    let (_status, stdout, _stderr) = crate::adapter::run_tool(&mut git, "git rev-parse HEAD")
+        .inspect_err(|e| tracing::warn!("extraction validate: commit not checked: {e}"))
+        .ok()?;
 
     let actual = stdout.trim().to_string();
     Some(actual.starts_with(expected) || expected.starts_with(&actual))

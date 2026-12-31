@@ -1060,8 +1060,10 @@ fn dispatch_adapter(
         }
         "c-codesign" => {
             warn_unused_additional_files(adapter, source_id, additional_files);
+            // mununu#1405 — what the extraction dropped travels with the source, as every
+            // other adapter's warnings do (mununu#1106 item 3).
             dispatch_c_codesign(source_id, file_path, options, base_dir)
-                .map(|ctxdsl| (ctxdsl, None, Vec::new()))
+                .map(|(ctxdsl, warnings)| (ctxdsl, None, warnings))
         }
         other => Err(VerifyError::UnknownAdapter {
             source_id: source_id.to_string(),
@@ -1471,7 +1473,7 @@ fn dispatch_c_codesign(
     file_path: &Path,
     options: &std::collections::BTreeMap<String, toml::Value>,
     base_dir: &Path,
-) -> Result<String, VerifyError> {
+) -> Result<(String, Vec<String>), VerifyError> {
     use crate::codesign::c_extract_llvm::{LlvmExtractOptions, extract_c_via_llvm};
     use crate::codesign::register_map::RegisterMap;
 
@@ -1515,6 +1517,7 @@ fn dispatch_c_codesign(
             .insert(0, locate_bundled_cmsis_stubs());
     }
 
+    let mut register_map_unread: Option<String> = None;
     // Register map: load the JSON sidecar referenced by the source's
     // `register_map` option (set by the codesign-shorthand translator)
     // so accesses get matched and labelled.
@@ -1523,9 +1526,10 @@ fn dispatch_c_codesign(
             let p = PathBuf::from(rm_str);
             if p.is_absolute() { p } else { base_dir.join(p) }
         };
-        // Skip non-JSON files (SVD path; the translator records it
-        // verbatim, but the c-codesign adapter only consumes JSON
-        // register-map sidecars today).
+        // A non-JSON file (the SVD path; the translator records it
+        // verbatim) is not read: the c-codesign adapter consumes JSON
+        // register-map sidecars only. mununu#1405 — and says so, in
+        // `register_map_unread`, instead of extracting with no map.
         let is_json = rm_path
             .extension()
             .and_then(|e| e.to_str())
@@ -1552,23 +1556,99 @@ fn dispatch_c_codesign(
                 }
             })?;
             extract_opts.register_map = Some(rm);
+        } else {
+            register_map_unread = Some(format!(
+                "`register_map = \"{rm_str}\"` is not a `.json` register map, and this adapter reads no other kind"
+            ));
         }
+    } else {
+        register_map_unread = Some("no `register_map` is set in the source's options".to_string());
     }
 
     let extraction = extract_c_via_llvm(file_path, &extract_opts).map_err(|err| {
+        // mununu#1405 — the setting named is this surface's own (mununu#1106).
+        let remedy = if err.wants_another_clang() {
+            " Put a clang 15 or newer first on PATH, or give its path as `clang = \"<path>\"` in the source's `[sources.options]`."
+        } else {
+            ""
+        };
         VerifyError::AdapterTranslationFailed {
             source_id: source_id.to_string(),
             adapter: "c-codesign".to_string(),
-            message: err.to_string(),
+            message: format!("{err}{remedy}"),
         }
     })?;
+    let why_no_automaton = if !extract_opts.synthesize_automaton {
+        Some("`synthesize_automaton = false` is set in the source's options".to_string())
+    } else {
+        register_map_unread
+    };
+    c_codesign_context(source_id, &extraction, why_no_automaton)
+}
 
-    // Build the per-source CTXDSL: collect every label every function
-    // touches, declare them in the alphabet, then concatenate all
-    // `automaton_ctxdsl` fragments. Functions without a synthesised
-    // automaton are skipped (they had no register accesses).
+/// The CTXDSL of a `c-codesign` source, from its extraction: the labels every function touches,
+/// declared in the alphabet, then every function's automaton. With it, what the extraction
+/// dropped (its warnings), for the source's `warnings` in the report.
+///
+/// mununu#1405 — an extraction with no automaton is refused here, saying what was extracted
+/// and why nothing came of it (`setting` is the option that explains it, when one does). It
+/// used to give a context with no automaton, and the assembler's "has no `automaton <name>`
+/// declaration" said nothing of the firmware.
+fn c_codesign_context(
+    source_id: &str,
+    extraction: &crate::codesign::c_extract_llvm::LlvmExtraction,
+    setting: Option<String>,
+) -> Result<(String, Vec<String>), VerifyError> {
     use crate::codesign::coupling::rendezvous_label_name;
     use std::collections::BTreeSet;
+
+    // The refusal below says "no automaton" in this surface's words; the extraction's own
+    // warning of it is not repeated among what was dropped.
+    let warnings: Vec<String> = extraction
+        .warnings
+        .iter()
+        .filter(|w| {
+            !matches!(
+                w,
+                crate::codesign::c_extract_llvm::LlvmExtractWarning::NoAutomaton { .. }
+            )
+        })
+        .map(|w| w.to_string())
+        .collect();
+    if extraction
+        .functions
+        .iter()
+        .all(|f| f.automaton_ctxdsl.is_none())
+    {
+        let names: Vec<String> = extraction
+            .functions
+            .iter()
+            .map(|f| format!("`{}`", f.name))
+            .collect();
+        let why = if names.is_empty() {
+            "the file defines no function".to_string()
+        } else if let Some(setting) = setting {
+            format!(
+                "{setting}, and an automaton is built from a function's accesses to the registers of the map"
+            )
+        } else {
+            format!(
+                "none of its {} function(s) ({}) reads or writes a register of the register map",
+                names.len(),
+                names.join(", ")
+            )
+        };
+        let dropped = if warnings.is_empty() {
+            String::new()
+        } else {
+            format!(". The extraction dropped: {}", warnings.join("; "))
+        };
+        return Err(VerifyError::AdapterTranslationFailed {
+            source_id: source_id.to_string(),
+            adapter: "c-codesign".to_string(),
+            message: format!("the firmware gives no automaton to compose: {why}{dropped}"),
+        });
+    }
 
     let mut labels: BTreeSet<String> = BTreeSet::new();
     for f in &extraction.functions {
@@ -1604,7 +1684,7 @@ fn dispatch_c_codesign(
         }
     }
     out.push_str("}\n");
-    Ok(out)
+    Ok((out, warnings))
 }
 
 // ---------------------------------------------------------------------------
@@ -4059,5 +4139,87 @@ over = "System"
             "{}",
             json["sources"][0]
         );
+    }
+
+    /// The register map of the shipped UART codesign example.
+    fn the_uart_register_map() -> crate::codesign::register_map::RegisterMap {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/industrial/codesign_uart/register_map.json");
+        serde_json::from_slice(&std::fs::read(path).expect("the register map reads"))
+            .expect("the register map parses")
+    }
+
+    /// A firmware of one function that makes one volatile access, written as `access`.
+    fn firmware_ir(access: &str) -> String {
+        format!("define void @poke(i32 %0) {{\n  {access}\n  ret void\n}}\n")
+    }
+
+    /// mununu#1405 at the seam between the C extraction and the assembler: an extraction with
+    /// no automaton is refused saying what was extracted and why nothing came of it, and what
+    /// an extraction dropped travels with the source. Fails on the parent, where the first
+    /// three rows gave a context with no automaton (the assembler then said the source "has no
+    /// `automaton <name> { ... }` declaration") and the warnings of the last were discarded.
+    ///
+    /// | the extraction | what the source gets |
+    /// |---|---|
+    /// | a function with no access to a register of the map | refused: the function named, the dropped access quoted |
+    /// | no register map read | refused: the setting named |
+    /// | no function | refused |
+    /// | an automaton, and an access dropped | the context, and the warning |
+    #[test]
+    fn x1405_a_firmware_with_no_automaton_is_refused_saying_what_was_extracted() {
+        use crate::codesign::c_extract_llvm::{
+            LlvmExtractOptions, extract_from_ir_text_with_options,
+        };
+        let with_map = LlvmExtractOptions {
+            register_map: Some(the_uart_register_map()),
+            synthesize_automaton: true,
+            ..Default::default()
+        };
+        let refusal = |ir: &str, opts: &LlvmExtractOptions, setting: Option<String>| -> String {
+            let extraction = extract_from_ir_text_with_options(ir, opts).expect("the IR reads");
+            match c_codesign_context("firmware", &extraction, setting) {
+                Err(err) => err.to_string(),
+                Ok((ctxdsl, _)) => panic!("a context where a refusal was due:\n{ctxdsl}"),
+            }
+        };
+        const CTRL: &str = "store volatile i32 1, ptr inttoptr (i64 1073807360 to ptr), align 4";
+        const ELSEWHERE: &str = "store volatile i32 1, ptr inttoptr (i64 4096 to ptr), align 4";
+
+        let outside_the_map = refusal(&firmware_ir(ELSEWHERE), &with_map, None);
+        assert!(
+            outside_the_map.contains("gives no automaton to compose")
+                && outside_the_map.contains("none of its 1 function(s) (`poke`)")
+                && outside_the_map.contains("The extraction dropped: poke:")
+                && outside_the_map.contains("does not match any register-map entry"),
+            "{outside_the_map}"
+        );
+
+        let no_map = refusal(
+            &firmware_ir(CTRL),
+            &LlvmExtractOptions::default(),
+            Some("no `register_map` is set in the source's options".to_string()),
+        );
+        assert!(
+            no_map.contains(
+                "no `register_map` is set in the source's options, and an automaton is built from"
+            ),
+            "{no_map}"
+        );
+
+        let no_function = refusal("target triple = \"x\"\n", &with_map, None);
+        assert!(
+            no_function.contains("the file defines no function"),
+            "{no_function}"
+        );
+
+        let two =
+            format!("define void @poke(i32 %0) {{\n  {CTRL}\n  {ELSEWHERE}\n  ret void\n}}\n");
+        let extraction = extract_from_ir_text_with_options(&two, &with_map).expect("reads");
+        let (ctxdsl, warnings) =
+            c_codesign_context("firmware", &extraction, None).expect("an automaton");
+        assert!(ctxdsl.contains("automaton Poke"), "{ctxdsl}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("access dropped"), "{warnings:?}");
     }
 }

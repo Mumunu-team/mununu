@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/Mumunu-team/mununu/actions/workflows/ci.yml/badge.svg)](https://github.com/Mumunu-team/mununu/actions/workflows/ci.yml)
 [![Rust 1.91+](https://img.shields.io/badge/rust-1.91%2B-orange.svg)](https://www.rust-lang.org/)
-[![License: Non-Commercial](https://img.shields.io/badge/license-Non--Commercial-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 **[Video Tutorials](https://www.youtube.com/watch?v=PovNx1rWOy8&list=PL8lIyan4cdjWOUZy32IKu4Yc3Ivi1_YLZ)** &mdash; Watch the Mununu tutorial series on YouTube
 
@@ -403,11 +403,15 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for setup instructions and guidelines.
 
 ## License
 
-[Mununu Non-Commercial License](LICENSE) for the first-party work. The repository also
-carries third-party files under their own licences (OpenTitan and Ibex RTL under Apache-2.0,
-nrfx under BSD-3-Clause, btor2tools benchmarks under MIT): [`THIRD_PARTY.md`](THIRD_PARTY.md)
-lists every directory, its upstream and its pinned commit, and [`LICENSES/`](LICENSES/) holds
-the licence texts.
+[Apache License 2.0](LICENSE) for the first-party work, from the release after 0.5.12
+([`NOTICE`](NOTICE) carries the copyright line). Releases 0.5.12 and earlier stay under the
+licence they shipped with. The repository also carries third-party files under their own
+licences (OpenTitan, Ibex and Caliptra RTL under Apache-2.0, nrfx under BSD-3-Clause,
+btor2tools benchmarks under MIT, one lift of an OpenCores core under that core's notice):
+[`THIRD_PARTY.md`](THIRD_PARTY.md) lists every directory, its upstream and its pinned commit,
+and [`LICENSES/`](LICENSES/) holds the licence texts. The name and the logo are not licensed
+with the code: [`TRADEMARKS.md`](TRADEMARKS.md). To report a vulnerability:
+[`SECURITY.md`](SECURITY.md).
 
 ## References
 

@@ -26,6 +26,18 @@ const HELPER_WAITS: &[&str] = &[
     "run_with_timeout(",
     "run_with_timeout_cancellable(",
     "run_to_end(",
+    "run_tool(",
+    "run_tool_within(",
+];
+
+/// The five tools around the engines that wait under the tool wall (mununu#1223,
+/// `MUNUNU_TOOL_TIMEOUT_MS`): every row of [`SPAWNERS`] that waits with `run_tool(` or
+/// `run_tool_within(`, and nothing else, is one of them.
+const UNDER_THE_TOOL_WALL: &[&str] = &[
+    "mununu-core/src/adapter/extraction/validate.rs",
+    "mununu-core/src/adapter/verilator/mod.rs",
+    "mununu-core/src/adapter/verilator/replay.rs",
+    "mununu-core/src/codesign/c_extract_llvm.rs",
 ];
 
 /// The standard library's ways to wait on a child, and the helper's own spawn (its trait is
@@ -68,8 +80,8 @@ const SPAWNERS: &[(&str, usize, &[&str], &str)] = &[
     (
         "mununu-core/src/adapter/extraction/validate.rs",
         1,
-        &["run_to_end("],
-        "git rev-parse: no wall (mununu#1223)",
+        &["run_tool("],
+        "git rev-parse: the tool wall; a stop leaves the commit unchecked and is logged",
     ),
     (
         "mununu-core/src/adapter/pono/mod.rs",
@@ -92,14 +104,16 @@ const SPAWNERS: &[(&str, usize, &[&str], &str)] = &[
     (
         "mununu-core/src/adapter/verilator/mod.rs",
         3,
-        &["run_to_end("],
-        "the Verilator build and the reset-simulation binary: no wall (mununu#1223)",
+        &["run_tool("],
+        "the Verilator build (verilator, then make) and the reset-simulation binary: the tool \
+         wall; a stop is a budget error in the wall's words",
     ),
     (
         "mununu-core/src/adapter/verilator/replay.rs",
         1,
-        &["run_to_end("],
-        "make for the replay testbench: no wall (mununu#1223)",
+        &["run_tool_within("],
+        "make for the replay testbench, the build and the run: the tool wall; a stop is the \
+         replay outcome `timed-out`",
     ),
     (
         "mununu-core/src/adapter/yosys/mod.rs",
@@ -111,8 +125,8 @@ const SPAWNERS: &[(&str, usize, &[&str], &str)] = &[
     (
         "mununu-core/src/codesign/c_extract_llvm.rs",
         1,
-        &["run_to_end("],
-        "clang: no wall (mununu#1223)",
+        &["run_tool("],
+        "clang: the tool wall; a stop is its own extraction error",
     ),
 ];
 
@@ -216,6 +230,32 @@ fn every_child_a_run_starts_is_listed_with_the_helper_that_waits_on_it() {
             &used, waits,
             "{file} is listed as waiting with {waits:?} ({stops}) and its code calls {used:?}"
         );
+    }
+}
+
+/// mununu#1223 — the tools with no member budget and no lift timeout wait under the tool wall,
+/// and no wait is left with no wall by construction: `run_to_end` remains only where the user
+/// turned a wall off or the run has no budget (the rows that pair it with `run_with_timeout`).
+#[test]
+fn x1223_every_tool_around_the_engines_waits_under_the_tool_wall() {
+    let mut under: Vec<&str> = SPAWNERS
+        .iter()
+        .filter(|(_, _, waits, _)| {
+            waits
+                .iter()
+                .any(|w| *w == "run_tool(" || *w == "run_tool_within(")
+        })
+        .map(|(file, ..)| *file)
+        .collect();
+    under.sort();
+    assert_eq!(under, UNDER_THE_TOOL_WALL);
+    for (file, _, waits, stops) in SPAWNERS {
+        if waits == &["run_to_end("] {
+            panic!("{file} waits with no wall at all ({stops}): use `crate::adapter::run_tool`");
+        }
+        if under.contains(file) {
+            assert_eq!(waits.len(), 1, "{file}: the tool wall is its only wait");
+        }
     }
 }
 

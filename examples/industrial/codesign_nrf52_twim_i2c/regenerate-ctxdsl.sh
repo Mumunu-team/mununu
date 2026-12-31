@@ -11,6 +11,10 @@
 # `firmware.hand_authored.ctxdsl` and
 # `firmware_buggy.hand_authored.ctxdsl` for reference.
 #
+# Needs clang 15 or newer on PATH: the extraction reads the LLVM IR
+# clang writes, and refuses the typed-pointer IR of an older clang by
+# name (mununu#1405). The committed files are clang 17.0.6's.
+#
 # Usage (from repo root):
 #   ./examples/industrial/codesign_nrf52_twim_i2c/regenerate-ctxdsl.sh
 
@@ -35,11 +39,12 @@ emit_ctxdsl() {
     source_basename="$(basename "$source")"
     local json_tmp
     json_tmp="$(mktemp)"
-    "$MUNUNU" codesign extract-c "$source" \
+    # The extraction's warnings go to the terminal: an access it dropped, or
+    # a source that gave no automaton, is not hidden (mununu#1361).
+    "$MUNUNU" codesign extract-c --quiet "$source" \
         --register-map "$REG" \
         --synthesize-automaton \
-        --driver-mode 2>/dev/null \
-        | grep -v "Logging initialized" \
+        --driver-mode \
         > "$json_tmp"
     SOURCE_BASENAME="$source_basename" LABEL="$label" JSON_TMP="$json_tmp" python3 <<'PY'
 import json, os, sys

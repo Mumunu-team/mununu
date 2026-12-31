@@ -3,12 +3,13 @@ name = "mununu-extract"
 version = "0.5.12"
 edition = "2024"
 rust-version = "1.91"
-authors = ["Mariano Cerrutti <vscorza@gmail.com>"]
-description = "Mununu extraction frontend — AST-based model extraction from source code"
+authors = ["Mariano Cerrutti <mariano@mununu.dev>"]
+description = "Extraction front end of mununu: builds verification models from source code through tree-sitter"
 repository = "https://github.com/Mumunu-team/mununu"
-license-file = "../../LICENSE"
-# Mununu Non-Commercial License → not for crates.io; marks this a private/own
-# crate so the cargo-deny license gate skips it (deny.toml).
+license = "Apache-2.0"
+keywords = ["formal-verification", "model-checking", "extraction", "tree-sitter", "static-analysis"]
+categories = ["command-line-utilities", "science", "development-tools"]
+# Not published to crates.io: the crates are released as the `mununu` binaries.
 publish = false
 
 [[bin]]

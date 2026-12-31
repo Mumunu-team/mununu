@@ -43,8 +43,6 @@ pub mod planner;
 pub mod routing;
 /// The run-level `verdict` object every verdict verb's report carries (mununu#1410, #1415, #1416).
 pub mod run_verdict;
-/// Track H3 — the opt-in local usage ledger: one record per run, no design content.
-pub mod usage_ledger;
 pub mod verdict;
 pub mod verify;
 

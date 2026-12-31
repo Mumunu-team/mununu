@@ -152,4 +152,6 @@ The controller chooses **which label** to trigger, but cannot choose **which out
 
 Controllability only determines **who triggers** the label (controller vs environment), **not** the outcome.
 
+This reading belongs to the **controllability-scoped** modalities, `<(ctrl = controllable)> φ` / `[(ctrl = controllable)] φ` and their `environment` forms. A **bare diamond `<> φ`** is the standard existential one (mununu#125): some successor satisfies `φ`, whoever would choose it. `mu X. (Goal || <> X)` therefore asks whether a path to `Goal` exists; `mu X. (Goal || <(ctrl = controllable)> X)` asks whether the controller can force one. On a state with two `risky` transitions, one to `Good` and one to `Bad`, the first holds and the second does not ([`wiki/Mu-Calculus-Reference.md`](../wiki/Mu-Calculus-Reference.md) has the example).
+
 This is the Skolem-paradigm rule and is the reason TLSF / AIGER use a turn-based encoding (see [`adapters/tlsf-aiger.md`](adapters/tlsf-aiger.md)).

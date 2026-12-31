@@ -47,10 +47,26 @@ pub struct ReplayBench {
 pub struct ReplayDesign<'a> {
     pub top: &'a str,
     pub clock: &'a str,
-    /// The reset input and its ACTIVE value (`rst_n` active 0).
-    pub reset: Option<(&'a str, u64)>,
+    /// Every reset input the run held inactive, with its ACTIVE value (`rst_n` active 0), from
+    /// [`held_resets`]. The bench asserts all of them for the reset cycle and releases all of
+    /// them after it (mununu#1341: it drove the first and left the others undriven).
+    pub resets: &'a [(String, u64)],
+    /// The entries of the report's held resets that are not `name=value` (the second list of
+    /// [`held_resets`]): not driven, and listed in the bench's `skipped`.
+    pub unread_resets: &'a [String],
+    /// mununu#1347 — the registers the model starts at any value (the report's
+    /// `free-start-values`: the design does not initialise them and no held reset gives them a
+    /// value). The simulator powers them up at a value of its own, so the bench WRITES the
+    /// trace's start value into each before the first comparison; every other register's start
+    /// value is still compared.
+    pub free_start: &'a [String],
     /// The RTL sources, as the Makefile passes them to Verilator (bound SVA files included).
     pub sources: &'a [String],
+    /// mununu#1323 — the directories Verilator searches for an `` `include `` ([`include_dirs`]:
+    /// each source's own directory, then the ones the caller gave the lift). Without them a
+    /// macro a design's assertion takes from a header in another directory is undefined, and
+    /// the bench does not compile.
+    pub include_dirs: &'a [String],
     /// mununu#1256 — the design has storage cells on both edges of the clock and the trace has
     /// one step per clock period ([`crate::adapter::btor2::both_edges`]): a state is the
     /// design at the instant before a rising edge, and an input named `name$fall` is the
@@ -59,17 +75,41 @@ pub struct ReplayDesign<'a> {
     pub both_edges: bool,
 }
 
-/// A cell the testbench cannot compare: one the verifier added ([`crate::trace::is_monitor_cell`]),
-/// or a yosys-internal name Verilator does not expose.
-fn synthetic(name: &str) -> bool {
-    crate::trace::is_monitor_cell(name) || name.contains('$')
+/// A cell the verifier added to the model ([`crate::trace::is_monitor_cell`]): a `$past`
+/// shadow, an input sampled into the state, a monitor latch. The design has no such signal, so
+/// the bench neither compares nor lists it as an input port.
+fn added_cell(name: &str) -> bool {
+    crate::trace::is_monitor_cell(name)
 }
 
+/// A name the bench leaves alone without calling it unreadable: a cell the verifier added, or
+/// a name with a `$` that is not a scope index ([`member_path`]) — what the synthesis names its
+/// own cells (`$auto$…`, `u.sv2v_cast_2$result`).
+fn synthetic(name: &str) -> bool {
+    added_cell(name) || (name.contains('$') && member_path(name).is_none())
+}
+
+/// Why a cell [`synthetic`] names is not compared (the `skipped` entry after the name). A cell
+/// the verifier added is not a signal of the design; any other name with a `$` may be one
+/// (mununu#1207 said "not an RTL signal" of both, which was false for a register).
+fn synthetic_reason(name: &str) -> &'static str {
+    if added_cell(name) {
+        "not an RTL signal"
+    } else {
+        UNREADABLE_REGISTER
+    }
+}
+
+/// How the bench reads a design signal that is not a port: Verilator's member for it under
+/// `--public-flat-rw`.
 fn accessor(top: &str, name: &str, ports: &std::collections::BTreeSet<String>) -> String {
     if ports.contains(name) {
         format!("dut->{name}")
     } else {
-        format!("dut->rootp->{top}__DOT__{}", name.replace('.', "__DOT__"))
+        // `member_path` is `Some` for every name that reaches here (`readable_register`); the
+        // fallback keeps the function total.
+        let path = member_path(name).unwrap_or_else(|| name.replace('.', "__DOT__"));
+        format!("dut->rootp->{top}__DOT__{path}")
     }
 }
 
@@ -84,19 +124,109 @@ fn plain_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// A register's flat name the bench can read back and print: [`plain_name`]s joined by `.`
-/// (`u_sub.cnt`), with element indices at the end (`mem[3]`, as Verilator indexes an unpacked
-/// array). It is written twice — inside a C string literal and as an expression — so nothing
-/// outside this grammar reaches either.
-fn readable_register(name: &str) -> bool {
-    let mut path = name;
-    while let Some((head, index)) = path.strip_suffix(']').and_then(|s| s.rsplit_once('[')) {
-        if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        path = head;
+/// One scope of a hierarchical name: a [`plain_name`] and the constant indices after it, each
+/// written `$N` (the lift's spelling, [`crate::adapter::btor2::parser::flat_name`]) or `[N]`.
+fn indexed_segment(segment: &str) -> Option<(&str, Vec<&str>)> {
+    let at = segment.find(['$', '[']).unwrap_or(segment.len());
+    let (name, mut rest) = segment.split_at(at);
+    if !plain_name(name) {
+        return None;
     }
-    path.split('.').all(plain_name)
+    let mut indices = Vec::new();
+    while !rest.is_empty() {
+        let (digits, after) = if let Some(r) = rest.strip_prefix('$') {
+            let n = r.bytes().take_while(u8::is_ascii_digit).count();
+            (&r[..n], &r[n..])
+        } else {
+            let r = rest.strip_prefix('[')?;
+            let n = r.bytes().take_while(u8::is_ascii_digit).count();
+            (&r[..n], r[n..].strip_prefix(']')?)
+        };
+        if digits.is_empty() {
+            return None;
+        }
+        indices.push(digits);
+        rest = after;
+    }
+    Some((name, indices))
+}
+
+/// The member of the Verilated model a register's flat name reads, below `<top>__DOT__`, or
+/// `None` for a name the bench cannot read. The kinds of name a trace carries for a cell:
+///
+/// | name | member |
+/// |---|---|
+/// | `state_q` | `state_q` |
+/// | `u_sub.cnt` (under an instance, or a named generate block) | `u_sub__DOT__cnt` |
+/// | `mem[3]`, `u.mem[3][10]` (an element of an unpacked array) | `mem[3]`, C++ indexing |
+/// | `g$0.r`, `g[0].r`, `g$0.h$1.r` (under a generate loop, mununu#1207) | `g__BRA__0__KET____DOT__r` |
+/// | `u$1.cnt` (under an instance of an instance array) | `u__BRA__1__KET____DOT__cnt` |
+/// | `arr$0` (a `$N` on the signal itself) | none: which array it indexes is not known here |
+/// | anything else (an escaped identifier, a range, a `$` elsewhere) | none |
+///
+/// The name is written twice — inside a C string literal and as an expression — so nothing
+/// outside this grammar reaches either. Verilator's spelling of a scope index was measured on
+/// 5.055 (`gen__DOT__g__BRA__0__KET____DOT__r`); an identifier that itself contains `$digits`
+/// reads the same here and is not that member, and the bench then fails to compile, which the
+/// replay reports as unavailable with the compiler's line.
+fn member_path(name: &str) -> Option<String> {
+    let (scopes, leaf) = match name.rsplit_once('.') {
+        Some((scopes, leaf)) => (Some(scopes), leaf),
+        None => (None, name),
+    };
+    let mut out = String::new();
+    for scope in scopes.into_iter().flat_map(|s| s.split('.')) {
+        let (id, indices) = indexed_segment(scope)?;
+        out.push_str(id);
+        for k in indices {
+            out.push_str("__BRA__");
+            out.push_str(k);
+            out.push_str("__KET__");
+        }
+        out.push_str("__DOT__");
+    }
+    // The signal itself: element indices in brackets only.
+    if leaf.contains('$') {
+        return None;
+    }
+    let (id, indices) = indexed_segment(leaf)?;
+    out.push_str(id);
+    for k in indices {
+        out.push('[');
+        out.push_str(k);
+        out.push(']');
+    }
+    Some(out)
+}
+
+/// The same signal as `replay.vcd` names it below `TOP.<top>.`: scopes joined by `.`, a scope
+/// index in brackets (`g[0].r` for the trace's `g$0.r`). A name outside [`member_path`] is
+/// returned as it is; no caller passes one.
+fn vcd_name(name: &str) -> String {
+    let Some((scopes, leaf)) = name.rsplit_once('.') else {
+        return name.to_string();
+    };
+    let mut out = String::new();
+    for scope in scopes.split('.') {
+        match indexed_segment(scope) {
+            Some((id, indices)) => {
+                out.push_str(id);
+                for k in indices {
+                    out.push('[');
+                    out.push_str(k);
+                    out.push(']');
+                }
+            }
+            None => out.push_str(scope),
+        }
+        out.push('.');
+    }
+    out + leaf
+}
+
+/// A register's flat name the bench can read back and print ([`member_path`]).
+fn readable_register(name: &str) -> bool {
+    member_path(name).is_some()
 }
 
 /// Why no replay bench can be generated for a design, whatever the counterexample
@@ -113,6 +243,79 @@ pub enum BenchRefusal {
     /// The pinned reset's name is not a port name the bench can drive. It comes from the lift,
     /// so there is nothing to pass instead.
     Reset(String),
+}
+
+/// mununu#1323 — the directories a replay bench gives Verilator for `` `include ``, from the
+/// sources as the Makefile names them and the include directories the caller gave the lift:
+/// each source's own directory first (`.` for a bare file name), in source order, then the
+/// caller's, each once. The lift searches the same places, so a header the lift found the
+/// bench finds too. One function for both surfaces: the CLI's sources are paths, the API's
+/// are names staged beside the Makefile.
+pub fn include_dirs(sources: &[String], given: &[String]) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    let own = sources.iter().map(|s| match s.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(at) => s[..at].to_string(),
+        None => ".".to_string(),
+    });
+    for d in own.chain(given.iter().cloned()) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
+/// mununu#1323 — the files of a design that the bench compiles, as the Makefile names them,
+/// from the listed sources `(name, text)` in the caller's order. Verilator reads every file it
+/// is given as ONE compilation unit, top to bottom, where the lift reads each file as a unit of
+/// its own; two things follow, and both stopped the bench of a design that lifts:
+///
+/// - **A file another listed file `` `include``s is not compiled by itself.** It is read where
+///   it is included ([`include_dirs`] has its directory). Compiled as well, its macros replace
+///   the ones the including file chose (OpenTitan lists the three `prim_assert_*_macros.svh`
+///   beside `prim_assert.sv`: the last one listed won, and every `` `ASSERT `` became a form
+///   Verilator does not parse).
+/// - **A file that declares a package comes before the others**, which otherwise keep the
+///   caller's order: a type is declared before a port uses it, and the caller's order has the
+///   file of the top module first.
+///
+/// An include is matched by file name, the way the lift's flat staging resolves it; a line is an
+/// include when it starts with the directive, so one in a comment is not.
+pub fn compile_units(sources: &[(String, &str)]) -> Vec<String> {
+    let file_name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    let included: std::collections::BTreeSet<String> = sources
+        .iter()
+        .flat_map(|(_, text)| text.lines())
+        .filter_map(|line| line.trim_start().strip_prefix("`include"))
+        .filter_map(|rest| {
+            let rest = rest.trim_start();
+            let close = match rest.chars().next()? {
+                '"' => '"',
+                '<' => '>',
+                _ => return None,
+            };
+            let name = &rest[1..];
+            name.find(close).map(|end| file_name(&name[..end]))
+        })
+        .collect();
+    let declares_package = |text: &str| {
+        text.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix("package")
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        })
+    };
+    let units = || {
+        sources
+            .iter()
+            .filter(|(name, _)| !included.contains(&file_name(name)))
+    };
+    units()
+        .filter(|(_, text)| declares_package(text))
+        .chain(units().filter(|(_, text)| !declares_package(text)))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 /// What the caller's surface offers for the refusals that have a remedy: the CLI's sources are
@@ -138,8 +341,8 @@ impl BenchRefusal {
                  design"
             ),
             BenchRefusal::Sources(bad) => format!(
-                "the bench's Makefile takes a source path made of ASCII letters, digits and \
-                 `_` `-` `.` `/` only, and {} not: {} — {source_remedy}",
+                "the bench's Makefile takes a source path or include directory made of ASCII \
+                 letters, digits and `_` `-` `.` `/` only, and {} not: {} — {source_remedy}",
                 if bad.len() == 1 {
                     "this one is"
                 } else {
@@ -182,9 +385,11 @@ pub fn bench_refusal(design: &ReplayDesign<'_>) -> Option<BenchRefusal> {
     if !crate::adapter::yosys::is_valid_module_name(design.top) || design.top.contains('$') {
         return Some(BenchRefusal::Top(design.top.to_string()));
     }
+    // An include directory is a Makefile word like a source path (mununu#1323).
     let bad: Vec<String> = design
         .sources
         .iter()
+        .chain(design.include_dirs)
         .filter(|s| !crate::adapter::yosys::is_valid_source_name(s))
         .cloned()
         .collect();
@@ -194,10 +399,33 @@ pub fn bench_refusal(design: &ReplayDesign<'_>) -> Option<BenchRefusal> {
     if !plain_name(design.clock) {
         return Some(BenchRefusal::Clock(design.clock.to_string()));
     }
-    match design.reset {
-        Some((reset, _)) if !plain_name(reset) => Some(BenchRefusal::Reset(reset.to_string())),
-        _ => None,
+    design
+        .resets
+        .iter()
+        .find(|(reset, _)| !plain_name(reset))
+        .map(|(reset, _)| BenchRefusal::Reset(reset.clone()))
+}
+
+/// The resets a run held inactive, as the bench drives them: per entry of the report's
+/// `diagnostics.gated_resets` (`rst_n=1` is the reset held INACTIVE at 1), the port and its
+/// ACTIVE value. The second list is the entries that are not `name=<number>`: the bench cannot
+/// drive those, and says so. The one conversion every surface that emits a bench passes through
+/// (mununu#1341: the CLI and the two API paths each took the first entry and dropped the rest).
+pub fn held_resets(gated: &[String]) -> (Vec<(String, u64)>, Vec<String>) {
+    let mut resets = Vec::new();
+    let mut unread = Vec::new();
+    for entry in gated {
+        let parsed = entry.split_once('=').and_then(|(name, inactive)| {
+            let inactive: u64 = inactive.trim().parse().ok()?;
+            Some((name.trim().to_string(), u64::from(inactive == 0)))
+        });
+        match parsed {
+            Some(reset) if !resets.iter().any(|(name, _)| *name == reset.0) => resets.push(reset),
+            Some(_) => {}
+            None => unread.push(entry.clone()),
+        }
     }
+    (resets, unread)
 }
 
 /// Why an input the trace drives is left undriven (the `skipped` entry after the name).
@@ -205,7 +433,7 @@ const UNWRITABLE_INPUT: &str = "an input the testbench cannot drive (its name is
      digits and `_`) — a mununu limitation";
 /// Why a register the trace names is not compared (the `skipped` entry after the name).
 const UNREADABLE_REGISTER: &str = "a register the testbench cannot read (its name is not \
-     letters, digits, `_`, `.` and a final `[N]`) — a mununu limitation";
+     letters, digits, `_`, `.`, a scope index and a final `[N]`) — a mununu limitation";
 
 /// Whether `cex` carries a path a bench could replay (an unreachable-target witness has none).
 pub fn has_path(cex: &ExactCounterexample) -> bool {
@@ -252,8 +480,13 @@ pub fn counterexample_testbench(
         writable
     });
     ports.remove(design.clock);
-    if let Some((r, _)) = design.reset {
+    for (r, _) in design.resets {
         ports.remove(r);
+    }
+    for entry in design.unread_resets {
+        skipped.push(format!(
+            "{entry}: a reset the run held inactive, not written as `name=value`; the bench does not drive it"
+        ));
     }
     let value = |v: &CexValue, what: &str, skipped: &mut Vec<String>| -> Option<u64> {
         let out = v.as_u64();
@@ -372,14 +605,17 @@ pub fn counterexample_testbench(
     if design.both_edges {
         tb.push_str("    dut->eval();\n");
     }
-    if let Some((r, active)) = design.reset {
-        tb.push_str(&format!("    dut->{r} = {active};\n"));
+    // The reset cycle: every held reset asserted, one tick, every one released. The model's
+    // reset state is the state after one cycle with all of them active.
+    if !design.resets.is_empty() {
+        for (r, active) in design.resets {
+            tb.push_str(&format!("    dut->{r} = {active};\n"));
+        }
         drive(&mut tb, 0, &mut skipped);
         tb.push_str("    tick();\n");
-        tb.push_str(&format!(
-            "    dut->{r} = {};\n",
-            if active == 0 { 1 } else { 0 }
-        ));
+        for (r, active) in design.resets {
+            tb.push_str(&format!("    dut->{r} = {};\n", u64::from(*active == 0)));
+        }
     }
     let compare = |tb: &mut String,
                    cyc: usize,
@@ -389,7 +625,7 @@ pub fn counterexample_testbench(
         for (name, v) in state {
             if synthetic(name) || ports.contains(name) || name == design.clock {
                 if synthetic(name) && !skipped.iter().any(|s| s.starts_with(name.as_str())) {
-                    skipped.push(format!("{name}: not an RTL signal"));
+                    skipped.push(format!("{name}: {}", synthetic_reason(name)));
                 }
                 continue;
             }
@@ -406,6 +642,45 @@ pub fn counterexample_testbench(
             }
         }
     };
+    // mununu#1347 — the start values the design leaves open: written from the trace, then the
+    // design settled, then the rest of the start state compared as before.
+    let mut written = 0usize;
+    for (name, v) in states[0] {
+        if !design.free_start.iter().any(|free| free == name)
+            || synthetic(name)
+            || ports.contains(name)
+            || name == design.clock
+        {
+            continue;
+        }
+        let cannot = if !readable_register(name) {
+            Some(UNREADABLE_REGISTER)
+        } else if v.as_u64().is_none() {
+            Some("wider than 64 bits")
+        } else {
+            None
+        };
+        if let Some(why) = cannot {
+            skipped.push(format!(
+                "{name}: starts at any value in the model, and the bench cannot write the \
+                 trace's start value ({why}): a mismatch may come from the simulator's own"
+            ));
+            continue;
+        }
+        if let Some(x) = v.as_u64() {
+            tb.push_str(&format!(
+                "    {} = {x}ull; // starts at any value: the trace's\n",
+                accessor(top, name, &ports)
+            ));
+            written += 1;
+        }
+    }
+    if written > 0 {
+        tb.push_str("    dut->eval();\n");
+        tb.push_str(&format!(
+            "    std::printf(\"start values written from the trace: {written} register(s) the design does not initialise\\n\");\n"
+        ));
+    }
     compare(&mut tb, 0, states[0], &mut skipped, &mut checks);
     for i in 0..states.len().saturating_sub(1) {
         step(&mut tb, i, &mut skipped);
@@ -441,19 +716,27 @@ pub fn counterexample_testbench(
     let makefile = format!(
         "# Generated by mununu `sv verify-auto --emit-testbench`.\n\
          VERILATOR ?= verilator\n\
-         SOURCES = {srcs}\n\n\
+         SOURCES = {srcs}\n\
+         # Where an `include is looked up: each source's directory, then the lift's own.\n\
+         INCDIRS = {incs}\n\n\
          run: obj_dir/V{top}\n\t./obj_dir/V{top}\n\n\
          obj_dir/V{top}: tb.cpp $(SOURCES)\n\
          \t\"$(VERILATOR)\" --cc --exe --build --assert --public-flat-rw -Wno-fatal \\\n\
-         \t  --top-module {top} $(SOURCES) tb.cpp -o V{top}\n\n\
+         \t  --top-module {top} $(INCDIRS) $(SOURCES) tb.cpp -o V{top}\n\n\
          # The same replay, writing replay.vcd for GTKWave (gtkwave replay.vcd).\n\
          trace: obj_dir_trace/V{top}\n\t./obj_dir_trace/V{top}; test -s replay.vcd && echo \"wrote replay.vcd\"\n\n\
          obj_dir_trace/V{top}: tb.cpp $(SOURCES)\n\
          \t\"$(VERILATOR)\" --cc --exe --build --assert --public-flat-rw -Wno-fatal --trace \\\n\
          \t  -CFLAGS -DMUNUNU_TRACE --Mdir obj_dir_trace \\\n\
-         \t  --top-module {top} $(SOURCES) tb.cpp -o V{top}\n\n\
+         \t  --top-module {top} $(INCDIRS) $(SOURCES) tb.cpp -o V{top}\n\n\
          clean:\n\trm -rf obj_dir obj_dir_trace replay.vcd\n\n.PHONY: run trace clean\n",
-        srcs = design.sources.join(" ")
+        srcs = design.sources.join(" "),
+        incs = design
+            .include_dirs
+            .iter()
+            .map(|d| format!("+incdir+{d}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     );
     Some(ReplayBench {
         tb_cpp: tb,
@@ -494,17 +777,30 @@ mod tests {
             unreachable_target: vec![],
         };
         let sources = vec!["/abs/rod.sv".to_string(), "/abs/rod_sva.sv".to_string()];
+        // mununu#1323 — the directories an `include is looked up in reach both builds.
+        let dirs = include_dirs(&sources, &["/abs/inc".to_string()]);
+        assert_eq!(dirs, ["/abs", "/abs/inc"]);
         let b = counterexample_testbench(
             &ReplayDesign {
                 top: "rod",
                 clock: "clk",
-                reset: Some(("rst_n", 0)),
+                resets: &[("rst_n".to_string(), 0)],
+                unread_resets: &[],
+                free_start: &[],
                 sources: &sources,
+                include_dirs: &dirs,
                 both_edges: false,
             },
             &cex,
         )
         .unwrap();
+        assert!(
+            b.makefile
+                .contains("INCDIRS = +incdir+/abs +incdir+/abs/inc\n")
+                && b.makefile.matches("$(INCDIRS) $(SOURCES) tb.cpp").count() == 2,
+            "{}",
+            b.makefile
+        );
         assert!(b.tb_cpp.contains("dut->rst_n = 0;"), "{}", b.tb_cpp);
         assert!(
             b.tb_cpp.contains("dut->go = 1ull;"),
@@ -554,8 +850,11 @@ mod tests {
                 &ReplayDesign {
                     top: "fall_in",
                     clock: "clk",
-                    reset: None,
+                    resets: &[],
+                    unread_resets: &[],
+                    free_start: &[],
                     sources: &sources,
+                    include_dirs: &[],
                     both_edges,
                 },
                 &cex,
@@ -611,8 +910,11 @@ mod tests {
             &ReplayDesign {
                 top: "rod",
                 clock: "clk",
-                reset: None,
+                resets: &[],
+                unread_resets: &[],
+                free_start: &[],
                 sources: &sources,
+                include_dirs: &[],
                 both_edges: false,
             },
             &cex,
@@ -653,8 +955,11 @@ mod tests {
                 &ReplayDesign {
                     top: "t",
                     clock: "clk",
-                    reset: None,
+                    resets: &[],
+                    unread_resets: &[],
+                    free_start: &[],
                     sources: &[],
+                    include_dirs: &[],
                     both_edges: false,
                 },
                 &cex
@@ -675,6 +980,236 @@ mod tests {
         }
     }
 
+    /// mununu#1323 — the bench of a design whose assertions come from macros in two headers,
+    /// one beside the source and one in a directory the caller named: with the include
+    /// directories the build finds both, the registers follow the trace and the assertion
+    /// fails under Verilator. Without them (the Makefile as it was) Verilator, which does not
+    /// search the including file's own directory, stops at the first header and the bench
+    /// gives no verdict.
+    #[test]
+    #[ignore = "requires the mununu-sva image (verilator + make); run by the e2e sweep"]
+    fn e2e_x1323_the_bench_finds_headers_beside_the_source_and_where_the_caller_said() {
+        let root = crate::adapter::verilator::scratch_root().expect("a scratch root");
+        let dir = tempfile::Builder::new()
+            .prefix("x1323")
+            .tempdir_in(root)
+            .expect("tempdir");
+        let at = |rel: &str| dir.path().join(rel);
+        for d in ["rtl", "inc", "with", "without"] {
+            std::fs::create_dir_all(at(d)).expect("mkdir");
+        }
+        std::fs::write(
+            at("rtl/defs.svh"),
+            "`define CHECK_BELOW(name, sig, lim) name: assert property (@(posedge clk) sig != lim);\n",
+        )
+        .expect("write");
+        std::fs::write(
+            at("rtl/w_pkg.sv"),
+            "package w_pkg;\n  typedef logic [1:0] count_t;\nendpackage\n",
+        )
+        .expect("write");
+        std::fs::write(
+            at("inc/other.svh"),
+            "`define CHECK_OTHER(name, sig, lim) name: assert property (@(posedge clk) sig <= lim);\n",
+        )
+        .expect("write");
+        std::fs::write(
+            at("rtl/top.sv"),
+            "`include \"defs.svh\"\n`include \"other.svh\"\n\
+             module top(input logic clk, input logic rst_n, output w_pkg::count_t c);\n\
+             always_ff @(posedge clk or negedge rst_n) if (!rst_n) c <= 2'd0; else c <= c + 2'd1;\n\
+             `CHECK_BELOW(a_c_below_three, c, 2'd3)\n\
+             `CHECK_OTHER(a_c_at_most_three, c, 2'd3)\n\
+             endmodule\n",
+        )
+        .expect("write");
+        let cex = ExactCounterexample {
+            prefix: (0..4).map(|n| vec![("c".into(), v(n, 2))]).collect(),
+            cycle: vec![],
+            inputs: vec![vec![]; 3],
+            unreachable_target: vec![],
+        };
+        // Listed as the caller lists them: the top first, then the header it includes (which
+        // must not be compiled by itself) and the package its port needs (which must come first).
+        let listed: Vec<(String, String)> = ["rtl/top.sv", "rtl/defs.svh", "rtl/w_pkg.sv"]
+            .iter()
+            .map(|f| {
+                (
+                    at(f).display().to_string(),
+                    std::fs::read_to_string(at(f)).expect("read"),
+                )
+            })
+            .collect();
+        let borrowed: Vec<(String, &str)> = listed
+            .iter()
+            .map(|(n, t)| (n.clone(), t.as_str()))
+            .collect();
+        let sources = compile_units(&borrowed);
+        assert_eq!(
+            sources,
+            [
+                at("rtl/w_pkg.sv").display().to_string(),
+                at("rtl/top.sv").display().to_string()
+            ]
+        );
+        let all: Vec<String> = listed.iter().map(|(n, _)| n.clone()).collect();
+        let given = vec![at("inc").display().to_string()];
+        let run = |name: &str, dirs: &[String]| {
+            let bench = counterexample_testbench(
+                &ReplayDesign {
+                    top: "top",
+                    clock: "clk",
+                    resets: &[("rst_n".to_string(), 0)],
+                    unread_resets: &[],
+                    free_start: &[],
+                    sources: &sources,
+                    include_dirs: dirs,
+                    both_edges: false,
+                },
+                &cex,
+            )
+            .expect("a bench");
+            std::fs::write(at(name).join("tb.cpp"), &bench.tb_cpp).expect("write");
+            std::fs::write(at(name).join("Makefile"), &bench.makefile).expect("write");
+            run_replay(&at(name), false)
+        };
+        let with = run("with", &include_dirs(&all, &given)).expect("the bench ran");
+        assert_eq!(with.parse.matched, Some(true), "{}", with.output);
+        assert!(
+            with.parse
+                .assertions
+                .iter()
+                .any(|a| a.contains("a_c_below_three")),
+            "the design's own assertion fails on the last state: {}",
+            with.output
+        );
+        // The Makefile as it was before: no include directory.
+        match run("without", &[]) {
+            Ok(r) => {
+                assert_eq!(r.parse.matched, None, "{}", r.output);
+                assert!(
+                    r.output.contains("Cannot find include file"),
+                    "{}",
+                    r.output
+                );
+            }
+            Err(stop) => assert!(
+                stop.reason.contains("Cannot find include file"),
+                "{}",
+                stop.reason
+            ),
+        }
+    }
+
+    /// mununu#1323 — the reason of a build with no verdict leads with the first error.
+    #[test]
+    fn x1323_a_failed_build_s_reason_leads_with_its_first_error() {
+        let long = "%Error: top.sv:1:10: Cannot find include file: 'defs.svh'\na\nb\nc\n\
+                    %Error: top.sv:6:1: Define or directive not defined\nd\ne\nf\ng\nmake: Error 1";
+        assert_eq!(
+            first_error_and_tail(long),
+            "%Error: top.sv:1:10: Cannot find include file: 'defs.svh' | … | \
+             %Error: top.sv:6:1: Define or directive not defined | d | e | f | g | make: Error 1"
+        );
+        // Short output is given whole, once.
+        assert_eq!(
+            first_error_and_tail("%Error: x\nmake: Error 1"),
+            "%Error: x | make: Error 1"
+        );
+        assert_eq!(first_error_and_tail(""), "");
+    }
+
+    /// mununu#1323 — what varies: what a listed file is to the others. An included file is not
+    /// compiled by itself (by name, whatever its directory or extension; not when the include
+    /// is in a comment); a package file comes first; everything else keeps the caller's order.
+    #[test]
+    fn x1323_an_included_file_is_not_a_unit_and_a_package_comes_first() {
+        let units = |files: &[(&str, &str)]| {
+            let files: Vec<(String, &str)> =
+                files.iter().map(|(n, t)| (n.to_string(), *t)).collect();
+            compile_units(&files)
+        };
+        let top = "`include \"prim_assert.sv\"\n  `include <flop.sv>\nmodule top; endmodule\n";
+        let got = units(&[
+            ("/d/top.sv", top),
+            ("/d/a_pkg.sv", "// types\npackage a_pkg;\nendpackage\n"),
+            ("/d/prim_assert.sv", "`include \"std.svh\"\n"),
+            ("/d/inc/std.svh", "`define ASSERT(x)\n"),
+            ("/d/flop.sv", "`define FLOP\n"),
+            (
+                "/d/sub.sv",
+                "// `include \"b_pkg.sv\"\nmodule sub; endmodule\n",
+            ),
+            ("/d/b_pkg.sv", "  package b_pkg;\nendpackage\n"),
+            ("/d/lonely.svh", "`define X\n"),
+            (
+                "/d/packager.sv",
+                "module packager; endmodule // not a package\n",
+            ),
+        ]);
+        assert_eq!(
+            got,
+            [
+                "/d/a_pkg.sv",
+                "/d/b_pkg.sv",
+                "/d/top.sv",
+                "/d/sub.sv",
+                "/d/lonely.svh",
+                "/d/packager.sv"
+            ]
+        );
+        assert_eq!(units(&[("top.sv", "module top; endmodule\n")]), ["top.sv"]);
+        assert!(units(&[]).is_empty());
+    }
+
+    /// mununu#1323 — what varies: where a source sits. A bare name is searched beside the
+    /// Makefile; a path gives its directory, once however many sources share it; the caller's
+    /// directories follow, without repeating one already there. An include directory the
+    /// Makefile cannot carry is refused with the sources.
+    #[test]
+    fn x1323_every_source_s_directory_and_the_callers_are_include_directories_once() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let rows: [(&[&str], &[&str], &[&str]); 6] = [
+            (&["top.sv"], &[], &["."]),
+            (&["top.sv", "sva.sv"], &[], &["."]),
+            (
+                &["rtl/top.sv", "rtl/sub/a.sv", "top_sva.sv"],
+                &[],
+                &["rtl", "rtl/sub", "."],
+            ),
+            (
+                &["/d/rtl/top.sv", "/d/rtl/b.sv"],
+                &["/d/inc", "/d/rtl"],
+                &["/d/rtl", "/d/inc"],
+            ),
+            (&["/top.sv"], &[], &["/"]),
+            (&[], &["inc"], &["inc"]),
+        ];
+        for (sources, given, want) in rows {
+            assert_eq!(
+                include_dirs(&s(sources), &s(given)),
+                s(want),
+                "{sources:?} {given:?}"
+            );
+        }
+        let sources = s(&["/abs/top.sv"]);
+        let dirs = include_dirs(&sources, &s(&["/abs/my headers"]));
+        let design = ReplayDesign {
+            top: "top",
+            clock: "clk",
+            resets: &[],
+            unread_resets: &[],
+            free_start: &[],
+            sources: &sources,
+            include_dirs: &dirs,
+            both_edges: false,
+        };
+        assert_eq!(
+            bench_refusal(&design),
+            Some(BenchRefusal::Sources(s(&["/abs/my headers"])))
+        );
+    }
+
     /// mununu#1176 — the cases of "no bench for this design", each with its reason: a source
     /// path the Makefile cannot name carries the path and the caller's own remedy; a top name it
     /// cannot write says whose limit it is; a design it can write is not refused. The generator
@@ -686,8 +1221,11 @@ mod tests {
             ReplayDesign {
                 top,
                 clock: "clk",
-                reset: None,
+                resets: &[],
+                unread_resets: &[],
+                free_start: &[],
                 sources,
+                include_dirs: &[],
                 both_edges: false,
             }
         }
@@ -750,8 +1288,11 @@ mod tests {
                 &ReplayDesign {
                     top: "rod",
                     clock,
-                    reset: None,
+                    resets: &[],
+                    unread_resets: &[],
+                    free_start: &[],
                     sources: &sources,
+                    include_dirs: &[],
                     both_edges: false,
                 },
                 &one_step(),
@@ -775,6 +1316,165 @@ mod tests {
         "caf\u{e9}",
     ];
 
+    /// REPRODUCER of mununu#1341: a run that held two resets inactive. The bench asserts both
+    /// for the reset cycle and releases both; it drove the first and never wrote the second.
+    /// Fails on the parent (the design carried one reset). The conversion from the report's
+    /// list is the one every surface uses:
+    ///
+    /// | entry of the held resets | the bench |
+    /// |---|---|
+    /// | `rst_n=1` (held at 1: active low) | asserted at 0, released to 1 |
+    /// | `clr=0` (held at 0: active high) | asserted at 1, released to 0 |
+    /// | the same reset twice | driven once |
+    /// | not `name=<number>` | not driven, and listed in `skipped` |
+    /// | none | no reset cycle |
+    #[test]
+    fn x1341_the_bench_drives_every_reset_the_run_held() {
+        let gated: Vec<String> = ["rst_n=1", "clr=0", "rst_n=1", "por", "scan=x"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (resets, unread) = held_resets(&gated);
+        assert_eq!(
+            resets,
+            vec![("rst_n".to_string(), 0), ("clr".to_string(), 1)]
+        );
+        assert_eq!(unread, vec!["por".to_string(), "scan=x".to_string()]);
+
+        let sources = vec!["/abs/rod.sv".to_string()];
+        let bench = |resets: &[(String, u64)], unread: &[String]| {
+            counterexample_testbench(
+                &ReplayDesign {
+                    top: "rod",
+                    clock: "clk",
+                    resets,
+                    unread_resets: unread,
+                    free_start: &[],
+                    sources: &sources,
+                    include_dirs: &[],
+                    both_edges: false,
+                },
+                &one_step(),
+            )
+            .expect("a bench")
+        };
+        let b = bench(&resets, &unread);
+        let at = |needle: &str| {
+            b.tb_cpp
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is not in the bench:\n{}", b.tb_cpp))
+        };
+        // Both asserted before the reset tick, both released after it.
+        let tick = at("    tick();");
+        assert!(at("dut->rst_n = 0;") < tick && at("dut->clr = 1;") < tick);
+        assert!(at("dut->rst_n = 1;") > tick && at("dut->clr = 0;") > tick);
+        assert_eq!(b.tb_cpp.matches("dut->rst_n = 0;").count(), 1);
+        for entry in ["por", "scan=x"] {
+            assert!(
+                b.skipped
+                    .iter()
+                    .any(|s| s.starts_with(&format!("{entry}: a reset the run held inactive"))),
+                "{:?}",
+                b.skipped
+            );
+        }
+        // A held reset is never driven as an ordinary input of a step.
+        assert!(!b.tb_cpp.contains("dut->por"), "{}", b.tb_cpp);
+
+        let none = bench(&[], &[]);
+        assert!(!none.tb_cpp.contains("dut->rst_n"), "{}", none.tb_cpp);
+    }
+
+    /// mununu#1347 at the seam where the bench is written: a register the model starts at any
+    /// value has the trace's start value WRITTEN into it before the first comparison, and is
+    /// then compared like any other; a register the design does initialise is only compared.
+    /// Fails on the parent, where the bench compared the simulator's power-up value of a free
+    /// register with the trace's and printed MISMATCH with no reason.
+    ///
+    /// | a register of the trace's first state | the bench |
+    /// |---|---|
+    /// | starts at any value, readable, at most 64 bits | written, the design settled, then compared |
+    /// | initialised by the design | compared only |
+    /// | starts at any value, wider than 64 bits | not written; listed with the reason |
+    /// | starts at any value, a name outside the grammar | not written; listed with the reason |
+    /// | a synthetic cell (`x__past`) named free | neither written nor compared |
+    #[test]
+    fn x1347_a_register_that_starts_free_is_written_from_the_trace() {
+        let wide = CexValue::from_u128(u128::MAX >> 58, 70);
+        let cex = ExactCounterexample {
+            prefix: vec![
+                vec![
+                    ("u_sub.cnt".into(), v(5, 4)),
+                    ("armed".into(), v(1, 1)),
+                    ("big".into(), wide),
+                    ("a b".into(), v(1, 1)),
+                    ("cnt__past".into(), v(0, 4)),
+                ],
+                vec![("u_sub.cnt".into(), v(6, 4)), ("armed".into(), v(1, 1))],
+            ],
+            cycle: vec![],
+            inputs: vec![vec![]],
+            unreachable_target: vec![],
+        };
+        let sources = vec!["/abs/rod.sv".to_string()];
+        let free: Vec<String> = ["u_sub.cnt", "big", "a b", "cnt__past"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let bench = |free_start: &[String]| {
+            counterexample_testbench(
+                &ReplayDesign {
+                    top: "rod",
+                    clock: "clk",
+                    resets: &[],
+                    unread_resets: &[],
+                    free_start,
+                    sources: &sources,
+                    include_dirs: &[],
+                    both_edges: false,
+                },
+                &cex,
+            )
+            .expect("a bench")
+        };
+        let b = bench(&free);
+        let write = "dut->rootp->rod__DOT__u_sub__DOT__cnt = 5ull;";
+        let check =
+            "check(0, \"u_sub.cnt\", (uint64_t)dut->rootp->rod__DOT__u_sub__DOT__cnt, 5ull);";
+        let at = |needle: &str| {
+            b.tb_cpp
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is not in the bench:\n{}", b.tb_cpp))
+        };
+        assert!(at(write) < at("dut->eval();\n    std::printf(\"start values written"));
+        assert!(at(write) < at(check), "written, then compared");
+        assert!(
+            b.tb_cpp
+                .contains("start values written from the trace: 1 register(s)"),
+            "{}",
+            b.tb_cpp
+        );
+        // The initialised register is compared and never written.
+        assert!(b.tb_cpp.contains("check(0, \"armed\""), "{}", b.tb_cpp);
+        assert!(!b.tb_cpp.contains("__DOT__armed = "), "{}", b.tb_cpp);
+        for name in ["big", "a b"] {
+            assert!(
+                b.skipped.iter().any(|s| s.starts_with(&format!(
+                    "{name}: starts at any value in the model, and the bench cannot write"
+                ))),
+                "{name}: {:?}",
+                b.skipped
+            );
+        }
+        assert!(!b.tb_cpp.contains("cnt__past = "), "{}", b.tb_cpp);
+
+        // No register named free: the bench of before, with no write.
+        let plain = bench(&[]);
+        assert!(!plain.tb_cpp.contains(write), "{}", plain.tb_cpp);
+        assert!(!plain.tb_cpp.contains("start values written"));
+        assert!(plain.tb_cpp.contains(check));
+    }
+
     /// Every name of the design that reaches a generated file, by where it comes from, with
     /// what happens to one outside its grammar: the top and a source (mununu#1176), the clock
     /// and the reset (no bench, with the reason — the clock's names the caller's own remedy,
@@ -788,13 +1488,23 @@ mod tests {
             sources: "copy them",
             clock: "name another",
         };
-        let design = |clock: &'static str, reset: Option<(&'static str, u64)>| ReplayDesign {
-            top: "rod",
-            clock,
-            reset,
-            sources: &sources,
-            both_edges: false,
-        };
+        fn design<'a>(
+            clock: &'a str,
+            resets: &'a [(String, u64)],
+            sources: &'a [String],
+        ) -> ReplayDesign<'a> {
+            ReplayDesign {
+                top: "rod",
+                clock,
+                resets,
+                unread_resets: &[],
+                free_start: &[],
+                sources,
+                include_dirs: &[],
+                both_edges: false,
+            }
+        }
+        let rst_n = vec![("rst_n".to_string(), 0)];
         // A name of that list appears in the `// not compared:` header (one comment line each, no
         // control character) and nowhere else in a generated file.
         let clean = |text: &str, outside: &str, what: &str| {
@@ -818,14 +1528,15 @@ mod tests {
         };
         for bad in OUTSIDE_NAMES {
             // The clock: refused, and the reason ends in the caller's remedy.
-            let d = design(bad, None);
+            let d = design(bad, &[], &sources);
             let r = bench_refusal(&d).expect("a clock outside the grammar");
             assert_eq!(r, BenchRefusal::Clock(bad.to_string()));
             assert!(r.message(&remedies).ends_with("— name another"));
             assert_eq!(gtkwave_save(&d, &one_step()), "");
 
             // The reset: refused, with no remedy offered.
-            let d = design("clk", Some((bad, 0)));
+            let bad_reset = vec![(bad.to_string(), 0)];
+            let d = design("clk", &bad_reset, &sources);
             let r = bench_refusal(&d).expect("a reset outside the grammar");
             assert_eq!(r, BenchRefusal::Reset(bad.to_string()));
             let line = r.message(&remedies);
@@ -847,7 +1558,7 @@ mod tests {
                 ]],
                 unreachable_target: vec![],
             };
-            let d = design("clk", Some(("rst_n", 0)));
+            let d = design("clk", &rst_n, &sources);
             let b = counterexample_testbench(&d, &cex).expect("the rest of the bench");
             clean(&b.tb_cpp, bad, "a trace name");
             assert_eq!(b.checks, 2, "state_q at both cycles, nothing else");
@@ -874,7 +1585,12 @@ mod tests {
             ("u_sub.cnt", true, false),
             ("mem[3]", true, false),
             ("u.mem[3][10]", true, false),
-            ("gen[0].q", false, false),
+            ("gen[0].q", true, false),
+            ("gen$0.q", true, false),
+            ("q$0", false, false),
+            ("gen$.q", false, false),
+            ("gen$x.q", false, false),
+            ("$auto$1", false, false),
             ("mem[]", false, false),
             ("mem[1:0]", false, false),
             ("mem[i]", false, false),
@@ -887,9 +1603,109 @@ mod tests {
         }
 
         // A design inside every grammar is not refused, and its save file is written.
-        let d = design("clk", Some(("rst_n", 0)));
+        let d = design("clk", &rst_n, &sources);
         assert_eq!(bench_refusal(&d), None);
         assert!(gtkwave_save(&d, &one_step()).contains("TOP.rod.clk"));
+    }
+
+    /// mununu#1207 — what varies is the kind of name a trace carries for a cell. Each kind is
+    /// read through Verilator's member for it, or left out with a reason that is true of it: a
+    /// register under a generate loop was called "not an RTL signal" and never compared.
+    #[test]
+    fn x1207_every_kind_of_cell_name_is_read_or_left_out_with_a_true_reason() {
+        // (the trace's name, Verilator's member below `<top>__DOT__`, the VCD's name)
+        let read: [(&str, &str, &str); 9] = [
+            ("state_q", "state_q", "state_q"),
+            ("u_sub.cnt", "u_sub__DOT__cnt", "u_sub.cnt"),
+            ("blk.s", "blk__DOT__s", "blk.s"),
+            ("mem[3]", "mem[3]", "mem[3]"),
+            ("u.mem[3][10]", "u__DOT__mem[3][10]", "u.mem[3][10]"),
+            ("g$0.r", "g__BRA__0__KET____DOT__r", "g[0].r"),
+            ("g[0].r", "g__BRA__0__KET____DOT__r", "g[0].r"),
+            (
+                "g$0.h$1.r",
+                "g__BRA__0__KET____DOT__h__BRA__1__KET____DOT__r",
+                "g[0].h[1].r",
+            ),
+            ("u$1.cnt", "u__BRA__1__KET____DOT__cnt", "u[1].cnt"),
+        ];
+        for (name, member, vcd) in read {
+            assert_eq!(member_path(name).as_deref(), Some(member), "{name}");
+            assert_eq!(vcd_name(name), vcd, "{name}");
+            assert!(!synthetic(name), "{name} is a signal of the design");
+        }
+        // (the name, whether the verifier added it)
+        let left_out: [(&str, bool); 7] = [
+            ("armed__past", true),
+            ("go$next", true),
+            ("mununu_bad", true),
+            ("$auto$proc$12", false),
+            ("u_fsm.sv2v_cast_2$result", false),
+            ("arr$0", false),
+            ("\\a-b ", false),
+        ];
+        for (name, added) in left_out {
+            // A cell the verifier added is left out whatever its name reads as; any other is
+            // left out because no member is known for it.
+            assert_eq!(added_cell(name), added, "{name}");
+            assert!(added || member_path(name).is_none(), "{name}");
+            assert_eq!(synthetic_reason(name) == "not an RTL signal", added);
+        }
+
+        // The bench over one state that has one of each.
+        let sources = vec!["/abs/gen.sv".to_string()];
+        let rst_n = vec![("rst_n".to_string(), 0)];
+        let d = ReplayDesign {
+            top: "gen",
+            clock: "clk",
+            resets: &rst_n,
+            unread_resets: &[],
+            free_start: &[],
+            sources: &sources,
+            include_dirs: &[],
+            both_edges: false,
+        };
+        let state = |x: u64| -> Vec<(String, CexValue)> {
+            vec![
+                ("g$0.r".into(), v(x, 3)),
+                ("u$1.cnt".into(), v(x, 2)),
+                ("armed__past".into(), v(0, 1)),
+                ("$auto$proc$12".into(), v(0, 1)),
+                ("arr$0".into(), v(0, 1)),
+            ]
+        };
+        let cex = ExactCounterexample {
+            prefix: vec![state(0), state(1)],
+            cycle: vec![],
+            inputs: vec![vec![("go".into(), v(1, 1))]],
+            unreachable_target: vec![],
+        };
+        let b = counterexample_testbench(&d, &cex).expect("a bench");
+        assert_eq!(b.checks, 4, "the two registers at both cycles: {:?}", b);
+        assert!(
+            b.tb_cpp.contains(
+                "check(1, \"g$0.r\", (uint64_t)dut->rootp->gen__DOT__g__BRA__0__KET____DOT__r, 1ull);"
+            ) && b.tb_cpp.contains(
+                "check(0, \"u$1.cnt\", (uint64_t)dut->rootp->gen__DOT__u__BRA__1__KET____DOT__cnt, 0ull);"
+            ),
+            "{}",
+            b.tb_cpp
+        );
+        assert_eq!(
+            b.skipped,
+            vec![
+                format!("$auto$proc$12: {UNREADABLE_REGISTER}"),
+                "armed__past: not an RTL signal".to_string(),
+                format!("arr$0: {UNREADABLE_REGISTER}"),
+            ],
+            "only a cell the verifier added is called not an RTL signal"
+        );
+        let gtkw = gtkwave_save(&d, &cex);
+        assert!(
+            gtkw.contains("TOP.gen.g[0].r[2:0]\n") && gtkw.contains("TOP.gen.u[1].cnt[1:0]\n"),
+            "{gtkw}"
+        );
+        assert!(!gtkw.contains('$'), "{gtkw}");
     }
 
     /// mununu#1176 — the Verilator binary is one shell word in both recipes, so a
@@ -902,8 +1718,11 @@ mod tests {
             &ReplayDesign {
                 top: "rod",
                 clock: "clk",
-                reset: None,
+                resets: &[],
+                unread_resets: &[],
+                free_start: &[],
                 sources: &sources,
+                include_dirs: &[],
                 both_edges: false,
             },
             &one_step(),
@@ -953,6 +1772,72 @@ pub struct ReplayParse {
     pub vcd_written: bool,
 }
 
+/// Verilator's line for a failing assertion without its prefix: the simulation time and
+/// `%Error: ` (`[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: …`; the time was
+/// left in, so the `%Error: ` after it was too). Any other line is returned as it is.
+fn assertion_line(line: &str) -> &str {
+    match line.split_once("%Error: ") {
+        Some((before, rest)) if before.is_empty() || before.trim_end().ends_with(']') => rest,
+        _ => line,
+    }
+}
+
+/// The assertion of the design a row's replay is expected to show failing: the row is a
+/// `violated` `assert` written in the RTL, with a finite path (a lasso has no last state for
+/// the simulator to check). Verilator checks it under `--assert`, on the edge the bench adds
+/// after the last state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedAssertion {
+    /// Where the assertion is written (`file.sv:14`, the file's basename), when the run knows.
+    pub at: Option<crate::trace::SourceLoc>,
+}
+
+/// What Verilator said of the row's assertion (mununu#1255).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssertionSeen {
+    /// The row's assertion failed in the replay.
+    Fired,
+    /// Assertions failed, none of them at the row's source line.
+    AnotherFired,
+    /// No assertion failed.
+    NotFired,
+}
+
+impl AssertionSeen {
+    /// The wire tag: `"fired"` | `"another-fired"` | `"not-fired"`.
+    pub fn tag(self) -> &'static str {
+        match self {
+            AssertionSeen::Fired => "fired",
+            AssertionSeen::AnotherFired => "another-fired",
+            AssertionSeen::NotFired => "not-fired",
+        }
+    }
+}
+
+/// Read Verilator's assertion lines against the row's assertion. A line names its assertion by
+/// `file:line:` at its start; with no location for the row, any failing assertion counts as
+/// the row's (the bench replays one row's trace).
+pub fn assertion_seen(expected: &ExpectedAssertion, fired: &[String]) -> AssertionSeen {
+    if fired.is_empty() {
+        return AssertionSeen::NotFired;
+    }
+    let Some(at) = &expected.at else {
+        return AssertionSeen::Fired;
+    };
+    let here = format!("{}:{}:", at.file, at.line);
+    let names_it = |line: &str| {
+        // The location as Verilator prints it: a path or a basename, then the line.
+        line.split_whitespace()
+            .next()
+            .is_some_and(|loc| loc == here || loc.ends_with(&format!("/{here}")))
+    };
+    if fired.iter().any(|l| names_it(l)) {
+        AssertionSeen::Fired
+    } else {
+        AssertionSeen::AnotherFired
+    }
+}
+
 /// Parse the bench's output. Pure, so the lines the bench prints and the lines the report reads
 /// are pinned against each other (the seam).
 pub fn parse_replay_output(text: &str) -> ReplayParse {
@@ -979,8 +1864,7 @@ pub fn parse_replay_output(text: &str) -> ReplayParse {
                 });
             }
         } else if line.contains("Assertion failed") {
-            p.assertions
-                .push(line.trim_start_matches("%Error: ").to_string());
+            p.assertions.push(assertion_line(line).to_string());
         } else if line == "wrote replay.vcd" {
             p.vcd_written = true;
         }
@@ -1001,9 +1885,28 @@ pub struct ReplayRun {
     pub verilator_version: String,
 }
 
+/// Why a bench did not give a verdict (mununu#1223). `timed_out` is the build or the run stopped
+/// at the tool time limit, which the result reports as `timed-out`: the bench may be fine, and
+/// waiting longer is the remedy. Anything else — Verilator or `make` missing, a compile error, a
+/// directory `make` cannot build in — is `unavailable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayStop {
+    pub timed_out: bool,
+    pub reason: String,
+}
+
+impl From<String> for ReplayStop {
+    fn from(reason: String) -> Self {
+        ReplayStop {
+            timed_out: false,
+            reason,
+        }
+    }
+}
+
 /// Build and run the bench in `dir`: `make`, then `make trace` when `with_trace`. `Err` names what
-/// stopped it — Verilator or `make` missing, a compile error — so the report says
-/// `replay: unavailable — …` rather than nothing. An explicit `MUNUNU_VERILATOR_PATH` reaches the
+/// stopped it — Verilator or `make` missing, a compile error, the tool time limit — so the report
+/// says `replay: unavailable — …` or `replay: timed out — …` rather than nothing. An explicit `MUNUNU_VERILATOR_PATH` reaches the
 /// Makefile as `VERILATOR=`.
 ///
 /// A `dir` whose path has whitespace is refused before `make` starts
@@ -1011,12 +1914,39 @@ pub struct ReplayRun {
 /// it, and its message names a `make` variable, not anything the user passed. The caller that
 /// chose the directory names the remedy (the CLI's `--emit-testbench`, the server's
 /// `MUNUNU_LIFT_STAGING_ROOT`); this is the backstop for one that did not ask first.
-pub fn run_replay(dir: &std::path::Path, with_trace: bool) -> Result<ReplayRun, String> {
+pub fn run_replay(dir: &std::path::Path, with_trace: bool) -> Result<ReplayRun, ReplayStop> {
+    run_replay_within(dir, with_trace, crate::adapter::tool_timeout())
+}
+
+/// What a build that gave no verdict printed, for the reason: the last lines, led by the first
+/// error when the tail does not hold it. The first error is the cause (mununu#1323: "Cannot
+/// find include file" came first and the tail showed only the undefined macro that followed).
+fn first_error_and_tail(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let tail_from = lines.len().saturating_sub(6);
+    let first = lines[..tail_from]
+        .iter()
+        .find(|l| l.trim_start().starts_with("%Error"));
+    first
+        .into_iter()
+        .chain(first.map(|_| &"…"))
+        .chain(&lines[tail_from..])
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// [`run_replay`] with the tool wall given: the seam its test drives without the environment.
+fn run_replay_within(
+    dir: &std::path::Path,
+    with_trace: bool,
+    wall: Option<std::time::Duration>,
+) -> Result<ReplayRun, ReplayStop> {
     if let Some(why) = crate::adapter::verilator::build_dir_refusal(dir) {
-        return Err(why);
+        return Err(why.into());
     }
     let verilator = crate::adapter::verilator::locate_verilator().map_err(|e| e.message)?;
-    let run = |target: Option<&str>| -> Result<String, String> {
+    let run = |target: Option<&str>| -> Result<String, ReplayStop> {
         let mut cmd = std::process::Command::new("make");
         cmd.arg("-C").arg(dir);
         if let Some(t) = target {
@@ -1025,21 +1955,37 @@ pub fn run_replay(dir: &std::path::Path, with_trace: bool) -> Result<ReplayRun, 
         if verilator.path.is_absolute() {
             cmd.arg(format!("VERILATOR={}", verilator.path.display()));
         }
-        // mununu#1196 — through the adapter's one waiting helper: no wall (mununu#1223), and a
-        // cancelled run ends the build or the simulation `make` started.
-        let (_status, stdout, stderr) = crate::adapter::run_to_end(&mut cmd)
-            .map_err(|e| format!("make: {e} (is `make` installed?)"))?;
+        // mununu#1196, mununu#1223 — through the adapter's one waiting helper, under the tool
+        // wall: a cancelled run ends the build or the simulation `make` started, and one that
+        // never returns is stopped and reported as its own outcome.
+        let what = match target {
+            Some("trace") => {
+                "the build and run of the replay testbench with waveforms (`make trace`)"
+            }
+            _ => "the build and run of the replay testbench (`make`)",
+        };
+        let (_status, stdout, stderr) = crate::adapter::run_tool_within(&mut cmd, what, wall)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    ReplayStop {
+                        timed_out: true,
+                        reason: e.to_string(),
+                    }
+                } else {
+                    format!("make: {e} (is `make` installed?)").into()
+                }
+            })?;
         Ok(format!("{stdout}{stderr}"))
     };
     let mut output = run(None)?;
     let mut parse = parse_replay_output(&output);
     if parse.matched.is_none() {
-        let tail: Vec<&str> = output.lines().rev().take(6).collect();
         return Err(format!(
             "the bench did not reach its verdict (verilator {}): {}",
             verilator.version,
-            tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
-        ));
+            first_error_and_tail(&output)
+        )
+        .into());
     }
     let mut vcd_bytes = None;
     if with_trace {
@@ -1059,11 +2005,12 @@ pub fn run_replay(dir: &std::path::Path, with_trace: bool) -> Result<ReplayRun, 
         .filter(|l| {
             *l == "MATCH"
                 || l.starts_with("MISMATCH (")
+                || l.starts_with("start values written from the trace")
                 || l.starts_with("cycle ")
                 || l.contains("Assertion failed")
                 || *l == "wrote replay.vcd"
         })
-        .map(|l| l.trim_start_matches("%Error: ").to_string())
+        .map(|l| assertion_line(l).to_string())
         // `make trace` re-runs the bench, so its verdict line repeats: keep one.
         .fold(Vec::<String>::new(), |mut acc, l| {
             if acc.last() != Some(&l) {
@@ -1113,6 +2060,7 @@ pub fn gtkwave_save(design: &ReplayDesign<'_>, cex: &ExactCounterexample) -> Str
         regs.push((name.clone(), v.bits()));
     }
     let sig = |name: &str, bits: u32| -> String {
+        let name = vcd_name(name);
         if bits <= 1 {
             format!("@28\nTOP.{}.{name}\n", design.top)
         } else {
@@ -1155,6 +2103,8 @@ mod run_tests {
     fn x1176_a_replay_in_a_directory_with_whitespace_is_refused_before_make_starts() {
         let dir = std::env::temp_dir().join("mununu x1176 replay");
         let err = run_replay(&dir, true).expect_err("refused");
+        assert!(!err.timed_out, "{err:?}");
+        let err = err.reason;
         assert!(err.contains("whitespace"), "{err}");
         assert!(err.contains("a limit of Verilator's build"), "{err}");
         assert!(!dir.exists(), "nothing was created");
@@ -1189,12 +2139,146 @@ mod run_tests {
             })
         );
         assert!(!bad.vcd_written);
+        // Verilator 5 writes the simulation time before `%Error:` (mununu#1207's transcript).
+        let timed = parse_replay_output(
+            "MATCH\n[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: 'assert' failed.\n",
+        );
+        assert_eq!(
+            timed.assertions,
+            vec!["gen.sv:14: Assertion failed in TOP.gen.p_small: 'assert' failed.".to_string()]
+        );
         let none = parse_replay_output(
             "%Error: Cannot find file containing module: 'x'\nmake: *** [obj_dir/Vx] Error 1\n",
         );
         assert_eq!(
             none.matched, None,
             "no verdict line means the bench never ran"
+        );
+    }
+
+    /// mununu#1223 — a bench stopped at the tool time limit is `timed-out`, with the limit and its
+    /// variable as the reason; a bench that could not be built or run stays `unavailable`.
+    #[test]
+    fn x1223_a_replay_stopped_at_the_tool_wall_is_timed_out_not_unavailable() {
+        use crate::trace::ReplayResultView;
+        let reason = crate::adapter::tool_wall_message(
+            "the build and run of the replay testbench (`make`)",
+            std::time::Duration::from_secs(900),
+        );
+        let stopped = ReplayResultView::from_run(
+            6,
+            None,
+            Err(ReplayStop {
+                timed_out: true,
+                reason: reason.clone(),
+            }),
+        );
+        assert_eq!(stopped.outcome, "timed-out");
+        assert_eq!(stopped.reason.as_deref(), Some(reason.as_str()));
+        assert!(stopped.assertion.is_none() && stopped.note.is_none());
+        let broken = ReplayResultView::from_run(6, None, Err("make: not found".to_string().into()));
+        assert_eq!(broken.outcome, "unavailable");
+    }
+
+    /// mununu#1207 and mununu#1255 — what a replay's result says, over what varies: how many
+    /// comparisons the bench made, what they said, whether the row has an assertion Verilator
+    /// should show failing, and what Verilator showed. `match` was the answer to a run that
+    /// compared nothing, and to a run in which the row's assertion did not fail.
+    #[test]
+    fn x1207_x1255_a_replay_says_what_it_compared_and_whether_the_assertion_fired() {
+        use crate::trace::{ReplayResultView, SourceLoc};
+        let run = |text: &str| ReplayRun {
+            parse: parse_replay_output(text),
+            vcd_bytes: None,
+            log: String::new(),
+            output: text.to_string(),
+            verilator_version: "5.055".to_string(),
+        };
+        let here = ExpectedAssertion {
+            at: Some(SourceLoc {
+                file: "gen.sv".to_string(),
+                line: 14,
+            }),
+        };
+        let unplaced = ExpectedAssertion { at: None };
+        let fired =
+            "MATCH\n[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: 'assert' failed.\n";
+        let fired_abs =
+            "MATCH\n[0] %Error: /w/rtl/gen.sv:14: Assertion failed in TOP.gen.p_small: x\n";
+        let other = "MATCH\n[0] %Error: gen.sv:9: Assertion failed in TOP.gen.p_other: x\n";
+        let other_file = "MATCH\n[0] %Error: again.sv:14: Assertion failed in TOP.gen.u.p: x\n";
+        let quiet = "MATCH\n";
+        let differs = "cycle 1: q = 0x1, trace says 0x0\nMISMATCH (1)\n";
+        // (checks, expected, output) → (outcome, assertion, a note is present)
+        #[allow(clippy::type_complexity)]
+        let cases: [(
+            usize,
+            Option<&ExpectedAssertion>,
+            &str,
+            &str,
+            Option<&str>,
+            bool,
+        ); 11] = [
+            (4, Some(&here), fired, "match", Some("fired"), false),
+            (4, Some(&here), fired_abs, "match", Some("fired"), false),
+            (4, Some(&unplaced), fired, "match", Some("fired"), false),
+            (4, Some(&here), quiet, "match", Some("not-fired"), true),
+            (4, Some(&here), other, "match", Some("another-fired"), true),
+            (
+                4,
+                Some(&here),
+                other_file,
+                "match",
+                Some("another-fired"),
+                true,
+            ),
+            (4, None, quiet, "match", None, false),
+            (4, None, fired, "match", None, false),
+            (
+                0,
+                Some(&here),
+                fired,
+                "nothing-compared",
+                Some("fired"),
+                true,
+            ),
+            (0, None, quiet, "nothing-compared", None, true),
+            (
+                4,
+                Some(&here),
+                differs,
+                "mismatch",
+                Some("not-fired"),
+                false,
+            ),
+        ];
+        for (checks, expected, text, outcome, assertion, noted) in cases {
+            let view = ReplayResultView::from_run(checks, expected, Ok(run(text)));
+            let what = format!("{checks} checks, {expected:?}, {text:?}: {view:?}");
+            assert_eq!(view.outcome, outcome, "{what}");
+            assert_eq!(view.assertion.as_deref(), assertion, "{what}");
+            assert_eq!(view.note.is_some(), noted, "{what}");
+        }
+        // The two sentences say what they are about, in the reader's words.
+        let quiet_row = ReplayResultView::from_run(4, Some(&here), Ok(run(quiet)));
+        let note = quiet_row.note.expect("a note");
+        assert!(
+            note.contains("gen.sv:14") && note.contains("cannot tell which"),
+            "{note}"
+        );
+        let empty = ReplayResultView::from_run(0, None, Ok(run(quiet)));
+        assert!(
+            empty
+                .note
+                .is_some_and(|n| n.contains("compared no register")),
+            "a run of 0 checks is not a match"
+        );
+        // A replay that could not run has neither.
+        let down =
+            ReplayResultView::from_run(4, Some(&here), Err("no verilator".to_string().into()));
+        assert_eq!(
+            (down.outcome.as_str(), down.assertion, down.note),
+            ("unavailable", None, None)
         );
     }
 
@@ -1224,8 +2308,11 @@ mod run_tests {
         let design = ReplayDesign {
             top: "pump_pair",
             clock: "clk",
-            reset: None,
+            resets: &[],
+            unread_resets: &[],
+            free_start: &[],
             sources: &sources,
+            include_dirs: &[],
             both_edges: false,
         };
         let gtkw = gtkwave_save(&design, &cex);

@@ -602,6 +602,11 @@ pub struct ModelDiagnostics {
     /// design and nothing from a `disable iff` (mununu#1339), which stays in its
     /// formula. Empty when no reset was declared.
     pub gated_resets: Vec<String>,
+    /// mununu#1347 — every register the model starts at any value, by the name the design
+    /// gives it: the whole list behind the `free-start-values` note (which shows the first
+    /// few). The replay bench writes the trace's start value into each. Empty when the design
+    /// initialises every register, and before the lift.
+    pub free_start_registers: Vec<String>,
     /// Flop-primitive modules that were cut (instantiated with no body) and for
     /// which verify-auto auto-injected a behavioral stub so the register
     /// survives the lift (H.C — e.g. OpenTitan's `prim_sparse_fsm_flop`). The
@@ -1341,6 +1346,27 @@ impl AutoVerifyReport {
         Some(trace)
     }
 
+    /// The assertion of the design a replay of `p`'s counterexample should show failing
+    /// (mununu#1255), or `None` when none is expected: `p` is not a violated `assert`, it is
+    /// an annotation or a template row (nothing Verilator compiles), or its counterexample is
+    /// a lasso or has no path. Asked by every surface that runs a replay.
+    pub fn replay_expected_assertion(
+        &self,
+        p: &PropertyVerdict,
+    ) -> Option<crate::adapter::verilator::replay::ExpectedAssertion> {
+        let cex = p.counterexample.as_ref()?;
+        let written_in_the_rtl =
+            !p.name.contains("ann_guarantee_") && self.template_form(&p.name).is_none();
+        (p.kind == SvaKind::Assert
+            && matches!(p.outcome, VerifyOutcome::Violated { .. })
+            && written_in_the_rtl
+            && !cex.prefix.is_empty()
+            && cex.cycle.is_empty())
+        .then(|| crate::adapter::verilator::replay::ExpectedAssertion {
+            at: self.property_source(&p.name).cloned(),
+        })
+    }
+
     pub fn property_source(&self, name: &str) -> Option<&crate::trace::SourceLoc> {
         self.diagnostics
             .property_sources
@@ -1405,6 +1431,9 @@ pub(crate) fn fill_declarations(
 ) {
     let mut undeclared: Vec<String> = Vec::new();
     let mut unassigned: Vec<String> = Vec::new();
+    // A cell is named as the model names it (`g$0.r`); the AST's index may spell a generate
+    // loop's index in brackets.
+    let flat = |n: &str| crate::adapter::btor2::parser::flat_name(n);
     match declarations {
         Ok(index) => {
             for s in &mut names.sources {
@@ -1412,14 +1441,19 @@ pub(crate) fn fill_declarations(
                     s.declared = index
                         .declared
                         .iter()
-                        .find(|(n, _)| *n == s.cell)
+                        .find(|(n, _)| *n == s.cell || flat(n) == s.cell)
                         .map(|(_, l)| l.clone());
                     if s.declared.is_none() {
                         undeclared.push(s.cell.clone());
                     }
                 }
                 if s.kind == "register" && s.assigned.is_empty() {
-                    s.assigned = index.flop_blocks.get(&s.cell).cloned().unwrap_or_default();
+                    s.assigned = index
+                        .flop_blocks
+                        .iter()
+                        .find(|(n, _)| **n == s.cell || flat(n) == s.cell)
+                        .map(|(_, l)| l.clone())
+                        .unwrap_or_default();
                     if s.assigned.is_empty() {
                         unassigned.push(s.cell.clone());
                     }
@@ -2777,6 +2811,7 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
          initializer (`logic q = 1'b0;`)."
     };
     let all = named(&mut free.iter().copied());
+    report.diagnostics.free_start_registers = all.clone();
     report.notes.push(VerificationNote {
         kind: KIND.to_string(),
         // A scope caveat, as on every other verb that reports the fact
@@ -6298,13 +6333,20 @@ pub(crate) struct SharedExtraction {
 pub(crate) fn extract_front(
     sources: &[(String, String)],
     opts: &VerifyAutoOptions,
-    params: &[(String, String)],
-    top: Option<&str>,
+    yosys_opts: &YosysOptions,
 ) -> Result<SharedExtraction, AdapterError> {
+    let (params, top) = (&yosys_opts.params[..], yosys_opts.top.as_deref());
+    // mununu#1445 — the directories the lift of this run is given for an `include
+    // (`--include-dir`): a header the lift finds there, this front end finds too.
+    let include_dirs = &yosys_opts.extra_include_dirs;
     // mununu#717 — the SAME `--param` overrides the lift applies, or the SVA describes the design
     // at its parameter defaults.
     let (mut extraction, declarations) =
-        crate::adapter::slang::extract::extract_sva_with_declarations(sources, params)?;
+        crate::adapter::slang::extract::extract_sva_with_declarations_in(
+            sources,
+            params,
+            include_dirs,
+        )?;
     // mununu#988 / mununu#1001 — the immediate assertions with the lines the user wrote, before
     // anything reads them: the assumption plan and the notes then name the same statements alike.
     extraction.immediate_assertions =
@@ -6531,7 +6573,7 @@ pub(crate) fn prepare_model(
         declarations,
         ann_scan,
         predicate_hints,
-    } = extract_front(sources, opts, &yosys_opts.params, yosys_opts.top.as_deref())?;
+    } = extract_front(sources, opts, yosys_opts)?;
     // Phase 4 — `assume` statements: split off, guarantees relativized (the monitor itself is
     // emitted below, once the expressions it reads are minted); a row whose annotation head says
     // `assumes=ignore` keeps its formula.
@@ -8141,6 +8183,48 @@ mod isolated_row_tests {
     use super::*;
     use crate::adapter::engine_isolate::{Isolated, IsolatedStop};
 
+    /// mununu#1243 — the note of a child the parent ended: a spent budget names the one setting
+    /// that set the deadline that bound, under every setter; a cancelled run names none and
+    /// does not say that time ran out.
+    #[test]
+    fn x1243_an_ended_child_names_the_one_setting_or_says_the_run_was_cancelled() {
+        use crate::adapter::run_budget::SetBy;
+        for set_by in SetBy::ALL {
+            for given_ms in [0, 250] {
+                let note = isolated_engine_stopped_note(
+                    "p",
+                    IsolatedStop::BudgetSpent { given_ms, set_by },
+                );
+                assert!(
+                    note.detail.contains(&set_by.remedy()),
+                    "{set_by:?}: {}",
+                    note.detail
+                );
+                for other in SetBy::ALL {
+                    if let Some(setting) = other.setting() {
+                        assert_eq!(
+                            note.detail.contains(setting),
+                            other == set_by,
+                            "under {set_by:?}, naming {setting}: {}",
+                            note.detail
+                        );
+                    }
+                }
+            }
+        }
+        let note = isolated_engine_stopped_note("p", IsolatedStop::RunCancelled);
+        assert!(
+            note.detail.contains("no time limit was reached") && !note.detail.contains("ran out"),
+            "{}",
+            note.detail
+        );
+        for by in SetBy::ALL {
+            if let Some(setting) = by.setting() {
+                assert!(!note.detail.contains(setting), "{}", note.detail);
+            }
+        }
+    }
+
     /// mununu#1196 — the seam between the isolation layer and the report: every way the child
     /// can end, and what the row says. A stop and a death are both `unknown`, and are told
     /// apart by the reason on the row and by the note's kind.
@@ -8164,11 +8248,17 @@ mod isolated_row_tests {
                 Some(("unknown", Some("engine-crashed"), Some("engine-isolation"))),
             ),
             (
-                Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms: 250 }),
+                Isolated::Stopped(IsolatedStop::BudgetSpent {
+                    given_ms: 250,
+                    set_by: crate::adapter::run_budget::SetBy::PropertyBudgetEnv,
+                }),
                 Some(stopped),
             ),
             (
-                Isolated::Stopped(IsolatedStop::BudgetSpent { given_ms: 0 }),
+                Isolated::Stopped(IsolatedStop::BudgetSpent {
+                    given_ms: 0,
+                    set_by: crate::adapter::run_budget::SetBy::PropertyBudgetEnv,
+                }),
                 Some(stopped),
             ),
             (Isolated::Stopped(IsolatedStop::RunCancelled), Some(stopped)),
@@ -19556,6 +19646,7 @@ module uart_tx(); endmodule"#;
                 state_register_count: 3,
                 blackboxed_modules: vec!["prim_sparse_fsm_flop".into()],
                 gated_resets: vec!["rst_ni=1".into()],
+                free_start_registers: Vec::new(),
                 auto_provided_stubs: vec!["prim_flop".into()],
                 ..Default::default()
             },
@@ -22068,6 +22159,7 @@ endmodule
                 state_register_count: 1,
                 blackboxed_modules: Vec::new(),
                 gated_resets: Vec::new(),
+                free_start_registers: Vec::new(),
                 auto_provided_stubs: Vec::new(),
                 ..Default::default()
             },
@@ -22132,6 +22224,7 @@ endmodule
                 state_register_count: 1,
                 blackboxed_modules: Vec::new(),
                 gated_resets: Vec::new(),
+                free_start_registers: Vec::new(),
                 auto_provided_stubs: Vec::new(),
                 ..Default::default()
             },
@@ -22826,6 +22919,7 @@ endmodule
             state_register_count: 0,
             blackboxed_modules: vec!["prim_sparse_fsm_flop".to_string()],
             gated_resets: Vec::new(),
+            free_start_registers: Vec::new(),
             auto_provided_stubs: Vec::new(),
             ..Default::default()
         };
@@ -22847,6 +22941,7 @@ endmodule
             state_register_count: 0,
             blackboxed_modules: Vec::new(),
             gated_resets: Vec::new(),
+            free_start_registers: Vec::new(),
             auto_provided_stubs: Vec::new(),
             ..Default::default()
         };
@@ -22864,6 +22959,7 @@ endmodule
             state_register_count: 3,
             blackboxed_modules: Vec::new(),
             gated_resets: Vec::new(),
+            free_start_registers: Vec::new(),
             auto_provided_stubs: Vec::new(),
             ..Default::default()
         };

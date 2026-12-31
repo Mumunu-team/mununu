@@ -1,3 +1,8 @@
+# SUSPENDED 2026-12-30 (the maintainer's ruling): only the `soundness` label asks for a cross-host
+# review until the Apache-2.0 release and the agent-facing release are both out. This file is
+# still read and checked by `scripts/pr_review_gate.py --control`; `PATH_TRIGGER = True` in that
+# script puts the trigger below back.
+#
 # Path prefixes whose change makes a pull request "sensitive" for the cross-host review gate
 # (docs/policies/cross-host-review.md). One prefix per line; a changed file is sensitive when its
 # path starts with one. Read by scripts/pr_review_gate.py. A pull request labelled `soundness`
@@ -31,10 +36,9 @@ crates/mununu-core/src/adapter/recoverability.rs
 crates/mununu-core/src/adapter/resume.rs
 crates/mununu-core/src/adapter/run_budget.rs
 crates/mununu-core/src/adapter/sts_ir.rs
-# What a server reads or runs on a caller's behalf, and the licence check:
+# What a server reads or runs on a caller's behalf:
 crates/mununu-core/src/deployment.rs
 crates/mununu-core/src/codesign/include_scan.rs
-crates/mununu-core/src/licence.rs
 # The gates themselves:
 .github/workflows/
 scripts/pr_review_gate.py

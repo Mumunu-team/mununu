@@ -1,7 +1,6 @@
 # mununu on-prem bundle — one container, one port (roadmap H5; docs/install.md § T1, deploy/README.md).
 #
 #   docker load -i mununu-bundle-<version>.tar.gz     # from the air-gap tarball, or `docker pull`
-#   cp /path/to/your/mununu.lic ./mununu.lic           # the licence file you were issued
 #   docker compose up -d
 #   open http://localhost:8080                          # the UI; the API is /api/v1 on the same port
 #
@@ -15,10 +14,7 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - ./mununu.toml:/etc/mununu/mununu.toml:ro
-      - ./mununu.lic:/etc/mununu/mununu.lic:ro
       - ./work:/work
-      # Opt-in usage ledger (set `ledger = "/var/lib/mununu/usage.ndjson"` in mununu.toml too):
-      # - ./ledger:/var/lib/mununu
     # The memory ceiling (MUNUNU_MAX_PROCESS_MEMORY_BYTES, auto) fires at 80 % of this limit and the
     # remaining properties abstain with a note instead of the kernel killing the container.
     mem_limit: 16g

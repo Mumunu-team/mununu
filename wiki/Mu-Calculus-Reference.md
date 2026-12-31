@@ -132,7 +132,14 @@ There exists an uncontrollable transition leading to a state satisfying `phi`. T
 
 ## Nondeterminism and Controllability (Skolem Paradigm)
 
-Mununu's evaluator uses the **Skolem paradigm** for handling nondeterministic transitions. The key semantics:
+There are two diamonds, and they read nondeterminism differently:
+
+- **The bare diamond `<> φ`** is the standard existential one: *some* successor satisfies `φ`. It asks whether a path exists, and says nothing about who chooses it.
+- **A controllability-scoped diamond**, `<(ctrl = controllable)> φ` (or `<(ctrl = environment)> φ`), uses the **Skolem paradigm** described below: the player picks a label, and every outcome of that label must satisfy `φ`.
+
+Use the bare diamond for "can this be reached at all"; use the scoped one for "can the controller force it". The rest of this section is about the scoped diamond and the scoped box.
+
+The Skolem paradigm, for nondeterministic transitions under a scoped modality:
 
 - The **controller chooses a LABEL** (action), not a specific transition
 - **Nondeterministic outcomes** (multiple transitions with the same label to different targets) are always **adversarial** — ALL outcomes must satisfy the formula
@@ -147,8 +154,9 @@ Mununu's evaluator uses the **Skolem paradigm** for handling nondeterministic tr
 - **Nondeterministic** (multiple targets per label): outcome is adversarial for BOTH players
 
 Example: state S0 with transitions `risky → Good` and `risky → Bad` (both controllable, same label):
-- `mu X. (Good || <> X)` → S0 does NOT satisfy (controller can't guarantee Good — Bad might happen)
-- `mu X. (Good || Bad || <> X)` → S0 DOES satisfy (both outcomes are acceptable)
+- `mu X. (Good || <(ctrl = controllable)> X)` → S0 does NOT satisfy (controller can't guarantee Good — Bad might happen)
+- `mu X. (Good || Bad || <(ctrl = controllable)> X)` → S0 DOES satisfy (both outcomes are acceptable)
+- `mu X. (Good || <> X)` → S0 DOES satisfy: the bare diamond asks only that some `risky` step reaches Good
 
 ## Turn-Based Game Encoding (TLSF/AIGER Adapter)
 

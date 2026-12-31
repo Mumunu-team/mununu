@@ -1139,8 +1139,8 @@ enum Commands {
         #[command(subcommand)]
         command: Box<Btor2Command>,
     },
-    /// The deployment's licence (Track H1): the signed `mununu.lic` file and its status. A
-    /// licence never touches a verdict; this reports, it does not gate.
+    /// The licence mununu is under (Apache-2.0). No licence file is read and nothing is gated;
+    /// this reports.
     #[command(alias = "license")]
     Licence {
         #[command(subcommand)]
@@ -1150,9 +1150,10 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 enum LicenceCommand {
-    /// Print the licence status: licensee, tier, expiry, days left, the signature verdict and
-    /// where the file was found (`[licensing] file` in mununu.toml, `MUNUNU_LICENSE_FILE`, or
-    /// `/etc/mununu/mununu.lic`). The same document as `GET /api/v1/licence`.
+    /// Print the licence (Apache-2.0, open source) and one note per setting of the removed
+    /// licence file or usage ledger this deployment still carries (`[licensing]` in mununu.toml,
+    /// `MUNUNU_LICENSE_FILE`, `/etc/mununu/mununu.lic`, `MUNUNU_USAGE_LEDGER`); each is ignored.
+    /// The same document as `GET /api/v1/licence`.
     Status {
         /// Output as JSON instead of human-readable text.
         #[arg(long)]
@@ -2244,13 +2245,14 @@ enum CodesignCommand {
     /// each imported field start empty — CMSIS-SVD does not carry that
     /// information, and the user authors it post-import.
     ImportSvd(CodesignImportSvdArgs),
-    /// Extract C function declarations + their `@mununu_*` annotations
-    /// from a C source file via a `clang -ast-dump=json` shell-out.
+    /// Extract the functions of a C source file and their register
+    /// accesses, from the LLVM IR clang writes for it (`clang -O0
+    /// -emit-llvm`; clang 15 or newer).
     ///
-    /// Document C task C5, slice 2.a. Emits one record per function
-    /// (with attached annotations) plus a list of orphan annotations.
-    /// Function bodies are NOT modelled into an automaton yet — that's
-    /// slice 2.b.
+    /// Emits one record per function. With `--register-map`, each
+    /// function's volatile loads and stores are matched to the map's
+    /// registers; with `--synthesize-automaton` as well, each function
+    /// with such an access gets a CTXDSL automaton.
     ExtractC(CodesignExtractCArgs),
     /// Emit a CMSIS-DEVICE-style C header for one peripheral from an
     /// SVD file. Phase L8 — lets `mununu codesign extract-c` consume
@@ -3671,7 +3673,6 @@ fn main() {
             std::process::exit(1);
         }
     }
-    enforce_licence(&cli);
     STRICT.store(
         strict_from(cli.strict, std::env::var("MUNUNU_STRICT").ok().as_deref()),
         std::sync::atomic::Ordering::Relaxed,
@@ -3679,32 +3680,6 @@ fn main() {
     if let Err(err) = dispatch(cli.command) {
         eprintln!("{err}");
         std::process::exit(1);
-    }
-}
-
-/// Track H1b — the licence policy, applied once at start-up and nowhere else (a licence never
-/// touches a verdict): `valid` runs; the evaluation term and `grace` run with one stderr line;
-/// `expired` (a file past its grace days, or the evaluation term over) exits 1 with the renewal
-/// text — for `mununu server` that is "refuses to start". `mununu licence status` is never
-/// refused, so the reason is always readable. `--quiet` hides the evaluation line (it is
-/// informational and CI logs would carry it on every run), never the grace or refusal lines.
-fn enforce_licence(cli: &Cli) {
-    use mununu_core::licence::{Decision, LicenceState, decide, status};
-    if matches!(cli.command, Commands::Licence { .. }) {
-        return;
-    }
-    let status = status();
-    match decide(&status) {
-        Decision::Run => {}
-        Decision::Warn(line) => {
-            if !(cli.quiet && status.state == LicenceState::Evaluation) {
-                eprintln!("mununu: {line}");
-            }
-        }
-        Decision::Refuse(line) => {
-            eprintln!("mununu: {line}");
-            std::process::exit(1);
-        }
     }
 }
 
@@ -5100,7 +5075,18 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
                         Err(
                             e @ (native_bmc::BmcError::BudgetExpired { .. }
                             | native_bmc::BmcError::ResourceLimit { .. }),
-                        ) => ("unknown", None, "native-bmc", Some(format!("stopped: {e}"))),
+                        ) => {
+                            // mununu#1243 — the flag set both the deadline and the allowance
+                            // per check, so either stop closes with it.
+                            let remedy =
+                                mununu_core::adapter::run_budget::SetBy::TimeoutFlag.remedy();
+                            (
+                                "unknown",
+                                None,
+                                "native-bmc",
+                                Some(format!("stopped: {e}; {remedy}")),
+                            )
+                        }
                         Err(e) => return Err(format!("bmc-only: {e}")),
                     }
                 }
@@ -5143,12 +5129,24 @@ fn btor2_verify(args: Btor2VerifyArgs) -> Result<(), String> {
                     }
                     SatBmcOutcome::NoCounterexample { .. } => ("unknown", None, "sat-bmc", None),
                     // Silence is a defect: a search that stopped short says at which depth and why.
-                    SatBmcOutcome::Stopped { depth, reason } => (
-                        "unknown",
-                        None,
-                        "sat-bmc",
-                        Some(format!("stopped at depth {depth}: {reason}")),
-                    ),
+                    SatBmcOutcome::Stopped { depth, reason } => {
+                        // mununu#1243 — a deadline here is `--timeout-ms`'s: with no flag there
+                        // is none.
+                        use mununu_core::adapter::btor2::aig::{BUILD_DEADLINE, DEADLINE_REACHED};
+                        let at_deadline =
+                            reason == DEADLINE_REACHED || reason.starts_with(BUILD_DEADLINE);
+                        let remedy = at_deadline
+                            .then(|| mununu_core::adapter::run_budget::SetBy::TimeoutFlag.remedy());
+                        (
+                            "unknown",
+                            None,
+                            "sat-bmc",
+                            Some(match remedy {
+                                Some(r) => format!("stopped at depth {depth}: {reason}; {r}"),
+                                None => format!("stopped at depth {depth}: {reason}"),
+                            }),
+                        )
+                    }
                 }
             }
         };
@@ -5707,18 +5705,11 @@ fn sv_verify_auto(args: SvVerifyAutoArgs) -> Result<(), String> {
         }
         return Ok(());
     }
-    let started = std::time::Instant::now();
     let outcome = verify_auto(&sources, &yopts, &opts);
-    // Track H3 — one usage-ledger record per run, success or failure, written HERE: below, the
-    // CI gate exits the process, and a record written after it would be lost on every red run.
-    // Counts and identities only, never design content (`usage_ledger`'s key-set test).
-    if let Some(lost) = mununu_core::usage_ledger::record_run(
-        "sv verify-auto",
-        mununu_core::usage_ledger::Surface::Cli,
-        outcome.as_ref().ok(),
-        started,
-    ) {
-        eprintln!("warning: {lost}");
+    // A deployment that still asks for the removed usage ledger is told on stderr, where the
+    // failed write used to be reported; stdout and the JSON report are free of it.
+    if let Some(note) = mununu_core::licence::retired_ledger_note() {
+        eprintln!("warning: {note}");
     }
     let report = outcome.map_err(|e| format!("sv verify-auto: {}", e.message))?;
 
@@ -6232,6 +6223,10 @@ fn render_verify_auto_text(
                         "        replay: unavailable — {}",
                         result.reason.as_deref().unwrap_or("no reason recorded")
                     ),
+                    "timed-out" => println!(
+                        "        replay: timed out — {}",
+                        result.reason.as_deref().unwrap_or("no reason recorded")
+                    ),
                     outcome => {
                         let first = result
                             .first_mismatch
@@ -6243,14 +6238,35 @@ fn render_verify_auto_text(
                                 )
                             })
                             .unwrap_or_default();
-                        println!(
-                            "        replay: {outcome} — {} of {} checks disagree{first}; verilator {}",
-                            result.mismatches,
-                            result.checks,
-                            result.verilator.as_deref().unwrap_or("?")
-                        );
+                        if outcome == "nothing-compared" {
+                            println!(
+                                "        replay: nothing compared — 0 checks; verilator {}",
+                                result.verilator.as_deref().unwrap_or("?")
+                            );
+                        } else {
+                            println!(
+                                "        replay: {outcome} — {} of {} checks disagree{first}; verilator {}",
+                                result.mismatches,
+                                result.checks,
+                                result.verilator.as_deref().unwrap_or("?")
+                            );
+                        }
                         for a in &result.assertions {
                             println!("        replay assertion: {a}");
+                        }
+                        // mununu#1255 — the row's assertion not failing is a line, not the
+                        // absence of one.
+                        match result.assertion.as_deref() {
+                            Some("not-fired") => {
+                                println!("        replay assertion: did not fire")
+                            }
+                            Some("another-fired") => {
+                                println!("        replay assertion: this row's did not fire")
+                            }
+                            _ => {}
+                        }
+                        if let Some(note) = &result.note {
+                            println!("        replay note: {note}");
                         }
                         match result.vcd_bytes {
                             Some(b) => println!(
@@ -7219,8 +7235,15 @@ fn codesign_extract_c(args: CodesignExtractCArgs) -> Result<(), String> {
         synthesize_automaton: args.synthesize_automaton,
         driver_mode: args.driver_mode,
     };
-    let extraction =
-        extract_c_via_llvm(&args.file, &opts).map_err(|e| format!("C extraction failed: {e}"))?;
+    let extraction = extract_c_via_llvm(&args.file, &opts).map_err(|e| {
+        // mununu#1405 — the setting named is this verb's own (mununu#1106).
+        let remedy = if e.wants_another_clang() {
+            " Put a clang 15 or newer first on PATH, or pass `--clang <path>`."
+        } else {
+            ""
+        };
+        format!("C extraction failed: {e}{remedy}")
+    })?;
     if args.strict && !extraction.warnings.is_empty() {
         for w in &extraction.warnings {
             eprintln!("warning: {w}");
@@ -10967,8 +10990,8 @@ fn handle_library(command: LibraryCommand) -> Result<(), String> {
     }
 }
 
-/// `mununu licence status [--json]` — Track H1. Every state exits 0, and this command is the one
-/// `enforce_licence` never refuses: the reason a run was refused is always readable here.
+/// `mununu licence status [--json]`: the licence mununu is under, and what this deployment still
+/// carries of the removed licence file and usage ledger. Always exits 0.
 fn handle_licence(command: LicenceCommand) -> Result<(), String> {
     let LicenceCommand::Status { json } = command;
     let status = mununu_core::licence::status();
@@ -10985,66 +11008,13 @@ fn handle_licence(command: LicenceCommand) -> Result<(), String> {
 
 /// The human-readable form of a licence status.
 fn render_licence_status(status: &mununu_core::licence::LicenceStatus) -> String {
-    use mununu_core::licence::{LicenceState, Tier};
+    use mununu_core::licence::LicenceState;
     let state = match status.state {
-        LicenceState::Valid => "valid",
-        LicenceState::Grace => "grace",
-        LicenceState::Expired => "expired",
-        LicenceState::Invalid => "invalid",
-        LicenceState::Evaluation => "evaluation",
-        LicenceState::Missing => "missing",
+        LicenceState::OpenSource => "open source; no licence file is needed or read",
     };
-    let mut out = match &status.reason {
-        Some(reason) => format!("licence: {state} — {reason}\n"),
-        None => format!("licence: {state}\n"),
-    };
-    if let Some(t) = &status.evaluation {
-        let left = if t.days_left >= 0 {
-            format!("{} days left", t.days_left)
-        } else {
-            format!("ended {} days ago", -t.days_left)
-        };
-        out.push_str(&format!(
-            "  evaluation: started {} (first run on this host), ends {} ({left})\n",
-            t.started, t.ends
-        ));
-    }
-    if let Some(c) = &status.claims {
-        let tier = match c.tier {
-            Tier::Evaluation => "evaluation",
-            Tier::Team => "team",
-        };
-        out.push_str(&format!(
-            "  licensee:  {} (team {})\n",
-            c.licensee, c.team_id
-        ));
-        out.push_str(&format!("  tier:      {tier}\n"));
-        out.push_str(&format!("  issued:    {}\n", c.issued));
-        match status.days_left {
-            Some(d) if d >= 0 => {
-                out.push_str(&format!("  expires:   {} ({d} days left)\n", c.expires))
-            }
-            Some(d) => out.push_str(&format!(
-                "  expires:   {} ({} days ago; {} grace days)\n",
-                c.expires, -d, c.grace_days
-            )),
-            None => out.push_str(&format!("  expires:   {}\n", c.expires)),
-        }
-        out.push_str(&format!("  key id:    {}\n", c.key_id));
-    }
-    if let Some(source) = &status.source {
-        out.push_str(&format!("  source:    {source}\n"));
-    }
-    if let Some(note) = &status.note {
+    let mut out = format!("licence: {} ({state})\n", status.licence);
+    for note in &status.notes {
         out.push_str(&format!("  note:      {note}\n"));
-    }
-    // H3 — the usage ledger is opt-in; say where it is, or how to turn it on.
-    match &status.ledger {
-        Some(path) => out.push_str(&format!("  ledger:    {path}\n")),
-        None => out.push_str(
-            "  ledger:    off (opt-in: `[licensing] ledger = \"usage.ndjson\"` in mununu.toml, or \
-             MUNUNU_USAGE_LEDGER)\n",
-        ),
     }
     out
 }
@@ -11178,7 +11148,7 @@ fn emit_replay_testbenches(
 ) -> Result<std::collections::BTreeMap<String, CliReplayRow>, String> {
     use mununu_core::adapter::verilator::replay::{
         BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench, gtkwave_save,
-        has_path, run_replay,
+        has_path, held_resets, run_replay,
     };
     let mut emitted = std::collections::BTreeMap::new();
     let clock = match &args.tb_clock {
@@ -11195,11 +11165,9 @@ fn emit_replay_testbenches(
             .ok_or("--emit-testbench: no clock port found; name it with --tb-clock")?,
     };
     // `rst_n=1` is the reset pinned INACTIVE: active is the other value.
-    let reset = report.diagnostics.gated_resets.first().and_then(|g| {
-        let (name, inactive) = g.split_once('=')?;
-        let inactive: u64 = inactive.trim().parse().ok()?;
-        Some((name.trim().to_string(), u64::from(inactive == 0)))
-    });
+    // mununu#1341 — every reset the run held, through the one conversion (`rst_n=1` is the
+    // reset pinned INACTIVE: active is the other value).
+    let (resets, unread_resets) = held_resets(&report.diagnostics.gated_resets);
     let file = args
         .lift
         .file
@@ -11215,11 +11183,41 @@ fn emit_replay_testbenches(
             .unwrap_or("top")
             .to_string()
     });
+    // mununu#1323 — `--include-dir` reaches the bench as it reaches the lift, resolved like
+    // the sources.
+    let given: Vec<String> = args
+        .lift
+        .include_dirs
+        .iter()
+        .map(|p| {
+            std::fs::canonicalize(p)
+                .unwrap_or(p.clone())
+                .display()
+                .to_string()
+        })
+        .collect();
+    let include_dirs = mununu_core::adapter::verilator::replay::include_dirs(&paths, &given);
+    // The files the bench compiles: the ones no other listed file includes, packages first.
+    // Each path's own text is read here (the lift's list can hold files this Makefile does not
+    // name); one that cannot be read is kept as a file to compile, and Verilator says why.
+    let texts: Vec<String> = paths
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+        .collect();
+    let listed: Vec<(String, &str)> = paths
+        .iter()
+        .cloned()
+        .zip(texts.iter().map(String::as_str))
+        .collect();
+    let units = mununu_core::adapter::verilator::replay::compile_units(&listed);
     let design = ReplayDesign {
         top: &top,
         clock: &clock,
-        reset: reset.as_ref().map(|(n, a)| (n.as_str(), *a)),
-        sources: &paths,
+        resets: &resets,
+        unread_resets: &unread_resets,
+        free_start: &report.diagnostics.free_start_registers,
+        sources: &units,
+        include_dirs: &include_dirs,
         both_edges: report.one_step_per_clock_period(),
     };
     // mununu#1176 — whether a bench can be generated at all depends on the design's names, not
@@ -11294,13 +11292,17 @@ fn emit_replay_testbenches(
         // verdict to the row.
         let result = args.replay.then(|| {
             let run = match &dir_refusal {
-                Some(why) => Err(why.clone()),
+                Some(why) => Err(why.clone().into()),
                 None => run_replay(&out, true),
             };
             if let Ok(r) = &run {
                 let _ = std::fs::write(out.join("replay.log"), &r.output);
             }
-            mununu_core::trace::ReplayResultView::from_run(bench.checks, run)
+            mununu_core::trace::ReplayResultView::from_run(
+                bench.checks,
+                report.replay_expected_assertion(p).as_ref(),
+                run,
+            )
         });
         emitted.insert(
             p.name.clone(),
@@ -12191,71 +12193,31 @@ fn internal_engine_eval(args: InternalEngineEvalArgs) -> Result<(), String> {
 
 #[cfg(test)]
 mod build_identity_tests {
-    /// mununu#715 — the version line is the package version, then the short commit and a
-    /// `-dirty` marker when the build knew them, and nothing else.
     #[test]
-    fn the_licence_status_renders_every_field_it_has() {
-        use mununu_core::licence::{Day, LicenceClaims, LicenceState, LicenceStatus, Tier};
-        let missing = LicenceStatus::missing("cannot create /x/.mununu: read-only");
-        let text = crate::render_licence_status(&missing);
-        assert!(
-            text.starts_with("licence: missing — no licence file"),
-            "{text}"
-        );
-        assert!(!text.contains("licensee:"));
-        // The evaluation term renders its own line.
-        let today = Day::parse("2026-11-08").unwrap();
-        let eval = LicenceStatus::on_evaluation(today, Day(today.0 + 10));
-        let text = crate::render_licence_status(&eval);
-        assert!(
-            text.starts_with("licence: evaluation — no licence file"),
-            "{text}"
-        );
-        assert!(
-            text.contains("  evaluation: started 2026-11-08 (first run on this host), ends 2026-12-07 (19 days left)\n"),
-            "{text}"
-        );
-        let valid = LicenceStatus {
-            state: LicenceState::Valid,
-            source: Some("/etc/mununu/mununu.lic".into()),
-            claims: Some(LicenceClaims {
-                licensee: "Example Ltd".into(),
-                team_id: "example-hw".into(),
-                tier: Tier::Team,
-                issued: "2026-11-08".into(),
-                expires: "2027-11-08".into(),
-                grace_days: 14,
-                key_id: "mununu-2026-11".into(),
-            }),
-            days_left: Some(365),
-            reason: None,
-            note: None,
-            evaluation: None,
-            ledger: None,
+    fn the_licence_status_renders_the_licence_and_every_note() {
+        use mununu_core::licence::{LicenceState, LicenceStatus};
+        let mut status = LicenceStatus {
+            state: LicenceState::OpenSource,
+            licence: "Apache-2.0".into(),
+            notes: Vec::new(),
         };
-        let text = crate::render_licence_status(&valid);
-        for line in [
-            "licence: valid\n",
-            "  licensee:  Example Ltd (team example-hw)\n",
-            "  tier:      team\n",
-            "  expires:   2027-11-08 (365 days left)\n",
-            "  key id:    mununu-2026-11\n",
-            "  source:    /etc/mununu/mununu.lic\n",
-        ] {
-            assert!(text.contains(line), "missing {line:?} in:\n{text}");
-        }
-        let expired = LicenceStatus {
-            state: LicenceState::Expired,
-            days_left: Some(-20),
-            note: Some("issued 2099-01-01 is after today".into()),
-            ..valid
-        };
-        let text = crate::render_licence_status(&expired);
-        assert!(text.contains("licence: expired\n"), "{text}");
-        assert!(text.contains("(20 days ago; 14 grace days)"), "{text}");
-        assert!(text.contains("  note:      issued 2099-01-01"), "{text}");
+        assert_eq!(
+            crate::render_licence_status(&status),
+            "licence: Apache-2.0 (open source; no licence file is needed or read)\n"
+        );
+        status.notes = vec!["first".into(), "second".into()];
+        assert_eq!(
+            crate::render_licence_status(&status),
+            concat!(
+                "licence: Apache-2.0 (open source; no licence file is needed or read)\n",
+                "  note:      first\n",
+                "  note:      second\n",
+            )
+        );
     }
 
+    /// mununu#715 — the version line is the package version, then the short commit and a
+    /// `-dirty` marker when the build knew them, and nothing else.
     #[test]
     fn the_version_line_carries_the_build_identity_when_known() {
         let line = env!("MUNUNU_VERSION_LINE");

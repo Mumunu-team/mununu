@@ -1,8 +1,9 @@
 # The verdict every project under examples/verify gives (mununu#1400).
 #
 # One line per property: <directory of the verify.toml, under examples/verify> <property> <outcome>.
-# A project that needs a tool the test host may lack has one line, <directory> needs <tool>, and no
-# verdict is recorded for it (the two clang projects: mununu#1405). Read by crates/mununu-core/tests/adapters/shipped_verify_projects.rs,
+# A project that needs a tool the test host may lack has one more line, <directory> needs <tool>:
+# the two clang projects, whose verdicts are those of clang 17.0.6 and which a host with no clang,
+# or one older than 15, refuses by name (mununu#1405). Read by crates/mununu-core/tests/adapters/shipped_verify_projects.rs,
 # which fails on a project with no line here, on a line with no project, and on a verdict that
 # differs. A change that moves a verdict changes its line in the same pull request.
 
@@ -52,7 +53,12 @@ rv5_4core_parameterised core_3_can_finish holds
 sv_multi_module system_alive holds
 sv_multi_module consumer_reacts holds
 uart_codesign_chaotic needs clang
+uart_codesign_chaotic firmware_reaches_sending holds
+uart_codesign_chaotic safety_holds_under_chaotic_stub holds
 uart_codesign_protocol_spec needs clang
+uart_codesign_protocol_spec firmware_reaches_sending holds
+uart_codesign_protocol_spec peripheral_reaches_transmitting holds
+uart_codesign_protocol_spec safety_protocol_respected holds
 v0_mesi_2agent mesi_coherence_invariant holds
 v0_mesi_2agent deadlock_freedom holds
 v10_mem_fabric_client_mux/v1 duplicate_issue_reachable violated

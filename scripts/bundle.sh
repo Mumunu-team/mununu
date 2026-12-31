@@ -29,13 +29,22 @@ done
 echo "== image"
 docker build -f docker/Dockerfile.bundle -t "mununu-bundle:$ver" \
   --build-arg MUNUNU_BUILD_SHA="$sha" --build-arg MUNUNU_BUILD_DIRTY="$dirty" .
+# The first run deploy/README.md documents, on the image just built: the binary starts, loads Z3
+# and decides the packaged example. Exit 2 is the code of a violated property.
+echo "== first run in the image"
+set +e
+first=$(docker run --rm --entrypoint mununu "mununu-bundle:$ver" --quiet btor2 verify /usr/share/mununu/examples/first-run/safety_demo.btor)
+rc=$?
+set -e
+[ "$rc" = 2 ] && grep -qF '"outcome": "violated"' <<<"$first" \
+  || { echo "bundle.sh: the first-run command exited $rc without \"outcome\": \"violated\"" >&2; exit 1; }
 echo "== tarball"
 mkdir -p "$out"
 docker save "mununu-bundle:$ver" | gzip > "$out/mununu-bundle-$ver.tar.gz"
 ( cd "$out" && shasum -a 256 "mununu-bundle-$ver.tar.gz" > "mununu-bundle-$ver.tar.gz.sha256" )
-cp deploy/compose.yaml deploy/mununu.toml deploy/README.md deploy/NOTICE.md LICENSE THIRD_PARTY.md "$out/"
+cp deploy/compose.yaml deploy/mununu.toml deploy/README.md deploy/NOTICE.md LICENSE NOTICE THIRD_PARTY.md "$out/"
 cp docs/licensing.md "$out/LICENSING.md"
 mkdir -p "$out/LICENSES" && cp LICENSES/* "$out/LICENSES/"
 echo "== done"
 ls -l "$out"
-echo "install: see $out/README.md (docker load, the three files, docker compose up -d)"
+echo "install: see $out/README.md (docker load, the two files, docker compose up -d)"

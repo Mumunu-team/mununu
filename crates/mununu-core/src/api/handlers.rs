@@ -132,18 +132,19 @@ fn check_verify_auto_engine(value: Option<&str>) -> ApiResult<()> {
     )
 }
 
-/// Health check endpoint. `licence` is the three-field summary (state, tier, expires) so
-/// mununu-ui and an orchestrator read the licence state with no second call (Track H1).
+/// Health check endpoint. `licence` is the constant summary (`open-source`, `Apache-2.0`): no
+/// licence file is read, and the field stays so a client that reads it keeps finding it.
 pub async fn health_check() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
         "service": "mununu-api",
-        "licence": crate::licence::status().summary(),
+        "licence": crate::licence::summary(),
     }))
 }
 
-/// `GET /api/v1/licence` — the deployment's licence status, the same type `mununu licence
-/// status --json` prints (Track H1). Informational: every state answers 200.
+/// `GET /api/v1/licence` — the licence mununu is under, the same document `mununu licence
+/// status --json` prints, with a note per setting of the removed licence file or usage ledger
+/// this deployment still carries.
 pub async fn licence_handler() -> Json<crate::licence::LicenceStatus> {
     Json(crate::licence::status())
 }
@@ -2572,7 +2573,7 @@ fn attach_testbenches(
 ) -> ApiResult<()> {
     use crate::adapter::verilator::replay::{
         BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench, gtkwave_save,
-        has_path, run_replay,
+        has_path, held_resets, run_replay,
     };
     use crate::trace::ReplayResultView;
     let clock = match &request.tb_clock {
@@ -2592,11 +2593,9 @@ fn attach_testbenches(
                 details: None,
             })?,
     };
-    let reset = report.diagnostics.gated_resets.first().and_then(|g| {
-        let (name, inactive) = g.split_once('=')?;
-        let inactive: u64 = inactive.trim().parse().ok()?;
-        Some((name.trim().to_string(), u64::from(inactive == 0)))
-    });
+    // mununu#1341 — every reset the run held, through the one conversion (`rst_n=1` is the
+    // reset pinned INACTIVE: active is the other value).
+    let (resets, unread_resets) = held_resets(&report.diagnostics.gated_resets);
     let top = request
         .lift
         .top
@@ -2616,11 +2615,27 @@ fn attach_testbenches(
                 .map(|f| f.name.clone()),
         )
         .collect();
+    // mununu#1323 — the request's sources are staged by name beside the Makefile, so each
+    // name's own directory is where an `include of its neighbours resolves; the files the
+    // bench compiles are the ones no other includes, packages first.
+    let include_dirs = crate::adapter::verilator::replay::include_dirs(&sources, &[]);
+    let texts = std::iter::once(request.lift.source.as_str()).chain(
+        request
+            .lift
+            .additional_sources
+            .iter()
+            .map(|f| f.content.as_str()),
+    );
+    let listed: Vec<(String, &str)> = sources.iter().cloned().zip(texts).collect();
+    let units = crate::adapter::verilator::replay::compile_units(&listed);
     let design = ReplayDesign {
         top: &top,
         clock: &clock,
-        reset: reset.as_ref().map(|(n, a)| (n.as_str(), *a)),
-        sources: &sources,
+        resets: &resets,
+        unread_resets: &unread_resets,
+        free_start: &report.diagnostics.free_start_registers,
+        sources: &units,
+        include_dirs: &include_dirs,
         both_edges: report.one_step_per_clock_period(),
     };
     // mununu#1176 — whether a bench can be generated at all is a property of the request's
@@ -2694,14 +2709,20 @@ fn attach_testbenches(
                 }
                 Ok(dir)
             });
-            let run = staged.and_then(|dir| run_replay(dir, true));
+            let run = staged
+                .map_err(crate::adapter::verilator::replay::ReplayStop::from)
+                .and_then(|dir| run_replay(dir, true));
             if let Ok(dir) = &dir
                 && crate::adapter::env_var::read("MUNUNU_KEEP_VERILATOR_TMP").is_none()
             {
                 // Best effort: the scratch copy is not part of the response.
                 let _ = std::fs::remove_dir_all(dir);
             }
-            ReplayResultView::from_run(bench.checks, run)
+            ReplayResultView::from_run(
+                bench.checks,
+                report.replay_expected_assertion(p).as_ref(),
+                run,
+            )
         });
         if let Some(trace) = row.trace.as_mut() {
             trace.replay = Some(TraceReplay {
@@ -2829,17 +2850,11 @@ fn sv_verify_auto_handler_impl(
     use crate::planner::verify_auto;
 
     let (sources, yopts, opts) = sv_verify_auto_inputs(&request)?;
-    let started = std::time::Instant::now();
     let outcome = verify_auto(&sources, &yopts, &opts);
-    // Track H3 — one usage-ledger record per run, success or failure; a failed write reaches the
-    // operator in the server log and never the client (the run is unaffected).
-    if let Some(lost) = crate::usage_ledger::record_run(
-        "sv verify-auto",
-        crate::usage_ledger::Surface::Api,
-        outcome.as_ref().ok(),
-        started,
-    ) {
-        tracing::warn!("{lost}");
+    // A deployment that still asks for the removed usage ledger is told in the server log,
+    // where the failed write used to be reported; never the client.
+    if let Some(note) = crate::licence::retired_ledger_note() {
+        tracing::warn!("{note}");
     }
     let report = outcome.map_err(|e| ApiError::BadRequest {
         message: format!("verify-auto: {}", e.message),
@@ -8588,6 +8603,183 @@ endmodule
             auto["diagnostics"]["memory_range"]["guarded"], 1,
             "the tally reaches the response: {:#}",
             auto["diagnostics"]
+        );
+    }
+
+    /// mununu#1341 and mununu#1347 end to end: `sv/verify-auto` with `emit_testbench` and
+    /// `replay`, the counterexample replayed on the RTL under Verilator. No test ran a replay
+    /// through a verb before this one.
+    ///
+    /// | the design | on the parent | now |
+    /// |---|---|---|
+    /// | two declared resets, each the reset of one counter | the bench drove `clr` only: `a` stayed in reset, MISMATCH (2) from cycle 1 | both driven: MATCH, and the design's assertion fires |
+    /// | no reset; `c` is never initialised and the trace starts it at a value of its own | `c = 0x0, trace says 0x3`: MISMATCH at cycle 0, no reason | the bench writes the start value: MATCH, and the log says one register was written |
+    #[test]
+    #[ignore = "requires yosys-slang + verilator (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1341_x1347_the_replay_starts_the_rtl_where_the_trace_starts() {
+        let replayed = |design: &str, resets: Value| -> Value {
+            let auto = body(sv_verify_auto_handler_impl(request(
+                &lift_of(design, false),
+                json!({ "resets": resets, "emit_testbench": true, "replay": true }),
+            )))
+            .unwrap_or_else(|refusal| panic!("{refusal}"));
+            let row = auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["outcome"] == "violated")
+                .unwrap_or_else(|| panic!("no violated row: {auto:#}"))
+                .clone();
+            let replay = row["trace"]["replay"].clone();
+            assert!(replay.is_object(), "the row carries a replay: {row:#}");
+            replay
+        };
+
+        let two_resets = "\
+module top(input logic clk, input logic rst_n, input logic clr, input logic go, output logic [1:0] a, output logic [1:0] b);
+  always_ff @(posedge clk or negedge rst_n) if (!rst_n) a <= 2'd0; else if (go) a <= a + 2'd1;
+  always_ff @(posedge clk or posedge clr) if (clr) b <= 2'd1; else if (go) b <= b + 2'd1;
+  a_b_below_three: assert property (@(posedge clk) b != 2'd3);
+endmodule
+";
+        let replay = replayed(two_resets, json!(["rst_n=low", "clr=high"]));
+        let bench = replay["testbench"]["tb_cpp"].as_str().expect("a bench");
+        assert!(
+            bench.contains("dut->rst_n = 0;") && bench.contains("dut->clr = 1;"),
+            "both resets are asserted:\n{bench}"
+        );
+        let result = &replay["result"];
+        assert_eq!(result["outcome"], "match", "{result:#}");
+        assert!(
+            result["checks"].as_u64().is_some_and(|n| n >= 2),
+            "{result:#}"
+        );
+        assert_eq!(
+            result["assertion"], "fired",
+            "the row's own assertion fails under Verilator (mununu#1255): {result:#}"
+        );
+
+        let no_reset = "\
+module top(input logic clk, input logic go, output logic [1:0] c);
+  always_ff @(posedge clk) if (go) c <= c + 2'd1;
+  a_c_below_three: assert property (@(posedge clk) c != 2'd3);
+endmodule
+";
+        let replay = replayed(no_reset, json!([]));
+        let bench = replay["testbench"]["tb_cpp"].as_str().expect("a bench");
+        assert!(
+            bench.contains("// starts at any value: the trace's"),
+            "the free register's start value is written:\n{bench}"
+        );
+        let result = &replay["result"];
+        assert_eq!(result["outcome"], "match", "{result:#}");
+        assert!(
+            result["log"].as_str().is_some_and(
+                |log| log.contains("start values written from the trace: 1 register(s)")
+            ),
+            "{result:#}"
+        );
+    }
+
+    /// mununu#1207 end to end: the registers of a nested generate loop and of an instance
+    /// array are compared under Verilator through its own names for
+    /// them, and the report uses one name for each.
+    ///
+    /// | | on the parent | now |
+    /// |---|---|---|
+    /// | `g$0.h$0.r` … `u$1.cnt` | "not an RTL signal", never compared | compared at every cycle |
+    /// | the source map | `no declaration for g[0].h[0].r, …` beside a trace of `g$0.h$0.r` | the trace's names, placed |
+    #[test]
+    #[ignore = "requires yosys-slang + verilator (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1207_registers_under_generate_scopes_are_replayed_on_the_rtl() {
+        let design = "\
+module sub (input logic clk, input logic rst_n, input logic go, output logic [1:0] cnt);
+  always_ff @(posedge clk or negedge rst_n) if (!rst_n) cnt <= '0; else if (go) cnt <= cnt + 2'd1;
+endmodule
+module top (input logic clk, input logic rst_n, input logic go, output logic [1:0] q);
+  logic [1:0] c [2];
+  sub u [2] (.clk(clk), .rst_n(rst_n), .go(go), .cnt(c));
+  for (genvar i = 0; i < 2; i++) begin : g
+    for (genvar j = 0; j < 2; j++) begin : h
+      logic r;
+      always_ff @(posedge clk or negedge rst_n) if (!rst_n) r <= 1'b0; else if (go) r <= ~r;
+    end
+  end
+  if (1) begin : blk
+    logic [1:0] s;
+    always_ff @(posedge clk or negedge rst_n) if (!rst_n) s <= '0; else if (go) s <= s + 2'd1;
+  end
+  assign q = blk.s;
+  p_small: assert property (@(posedge clk) disable iff (!rst_n) q != 2'd3);
+endmodule
+";
+        let auto = body(sv_verify_auto_handler_impl(request(
+            &lift_of(design, false),
+            json!({ "resets": ["rst_n=low"], "emit_testbench": true, "replay": true }),
+        )))
+        .unwrap_or_else(|refusal| panic!("{refusal}"));
+        let row = auto["properties"]
+            .as_array()
+            .expect("properties")
+            .iter()
+            .find(|p| p["outcome"] == "violated")
+            .unwrap_or_else(|| panic!("no violated row: {auto:#}"))
+            .clone();
+        let replay = &row["trace"]["replay"];
+        let bench = replay["testbench"]["tb_cpp"].as_str().expect("a bench");
+        for member in [
+            "top__DOT__g__BRA__0__KET____DOT__h__BRA__1__KET____DOT__r",
+            "top__DOT__g__BRA__1__KET____DOT__h__BRA__0__KET____DOT__r",
+            "top__DOT__u__BRA__0__KET____DOT__cnt",
+            "top__DOT__u__BRA__1__KET____DOT__cnt",
+        ] {
+            assert!(bench.contains(member), "{member} is compared:\n{bench}");
+        }
+        let skipped = replay["testbench"]["skipped"].as_array().expect("skipped");
+        assert!(
+            !skipped
+                .iter()
+                .any(|s| s.as_str().is_some_and(|s| s.contains("not an RTL signal"))),
+            "no register of the design is called that: {skipped:#?}"
+        );
+        let steps = row["trace"]["steps"].as_array().expect("steps").len() as u64;
+        let result = &replay["result"];
+        assert_eq!(result["outcome"], "match", "{result:#}");
+        assert_eq!(result["mismatches"], 0, "{result:#}");
+        assert!(
+            result["checks"].as_u64().is_some_and(|n| n >= 6 * steps),
+            "the six registers under an index, at each of {steps} states: {result:#}"
+        );
+        assert_eq!(result["assertion"], "fired", "{result:#}");
+        assert!(result["note"].is_null(), "{result:#}");
+        // One name per register in the whole report.
+        let text = auto.to_string();
+        // The one bracketed spelling is the waveform's own name in `replay.gtkw`.
+        assert!(
+            text.contains("TOP.top.g[0].h[0].r"),
+            "the scene names the wave"
+        );
+        let text = text.replace("TOP.top.g[0].h[0].r", "");
+        let second = text.find("g[0].h[0].r").map(|i| {
+            let from = text[..i]
+                .char_indices()
+                .rev()
+                .nth(160)
+                .map_or(0, |(j, _)| j);
+            let to = text[i..]
+                .char_indices()
+                .nth(120)
+                .map_or(text.len(), |(j, _)| i + j);
+            text[from..to].to_string()
+        });
+        assert!(
+            text.contains("g$0.h$0.r") && second.is_none(),
+            "the trace's spelling, and no second one: {second:?}"
+        );
+        let notes = auto["notes"].to_string();
+        assert!(
+            !notes.contains("no declaration for g"),
+            "the generate registers are placed in the source: {notes}"
         );
     }
 

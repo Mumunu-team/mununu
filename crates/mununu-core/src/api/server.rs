@@ -332,8 +332,8 @@ pub fn create_router_with_limits(limits: &ApiLimits) -> Router {
     // mununu#934 — the API has no authentication and runs tools, so a browser page from any
     // origin must not be able to read its answers: loopback origins (the UI dev server, a local
     // client) and the deployment's `[server] cors_origins` only. The bundle's UI is same-origin
-    // and needs neither. A configuration error leaves the loopback default (the server's start
-    // already reports it through the licence status's `reason`).
+    // and needs neither. A configuration error leaves the loopback default (`mununu
+    // licence status` and `GET /api/v1/licence` report it in `notes`).
     let allowed = crate::deployment::current()
         .map(|c| c.cors_origins)
         .unwrap_or_default();

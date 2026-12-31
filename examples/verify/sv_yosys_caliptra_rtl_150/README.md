@@ -193,7 +193,9 @@ Requirements:
 ## Provenance
 
 - Upstream issue: <https://github.com/chipsalliance/caliptra-rtl/issues/150>
-- Upstream commit: `b436906f0b16ae` (chipsalliance/caliptra-rtl)
+- Upstream commits (chipsalliance/caliptra-rtl): `b436906f0b16ae` for the pre-fix FSM and the
+  package, `1cb532cbe5fa99` for the post-fix FSM; `source/UPSTREAM_COMMIT.txt` has the full
+  hashes and how they were established.
 - CWE class referenced by the upstream maintainer: CWE-1245 (missing
   default in state machine).
 - mununu phase context:

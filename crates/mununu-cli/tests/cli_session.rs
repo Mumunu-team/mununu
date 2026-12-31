@@ -2128,8 +2128,9 @@ const NOT_A_DOCUMENT_ON_ITS_OWN: &[(&str, &str)] = &[
     ),
     (
         "industrial/codesign_nrf52_twim_i2c/firmware.ctxdsl",
-        "extractor output from before the emitter wrote `label` in a controllable block; \
-         regenerating needs a clang the extractor reads (mununu#1361)",
+        "extractor output, one automaton per C function: two functions write the same \
+         register and each declares the write controllable, which the realiser refuses \
+         (mununu#1361; the file parses since the emitter writes `label` in the driver)",
     ),
     (
         "industrial/codesign_nrf52_twim_i2c/firmware_buggy.ctxdsl",
@@ -2159,6 +2160,172 @@ fn model_files_under(root: &Path, dir: &Path, out: &mut Vec<String>) {
             out.push(relative.join("/"));
         }
     }
+}
+
+/// The lines of `text` that state a result: how many states satisfy, how many initial states do,
+/// and the verdict (trimmed; the state lists between them are left out).
+fn result_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.starts_with("states satisfying:")
+                || lower.starts_with("initial states satisfying:")
+                || lower.starts_with("verdict:")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The block of a transcript that starts at the line containing `header`, up to the next blank
+/// line.
+fn transcript_block(transcript: &str, header: &str) -> String {
+    transcript
+        .lines()
+        .skip_while(|l| !l.contains(header))
+        .take_while(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// mununu#1408 — the `codesign_uart` example and its recipe record verdicts in two committed
+/// transcripts, and its README and write-up quote them. Nothing ran them, so when the bare
+/// diamond became existential (mununu#125) the recorded `VIOLATED` stopped being what the tool
+/// gives. Every formula the two scripts evaluate is run here, and its result lines are the
+/// transcript's.
+#[test]
+fn x1408_the_codesign_uart_transcripts_record_what_the_tool_gives() -> Result<(), Box<dyn Error>> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/industrial/codesign_uart")
+        .canonicalize()?;
+    let run = |args: &[&str]| -> Result<String, Box<dyn Error>> {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("mununu")
+            .arg("--quiet")
+            .args(args)
+            .current_dir(&dir)
+            .output()?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+
+    let transcript = fs::read_to_string(dir.join("transcript.txt"))?;
+    for formula in [
+        "init_reachable",
+        "safety_protocol_respected",
+        "sending_reachable",
+    ] {
+        let out = run(&[
+            "codesign",
+            "verify",
+            "register_map.json",
+            "firmware.ctxdsl",
+            "--formula",
+            formula,
+        ])?;
+        let got = result_lines(&out);
+        assert_eq!(got.len(), 3, "{formula}: three result lines in:\n{out}");
+        let recorded = transcript_block(&transcript, &format!("formula `{formula}` over"));
+        assert_eq!(
+            result_lines(&recorded),
+            got,
+            "{formula}: transcript.txt records another result"
+        );
+    }
+    // The verdict the README and the write-up are built on.
+    assert!(
+        transcript.contains("states satisfying: 8/16")
+            && transcript.contains("verdict: VIOLATED at initial state(s)"),
+        "the chaotic-stub verdict of `sending_reachable`"
+    );
+
+    let recipe = fs::read_to_string(dir.join("extract_verify_recipe/transcript.txt"))?;
+    for (formula, automaton) in [
+        ("firmware_reaches_sending", "Uart_send_byte"),
+        ("peripheral_transmits", "UartPeripheral"),
+        ("safety_protocol_respected", "UartProtocolSystem"),
+    ] {
+        let out = run(&[
+            "context",
+            "eval",
+            "extract_verify_recipe/verify.ctxdsl",
+            "--formula",
+            formula,
+            "--automaton",
+            automaton,
+        ])?;
+        let got = result_lines(&out);
+        assert_eq!(got.len(), 2, "{formula}: two result lines in:\n{out}");
+        let recorded = transcript_block(
+            &recipe,
+            &format!("Formula '{formula}' over automaton '{automaton}'"),
+        );
+        assert_eq!(
+            result_lines(&recorded),
+            got,
+            "{formula}: the recipe's transcript.txt records another result"
+        );
+    }
+    Ok(())
+}
+
+/// mununu#1408 — the example of `wiki/Mu-Calculus-Reference.md` §"Nondeterminism and
+/// Controllability": one controllable label with two outcomes. The bare diamond is the
+/// existential one (some outcome reaches `Good`); the diamond scoped to the controller is the
+/// Skolem one (every outcome of the label it picks must).
+#[test]
+fn x1408_the_bare_diamond_asks_for_a_path_and_the_scoped_one_for_a_strategy()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let model = dir.path().join("risky.ctxdsl");
+    fs::write(
+        &model,
+        "context Risky {
+    alphabet { label risky; }
+    automata {
+        automaton M {
+            controllable { label risky; }
+            states { state S0 initial; state Good; state Bad; }
+            transitions {
+                transition S0 -> Good on label risky;
+                transition S0 -> Bad on label risky;
+            }
+        }
+    }
+    mu_formulas {
+        formula bare { over M; body = mu X. (Good || <> X); }
+        formula scoped { over M; body = mu X. (Good || <(ctrl = controllable)> X); }
+        formula scoped_both { over M; body = mu X. (Good || Bad || <(ctrl = controllable)> X); }
+    }
+}
+",
+    )?;
+    for (formula, states, initial) in [
+        (
+            "bare",
+            "States satisfying: 2/3",
+            "Initial states satisfying: 1/1",
+        ),
+        (
+            "scoped",
+            "States satisfying: 1/3",
+            "Initial states satisfying: 0/1",
+        ),
+        (
+            "scoped_both",
+            "States satisfying: 3/3",
+            "Initial states satisfying: 1/1",
+        ),
+    ] {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("mununu")
+            .arg("--quiet")
+            .arg("context")
+            .arg("eval")
+            .arg(&model)
+            .args(["--formula", formula, "--automaton", "M"])
+            .output()?;
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(result_lines(&out), [states, initial], "{formula}:\n{out}");
+    }
+    Ok(())
 }
 
 /// mununu#1307 / mununu#1308 — every model the repository ships loads. Four did not, and no
@@ -2931,5 +3098,168 @@ fn every_verdict_verb_prints_the_run_verdict_and_default_exit_codes_are_unchange
         .expect("an object")
         .remove("verdict");
     assert_eq!(printed, file, "`--json` prints the `--dump-json` document");
+    Ok(())
+}
+
+/// A `mununu` command on a host that carries nothing of the removed licence file: `home` is its
+/// home directory, and no variable of the developer's own shell reaches it.
+fn mununu_with_home(home: &Path) -> assert_cmd::Command {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env_remove("MUNUNU_LICENSE_FILE")
+        .env_remove("MUNUNU_USAGE_LEDGER")
+        .env_remove("MUNUNU_DEPLOYMENT_CONFIG");
+    cmd
+}
+
+/// The licence gate is gone. Up to 0.5.12 a host with no licence file ran for 30 days from the
+/// date in `~/.mununu/first-run` and then every verb exited 1 before doing anything. Here that
+/// date is years old and there is no licence file: the verb runs and exits by its verdict, says
+/// nothing about a licence, and neither rewrites the old date file nor creates one on a host
+/// that has none.
+#[test]
+fn a_verb_runs_with_no_licence_file_however_old_the_first_run_date_is() -> Result<(), Box<dyn Error>>
+{
+    let temp = tempdir()?;
+    let (context_path, sidecar_path) = write_simple_context(temp.path())?;
+    let eval = |home: &Path| {
+        mununu_with_home(home)
+            .current_dir(temp.path())
+            .args([
+                "context",
+                "eval",
+                context_path.to_str().unwrap(),
+                "--sidecar",
+                sidecar_path.to_str().unwrap(),
+                "--formula",
+                "reachability",
+                "--automaton",
+                "Simple",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("States satisfying: 2/2"))
+            .stderr(predicate::str::contains("licence").not())
+            .stderr(predicate::str::contains("evaluation").not())
+    };
+
+    let old_home = temp.path().join("old-home");
+    let stamp = old_home.join(".mununu").join("first-run");
+    fs::create_dir_all(stamp.parent().unwrap())?;
+    fs::write(&stamp, "2020-01-01\n")?;
+    eval(&old_home);
+    assert_eq!(fs::read_to_string(&stamp)?, "2020-01-01\n");
+
+    let fresh_home = temp.path().join("fresh-home");
+    fs::create_dir_all(&fresh_home)?;
+    eval(&fresh_home);
+    assert!(
+        !fresh_home.join(".mununu").exists(),
+        "a run must not record a first-run date"
+    );
+    Ok(())
+}
+
+/// A deployment written for 0.5.12 or earlier keeps working: a licence file that is not one, the
+/// variable that names it, a `[licensing]` table and the ledger variable are all ignored. The
+/// verb's stdout is the same with and without them; `licence status` names each as ignored; the
+/// ledger that was asked for is not written.
+#[test]
+fn an_old_licence_file_variable_and_licensing_table_are_ignored_and_the_status_says_so()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let (context_path, sidecar_path) = write_simple_context(temp.path())?;
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home)?;
+    let licence = temp.path().join("mununu.lic");
+    fs::write(&licence, "not a licence")?;
+    let ledger = temp.path().join("usage.ndjson");
+    let config = temp.path().join("mununu.toml");
+    fs::write(
+        &config,
+        "[licensing]\nfile = \"mununu.lic\"\nledger = \"usage.ndjson\"\n",
+    )?;
+    let eval_args = [
+        "context",
+        "eval",
+        context_path.to_str().unwrap(),
+        "--sidecar",
+        sidecar_path.to_str().unwrap(),
+        "--formula",
+        "reachability",
+        "--automaton",
+        "Simple",
+    ];
+    let plain = mununu_with_home(&home)
+        .current_dir(temp.path())
+        .args(eval_args)
+        .assert()
+        .success();
+    let with_leftovers = mununu_with_home(&home)
+        .current_dir(temp.path())
+        .env("MUNUNU_LICENSE_FILE", &licence)
+        .env("MUNUNU_USAGE_LEDGER", &ledger)
+        .arg("--deployment-config")
+        .arg(&config)
+        .args(eval_args)
+        .assert()
+        .success();
+    assert_eq!(
+        String::from_utf8(plain.get_output().stdout.clone())?,
+        String::from_utf8(with_leftovers.get_output().stdout.clone())?
+    );
+    assert!(!ledger.exists(), "no usage ledger is written");
+
+    let status = |json: bool| {
+        let mut cmd = mununu_with_home(&home);
+        cmd.current_dir(temp.path())
+            .env("MUNUNU_LICENSE_FILE", &licence)
+            .env("MUNUNU_USAGE_LEDGER", &ledger)
+            .arg("--deployment-config")
+            .arg(&config)
+            .args(["licence", "status"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.assert().success();
+        String::from_utf8(out.get_output().stdout.clone())
+    };
+    let text = status(false)?;
+    assert!(
+        text.starts_with("licence: Apache-2.0 (open source; no licence file is needed or read)\n"),
+        "{text}"
+    );
+    for needle in [
+        "`[licensing] file` and `[licensing] ledger` in",
+        "mununu.toml are ignored",
+        "MUNUNU_LICENSE_FILE is set and ignored",
+        "MUNUNU_USAGE_LEDGER is set and ignored",
+    ] {
+        assert!(text.contains(needle), "{needle:?} not in:\n{text}");
+    }
+    let json: serde_json::Value = serde_json::from_str(&status(true)?)?;
+    assert_eq!(json["state"], "open-source");
+    assert_eq!(json["licence"], "Apache-2.0");
+    // A host may also have the old system-wide file, which adds its own note.
+    let notes = |v: &serde_json::Value| -> Vec<String> {
+        let all = v["notes"].as_array().cloned().unwrap_or_default();
+        all.iter()
+            .filter_map(|n| n.as_str().map(str::to_string))
+            .filter(|n| !n.starts_with("/etc/mununu/mununu.lic"))
+            .collect()
+    };
+    assert_eq!(notes(&json).len(), 3, "{json}");
+
+    // With nothing left over, the document is the two constant fields.
+    let clean = mununu_with_home(&home)
+        .args(["licence", "status", "--json"])
+        .assert()
+        .success();
+    let clean: serde_json::Value = serde_json::from_slice(&clean.get_output().stdout)?;
+    assert_eq!(clean["state"], "open-source");
+    assert_eq!(clean["licence"], "Apache-2.0");
+    assert_eq!(notes(&clean), Vec::<String>::new(), "{clean}");
+    assert!(clean.as_object().is_some_and(|o| o.len() <= 3), "{clean}");
     Ok(())
 }

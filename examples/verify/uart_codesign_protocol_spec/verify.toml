@@ -21,7 +21,7 @@
 # `wr_ctrl_tx_start`, `wr_data_byte`, `rd_status_tx_busy` — and the
 # peripheral spec uses the same names.
 #
-# Recreate the run (requires `clang` on PATH):
+# Recreate the run (requires `clang` 15 or newer on PATH):
 #   $ bash examples/verify/uart_codesign_protocol_spec/validate.sh
 
 [project]
