@@ -1116,8 +1116,9 @@ pub const SOUNDNESS_CAVEAT_READINGS: &[(&str, CaveatReading)] = &[
         "portfolio-rescue-contradiction",
         CaveatReading::WithheldWhereComputed,
     ),
-    // mununu#1468 — the recoverability verbs give no verdict beside an `assume` of the source
-    // they did not apply ([`WITHHELD_NOTE_KINDS`]).
+    // mununu#1468 — the verbs that take their property from the request give no verdict an
+    // `assume` of the source they did not apply could change ([`WITHHELD_NOTE_KINDS`]); a
+    // `holds` of `sv verify-liveness` proved without it carries the note as a scope caveat.
     (
         crate::adapter::sv_verify::ASSUMPTIONS_NOT_APPLIED,
         CaveatReading::WithheldWhereComputed,

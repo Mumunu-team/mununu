@@ -297,7 +297,7 @@ pub fn sv_verify_liveness(
                 })
                 .ok_or_else(|| unbuilt_monitor_message(&model, &atoms))?;
             let mut notes = atom_range_notes(&btor2, &atoms);
-            notes.extend(assumed.notes());
+            notes.extend(assumed.liveness_notes(verdict));
             Ok((assumed.reported_liveness(verdict, outcome), notes))
         })
 }
@@ -327,7 +327,7 @@ pub fn sv_verify_liveness_under_fairness(
                 })
                 .ok_or_else(|| unbuilt_monitor_message(&model, &atoms))?;
             let mut notes = atom_range_notes(&btor2, &atoms);
-            notes.extend(assumed.notes());
+            notes.extend(assumed.liveness_notes(verdict));
             Ok((assumed.reported_liveness(verdict, outcome), notes))
         })
 }
@@ -360,14 +360,21 @@ pub fn sv_verify_liveness_all(
             let (verdict, outcomes) = response_liveness_rescue_conjunction(&model, &pairs, false)
                 .ok_or_else(|| unbuilt_monitor_message(&model, &atoms))?;
             let mut notes = atom_range_notes(&btor2, &atoms);
-            notes.extend(assumed.notes());
-            let reported = assumed.withhold_liveness(verdict);
-            let outcomes = if reported == verdict {
-                outcomes
-            } else {
-                outcomes.into_iter().map(withheld_outcome).collect()
-            };
-            Ok(((reported, outcomes), notes))
+            notes.extend(assumed.liveness_notes(verdict));
+            // A pair proved without the assumption stays proved; a refuted one is withheld.
+            let outcomes = outcomes
+                .into_iter()
+                .map(|o| {
+                    let refuted =
+                        o.verdict == crate::adapter::reach_portfolio::ReachVerdict::Reachable;
+                    if refuted && !assumed.every_one_applied() {
+                        withheld_outcome(o)
+                    } else {
+                        o
+                    }
+                })
+                .collect();
+            Ok(((assumed.withhold_liveness(verdict), outcomes), notes))
         })
 }
 
@@ -506,7 +513,9 @@ impl ReadAssumptions {
 pub const ASSUMPTIONS_APPLIED: &str = "assumptions-applied";
 
 /// The kind of the note of the `assume` statements a verb did not apply
-/// ([`read_assumptions`]); the verdict beside it is withheld and the note is the reason.
+/// ([`read_assumptions`]): the verdict beside it is withheld and the note is the reason, but
+/// for a `holds` of `sv verify-liveness`, which was proved without them
+/// ([`ReadAssumptions::liveness_notes`]).
 pub const ASSUMPTIONS_NOT_APPLIED: &str = "assumptions-not-applied";
 
 /// One `assume` of the source, as the extraction gives it: its name, and its translated
@@ -598,10 +607,22 @@ impl ReadAssumptions {
         }
     }
 
-    /// The notes of the run: [`ASSUMPTIONS_APPLIED`], [`ASSUMPTIONS_NOT_APPLIED`]. Read after
-    /// [`Self::monitor_on`] or [`Self::decline_monitor`]; an assumption still pending is
-    /// listed as not applied.
+    /// The notes of a run whose verdict is withheld beside an assumption not applied, `holds`
+    /// and `violated` alike (`sv verify-recoverability`, `sv check-fsm`):
+    /// [`ASSUMPTIONS_APPLIED`], [`ASSUMPTIONS_NOT_APPLIED`]. Read after [`Self::monitor_on`] or
+    /// [`Self::decline_monitor`]; an assumption still pending is listed as not applied.
     pub fn notes(&self) -> Vec<VerificationNote> {
+        self.notes_beside(None)
+    }
+
+    /// [`Self::notes`] of `sv verify-liveness`, for what the engines answered: beside a
+    /// `holds` the [`ASSUMPTIONS_NOT_APPLIED`] note is a scope caveat that says the proof did
+    /// not use the assumption; otherwise it says why there is no verdict.
+    pub fn liveness_notes(&self, engines: LivenessVerdict) -> Vec<VerificationNote> {
+        self.notes_beside(Some(engines))
+    }
+
+    fn notes_beside(&self, liveness: Option<LivenessVerdict>) -> Vec<VerificationNote> {
         let mut notes = Vec::new();
         if !self.applied.is_empty() {
             let ties = self.applied.len() - self.monitored.len();
@@ -668,26 +689,56 @@ impl ReadAssumptions {
                 0 => listed,
                 more => format!("{listed}; and {more} more"),
             };
+            let (level, consequence, why) = match liveness {
+                None => (
+                    NoteLevel::SoundnessCaveat,
+                    "so no verdict is given (`unknown`)",
+                    "An assumption removes runs of the design, and the verdict of the model \
+                     without it is not a verdict of the design under it: a state may lose its \
+                     way back to a target, and the state a violation rests on may be one only a \
+                     removed run reaches. So the verdict is withheld, whichever it was.",
+                ),
+                Some(LivenessVerdict::Holds) => (
+                    NoteLevel::ScopeCaveat,
+                    "and the `holds` was proved without them, on the runs they allow and on the \
+                     others",
+                    "An assumption removes runs of the design, and this property is about every \
+                     run: proved on all of them, it holds on the ones the assumption leaves. The \
+                     proof did not use the assumptions listed.",
+                ),
+                Some(LivenessVerdict::Violated) => (
+                    NoteLevel::SoundnessCaveat,
+                    "and the engines found a counterexample without them, so no verdict is given \
+                     (`unknown`)",
+                    "An assumption removes runs of the design, and the run that starves the \
+                     request may be one the assumption removes. So the `violated` is withheld, \
+                     with its counterexample.",
+                ),
+                Some(LivenessVerdict::Inconclusive) => (
+                    NoteLevel::SoundnessCaveat,
+                    "and the property was not decided without them",
+                    "An assumption removes runs of the design: a proof without it would have \
+                     been kept, and a counterexample without it withheld. The engines gave \
+                     neither.",
+                ),
+            };
             notes.push(VerificationNote {
                 kind: ASSUMPTIONS_NOT_APPLIED.to_string(),
-                level: NoteLevel::SoundnessCaveat,
+                level,
                 summary: format!(
-                    "{} `assume` statement(s) of the source are not applied on this verb, so no \
-                     verdict is given (`unknown`): {listed}",
+                    "{} `assume` statement(s) of the source are not applied on this verb, \
+                     {consequence}: {listed}",
                     not_applied.len()
                 ),
-                detail: "An assumption removes runs of the design, and the verdict of the model \
-                         without it is not a verdict of the design under it: a state may lose \
-                         its way back to a target, and a run that starves a request may be one \
-                         the assumption removes. So the verdict is withheld, whichever it was. \
-                         This verb applies an invariant (`assume property (a || !b)`) and an \
-                         implication over a fixed number of cycles with no `disable iff` \
-                         (`a |=> b`), over signals of the design as written. To get a verdict, \
-                         write the assumption in one of those forms when that is what it means, \
-                         or run on a copy of the source without the `assume` statements the \
-                         question does not need. Reading other assumptions here is a mununu \
-                         limitation: nothing to change in the design."
-                    .to_string(),
+                detail: format!(
+                    "{why} This verb applies an invariant (`assume property (a || !b)`) and an \
+                     implication over a fixed number of cycles with no `disable iff` \
+                     (`a |=> b`), over signals of the design as written. To have an assumption \
+                     applied, write it in one of those forms when that is what it means, or run \
+                     on a copy of the source without the `assume` statements the question does \
+                     not need. Reading other assumptions here is a mununu limitation: nothing \
+                     to change in the design."
+                ),
                 items: not_applied.iter().map(|(n, _)| n.clone()).collect(),
                 property: None,
             });
@@ -708,23 +759,20 @@ impl ReadAssumptions {
         }
     }
 
-    /// The liveness verdict the run reports: `inconclusive` when an assumption was not
-    /// applied, whatever the engines answered (the ruling of 2026-12-31, mununu#1476).
-    // SOUNDNESS: withholding only. A VIOLATED of `AG(request -> AF grant)` on the model
-    // without the assumption may rest on a run the assumption removes (the issue's wrong
-    // `violated`: the starved request needs `en` low, and the source assumes `en`). A HOLDS
-    // without the assumption is a HOLDS with it (fewer runs), and is withheld all the same:
-    // the ruling is one rule for the three verbs, and a report that says "assumption not
-    // applied" beside a definite verdict was what misled. Cases:
-    // `x1476_an_assume_of_the_source_is_applied_on_every_verb_or_the_verdict_is_withheld`.
-    pub fn withhold_liveness(
-        &self,
-        verdict: crate::adapter::liveness_rescue::LivenessVerdict,
-    ) -> crate::adapter::liveness_rescue::LivenessVerdict {
-        if self.every_one_applied() {
-            verdict
-        } else {
-            crate::adapter::liveness_rescue::LivenessVerdict::Inconclusive
+    /// The liveness verdict the run reports: a `violated` is `inconclusive` when an assumption
+    /// was not applied; a `holds` is kept (the ruling of 2026-12-31, mununu#1476).
+    // SOUNDNESS: a VIOLATED of `AG(request -> AF grant)` on the model without the assumption
+    // may rest on a run the assumption removes, and is withheld. The property is about every
+    // run (it has no `<>`), so a HOLDS on the model without the assumption is a HOLDS on the
+    // fewer runs the assumption leaves, and is kept: the case is the property's class, not the
+    // assumption's, and it holds for the fairness form (`GF fair -> …` is about every run
+    // too), for each pair of `--response`, and for assumptions no run keeps. The verbs whose
+    // property needs a run to exist withhold both (`withhold`, `withhold_fsm`). Cases:
+    // `x1476_a_liveness_holds_proved_without_an_assumption_is_kept_and_a_violated_is_not`.
+    pub fn withhold_liveness(&self, verdict: LivenessVerdict) -> LivenessVerdict {
+        match verdict {
+            LivenessVerdict::Violated if !self.every_one_applied() => LivenessVerdict::Inconclusive,
+            kept => kept,
         }
     }
 
@@ -852,9 +900,11 @@ impl ReadAssumptions {
 /// caller's.
 ///
 /// **The rule** (the established practice: an assumption constrains every proof run on the
-/// file that carries it; the ruling of 2026-12-31): an assumption is applied, or the report
-/// says it was not and the verdict is withheld, `holds` and `violated` alike. There are two
-/// ways to apply one, and this reader sorts every assumption into one of them or neither:
+/// file that carries it; the rulings of 2026-12-31): an assumption is applied, or the report
+/// says it was not. A verdict it could change is then withheld: `holds` and `violated` alike of
+/// `sv verify-recoverability` and `sv check-fsm`, whose questions are about some run existing;
+/// only the `violated` of `sv verify-liveness`, whose property is about every run, so that a
+/// proof without the assumption is one with it. There are two ways to apply one, and this reader sorts every assumption into one of them or neither:
 ///
 /// | the assumption | reading |
 /// |---|---|
@@ -3468,6 +3518,11 @@ endmodule
             eprintln!("  liveness `{assumption}`: {:?}", live.result.0);
             assert_eq!(live.result.0, liveness, "liveness `{assumption}`");
             check(&kinds(&live.lift_notes), "liveness");
+            // Proved whatever the assumptions: kept beside one that is not applied.
+            let proved = sv_verify_liveness(&lift_of(&source), "busy == 1", "busy == 1")
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(proved.result.0, LivenessVerdict::Holds, "`{assumption}`");
+            check(&kinds(&proved.lift_notes), "liveness, proved");
 
             let recov = sv_verify_recoverability_explained(
                 &lift_of(&source),
@@ -3826,7 +3881,9 @@ endmodule
     /// | the same | | `holds` | `holds`: judged on more runs |
     /// | `sv verify-auto`, an unreached cover | | `violated` | `violated` |
     /// | `sv verify-auto`, a reached cover | | `holds` | `unknown` |
-    /// | `sv verify-recoverability`, `sv verify-liveness` | `assumptions-not-applied` | withheld where computed, `holds` and `violated` alike | `unknown`, the same reason |
+    /// | `sv verify-recoverability` | `assumptions-not-applied` | withheld where computed, `holds` and `violated` alike | `unknown`, the same reason |
+    /// | `sv verify-liveness`, `violated` | the same | withheld where computed | `unknown`, the same reason |
+    /// | the same, `holds` | the same, a scope caveat | `holds`: proved without it | `unknown`, as every `holds` of the verb (it takes no reset declaration) |
     ///
     /// The notes are the producers' own (`finish_assumptions`, [`ReadAssumptions::notes`]).
     #[test]
@@ -3904,24 +3961,115 @@ endmodule
             &[("rst_n".to_string(), 1)],
             &[],
         );
-        let notes = read.notes();
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].kind, ASSUMPTIONS_NOT_APPLIED);
-        for cli in ["sv verify-recoverability", "sv verify-liveness"] {
+        let recoverability =
+            |verdict: PropertyVerdict| (ReadAssumptions::withheld(verdict), read.notes());
+        let liveness = |engines: LivenessVerdict| {
+            (
+                PropertyVerdict::from(read.withhold_liveness(engines)),
+                read.liveness_notes(engines),
+            )
+        };
+        for (cli, (reported, notes), kept) in [
+            (
+                "sv verify-recoverability",
+                recoverability(PropertyVerdict::Holds),
+                false,
+            ),
+            (
+                "sv verify-recoverability",
+                recoverability(PropertyVerdict::Violated),
+                false,
+            ),
+            (
+                "sv verify-liveness",
+                liveness(LivenessVerdict::Violated),
+                false,
+            ),
+            (
+                "sv verify-liveness",
+                liveness(LivenessVerdict::Inconclusive),
+                false,
+            ),
+            ("sv verify-liveness", liveness(LivenessVerdict::Holds), true),
+        ] {
+            assert_eq!(notes.len(), 1, "{cli}");
+            assert_eq!(notes[0].kind, ASSUMPTIONS_NOT_APPLIED, "{cli}");
             let verb = verb_for_cli(cli).expect("a verdict verb");
-            for verdict in [PropertyVerdict::Holds, PropertyVerdict::Violated] {
-                let reported = ReadAssumptions::withheld(verdict);
-                let v = RunVerdict::derive(
-                    &serde_json::json!({
-                        "outcome": reported.as_str(), "lift_notes": json_notes(&notes),
-                    }),
-                    &DeclaredInputs::rtl(verb, &resets, &[]),
-                );
-                let at = format!("{cli}, {verdict:?}");
+            let v = RunVerdict::derive(
+                &serde_json::json!({
+                    "outcome": reported.as_str(), "lift_notes": json_notes(&notes),
+                }),
+                &DeclaredInputs::rtl(verb, if kept { &[] } else { &resets }, &[]),
+            );
+            let at = format!("{cli}, {}", notes[0].summary);
+            assert_eq!(v.strict_outcome.as_str(), "unknown", "{at}");
+            assert!(!says(&v).contains(DROPPED_ASSUME), "{at}: {}", says(&v));
+            assert!(v.notes.iter().any(|n| n.contains("m_env")), "{at}");
+            if kept {
+                assert_eq!(v.outcome.as_str(), "holds", "{at}");
+                assert_eq!(notes[0].level, NoteLevel::ScopeCaveat, "{at}");
+                assert!(notes[0].summary.contains("was proved without them"), "{at}");
+            } else {
                 assert_eq!(v.outcome.as_str(), "unknown", "{at}");
-                assert_eq!(v.strict_outcome.as_str(), "unknown", "{at}");
+                assert_eq!(notes[0].level, NoteLevel::SoundnessCaveat, "{at}");
                 assert!(says(&v).contains("m_env"), "{at}: {}", says(&v));
-                assert!(!says(&v).contains(DROPPED_ASSUME), "{at}: {}", says(&v));
+            }
+        }
+    }
+
+    /// mununu#1476, the ruling of 2026-12-31 on `holds` — a property about every run proved
+    /// without an assumption holds with it. What varies: why the assumption was not applied
+    /// (its shape, a name the model lacks, no run keeps it, the form does not read the signal)
+    /// and what the engines answer without it. Decided on the model, for one request and for
+    /// the pairs of `--response`.
+    #[test]
+    fn x1476_a_liveness_holds_proved_without_an_assumption_is_kept_and_a_violated_is_not() {
+        use crate::adapter::reach_portfolio::ReachVerdict;
+        let (held, _) = crate::adapter::btor2::pin::pin_inputs_to_constants(
+            X1476_MODEL,
+            &[("rst_n".to_string(), 1)],
+        );
+        let atom = |text: &str| parse_response_atom(text).expect("an atom");
+        // `st == 1` is left at the next clock, to 0 or 1 or 3; 3 is for ever. `st == 3` is
+        // answered by itself on every run; `st == 1` starves when `en` is low.
+        let (proved, refuted) = (("st == 3", "st == 3"), ("st == 1", "st == 0"));
+        for (why, body) in [
+            (
+                "a `disable iff` on an implication",
+                "(!(rst_n)) || ((!(st == 1)) || [] (en))",
+            ),
+            (
+                "a name the model does not have",
+                "(en == 1) || (past_en == 1)",
+            ),
+            ("no run keeps it", "(st == 1) && (en == 1)"),
+        ] {
+            for ((request, grant), want) in [
+                (proved, LivenessVerdict::Holds),
+                (refuted, LivenessVerdict::Inconclusive),
+            ] {
+                let mut assumed =
+                    read_assumptions(Ok(vec![x1476_invariant("a", body)]), &held, &[], &[]);
+                let model = assumed.liveness_model(&held);
+                let (ante, cons) = (atom(request), atom(grant));
+                let (engines, outcome) = assumed
+                    .decide_response(&model, &ante, &cons, &[], |m| {
+                        response_liveness_rescue_atoms(m, &ante, &cons, false)
+                    })
+                    .expect("the monitor builds");
+                assert!(!assumed.every_one_applied(), "{why}");
+                assert_ne!(engines, LivenessVerdict::Inconclusive, "{why}: {request}");
+                let (reported, outcome) = assumed.reported_liveness(engines, outcome);
+                assert_eq!(reported, want, "{why}: {request} -> {grant}");
+                assert_eq!(
+                    outcome.verdict,
+                    if want == LivenessVerdict::Holds {
+                        ReachVerdict::Unreachable
+                    } else {
+                        ReachVerdict::Unknown
+                    },
+                    "{why}: {request} -> {grant}"
+                );
             }
         }
     }
@@ -4100,7 +4248,7 @@ endmodule
                 .unwrap_or_else(|| panic!("{row}: the monitor builds"));
             let (reported, outcome) = assumed.reported_liveness(verdict, outcome);
             assert_eq!(reported, want, "{row}: {:?}", assumed.not_applied);
-            if !assumed.every_one_applied() {
+            if reported != verdict {
                 // Withheld: no deciding member and no counterexample is left beside it.
                 assert_eq!(outcome.verdict, ReachVerdict::Unknown, "{row}");
                 assert!(

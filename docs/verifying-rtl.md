@@ -1263,8 +1263,8 @@ when no fair path exists, which is the HWMCC reading.
 **The verbs that take their property from the request read the `assume` statements of the
 file** (mununu#1468, mununu#1476; the ruling of 2026-12-31). An assumption constrains every proof
 run on the file that carries it, so on `sv verify-recoverability`, `sv verify-liveness` and
-`sv check-fsm` each one is applied or the verdict is withheld, `holds` and `violated` alike. One
-reader sorts them ([`read_assumptions`](../crates/mununu-core/src/adapter/sv_verify.rs)):
+`sv check-fsm` each one is applied, or a verdict it could change is withheld and the report says
+so. One reader sorts them ([`read_assumptions`](../crates/mununu-core/src/adapter/sv_verify.rs)):
 
 | the assumption | how it is read |
 |---|---|
@@ -1282,12 +1282,17 @@ reader sorts them ([`read_assumptions`](../crates/mununu-core/src/adapter/sv_ver
 | `sv check-fsm`, with or without `--liveness` | applied | not applied (a mununu limitation) |
 
 An `assumptions-applied` note lists what was applied and how; the tied inputs are among the
-pins of a recoverability run. When an assumption is not applied the verdict is withheld,
-whatever the engines answered, with no counterexample, and an `assumptions-not-applied` note
-(a soundness caveat) names each one with the reason: `unknown` on `sv verify-recoverability`,
-`inconclusive` on `sv verify-liveness` with no deciding member listed, and on `sv check-fsm`
-every register's verdict and `returns_to_reset` `unknown`, with the encodings the inventory
-had called unreachable or absorbing listed as `undecided`. When every run of the design breaks
+pins of a recoverability run. When an assumption is not applied, an `assumptions-not-applied`
+note names each one with the reason, and what is reported depends on what the property is about:
+
+| the verb | the engines, without the assumption | reported |
+|---|---|---|
+| `sv verify-liveness`, every form | `holds` | `holds`: the property is about every run, so it holds on the fewer runs the assumption leaves. The note is a scope caveat that says the proof did not use the assumption (the ruling of 2026-12-31) |
+| the same | `violated` | `unknown`, no deciding member and no counterexample: the run may be one the assumption removes. With `--response`, the pairs that were proved keep their members |
+| `sv verify-recoverability` | `holds`, `violated` | `unknown`: a state may lose its way back when runs are removed, and the state a violation rests on may be one only a removed run reaches |
+| `sv check-fsm` | any | every register's verdict and `returns_to_reset` `unknown`, the encodings the inventory had called unreachable or absorbing listed as `undecided` |
+
+Where a verdict is withheld the note is a soundness caveat. When every run of the design breaks
 an applied assumption, `sv verify-recoverability` answers `unknown` and `ladder_stop` says the
 assumptions leave the design no run. When an assumption applied through the signal fixes the
 condition the design's reset reads (`rc == 2'b00` under `if (!rc[0])`), a `holds` of `sv
