@@ -882,6 +882,34 @@ pub fn unbuilt_monitor_message(design_btor2: &str, atoms: &[RoledAtom<'_>]) -> S
         .to_string()
 }
 
+/// The notes a response-liveness report owes its reader about the request and the model it was
+/// decided on: the storage that starts at any value (`free-start-values`, mununu#1285), the
+/// part of it the property reads (`property-reads-free-start`: the strict reading of a
+/// `violated` beside it is `unknown`, mununu#1410, as on the recoverability verbs), then
+/// [`atom_range_notes`]. Every form of `sv verify-liveness` and of `btor2 verify-liveness`
+/// that takes atoms calls this, on the CLI and the API.
+// SOUNDNESS: notes only; `run_verdict::strict_reading` turns a `violated` beside
+// `property-reads-free-start` into a strict `unknown` and nothing else. The cone is the one of
+// every atom of the request, the fairness ones included: a register outside it cannot be what
+// a counterexample starts from. Cases: `x1410_a_liveness_report_says_what_starts_at_any_value`.
+pub fn request_notes(
+    design_btor2: &str,
+    atoms: &[RoledAtom<'_>],
+) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
+    use crate::adapter::btor2::reset_init::{free_start, property_start_note};
+    let read: Vec<String> = atoms.iter().map(|(_, atom)| atom.signal.clone()).collect();
+    let mut notes: Vec<_> = crate::adapter::lift_decisions::free_start_note(
+        crate::adapter::lift_decisions::LiftReader::ResponseLiveness,
+        &free_start(design_btor2),
+        &[],
+    )
+    .into_iter()
+    .chain(property_start_note(design_btor2, &read, None))
+    .collect();
+    notes.extend(atom_range_notes(design_btor2, atoms));
+    notes
+}
+
 /// mununu#1413 — one `constant-out-of-range` note per atom of a liveness request whose
 /// constant the signal's width cannot hold
 /// ([`crate::adapter::btor2::atom_names::comparison_range_notes`]). The verdict is the
@@ -1467,5 +1495,59 @@ mod tests {
             PropertyVerdict::from(LivenessVerdict::Inconclusive).as_str(),
             "unknown"
         );
+    }
+
+    /// mununu#1410 on the response verbs — what varies is which registers start at any value:
+    /// none, one the property reads, one it does not. The first note names every one, the
+    /// second only what the property reads, and neither names a flag these verbs do not take.
+    #[test]
+    fn x1410_a_liveness_report_says_what_starts_at_any_value() {
+        // `st` leaves 1 for 0 when `go`; `other` toggles beside it.
+        let model = |st_starts: bool, other_starts: bool| {
+            let mut m = String::from(
+                "1 sort bitvec 1\n2 input 1 go\n3 state 1 st\n4 zero 1\n5 ite 1 2 4 3\n\
+                 6 next 1 3 5\n7 state 1 other\n8 not 1 7\n9 next 1 7 8\n",
+            );
+            if st_starts {
+                m += "10 init 1 3 4\n";
+            }
+            if other_starts {
+                m += "11 init 1 7 4\n";
+            }
+            m
+        };
+        let (ante, cons) = (
+            parse_response_atom("st == 1").expect("an atom"),
+            parse_response_atom("st == 0").expect("an atom"),
+        );
+        for (st_starts, other_starts, want) in [
+            (true, true, vec![]),
+            (true, false, vec!["free-start-values"]),
+            (
+                false,
+                true,
+                vec!["free-start-values", "property-reads-free-start"],
+            ),
+            (
+                false,
+                false,
+                vec!["free-start-values", "property-reads-free-start"],
+            ),
+        ] {
+            let notes = request_notes(
+                &model(st_starts, other_starts),
+                &request_grant_roles(&ante, &cons, &[]),
+            );
+            let kinds: Vec<&str> = notes.iter().map(|n| n.kind.as_str()).collect();
+            assert_eq!(kinds, want, "{st_starts} {other_starts}");
+            for note in &notes {
+                assert!(!note.detail.contains("--reset"), "{}", note.detail);
+                assert!(!note.detail.contains("--pin"), "{}", note.detail);
+                assert!(note.detail.contains("initializer"), "{}", note.detail);
+            }
+            if let Some(reads) = notes.get(1) {
+                assert_eq!(reads.items, ["st"]);
+            }
+        }
     }
 }

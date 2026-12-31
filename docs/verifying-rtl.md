@@ -2895,7 +2895,10 @@ yet taken from a run in the image.
 
 `sv verify-liveness`, `btor2 verify-liveness` and `btor2 verify-liveness --justice` take no reset
 declaration: a mununu limitation. Their `holds` is never a strict `holds`, and the reason says
-so. `btor2 verify` takes none either and needs none for the strict reading: its properties are
+so. A `violated` of the first two is a strict `unknown` when the property reads a register with no
+start value: the counterexample may start from a value the design never has after reset. The
+report names those registers (`property-reads-free-start`, and `free-start-values` for every one of
+the design); a declaration initializer (`logic q = 1'b0;`) fixes a start value. `btor2 verify` takes none either and needs none for the strict reading: its properties are
 universal safety assertions.
 
 **What the established tools do, and where this goes beyond them.** What was consulted:

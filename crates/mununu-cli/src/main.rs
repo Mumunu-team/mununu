@@ -4758,7 +4758,7 @@ fn btor2_verify_liveness_merged(a: Btor2VerifyLivenessArgs) -> Result<(), String
 
 fn btor2_verify_liveness(args: Btor2LivenessOneArgs) -> Result<(), String> {
     use mununu_core::adapter::liveness_rescue::{
-        atom_range_notes, parse_response_atom, request_grant_roles, response_liveness_rescue_atoms,
+        parse_response_atom, request_grant_roles, request_notes, response_liveness_rescue_atoms,
         unbuilt_monitor_message,
     };
     use mununu_core::verdict::PropertyVerdict;
@@ -4779,7 +4779,7 @@ fn btor2_verify_liveness(args: Btor2LivenessOneArgs) -> Result<(), String> {
         "decided_by": outcome.reachable_by.iter().chain(outcome.unreachable_by.iter())
             .collect::<Vec<_>>(),
     });
-    attach_lift_notes(&mut summary, &atom_range_notes(&content, &atoms))?;
+    attach_lift_notes(&mut summary, &request_notes(&content, &atoms))?;
     let summary = with_member_notes(summary, &outcome);
     emit_report(
         &summary,
@@ -4796,7 +4796,7 @@ fn btor2_verify_liveness(args: Btor2LivenessOneArgs) -> Result<(), String> {
 /// `decided_by` as JSON. Surface peer of `POST /api/v1/btor2/verify-liveness`.
 fn btor2_verify_liveness_all(args: Btor2VerifyLivenessAllArgs) -> Result<(), String> {
     use mununu_core::adapter::liveness_rescue::{
-        atom_range_notes, parse_response_pairs, response_conjunction_property,
+        parse_response_pairs, request_notes, response_conjunction_property,
         response_liveness_rescue_conjunction, response_roles, unbuilt_monitor_message,
     };
     use mununu_core::verdict::PropertyVerdict;
@@ -4815,7 +4815,7 @@ fn btor2_verify_liveness_all(args: Btor2VerifyLivenessAllArgs) -> Result<(), Str
         "outcome": PropertyVerdict::from(verdict).as_str(),
         "responses": per_response_decided_by(&args.responses, &outcomes),
     });
-    attach_lift_notes(&mut summary, &atom_range_notes(&content, &atoms))?;
+    attach_lift_notes(&mut summary, &request_notes(&content, &atoms))?;
     emit_report(
         &summary,
         &rtl_declared("btor2 verify-liveness", &[], &[]),
@@ -4833,7 +4833,7 @@ fn btor2_verify_liveness_under_fairness(
     args: Btor2VerifyLivenessUnderFairnessArgs,
 ) -> Result<(), String> {
     use mununu_core::adapter::liveness_rescue::{
-        atom_range_notes, parse_fairness_atoms, parse_response_atom, request_grant_roles,
+        parse_fairness_atoms, parse_response_atom, request_grant_roles, request_notes,
         response_liveness_rescue_under_fairness, unbuilt_monitor_message,
     };
     use mununu_core::verdict::PropertyVerdict;
@@ -4871,7 +4871,7 @@ fn btor2_verify_liveness_under_fairness(
         "decided_by": outcome.reachable_by.iter().chain(outcome.unreachable_by.iter())
             .collect::<Vec<_>>(),
     });
-    attach_lift_notes(&mut summary, &atom_range_notes(&content, &atoms))?;
+    attach_lift_notes(&mut summary, &request_notes(&content, &atoms))?;
     let summary = with_member_notes(summary, &outcome);
     emit_report(
         &summary,

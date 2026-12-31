@@ -727,17 +727,18 @@ pub fn phase_notes(
     notes
 }
 
-/// mununu#1468 — the note of a verb that decides ONE property (the recoverability verbs)
-/// when that property reads storage with no start value: `model` is the model the verdict is
+/// mununu#1468 — the note of a verb that decides ONE property (the recoverability verbs, and
+/// since mununu#1410 reached them the response-liveness verbs) when that property reads storage with no start value: `model` is the model the verdict is
 /// computed on, `atoms` the signals the property reads. `None` when it reads none.
 ///
 /// The note states a fact of the model, whatever the verdict: the strict reading of a
 /// `violated` beside it is `unknown` ([`crate::run_verdict`]), as it is for a row of
-/// `sv verify-auto` noted `violated-from-free-start`.
+/// `sv verify-auto` noted `violated-from-free-start`. `resets`: the resets the run declared;
+/// `None` on a verb that takes no declaration and no pin, whose remedy names neither.
 pub fn property_start_note(
     model: &str,
     atoms: &[String],
-    resets: &[(String, u64)],
+    resets: Option<&[(String, u64)]>,
 ) -> Option<crate::adapter::slang::verify_auto::VerificationNote> {
     use crate::adapter::lift_decisions::FREE_START_NAMES_LISTED;
     use crate::adapter::slang::verify_auto::{NoteLevel, VerificationNote};
@@ -768,7 +769,15 @@ pub fn property_start_note(
         0 => shown,
         more => format!("{shown} and {more} more"),
     };
-    let (why, remedy) = if resets.is_empty() {
+    let (why, remedy) = if resets.is_none() {
+        (
+            "nothing initialises them, and this verb takes no reset declaration, so a reset of \
+             the design is an input like any other here",
+            "Give them a start value: a declaration initializer in the source (`logic q = \
+             1'b0;`), an `init` line in a BTOR2 model. Reading a declared reset on this verb \
+             is a mununu limitation.",
+        )
+    } else if resets.is_some_and(<[_]>::is_empty) {
         (
             "nothing resets or initialises them in this run",
             "Declare the design's reset (`--reset SIGNAL=low|high`, API `resets`), reset them \

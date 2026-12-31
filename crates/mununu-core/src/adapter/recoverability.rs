@@ -1847,7 +1847,7 @@ pub fn request_notes(
         notes.extend(crate::adapter::btor2::reset_init::property_start_note(
             model,
             &crate::adapter::btor2::symbolic_bitblast::formula_seed_atoms(&reach),
-            resets,
+            Some(resets),
         ));
     }
     // mununu#1410 — a run held in reset says so, whatever its verdict: a HOLDS of it is

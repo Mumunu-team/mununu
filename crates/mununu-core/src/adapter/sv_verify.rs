@@ -29,8 +29,8 @@ use crate::adapter::btor2::predicate_expr::parse_predicate_expr;
 pub use crate::adapter::lift_decisions::LiftReader;
 use crate::adapter::lift_decisions::{LiftDecisions, cdc_lint_lift_lines, lift_decision_notes};
 use crate::adapter::liveness_rescue::{
-    Atom, LivenessVerdict, atom_range_notes, parse_response_atom, parse_response_pairs,
-    request_grant_roles, response_liveness_rescue_atoms, response_liveness_rescue_conjunction,
+    Atom, LivenessVerdict, parse_response_atom, parse_response_pairs, request_grant_roles,
+    request_notes, response_liveness_rescue_atoms, response_liveness_rescue_conjunction,
     response_roles, unbuilt_monitor_message,
 };
 use crate::adapter::reach_portfolio::ReachOutcome;
@@ -296,7 +296,7 @@ pub fn sv_verify_liveness(
                     response_liveness_rescue_atoms(m, &ante, &cons, false)
                 })
                 .ok_or_else(|| unbuilt_monitor_message(&model, &atoms))?;
-            let mut notes = atom_range_notes(&btor2, &atoms);
+            let mut notes = request_notes(&btor2, &atoms);
             notes.extend(assumed.liveness_notes(verdict));
             Ok((assumed.reported_liveness(verdict, outcome), notes))
         })
@@ -326,7 +326,7 @@ pub fn sv_verify_liveness_under_fairness(
                     )
                 })
                 .ok_or_else(|| unbuilt_monitor_message(&model, &atoms))?;
-            let mut notes = atom_range_notes(&btor2, &atoms);
+            let mut notes = request_notes(&btor2, &atoms);
             notes.extend(assumed.liveness_notes(verdict));
             Ok((assumed.reported_liveness(verdict, outcome), notes))
         })
@@ -359,7 +359,7 @@ pub fn sv_verify_liveness_all(
             let model = assumed.liveness_model(&btor2);
             let (verdict, outcomes) = response_liveness_rescue_conjunction(&model, &pairs, false)
                 .ok_or_else(|| unbuilt_monitor_message(&model, &atoms))?;
-            let mut notes = atom_range_notes(&btor2, &atoms);
+            let mut notes = request_notes(&btor2, &atoms);
             notes.extend(assumed.liveness_notes(verdict));
             // A pair proved without the assumption stays proved; a refuted one is withheld.
             let outcomes = outcomes
@@ -4713,6 +4713,37 @@ endmodule
                     "{name}, {late} cycles late: {:?}",
                     lifted.result.1
                 );
+            }
+        }
+    }
+
+    /// mununu#1410 through `sv verify-liveness`, on a real lift: a register that only the
+    /// reset writes starts at any value on a verb that takes no reset declaration, and the
+    /// report says so; one with an initializer does not. Run in the image.
+    #[test]
+    #[ignore = "requires the mununu-sva image (yosys + slang + z3); run by the e2e sweep"]
+    fn e2e_x1410_a_liveness_violated_names_the_register_with_no_start_value() {
+        for (init, free) in [("", true), (" = 1'b1", false)] {
+            let source = format!(
+                "module m (input logic clk, input logic rst_n, output logic q);\n\
+                 \x20   logic st{init};\n\
+                 \x20   always_ff @(posedge clk) if (!rst_n) st <= 1'b1;\n\
+                 \x20   assign q = st;\nendmodule\n"
+            );
+            let one = sv_verify_liveness(&lift_of(&source), "st == 1", "st == 0")
+                .unwrap_or_else(|e| panic!("{e}"));
+            let all = sv_verify_liveness_all(&lift_of(&source), &["st == 1 => st == 0".into()])
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(one.result.0, LivenessVerdict::Violated);
+            assert_eq!(all.result.0, LivenessVerdict::Violated);
+            for notes in [&one.lift_notes, &all.lift_notes] {
+                for kind in ["free-start-values", "property-reads-free-start"] {
+                    assert_eq!(
+                        notes.iter().any(|n| n.kind == kind),
+                        free,
+                        "`{init}` {kind}: {notes:?}"
+                    );
+                }
             }
         }
     }

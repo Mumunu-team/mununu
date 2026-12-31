@@ -125,10 +125,12 @@ A **universal safety assertion** is "at every reachable state, P": on `sv verify
 
 **The caveats travel with the outcome.** `verdict.notes` is not a second verdict, and it is not empty by default: a `holds` with a line in it is a `holds` under that caveat. Two lines matter most to a caller that did not declare a reset:
 
-- `free-start-values: N register(s) start at any value: the design does not initialise them and no reset was declared …`: on `sv verify-auto` and the two recoverability verbs, whenever `assumptions.resets` is `"none-declared"` and the design leaves a register without a start value. It is the report's own note, a scope caveat on every verb that reports it (it was `info` on `sv verify-auto` until 2026-12-30, and so was missing here). The recoverability verbs add `no-reset-declared: …`, and `btor2 game` under the clock-and-reset posture says it in its own line.
+- `free-start-values: N register(s) start at any value: the design does not initialise them and no reset was declared …`: on `sv verify-auto`, the two recoverability verbs, and `sv verify-liveness` and `btor2 verify-liveness` with atoms, whenever `assumptions.resets` is `"none-declared"` and the design leaves a register without a start value. It is the report's own note, a scope caveat on every verb that reports it (it was `info` on `sv verify-auto` until 2026-12-30, and so was missing here). The recoverability verbs add `no-reset-declared: …`, and `btor2 game` under the clock-and-reset posture says it in its own line.
 - a `soundness-caveat` line (`disable-iff-never-enabled: …`, `blackbox-cut: …`, `clock-domains-merged: …`): the report says a verdict may not transfer to the design.
 
-`btor2 verify`, `btor2 verify-liveness`, `sv verify-liveness` and `btor2 verify-liveness --justice` report no start-value note, so on them the missing declaration is in `assumptions.resets` and `assumptions.start_condition` only.
+On the liveness verbs a `property-reads-free-start` note beside it names the registers the property reads that start at any value; a `violated` with that note is a strict `unknown`, as on the recoverability verbs: the counterexample may start from a value the reset never leaves there.
+
+`btor2 verify` and `btor2 verify-liveness --justice` report no start-value note, so on them the missing declaration is in `assumptions.resets` and `assumptions.start_condition` only.
 
 ### Which field is authoritative
 
