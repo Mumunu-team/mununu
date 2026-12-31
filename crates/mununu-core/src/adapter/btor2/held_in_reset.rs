@@ -89,6 +89,10 @@ pub struct FrozenByTies {
     /// The value the run starts each register at, where it has one.
     start: State,
     ties: Vec<TieFacts>,
+    /// The memories among the cells of `at_tie` (mununu#1466): all the words of one are one
+    /// cell, which the start-value comparison of [`FrozenByTies::tied_not_declared`] leaves
+    /// out (its message shows one value per register).
+    memories: HashSet<Nid>,
     /// The ties an `assume` of the source wrote, by signal, with the assumption's name.
     assumed: HashMap<String, String>,
 }
@@ -161,6 +165,96 @@ pub fn tied_not_declared(
     frozen_by_ties(tied_btor2)?.tied_not_declared(atoms, declared)
 }
 
+/// `0` or `1` as a formula writes it (`0`, `1'b0`, `1'd1`).
+fn tie_literal(text: &str) -> Option<u64> {
+    let digits = match text.rsplit_once('\'') {
+        Some((_, based)) => based.trim_start_matches(['b', 'B', 'd', 'D', 'h', 'H', 's']),
+        None => text,
+    };
+    match digits {
+        "0" => Some(0),
+        "1" => Some(1),
+        _ => None,
+    }
+}
+
+fn tie_name(text: &str) -> Option<&str> {
+    let ok = !text.is_empty()
+        && !text.starts_with(|c: char| c.is_ascii_digit())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'));
+    ok.then_some(text)
+}
+
+/// `signal` true, or `signal OP literal`, as the value it fixes.
+fn tie_atom(text: &str) -> Option<(String, u64)> {
+    let mut text = text.trim();
+    while let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        text = inner.trim();
+    }
+    for (op, equal) in [("==", true), ("!=", false)] {
+        if let Some((l, r)) = text.split_once(op) {
+            let (l, r) = (l.trim(), r.trim());
+            let (signal, value) = match (tie_name(l), tie_literal(r), tie_literal(l), tie_name(r)) {
+                (Some(n), Some(v), _, _) => (n, v),
+                (_, _, Some(v), Some(n)) => (n, v),
+                _ => return None,
+            };
+            return Some((signal.to_string(), if equal { value } else { 1 - value }));
+        }
+    }
+    tie_name(text).map(|n| (n.to_string(), 1))
+}
+
+/// mununu#1468 — the ties of an invariant assumption whose body says NOTHING ELSE: every part
+/// of `body` is a signal held at 0 or at 1 (the rows of [`assumed_ties`] that give a value,
+/// and their conjunctions). `None` when some part is anything else (a disjunction, which is
+/// also what a kept `disable iff` makes of the body; a comparison with another signal or
+/// with another value; a constant), when the body fixes nothing, and when it holds one
+/// signal at both values.
+///
+/// For a body this reads, tying each signal (when it is a one-bit primary input, which the
+/// caller checks) gives exactly the runs the assumption keeps: the reading of the
+/// recoverability verbs, which have no other way to apply an assumption.
+// SOUNDNESS: exact. `Some` only when the body is equivalent to the conjunction of the pairs
+// returned, so the model with those inputs tied has the runs on which the assumption holds
+// at every cycle, and no other. Cases: `x1468_an_assumption_that_only_ties_inputs_is_read_whole`.
+pub fn exact_ties(
+    formula: &crate::mu_calculus::Formula,
+    body: crate::mu_calculus::NodeId,
+) -> Option<Vec<(String, u64)>> {
+    use crate::mu_calculus::Node as F;
+    fn walk(
+        f: &crate::mu_calculus::Formula,
+        id: crate::mu_calculus::NodeId,
+        positive: bool,
+        out: &mut Vec<(String, u64)>,
+    ) -> bool {
+        match f.node(id) {
+            F::Predicate(text) => match tie_atom(text) {
+                Some((signal, value)) => {
+                    out.push((signal, if positive { value } else { 1 - value }));
+                    true
+                }
+                None => false,
+            },
+            F::Not(inner) => walk(f, *inner, !positive, out),
+            F::And(l, r) if positive => walk(f, *l, positive, out) && walk(f, *r, positive, out),
+            F::Or(l, r) if !positive => walk(f, *l, positive, out) && walk(f, *r, positive, out),
+            _ => false,
+        }
+    }
+    let mut out = Vec::new();
+    if !walk(formula, body, true, &mut out) || out.is_empty() {
+        return None;
+    }
+    out.sort();
+    out.dedup();
+    let contradicts = out.iter().any(|(n, v)| out.contains(&(n.clone(), 1 - v)));
+    (!contradicts).then_some(out)
+}
+
 /// mununu#1450 — the inputs the body of an invariant assumption (`assume property (B)`, the
 /// `B` of [`crate::adapter::btor2::assume_monitor::AssumeShape::Invariant`]) holds at one
 /// value at every cycle, as `(signal, value)`: the same tie a `--pin` writes.
@@ -183,44 +277,6 @@ pub fn assumed_ties(
     body: crate::mu_calculus::NodeId,
 ) -> Vec<(String, u64)> {
     use crate::mu_calculus::Node as F;
-    fn literal(text: &str) -> Option<u64> {
-        let digits = match text.rsplit_once('\'') {
-            Some((_, based)) => based.trim_start_matches(['b', 'B', 'd', 'D', 'h', 'H', 's']),
-            None => text,
-        };
-        match digits {
-            "0" => Some(0),
-            "1" => Some(1),
-            _ => None,
-        }
-    }
-    fn name(text: &str) -> Option<&str> {
-        let ok = !text.is_empty()
-            && !text.starts_with(|c: char| c.is_ascii_digit())
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'));
-        ok.then_some(text)
-    }
-    /// `signal` true, or `signal OP literal`, as the value it fixes.
-    fn atom(text: &str) -> Option<(String, u64)> {
-        let mut text = text.trim();
-        while let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
-            text = inner.trim();
-        }
-        for (op, equal) in [("==", true), ("!=", false)] {
-            if let Some((l, r)) = text.split_once(op) {
-                let (l, r) = (l.trim(), r.trim());
-                let (signal, value) = match (name(l), literal(r), literal(l), name(r)) {
-                    (Some(n), Some(v), _, _) => (n, v),
-                    (_, _, Some(v), Some(n)) => (n, v),
-                    _ => return None,
-                };
-                return Some((signal.to_string(), if equal { value } else { 1 - value }));
-            }
-        }
-        name(text).map(|n| (n.to_string(), 1))
-    }
     fn walk(
         f: &crate::mu_calculus::Formula,
         id: crate::mu_calculus::NodeId,
@@ -229,7 +285,7 @@ pub fn assumed_ties(
     ) {
         match f.node(id) {
             F::Predicate(text) => {
-                if let Some((signal, value)) = atom(text) {
+                if let Some((signal, value)) = tie_atom(text) {
                     out.push((signal, if positive { value } else { 1 - value }));
                 }
             }
@@ -331,7 +387,7 @@ fn shown(word: &[u8]) -> String {
 /// register reads (the usual case with nothing declared and nothing pinned).
 pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
     // The ties, as `pin` writes them: `<nid> one|zero <sort> <name>`.
-    let ties: Vec<(Nid, String, bool)> = tied_btor2
+    let written: Vec<(Nid, String, bool)> = tied_btor2
         .lines()
         .filter_map(|line| {
             let mut tokens = line.split_whitespace();
@@ -346,6 +402,31 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
             (!name.starts_with(';')).then(|| (nid, name.to_string(), value))
         })
         .collect();
+    // mununu#1466 — on a design clocked on both edges a tie holds the input and its copy for
+    // the falling edge (`pin::pin_inputs_to_constants`): one tie, by the input's name, with
+    // both nodes.
+    let fall = crate::adapter::btor2::both_edges::FALL_SUFFIX;
+    let mut ties: Vec<(Vec<Nid>, String, bool)> = Vec::new();
+    for (nid, name, value) in &written {
+        let base = name.strip_suffix(fall).unwrap_or(name);
+        let paired = base != name
+            && written
+                .iter()
+                .any(|(_, other, v)| other == base && v == value);
+        if paired {
+            continue;
+        }
+        let mut nodes = vec![*nid];
+        nodes.extend(
+            written
+                .iter()
+                .filter(|(_, other, v)| {
+                    v == value && other.strip_suffix(fall) == Some(name.as_str())
+                })
+                .map(|(n, _, _)| *n),
+        );
+        ties.push((nodes, name.clone(), *value));
+    }
     if ties.is_empty() {
         return None;
     }
@@ -366,27 +447,37 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
             reads
         };
         // Cheap first: a tie no register reads does nothing.
-        let read: Vec<(Nid, String, bool)> = ties
+        let read: Vec<(Vec<Nid>, String, bool)> = ties
             .into_iter()
-            .filter(|(tie, _, _)| {
-                let direct = reading(*tie);
-                sim.cells
-                    .iter()
-                    .any(|c| c.next.is_some_and(|n| direct.contains(&n.nid())))
+            .filter(|(nodes, _, _)| {
+                nodes.iter().any(|tie| {
+                    let direct = reading(*tie);
+                    sim.cells
+                        .iter()
+                        .any(|c| c.next.is_some_and(|n| direct.contains(&n.nid())))
+                })
             })
             .collect();
         if read.is_empty() {
             return None;
         }
         let none = HashMap::new();
-        let at_tie = sim.settle(sim.any_state(), &none).state;
+        // Every tie of the model, read or not: a register that reads one does not run on
+        // its own.
+        let tie_nodes: Vec<Nid> = written.iter().map(|(nid, _, _)| *nid).collect();
+        // mununu#1468 — from any state, a free-running divider followed value by value
+        // (`Sim::settle_from_any`): a register written when it ticks has its value.
+        let at_tie = sim.settle_from_any(&none, &tie_nodes);
         let closed_at_tie = sim.closed_from_nothing(&none);
         let start = sim.initial_state();
         let ties: Vec<TieFacts> = read
             .into_iter()
-            .map(|(tie, name, value)| {
-                let other: HashMap<Nid, Word> = HashMap::from([(tie, vec![u8::from(!value)])]);
-                let at_other = sim.settle(sim.any_state(), &other).state;
+            .map(|(nodes, name, value)| {
+                let other: HashMap<Nid, Word> = nodes
+                    .iter()
+                    .map(|tie| (*tie, vec![u8::from(!value)]))
+                    .collect();
+                let at_other = sim.settle_from_any(&other, &tie_nodes);
                 let closed_at_other = sim.closed_from_nothing(&other);
                 // The copies of the tie under an enable.
                 let copies: Vec<Nid> = sim
@@ -408,7 +499,7 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
                                 held.insert(*c, w.clone());
                             }
                         }
-                        sim.settle(sim.any_state(), &held).state
+                        sim.settle_from_any(&held, &tie_nodes)
                     };
                     let with_tie = kept(&closed_at_tie, HashMap::new());
                     let with_other = kept(&closed_at_other, other.clone());
@@ -421,14 +512,21 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
                 }
             })
             .collect();
-        (at_tie, start, ties)
+        let memories: HashSet<Nid> = sim
+            .cells
+            .iter()
+            .filter(|c| c.memory.is_some())
+            .map(|c| c.nid)
+            .collect();
+        (at_tie, start, ties, memories)
     };
-    let (at_tie, start, ties) = facts;
+    let (at_tie, start, ties, memories) = facts;
     Some(FrozenByTies {
         file,
         at_tie,
         start,
         ties,
+        memories,
         assumed: HashMap::new(),
     })
 }
@@ -589,6 +687,7 @@ impl FrozenByTies {
             .find_map(|tie| {
                 let mut stale: Vec<(Nid, String, String)> = cone
                     .iter()
+                    .filter(|c| !self.memories.contains(c))
                     .filter_map(|c| {
                         let (start, loaded) = (self.start.get(c)?, tie.at_other.get(c)?);
                         let here = self.at_tie.get(c)?;
@@ -840,7 +939,7 @@ mod tests {
         };
         apply_pins(model, &own(resets), &own(pins), &[])
             .expect("the declaration names an input")
-            .0
+            .btor2
     }
 
     /// The signals a property reads, by name, as
@@ -1542,5 +1641,191 @@ mod tests {
         let declared = tied(COUNTER, &[("rst_n", 1)], &[]);
         let both = frozen_under(&declared, &by("rst_n", 0)).expect("the declared tie is read");
         assert!(both.read_by(&atoms(&["cnt"])).is_none());
+    }
+
+    /// mununu#1468 — the class: a register between the tied reset and the registers it
+    /// resets that is written only when a register that runs on its own allows it. What
+    /// varies is that register: a divider, a toggle used as a clock enable, a divider wider
+    /// than the simulation splits. Each at both levels, declared and pinned: the wrong level
+    /// holds the design in reset, the right one keeps its verdict.
+    ///
+    /// Before the fix the first two were not seen: from every register unknown the enable
+    /// is never known to rise, so the register it gates stayed unknown at both levels.
+    #[test]
+    fn x1468_a_tie_is_followed_through_a_register_written_when_a_divider_ticks() {
+        // `div <= div + 1; if (div == 0) rst_s <= rst_n;`, in reset while `!rst_s`.
+        let divider = behind(
+            "5 state 2 div\n6 one 2\n7 add 2 5 6\n8 next 2 5 7\n9 zero 2\n10 eq 1 5 9\n\
+             11 state 1 rst_s\n12 ite 1 10 3 11\n13 next 1 11 12\n",
+            "35 ite 2 11 34 31",
+        );
+        // `ce <= !ce; if (ce) rst_s <= rst_n;`
+        let toggle = behind(
+            "5 state 1 ce\n6 not 1 5\n7 next 1 5 6\n\
+             11 state 1 rst_s\n12 ite 1 5 3 11\n13 next 1 11 12\n",
+            "35 ite 2 11 34 31",
+        );
+        // The same divider, 8 bits wide: more values than the simulation follows one by one.
+        let wide = behind(
+            "5 sort bitvec 8\n6 state 5 div\n7 one 5\n8 add 5 6 7\n9 next 5 6 8\n10 zero 5\n\
+             14 eq 1 6 10\n11 state 1 rst_s\n12 ite 1 14 3 11\n13 next 1 11 12\n",
+            "35 ite 2 11 34 31",
+        );
+        // (the front, the model, seen at the wrong level)
+        let fronts: &[(&str, &str, bool)] = &[
+            ("a divider", &divider, true),
+            ("a toggle as a clock enable", &toggle, true),
+            // A limit, recorded: the guard does not see it and the run keeps its verdict.
+            ("a divider of 8 bits", &wide, false),
+        ];
+        for (front, model, seen) in fronts {
+            for by_pin in [false, true] {
+                let tie = |level: u64| -> String {
+                    if by_pin {
+                        tied(model, &[], &[("rst_n", level)])
+                    } else {
+                        tied(model, &[("rst_n", level)], &[])
+                    }
+                };
+                let held = held_in_reset(&tie(0), &atoms(&["cnt"]));
+                assert_eq!(held.is_some(), *seen, "{front}, by pin: {by_pin}");
+                if let Some(held) = held {
+                    assert_eq!(held.tie, "rst_n=0", "{front}");
+                    assert_eq!(held.registers, ["cnt"], "{front}");
+                }
+                assert_eq!(
+                    held_in_reset(&tie(1), &atoms(&["cnt"])),
+                    None,
+                    "{front}, the right level, by pin: {by_pin}: a correct run keeps its verdict"
+                );
+            }
+        }
+    }
+
+    /// mununu#1466 — a tie on a design clocked on both edges holds the input at both edges.
+    /// The model is the lift's for `always @(negedge clk) r <= rst_n ? d : 0;` and the same
+    /// on the rising edge for `q`, composed into one step per clock period: the falling
+    /// half reads `rst_n$fall` and `d$fall`.
+    ///
+    /// | what reads the tie | before | now |
+    /// |---|---|---|
+    /// | the reset phase, on the falling-edge register | `r` starts at any value | `r` starts at 0 |
+    /// | the run, with the reset declared | the reset may fire when the clock falls | both copies tied inactive |
+    /// | a pin | the input free when the clock falls | both copies tied, reported once |
+    /// | the held-in-reset reading, the reset declared at the wrong level | not seen for `r` | `r` named |
+    #[test]
+    fn x1466_a_tie_holds_at_both_edges_of_the_clock() {
+        use crate::adapter::btor2::both_edges::compose_clock_cycle;
+        const PER_EDGE: &str = "1 sort bitvec 1\n2 input 1 d\n3 input 1 phase\n4 const 1 0\n\
+            14 input 1 rst_n\n5 state 1 r\n7 state 1 q\n15 ite 1 14 2 4\n9 ite 1 3 15 5\n\
+            10 next 1 5 9\n12 ite 1 -3 15 7\n13 next 1 7 12\n";
+        let cycle = compose_clock_cycle(PER_EDGE, "phase").expect("composes");
+        assert_eq!(cycle.fall_inputs, ["d", "rst_n"]);
+        let model = cycle.btor2;
+        let one_line = |text: &str, name: &str| -> String {
+            text.lines()
+                .find(|l| l.split_whitespace().nth(3) == Some(name))
+                .unwrap_or_else(|| panic!("`{name}` is in the model:\n{text}"))
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let start_of = |text: &str, name: &str| -> Option<u128> {
+            let file = parser::parse(text).expect("parses");
+            let sim = Sim::new(&file);
+            let nid = file
+                .lines
+                .iter()
+                .find_map(|l| match &l.node {
+                    Node::State { symbol, .. } if symbol.as_deref() == Some(name) => Some(l.nid),
+                    _ => None,
+                })
+                .expect("the register is in the model");
+            known(&sim.initial_state()[&nid]).and_then(|v| v.to_u128())
+        };
+
+        // The reset declared: both registers start at what it loads, both copies are tied.
+        let declared = tied(&model, &[("rst_n", 1)], &[]);
+        assert_eq!(start_of(&declared, "r"), Some(0), "{declared}");
+        assert_eq!(start_of(&declared, "q"), Some(0), "{declared}");
+        assert_eq!(one_line(&declared, "rst_n"), "one");
+        assert_eq!(one_line(&declared, "rst_n$fall"), "one");
+        assert_eq!(one_line(&declared, "d$fall"), "input");
+        // Nothing declared: the model is the one that came in.
+        assert_eq!(start_of(&model, "r"), None);
+
+        // A pin ties both copies and is reported once, by the name the user wrote.
+        let (pinned, names) =
+            crate::adapter::btor2::pin::pin_inputs_to_constants(&model, &[("d".to_string(), 1)]);
+        assert_eq!(one_line(&pinned, "d"), "one");
+        assert_eq!(one_line(&pinned, "d$fall"), "one");
+        assert_eq!(names, ["d=1"]);
+
+        // The wrong level: each register is held in reset, under the one name of the tie.
+        for register in ["r", "q"] {
+            for by_pin in [false, true] {
+                let wrong = if by_pin {
+                    tied(&model, &[], &[("rst_n", 0)])
+                } else {
+                    tied(&model, &[("rst_n", 0)], &[])
+                };
+                let held = held_in_reset(&wrong, &atoms(&[register]))
+                    .unwrap_or_else(|| panic!("`{register}`, by pin: {by_pin}"));
+                assert_eq!(held.tie, "rst_n=0");
+                assert_eq!(held.registers, [register]);
+                assert_eq!(held_in_reset(&declared, &atoms(&[register])), None);
+            }
+        }
+    }
+
+    /// mununu#1468 — the class: the bodies of `assume property (B)` that say no more than
+    /// "these inputs have these values at every cycle", which a verb with no assumption
+    /// monitor applies whole by tying them. What varies is the body; the rows where
+    /// [`assumed_ties`] finds a tie and this does not are the bodies that say more.
+    #[test]
+    fn x1468_an_assumption_that_only_ties_inputs_is_read_whole() {
+        use crate::adapter::btor2::assume_monitor::{AssumeShape, assume_shape};
+        type Ties = Option<Vec<(String, u64)>>;
+        let exact = |body: &str| -> Ties {
+            let f = crate::mu_calculus::parser::parse(&format!("nu X. (({body}) && [] X)"))
+                .expect("a formula");
+            match assume_shape(&f)? {
+                AssumeShape::Invariant { body } => exact_ties(&f, body),
+                _ => None,
+            }
+        };
+        let one = |n: &str, v: u64| Some(vec![(n.to_string(), v)]);
+        let rows: &[(&str, Ties)] = &[
+            ("!(rst_n)", one("rst_n", 0)),
+            ("rst_n", one("rst_n", 1)),
+            ("rst_n == 0", one("rst_n", 0)),
+            ("rst_n != 0", one("rst_n", 1)),
+            ("!(!(rst_n))", one("rst_n", 1)),
+            (
+                "(!(rst_n)) && scan_mode",
+                Some(vec![("rst_n".to_string(), 0), ("scan_mode".to_string(), 1)]),
+            ),
+            (
+                "!(rst_n || por_n)",
+                Some(vec![("por_n".to_string(), 0), ("rst_n".to_string(), 0)]),
+            ),
+            // A tie and something more: tying the input would keep runs the assumption
+            // removes.
+            ("rst_n && (cnt < 3)", None),
+            ("(!(rst_n)) && (mode == 2)", None),
+            // No tie at all.
+            ("(!(rst_n)) || en", None),
+            ("rst_n == en", None),
+            ("mode == 2", None),
+            ("true", None),
+            // No run: both values of one input.
+            ("rst_n && (!(rst_n))", None),
+            // About the next cycle.
+            ("(!(en)) || [] (!(rst_n))", None),
+        ];
+        for (body, want) in rows {
+            assert_eq!(&exact(body), want, "`{body}`");
+        }
     }
 }

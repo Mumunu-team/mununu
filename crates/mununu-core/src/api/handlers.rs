@@ -1519,19 +1519,20 @@ fn btor2_verify_recoverability_handler_impl(
         })?;
     let pins = sorted_pins(&request.pins)?;
     let resets = declared_resets(&request.resets)?;
-    let (content, applied_pins) =
+    let tied =
         crate::adapter::recoverability::apply_pins(&request.content, &resets, &pins, &config_specs)
             .map_err(|message| ApiError::BadRequest {
                 message,
                 details: None,
             })?;
+    let (content, applied_pins) = (tied.btor2.as_str(), tied.applied.clone());
     // `refine`/`config_values`/`discover_assumptions` (refined-verdicts): canonical verdict PLUS a
     // diagnostic-only refinement. Either way the attribution rides along: who decided, and the
     // exact engine's abstention when the cube ladder was what did.
     let (verdict, refinement, attribution) =
         if request.refine || !config_specs.is_empty() || request.discover_assumptions {
             let (v, r, a) = verify_recoverability_refined_explained(
-                &content,
+                content,
                 &request.target,
                 &extra,
                 &config_specs,
@@ -1544,7 +1545,7 @@ fn btor2_verify_recoverability_handler_impl(
             (v, Some(r), Some(a))
         } else {
             let (v, a) = verify_recoverability_explained(
-                &content,
+                content,
                 &request.target,
                 &extra,
                 &ExactSymbolicOptions::default(),
@@ -1561,12 +1562,7 @@ fn btor2_verify_recoverability_handler_impl(
         // values (mununu#1285) and a constant of the request no value of its signal reaches
         // (mununu#1413).
         lift_notes: crate::api::models::lift_note_views(
-            &crate::adapter::recoverability::request_notes(
-                &content,
-                &resets,
-                &request.target,
-                &extra,
-            ),
+            &crate::adapter::recoverability::request_notes(&tied, &resets, &request.target, &extra),
         ),
         outcome: verdict.as_str().to_string(),
         property: recoverability_property_str(&request.target),
@@ -1704,6 +1700,7 @@ fn btor2_game_handler_impl(request: Btor2GameRequest) -> ApiResult<Json<Btor2Gam
     } else {
         crate::adapter::btor2::reset_init::hold_declared_resets(&request.content, &resets, &[])
             .map_err(bad_request)?
+            .btor2
     };
     let posture_notes = crate::adapter::btor2::symbolic_bitblast::game_posture_notes(
         &resets,
@@ -7038,7 +7035,8 @@ members = ["x"]
             &[("rst_n".into(), 1)],
             &[],
         )
-        .expect("the declaration names an input");
+        .expect("the declaration names an input")
+        .btor2;
         let file = crate::adapter::btor2::parser::parse(&held).expect("parses");
         let starts = crate::adapter::btor2::bit_blast::start_constants(&file);
         assert_eq!(
@@ -7174,7 +7172,8 @@ members = ["x"]
                 &[("rst_n".into(), 1)],
                 pins,
             )
-            .expect("the declaration names an input");
+            .expect("the declaration names an input")
+            .btor2;
             let file = crate::adapter::btor2::parser::parse(&held).expect("parses");
             crate::adapter::btor2::bit_blast::start_constants(&file)
                 .get(&7)
@@ -7226,6 +7225,121 @@ members = ["x"]
             .await
             .expect("runs");
         assert_eq!(behind.outcome, "holds", "{behind:?}");
+    }
+
+    /// mununu#1468, the reproducer, and the sweep of the readers of the reset phase: one
+    /// fixture through the `btor2` routes that hold a declared reset, with requests built from
+    /// JSON so the test builds against the parent too. The fixture: `st`, a 2-bit register
+    /// the reset clears; `t`, a toggle with an initializer that runs while the reset is held
+    /// (the design does not settle); `stuck`, a register nothing resets or initialises; `mem`,
+    /// a memory the reset writes.
+    ///
+    /// | reader | what it says | before |
+    /// |---|---|---|
+    /// | `verify-recoverability`, target over `stuck` | `violated`; `reset-not-settled` and `property-reads-free-start` in `lift_notes`; strict `unknown` | `violated`, neither note, strict `violated` |
+    /// | `verify-recoverability`, target over `st` | no `property-reads-free-start`: the reset writes `st` | the same |
+    /// | `check-fsm` | `reset-not-settled` in `lift_notes` | no note |
+    /// | `game` (`st != 3`) | realizable from the reset state; it carries no note of the phase (open) | the same |
+    /// | `verify-recoverability` behind a divider-gated copy of the reset, the wrong level | `unknown` (`held-in-reset`) | `holds` |
+    /// | the same, the right level | `holds` | `holds` |
+    #[tokio::test]
+    async fn x1468_every_btor2_reader_of_the_reset_phase_says_how_it_ended() {
+        const FIXTURE: &str = "1 sort bitvec 1\n2 input 1 rst_n\n3 input 1 go\n4 sort bitvec 2\n\
+5 state 4 st\n6 zero 4\n7 one 4\n8 add 4 5 7\n9 constd 4 2\n10 ult 1 5 9\n11 and 1 3 10\n\
+12 ite 4 11 8 5\n13 ite 4 2 12 6\n14 next 4 5 13\n15 state 1 t\n16 zero 1\n17 init 1 15 16\n\
+18 not 1 15\n19 next 1 15 18\n20 state 1 stuck\n21 or 1 20 3\n22 next 1 20 21\n\
+23 sort array 4 4\n24 state 23 mem\n25 init 23 24 6\n26 ones 4\n27 write 23 24 7 26\n\
+28 ite 23 2 24 27\n29 next 23 24 28\n";
+        let rec = |model: &str, target: &str, reset: &str| {
+            serde_json::from_value::<Btor2VerifyRecoverabilityRequest>(serde_json::json!({
+                "content": model, "target": target, "resets": [reset],
+            }))
+            .expect("a recoverability request")
+        };
+        let kinds = |body: &serde_json::Value| -> Vec<String> {
+            body["lift_notes"]
+                .as_array()
+                .map(|notes| {
+                    notes
+                        .iter()
+                        .filter_map(|n| n["kind"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let strict = |body: &serde_json::Value| -> String {
+            let verb = crate::run_verdict::verb_for_cli("btor2 verify-recoverability")
+                .expect("a verdict verb");
+            crate::run_verdict::RunVerdict::derive(
+                body,
+                &crate::run_verdict::DeclaredInputs::rtl(verb, &["rst_n=low".to_string()], &[]),
+            )
+            .strict_outcome
+            .as_str()
+            .to_string()
+        };
+
+        let Json(open) =
+            btor2_verify_recoverability_handler(Json(rec(FIXTURE, "stuck == 0", "rst_n=low")))
+                .await
+                .expect("runs");
+        assert_eq!(open.outcome, "violated", "{open:?}");
+        let body = serde_json::to_value(&open).expect("serialises");
+        let noted = kinds(&body);
+        for kind in ["reset-not-settled", "property-reads-free-start"] {
+            assert!(noted.iter().any(|k| k == kind), "`{kind}`: {noted:?}");
+        }
+        assert_eq!(strict(&body), "unknown", "{body}");
+
+        let Json(reset) =
+            btor2_verify_recoverability_handler(Json(rec(FIXTURE, "st == 0", "rst_n=low")))
+                .await
+                .expect("runs");
+        let body = serde_json::to_value(&reset).expect("serialises");
+        let noted = kinds(&body);
+        assert!(noted.iter().any(|k| k == "reset-not-settled"), "{noted:?}");
+        assert!(
+            !noted.iter().any(|k| k == "property-reads-free-start"),
+            "{noted:?}"
+        );
+
+        let fsm = serde_json::from_value::<Btor2CheckFsmRequest>(serde_json::json!({
+            "content": FIXTURE, "resets": ["rst_n=low"],
+        }))
+        .expect("a check-fsm request");
+        let Json(scan) = btor2_check_fsm_handler(Json(fsm)).await.expect("runs");
+        let body = serde_json::to_value(&scan).expect("serialises");
+        assert!(
+            kinds(&body).iter().any(|k| k == "reset-not-settled"),
+            "{body}"
+        );
+
+        let game = serde_json::from_value::<Btor2GameRequest>(serde_json::json!({
+            "content": FIXTURE, "good": "st != 3", "controllable": ["go"],
+            "assume_clock_reset": true, "resets": ["rst_n=low"],
+        }))
+        .expect("a game request");
+        let Json(game) = btor2_game_handler(Json(game)).await.expect("runs");
+        assert!(game.realizable, "from the reset state `st` is 0");
+
+        // `div <= div + 1; if (div == 0) rst_s <= rst_n;`, and `cnt` is cleared while
+        // `!rst_s`, counts under `en` otherwise.
+        const DIVIDER: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_n\n4 input 1 en\n\
+5 state 2 div\n6 one 2\n7 add 2 5 6\n8 next 2 5 7\n9 zero 2\n10 eq 1 5 9\n11 state 1 rst_s\n\
+12 ite 1 10 3 11\n13 next 1 11 12\n30 state 2 cnt\n31 zero 2\n32 one 2\n33 add 2 30 32\n\
+34 ite 2 4 33 30\n35 ite 2 11 34 31\n36 next 2 30 35\n";
+        let Json(wrong) =
+            btor2_verify_recoverability_handler(Json(rec(DIVIDER, "cnt == 0", "rst_n=high")))
+                .await
+                .expect("runs");
+        assert_eq!(wrong.outcome, "unknown", "{wrong:?}");
+        let body = serde_json::to_value(&wrong).expect("serialises");
+        assert!(kinds(&body).iter().any(|k| k == "held-in-reset"), "{body}");
+        let Json(right) =
+            btor2_verify_recoverability_handler(Json(rec(DIVIDER, "cnt == 0", "rst_n=low")))
+                .await
+                .expect("runs");
+        assert_eq!(right.outcome, "holds", "{right:?}");
     }
 
     /// A trap only the reset clears: with `rst_n` free every state recovers by pulsing it, so

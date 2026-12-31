@@ -621,8 +621,8 @@ pub(crate) fn x_free_note(x: &XConstants, conclusion: &str) -> VerificationNote 
 /// mununu#1285 — the registers a verb's model starts at any value, for a verb other than
 /// `sv verify-auto` (which words its own, with a note per violated row).
 ///
-/// `free` are the registers with no start value in the model the verb decided on, after the
-/// post-reset state was written into it: the design neither initialises them nor gives them a
+/// `storage` are the registers and the memories with no start value in the model the verb
+/// decided on, after the post-reset state was written into it: the design neither initialises them nor gives them a
 /// value under the reset(s) in `resets` (`NAME=VALUE`, the inactive level each was held at;
 /// empty when no reset was held). `None` when every register has a start value.
 ///
@@ -635,12 +635,13 @@ pub(crate) fn x_free_note(x: &XConstants, conclusion: &str) -> VerificationNote 
 /// over them. Pinned by `x1448_the_free_start_note_says_what_a_declared_reset_left_open`.
 pub(crate) fn free_start_note(
     reader: LiftReader,
-    free: &[String],
+    storage: &crate::adapter::btor2::reset_init::FreeStart,
     resets: &[String],
 ) -> Option<VerificationNote> {
-    if free.is_empty() {
+    if storage.is_empty() {
         return None;
     }
+    let free = storage.names();
     let shown = free
         .iter()
         .take(FREE_START_NAMES_LISTED)
@@ -690,12 +691,14 @@ pub(crate) fn free_start_note(
     Some(VerificationNote {
         kind: FREE_START_VALUES.to_string(),
         level: NoteLevel::ScopeCaveat,
+        // mununu#1466 — a memory is counted and named as one, not as a register.
         summary: format!(
-            "{} register(s) start at any value: the design does not initialise them and {reset}",
-            free.len()
+            "{} start at any value: the design does not initialise them and {reset}",
+            storage.counted()
         ),
         detail: format!(
-            "Every value of these registers is a start state of the model: {listed}. {} {}",
+            "Every value of these {} is a start state of the model: {listed}. {} {}",
+            storage.noun(),
             reader.on_a_free_start_value(),
             if reader.declares_resets() {
                 remedy.as_str()
@@ -1785,11 +1788,14 @@ mod tests {
     /// with no such register has no note.
     #[test]
     fn x1285_every_reader_says_what_a_free_start_value_means() {
-        let many: Vec<String> = (0..FREE_START_NAMES_LISTED + 3)
-            .map(|i| format!("r{i:02}_q"))
-            .collect();
+        let many = crate::adapter::btor2::reset_init::FreeStart::of_registers(
+            (0..FREE_START_NAMES_LISTED + 3)
+                .map(|i| format!("r{i:02}_q"))
+                .collect(),
+        );
         for reader in LiftReader::ALL {
-            assert!(free_start_note(reader, &[], &[]).is_none(), "{reader:?}");
+            let none = crate::adapter::btor2::reset_init::FreeStart::default();
+            assert!(free_start_note(reader, &none, &[]).is_none(), "{reader:?}");
             let note = free_start_note(reader, &many, &["rst_ni=1".to_string()])
                 .unwrap_or_else(|| panic!("{reader:?}: free registers have a note"));
             assert_eq!(note.kind, FREE_START_VALUES);
@@ -1830,7 +1836,8 @@ mod tests {
     /// take one.
     #[test]
     fn x1448_the_free_start_note_says_what_a_declared_reset_left_open() {
-        let free = vec!["q".to_string()];
+        let free =
+            crate::adapter::btor2::reset_init::FreeStart::of_registers(vec!["q".to_string()]);
         for reader in LiftReader::ALL {
             let note = free_start_note(reader, &free, &["rst_ni=1".to_string()]).expect("a note");
             assert!(

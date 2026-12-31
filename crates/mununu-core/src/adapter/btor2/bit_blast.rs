@@ -6602,8 +6602,8 @@ fn reset_hold_warning(
     let ann = serde_json::from_str::<crate::adapter::systemverilog::annotation::SvAnnotation>(json)
         .ok()?;
     let seq = ann.reset_sequence.as_ref()?;
-    let needed = u32::try_from(start.cycles).unwrap_or(u32::MAX);
-    (start.settled && seq.hold_cycles < needed).then(|| AdapterWarning {
+    let needed = u32::try_from(start.phase.cycles).unwrap_or(u32::MAX);
+    (start.phase.settled && seq.hold_cycles < needed).then(|| AdapterWarning {
         kind: WarningKind::ApproximateTranslation,
         message: format!(
             "sidecar `reset_sequence.hold_cycles` is {}, and with `{}` asserted the design \

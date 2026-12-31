@@ -1541,13 +1541,30 @@ fn check_request_names(
 /// `constant-out-of-range` note per comparison of the target or of a predicate whose constant
 /// the signal's width cannot hold (mununu#1413). The four recoverability surfaces call this.
 pub fn request_notes(
-    model: &str,
+    tied: &TiedModel,
     resets: &[(String, u64)],
     target: &str,
     extra_predicates: &[PredicateSpec],
 ) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
     use crate::adapter::btor2::atom_names::{comparison_range_notes, constant_range_notes};
+    let model = tied.btor2.as_str();
     let mut notes = start_value_notes(model, resets);
+    // mununu#1468 — how the reset phase ended, as `sv verify-auto` says it: the design did
+    // not settle within the bound, a memory is outside the phase (mununu#1466).
+    notes.extend(crate::adapter::btor2::reset_init::phase_notes(
+        &tied.reset_phase,
+        resets,
+    ));
+    // mununu#1468 — the storage with no start value that the target reads: the strict
+    // reading of a VIOLATED beside this note is `unknown` (`run_verdict::strict_reading`),
+    // as it is for a row of `sv verify-auto`.
+    if let Ok(reach) = mu_parser::parse(&format!("mu X. (({target}) || <> X)")) {
+        notes.extend(crate::adapter::btor2::reset_init::property_start_note(
+            model,
+            &crate::adapter::btor2::symbolic_bitblast::formula_seed_atoms(&reach),
+            resets,
+        ));
+    }
     // mununu#1410 — a run held in reset says so, whatever its verdict: a HOLDS of it is
     // reported `unknown` ([`verify_recoverability_explained`]) and this note is the reason.
     if let Some(held) = target_held_in_reset(model, target) {
@@ -1602,7 +1619,7 @@ pub fn start_value_notes(
     use crate::adapter::lift_decisions::{LiftReader, free_start_note};
     let mut notes: Vec<_> = free_start_note(
         LiftReader::Recoverability,
-        &crate::adapter::btor2::reset_init::free_start_registers(model),
+        &crate::adapter::btor2::reset_init::free_start(model),
         &crate::adapter::btor2::reset_init::held_reset_labels(resets),
     )
     .into_iter()
@@ -1639,13 +1656,14 @@ pub fn start_value_notes(
 /// used to be seeded when a pin matched the reset the design's structure suggested). The tie is
 /// exact ([`crate::adapter::btor2::pin`]), not an abstraction. A name that is no input of the
 /// model is an error: a typo must not leave the reset free; so is one signal both declared and
-/// pinned. Returns the rewritten BTOR2 and the applied pins as `NAME=VALUE`, sorted.
+/// pinned. Returns the rewritten BTOR2, the applied pins as `NAME=VALUE`, sorted, and how
+/// the reset phase ended ([`TiedModel`]).
 pub fn apply_pins(
     btor2: &str,
     resets: &[(String, u64)],
     pins: &[(String, u64)],
     partition: &[(String, Vec<u64>)],
-) -> Result<(String, Vec<String>), String> {
+) -> Result<TiedModel, String> {
     // mununu#1342 — a `--partition` axis must be an input the decided model still has free: a
     // declared reset is held and a pinned input tied before the partition runs, so partitioning
     // over either would decide every cell on the same model under different labels.
@@ -1692,7 +1710,7 @@ pub fn apply_pins(
     }
     let seeded = crate::adapter::btor2::reset_init::hold_declared_resets(btor2, resets, pins)?;
     let (pinned_btor2, mut applied) =
-        crate::adapter::btor2::pin::pin_inputs_to_constants(&seeded, pins);
+        crate::adapter::btor2::pin::pin_inputs_to_constants(&seeded.btor2, pins);
     let missing: Vec<&str> = pins
         .iter()
         .map(|(name, _)| name.as_str())
@@ -1711,7 +1729,41 @@ pub fn apply_pins(
         ));
     }
     applied.sort();
-    Ok((pinned_btor2, applied))
+    Ok(TiedModel {
+        btor2: pinned_btor2,
+        applied,
+        reset_phase: seeded.phase,
+    })
+}
+
+/// What [`apply_pins`] built: the model a recoverability verdict is computed on, with the
+/// facts of the reset phase that produced its start state. One value, so no surface can keep
+/// the model and drop what the reset phase found (mununu#1468: the verb said nothing of a
+/// reset phase that did not settle).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TiedModel {
+    /// The BTOR2 with the declared resets held and the pins tied.
+    pub btor2: String,
+    /// The applied pins as `NAME=VALUE`, sorted.
+    pub applied: Vec<String>,
+    /// How the reset phase ended ([`crate::adapter::btor2::reset_init::ResetPhase`]).
+    pub reset_phase: crate::adapter::btor2::reset_init::ResetPhase,
+}
+
+impl TiedModel {
+    /// A model nothing was held or tied in: a BTOR2 request with no `resets` and no `pins`.
+    pub fn untied(btor2: &str) -> Self {
+        Self {
+            btor2: btor2.to_string(),
+            applied: Vec::new(),
+            reset_phase: crate::adapter::btor2::reset_init::ResetPhase::none(),
+        }
+    }
+
+    /// The model and the applied pins, for a caller that reports no note.
+    pub fn parts(self) -> (String, Vec<String>) {
+        (self.btor2, self.applied)
+    }
 }
 
 /// Parse `--partition`-style entries `"NAME=v1,v2,…"` into config-partition specs
@@ -6030,7 +6082,8 @@ mod tests {
         );
 
         let (held, _) = apply_pins(RESET_DEP, &[("rst_n".to_string(), 1)], &[], &[])
-            .expect("`rst_n` is an input");
+            .expect("`rst_n` is an input")
+            .parts();
         let (verdict, _) = verify_recoverability_refined(&held, "busy == 0", &[], &[], false)
             .expect("the refined verb runs");
         assert_eq!(
@@ -6375,7 +6428,8 @@ mod tests {
     #[test]
     fn x1342_a_declared_reset_gives_the_no_init_shape_its_start_and_discovery_its_model() {
         let (held, applied) = apply_pins(CEF_LIKE_NO_INIT, &[("rst_n".to_string(), 1)], &[], &[])
-            .expect("`rst_n` is an input");
+            .expect("`rst_n` is an input")
+            .parts();
         assert!(
             applied.is_empty(),
             "a declared reset is no pin: {applied:?}"
@@ -7129,8 +7183,9 @@ mod tests {
     #[test]
     fn x1285_recoverability_names_the_registers_that_start_at_any_value() {
         let resets = [("rst_ni".to_string(), 1u64)];
-        let (model, applied) =
-            apply_pins(ONE_UNRESET, &resets, &[], &[]).expect("the reset is an input");
+        let (model, applied) = apply_pins(ONE_UNRESET, &resets, &[], &[])
+            .expect("the reset is an input")
+            .parts();
         assert!(applied.is_empty(), "{applied:?}");
         let notes = start_value_notes(&model, &resets);
         assert_eq!(notes.len(), 1, "{notes:#?}");
@@ -7143,7 +7198,9 @@ mod tests {
         );
         assert!(notes[0].detail.contains("VIOLATED"), "{}", notes[0].detail);
 
-        let (model, _) = apply_pins(ONE_UNRESET, &[], &[], &[]).expect("nothing declared");
+        let (model, _) = apply_pins(ONE_UNRESET, &[], &[], &[])
+            .expect("nothing declared")
+            .parts();
         let notes = start_value_notes(&model, &[]);
         // The free-start note, then the reset-escape note (mununu#1342), which is unconditional.
         assert_eq!(notes.len(), 2, "{notes:#?}");
@@ -7162,7 +7219,9 @@ mod tests {
         // mununu#1342 — a pin is a tie and nothing more, whatever the input: pinning the reset
         // writes no start state, and it is not named as a held reset.
         let pins = [("rst_ni".to_string(), 1u64)];
-        let (model, applied) = apply_pins(ONE_UNRESET, &[], &pins, &[]).expect("an input");
+        let (model, applied) = apply_pins(ONE_UNRESET, &[], &pins, &[])
+            .expect("an input")
+            .parts();
         assert_eq!(applied, vec!["rst_ni=1".to_string()]);
         let notes = start_value_notes(&model, &[]);
         assert_eq!(
@@ -7273,14 +7332,124 @@ mod held_in_reset_tests {
             v.iter().map(|(n, x)| (n.to_string(), *x)).collect()
         };
         let (resets, pins) = (own(resets), own(pins));
-        let (tied, _) = apply_pins(model, &resets, &pins, &[]).expect("the names are inputs");
+        let tied = apply_pins(model, &resets, &pins, &[]).expect("the names are inputs");
         let noted = request_notes(&tied, &resets, target, &[])
             .iter()
             .any(|n| n.kind == HELD_IN_RESET);
-        let (verdict, _) =
-            verify_recoverability_explained(&tied, target, &[], &ExactSymbolicOptions::default())
-                .expect("the run decides");
+        let (verdict, _) = verify_recoverability_explained(
+            &tied.btor2,
+            target,
+            &[],
+            &ExactSymbolicOptions::default(),
+        )
+        .expect("the run decides");
         (verdict, noted)
+    }
+
+    /// mununu#1468 — the recoverability verbs give the facts of the reset phase that
+    /// `sv verify-auto` gives, from the one place that computes them ([`request_notes`] on
+    /// the [`TiedModel`] of [`apply_pins`]), and the run verdict reads them. What varies is
+    /// what the reset phase leaves and what the target reads:
+    ///
+    /// | the model under the declared reset | the target reads | notes | VIOLATED strictly |
+    /// |---|---|---|---|
+    /// | a toggle runs during reset | a register the reset writes | `reset-not-settled` | `violated` |
+    /// | the same | a register no reset writes and nothing initialises | `reset-not-settled`, `property-reads-free-start` | `unknown` |
+    /// | the same | the toggle, which is at any value after reset (HOLDS) | both | (a HOLDS stands) |
+    /// | a memory too large to follow, written | the memory | `memory-outside-reset-phase`, `property-reads-free-start` | (not run) |
+    /// | no reset declared | the unreset register | `property-reads-free-start` (and the no-reset notes) | `unknown` |
+    ///
+    /// Before the fix the verb gave none of the three notes, and the strict reading of
+    /// each VIOLATED was `violated`.
+    #[test]
+    fn x1468_recoverability_says_how_the_reset_phase_ended_and_what_the_target_reads() {
+        use crate::adapter::btor2::reset_init::{
+            MEMORY_OUTSIDE_RESET_PHASE, PROPERTY_READS_FREE_START, RESET_NOT_SETTLED,
+        };
+        use crate::run_verdict::{DeclaredInputs, RunVerdict, verb_for_cli};
+        // `stuck <= stuck | go` (no reset, no initializer); `r`, reset to 0, set by `go`;
+        // `t`, a toggle that runs during reset.
+        const MODEL: &str = "1 sort bitvec 1\n2 input 1 rst_n\n3 state 1 stuck\n4 input 1 go\n\
+            5 or 1 3 4\n6 next 1 3 5\n7 state 1 r\n8 zero 1\n9 or 1 7 4\n10 ite 1 2 9 8\n\
+            11 next 1 7 10\n12 state 1 t\n13 init 1 12 8\n14 not 1 12\n15 next 1 12 14\n";
+        let kinds_and_strict = |model: &str, target: &str, resets: &[(&str, u64)], decide: bool| {
+            let own: Vec<(String, u64)> = resets.iter().map(|(n, x)| (n.to_string(), *x)).collect();
+            let tied = apply_pins(model, &own, &[], &[]).expect("the names are inputs");
+            let notes = request_notes(&tied, &own, target, &[]);
+            let kinds: Vec<String> = notes
+                .iter()
+                .map(|n| n.kind.clone())
+                .filter(|k| {
+                    [
+                        RESET_NOT_SETTLED,
+                        MEMORY_OUTSIDE_RESET_PHASE,
+                        PROPERTY_READS_FREE_START,
+                    ]
+                    .contains(&k.as_str())
+                })
+                .collect();
+            if !decide {
+                return (kinds, None);
+            }
+            let (verdict, _) = verify_recoverability_explained(
+                &tied.btor2,
+                target,
+                &[],
+                &ExactSymbolicOptions::default(),
+            )
+            .expect("the run decides");
+            let report = serde_json::json!({
+                "outcome": verdict.as_str(),
+                "notes": notes.iter().map(|n| serde_json::json!({
+                    "kind": n.kind, "summary": n.summary,
+                })).collect::<Vec<_>>(),
+            });
+            for cli in ["btor2 verify-recoverability", "sv verify-recoverability"] {
+                assert!(verb_for_cli(cli).is_some(), "`{cli}` is a verdict verb");
+            }
+            let verb = verb_for_cli("sv verify-recoverability").expect("a verdict verb");
+            let declared: Vec<String> = resets
+                .iter()
+                .map(|(n, inactive)| format!("{n}={}", if *inactive == 1 { "low" } else { "high" }))
+                .collect();
+            let run = RunVerdict::derive(&report, &DeclaredInputs::rtl(verb, &declared, &[]));
+            (
+                kinds,
+                Some((
+                    run.outcome.as_str().to_string(),
+                    run.strict_outcome.as_str().to_string(),
+                )),
+            )
+        };
+        let both = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        let declared: &[(&str, u64)] = &[("rst_n", 1)];
+        assert_eq!(
+            kinds_and_strict(MODEL, "r == 0", declared, true),
+            (
+                vec![RESET_NOT_SETTLED.to_string()],
+                both("violated", "violated")
+            )
+        );
+        let (kinds, verdicts) = kinds_and_strict(MODEL, "stuck == 0", declared, true);
+        assert_eq!(kinds, [RESET_NOT_SETTLED, PROPERTY_READS_FREE_START]);
+        assert_eq!(verdicts, both("violated", "unknown"));
+        // The note is the fact, whatever the verdict: a HOLDS beside it stands.
+        let (kinds, verdicts) = kinds_and_strict(MODEL, "t == 0", declared, true);
+        assert_eq!(kinds, [RESET_NOT_SETTLED, PROPERTY_READS_FREE_START]);
+        assert_eq!(verdicts, both("holds", "holds"));
+        // No reset declared: the phase did not run, and the unreset register is still read.
+        let (kinds, verdicts) = kinds_and_strict(MODEL, "stuck == 0", &[], true);
+        assert_eq!(kinds, [PROPERTY_READS_FREE_START]);
+        assert_eq!(verdicts, both("violated", "unknown"));
+        // A memory of 512 words written while the reset is held.
+        const LARGE: &str = "1 sort bitvec 1\n2 input 1 rst_n\n3 sort bitvec 9\n\
+            4 sort bitvec 2\n5 sort array 3 4\n6 const 4 00\n7 state 5 big\n8 init 5 7 6\n\
+            9 input 3 a\n10 const 4 11\n11 write 5 7 9 10\n12 ite 5 2 7 11\n13 next 5 7 12\n\
+            14 read 4 7 9\n15 uext 4 14 0 o\n";
+        assert_eq!(
+            kinds_and_strict(LARGE, "o == 0", declared, false).0,
+            [MEMORY_OUTSIDE_RESET_PHASE, PROPERTY_READS_FREE_START]
+        );
     }
 
     /// mununu#1410, the ruling of 2026-12-30: a HOLDS of a run that holds the design in reset

@@ -1372,10 +1372,11 @@ fn gray_step_start_line(report: &CdcReport, btor2: &str) -> Option<String> {
     {
         return None;
     }
-    let free = crate::adapter::btor2::reset_init::free_start_registers(btor2);
-    if free.is_empty() {
+    let storage = crate::adapter::btor2::reset_init::free_start(btor2);
+    if storage.is_empty() {
         return None;
     }
+    let free = storage.names();
     use crate::adapter::lift_decisions::FREE_START_NAMES_LISTED as LISTED;
     let shown = free
         .iter()
@@ -1388,12 +1389,12 @@ fn gray_step_start_line(report: &CdcReport, btor2: &str) -> Option<String> {
         more => format!("{shown} and {more} more"),
     };
     Some(format!(
-        "{} register(s) start at any value (the design does not initialise them and no \
+        "{} start at any value (the design does not initialise them and no \
          declared reset gives them one): {listed}. The gray-step check of a multi-bit bus is \
          over every such value: a `holds` is for all of them, and a `violated` may be a step \
          taken from one of them. To start them from the reset, declare it with `--reset \
          SIGNAL=low|high` (API `resets`)",
-        free.len()
+        storage.counted()
     ))
 }
 
@@ -2477,7 +2478,8 @@ endmodule
             &[("rst_ni".to_string(), 1)],
             &[],
         )
-        .expect("`rst_ni` is an input");
+        .expect("`rst_ni` is an input")
+        .btor2;
         let line = gray_step_start_line(&bus, &held).expect("`u_q` starts free");
         assert!(
             line.starts_with("1 register(s) start at any value"),

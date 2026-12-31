@@ -1221,8 +1221,26 @@ leaving a run: a BTOR2 `constraint` that is never true (`btor2 verify`,
 `btor2 verify-recoverability`, `btor2 verify-liveness`), a `--fairness` atom that never recurs
 (`btor2 verify-liveness`, `sv verify-liveness`) and a `@mununu_assume GF` atom on this verb still
 give `holds` with nothing said (a mununu limitation); `btor2 verify-liveness --justice` is `holds`
-when no fair path exists, which is the HWMCC reading. `sv verify-liveness` and
-`sv verify-recoverability` do not apply the design's `assume` statements.
+when no fair path exists, which is the HWMCC reading. `sv verify-liveness` does not apply the
+design's `assume` statements and does not say so (a mununu limitation).
+
+**`sv verify-recoverability` reads the `assume` statements of the file** (mununu#1468). An
+assumption constrains every proof run on the file that carries it, so each one is applied or
+the verdict is withheld:
+
+| the assumption | on this verb |
+|---|---|
+| its whole body holds one-bit inputs at 0 or 1 at every cycle (`assume property (!done)`, `en == 1'b1`, `!a && b`) | applied: each input is tied for the run, as `--pin` ties it. An `assumptions-applied` note lists the assumptions, and the inputs are among the pins of the run |
+| the same, against a `--pin` or against the inactive level of a declared reset, on a signal that is no one-bit input, or on an input a falling-edge register reads | not applied |
+| anything else (a disjunction, an implication, a sequence, `$past`, a comparison of two signals, an immediate `assume`, one the translator does not carry) | not applied |
+
+When an assumption is not applied the verdict is `unknown`, whatever the engines answered,
+with no counterexample, and an `assumptions-not-applied` note (a soundness caveat) names each
+one with the reason. `AG EF target` is neither kept nor refuted by removing runs, so neither
+verdict of the model without the assumption is a verdict of the design under it. To get a
+verdict, write the assumption as a tie when that is what it means, or run on a copy of the
+source without the `assume` statements the question does not need. Until mununu#1468 no
+assumption was read here and nothing said so.
 
 **The report.** Assumptions never appear among `properties`, so `--expect-*`, `--fail-on` and the
 pass/fail totals count guarantees only. A note of kind `assumptions` lists what was applied: every
@@ -1482,7 +1500,10 @@ What a reader of the report needs to know:
   bench drives it.
 - **Inputs when the clock falls.** An input a falling-edge cell reads has a second, free copy,
   `name$fall`: its value when the clock falls, which nothing ties to its value when the clock
-  rose. The note lists the copies (`items` after the clock and the two cell counts). A
+  rose. A declared reset (`--reset`) and a pin (`--pin`) hold the input at both: the copy is
+  tied with it, during the reset phase and during the run (mununu#1466; until then the copy
+  stayed free, so a falling-edge register with a synchronous reset started at any value and
+  its reset could fire in the middle of the run). The note lists the copies (`items` after the clock and the two cell counts). A
   counterexample shows them among a step's inputs, and the replay bench (`--emit-testbench`)
   raises the clock, drives them, lowers the clock and then compares.
 - **A property clocked on the falling edge is not checked.** `@(negedge clk)`, `@(edge clk)` and
@@ -2194,10 +2215,28 @@ gate a pin opens is seen.
 | the reset loads some bits of the register and not the others | the whole register at any value when the other bits are unknown: a start value is all of a register or none of it |
 | no initializer and no constant reset value | any value |
 
+**A memory is read the same way, word by word** (mununu#1466). A memory (an unpacked array the
+lift keeps as one) of at most 256 words is stepped through the reset phase with the registers:
+a write at a known address sets that word, a write at an address the phase cannot show at one
+value may have changed each word it could name. Until mununu#1466 a memory kept its own
+initial contents (or none) whatever the reset wrote.
+
+| the memory | starts at |
+|---|---|
+| the reset writes a constant to one word (`if (!rst_n) mem[1] <= 3;`), the rest initialised | that word at the reset value, the others as initialised (it was: all as initialised) |
+| the reset clears every word in one cycle, or one word a cycle behind a pointer | every word at the reset value; with the pointer the design does not settle, and the note below says so |
+| an input may write a word while the reset is held | that word at any value; every word when the address is an input |
+| nothing writes it while the reset is held | its initial contents, or any contents when it has none |
+| more than 256 words, and something may write it | any contents: it is outside the reset phase, and a `memory-outside-reset-phase` note (a scope caveat) names it |
+| more than 256 words, nothing writes it (a ROM) | its initial contents |
+
+A memory with a word at any value is listed in the `free-start-values` note as a memory,
+beside the registers (it was: counted as a register, or not listed when it had an `init`).
+
 The reset phase is 64 cycles of exact stepping. A design that is still changing then (a
 free-running counter in reset) has each bit that still changes made unknown, the registers
-concerned start at any value, and `sv verify-auto` says so in a `reset-not-settled` note (a
-scope caveat). A `holds` of that run stands; a `violated` that reads such a register is a
+concerned start at any value, and every verb that holds a declared reset says so in a
+`reset-not-settled` note (a scope caveat; until mununu#1468 only `sv verify-auto` did). A `holds` of that run stands; a `violated` that reads such a register is a
 strict `unknown`. No flag changes the bound.
 
 A start value at "any" is more start states than the design has after its reset, so:
@@ -2206,7 +2245,12 @@ A start value at "any" is more start states than the design has after its reset,
 - a `VIOLATED` that reads such a register may start from a state the design is never in. It is
   reported `violated` with its `violated-from-free-start` note, and `verdict.strict_outcome` is
   `unknown` when every violated row is of that kind (mununu#1448: this row of the strict
-  reading held only with no reset declared).
+  reading held only with no reset declared). The note is built from the verdicts the run ends
+  with (mununu#1466: a row decided `violated` by a later stage, as on a design with a memory,
+  had none). On `sv` / `btor2 verify-recoverability`, which decide one property, the note is
+  `property-reads-free-start` (level `info`, whatever the verdict): it names the registers
+  and memories with no start value that the target reads, and a `violated` beside it is a
+  strict `unknown` (mununu#1468).
 
 Until mununu#1431 a register with an initializer kept it under a declared reset; until
 mununu#1448 one reset cycle was read, by pattern, with the pins applied afterwards. With no
@@ -2283,6 +2327,12 @@ values are written in only for a reset declared with `--reset SIGNAL=low|high` (
 nothing is inferred (mununu#1342), so without a declaration every register without an
 initializer is listed, and the note names `--reset` as the remedy. `sv cdc-lint` says it in a line
 of `notes` when a multi-bit bus row ran the gray-step check.
+
+How the reset phase ended is said by the same verbs, from the one place that runs it
+(mununu#1468): `sv` / `btor2 verify-recoverability` and `sv` / `btor2 check-fsm` carry
+`reset-not-settled` and `memory-outside-reset-phase` in `lift_notes` when they apply.
+`sv cdc-lint` and `btor2 game` start from the same state and do not carry the two notes (a
+mununu limitation).
 
 **A `--cutpoint` is not listed.** A cut lifts to a state with no `next`: free at every cycle
 because you asked for it. Its own caveat in the coverage summary governs a violation under a cut.
@@ -2788,6 +2838,13 @@ A reset copied under an enable (`if (tick) rst_q <= rst_n;`) is not shown from a
 the enable has been high once the copy keeps its power-up value. The note then says the design
 is held in reset once each such register has sampled the tie, and names them.
 
+When the enable comes from registers that run on their own (a free-running divider, a toggle
+used as a clock enable: at most 6 bits of them, on a model of at most 4,000 lines), the
+simulation is run from each of their values and the results joined, so the copy is seen to
+take the tie when the divider ticks (mununu#1468: these were `holds` on
+`sv verify-recoverability`, and on every verb that reads the guard). A wider divider is not
+followed.
+
 **A tie an `assume` writes is the same tie** (mununu#1450). An applied assumption that holds a
 one-bit input at one value at every cycle is read as the pin it amounts to: `assume property
 (@(posedge clk) !rst_n);`, the same without a clocking event, `rst_n == 1'b0`, `rst_n != 1'b1`,
@@ -2796,8 +2853,10 @@ and each side of a conjunction. Held active, a `holds` under it is `unknown` wit
 signal, the report carries `reset-tied-not-declared` and the strict reading of a `holds` is
 `unknown`. Not read as a tie: an assumption under a kept `disable iff`, a disjunction, an
 implication, a comparison with another signal, a signal wider than one bit, an internal net,
-and an assumption `--assumes ignore` or `assumes=ignore` leaves out. This is `sv verify-auto`
-only: the other verbs do not apply source assumptions.
+and an assumption `--assumes ignore` or `assumes=ignore` leaves out. `sv verify-recoverability`
+applies an assumption that is nothing but such ties as the pins they are, and so reads it the
+same way (mununu#1468, [above](#sva-assume-statements-are-preconditions---assumes)); the
+other verbs do not apply source assumptions.
 
 - engine: none. The three-valued simulation of the BTOR2 model (each bit 0, 1 or unknown), from
   every register unknown until the state repeats, at both levels of each tie that a register
@@ -2807,7 +2866,8 @@ only: the other verbs do not apply source assumptions.
   at both levels; a tie that freezes a block the property does not read. These are rows of
   `x1410_held_in_reset_cases`.
 - **Open, reported as before (`holds`):** a design held in reset through logic the simulation
-  cannot fold (a comparison of two unknown words that are always equal); the wrong level on `sv
+  cannot fold (a comparison of two unknown words that are always equal), or through an enable
+  that a divider wider than 6 bits drives; the wrong level on `sv
   verify-liveness` and the `btor2` liveness verbs, which take no reset declaration and no pin;
   `btor2 game`.
 - **Withheld with no way to keep it:** a deliberate pin of a sub-block's reset at its active

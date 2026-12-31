@@ -34,7 +34,7 @@ use crate::adapter::liveness_rescue::{
     response_roles, unbuilt_monitor_message,
 };
 use crate::adapter::reach_portfolio::ReachOutcome;
-use crate::adapter::slang::verify_auto::VerificationNote;
+use crate::adapter::slang::verify_auto::{NoteLevel, VerificationNote};
 use crate::adapter::yosys::{SvFrontend, SvLiftResult, YosysOptions, sv_to_btor2_with_blackboxes};
 use crate::verdict::PropertyVerdict;
 
@@ -254,7 +254,8 @@ pub fn sv_cdc_lint(
     };
     let lifted = sv_to_btor2_with_blackboxes(&source, &yopts)
         .map_err(|e| format!("SV → BTOR2 (yosys-slang): {}", e.message))?;
-    let held = crate::adapter::btor2::reset_init::hold_declared_resets(&lifted.btor2, resets, &[])?;
+    let held =
+        crate::adapter::btor2::reset_init::hold_declared_resets(&lifted.btor2, resets, &[])?.btor2;
     let mut report = crate::adapter::cdc_lint::cdc_lint(
         &lifted.flat_netlist_json,
         &lifted.clock_domains,
@@ -339,6 +340,345 @@ pub fn sv_verify_liveness_all(
         })
 }
 
+/// The kind of the note of the `assume` statements a verb applied by tying the inputs they
+/// hold ([`read_assumptions`]); the run verdict lists them under `assumptions.assumes`.
+pub const ASSUMPTIONS_APPLIED: &str = "assumptions-applied";
+
+/// The kind of the note of the `assume` statements a verb did not apply
+/// ([`read_assumptions`]); the verdict beside it is withheld and the note is the reason.
+pub const ASSUMPTIONS_NOT_APPLIED: &str = "assumptions-not-applied";
+
+/// One `assume` of the source, as the extraction gives it: its name, and its translated
+/// formula or why it has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceAssumption {
+    pub name: String,
+    pub formula: Result<String, String>,
+}
+
+/// What `sv verify-recoverability` makes of the `assume` statements of the source
+/// (mununu#1468).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ReadAssumptions {
+    /// The pins of the run: the caller's, then one per input an applied assumption holds.
+    pub pins: Vec<(String, u64)>,
+    /// The assumptions applied, by name.
+    pub applied: Vec<String>,
+    /// The assumptions not applied, each with why.
+    pub not_applied: Vec<(String, String)>,
+    /// The notes: [`ASSUMPTIONS_APPLIED`], [`ASSUMPTIONS_NOT_APPLIED`].
+    pub notes: Vec<VerificationNote>,
+}
+
+impl ReadAssumptions {
+    /// The verdict the run reports: `unknown` when an assumption was not applied, whatever
+    /// the engines answered, and then with no counterexample.
+    // SOUNDNESS: withholding only. An assumption removes runs. `AG EF target` is neither
+    // kept nor refuted by removing runs: a state may lose its way back (a HOLDS without the
+    // assumption says nothing with it), and the state a VIOLATED rests on may be one only a
+    // removed run reaches. So neither verdict of the model without the assumption is a
+    // verdict of the design under it. Cases:
+    // `x1468_an_assume_of_the_source_is_applied_as_a_tie_or_the_verdict_is_withheld`.
+    pub fn withhold(
+        &self,
+        verdict: PropertyVerdict,
+        attribution: &mut crate::adapter::recoverability::RecoverabilityAttribution,
+    ) -> PropertyVerdict {
+        if self.not_applied.is_empty() {
+            return verdict;
+        }
+        attribution.trace = None;
+        match verdict {
+            PropertyVerdict::Holds | PropertyVerdict::Violated => PropertyVerdict::Unknown,
+            other => other,
+        }
+    }
+}
+
+/// mununu#1468 — read the `assume` statements of the source for a verb that decides `AG EF`
+/// on the lifted model `lifted`, with `resets` declared and `pins` tied.
+///
+/// **The rule** (the established practice: an assumption constrains every proof run on the
+/// file that carries it): an assumption is applied, or the report says it was not and the
+/// verdict is withheld. This verb applies an assumption in one way, by tying inputs, so it
+/// reads the ones that say nothing else:
+///
+/// | the assumption | reading |
+/// |---|---|
+/// | an invariant whose whole body holds one-bit primary inputs at 0 or 1 (`!done`, `en == 1'b1`, `!a && b`) | applied: each input tied, as `--pin` ties it |
+/// | the same, on an input the caller pinned or declared a reset at the same level | applied: already tied |
+/// | the same, against a `--pin` or against the inactive level of a declared reset | not applied: the two contradict |
+/// | the same, on a design clocked on both edges whose falling-edge cells read the input | not applied: the assumption is sampled on one edge and a tie holds at both |
+/// | the same, on a signal that is no one-bit primary input | not applied |
+/// | anything else: a disjunction (also what a `disable iff` makes of the body), an implication, a sequence, `$past`, a comparison of two signals | not applied |
+/// | an `assume` the translator could not carry, an immediate `assume` | not applied |
+/// | two applied assumptions that hold one input at different values | neither applied |
+///
+/// `Err(reason)` in place of the list: the assumptions could not be extracted at all, which
+/// is reported as one assumption not applied.
+///
+/// [`exact_ties`]: crate::adapter::btor2::held_in_reset::exact_ties
+// SOUNDNESS: an applied assumption is exact (`exact_ties` on a one-bit primary input: the
+// tied model has the runs on which the assumption holds at every cycle and no other). One
+// not applied withholds the verdict (`ReadAssumptions::withhold`). Cases and the test:
+// `x1468_an_assume_of_the_source_is_applied_as_a_tie_or_the_verdict_is_withheld`.
+pub(crate) fn read_assumptions(
+    assumptions: Result<Vec<SourceAssumption>, String>,
+    lifted: &str,
+    resets: &[(String, u64)],
+    pins: &[(String, u64)],
+) -> ReadAssumptions {
+    use crate::adapter::btor2::assume_monitor::{AssumeShape, assume_shape};
+    use crate::adapter::btor2::ast::Node;
+    let mut out = ReadAssumptions {
+        pins: pins.to_vec(),
+        ..Default::default()
+    };
+    let assumptions = match assumptions {
+        Ok(list) => list,
+        Err(why) => {
+            out.not_applied.push((
+                "the `assume` statements of the source".to_string(),
+                format!("they could not be read: {why}"),
+            ));
+            Vec::new()
+        }
+    };
+    let file = crate::adapter::btor2::parser::parse(lifted).ok();
+    // The one-bit primary inputs of the model, and the ones with a falling-edge copy.
+    let one_bit_input = |name: &str| -> bool {
+        file.as_ref().is_some_and(|f| {
+            f.lines.iter().any(|l| {
+                matches!(&l.node, Node::Input { sort, symbol: Some(s) }
+                    if s == name && crate::adapter::btor2::parser::bv_width(f, *sort) == Some(1))
+            })
+        })
+    };
+    let has_fall_copy = |name: &str| -> bool {
+        let copy = format!("{name}{}", crate::adapter::btor2::both_edges::FALL_SUFFIX);
+        file.as_ref().is_some_and(|f| {
+            f.lines
+                .iter()
+                .any(|l| matches!(&l.node, Node::Input { symbol: Some(s), .. } if *s == copy))
+        })
+    };
+    // Each assumption as the ties it is, or why it is not read.
+    type Read = (String, Result<Vec<(String, u64)>, String>);
+    let read: Vec<Read> = assumptions
+        .into_iter()
+        .map(|a| {
+            let ties = a.formula.and_then(|text| {
+                let formula = crate::mu_calculus::parser::parse(&text)
+                    .map_err(|e| format!("its formula does not parse: {e}"))?;
+                let ties = match assume_shape(&formula) {
+                    Some(AssumeShape::Invariant { body }) => {
+                        crate::adapter::btor2::held_in_reset::exact_ties(&formula, body)
+                    }
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    "it says more than \"this input is 0\" or \"this input is 1\" at every \
+                     cycle, which is all this verb can apply"
+                        .to_string()
+                })?;
+                for (signal, value) in &ties {
+                    if !one_bit_input(signal) {
+                        return Err(format!("`{signal}` is not a one-bit input of the design"));
+                    }
+                    if has_fall_copy(signal) {
+                        return Err(format!(
+                            "the design is clocked on both edges and a falling-edge register \
+                             reads `{signal}`: the assumption is sampled on one edge, and a \
+                             tie holds at both"
+                        ));
+                    }
+                    if let Some((_, inactive)) = resets.iter().find(|(n, _)| n == signal)
+                        && inactive != value
+                    {
+                        return Err(format!(
+                            "it holds the declared reset `{signal}` at its active level"
+                        ));
+                    }
+                    if let Some((_, pinned)) = pins.iter().find(|(n, _)| n == signal)
+                        && pinned != value
+                    {
+                        return Err(format!(
+                            "it holds `{signal}` at {value} and `--pin` (API `pins`) holds it \
+                             at {pinned}"
+                        ));
+                    }
+                }
+                Ok(ties)
+            });
+            (a.name, ties)
+        })
+        .collect();
+    // Two that hold one input at different values: neither is applied.
+    let clash = |name: &str, ties: &[(String, u64)]| -> Option<String> {
+        read.iter().find_map(|(other, other_ties)| {
+            let other_ties = other_ties.as_ref().ok()?;
+            (other != name
+                && ties
+                    .iter()
+                    .any(|(n, v)| other_ties.iter().any(|(m, w)| n == m && v != w)))
+            .then(|| other.clone())
+        })
+    };
+    let mut tied: Vec<String> = Vec::new();
+    for (name, ties) in &read {
+        let ties = match ties {
+            Ok(ties) => match clash(name, ties) {
+                None => ties,
+                Some(other) => {
+                    out.not_applied.push((
+                        name.clone(),
+                        format!("it contradicts the assumption `{other}`"),
+                    ));
+                    continue;
+                }
+            },
+            Err(why) => {
+                out.not_applied.push((name.clone(), why.clone()));
+                continue;
+            }
+        };
+        out.applied.push(name.clone());
+        for (signal, value) in ties {
+            tied.push(format!("{signal}={value}"));
+            let held = resets.iter().any(|(n, _)| n == signal)
+                || out.pins.iter().any(|(n, _)| n == signal);
+            if !held {
+                out.pins.push((signal.clone(), *value));
+            }
+        }
+    }
+    tied.sort();
+    tied.dedup();
+    if !out.applied.is_empty() {
+        out.notes.push(VerificationNote {
+            kind: ASSUMPTIONS_APPLIED.to_string(),
+            level: NoteLevel::ScopeCaveat,
+            summary: format!(
+                "{} `assume` statement(s) of the source applied by tying the inputs they hold \
+                 ({}): the verdict is for the runs on which they hold",
+                out.applied.len(),
+                tied.join(", ")
+            ),
+            detail: format!(
+                "Each of these assumptions says only that an input is 0, or is 1, at every \
+                 cycle: {}. The input is tied to that value for the whole run, as `--pin` \
+                 (API `pins`) ties it, and is listed with the pins of the run.",
+                out.applied.join(", ")
+            ),
+            items: out.applied.clone(),
+            property: None,
+        });
+    }
+    if !out.not_applied.is_empty() {
+        let listed = out
+            .not_applied
+            .iter()
+            .take(8)
+            .map(|(name, why)| format!("{name} ({why})"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let listed = match out.not_applied.len().saturating_sub(8) {
+            0 => listed,
+            more => format!("{listed}; and {more} more"),
+        };
+        out.notes.push(VerificationNote {
+            kind: ASSUMPTIONS_NOT_APPLIED.to_string(),
+            level: NoteLevel::SoundnessCaveat,
+            summary: format!(
+                "{} `assume` statement(s) of the source are not applied on this verb, so no \
+                 verdict is given (`unknown`): {listed}",
+                out.not_applied.len()
+            ),
+            detail: "An assumption removes runs of the design. `AG EF target` asks, of every \
+                     reachable state, whether some run from it reaches the target, so removing \
+                     runs can turn either answer into the other: the verdict of the model \
+                     without the assumption is not a verdict of the design under it, and it is \
+                     withheld. This verb applies an assumption only by tying inputs: one whose \
+                     whole body holds one-bit inputs at 0 or 1 (`assume property (!done)`) is \
+                     applied. To get a verdict, write the assumption in that form when that is \
+                     what it means, or run on a copy of the source without the `assume` \
+                     statements the question does not need. Reading other assumptions here is \
+                     a mununu limitation: nothing to change in the design."
+                .to_string(),
+            items: out.not_applied.iter().map(|(n, _)| n.clone()).collect(),
+            property: None,
+        });
+    }
+    out
+}
+
+/// The `assume` statements of the sources of `lift` ([`read_assumptions`]'s input): every
+/// concurrent `assume` the translator carried, each it could not, and each immediate
+/// `assume`. From the sources as written, not as `lift_overrides` replaced them: the same
+/// text `sv verify-auto` extracts its properties from.
+fn source_assumptions(lift: &SvLift) -> Result<Vec<SourceAssumption>, String> {
+    use crate::adapter::slang::translate::SvaKind;
+    let sources: Vec<(String, String)> =
+        std::iter::once((lift.primary_name.clone(), lift.source.clone()))
+            .chain(lift.additional_sources.iter().cloned())
+            .collect();
+    // Sources that cannot carry an `assume` are not extracted: a file the extraction does
+    // not read keeps its verdict when it has none. One that includes another file may get
+    // an `assume` from it (a macro), and is extracted.
+    let may_assume = sources
+        .iter()
+        .any(|(_, text)| text.to_ascii_lowercase().contains("assume") || text.contains("`include"));
+    if !may_assume {
+        return Ok(Vec::new());
+    }
+    let (report, _) = crate::adapter::slang::extract::extract_sva_with_declarations_in(
+        &sources,
+        &lift.params,
+        &lift.include_dirs,
+    )
+    .map_err(|e| e.message)?;
+    let mut out: Vec<SourceAssumption> = report
+        .translated
+        .iter()
+        .filter(|t| t.kind == SvaKind::Assume)
+        .map(|t| SourceAssumption {
+            name: t.label.clone().unwrap_or_else(|| t.name.clone()),
+            formula: Ok(t.formula.clone()),
+        })
+        .collect();
+    out.extend(
+        report
+            .unsupported
+            .iter()
+            .filter(|u| u.kind == Some(SvaKind::Assume))
+            .map(|u| SourceAssumption {
+                name: u.name.clone(),
+                formula: Err(format!("it could not be translated: {}", u.reason)),
+            }),
+    );
+    out.extend(
+        report
+            .immediate_assertions
+            .iter()
+            .filter(|i| i.kind == SvaKind::Assume)
+            .map(|i| SourceAssumption {
+                name: i.describe(),
+                formula: Err("an immediate `assume` is not read".to_string()),
+            }),
+    );
+    Ok(out)
+}
+
+/// [`read_assumptions`] of the sources of `lift`.
+fn file_assumptions(
+    lift: &SvLift,
+    lifted: &str,
+    resets: &[(String, u64)],
+    pins: &[(String, u64)],
+) -> ReadAssumptions {
+    read_assumptions(source_assumptions(lift), lifted, resets, pins)
+}
+
 /// `sv verify-recoverability` — lift SV and decide `AG EF target`. The target atom is
 /// validated before the lift.
 pub fn sv_verify_recoverability(
@@ -381,23 +721,26 @@ pub fn sv_verify_recoverability_explained(
     })?;
     lift.lift_named(LiftReader::Recoverability)?.try_map_noting(
         |(lifted, names)| -> Result<_, String> {
-            let (btor2, applied) =
-                crate::adapter::recoverability::apply_pins(&lifted, resets, pins, &[])?;
-            let start = crate::adapter::recoverability::request_notes(
-                &btor2,
+            let assumed = file_assumptions(lift, &lifted, resets, pins);
+            let tied =
+                crate::adapter::recoverability::apply_pins(&lifted, resets, &assumed.pins, &[])?;
+            let mut start = crate::adapter::recoverability::request_notes(
+                &tied,
                 resets,
                 target,
                 extra_predicates,
             );
+            start.extend(assumed.notes.iter().cloned());
             let (verdict, mut attribution) =
                 crate::adapter::recoverability::verify_recoverability_explained(
-                    &btor2,
+                    &tied.btor2,
                     target,
                     extra_predicates,
                     &crate::adapter::btor2::symbolic_bitblast::ExactSymbolicOptions::default(),
                 )?;
             attribution.trace = attribution.trace.map(|t| names.tidy(t));
-            Ok(((verdict, attribution, applied), start))
+            let verdict = assumed.withhold(verdict, &mut attribution);
+            Ok(((verdict, attribution, tied.applied), start))
         },
     )
 }
@@ -451,24 +794,31 @@ pub fn sv_verify_recoverability_refined_explained(
     })?;
     lift.lift_named(LiftReader::Recoverability)?.try_map_noting(
         |(lifted, names)| -> Result<_, String> {
-            let (btor2, applied) =
-                crate::adapter::recoverability::apply_pins(&lifted, resets, pins, config_specs)?;
-            let start = crate::adapter::recoverability::request_notes(
-                &btor2,
+            let assumed = file_assumptions(lift, &lifted, resets, pins);
+            let tied = crate::adapter::recoverability::apply_pins(
+                &lifted,
+                resets,
+                &assumed.pins,
+                config_specs,
+            )?;
+            let mut start = crate::adapter::recoverability::request_notes(
+                &tied,
                 resets,
                 target,
                 extra_predicates,
             );
+            start.extend(assumed.notes.iter().cloned());
             let (verdict, refinement, mut attribution) =
                 crate::adapter::recoverability::verify_recoverability_refined_explained(
-                    &btor2,
+                    &tied.btor2,
                     target,
                     extra_predicates,
                     config_specs,
                     discover_assumptions,
                 )?;
             attribution.trace = attribution.trace.take().map(|t| names.tidy(t));
-            Ok(((verdict, refinement, attribution, applied), start))
+            let verdict = assumed.withhold(verdict, &mut attribution);
+            Ok(((verdict, refinement, attribution, tied.applied), start))
         },
     )
 }
@@ -2447,5 +2797,282 @@ endmodule
     fn a_check_fsm_request_with_an_inventory_is_read_as_the_inventory_reader() {
         assert_eq!(fsm_check_reader(true), LiftReader::FsmLiveness);
         assert_eq!(fsm_check_reader(false), LiftReader::FsmEncoding);
+    }
+
+    /// mununu#1468 — `sv verify-recoverability` on real lifts: the reset rules of
+    /// `sv verify-auto` and the `assume` statements of the file.
+    ///
+    /// | design | the run | was | is |
+    /// |---|---|---|---|
+    /// | `dv`: the reset reaches `st` through a register written when a free-running divider ticks | `--reset rst_n=high` (the wrong level) | `holds` | `unknown`, `held-in-reset` |
+    /// | the same | `--reset rst_n=low` | `violated` | `violated` |
+    /// | the same, with `assume property (!go)` | `--reset rst_n=low` | `violated` (the assumption not read, nothing said) | `holds`, `assumptions-applied`, `go=0` among the pins |
+    /// | the same, with `assume property (go \|-> !rst_s)` | `--reset rst_n=low` | `violated`, nothing said | `unknown`, `assumptions-not-applied` |
+    /// | `tg`: a toggle with an initializer runs during reset; `st` has no reset and no initializer | `--reset rst_n=low`, target over `st` | `violated`, no note | `violated`, `reset-not-settled`, `property-reads-free-start` |
+    #[test]
+    #[ignore = "requires the mununu-sva image (yosys + slang + z3); run by the e2e sweep"]
+    fn e2e_x1468_recoverability_applies_the_reset_rules_and_reads_the_assumptions() {
+        use crate::adapter::btor2::held_in_reset::HELD_IN_RESET;
+        use crate::adapter::btor2::reset_init::{PROPERTY_READS_FREE_START, RESET_NOT_SETTLED};
+        use PropertyVerdict::{Holds, Unknown, Violated};
+        let dv = |assumption: &str| {
+            format!(
+                "module dv (input logic clk, input logic rst_n, input logic go, \
+                 output logic idle);\n\
+                 \x20   logic [1:0] div; logic rst_s; logic st;\n\
+                 \x20   always_ff @(posedge clk) div <= div + 2'd1;\n\
+                 \x20   always_ff @(posedge clk) if (div == 2'd0) rst_s <= rst_n;\n\
+                 \x20   always_ff @(posedge clk) begin\n\
+                 \x20       if (!rst_s) st <= 1'b0;\n\
+                 \x20       else if (go) st <= 1'b1;\n\
+                 \x20   end\n\
+                 \x20   assign idle = (st == 1'b0);\n\
+                 {assumption}\
+                 endmodule\n"
+            )
+        };
+        const TG: &str = "module tg (input logic clk, input logic rst_n, input logic go, \
+             output logic idle);\n\
+             \x20   logic t = 1'b0; logic r; logic st;\n\
+             \x20   always_ff @(posedge clk) t <= ~t;\n\
+             \x20   always_ff @(posedge clk) if (!rst_n) r <= 1'b0; else r <= t;\n\
+             \x20   always_ff @(posedge clk) if (go) st <= 1'b1;\n\
+             \x20   assign idle = (st == 1'b0);\n\
+             endmodule\n";
+        let run = |source: &str, held: u64| {
+            let lifted = sv_verify_recoverability_explained(
+                &lift_of(source),
+                "idle == 1",
+                &[],
+                &[],
+                &[("rst_n".to_string(), held)],
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            let (verdict, _, pins) = lifted.result.clone();
+            let kinds: Vec<String> = lifted.lift_notes.iter().map(|n| n.kind.clone()).collect();
+            eprintln!("  held at {held}: {verdict:?}, {kinds:?}, pins {pins:?}");
+            (verdict, kinds, pins)
+        };
+        let has = |kinds: &[String], kind: &str| kinds.iter().any(|k| k == kind);
+
+        let (verdict, kinds, _) = run(&dv(""), 0);
+        assert_eq!(verdict, Unknown);
+        assert!(has(&kinds, HELD_IN_RESET), "{kinds:?}");
+        let (verdict, kinds, _) = run(&dv(""), 1);
+        assert_eq!(verdict, Violated);
+        assert!(!has(&kinds, HELD_IN_RESET), "{kinds:?}");
+
+        let (verdict, kinds, pins) = run(
+            &dv("    a_idle: assume property (@(posedge clk) !go);\n"),
+            1,
+        );
+        assert_eq!(verdict, Holds);
+        assert!(has(&kinds, ASSUMPTIONS_APPLIED), "{kinds:?}");
+        assert!(pins.iter().any(|p| p == "go=0"), "{pins:?}");
+
+        let (verdict, kinds, _) = run(
+            &dv("    a_gate: assume property (@(posedge clk) go |-> !rst_s);\n"),
+            1,
+        );
+        assert_eq!(verdict, Unknown);
+        assert!(has(&kinds, ASSUMPTIONS_NOT_APPLIED), "{kinds:?}");
+
+        let (verdict, kinds, _) = run(TG, 1);
+        assert_eq!(verdict, Violated);
+        assert!(has(&kinds, RESET_NOT_SETTLED), "{kinds:?}");
+        assert!(has(&kinds, PROPERTY_READS_FREE_START), "{kinds:?}");
+    }
+
+    /// mununu#1468 — the class: an `assume` of the source on `sv verify-recoverability`.
+    /// What varies is what the assumption says and what the run already ties; the rows are
+    /// the table at [`read_assumptions`]. Before the fix none was read and none was
+    /// reported: the verdict was the one of the model without them.
+    #[test]
+    fn x1468_an_assume_of_the_source_is_applied_as_a_tie_or_the_verdict_is_withheld() {
+        use crate::adapter::recoverability::{RecoverabilityAttribution, RecoverabilityEngine};
+        // Inputs `en`, `rst_n`, `done` (one bit), `mode` (two bits), a register `cnt`, and
+        // `late`, an input a falling-edge register reads (it has a `$fall` copy).
+        const MODEL: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_n\n4 input 1 en\n\
+            5 input 1 done\n6 input 2 mode\n7 input 1 late\n8 input 1 late$fall\n\
+            30 state 2 cnt\n31 zero 2\n32 one 2\n33 add 2 30 32\n34 ite 2 4 33 30\n\
+            35 ite 2 3 34 31\n36 next 2 30 35\n";
+        let invariant = |name: &str, body: &str| SourceAssumption {
+            name: name.to_string(),
+            formula: Ok(format!("nu X. (({body}) && [] X)")),
+        };
+        let own = |v: &[(&str, u64)]| -> Vec<(String, u64)> {
+            v.iter().map(|(n, x)| (n.to_string(), *x)).collect()
+        };
+        // (the row, the assumptions, resets, pins, applied, not applied, the pins of the run)
+        type Row<'a> = (
+            &'a str,
+            Vec<SourceAssumption>,
+            &'a [(&'a str, u64)],
+            &'a [(&'a str, u64)],
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [(&'a str, u64)],
+        );
+        let rows: Vec<Row> = vec![
+            (
+                "no assumption",
+                vec![],
+                &[],
+                &[("en", 1)],
+                &[],
+                &[],
+                &[("en", 1)],
+            ),
+            (
+                "an input held at 0",
+                vec![invariant("a", "!(done)")],
+                &[],
+                &[],
+                &["a"],
+                &[],
+                &[("done", 0)],
+            ),
+            (
+                "two inputs held, one already pinned at that value",
+                vec![invariant("a", "(en == 1) && (!(done))")],
+                &[],
+                &[("en", 1)],
+                &["a"],
+                &[],
+                &[("en", 1), ("done", 0)],
+            ),
+            (
+                "the declared reset held inactive",
+                vec![invariant("a", "rst_n")],
+                &[("rst_n", 1)],
+                &[],
+                &["a"],
+                &[],
+                &[],
+            ),
+            (
+                "the declared reset held active",
+                vec![invariant("a", "!(rst_n)")],
+                &[("rst_n", 1)],
+                &[],
+                &[],
+                &["a"],
+                &[],
+            ),
+            (
+                "against a pin",
+                vec![invariant("a", "en")],
+                &[],
+                &[("en", 0)],
+                &[],
+                &["a"],
+                &[("en", 0)],
+            ),
+            (
+                "an input a falling-edge register reads",
+                vec![invariant("a", "late")],
+                &[],
+                &[],
+                &[],
+                &["a"],
+                &[],
+            ),
+            (
+                "a register, a wider input, a name the design does not have",
+                vec![
+                    invariant("a", "!(cnt)"),
+                    invariant("b", "mode == 1"),
+                    invariant("c", "nowhere"),
+                ],
+                &[],
+                &[],
+                &[],
+                &["a", "b", "c"],
+                &[],
+            ),
+            (
+                "a tie and something more, a disjunction, an implication over time",
+                vec![
+                    invariant("a", "en && (cnt < 3)"),
+                    invariant("b", "(!(en)) || done"),
+                    invariant("c", "(!(en)) || [] (done)"),
+                ],
+                &[],
+                &[],
+                &[],
+                &["a", "b", "c"],
+                &[],
+            ),
+            (
+                "one the translator did not carry, beside one that is applied",
+                vec![
+                    SourceAssumption {
+                        name: "a".to_string(),
+                        formula: Err("it could not be translated: a sequence".to_string()),
+                    },
+                    invariant("b", "en"),
+                ],
+                &[],
+                &[],
+                &["b"],
+                &["a"],
+                &[("en", 1)],
+            ),
+            (
+                "two that hold one input at different values",
+                vec![invariant("a", "en"), invariant("b", "!(en)")],
+                &[],
+                &[],
+                &[],
+                &["a", "b"],
+                &[],
+            ),
+        ];
+        let attribution = || RecoverabilityAttribution {
+            engine: RecoverabilityEngine::Exact,
+            exact_abstention: None,
+            exact_abstention_reason: None,
+            ladder_stop: None,
+            trace: Some(crate::trace::Trace::attack(None, &[])),
+        };
+        for (row, assumptions, resets, pins, applied, not_applied, run_pins) in rows {
+            let read = read_assumptions(Ok(assumptions), MODEL, &own(resets), &own(pins));
+            assert_eq!(read.applied, applied, "{row}");
+            let unread: Vec<&str> = read.not_applied.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(unread, not_applied, "{row}");
+            assert_eq!(read.pins, own(run_pins), "{row}");
+            let kinds: Vec<&str> = read.notes.iter().map(|n| n.kind.as_str()).collect();
+            let mut want = Vec::new();
+            if !applied.is_empty() {
+                want.push(ASSUMPTIONS_APPLIED);
+            }
+            if !not_applied.is_empty() {
+                want.push(ASSUMPTIONS_NOT_APPLIED);
+            }
+            assert_eq!(kinds, want, "{row}");
+            // The verdict: kept when every assumption is applied, withheld otherwise, and
+            // then with no counterexample.
+            for verdict in [
+                PropertyVerdict::Holds,
+                PropertyVerdict::Violated,
+                PropertyVerdict::Unknown,
+            ] {
+                let mut a = attribution();
+                let reported = read.withhold(verdict, &mut a);
+                if not_applied.is_empty() {
+                    assert_eq!(reported, verdict, "{row}");
+                    assert!(a.trace.is_some(), "{row}");
+                } else {
+                    assert_eq!(reported, PropertyVerdict::Unknown, "{row}");
+                    assert!(a.trace.is_none(), "{row}");
+                }
+            }
+        }
+        // The assumptions could not be extracted at all: one entry, the verdict withheld.
+        let unread = read_assumptions(Err("no parser".to_string()), MODEL, &[], &[]);
+        assert_eq!(unread.not_applied.len(), 1);
+        assert!(unread.not_applied[0].1.contains("no parser"));
+        // The strict reading takes the withholding note as its reason.
+        assert!(crate::run_verdict::WITHHELD_NOTE_KINDS.contains(&ASSUMPTIONS_NOT_APPLIED));
     }
 }

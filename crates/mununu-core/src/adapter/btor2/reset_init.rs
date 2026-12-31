@@ -99,7 +99,12 @@ use std::collections::HashMap;
 /// | an `init` | one known value, another one | that value: the `init` line is replaced (mununu#1431) |
 /// | no `init` | some bit unknown | free (mununu#1280) |
 /// | an `init` | some bit unknown | free: the `init` line is removed (mununu#1431, mununu#1448) |
-/// | an array-sorted cell | not simulated | untouched (a `constd` init is ill-typed, and a memory's power-up is not a scalar reset value) |
+/// | a memory of at most [`crate::adapter::btor2::ternary::MEMORY_ENTRIES`] words | every word as its `init` gives it | the `init`, untouched |
+/// | such a memory | every word one known value, all the same | that value in every word: `init <array sort> <memory> <word>` (mununu#1466) |
+/// | such a memory | some words known, or known and different | the known words written over an open memory (`init` on a chain of `write`s, the form yosys gives a memory with initial contents); a word with an unknown bit starts at any value |
+/// | such a memory | no word known | free: its `init` line, if any, is removed |
+/// | a larger memory whose `next` is the memory itself | not simulated | untouched: nothing writes it |
+/// | a larger memory with any other `next` | not simulated | free: its `init` line, if any, is removed, and it is listed in [`ResetPhase::memories_outside`] |
 /// | no `next` (a `--cutpoint`, a black-boxed output) | not simulated | untouched: free at every cycle by construction, and a start value would narrow that |
 ///
 /// What gives a register one known value: the reset loading a constant, directly or through
@@ -131,7 +136,13 @@ use std::collections::HashMap;
 // load, an input-written register with an initializer),
 // `x1431_under_a_declared_reset_a_register_starts_at_what_the_reset_gives_it` (initializer
 // against reset value, both levels, the `async2sync` shape) and
-// `every_source_of_a_post_reset_value_is_an_init_or_left_free` (no initializer).
+// `every_source_of_a_post_reset_value_is_an_init_or_left_free` (no initializer). A memory is
+// the same argument word by word, and one the simulation does not follow starts at any
+// contents unless nothing writes it, which covers whatever the reset wrote:
+// `x1466_what_the_reset_writes_to_a_memory_is_its_start` (one word written at a fixed
+// address, every word cleared, every word set to its index, a pointer walking the memory,
+// a write an input may make during reset, a memory no reset writes with and without
+// initial contents, a memory too large to follow written and not written).
 pub fn inject_reset_init(
     content: &str,
     resets: &[(String, u64)],
@@ -140,20 +151,44 @@ pub fn inject_reset_init(
     reset_start(content, resets, pins).map(|start| start.btor2)
 }
 
-/// What [`reset_start`] built.
+/// How the reset phase of a run ended: the facts every verb that holds a declared reset owes
+/// its reader ([`phase_notes`]), carried with the model from the one place that simulates it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResetStart {
-    /// The model with the post-reset state written in ([`inject_reset_init`]).
-    pub btor2: String,
+pub struct ResetPhase {
     /// The reset cycles simulated before the registers repeated, or the bound.
     pub cycles: usize,
     /// Whether the registers repeated within the bound. When they did not, the registers
     /// still changing start at any value.
     pub settled: bool,
+    /// mununu#1466 — the memories the reset phase did not simulate (more words than
+    /// [`crate::adapter::btor2::ternary::MEMORY_ENTRIES`]) and that something may write, by
+    /// name, sorted: what the reset writes to them is not applied, and they start at any
+    /// contents.
+    pub memories_outside: Vec<String>,
+}
+
+impl ResetPhase {
+    /// The phase of a run with no reset declared: nothing was simulated.
+    pub fn none() -> Self {
+        Self {
+            cycles: 0,
+            settled: true,
+            memories_outside: Vec::new(),
+        }
+    }
+}
+
+/// What [`reset_start`] built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetStart {
+    /// The model with the post-reset state written in ([`inject_reset_init`]).
+    pub btor2: String,
+    /// How the reset phase ended.
+    pub phase: ResetPhase,
 }
 
 /// [`inject_reset_init`], with how the reset phase ended: a caller that reports to a user
-/// says when the design did not settle within the bound.
+/// says when the design did not settle within the bound, and which memories are outside it.
 pub fn reset_start(
     content: &str,
     resets: &[(String, u64)],
@@ -161,8 +196,11 @@ pub fn reset_start(
 ) -> Result<ResetStart, AdapterError> {
     let unchanged = |cycles: usize, settled: bool| ResetStart {
         btor2: content.to_string(),
-        cycles,
-        settled,
+        phase: ResetPhase {
+            cycles,
+            settled,
+            memories_outside: Vec::new(),
+        },
     };
     if resets.is_empty() {
         return Ok(unchanged(0, true));
@@ -176,10 +214,16 @@ pub fn reset_start(
     // A state with NO `next` is free at EVERY cycle by construction — a `--cutpoint`, or a
     // blackboxed submodule output. Nothing about a reset applies to it, and pinning its cycle-0
     // value would silently narrow an abstraction the user asked for. Narrowing removes start
-    // states, so it would be unsound for HOLDS. An array-sorted state is no cell of the
-    // simulation (mununu#578: yosys emits an `init` for every memory, and one such line once
-    // switched the whole pass off, mununu#577).
-    if !sim.cells.iter().any(|c| c.next.is_some()) {
+    // states, so it would be unsound for HOLDS.
+    let has_next: std::collections::HashSet<Nid> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::Next { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    if has_next.is_empty() {
         return Ok(unchanged(0, true));
     }
 
@@ -195,6 +239,60 @@ pub fn reset_start(
         let Some(after) = settled.state.get(&cell.nid) else {
             continue;
         };
+        if let Some(shape) = cell.memory {
+            // mununu#1466 — a memory, word by word.
+            if before.get(&cell.nid) == Some(after) {
+                // What its `init` gives it (every word, or none) is what the reset leaves.
+                continue;
+            }
+            if let Some((init_line, _)) = cell.init {
+                removed.insert(init_line);
+            }
+            let words: Vec<Option<Bv>> = (0..shape.entries())
+                .map(|i| known(shape.entry(after, i)))
+                .collect();
+            let mut fresh = || {
+                let nid = next_nid;
+                next_nid += 1;
+                nid
+            };
+            match words.first() {
+                // SOUNDNESS: no word is the same in every post-reset state: the memory starts
+                // at any contents.
+                _ if words.iter().all(Option::is_none) => {}
+                Some(Some(first)) if words.iter().all(|w| w.as_ref() == Some(first)) => {
+                    let (word, init) = (fresh(), fresh());
+                    appended.push(const_line(word, shape.element_sort, &first.to_biguint()));
+                    appended.push(format!("{init} init {} {} {word}", cell.sort, cell.nid));
+                }
+                _ => {
+                    // The known words over a memory nothing else constrains: a word with an
+                    // unknown bit keeps every value.
+                    let mut chain = fresh();
+                    appended.push(format!("{chain} state {}", cell.sort));
+                    for (i, word) in words.iter().enumerate() {
+                        let Some(word) = word else {
+                            continue;
+                        };
+                        let (address, data, written) = (fresh(), fresh(), fresh());
+                        appended.push(const_line(
+                            address,
+                            shape.index_sort,
+                            &BigUint::from(i as u64),
+                        ));
+                        appended.push(const_line(data, shape.element_sort, &word.to_biguint()));
+                        appended.push(format!(
+                            "{written} write {} {chain} {address} {data}",
+                            cell.sort
+                        ));
+                        chain = written;
+                    }
+                    let init = fresh();
+                    appended.push(format!("{init} init {} {} {chain}", cell.sort, cell.nid));
+                }
+            }
+            continue;
+        }
         let Some(value) = known(after) else {
             // SOUNDNESS: some bit of the cell is not the same in every post-reset state, so
             // there is no one value to write: every value is a start state (mununu#1280), and
@@ -221,8 +319,44 @@ pub fn reset_start(
             cell.sort, cell.nid
         ));
     }
+
+    // mununu#1466 — a memory too large to simulate. One nothing writes (its `next` is the
+    // memory itself) keeps its `init`. Any other may be written while the reset is held, and
+    // what it holds then is not known here.
+    // SOUNDNESS: over-approximate. The memory starts at any contents, which covers whatever
+    // the reset wrote; a HOLDS is for all of them, and a VIOLATED that reads it is noted on
+    // its row (`violated-from-free-start`). Keeping the `init` was the defect: the run
+    // started from contents the reset had replaced. Test:
+    // `x1466_what_the_reset_writes_to_a_memory_is_its_start`.
+    let mut outside: Vec<Nid> = Vec::new();
+    for nid in &sim.memories_outside {
+        let next = file.lines.iter().find_map(|l| match &l.node {
+            Node::Next { state, value, .. } if state == nid => Some(*value),
+            _ => None,
+        });
+        match next {
+            None => {}
+            Some(value) if value.nid() == *nid && !value.is_negated() => {}
+            Some(_) => {
+                outside.push(*nid);
+                removed.extend(file.lines.iter().filter_map(|l| match &l.node {
+                    Node::Init { state, .. } if state == nid => Some(l.nid),
+                    _ => None,
+                }));
+            }
+        }
+    }
+    let memories_outside = cell_names(&file, &outside);
+    let phase = ResetPhase {
+        cycles: settled.cycles,
+        settled: settled.stable,
+        memories_outside,
+    };
     if appended.is_empty() && removed.is_empty() {
-        return Ok(unchanged(settled.cycles, settled.stable));
+        return Ok(ResetStart {
+            btor2: content.to_string(),
+            phase,
+        });
     }
 
     // The model without the `init` lines the reset overrides. A BTOR2 line starts with its
@@ -242,11 +376,7 @@ pub fn reset_start(
         out.push_str(&appended.join("\n"));
         out.push('\n');
     }
-    Ok(ResetStart {
-        btor2: out,
-        cycles: settled.cycles,
-        settled: settled.stable,
-    })
+    Ok(ResetStart { btor2: out, phase })
 }
 
 /// The inputs the reset phase holds, by node id: each declared reset at its ASSERTED level
@@ -269,11 +399,15 @@ fn held_inputs(
                     .map(|(_, v)| u128::from(*v))
             })
     };
+    // mununu#1466 — the copy of a held input for the falling edge of the clock (`name$fall`
+    // on a design clocked on both edges) is held with it, as `pin` ties it for the run.
+    let fall = crate::adapter::btor2::both_edges::FALL_SUFFIX;
     file.lines
         .iter()
         .filter_map(|l| match &l.node {
             Node::Input { sort, .. } => {
-                let value = value_of(symbols.get(&l.nid)?.as_str())?;
+                let name = symbols.get(&l.nid)?.as_str();
+                let value = value_of(name).or_else(|| value_of(name.strip_suffix(fall)?))?;
                 let width = parser::bv_width(file, *sort)?;
                 Some((l.nid, word_of(&Bv::from_u128_width(value, width))))
             }
@@ -292,17 +426,20 @@ fn const_line(nid: Nid, sort: Nid, value: &BigUint) -> String {
     }
 }
 
-/// The state cells of `file` that start at any value: a cell with a `next` and no `init`.
+/// The state cells of `file` that start at any value: a cell with a `next` and no `init`,
+/// and (mununu#1466) a memory with a `next` whose `init` leaves some word open
+/// ([`init_leaves_words_open`]): the start the reset phase writes for a memory it knows
+/// some words of, and the lift's for a memory the source initialises in part.
 ///
 /// A cell with no `next` (a `--cutpoint`, a black-boxed output, an `'x`) is free at every cycle
 /// and is not a start value (mununu#578). In file order.
 pub(crate) fn free_start_cells(file: &Btor2File) -> Vec<Nid> {
-    let mut has_init = std::collections::HashSet::new();
+    let mut init_of = HashMap::new();
     let mut has_next = std::collections::HashSet::new();
     for l in &file.lines {
         match &l.node {
-            Node::Init { state, .. } => {
-                has_init.insert(*state);
+            Node::Init { state, value, .. } => {
+                init_of.insert(*state, *value);
             }
             Node::Next { state, .. } => {
                 has_next.insert(*state);
@@ -314,11 +451,84 @@ pub(crate) fn free_start_cells(file: &Btor2File) -> Vec<Nid> {
         .iter()
         .filter(|l| {
             matches!(l.node, Node::State { .. })
-                && !has_init.contains(&l.nid)
                 && has_next.contains(&l.nid)
+                && init_of.get(&l.nid).is_none_or(|value| {
+                    is_memory(file, l.nid) && init_leaves_words_open(file, *value, &init_of)
+                })
         })
         .map(|l| l.nid)
         .collect()
+}
+
+/// Whether `value`, the `init` of a memory, leaves some word at any value. A bit-vector
+/// constant gives every word; a chain of `write`s of constants at constant addresses over a
+/// memory nothing initialises gives the words it names, and leaves the others open.
+// SOUNDNESS: errs towards "open". Anything else (a write at an address or of a value that is
+// no constant, a base that has an `init` of its own, an address sort too wide to count) is
+// read as open: the memory is then reported as starting at any contents, which only adds a
+// note and withholds the strict reading of a VIOLATED that reads it. Cases:
+// `x1466_a_memory_whose_start_leaves_a_word_open_starts_at_any_value`.
+fn init_leaves_words_open(
+    file: &Btor2File,
+    value: crate::adapter::btor2::ast::Operand,
+    init_of: &HashMap<Nid, crate::adapter::btor2::ast::Operand>,
+) -> bool {
+    use crate::adapter::btor2::ast::{Op, Sort};
+    let constant = |nid: Nid| -> Option<BigUint> {
+        match file.lookup(nid).map(|l| &l.node) {
+            Some(Node::Const { sort, value }) => {
+                let width = parser::bv_width(file, *sort)?;
+                crate::adapter::btor2::bit_blast::eval_const_value(value, width)
+                    .ok()
+                    .map(|v| v.to_biguint())
+            }
+            _ => None,
+        }
+    };
+    let mut written: std::collections::HashSet<BigUint> = std::collections::HashSet::new();
+    let mut at = value;
+    // Bounded by the lines of the file: an operand is defined before its use.
+    for _ in 0..=file.lines.len() {
+        if at.is_negated() {
+            return true;
+        }
+        match file.lookup(at.nid()).map(|l| &l.node) {
+            Some(Node::Const { .. }) => return false,
+            Some(Node::Op {
+                op: Op::Write,
+                args,
+                ..
+            }) => {
+                let [base, address, data] = args.as_slice() else {
+                    return true;
+                };
+                if address.is_negated() || data.is_negated() || constant(data.nid()).is_none() {
+                    return true;
+                }
+                let Some(address) = constant(address.nid()) else {
+                    return true;
+                };
+                written.insert(address);
+                at = *base;
+            }
+            Some(Node::State { sort, .. }) => {
+                if init_of.contains_key(&at.nid()) {
+                    return true;
+                }
+                let words = match file.lookup(*sort).map(|l| &l.node) {
+                    Some(Node::Sort {
+                        sort: Sort::Array { index, .. },
+                    }) => parser::bv_width(file, *index)
+                        .filter(|w| *w <= 24)
+                        .map(|w| 1usize << w),
+                    _ => None,
+                };
+                return words.is_none_or(|words| written.len() < words);
+            }
+            _ => return true,
+        }
+    }
+    true
 }
 
 /// mununu#1339 / mununu#1342 — the declared resets of a run checked against the model, as the
@@ -399,9 +609,12 @@ pub fn hold_declared_resets(
     btor2: &str,
     declared: &[(String, u64)],
     pins: &[(String, u64)],
-) -> Result<String, String> {
+) -> Result<ResetStart, String> {
     if declared.is_empty() {
-        return Ok(btor2.to_string());
+        return Ok(ResetStart {
+            btor2: btor2.to_string(),
+            phase: ResetPhase::none(),
+        });
     }
     let file = parser::parse(btor2).map_err(|e| {
         format!(
@@ -412,14 +625,179 @@ pub fn hold_declared_resets(
         )
     })?;
     let reset_pins = declared_reset_pins(&file, declared)?;
-    let seeded = inject_reset_init(btor2, &reset_pins, pins).map_err(|e| {
+    let seeded = reset_start(btor2, &reset_pins, pins).map_err(|e| {
         format!(
             "`--reset` (API `resets`): the post-reset state could not be computed. A mununu \
              defect, please report it: {}",
             e.message
         )
     })?;
-    Ok(crate::adapter::btor2::pin::pin_inputs_to_constants(&seeded, &reset_pins).0)
+    Ok(ResetStart {
+        btor2: crate::adapter::btor2::pin::pin_inputs_to_constants(&seeded.btor2, &reset_pins).0,
+        phase: seeded.phase,
+    })
+}
+
+/// The kind of the note of a reset phase that did not settle ([`phase_notes`]).
+pub const RESET_NOT_SETTLED: &str = "reset-not-settled";
+
+/// The kind of the note of the memories outside the reset phase ([`phase_notes`]).
+pub const MEMORY_OUTSIDE_RESET_PHASE: &str = "memory-outside-reset-phase";
+
+/// The kind of the note of a property that reads storage with no start value
+/// ([`property_start_note`]); the strict reading of a `violated` reads it
+/// ([`crate::run_verdict`]).
+pub const PROPERTY_READS_FREE_START: &str = "property-reads-free-start";
+
+/// mununu#1448, mununu#1466, mununu#1468 — the notes a report owes its reader about how the
+/// reset phase of the run ended, the same for every verb that holds a declared reset: one
+/// when the design did not settle within the bound, one naming the memories the phase did
+/// not simulate. `resets` are the declared resets (the inactive value each is held at).
+/// Empty for a phase that settled with every memory inside it, and with nothing declared.
+pub fn phase_notes(
+    phase: &ResetPhase,
+    resets: &[(String, u64)],
+) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
+    use crate::adapter::lift_decisions::FREE_START_NAMES_LISTED;
+    use crate::adapter::slang::verify_auto::{NoteLevel, VerificationNote};
+    let declared = held_reset_labels(resets).join(", ");
+    let mut notes = Vec::new();
+    if !phase.settled {
+        notes.push(VerificationNote {
+            kind: RESET_NOT_SETTLED.to_string(),
+            level: NoteLevel::ScopeCaveat,
+            summary: format!(
+                "the design did not settle under the declared reset ({declared} held inactive \
+                 during the run) within {} reset cycles: the registers still changing then \
+                 start at any value",
+                phase.cycles
+            ),
+            detail: "The declared reset is applied until the registers stop changing, with the \
+                     pinned inputs tied. Here some register keeps changing while the reset is \
+                     held (a counter or a toggle that runs during reset, with or without an \
+                     initializer), so it has no one value after reset and every value is a start \
+                     state. A HOLDS is for every such value. A VIOLATED that reads such a \
+                     register may start from a value the design never has after reset: it is \
+                     noted and `--strict` reports it `unknown`. To give the register \
+                     one value, reset it in the RTL. No flag changes the bound: a mununu \
+                     limitation."
+                .to_string(),
+            items: Vec::new(),
+            property: None,
+        });
+    }
+    if !phase.memories_outside.is_empty() {
+        let names = &phase.memories_outside;
+        let shown = names
+            .iter()
+            .take(FREE_START_NAMES_LISTED)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let listed = match names.len().saturating_sub(FREE_START_NAMES_LISTED) {
+            0 => shown,
+            more => format!("{shown} and {more} more"),
+        };
+        notes.push(VerificationNote {
+            kind: MEMORY_OUTSIDE_RESET_PHASE.to_string(),
+            level: NoteLevel::ScopeCaveat,
+            summary: format!(
+                "{} memory(ies) are outside the reset phase ({declared} held inactive during \
+                 the run): what the declared reset writes to them is not applied, and they \
+                 start at any contents",
+                names.len()
+            ),
+            detail: format!(
+                "The declared reset is applied to registers and to memories of at most {} \
+                 words. These are larger and something may write them: {listed}. Each starts \
+                 at any contents, which covers whatever the reset wrote. A HOLDS is for every \
+                 such contents. A VIOLATED that reads one may start from contents the design \
+                 never has after reset: it is noted and `--strict` reports it `unknown`. No \
+                 flag changes the bound: a mununu limitation, nothing to change in the design.",
+                crate::adapter::btor2::ternary::MEMORY_ENTRIES
+            ),
+            items: names
+                .iter()
+                .take(FREE_START_NAMES_LISTED)
+                .cloned()
+                .collect(),
+            property: None,
+        });
+    }
+    notes
+}
+
+/// mununu#1468 — the note of a verb that decides ONE property (the recoverability verbs)
+/// when that property reads storage with no start value: `model` is the model the verdict is
+/// computed on, `atoms` the signals the property reads. `None` when it reads none.
+///
+/// The note states a fact of the model, whatever the verdict: the strict reading of a
+/// `violated` beside it is `unknown` ([`crate::run_verdict`]), as it is for a row of
+/// `sv verify-auto` noted `violated-from-free-start`.
+pub fn property_start_note(
+    model: &str,
+    atoms: &[String],
+    resets: &[(String, u64)],
+) -> Option<crate::adapter::slang::verify_auto::VerificationNote> {
+    use crate::adapter::lift_decisions::FREE_START_NAMES_LISTED;
+    use crate::adapter::slang::verify_auto::{NoteLevel, VerificationNote};
+    let file = parser::parse(model).ok()?;
+    let free: std::collections::HashSet<Nid> = free_start_cells(&file).into_iter().collect();
+    if free.is_empty() {
+        return None;
+    }
+    let cone = crate::adapter::btor2::dep_graph::cone_leaf_nids(&file, atoms);
+    let read: Vec<Nid> = file
+        .lines
+        .iter()
+        .map(|l| l.nid)
+        .filter(|n| free.contains(n) && cone.contains(n))
+        .collect();
+    if read.is_empty() {
+        return None;
+    }
+    let storage = FreeStart::of(&file, &read);
+    let names = storage.names();
+    let shown = names
+        .iter()
+        .take(FREE_START_NAMES_LISTED)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let listed = match names.len().saturating_sub(FREE_START_NAMES_LISTED) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    };
+    let (why, remedy) = if resets.is_empty() {
+        (
+            "nothing resets or initialises them in this run",
+            "Declare the design's reset (`--reset SIGNAL=low|high`, API `resets`), reset them \
+             in the RTL, or give them a declaration initializer.",
+        )
+    } else {
+        (
+            "the declared reset, applied until the design settles, does not leave them at \
+             one value",
+            "Reset them in the RTL, or pin the input that gates their reset (`--pin`, API \
+             `pins`).",
+        )
+    };
+    Some(VerificationNote {
+        kind: PROPERTY_READS_FREE_START.to_string(),
+        level: NoteLevel::Info,
+        summary: format!(
+            "the property reads {} that start at any value: {listed}",
+            storage.counted()
+        ),
+        detail: format!(
+            "Every value of these {} is a start state of the model: {why}. A HOLDS is for \
+             every such value. A VIOLATED may start from one the design never has after \
+             reset, so `--strict` reports it `unknown`. {remedy}",
+            storage.noun()
+        ),
+        items: names.into_iter().take(FREE_START_NAMES_LISTED).collect(),
+        property: None,
+    })
 }
 
 /// The declared resets as the report names them, `NAME=VALUE` (the inactive value held).
@@ -427,26 +805,103 @@ pub fn held_reset_labels(declared: &[(String, u64)]) -> Vec<String> {
     declared.iter().map(|(n, v)| format!("{n}={v}")).collect()
 }
 
-/// [`free_start_cells`] by the names the design gives them, sorted. Empty when `btor2` does not parse: the verb that reads it reports that.
-pub(crate) fn free_start_registers(btor2: &str) -> Vec<String> {
-    let Ok(file) = crate::adapter::btor2::parser::parse(btor2) else {
-        return Vec::new();
-    };
-    // The name `check-fsm` reports a register under (its own symbol, or the alias yosys gives
-    // its current value); an unnamed cell by its node id.
-    let names_of = crate::adapter::btor2::parser::canonical_register_names(&file);
-    let cells = free_start_cells(&file);
+/// The storage of a model that starts at any value, by the names the design gives it:
+/// registers and memories apart, each sorted (mununu#1466 — a memory was listed as a
+/// register).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FreeStart {
+    pub registers: Vec<String>,
+    pub memories: Vec<String>,
+}
+
+impl FreeStart {
+    /// `cells` of `file` (state cells, by node id), named and sorted into the two lists.
+    pub(crate) fn of(file: &Btor2File, cells: &[Nid]) -> Self {
+        let (memories, registers): (Vec<Nid>, Vec<Nid>) =
+            cells.iter().copied().partition(|n| is_memory(file, *n));
+        Self {
+            registers: cell_names(file, &registers),
+            memories: cell_names(file, &memories),
+        }
+    }
+
+    /// Registers only: for a caller that has names and no model.
+    pub fn of_registers(registers: Vec<String>) -> Self {
+        Self {
+            registers,
+            memories: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.registers.is_empty() && self.memories.is_empty()
+    }
+
+    /// Every name, the registers first.
+    pub fn names(&self) -> Vec<String> {
+        self.registers
+            .iter()
+            .chain(&self.memories)
+            .cloned()
+            .collect()
+    }
+
+    /// `2 register(s)`, `1 memory(ies)`, `2 register(s) and 1 memory(ies)`.
+    pub fn counted(&self) -> String {
+        match (self.registers.len(), self.memories.len()) {
+            (r, 0) => format!("{r} register(s)"),
+            (0, m) => format!("{m} memory(ies)"),
+            (r, m) => format!("{r} register(s) and {m} memory(ies)"),
+        }
+    }
+
+    /// `registers`, `memories`, `registers and memories`.
+    pub fn noun(&self) -> &'static str {
+        match (self.registers.is_empty(), self.memories.is_empty()) {
+            (_, true) => "registers",
+            (true, false) => "memories",
+            (false, false) => "registers and memories",
+        }
+    }
+}
+
+/// Whether the state cell `nid` of `file` is a memory (an array-sorted state).
+pub(crate) fn is_memory(file: &Btor2File, nid: Nid) -> bool {
+    matches!(
+        file.lookup(nid).map(|l| &l.node),
+        Some(Node::State { sort, .. })
+            if matches!(
+                file.lookup(*sort).map(|l| &l.node),
+                Some(Node::Sort { sort: crate::adapter::btor2::ast::Sort::Array { .. } })
+            )
+    )
+}
+
+/// `cells` by the names the design gives them, sorted: the name `check-fsm` reports a
+/// register under (its own symbol, or the alias yosys gives its current value); a cell the
+/// lift gave no name by the signals that read it ([`storage_read_by`]), never by its node id.
+pub(crate) fn cell_names(file: &Btor2File, cells: &[Nid]) -> Vec<String> {
+    let names_of = crate::adapter::btor2::parser::canonical_register_names(file);
     let unnamed = storage_read_by(
-        &file,
+        file,
         cells.iter().copied().filter(|n| !names_of.contains_key(n)),
     );
     let mut names: Vec<String> = cells
-        .into_iter()
-        .filter_map(|n| names_of.get(&n).or_else(|| unnamed.get(&n)).cloned())
+        .iter()
+        .filter_map(|n| names_of.get(n).or_else(|| unnamed.get(n)).cloned())
         .collect();
     names.sort();
     names.dedup();
     names
+}
+
+/// [`free_start_cells`] of a BTOR2 text as [`FreeStart`]. Empty when `btor2` does not parse:
+/// the verb that reads it reports that.
+pub(crate) fn free_start(btor2: &str) -> FreeStart {
+    let Ok(file) = crate::adapter::btor2::parser::parse(btor2) else {
+        return FreeStart::default();
+    };
+    FreeStart::of(&file, &free_start_cells(&file))
 }
 
 /// mununu#1320 — how a report names a storage cell the lift gave no name: by the named signals
@@ -1661,5 +2116,436 @@ mod tests {
                 ("st_q".to_string(), None)
             ]
         );
+    }
+
+    /// The words of memory `name` at the start of `model`, `None` for a word with a bit that
+    /// may be either value.
+    fn start_words(model: &str, name: &str) -> Vec<Option<u128>> {
+        let file = parser::parse(model).expect("the model parses");
+        let sim = Sim::new(&file);
+        let nid = file
+            .lines
+            .iter()
+            .find_map(|l| match &l.node {
+                Node::State { symbol, .. } if symbol.as_deref() == Some(name) => Some(l.nid),
+                _ => None,
+            })
+            .expect("the memory is in the model");
+        let cell = sim
+            .cells
+            .iter()
+            .find(|c| c.nid == nid)
+            .expect("the memory is simulated");
+        let shape = cell.memory.expect("it is a memory");
+        let start = sim.initial_state();
+        (0..shape.entries())
+            .map(|i| known(shape.entry(&start[&nid], i)).and_then(|v| v.to_u128()))
+            .collect()
+    }
+
+    /// mununu#1466 — the class: what a declared reset leaves in a MEMORY. What varies is what
+    /// the design does to the memory while the reset is held; the models are the shapes the
+    /// lift emits (a chain of `write`s under `ite`s for the `next`, a bit-vector `init` for
+    /// uniform contents, a `write` chain over an unnamed memory for others).
+    ///
+    /// | while the reset is held | the memory starts at |
+    /// |---|---|
+    /// | one word written at a fixed address, the rest initialised | that word at the reset's value, the rest as initialised |
+    /// | every word cleared, no initial contents | every word 0 |
+    /// | every word set to its index | each word its index |
+    /// | a pointer walks the memory writing one value | every word that value; the design does not settle |
+    /// | an input may write one word | that word any value, the rest as initialised |
+    /// | an input may write any word | any contents |
+    /// | nothing written (the write is under the reset released), initial contents | the initial contents, the model unchanged |
+    /// | nothing written, no initial contents | any contents, the model unchanged |
+    /// | too large to follow, written | any contents, named in the phase |
+    /// | too large to follow, nothing writes it | its initial contents, not named |
+    ///
+    /// Before the fix every row kept the memory's own `init` (or none): the first row started
+    /// with word 1 at 0, which is a state the design is never in after reset.
+    #[test]
+    fn x1466_what_the_reset_writes_to_a_memory_is_its_start() {
+        // `initial mem = '{0,0,0,0}; if (!rst_n) mem[1] <= 3;`
+        const ONE_WORD: &str = "\
+1 sort bitvec 1
+2 input 1 clk
+3 input 1 rst_n
+4 sort bitvec 2
+5 sort array 4 4
+6 const 4 00
+7 state 5 mem
+8 init 5 7 6
+9 const 4 01
+10 read 4 7 9
+11 output 10 o
+12 const 4 11
+13 ite 4 3 6 12
+14 read 4 7 9
+15 not 4 13
+16 and 4 14 15
+17 and 4 12 13
+18 or 4 17 16
+19 write 5 7 9 18
+20 redor 1 13
+21 ite 5 20 19 7
+22 next 5 7 21 mem
+";
+        // `if (!rst_n) for (i) mem[i] <= 0; else if (we && wd != 3) mem[wa] <= wd;`
+        const ALL_CLEARED: &str = "\
+1 sort bitvec 1
+2 input 1 clk
+3 sort bitvec 2
+4 input 3 ra
+5 input 1 rst_n
+6 input 3 wa
+7 input 3 wd
+8 input 1 we
+9 sort array 3 3
+10 state 9 mem
+11 read 3 10 4
+12 output 11 o
+13 const 3 00
+14 const 3 11
+15 ite 3 5 13 14
+16 read 3 10 13
+17 not 3 15
+18 and 3 16 17
+19 and 3 13 15
+20 or 3 19 18
+21 write 9 10 13 20
+22 redor 1 15
+23 ite 9 22 21 10
+24 const 3 01
+25 ite 3 5 13 14
+26 read 3 23 24
+27 not 3 25
+28 and 3 26 27
+29 and 3 13 25
+30 or 3 29 28
+31 write 9 23 24 30
+32 redor 1 25
+33 ite 9 32 31 23
+34 const 3 10
+35 ite 3 5 13 14
+36 read 3 33 34
+37 not 3 35
+38 and 3 36 37
+39 and 3 13 35
+40 or 3 39 38
+41 write 9 33 34 40
+42 redor 1 35
+43 ite 9 42 41 33
+44 ite 3 5 13 14
+45 read 3 43 14
+46 not 3 44
+47 and 3 45 46
+48 and 3 13 44
+49 or 3 48 47
+50 write 9 43 14 49
+51 redor 1 44
+52 ite 9 51 50 43
+53 const 1 0
+54 const 1 1
+55 neq 1 7 14
+56 and 1 8 55
+57 ite 1 56 54 53
+58 ite 1 5 57 53
+59 ite 3 58 14 13
+60 read 3 52 6
+61 not 3 59
+62 and 3 60 61
+63 and 3 7 59
+64 or 3 63 62
+65 write 9 52 6 64
+66 redor 1 59
+67 ite 9 66 65 52
+68 next 9 10 67 mem
+";
+        // `if (!rst_n) for (i) mem[i] <= i;`
+        const ITS_INDEX: &str = "\
+1 sort bitvec 1
+2 input 1 rst_n
+3 sort bitvec 2
+4 sort array 3 3
+5 state 4 mem
+6 const 3 00
+7 const 3 01
+8 const 3 10
+9 const 3 11
+10 write 4 5 6 6
+11 write 4 10 7 7
+12 write 4 11 8 8
+13 write 4 12 9 9
+14 ite 4 2 5 13
+15 next 4 5 14
+";
+        // `initial mem = '{0,1,0,0}; if (!rst_n) begin mem[ptr] <= 3; ptr <= ptr + 1; end`
+        const WALKING: &str = "\
+1 sort bitvec 1
+2 input 1 clk
+3 sort bitvec 2
+4 input 3 ra
+5 input 1 rst_n
+6 sort array 3 3
+7 state 6
+8 const 3 00
+9 write 6 7 8 8
+10 const 3 01
+11 write 6 9 10 10
+12 const 3 10
+13 write 6 11 12 8
+14 const 3 11
+15 write 6 13 14 8
+16 state 6 mem
+17 init 6 16 15
+18 read 3 16 4
+19 output 18 o
+20 state 3 ptr
+21 init 3 20 8
+22 add 3 20 10
+23 ite 3 5 20 22
+24 next 3 20 23
+25 ite 3 5 8 14
+26 read 3 16 20
+27 not 3 25
+28 and 3 26 27
+29 and 3 14 25
+30 or 3 29 28
+31 write 6 16 20 30
+32 redor 1 25
+33 ite 6 32 31 16
+34 next 6 16 33 mem
+";
+        // `initial mem = 0; if (we) mem[2] <= wd;` beside a reset register.
+        const INPUT_ONE_WORD: &str = "\
+1 sort bitvec 1
+2 input 1 rst_n
+3 input 1 we
+4 sort bitvec 2
+5 input 4 wd
+6 sort array 4 4
+7 const 4 00
+8 state 6 mem
+9 init 6 8 7
+10 const 4 10
+11 write 6 8 10 5
+12 ite 6 3 11 8
+13 next 6 8 12
+14 state 1 q
+15 and 1 14 2
+16 next 1 14 15
+";
+        // `initial mem = 0; if (we) mem[wa] <= wd;`
+        const INPUT_ANY_WORD: &str = "\
+1 sort bitvec 1
+2 input 1 rst_n
+3 input 1 we
+4 sort bitvec 2
+5 input 4 wd
+6 sort array 4 4
+7 const 4 00
+8 state 6 mem
+9 init 6 8 7
+10 input 4 wa
+11 write 6 8 10 5
+12 ite 6 3 11 8
+13 next 6 8 12
+14 state 1 q
+15 and 1 14 2
+16 next 1 14 15
+";
+        // `initial mem = 0; if (rst_n && we) mem[wa] <= wd;`
+        const NOT_IN_RESET: &str = "\
+1 sort bitvec 1
+2 input 1 rst_n
+3 input 1 we
+4 sort bitvec 2
+5 input 4 wd
+6 sort array 4 4
+7 const 4 00
+8 state 6 mem
+9 init 6 8 7
+10 input 4 wa
+11 write 6 8 10 5
+12 and 1 2 3
+13 ite 6 12 11 8
+14 next 6 8 13
+";
+        let not_in_reset_bare = NOT_IN_RESET.replace("9 init 6 8 7\n", "");
+        // 512 words: more than the simulation follows. `if (!rst_n) big[a] <= 3;`, and the
+        // same memory with nothing writing it.
+        const LARGE_WRITTEN: &str = "\
+1 sort bitvec 1
+2 input 1 rst_n
+3 sort bitvec 9
+4 sort bitvec 2
+5 sort array 3 4
+6 const 4 00
+7 state 5 big
+8 init 5 7 6
+9 input 3 a
+10 const 4 11
+11 write 5 7 9 10
+12 ite 5 2 7 11
+13 next 5 7 12
+";
+        let large_kept = LARGE_WRITTEN.replace(
+            "11 write 5 7 9 10\n12 ite 5 2 7 11\n13 next 5 7 12\n",
+            "13 next 5 7 7\n",
+        );
+        let large_rom =
+            LARGE_WRITTEN.replace("11 write 5 7 9 10\n12 ite 5 2 7 11\n13 next 5 7 12\n", "");
+        let resets = [("rst_n".to_string(), 1)];
+        let start = |model: &str| reset_start(model, &resets, &[]).expect("the model parses");
+
+        let rows: [(&str, &str, Vec<Option<u128>>, bool); 8] = [
+            (
+                "one word",
+                ONE_WORD,
+                vec![Some(0), Some(3), Some(0), Some(0)],
+                true,
+            ),
+            ("all cleared", ALL_CLEARED, vec![Some(0); 4], true),
+            (
+                "its index",
+                ITS_INDEX,
+                vec![Some(0), Some(1), Some(2), Some(3)],
+                true,
+            ),
+            ("walking", WALKING, vec![Some(3); 4], false),
+            (
+                "an input, one word",
+                INPUT_ONE_WORD,
+                vec![Some(0), Some(0), None, Some(0)],
+                true,
+            ),
+            ("an input, any word", INPUT_ANY_WORD, vec![None; 4], true),
+            ("not in reset", NOT_IN_RESET, vec![Some(0); 4], true),
+            (
+                "not in reset, bare",
+                &not_in_reset_bare,
+                vec![None; 4],
+                true,
+            ),
+        ];
+        for (row, model, words, settles) in rows {
+            let out = start(model);
+            assert_eq!(
+                start_words(&out.btor2, "mem"),
+                words,
+                "{row}:\n{}",
+                out.btor2
+            );
+            assert_eq!(out.phase.settled, settles, "{row}");
+            assert!(out.phase.memories_outside.is_empty(), "{row}");
+            // A memory with a word left open is reported as starting at any value, which is
+            // what the row note of a VIOLATED and its strict reading go by.
+            let open = if words.contains(&None) {
+                vec!["mem".to_string()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                free_start(&out.btor2).memories,
+                open,
+                "{row}:\n{}",
+                out.btor2
+            );
+            // What comes out is a model the reader takes, with the memory's sort intact.
+            parser::parse(&out.btor2).unwrap_or_else(|e| panic!("{row}: {e:?}\n{}", out.btor2));
+        }
+        // Nothing to write: the model is the one that came in.
+        assert_eq!(start(NOT_IN_RESET).btor2, NOT_IN_RESET);
+        assert_eq!(start(&not_in_reset_bare).btor2, not_in_reset_bare);
+        // The control: with no reset declared the first row keeps word 1 at 0.
+        let undeclared = reset_start(ONE_WORD, &[], &[]).expect("parses");
+        assert_eq!(start_words(&undeclared.btor2, "mem"), vec![Some(0); 4]);
+
+        // Too large to follow.
+        let written = start(LARGE_WRITTEN);
+        assert_eq!(written.phase.memories_outside, vec!["big".to_string()]);
+        assert!(
+            !written.btor2.contains("init 5 7"),
+            "contents the reset may have replaced are not the start:\n{}",
+            written.btor2
+        );
+        for kept in [&large_kept, &large_rom] {
+            let out = start(kept);
+            assert!(out.phase.memories_outside.is_empty(), "{}", out.btor2);
+            assert!(out.btor2.contains("8 init 5 7 6"), "{}", out.btor2);
+        }
+        // The note every verb gives for it names the memory and no flag that does not exist.
+        let notes = phase_notes(&written.phase, &resets);
+        assert_eq!(
+            notes.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(),
+            vec![MEMORY_OUTSIDE_RESET_PHASE]
+        );
+        assert!(notes[0].detail.contains("big"), "{}", notes[0].detail);
+    }
+
+    /// mununu#1466 — the class: the `init` of a memory, as the lift and the reset phase
+    /// write it. What varies is what the `init` gives the words; a memory with a word it
+    /// does not give starts at any value there and is listed with the registers that do.
+    ///
+    /// Before the fix a memory was listed only with no `init` at all, and on the note it was
+    /// counted as a register.
+    #[test]
+    fn x1466_a_memory_whose_start_leaves_a_word_open_starts_at_any_value() {
+        // A four-word memory an input writes, and a register beside it.
+        let model = |init: &str| -> String {
+            format!(
+                "1 sort bitvec 1\n2 sort bitvec 2\n3 sort array 2 2\n4 state 3 mem\n\
+                 5 input 2 a\n6 input 2 d\n7 write 3 4 5 6\n8 next 3 4 7\n\
+                 9 state 1 q\n10 next 1 9 9\n\
+                 20 const 2 00\n21 const 2 01\n22 const 2 10\n23 const 2 11\n{init}"
+            )
+        };
+        let rows: &[(&str, &str, bool)] = &[
+            ("no init", "", true),
+            ("every word one value", "30 init 3 4 20\n", false),
+            (
+                "every word written",
+                "30 state 3\n31 write 3 30 20 21\n32 write 3 31 21 20\n33 write 3 32 22 20\n\
+                 34 write 3 33 23 20\n35 init 3 4 34\n",
+                false,
+            ),
+            (
+                "three words of four written",
+                "30 state 3\n31 write 3 30 20 21\n32 write 3 31 21 20\n33 write 3 32 22 20\n\
+                 35 init 3 4 33\n",
+                true,
+            ),
+            (
+                "one word written twice, one not at all",
+                "30 state 3\n31 write 3 30 20 21\n32 write 3 31 21 20\n33 write 3 32 22 20\n\
+                 34 write 3 33 22 21\n35 init 3 4 34\n",
+                true,
+            ),
+            (
+                "a word written with an input",
+                "30 state 3\n31 write 3 30 20 21\n32 write 3 31 21 20\n33 write 3 32 22 20\n\
+                 34 write 3 33 23 6\n35 init 3 4 34\n",
+                true,
+            ),
+            (
+                "a word written at an input",
+                "30 state 3\n31 write 3 30 20 21\n32 write 3 31 21 20\n33 write 3 32 22 20\n\
+                 34 write 3 33 5 20\n35 init 3 4 34\n",
+                true,
+            ),
+        ];
+        for (row, init, open) in rows {
+            let storage = free_start(&model(init));
+            assert_eq!(storage.registers, ["q"], "{row}");
+            assert_eq!(storage.memories.as_slice() == ["mem"], *open, "{row}");
+            assert_eq!(storage.memories.is_empty(), !*open, "{row}");
+            // Counted as what it is.
+            let counted = storage.counted();
+            assert_eq!(counted.contains("1 memory(ies)"), *open, "{row}: {counted}");
+            assert!(counted.contains("1 register(s)"), "{row}: {counted}");
+        }
+        // A memory nothing writes (no `next`) is not a start value, with or without `init`.
+        let rom = model("").replace("8 next 3 4 7\n", "");
+        assert!(free_start(&rom).memories.is_empty());
     }
 }

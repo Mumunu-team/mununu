@@ -56,7 +56,11 @@ const NO_SEARCH_PATHS: &[&str] = &[
     "btor2::held_in_reset::",
     "btor2::model_facts::",
     "btor2::parser::",
+    // mununu#1466 — the names and the count of the storage a note lists: the cells' symbols
+    // (`FreeStart`), and one lookup of a cell's sort (`is_memory`).
+    "btor2::reset_init::FreeStart",
     "btor2::reset_init::free_start_cells",
+    "btor2::reset_init::is_memory",
     // One pass over the lines for the readers, then a walk that visits a node once per cell.
     "btor2::reset_init::storage_read_by",
     "btor2::symbolic_bitblast::formula_seed_atoms",

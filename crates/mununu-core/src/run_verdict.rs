@@ -772,6 +772,9 @@ fn assumptions_of(report: &Value, declared: &DeclaredInputs) -> RunAssumptions {
                 .collect()
         })
         .unwrap_or_default();
+    // The report's own list (`sv verify-auto`), or, on a verb whose report has none, the
+    // assumptions its `assumptions-applied` note names (mununu#1468: the recoverability
+    // verbs apply an assumption by tying the inputs it holds).
     let assumes = report
         .get("assumptions")
         .and_then(|a| a.get("applied"))
@@ -781,7 +784,17 @@ fn assumptions_of(report: &Value, declared: &DeclaredInputs) -> RunAssumptions {
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            typed_notes(report)
+                .filter(|o| {
+                    o.get("kind").and_then(Value::as_str)
+                        == Some(crate::adapter::sv_verify::ASSUMPTIONS_APPLIED)
+                })
+                .filter_map(|o| o.get("items").and_then(Value::as_array))
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        });
     RunAssumptions {
         resets,
         pins: if reported_pins.is_empty() {
@@ -813,7 +826,11 @@ fn declared_reset(entry: &str) -> DeclaredReset {
 
 /// The kinds of the notes that say a verdict was withheld where it was computed, and why. The
 /// summary of the first one is the reason of a single-property run that is `unknown`.
-pub const WITHHELD_NOTE_KINDS: &[&str] = &[crate::adapter::btor2::held_in_reset::HELD_IN_RESET];
+pub const WITHHELD_NOTE_KINDS: &[&str] = &[
+    crate::adapter::btor2::held_in_reset::HELD_IN_RESET,
+    // mununu#1468 — an `assume` of the source the verb did not apply.
+    crate::adapter::sv_verify::ASSUMPTIONS_NOT_APPLIED,
+];
 
 /// The note kind of a `violated` row that reads a register with no start value
 /// (`sv verify-auto`, [`crate::adapter::slang::verify_auto`]).
@@ -845,11 +862,21 @@ fn note_summary(report: &Value, kinds: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The note kind of a single-property verb whose property reads storage with no start value
+/// (the recoverability verbs, mununu#1468): the fact, whatever the verdict.
+pub const PROPERTY_READS_FREE_START: &str =
+    crate::adapter::btor2::reset_init::PROPERTY_READS_FREE_START;
+
 /// The properties a [`VIOLATED_FROM_FREE_START`] note is about; `None` in the list for a note
-/// about the run's one property.
+/// about the run's one property, which is also what a [`PROPERTY_READS_FREE_START`] note is.
 fn free_start_violations(report: &Value) -> Vec<Option<String>> {
     typed_notes(report)
-        .filter(|o| o.get("kind").and_then(Value::as_str) == Some(VIOLATED_FROM_FREE_START))
+        .filter(|o| {
+            matches!(
+                o.get("kind").and_then(Value::as_str),
+                Some(VIOLATED_FROM_FREE_START | PROPERTY_READS_FREE_START)
+            )
+        })
         .map(|o| {
             o.get("property")
                 .and_then(Value::as_str)
@@ -940,11 +967,11 @@ struct StrictRows<'a> {
 /// | the run | `outcome` | `strict_outcome` |
 /// |---|---|---|
 /// | not RTL | any | the same |
-/// | RTL, a reset declared | `violated`, every violated property noted [`VIOLATED_FROM_FREE_START`] (mununu#1448) | `unknown` |
+/// | RTL, a reset declared | `violated`, every violated property noted [`VIOLATED_FROM_FREE_START`] (mununu#1448), or the run's one property noted [`PROPERTY_READS_FREE_START`] (mununu#1468) | `unknown` |
 /// | RTL, a reset declared | anything else | the same |
 /// | RTL, no reset declared | `holds`, every property a universal safety assertion | `holds` |
 /// | RTL, no reset declared | `holds`, some property that holds is not one | `unknown` |
-/// | RTL, no reset declared | `violated`, every violated property noted [`VIOLATED_FROM_FREE_START`] | `unknown` |
+/// | RTL, no reset declared | `violated`, every violated property noted [`VIOLATED_FROM_FREE_START`], or the run's one property noted [`PROPERTY_READS_FREE_START`] | `unknown` |
 /// | RTL, no reset declared | `violated` otherwise | `violated` |
 /// | RTL, no reset declared | `unknown`, `skipped` | the same |
 /// | any, with a `reset-tied-not-declared` note (mununu#1431) | `holds` | `unknown` |
@@ -1028,6 +1055,13 @@ fn strict_reading(
             format!("every violated property ({}) reads", listed(&names))
         }
     };
+    // The notes that name the storage: one per violated row on a verb that lists its
+    // properties, the property's own on a verb that decides one (mununu#1468).
+    let named_in = if rows.lists_properties {
+        "The `violated-from-free-start` notes name the registers"
+    } else {
+        "The `property-reads-free-start` note names them"
+    };
     if !resets.is_empty() {
         // mununu#1448 — under a declared reset the start state is the one the reset leaves
         // once the design has settled, and a register the reset phase cannot show at one
@@ -1039,7 +1073,7 @@ fn strict_reading(
                     "{which} a register the declared reset leaves at any value (it was \
                      applied until the design settled, and did not bring that register to one \
                      value): the counterexample may start from a state the design is never in \
-                     after reset. The `violated-from-free-start` notes name the registers; \
+                     after reset. {named_in}; \
                      reset them in the RTL, or pin the input that gates their reset (`--pin`, \
                      API `pins`), and run again."
                 )),
@@ -2136,6 +2170,119 @@ mod tests {
             (v.outcome.as_str(), v.strict_outcome.as_str()),
             ("holds", "holds")
         );
+    }
+
+    /// mununu#1468 — the notes of a verb that decides one property are read as the rows of
+    /// `sv verify-auto` are. What varies is the verb, the declaration, the outcome and the
+    /// note; the single-property RTL verbs are taken from [`VERDICT_VERBS`].
+    ///
+    /// | the note beside the outcome | `violated` strictly | `holds` strictly (a reset declared) | `unknown`: the reason |
+    /// |---|---|---|---|
+    /// | `property-reads-free-start` | `unknown`, naming the note | `holds` | the report's own |
+    /// | none | `violated` | `holds` | the report's own |
+    /// | `assumptions-not-applied` | (the verb reports `unknown`) | (the verb reports `unknown`) | the note's summary |
+    /// | `assumptions-applied`, with its items | unchanged, and `assumptions.assumes` lists them | | |
+    #[test]
+    fn x1468_the_notes_of_a_single_property_verb_are_read_by_the_strict_reading() {
+        let reads = json!({
+            "kind": PROPERTY_READS_FREE_START,
+            "level": "info",
+            "summary": "the target reads 1 register(s) that start at any value",
+        });
+        let mut single: Vec<&VerdictVerb> = VERDICT_VERBS
+            .iter()
+            .filter(|v| v.rtl && v.cli.ends_with("verify-recoverability"))
+            .collect();
+        single.sort_by_key(|v| v.cli);
+        assert_eq!(
+            single.iter().map(|v| v.cli).collect::<Vec<_>>(),
+            ["btor2 verify-recoverability", "sv verify-recoverability"]
+        );
+        for verb in single {
+            for resets in [vec![], vec!["rst_n=low".to_string()]] {
+                let declared = DeclaredInputs::rtl(verb, &resets, &[]);
+                for noted in [true, false] {
+                    let notes = if noted { json!([reads]) } else { json!([]) };
+                    let at = format!("`{}`, {resets:?}, noted: {noted}", verb.cli);
+                    let v = RunVerdict::derive(
+                        &json!({"outcome": "violated", "lift_notes": notes}),
+                        &declared,
+                    );
+                    assert_eq!(v.outcome.as_str(), "violated", "{at}");
+                    assert_eq!(
+                        v.strict_outcome.as_str(),
+                        if noted { "unknown" } else { "violated" },
+                        "{at}"
+                    );
+                    if noted {
+                        let reason = v.strict_reason.expect("the reading says why");
+                        // Under a declared reset the reason names the note that lists the
+                        // storage; with none declared it names `--reset`.
+                        assert!(
+                            !reason.contains("violated-from-free-start")
+                                && reason.contains(if resets.is_empty() {
+                                    "`--reset SIGNAL=low|high`"
+                                } else {
+                                    "`property-reads-free-start`"
+                                }),
+                            "{at}: {reason}"
+                        );
+                    }
+                    // A HOLDS under a declared reset is for every such start value.
+                    if !resets.is_empty() {
+                        let v = RunVerdict::derive(
+                            &json!({"outcome": "holds", "lift_notes": notes}),
+                            &declared,
+                        );
+                        assert_eq!(v.strict_outcome.as_str(), "holds", "{at}");
+                    }
+                }
+            }
+        }
+        // On a verb that lists its properties the note is not a row's: nothing changes.
+        let auto = verb_for_cli("sv verify-auto").expect("a verdict verb");
+        let v = RunVerdict::derive(
+            &json!({
+                "properties": [{"name": "a", "formula": "nu X. ((q != 3) && [] X)",
+                                "outcome": "violated"}],
+                "notes": [reads],
+            }),
+            &DeclaredInputs::rtl(auto, &["rst_n=low".to_string()], &[]),
+        );
+        assert_eq!(v.strict_outcome.as_str(), "violated");
+
+        // An assumption not applied: the verb reports `unknown`, and the note is the reason.
+        let verb = verb_for_cli("sv verify-recoverability").expect("a verdict verb");
+        let declared = DeclaredInputs::rtl(verb, &["rst_n=low".to_string()], &[]);
+        let summary = "1 `assume` statement(s) of the source are not applied on this verb";
+        let v = RunVerdict::derive(
+            &json!({
+                "outcome": "unknown",
+                "exact_abstention": "over the bit cap",
+                "lift_notes": [{
+                    "kind": crate::adapter::sv_verify::ASSUMPTIONS_NOT_APPLIED,
+                    "level": "soundness-caveat",
+                    "summary": summary,
+                }],
+            }),
+            &declared,
+        );
+        assert_eq!(v.outcome.as_str(), "unknown");
+        assert_eq!(v.reason.as_deref(), Some(summary));
+        // The assumptions a recoverability run applied are the run's assumptions.
+        let v = RunVerdict::derive(
+            &json!({
+                "outcome": "holds",
+                "lift_notes": [{
+                    "kind": crate::adapter::sv_verify::ASSUMPTIONS_APPLIED,
+                    "level": "scope-caveat",
+                    "summary": "2 `assume` statement(s) of the source applied",
+                    "items": ["a_idle", "a_scan"],
+                }],
+            }),
+            &declared,
+        );
+        assert_eq!(v.assumptions.assumes, ["a_idle", "a_scan"]);
     }
 
     /// mununu#1431 — a HOLDS beside a `reset-tied-not-declared` note (a pin keeps the run out

@@ -1500,7 +1500,8 @@ fn otbn_full_positional_strategy_maps_ack_per_state() {
         &[("rst_ni".to_string(), 1)],
         &[],
     )
-    .expect("the declared reset is held");
+    .expect("the declared reset is held")
+    .btor2;
     use mununu_core::adapter::btor2::symbolic_bitblast::exact_env_positional_strategy;
     let strategy = exact_env_positional_strategy(&otbn_start_stop, "state_q == 119")
         .expect("a strategy exists");
