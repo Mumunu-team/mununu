@@ -49,10 +49,12 @@ struct Cli {
     /// and a run that found no property exit `3`, a violated property or an unrealisable
     /// synthesis exits `2`. It is `--fail-on unknown` applied to the run-level
     /// `verdict.strict_outcome`, on every verb, and it overrides `--fail-on`. The strict
-    /// outcome is `verdict.outcome`, except on an RTL run with no reset declared: there a
-    /// `holds` counts only for a universal safety assertion ("at every reachable state, P"),
-    /// and a `violated` that can only start from a register with no start value is `unknown`;
-    /// `verdict.strict_reason` says which and what to declare. Also `MUNUNU_STRICT=1`.
+    /// outcome is `verdict.outcome`, except: on an RTL run with no reset declared a `holds`
+    /// counts only for a universal safety assertion ("at every reachable state, P"); a
+    /// `violated` that can only start from a register with no start value (none in the
+    /// design, or none the declared reset leaves) is `unknown`; a `holds` beside a reset tied
+    /// and not declared is `unknown`. `verdict.strict_reason` says which and what to declare
+    /// or change. Also `MUNUNU_STRICT=1`.
     /// Without it the exit codes are what they were.
     #[arg(long, global = true)]
     strict: bool,
@@ -877,7 +879,7 @@ mod ci_gate_tests {
                 2,
                 2,
             ),
-            // A reset declared: the strict reading adds nothing.
+            // A reset declared: the strict reading adds nothing to a `holds`.
             (
                 "sv verify-recoverability",
                 declared,
@@ -886,10 +888,21 @@ mod ci_gate_tests {
                 0,
                 0,
             ),
+            // mununu#1448 — a reset declared, violated only from a register the reset leaves
+            // at any value: strict `unknown`, as with no reset.
             (
                 "sv verify-auto",
                 declared,
                 auto(safe, "violated", from_free_start.clone()),
+                "violated",
+                2,
+                3,
+            ),
+            // A reset declared, violated: stays violated.
+            (
+                "sv verify-auto",
+                declared,
+                auto(safe, "violated", json!([])),
                 "violated",
                 2,
                 2,
@@ -1849,19 +1862,20 @@ struct Btor2VerifyRecoverabilityArgs {
     partition: Vec<String>,
     /// Tie an input to a constant before deciding. Repeatable, `SIGNAL=VALUE` (decimal). The
     /// verdict and the exit code are then for these values, listed under `pins`; a name that is
-    /// no input is an error. A pin writes no start state: hold a reset with `--reset`, which also
-    /// starts the run from the state it leaves (with the reset free, every state recovers by
-    /// pulsing it). Mirrored on the API as `pins`.
+    /// no input is an error. A pin alone writes no start state: declare a reset with `--reset`,
+    /// which starts the run from the state it leaves with the pins tied (with the reset free,
+    /// every state recovers by pulsing it). Mirrored on the API as `pins`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
     /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
-    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
-    /// the state the declared resets leave and holds them inactive. With no `--reset`
-    /// nothing is held and nothing is inferred: every input is free, a reset among
-    /// them, and a register the design does not initialise starts at any value.
-    /// Mirrored on the API as `resets`.
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The declared resets are
+    /// applied, with every `--pin` tied, until the design settles; the run starts from
+    /// that state and holds them inactive. A register they do not bring to one value
+    /// starts at any value. With no `--reset` nothing is held and nothing is inferred:
+    /// every input is free, a reset among them, and a register the design does not
+    /// initialise starts at any value. Mirrored on the API as `resets`.
     #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
     reset: Vec<String>,
 }
@@ -1887,11 +1901,12 @@ struct Btor2CheckFsmArgs {
     #[command(flatten)]
     ci: CiArgs,
     /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
-    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
-    /// the state the declared resets leave and holds them inactive. With no `--reset`
-    /// nothing is held and nothing is inferred: every input is free, a reset among
-    /// them, and a register the design does not initialise starts at any value.
-    /// Mirrored on the API as `resets`.
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The declared resets are
+    /// applied, with every `--pin` tied, until the design settles; the run starts from
+    /// that state and holds them inactive. A register they do not bring to one value
+    /// starts at any value. With no `--reset` nothing is held and nothing is inferred:
+    /// every input is free, a reset among them, and a register the design does not
+    /// initialise starts at any value. Mirrored on the API as `resets`.
     #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
     reset: Vec<String>,
 }
@@ -1952,11 +1967,12 @@ struct Btor2GameArgs {
     #[command(flatten)]
     ci: CiArgs,
     /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
-    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
-    /// the state the declared resets leave and holds them inactive. With no `--reset`
-    /// nothing is held and nothing is inferred: every input is free, a reset among
-    /// them, and a register the design does not initialise starts at any value.
-    /// Mirrored on the API as `resets`.
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The declared resets are
+    /// applied, with every `--pin` tied, until the design settles; the run starts from
+    /// that state and holds them inactive. A register they do not bring to one value
+    /// starts at any value. With no `--reset` nothing is held and nothing is inferred:
+    /// every input is free, a reset among them, and a register the design does not
+    /// initialise starts at any value. Mirrored on the API as `resets`.
     #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
     reset: Vec<String>,
 }
@@ -2571,15 +2587,17 @@ enum SvCommand {
     /// like any other, so a result is for the design from its initial values and not for the
     /// design after reset. The level is the one at which the reset is ACTIVE, read from the
     /// reset branch of the RTL (`if (!rst_n)` is `low`, `if (rst)` is `high`), not from the
-    /// signal's name.
+    /// signal's name. A declared reset is applied, with every `--pin` tied, until the design
+    /// settles; the run starts from that state with the reset held inactive, and a register
+    /// the reset does not bring to one value starts at any value (`free-start-values`). A
+    /// `holds` of a run that a declaration, a pin or an `assume` holds in reset is reported
+    /// `unknown` (`held-in-reset`).
     ///
     /// The headline no-sidecar verify: extract the design's SVA (slang) → lift
-    /// SV → BTOR2 (yosys-slang) → synthesize `$past` shadow flops → for each
-    /// translated property, auto-seed cube predicates from the formula's
-    /// state-cell atoms and run the predicate-abstraction refinement loop,
-    /// printing a per-property verdict. Properties whose atoms reference
-    /// non-state signals (combinational/IO) are reported skipped (the cube path
-    /// can't bind them) — never given a misleading verdict. Surface peer of
+    /// SV → BTOR2 (yosys-slang) → synthesize `$past` shadow flops → decide each
+    /// translated property and print a per-property verdict. A property the run
+    /// cannot decide, or cannot bind to the model, is `unknown` or `skipped` with
+    /// its reason — never given a misleading verdict. Surface peer of
     /// `POST /api/v1/sv/verify-auto` + the extraction-tab verify-auto panel.
     VerifyAuto(Box<SvVerifyAutoArgs>),
     /// Lift SV and decide liveness — the SV-direct peer of `btor2 verify-liveness`:
@@ -2602,7 +2620,11 @@ enum SvCommand {
     /// like any other, so a result is for the design from its initial values and not for the
     /// design after reset. The level is the one at which the reset is ACTIVE, read from the
     /// reset branch of the RTL (`if (!rst_n)` is `low`, `if (rst)` is `high`), not from the
-    /// signal's name.
+    /// signal's name. A declared reset is applied, with every `--pin` tied, until the design
+    /// settles; the run starts from that state with the reset held inactive, and a register
+    /// the reset does not bring to one value starts at any value (`free-start-values`). A
+    /// `holds` of a run that a declaration, a pin or an `assume` holds in reset is reported
+    /// `unknown` (`held-in-reset`).
     VerifyRecoverability(SvVerifyRecoverabilityArgs),
     /// Lift SV and auto-scan every FSM-like state register for a reachable illegal
     /// encoding — no input. The SV-direct one-call peer of `btor2 check-fsm`: derives
@@ -2788,11 +2810,12 @@ struct SvVerifyAutoArgs {
     #[arg(long = "no-gate-reset", hide = true)]
     no_gate_reset: bool,
     /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
-    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
-    /// the state the declared resets leave and holds them inactive; nothing else is
-    /// taken for a reset. With no `--reset` nothing is inferred: every input is free,
-    /// a reset among them, and a register the design does not initialise starts at
-    /// any value. Mirrored on the API as `resets`.
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The declared resets are
+    /// applied, with every `--pin` tied, until the design settles; the run starts from
+    /// that state and holds them inactive; nothing else is taken for a reset. A register
+    /// they do not bring to one value starts at any value. With no `--reset` nothing is
+    /// inferred: every input is free, a reset among them, and a register the design does
+    /// not initialise starts at any value. Mirrored on the API as `resets`.
     #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
     reset: Vec<String>,
     /// Disable auto-injection of behavioral stubs for cut flop primitives
@@ -3149,9 +3172,9 @@ struct SvVerifyRecoverabilityArgs {
     partition: Vec<String>,
     /// Tie an input to a constant before deciding. Repeatable, `SIGNAL=VALUE` (decimal). The
     /// verdict and the exit code are then for these values, listed under `pins`; a name that is
-    /// no input is an error. A pin writes no start state: hold a reset with `--reset`, which also
-    /// starts the run from the state it leaves (with the reset free, every state recovers by
-    /// pulsing it). Mirrored on the API as `pins`.
+    /// no input is an error. A pin alone writes no start state: declare a reset with `--reset`,
+    /// which starts the run from the state it leaves with the pins tied (with the reset free,
+    /// every state recovers by pulsing it). Mirrored on the API as `pins`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
     #[command(flatten)]
@@ -3159,11 +3182,12 @@ struct SvVerifyRecoverabilityArgs {
     #[command(flatten)]
     json: JsonArgs,
     /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
-    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
-    /// the state the declared resets leave and holds them inactive. With no `--reset`
-    /// nothing is held and nothing is inferred: every input is free, a reset among
-    /// them, and a register the design does not initialise starts at any value.
-    /// Mirrored on the API as `resets`.
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The declared resets are
+    /// applied, with every `--pin` tied, until the design settles; the run starts from
+    /// that state and holds them inactive. A register they do not bring to one value
+    /// starts at any value. With no `--reset` nothing is held and nothing is inferred:
+    /// every input is free, a reset among them, and a register the design does not
+    /// initialise starts at any value. Mirrored on the API as `resets`.
     #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
     reset: Vec<String>,
 }
@@ -3188,11 +3212,12 @@ struct SvCheckFsmArgs {
     #[command(flatten)]
     ci: CiArgs,
     /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
-    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
-    /// the state the declared resets leave and holds them inactive. With no `--reset`
-    /// nothing is held and nothing is inferred: every input is free, a reset among
-    /// them, and a register the design does not initialise starts at any value.
-    /// Mirrored on the API as `resets`.
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The declared resets are
+    /// applied, with every `--pin` tied, until the design settles; the run starts from
+    /// that state and holds them inactive. A register they do not bring to one value
+    /// starts at any value. With no `--reset` nothing is held and nothing is inferred:
+    /// every input is free, a reset among them, and a register the design does not
+    /// initialise starts at any value. Mirrored on the API as `resets`.
     #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
     reset: Vec<String>,
 }
@@ -3216,11 +3241,12 @@ struct SvCdcLintArgs {
     #[command(flatten)]
     json: JsonArgs,
     /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
-    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
-    /// the state the declared resets leave and holds them inactive. With no `--reset`
-    /// nothing is held and nothing is inferred: every input is free, a reset among
-    /// them, and a register the design does not initialise starts at any value.
-    /// Mirrored on the API as `resets`.
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The declared resets are
+    /// applied, with every `--pin` tied, until the design settles; the run starts from
+    /// that state and holds them inactive. A register they do not bring to one value
+    /// starts at any value. With no `--reset` nothing is held and nothing is inferred:
+    /// every input is free, a reset among them, and a register the design does not
+    /// initialise starts at any value. Mirrored on the API as `resets`.
     #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
     reset: Vec<String>,
 }
@@ -3258,11 +3284,12 @@ struct SvMutateArgs {
     #[arg(long, hide = true)]
     no_gate_reset: bool,
     /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
-    /// which it is active (`--reset rst_ni=low`). Repeatable. The run starts from
-    /// the state the declared resets leave and holds them inactive; nothing else is
-    /// taken for a reset. With no `--reset` nothing is inferred: every input is free,
-    /// a reset among them, and a register the design does not initialise starts at
-    /// any value. Mirrored on the API as `resets`.
+    /// which it is active (`--reset rst_ni=low`). Repeatable. The declared resets are
+    /// applied, with every `--pin` tied, until the design settles; the run starts from
+    /// that state and holds them inactive; nothing else is taken for a reset. A register
+    /// they do not bring to one value starts at any value. With no `--reset` nothing is
+    /// inferred: every input is free, a reset among them, and a register the design does
+    /// not initialise starts at any value. Mirrored on the API as `resets`.
     #[arg(long = "reset", value_name = "SIGNAL=LEVEL")]
     reset: Vec<String>,
     /// Must-edge inference — `smt-hyper-must` gives sound νμ verdicts (needed for a
@@ -4377,7 +4404,7 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
     let content = if args.assume_clock_reset {
         game_sound_posture_model(&raw, &resets)?
     } else {
-        mununu_core::adapter::btor2::reset_init::hold_declared_resets(&raw, &resets)?
+        mununu_core::adapter::btor2::reset_init::hold_declared_resets(&raw, &resets, &[])?
     };
     let posture_notes = mununu_core::adapter::btor2::symbolic_bitblast::game_posture_notes(
         &resets,

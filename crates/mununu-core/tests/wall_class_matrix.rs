@@ -1498,6 +1498,7 @@ fn otbn_full_positional_strategy_maps_ack_per_state() {
     let otbn_start_stop = mununu_core::adapter::btor2::reset_init::hold_declared_resets(
         OTBN_START_STOP,
         &[("rst_ni".to_string(), 1)],
+        &[],
     )
     .expect("the declared reset is held");
     use mununu_core::adapter::btor2::symbolic_bitblast::exact_env_positional_strategy;

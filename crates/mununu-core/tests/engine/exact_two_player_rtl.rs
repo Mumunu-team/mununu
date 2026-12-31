@@ -117,6 +117,7 @@ fn otbn_all_controllable_reduces_to_one_player() {
     let otbn = mununu_core::adapter::btor2::reset_init::hold_declared_resets(
         OTBN,
         &[("rst_ni".to_string(), 1)],
+        &[],
     )
     .expect("the declared reset is held");
     let two_player =

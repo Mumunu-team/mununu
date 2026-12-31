@@ -2475,6 +2475,7 @@ endmodule
         let held = crate::adapter::btor2::reset_init::hold_declared_resets(
             ONE_UNRESET,
             &[("rst_ni".to_string(), 1)],
+            &[],
         )
         .expect("`rst_ni` is an input");
         let line = gray_step_start_line(&bus, &held).expect("`u_q` starts free");

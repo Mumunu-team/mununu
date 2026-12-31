@@ -626,9 +626,13 @@ pub(crate) fn x_free_note(x: &XConstants, conclusion: &str) -> VerificationNote 
 /// value under the reset(s) in `resets` (`NAME=VALUE`, the inactive level each was held at;
 /// empty when no reset was held). `None` when every register has a start value.
 ///
-/// SOUNDNESS: a free start value is not an approximation. The design as written can start at
-/// any of them, so both verdicts are definite; the note says which registers a result may
-/// depend on, and what each reader's result means over them.
+/// SOUNDNESS: with no reset held a free start value is not an approximation: the design as
+/// written can start at any of them, so both verdicts are definite. Under a declared reset it
+/// may be one (mununu#1448): the reset phase leaves a register at any value when it cannot
+/// show one, which covers every post-reset state and may add some, so a HOLDS is for the
+/// design after reset and a counterexample may start from a value the design never has there.
+/// The note says which registers a result may depend on, and what each reader's result means
+/// over them. Pinned by `x1448_the_free_start_note_says_what_a_declared_reset_left_open`.
 pub(crate) fn free_start_note(
     reader: LiftReader,
     free: &[String],
@@ -651,8 +655,36 @@ pub(crate) fn free_start_note(
         "no reset was declared, so none was held inactive".to_string()
     } else {
         format!(
-            "the reset held inactive ({}) does not give them a value",
+            "the declared reset (held inactive during the run: {}), applied until the design \
+             settles, does not leave them at one value",
             resets.join(", ")
+        )
+    };
+    let remedy = if resets.is_empty() {
+        "To start them from the design's reset, declare it: `--reset SIGNAL=low|high` (API \
+         `resets`), the level at which the reset is active; nothing is inferred. A register no \
+         reset reaches keeps any start value: reset it in the RTL or give it a declaration \
+         initializer (`logic q = 1'b0;`)."
+            .to_string()
+    } else {
+        format!(
+            "The reset was applied with every {}input free, until the registers stopped \
+             changing. A register is left at any value when no reset reaches it and it has no \
+             declaration initializer, when an input may write it during reset (a reset branch \
+             under an enable, a load from an input), or when it keeps changing during reset; \
+             a counterexample may then start from a value the design never has after reset. \
+             Reset the register in the RTL{}.",
+            // The one reader here whose verbs take a pin.
+            if reader == LiftReader::Recoverability {
+                "pinned input tied and every other "
+            } else {
+                ""
+            },
+            if reader == LiftReader::Recoverability {
+                ", or pin the input that gates its reset (`--pin`, API `pins`)"
+            } else {
+                ""
+            }
         )
     };
     Some(VerificationNote {
@@ -666,10 +698,7 @@ pub(crate) fn free_start_note(
             "Every value of these registers is a start state of the model: {listed}. {} {}",
             reader.on_a_free_start_value(),
             if reader.declares_resets() {
-                "To start them from the design's reset, declare it: `--reset SIGNAL=low|high` \
-                 (API `resets`), the level at which the reset is active; nothing is inferred. A \
-                 register no reset reaches keeps any start value: reset it in the RTL or give it \
-                 a declaration initializer (`logic q = 1'b0;`)."
+                remedy.as_str()
             } else {
                 "To fix a register's start value, reset it in the RTL or give it a declaration \
                  initializer (`logic q = 1'b0;`)."
@@ -1776,21 +1805,57 @@ mod tests {
                 "{reader:?}: {}",
                 note.detail
             );
-            // mununu#1342 — a verb that takes a reset declaration names it; any other names
-            // only the RTL change, never a flag it does not have.
-            assert!(
-                note.detail.contains("declaration initializer")
-                    && note.detail.contains("`--reset SIGNAL=low|high`")
-                        == reader.declares_resets()
-                    && (reader.declares_resets() || !note.detail.contains("--")),
-                "{reader:?}: the remedy is one the verb's surface has: {}",
-                note.detail
-            );
             assert!(
                 note.summary.contains("rst_ni=1"),
                 "{reader:?}: {}",
                 note.summary
             );
+            // mununu#1342 — with no reset held, a verb that takes a reset declaration names
+            // it; any other names only the RTL change, never a flag it does not have.
+            let undeclared = free_start_note(reader, &many, &[]).expect("a note");
+            assert!(
+                undeclared.detail.contains("declaration initializer")
+                    && undeclared.detail.contains("`--reset SIGNAL=low|high`")
+                        == reader.declares_resets()
+                    && (reader.declares_resets() || !undeclared.detail.contains("--")),
+                "{reader:?}: the remedy is one the verb's surface has: {}",
+                undeclared.detail
+            );
+        }
+    }
+
+    /// mununu#1448 — under a declared reset the note says what the reset phase did (applied
+    /// until the design settles) and why a register is left at any value, does not tell the
+    /// reader to declare the reset again, and names `--pin` only for the reader whose verbs
+    /// take one.
+    #[test]
+    fn x1448_the_free_start_note_says_what_a_declared_reset_left_open() {
+        let free = vec!["q".to_string()];
+        for reader in LiftReader::ALL {
+            let note = free_start_note(reader, &free, &["rst_ni=1".to_string()]).expect("a note");
+            assert!(
+                note.summary
+                    .contains("applied until the design settles, does not leave them at one value"),
+                "{reader:?}: {}",
+                note.summary
+            );
+            assert!(!note.detail.contains("`--reset SIGNAL"), "{reader:?}");
+            if reader.declares_resets() {
+                assert!(
+                    note.detail
+                        .contains("may then start from a value the design never has after reset"),
+                    "{reader:?}: {}",
+                    note.detail
+                );
+                assert_eq!(
+                    note.detail.contains("`--pin`"),
+                    reader == LiftReader::Recoverability,
+                    "{reader:?}: {}",
+                    note.detail
+                );
+            } else {
+                assert!(!note.detail.contains("--"), "{reader:?}: {}", note.detail);
+            }
         }
     }
 }

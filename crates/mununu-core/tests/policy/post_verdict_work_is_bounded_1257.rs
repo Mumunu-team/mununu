@@ -49,7 +49,8 @@ const BUDGET_MARKERS: &[&str] = &[
 const NO_SEARCH_PATHS: &[&str] = &[
     "btor2::ast::",
     "btor2::dep_graph::",
-    // One pass over the model per tie, and a constant fold; no engine.
+    // A three-valued simulation of the model per tie, at most its cycle and widening caps
+    // (`ternary::SETTLE_CYCLES`, `ternary::WIDEN_PASSES`) passes over the lines; no engine.
     "btor2::held_in_reset::",
     "btor2::model_facts::",
     "btor2::parser::",
