@@ -4,16 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mununu — Formal Verification for RTL</title>
-<meta name="description" content="Prove your RTL and keep it. Sound branching-time verification for reactive systems, as an embeddable API that can run entirely on your own machines.">
+<meta name="description" content="Prove properties of your RTL and keep it. Branching-time verification for reactive systems, as an embeddable API that can run entirely on your own machines.">
 <link rel="canonical" href="https://mununu.dev/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Mununu">
 <meta property="og:title" content="Mununu — Formal Verification for RTL">
-<meta property="og:description" content="Prove your RTL and keep it. Sound branching-time verification for reactive systems, as an embeddable API that can run entirely on your own machines.">
+<meta property="og:description" content="Prove properties of your RTL and keep it. Branching-time verification for reactive systems, as an embeddable API that can run entirely on your own machines.">
 <meta property="og:url" content="https://mununu.dev/">
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="Mununu — Formal Verification for RTL">
-<meta name="twitter:description" content="Prove your RTL and keep it. Sound branching-time verification, as an embeddable API that can run on your own machines.">
+<meta name="twitter:description" content="Prove properties of your RTL and keep it. Branching-time verification, as an embeddable API that can run on your own machines.">
 <meta property="og:image" content="https://mununu.dev/assets/og-image.png">
 <meta name="twitter:image" content="https://mununu.dev/assets/og-image.png">
 <meta name="theme-color" content="#F7F6F2" media="(prefers-color-scheme: light)">
@@ -28,7 +28,7 @@
 window.MununuEs = {
   "hero.eyebrow": "Verificación formal · Rust · CLI, API HTTP, interfaz web",
   "hero.h1": "Demostramos tu RTL. Sigue siendo tuyo.",
-  "hero.lead": "Una sola herramienta que <strong>demuestra</strong> que un diseño de chip es correcto, entregada como una API que puedes integrar en un producto o en un bucle de programación con IA. Puede ejecutarse por completo en tus propias máquinas, así que tu RTL se queda contigo. Verificamos diseños; no los escribimos.",
+  "hero.lead": "Una sola herramienta que <strong>demuestra</strong> propiedades enunciadas de un diseño de chip, entregada como una API que puedes integrar en un producto o en un bucle de programación con IA. Puede ejecutarse por completo en tus propias máquinas, así que tu RTL se queda contigo. Verificamos diseños; no los escribimos.",
   "hero.sub": "Mununu es un motor en Rust para sistemas reactivos: RTL de hardware, protocolos, flujos de trabajo de IA agéntica. Comprueba propiedades temporales escritas en μ-cálculo y LTL sobre Sistemas de Transición Etiquetados Composicionales. La síntesis de controladores está disponible como capacidad secundaria. Se entrega como CLI, API HTTP e interfaz web.",
   "hero.cta1": "Agendar una llamada",
   "hero.cta2": "Verlo sobre RTL real",
@@ -36,29 +36,29 @@ window.MununuEs = {
   "hero.note": "Con el reset disponible, idle es alcanzable desde todo estado alcanzable. Con la entrada de escalamiento libre, no lo es: la FSM queda retenida en su estado de error y permanece allí. Ambos veredictos son definitivos.",
 
   "s2.h": "Dos brechas en la verificación de hardware",
-  "s2.lead": "Hoy dos problemas frenan a los equipos de hardware: la herramienta que verifica chips es cara y no puede embeberse en un producto, y las preguntas de corrección más difíciles ni siquiera pueden escribirse. Mununu cierra ambas.",
+  "s2.lead": "Hoy dos problemas frenan a los equipos de hardware: las herramientas que verifican chips son caras y difíciles de embeber en un producto, y algunas preguntas de corrección no pueden escribirse en los lenguajes de aserciones habituales. Mununu aborda ambos.",
   "s2.c1h": "La brecha del oráculo",
-  "s2.c1p": "El instrumento que juzga si un RTL es correcto se vende como licencias anuales por puesto, y no puede embeberse en un producto ni llamarse desde el bucle de un agente.",
+  "s2.c1p": "El instrumento que juzga si un RTL es correcto suele venderse como licencias anuales por puesto, lo que dificulta embeberlo en un producto o llamarlo desde el bucle de un agente.",
   "s2.c2h": "La brecha de expresividad",
-  "s2.c2p": "Familias enteras de propiedades (recuperabilidad, sobrevivir a un reset, ausencia de bloqueo, respuesta garantizada) no pueden expresarse en SVA ni en LTL. Y ningún proveedor comercial ni SaaS ofrece síntesis, que construye un controlador en lugar de comprobarlo.",
+  "s2.c2p": "Algunas propiedades, como la recuperabilidad (desde todo estado alcanzable, un estado bueno sigue siendo alcanzable), no pueden expresarse en SVA ni en LTL. Y, hasta donde sabemos, a diciembre de 2026 ninguna herramienta comercial de verificación formal de RTL, local o SaaS, ofrece síntesis reactiva de controladores: construir un controlador a partir de una especificación temporal en lugar de comprobarlo. (La síntesis lógica y la síntesis de alto nivel son otra cosa.)",
 
   "s3.h": "«¿Siempre puede recuperarse?»",
   "s3.gloss": "Desde todo estado alcanzable, ¿sigue siendo alcanzable algún estado bueno (seguro, en reposo)?",
   "s3.p1": "Esta es una propiedad del espacio de estados, no de una sola ejecución. Una aserción basada en trazas observa un camino a la vez; «la recuperación sigue siendo posible desde cualquier parte» cuantifica sobre los futuros ramificados de cada estado alcanzable. Eso la hace una propiedad de tiempo ramificado, que las aserciones de SystemVerilog y los verificadores acotados de modelos LTL no pueden expresar, por mucho que se ejecuten.",
-  "s3.p2": "Mununu la decide de forma sólida, y lo ha mostrado sobre RTL real de OpenTitan — la misma pregunta de recuperabilidad respondida, de manera definitiva, en ambos sentidos sobre una máquina de estados de seguridad de producción.",
+  "s3.p2": "Mununu la comprueba de forma directa, y lo ha mostrado sobre RTL real de OpenTitan — la misma pregunta de recuperabilidad respondida en ambos sentidos sobre una máquina de estados de seguridad de producción.",
 
   "s4.h": "Verificación primero, tras una sola API",
-  "s4.p": "Las herramientas de verificación solo comprueban; las de síntesis solo construyen. Mununu sostiene las tres a la vez — verificación de modelos en μ-cálculo, síntesis reactiva de controladores y abstracción sólida trivaluada (KMTS) — tras una única API servida y embebible.",
-  "s4.c1h": "Demostramos tu diseño",
+  "s4.p": "Las herramientas de verificación comprueban un diseño; las de síntesis lo construyen. La mayoría hace una cosa o la otra. Mununu reúne verificación de modelos en μ-cálculo, síntesis reactiva de controladores y abstracción trivaluada (KMTS) tras una única API servida y embebible.",
+  "s4.c1h": "Demostramos propiedades de tu diseño",
   "s4.c1p": "Seguridad, recuperabilidad (<code>AG EF good</code>), vivacidad y respuesta, especificaciones GR(1). Cada respuesta es definitiva o explícitamente indecidida.",
   "s4.c2h": "También disponible: síntesis de controladores",
-  "s4.c2p": "Una capacidad secundaria. Síntesis correcta por construcción — control supervisorio de Ramadge–Wonham y GR(1) — con exportación a SystemVerilog y XState. El controlador satisface su especificación por construcción.",
+  "s4.c2p": "Una capacidad secundaria. Control supervisorio de Ramadge–Wonham y síntesis GR(1), con exportación a SystemVerilog y XState. Construye un controlador a partir de una especificación; comprueba ese controlador contra la especificación antes de confiar en él.",
   "s4.surf": "<strong>Superficies:</strong> <code>CLI</code> · <code>API HTTP</code> · <code>interfaz web</code>. Los mismos motores y veredictos en las tres.",
 
   "s5.h": "Tres veredictos: verdadero, falso, indecidido",
-  "s5.lead": "Cada consulta devuelve verdadero, falso o indecidido. Mununu no informa «pasa» cuando no puede decidir.",
-  "s5.p1": "Cada pregunta vuelve como <strong>Verdadero</strong>, <strong>Falso</strong> o <strong>⊥ — indecidido</strong>. Cuando la abstracción no puede sostener una respuesta definitiva, Mununu devuelve ⊥. La escala honesta hoy es a nivel de bloque y de FSM; más allá, ⊥ — nunca un falso «pasa».",
-  "s5.p2": "Debajo corre un portafolio de motores. Toma la primera respuesta definitiva e informa un error si dos motores sólidos discrepan:",
+  "s5.lead": "Cada consulta devuelve verdadero, falso o indecidido. Mununu está diseñado para retener un veredicto que no puede sostener, y para decir por qué.",
+  "s5.p1": "Cada pregunta vuelve como <strong>Verdadero</strong>, <strong>Falso</strong> o <strong>⊥ — indecidido</strong>. Un ⊥ debe llegar con su motivo, por ejemplo una abstracción demasiado gruesa o un presupuesto agotado. La escala honesta hoy es a nivel de bloque y de FSM; más allá, espera más ⊥.",
+  "s5.p2": "Debajo corre un portafolio de motores. Toma la primera respuesta definitiva, e informa un error si ve que dos motores discrepan:",
   "s5.cap": "Portafolio de motores",
   "s5.r1": "Simbólico exacto — vivacidad exacta en FSM pequeñas, en proceso",
   "s5.r2": "Abstracción trivaluada may/must por cubos de predicados para rutas de datos anchas, refinada automáticamente",
@@ -76,18 +76,18 @@ window.MununuEs = {
   "s6.cap2": "OpenTitan · seguridad de codificación legal de FSM criptográficas",
   "s6.cap3": "OpenTitan · uart_tx",
   "s6.eng3": "lazo de estancamiento concreto",
-  "legend.proved": '<span class="chip chip--proved">PROVED</span><span>Resultado sólido y no acotado. Los veredictos definitivos se transfieren al sistema real.</span>',
+  "legend.proved": '<span class="chip chip--proved">PROVED</span><span>Resultado no acotado para el modelo del RTL. Que se transfiera al diseño depende del reset y de las suposiciones declarados.</span>',
 
-  "s7.h": "Solidez verificada por máquina, resultados reproducibles",
-  "s7.p": "Los teoremas centrales de solidez están mecanizados en <strong>Lean 4</strong> e <strong>Isabelle/HOL</strong>. Los veredictos definitivos llegan al sistema real en cada profundidad de alternancia (Bruns–Godefroid, KMTS trivaluado); la síntesis se apoya en estrategias ganadoras sin memoria (Zielonka), certificados de ranking (Podelski–Rybalchenko), GR(1) (Piterman–Pnueli–Sá’ar) y control supervisorio (Ramadge–Wonham). Cada ejemplo verificado se entrega con un manifiesto, su fuente y una transcripción determinista byte a byte, y cada veredicto se asigna a un código de salida de CI.",
+  "s7.h": "Teoría publicada, dos lemas verificados por máquina, ejemplos que puedes volver a ejecutar",
+  "s7.p": 'A diciembre de 2026, dos lemas detrás del motor de recuperabilidad están <a href="https://github.com/Mumunu-team/mununu/tree/main/proofs/lean">verificados por máquina en Lean 4</a>: que un certificado de ranking implica recuperabilidad, y que un paso garantizado (must) necesita la relación de transición exacta. El resultado general, que los veredictos definitivos se transfieren de la abstracción al modelo del diseño en cada profundidad de alternancia, se toma de la literatura (Bruns–Godefroid, KMTS trivaluado); no lo hemos mecanizado, y el código del motor no está verificado formalmente. La síntesis se apoya en estrategias ganadoras sin memoria (Zielonka); los certificados de ranking, en Podelski–Rybalchenko; GR(1), en Piterman–Pnueli–Sá’ar; y el control supervisorio, en Ramadge–Wonham. Los ejemplos del repositorio incluyen su fuente, muchos traen un script que los vuelve a ejecutar, y los comandos de verificación asignan sus veredictos a códigos de salida de CI.',
 
   "s8.h": "Por aplicación",
   "s8.c1h": "Defensa y seguridad",
   "s8.c1p": "Prueba desplegable en air-gap de las propiedades de seguridad que las aserciones no pueden pronunciar, mostrada sobre RTL de raíz de confianza real.",
   "s8.c2h": "Aeroespacial y crítico para la seguridad",
-  "s8.c2p": "Prueba exhaustiva y sólida verificada por máquina de que un diseño nunca puede atascarse — la clase de evidencia que un proceso DO-254 está hecho para recompensar.",
+  "s8.c2p": "Comprobación exhaustiva, sobre cada estado alcanzable, de si un diseño puede atascarse — la clase de evidencia que un proceso DO-254 está hecho para recompensar.",
   "s8.c3h": "RTL generado por IA",
-  "s8.c3p": "El oráculo de verificación embebible para el bucle generar-verificar-corregir. Atrapa los errores de control que los LLM despachan.",
+  "s8.c3p": "El oráculo de verificación embebible para el bucle generar-verificar-corregir, hecho para atrapar los errores de control que los LLM despachan.",
 
   "cta.h": "Pruébalo con una de tus propiedades",
   "cta.p": 'Cuéntanos qué estás verificando — un bloque, una FSM, un protocolo, un bucle de agente — y lo ejecutamos contigo, codo a codo. <span class="badge-alpha">ALPHA</span>',
@@ -154,7 +154,7 @@ window.MununuEs = {
       <div class="hero-lede">
         <p class="eyebrow" data-i18n="hero.eyebrow">Formal verification · Rust · CLI, HTTP API, web UI</p>
         <h1 data-i18n="hero.h1">We prove your RTL. You keep it.</h1>
-        <p class="sub" data-i18n="hero.lead">One tool that <strong>proves</strong> a chip design is correct, delivered as an API you can drop into a product or an AI coding loop. It can run entirely on your own machines, so your RTL stays with you. We verify designs; we do not write them.</p>
+        <p class="sub" data-i18n="hero.lead">One tool that <strong>proves</strong> stated properties of a chip design, delivered as an API you can drop into a product or an AI coding loop. It can run entirely on your own machines, so your RTL stays with you. We verify designs; we do not write them.</p>
             <p data-i18n="hero.sub">Mununu is a Rust engine for reactive systems: hardware RTL, protocols, agentic-AI workflows. It checks temporal properties written in μ-calculus and LTL over Compositional Labeled Transition Systems. Controller synthesis is available as a secondary capability. It ships as a CLI, an HTTP API and a web UI.</p>
         <div class="cta-row">
           <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta1">Book a call</a>
@@ -185,17 +185,17 @@ window.MununuEs = {
   <section>
     <div class="wrap">
       <h2 data-i18n="s2.h">Two gaps in hardware verification</h2>
-      <p class="lead" data-i18n="s2.lead">Two problems hold hardware teams back today: the tool that verifies chips is expensive and can’t be embedded in a product, and the hardest correctness questions can’t even be written down. Mununu closes both.</p>
+      <p class="lead" data-i18n="s2.lead">Two problems hold hardware teams back today: the tools that verify chips are expensive and hard to embed in a product, and some correctness questions cannot be written in the usual assertion languages. Mununu addresses both.</p>
       <div class="card-grid">
         <div class="card">
           <span class="mono-tag">gap 01</span>
           <h3 data-i18n="s2.c1h">The oracle gap</h3>
-          <p data-i18n="s2.c1p">The instrument that judges whether RTL is correct is sold as annual per-seat licences, and it cannot be embedded in a product or called from an agent’s loop.</p>
+          <p data-i18n="s2.c1p">The instrument that judges whether RTL is correct is usually sold as annual per-seat licences, which makes it hard to embed in a product or to call from an agent’s loop.</p>
         </div>
         <div class="card">
           <span class="mono-tag">gap 02</span>
           <h3 data-i18n="s2.c2h">The expressiveness gap</h3>
-          <p data-i18n="s2.c2p">Whole families of properties (recoverability, surviving a reset, deadlock freedom, guaranteed response) cannot be expressed in SVA or LTL. And no commercial or SaaS vendor offers synthesis, which builds a controller instead of checking one.</p>
+          <p data-i18n="s2.c2p">Some properties, such as recoverability (from every reachable state, a good state stays reachable), cannot be expressed in SVA or LTL. And to our knowledge, as of December 2026, no commercial formal-verification tool for RTL, on-premises or SaaS, offers reactive controller synthesis: building a controller from a temporal specification instead of checking one. (Logic synthesis and high-level synthesis are different things.)</p>
         </div>
       </div>
     </div>
@@ -210,7 +210,7 @@ window.MununuEs = {
         <span class="gloss" data-i18n="s3.gloss">From every reachable state, is some good state (safe, idle) still reachable?</span>
       </div>
           <p data-i18n="s3.p1">This is a property of the state space, not of a single run. A trace-based assertion looks at one path at a time; “recovery remains possible from everywhere” quantifies over the branching futures of every reachable state. That makes it a branching-time property, which SystemVerilog Assertions and LTL bounded model checkers cannot express, however long they run.</p>
-          <p data-i18n="s3.p2">Mununu decides it soundly, and has shown it on real OpenTitan RTL — the same recoverability question answered, definitively, in both directions on a production security state machine.</p>
+          <p data-i18n="s3.p2">Mununu checks it directly, and has shown it on real OpenTitan RTL — the same recoverability question answered in both directions on a production security state machine.</p>
     </div>
   </section>
 
@@ -218,15 +218,15 @@ window.MununuEs = {
   <section>
     <div class="wrap">
       <h2 data-i18n="s4.h">Verification first, behind one API</h2>
-          <p data-i18n="s4.p">Verification tools only check; synthesis tools only build. Mununu holds all three together — μ-calculus model checking, reactive controller synthesis, and sound 3-valued (KMTS) abstraction — behind a single served, embeddable API.</p>
+          <p data-i18n="s4.p">Verification tools check a design; synthesis tools build one. Most tools do one or the other. Mununu puts μ-calculus model checking, reactive controller synthesis and 3-valued (KMTS) abstraction behind a single served, embeddable API.</p>
       <div class="split" style="margin-top:1.4rem;">
         <div class="card">
-          <h3 data-i18n="s4.c1h">We prove your design</h3>
+          <h3 data-i18n="s4.c1h">We prove properties of your design</h3>
           <p data-i18n="s4.c1p">Safety, recoverability (<code>AG EF good</code>), liveness and response, GR(1) specifications. Every answer is definite or explicitly undecided.</p>
         </div>
         <div class="card">
           <h3 data-i18n="s4.c2h">Also available: controller synthesis</h3>
-          <p data-i18n="s4.c2p">A secondary capability. Correct-by-construction synthesis — Ramadge–Wonham supervisory control and GR(1) — with export to SystemVerilog and XState. The controller satisfies its specification by construction.</p>
+          <p data-i18n="s4.c2p">A secondary capability. Ramadge–Wonham supervisory control and GR(1) synthesis, with export to SystemVerilog and XState. It builds a controller from a specification; check that controller against the specification before you rely on it.</p>
         </div>
       </div>
       <p style="margin-top:1.4rem;" data-i18n="s4.surf"><strong>Surfaces:</strong> <code>CLI</code> · <code>HTTP API</code> · <code>web UI</code>. The same engines and verdicts on all three.</p>
@@ -237,9 +237,9 @@ window.MununuEs = {
   <section>
     <div class="wrap">
       <h2 data-i18n="s5.h">Three verdicts: true, false, undecided</h2>
-      <p class="lead" data-i18n="s5.lead">Every query returns true, false, or undecided. Mununu does not report “pass” when it cannot decide.</p>
-          <p data-i18n="s5.p1">Every question returns <strong>True</strong>, <strong>False</strong>, or <strong>⊥ — undecided</strong>. When the abstraction cannot support a definite answer, Mununu returns ⊥. Honest scale today is block and FSM level; beyond it, ⊥ — never a false “pass.”</p>
-      <p data-i18n="s5.p2">A portfolio of engines runs underneath. It takes the first definite answer and reports an error if two sound engines disagree:</p>
+      <p class="lead" data-i18n="s5.lead">Every query returns true, false, or undecided. Mununu is designed to withhold a verdict it cannot support, and to say why.</p>
+          <p data-i18n="s5.p1">Every question returns <strong>True</strong>, <strong>False</strong>, or <strong>⊥ — undecided</strong>. A ⊥ is meant to come with its reason, for example an abstraction that is too coarse or a budget that ran out. Honest scale today is block and FSM level; beyond it, expect more ⊥.</p>
+      <p data-i18n="s5.p2">A portfolio of engines runs underneath. It takes the first definite answer, and reports an error if it sees two engines disagree:</p>
       <table>
         <caption class="eyebrow" style="text-align:left; caption-side:top;" data-i18n="s5.cap">Engine portfolio</caption>
         <tbody>
@@ -303,7 +303,7 @@ window.MununuEs = {
       <div class="evidence-legend" role="note">
         <h3 data-i18n="legend.title">How to read our evidence</h3>
         <ul>
-          <li data-i18n="legend.proved"><span class="chip chip--proved">PROVED</span><span>Sound, unbounded result. Definite verdicts transfer to the real system.</span></li>
+          <li data-i18n="legend.proved"><span class="chip chip--proved">PROVED</span><span>Unbounded result for the model of the RTL. Transfer to the design depends on the declared reset and assumptions.</span></li>
           <li data-i18n="legend.bounded"><span class="chip chip--bounded">BOUNDED</span><span>Bounded model checking — valid to the stated depth only.</span></li>
           <li data-i18n="legend.demo"><span class="chip chip--demo">DEMO</span><span>Constructed example. Illustrates the capability; not a real-chip finding.</span></li>
         </ul>
@@ -315,8 +315,8 @@ window.MununuEs = {
   <!-- 7 · Science-based -->
   <section>
     <div class="wrap">
-      <h2 data-i18n="s7.h">Machine-checked soundness, reproducible results</h2>
-          <p data-i18n="s7.p">The core soundness theorems are mechanized in <strong>Lean 4</strong> and <strong>Isabelle/HOL</strong>. Definite verdicts carry to the real system at every alternation depth (Bruns–Godefroid, 3-valued KMTS); synthesis rests on memoryless winning strategies (Zielonka), ranking certificates (Podelski–Rybalchenko), GR(1) (Piterman–Pnueli–Sá&#8217;ar), and supervisory control (Ramadge–Wonham). Every verified example ships with a manifest, its source, and a byte-deterministic transcript, and every verdict maps to a CI exit code.</p>
+      <h2 data-i18n="s7.h">Published theory, two machine-checked lemmas, re-runnable examples</h2>
+          <p data-i18n="s7.p">As of December 2026, two lemmas behind the recoverability engine are <a href="https://github.com/Mumunu-team/mununu/tree/main/proofs/lean">machine-checked in Lean 4</a>: that a ranking certificate implies recoverability, and that a guaranteed (must) step needs the exact transition relation. The general result, that definite verdicts carry from the abstraction to the design model at every alternation depth, is taken from the literature (Bruns–Godefroid, 3-valued KMTS); we have not mechanized it, and the engine’s code is not formally verified. Synthesis rests on memoryless winning strategies (Zielonka), ranking certificates on Podelski–Rybalchenko, GR(1) on Piterman–Pnueli–Sá&#8217;ar, and supervisory control on Ramadge–Wonham. The examples in the repository include their source, many ship a script that re-runs them, and the verification commands map their verdicts to CI exit codes.</p>
     </div>
   </section>
 
@@ -327,7 +327,7 @@ window.MununuEs = {
       <div class="domain-grid">
         <a class="card card--featured" href="ai-generated-rtl/">
           <h3 data-i18n="s8.c3h">AI-generated RTL</h3>
-          <p data-i18n="s8.c3p">The embeddable verification oracle for the generate-verify-fix loop. It catches the control bugs LLMs ship.</p>
+          <p data-i18n="s8.c3p">The embeddable verification oracle for the generate-verify-fix loop, built to catch the control bugs LLMs ship.</p>
         </a>
         <a class="card" href="defense/">
           <h3 data-i18n="s8.c1h">Defense &amp; security</h3>
@@ -335,7 +335,7 @@ window.MununuEs = {
         </a>
         <a class="card" href="aerospace/">
           <h3 data-i18n="s8.c2h">Aerospace &amp; safety-critical</h3>
-          <p data-i18n="s8.c2p">Exhaustive, machine-checked-sound proof that a design can never wedge — the kind of evidence a DO-254 process is built to reward.</p>
+          <p data-i18n="s8.c2p">Exhaustive check, over every reachable state, of whether a design can wedge — the kind of evidence a DO-254 process is built to reward.</p>
         </a>
       </div>
     </div>
@@ -361,7 +361,7 @@ window.MununuEs = {
   <div class="wrap">
     <p><a class="wordmark" href="./"><img class="logo-mark" src="assets/logo.png" alt="" width="36" height="36"><span>mununu</span></a> <span class="badge-alpha">ALPHA</span> <span data-i18n="footer.honest">Alpha software.</span></p>
     <p data-i18n="footer.who">Founded by <a href="https://www.linkedin.com/in/mariano-cerrutti-533b1510" target="_blank" rel="noopener noreferrer">Mariano Cerrutti</a>, professor at FCEyN, University of Buenos Aires.</p>
-    <p data-i18n="footer.soundness">Core soundness machine-checked in Lean 4 and Isabelle/HOL.</p>
+    <p data-i18n="footer.soundness">Two supporting lemmas are <a href="https://github.com/Mumunu-team/mununu/tree/main/proofs/lean">machine-checked in Lean 4</a>; the engine’s code is not formally verified.</p>
     <p class="footer-inception">
       <a href="https://www.nvidia.com/en-us/startups/" rel="noopener"><img src="assets/nvidia-inception-program-badge.svg" alt="NVIDIA Inception Program member badge" width="500" height="216" loading="lazy"></a>
       <span data-i18n="footer.inception">Member of the NVIDIA Inception program.</span>

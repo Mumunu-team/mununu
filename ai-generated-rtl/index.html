@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Verify AI-Generated RTL — the Embeddable Oracle | Mununu</title>
-<meta name="description" content="AI writes the RTL; Mununu verifies the whole system, catching the deadlocks and races LLMs ship. Per-run API, embeddable.">
+<meta name="description" content="AI writes the RTL; Mununu checks the whole system for the deadlocks and races LLMs ship. Per-run API, embeddable.">
 <link rel="canonical" href="https://mununu.dev/ai-generated-rtl/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Mununu">
@@ -30,10 +30,10 @@ window.MununuEs = {
   "hero.lead": "La IA ya puede escribir Verilog, pero se equivoca en la lógica de control difícil: los bloqueos y las carreras que pasan todas las pruebas y luego cuelgan el chip. Mununu es el verificador al que llama tu bucle de IA para atraparlos.",
   "s2.lead": "Los LLM manejan bien las partes fáciles y repetitivas de un chip. Donde fallan es en la lógica de coordinación — y esos errores son justo del tipo que ninguna cantidad de pruebas puede descartar.",
   "s3.lead": "Deja que la IA haga lo que hace bien, y que Mununu compruebe el resultado: la IA escribe el diseño, Mununu verifica el conjunto. Donde el núcleo de control es el punto débil, Mununu también puede sintetizarlo.",
-  "s4.lead": "Se integra en un bucle automatizado: la IA propone un diseño, Mununu verifica el resultado y, si falla, devuelve una corrección legible por máquina sobre la que el modelo puede actuar. Opcionalmente, Mununu sintetiza el núcleo de control.",
-  "s6.lead": "También lo ejecutamos contra un benchmark público de aserciones escritas por LLM sobre RTL real.",
+  "s4.lead": "Se integra en un bucle automatizado: la IA propone un diseño, Mununu verifica el resultado y, si falla, devuelve un contraejemplo legible por máquina sobre el que el modelo puede actuar. Opcionalmente, Mununu sintetiza el núcleo de control.",
+  "s6.lead": "Ejecutamos el verificador de aserciones sobre módulos de hardware de OpenTitan. Esto mide el verificador sobre diseños reales, no sobre código generado por un LLM.",
   "hero.h1": "Verifica el RTL generado por IA antes de despacharlo",
-  "hero.sub": "No puedes muestrear tu camino hasta la exclusión mutua, y no puedes hacer pruebas unitarias de una propiedad de vivacidad. Mununu es el oráculo embebible para el bucle generar-verificar-corregir: verifica el sistema completo que ensambló tu modelo, de extremo a extremo. Como capacidad secundaria también puede sintetizar un núcleo de control correcto por construcción.",
+  "hero.sub": "No puedes muestrear tu camino hasta la exclusión mutua, y no puedes hacer pruebas unitarias de una propiedad de vivacidad. Mununu es el oráculo embebible para el bucle generar-verificar-corregir: verifica el sistema completo que ensambló tu modelo, de extremo a extremo. Como capacidad secundaria también puede sintetizar un núcleo de control a partir de una especificación.",
   "hero.cta1": "Agendar una llamada de integración",
   "hero.cta2": "Ver el bucle",
   "hero.cap": "agentic_rtl_loop · síntesis GR(1) + verificación del sistema completo",
@@ -50,11 +50,11 @@ window.MununuEs = {
   "s3.c1p": "En lo que es bueno: estructura, aritmética, fontanería, el grueso del RTL — y la especificación que pretende cumplir.",
   "s3.t2": "mununu · sintetizar (opcional)",
   "s3.c2h": "Puede sintetizar el núcleo de control",
-  "s3.c2p": "Correcto por construcción: una estrategia ganadora que <em>estructuralmente no puede</em> violar la exclusión mutua ni la equidad. Sintetizada — no generada y luego comprobada.",
+  "s3.c2p": "Construido a partir de una especificación, como una estrategia para los objetivos de exclusión mutua y equidad, en lugar de escrito por el LLM. Compruébalo contra esa especificación antes de confiar en él.",
   "s3.t3": "mununu · verificar",
   "s3.c3h": "Verifica el sistema completo",
   "s3.c3p": "El diseño integrado — ruta de datos más núcleo — se verifica de extremo a extremo, descargando las mismas suposiciones bajo las que se sintetizó el núcleo.",
-  "s3.close": "Si el núcleo de control se sintetiza en lugar de generarse, toda una clase de modos de fallo de los LLM nunca entra en el diseño.",
+  "s3.close": "Si el núcleo de control se sintetiza a partir de una especificación, el LLM deja de escribir la parte en la que es más débil.",
 
   "s4.eye": "El flujo de trabajo",
   "s4.h": "El bucle generar-verificar-corregir",
@@ -62,15 +62,15 @@ window.MununuEs = {
   "s4.p2": '<span class="chip chip--demo">DEMO</span>&nbsp; Estas demostraciones del bucle son ejemplos construidos: la parte del LLM está simulada — tú traes el modelo — y algunos resultados de vivacidad en el bucle son <span class="chip chip--bounded">BOUNDED</span> en lugar de pruebas no acotadas.',
 
   "s5.h": "Embebible — por ejecución, no por puesto",
-  "s5.p1": "Las licencias formales comerciales por puesto no pueden embeberse en un producto SaaS o de agentes: cada uno de tus clientes necesitaría su propia licencia antes de que tu paso de verificación pudiera ejecutarse.",
+  "s5.p1": "Las herramientas formales comerciales suelen venderse por puesto, lo que dificulta embeberlas en un producto SaaS o de agentes: cada uno de tus clientes puede necesitar su propia licencia antes de que tu paso de verificación pueda ejecutarse.",
   "s5.p2": "Mununu se cobra por ejecución y está hecho para embeberse: un binario en Rust, una CLI y una API HTTP servida que llamas como un paso de tu bucle, autoalojado o alojado. Es un complemento de las herramientas establecidas, no un reemplazo. Los motores industriales cubren la escala; Mununu cubre las propiedades de tiempo ramificado, la síntesis y la integración.",
 
-  "s6.eye": "Evidencia · artefactos reales de LLM",
-  "s6.h": "Probado contra aserciones reales generadas por LLM",
-  "s6.cap": "AssertLLM2 · SVA real generado por LLM sobre RTL real",
-  "s6.prop": "diseños elaborados",
-  "s6.note": "Mununu como backend abierto y sin licencia para el benchmark AssertLLM2 — salida real del modelo sobre RTL real, distinta de las demos construidas del bucle de arriba.",
-  "legend.proved": '<span class="chip chip--proved">PROVED</span><span>Resultado sólido y no acotado sobre la entrada indicada. Los veredictos definitivos se transfieren al sistema real.</span>',
+  "s6.eye": "Evidencia · RTL real",
+  "s6.h": "Medido sobre SystemVerilog real",
+  "s6.cap": "Corpus diferencial de OpenTitan · 18 módulos · 210 propiedades",
+  "s6.prop": "propiedades decididas",
+  "s6.note": "Medido el 2026-11-09 con la compilación d05f15e: 184 se cumplen (18 de ellas trivialmente ciertas tras la elaboración), 14 se violan, 11 se omitieron y 1 quedó indecidida. Esto cuenta respuestas dadas; no es una tasa de acierto, y una propiedad violada aquí no es un hallazgo de vulnerabilidad.",
+  "legend.proved": '<span class="chip chip--proved">PROVED</span><span>Resultado no acotado para el modelo del RTL indicado. Que se transfiera al diseño depende del reset y de las suposiciones declarados.</span>',
 
   "s7.h": "Preguntas frecuentes",
   "s7.q1": "¿Puedo embeberlo en mi producto?",
@@ -78,9 +78,9 @@ window.MununuEs = {
   "s7.q2": "¿Reemplaza a JasperGold o VC Formal?",
   "s7.a2": "No. Es un complemento, y puede envolver motores de escala industrial en lugar de superarlos. Esas herramientas cubren la escala; Mununu cubre propiedades de tiempo ramificado como <code>AG EF good</code>, la síntesis reactiva de controladores y la integración tras una API por ejecución.",
   "s7.q3": "¿Cómo maneja las alucinaciones del LLM en la lógica de control?",
-  "s7.a3": "Manteniéndolas fuera de la ruta de control. Mununu sintetiza el núcleo de control correcto por construcción — una estrategia ganadora que estructuralmente no puede violar su especificación — en lugar de comprobar lógica de control alucinada después del hecho.",
+  "s7.a3": "Manteniendo al LLM fuera de la ruta de control. Mununu puede sintetizar el núcleo de control a partir de una especificación, y luego verificas el sistema ensamblado contra las mismas propiedades, en lugar de pedirle a un modelo que repare su propia lógica de control.",
   "s7.q4": "¿Qué no puede hacer todavía?",
-  "s7.a4": "La aprobación de un SoC completo. La escala honesta es a nivel de bloque y de FSM. Por encima de eso, devuelve ⊥ (indecidido) en lugar de adivinar — y es software Alpha.",
+  "s7.a4": "La aprobación de un SoC completo. La escala honesta es a nivel de bloque y de FSM. Por encima de eso, espera más respuestas ⊥ (indecidido) — y es software Alpha.",
   "s7.q5": "¿Está incluida la parte del LLM?",
   "s7.a5": "No — tú traes el modelo. Mununu es el oráculo de síntesis y verificación que tu modelo invoca: toma RTL y una especificación, y devuelve veredictos, núcleos de control sintetizados y contraejemplos en JSON estructurado que tu modelo puede consumir.",
   "s7.q6": "¿Es rápido sintetizando?",
@@ -123,17 +123,17 @@ window.MununuEs = {
         {
           "@type": "Question",
           "name": "Does Mununu replace JasperGold or VC Formal?",
-          "acceptedAnswer": { "@type": "Answer", "text": "No — it complements them. Industrial engines own scale; Mununu occupies the region they structurally can't reach: branching-time properties like AG EF good, reactive controller synthesis, and embeddability behind a per-run API." }
+          "acceptedAnswer": { "@type": "Answer", "text": "No. It is a complement, and it can wrap industrial-scale engines rather than beat them. Those tools cover scale; Mununu covers branching-time properties like AG EF good, reactive controller synthesis, and embedding behind a per-run API." }
         },
         {
           "@type": "Question",
           "name": "How does it handle LLM hallucinations in control logic?",
-          "acceptedAnswer": { "@type": "Answer", "text": "By removing the LLM from the control path. Mununu synthesizes the control kernel correct-by-construction — a winning strategy that structurally cannot violate mutex or fairness — rather than checking hallucinated control logic after the fact. The checker confirms; it doesn't rescue." }
+          "acceptedAnswer": { "@type": "Answer", "text": "By keeping the LLM out of the control path. Mununu can synthesize the control kernel from a specification, and you then verify the assembled system against the same properties, instead of asking a model to repair its own control logic." }
         },
         {
           "@type": "Question",
           "name": "What can't it do yet?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Full-SoC sign-off. Honest scale is block/FSM level; above that Mununu returns ⊥ (undecided) rather than guessing. It is Alpha software." }
+          "acceptedAnswer": { "@type": "Answer", "text": "Full-SoC sign-off. Honest scale is block and FSM level. Above that, expect more ⊥ (undecided) answers — and it’s Alpha software." }
         },
         {
           "@type": "Question",
@@ -181,7 +181,7 @@ window.MununuEs = {
         <p class="eyebrow" data-i18n="hero.eyebrow">Verify AI-generated RTL · LLM Verilog verification</p>
         <h1 data-i18n="hero.h1">Verify AI-generated RTL before it ships</h1>
         <p class="sub" data-i18n="hero.lead">AI can now write Verilog, but it gets the tricky control logic wrong: the deadlocks and races that pass every test and then hang the chip. Mununu is the checker your AI loop calls to catch them.</p>
-            <p data-i18n="hero.sub">You can’t sample your way to mutual exclusion, and you can’t unit-test a liveness property. Mununu is the embeddable oracle for the generate-verify-fix loop: it verifies the whole system your model assembled, end to end. As a secondary capability it can also synthesize a control kernel that is correct by construction.</p>
+            <p data-i18n="hero.sub">You can’t sample your way to mutual exclusion, and you can’t unit-test a liveness property. Mununu is the embeddable oracle for the generate-verify-fix loop: it verifies the whole system your model assembled, end to end. As a secondary capability it can also synthesize a control kernel from a specification.</p>
         <div class="cta-row">
           <a class="btn btn-primary" href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta1">Book an integration call</a>
           <a class="btn btn-secondary" href="#loop" data-i18n="hero.cta2">See the loop</a>
@@ -237,7 +237,7 @@ window.MununuEs = {
         <div class="card">
           <span class="mono-tag" data-i18n="s3.t2">mununu · synthesize (optional)</span>
           <h3 data-i18n="s3.c2h">Can synthesize the control kernel</h3>
-          <p data-i18n="s3.c2p">Correct-by-construction: a winning strategy that <em>structurally cannot</em> violate mutex or fairness. Synthesized — not generated, then checked.</p>
+          <p data-i18n="s3.c2p">Built from a specification, as a strategy for the mutex and fairness goals, instead of written by the LLM. Check it against that specification before you rely on it.</p>
         </div>
         <div class="card">
           <span class="mono-tag" data-i18n="s3.t3">mununu · verify</span>
@@ -245,7 +245,7 @@ window.MununuEs = {
           <p data-i18n="s3.c3p">The integrated design — datapath plus kernel — is verified end to end, discharging the very assumptions the kernel was synthesized under.</p>
         </div>
       </div>
-      <p style="margin-top:1.4rem;" data-i18n="s3.close">If the control kernel is synthesized, not generated, a whole class of LLM failure modes never enters the design.</p>
+      <p style="margin-top:1.4rem;" data-i18n="s3.close">If the control kernel is synthesized from a specification, the LLM no longer writes the part where it is weakest.</p>
     </div>
   </section>
 
@@ -254,7 +254,7 @@ window.MununuEs = {
     <div class="wrap">
       <p class="eyebrow" data-i18n="s4.eye">The workflow</p>
       <h2 data-i18n="s4.h">The generate-verify-fix loop</h2>
-      <p class="lead" data-i18n="s4.lead">It slots into an automated loop: the AI proposes a design, Mununu verifies the result, and on failure it hands back a machine-readable fix the model can act on. Optionally, Mununu synthesizes the control core.</p>
+      <p class="lead" data-i18n="s4.lead">It slots into an automated loop: the AI proposes a design, Mununu verifies the result, and on failure it hands back a machine-readable counterexample the model can act on. Optionally, Mununu synthesizes the control core.</p>
       <div class="loop-diagram" role="img" aria-label="Diagram of the generate-verify-fix loop: an English requirement goes to the LLM, which produces the datapath and a spec; Mununu synthesizes the control kernel; the parts are assembled; Mununu verifies the whole system; on failure a structured JSON counterexample and lasso trace feed back into the LLM's fix loop.">
         <svg viewBox="0 0 940 300" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
           <style>
@@ -321,33 +321,33 @@ window.MununuEs = {
   <section>
     <div class="wrap">
       <h2 data-i18n="s5.h">Embeddable — per run, not per seat</h2>
-          <p data-i18n="s5.p1">Per-seat commercial formal licences cannot be embedded in a SaaS or agent product: each of your customers would need their own licence before your verify step could run.</p>
+          <p data-i18n="s5.p1">Commercial formal tools are usually sold per seat, which makes them hard to embed in a SaaS or agent product: each of your customers may need their own licence before your verify step can run.</p>
           <p data-i18n="s5.p2">Mununu is priced per run and made to embed: a Rust binary, a CLI, and a served HTTP API you call as one step in your loop, self-hosted or hosted. It is a complement to the incumbents, not a replacement. Industrial engines cover scale; Mununu covers branching-time properties, synthesis and embedding.</p>
       <p class="next-step"><a href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="inline.book.airtl">Want this inside your pipeline? Book an integration call</a></p>
     </div>
   </section>
 
-  <!-- 6 · Real LLM-artifact evidence -->
+  <!-- 6 · Measured on real RTL -->
   <section>
     <div class="wrap">
-      <p class="eyebrow" data-i18n="s6.eye">Evidence · real LLM artifacts</p>
-      <h2 data-i18n="s6.h">Tested against real LLM-generated assertions</h2>
-      <p class="lead" data-i18n="s6.lead">We also ran it against a public benchmark of LLM-written assertions on real RTL.</p>
-      <figure class="verdict" aria-label="AssertLLM2 benchmark result">
-        <figcaption data-i18n="s6.cap">AssertLLM2 · real LLM-generated SVA on real RTL</figcaption>
+      <p class="eyebrow" data-i18n="s6.eye">Evidence · real RTL</p>
+      <h2 data-i18n="s6.h">Measured on real SystemVerilog</h2>
+      <p class="lead" data-i18n="s6.lead">We ran the assertion checker on hardware modules from OpenTitan. This measures the checker on real designs, not on LLM-generated code.</p>
+      <figure class="verdict" aria-label="Properties decided on the OpenTitan differential corpus">
+        <figcaption data-i18n="s6.cap">OpenTitan differential corpus · 18 modules · 210 properties</figcaption>
         <div class="v-row">
-          <code class="prop" data-i18n="s6.prop">designs elaborated</code><span class="arrow" aria-hidden="true">→</span>
-          <span class="result holds">82 / 83</span>
-          <span class="chip chip--proved">REAL ARTIFACTS</span>
+          <code class="prop" data-i18n="s6.prop">properties decided</code><span class="arrow" aria-hidden="true">→</span>
+          <span class="result holds">198 / 210</span>
+          <span class="chip chip--proved">REAL RTL</span>
         </div>
         <div class="v-row" style="border-top:1px solid var(--panel-line); margin-top:0.5rem; padding-top:0.6rem;">
-          <span style="color:var(--panel-dim); font-size:0.76rem;" data-i18n="s6.note">Mununu as an open, license-free backend for the AssertLLM2 benchmark — real model output on real RTL, distinct from the constructed loop demos above.</span>
+          <span style="color:var(--panel-dim); font-size:0.76rem;" data-i18n="s6.note">Measured on 2026-11-09 with build d05f15e: 184 hold (18 of them trivially true after elaboration), 14 are violated, 11 were skipped and 1 is undecided. This counts answers given; it is not an accuracy rate, and a violated property here is not a vulnerability finding.</span>
         </div>
       </figure>
       <div class="evidence-legend" role="note">
         <h3 data-i18n="legend.title">How to read our evidence</h3>
         <ul>
-          <li data-i18n="legend.proved"><span class="chip chip--proved">PROVED</span><span>Sound, unbounded result on the stated input. Definite verdicts transfer to the real system.</span></li>
+          <li data-i18n="legend.proved"><span class="chip chip--proved">PROVED</span><span>Unbounded result for the model of the stated RTL. Transfer to the design depends on the declared reset and assumptions.</span></li>
           <li data-i18n="legend.bounded"><span class="chip chip--bounded">BOUNDED</span><span>Bounded model checking — valid to the stated depth only.</span></li>
           <li data-i18n="legend.demo"><span class="chip chip--demo">DEMO</span><span>Constructed example. Illustrates the capability; not a real-chip finding.</span></li>
         </ul>
@@ -369,11 +369,11 @@ window.MununuEs = {
       </details>
       <details>
         <summary data-i18n="s7.q3">How does it handle LLM hallucinations in the control logic?</summary>
-        <div><p data-i18n="s7.a3">By keeping them out of the control path. Mununu synthesizes the control kernel correct-by-construction — a winning strategy that structurally cannot violate its specification — rather than checking hallucinated control logic after the fact.</p></div>
+        <div><p data-i18n="s7.a3">By keeping the LLM out of the control path. Mununu can synthesize the control kernel from a specification, and you then verify the assembled system against the same properties, instead of asking a model to repair its own control logic.</p></div>
       </details>
       <details>
         <summary data-i18n="s7.q4">What can’t it do yet?</summary>
-        <div><p data-i18n="s7.a4">Full-SoC sign-off. Honest scale is block and FSM level. Above that, it returns ⊥ (undecided) rather than guessing — and it’s Alpha software.</p></div>
+        <div><p data-i18n="s7.a4">Full-SoC sign-off. Honest scale is block and FSM level. Above that, expect more ⊥ (undecided) answers — and it’s Alpha software.</p></div>
       </details>
       <details>
         <summary data-i18n="s7.q5">Is the LLM part included?</summary>
@@ -406,7 +406,7 @@ window.MununuEs = {
   <div class="wrap">
     <p><a class="wordmark" href="../"><img class="logo-mark" src="../assets/logo.png" alt="" width="36" height="36"><span>mununu</span></a> <span class="badge-alpha">ALPHA</span> <span data-i18n="footer.honest">Alpha software.</span></p>
     <p data-i18n="footer.who">Founded by <a href="https://www.linkedin.com/in/mariano-cerrutti-533b1510" target="_blank" rel="noopener noreferrer">Mariano Cerrutti</a>, professor at FCEyN, University of Buenos Aires.</p>
-    <p data-i18n="footer.soundness">Core soundness machine-checked in Lean 4 and Isabelle/HOL.</p>
+    <p data-i18n="footer.soundness">Two supporting lemmas are <a href="https://github.com/Mumunu-team/mununu/tree/main/proofs/lean">machine-checked in Lean 4</a>; the engine’s code is not formally verified.</p>
     <p class="footer-inception">
       <a href="https://www.nvidia.com/en-us/startups/" rel="noopener"><img src="../assets/nvidia-inception-program-badge.svg" alt="NVIDIA Inception Program member badge" width="500" height="216" loading="lazy"></a>
       <span data-i18n="footer.inception">Member of the NVIDIA Inception program.</span>

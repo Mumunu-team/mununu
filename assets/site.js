@@ -58,7 +58,7 @@
     "legend.bounded": '<span class="chip chip--bounded">BOUNDED</span><span>Verificación acotada de modelos: válida solo hasta la profundidad indicada.</span>',
     "legend.demo": '<span class="chip chip--demo">DEMO</span><span>Ejemplo construido. Ilustra la capacidad; no es un hallazgo en silicio real.</span>',
     "footer.honest": "Software Alpha.",
-    "footer.soundness": "Solidez del núcleo verificada por máquina en Lean 4 e Isabelle/HOL.",
+    "footer.soundness": 'Dos lemas de apoyo están <a href="https://github.com/Mumunu-team/mununu/tree/main/proofs/lean">verificados por máquina en Lean 4</a>; el código del motor no está verificado formalmente.',
     "footer.inception": "Miembro del programa NVIDIA Inception.",
     "footer.source": "Código fuente",
     "footer.copyright": "© 2026 Mununu. Todos los derechos reservados."
