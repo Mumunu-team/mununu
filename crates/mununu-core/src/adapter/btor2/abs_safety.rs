@@ -1,30 +1,26 @@
-//! Phase 2 · P2.2 — the safety driver of the shared lazy-refinement core (plan
-//! `cube-ic3ia-invariant-discovery.md` §9).
+//! The abstract IC3 engine — `btor2 verify --engine ic3`, and nothing else calls it.
 //!
-//! Decides `AG ¬bad` by **predicate-abstraction forward reachability with
-//! interpolation refinement**, over the shared core: a predicate set `P` induces a
-//! finite abstraction (cubes = predicate valuations); the forward may-reachable
-//! cube set over-approximates the reachable states; if it excludes every `bad`
-//! cube, the design is safe. When the abstraction is too coarse (a `bad` cube is
-//! may-reachable but no concrete counterexample exists), the shared refinement
-//! primitive ([`super::refine::synthesize_refinement_predicate`]) — and, for
-//! reachability spuriousness, the interpolation engine
-//! ([`super::native_interp`]) — synthesise a new predicate and the pass restarts.
+//! Decides `AG ¬bad` over a **predicate abstraction**: a predicate set `P`, seeded from the
+//! design's comparisons and reset values, induces a finite abstraction (a cube is a valuation
+//! of `P`), and an IC3 frame ladder blocks counterexamples to induction over it, with every
+//! query posed on the EXACT transition (Cimatti–Griggio IC3ia). When an abstract
+//! counterexample reaches the initial states and no concrete one exists, `P` is too coarse:
+//! [`super::refine::sequence_interpolant_predicates`] interpolates the bounded unrolling at
+//! every cut, and the pass restarts with the predicates it gave.
 //!
-//! **Soundness is structural, not search-dependent.** Every verdict is
-//! independently re-verified before it is returned. `Safe` only when the
-//! may-reachable set `R#` is a *checked* inductive invariant over the EXACT
-//! transition — `Init ⟹ R#`, `R# ∧ T ⟹ R#'`, `R# ⟹ ¬bad` — so a bug in the
-//! abstraction/BFS can at worst make it abstain, never wrongly prove. `Unsafe`
-//! only when [`super::native_bmc::bmc_bad_reachable`] exhibits a concrete
-//! counterexample. Everything else is `Unknown` — the driver never guesses.
+//! **Why the refinement is over the path and not over one step** (mununu#1227). Every cube of
+//! the obligation chain is the valuation of a model of `F ∧ T ∧ successor'`, so each edge of an
+//! abstract counterexample is realizable on its own, by construction: a query about one edge
+//! can only answer "realizable". What is spurious is the composed path, and only an interpolant
+//! of the whole unrolling separates that.
 //!
-//! The IC3-frame incremental optimisation (block CTIs without enumerating the
-//! reachable cube set — the scalability half of §9's safety driver) is **P2.2b**;
-//! this first increment establishes the sound refinement-driven skeleton the frame
-//! ladder will slot into.
+//! **Soundness is structural, not search-dependent.** `Safe` is returned only after the
+//! converged frame is independently re-verified as an inductive invariant over the exact
+//! transition; `Unsafe` only when [`super::native_bmc::bmc_bad_reachable`] exhibits a concrete
+//! counterexample. A bug in the blocking or the propagation can at worst make the engine
+//! abstain. Everything else is `Unknown`.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::HashMap;
 
 use z3::ast::{Ast, BV, Bool};
 
@@ -32,8 +28,7 @@ use crate::adapter::btor2::ast::{Btor2File, ConstValue, Nid, Node};
 use crate::adapter::btor2::native_bmc::{BmcOutcome, bmc_bad_reachable};
 use crate::adapter::btor2::predicate_expr::{CmpOp, PredicateExpr};
 use crate::adapter::btor2::refine::{
-    GapKind, RefineGap, RefineOutcome, sequence_interpolant_predicates,
-    synthesize_refinement_predicate, telling_gap,
+    GapKind, RefineGap, sequence_interpolant_predicates, telling_gap,
 };
 use crate::adapter::owner::{mununu_defect, mununu_limitation, technique_limit};
 use crate::adapter::sidecar::predicate_image::btor2_encode::{SignalKind, encode_design};
@@ -120,15 +115,6 @@ fn barren_refinement(step: BarrenStep, gaps: &[RefineGap]) -> (String, Option<Ga
 fn sat_without_model(query: &str) -> String {
     mununu_defect(&format!(
         "z3 answered sat on the {query} query but returned no model"
-    ))
-}
-
-/// Our own candidate invariant failed the direct check that makes `Safe` sound; the verdict is
-/// withheld.
-fn invariant_check_failed(which: &str) -> String {
-    mununu_defect(&format!(
-        "the abstract invariant this pass computed failed its direct check ({which}); the \
-         verdict is withheld"
     ))
 }
 
@@ -223,350 +209,6 @@ struct Refinement {
     gaps: Vec<RefineGap>,
 }
 
-/// A cube = a full valuation of the predicate set (indexed by predicate position).
-type Cube = Vec<bool>;
-
-/// P2.2 — decide `AG ¬bad` by predicate-abstraction reachability + refinement.
-/// `max_refine` bounds the refinement loop; `max_cubes` caps the reachable-set
-/// enumeration (abstain if exceeded); `timeout_ms` bounds each solver query.
-pub fn verify_safety_abs(
-    file: &Btor2File,
-    max_refine: u32,
-    max_cubes: usize,
-    timeout_ms: u32,
-) -> AbsVerdict {
-    // Seed predicates from the `bad` cone's comparison atoms + the reset values of
-    // the named state cells — the cheap, always-available starting abstraction.
-    let unconfirmed = UnconfirmedChecks::default();
-    let verdict = verify_safety_abs_loop(file, max_refine, max_cubes, timeout_ms, &unconfirmed);
-    unconfirmed.explain(verdict)
-}
-
-fn verify_safety_abs_loop(
-    file: &Btor2File,
-    max_refine: u32,
-    max_cubes: usize,
-    timeout_ms: u32,
-    unconfirmed: &UnconfirmedChecks,
-) -> AbsVerdict {
-    let mut preds = seed_predicates(file);
-
-    for _round in 0..max_refine {
-        match one_pass(file, &preds, max_cubes, timeout_ms, unconfirmed) {
-            PassResult::Safe => {
-                return AbsVerdict::Safe {
-                    predicates: preds.len(),
-                };
-            }
-            PassResult::Unsafe { depth } => return AbsVerdict::Unsafe { depth },
-            PassResult::Refine(p) => {
-                if preds.iter().any(|q| q == &p) {
-                    return AbsVerdict::unknown(
-                        "refinement produced an already-present predicate (stalled)",
-                    );
-                }
-                preds.push(p);
-            }
-            PassResult::NoRefinement(gaps) => {
-                let (reason, refinement) = no_single_step_refinement(&gaps);
-                return AbsVerdict::Unknown { reason, refinement };
-            }
-            PassResult::Unknown(reason) => return AbsVerdict::unknown(reason),
-        }
-    }
-    AbsVerdict::unknown(format!("no fixpoint within {max_refine} refinements"))
-}
-
-enum PassResult {
-    Safe,
-    Unsafe {
-        depth: u32,
-    },
-    Refine(PredicateExpr),
-    /// No edge of the spurious path gave a predicate; the gaps of the edges whose query gave
-    /// none (an edge that is realizable leaves no gap).
-    NoRefinement(Vec<RefineGap>),
-    Unknown(String),
-}
-
-/// What [`verify_safety_abs`] reports when no edge of the spurious path refined. With every
-/// query answered that is this pass's own limit (it has no path interpolation); with one cut
-/// short, the path may well have had a refinable edge, and the report says what cut it short.
-fn no_single_step_refinement(gaps: &[RefineGap]) -> (String, Option<GapKind>) {
-    if telling_gap(gaps).is_some() {
-        return barren_refinement(BarrenStep::NoPredicate, gaps);
-    }
-    (
-        mununu_limitation(
-            "the spurious abstract counterexample has no single-step-refinable edge; ruling it \
-             out needs a path-interpolation refinement this pass does not have",
-            Some(OTHER_ENGINES),
-        ),
-        None,
-    )
-}
-
-/// One abstraction pass at a fixed predicate set: build the may-reachable cube set;
-/// if it excludes `bad` → verify inductive → Safe; else classify the abstract
-/// counterexample (real → Unsafe; spurious → a refinement predicate).
-fn one_pass(
-    file: &Btor2File,
-    preds: &[PredicateExpr],
-    max_cubes: usize,
-    timeout_ms: u32,
-    unconfirmed: &UnconfirmedChecks,
-) -> PassResult {
-    let cfg = z3::Config::new();
-    z3::with_z3_config(&cfg, || {
-        let view = match encode_design(file) {
-            Ok(v) => v,
-            Err(e) => return PassResult::Unknown(format!("encode: {e}")),
-        };
-        // Named-state interface (cur / nx) + transition, mirroring `refine`.
-        let name_to_nid: HashMap<String, Nid> = view
-            .signals
-            .iter()
-            .filter(|s| s.kind == SignalKind::State)
-            .filter_map(|s| s.symbol.clone().map(|sym| (sym, s.nid)))
-            .collect();
-        let nid_to_name: HashMap<Nid, String> =
-            name_to_nid.iter().map(|(n, &d)| (d, n.clone())).collect();
-        let named = |suffix: &str| -> HashMap<Nid, BV> {
-            view.state_curr
-                .iter()
-                .filter_map(|(nid, bv)| {
-                    let sym = nid_to_name.get(nid)?;
-                    Some((*nid, BV::new_const(format!("{sym}{suffix}"), bv.get_size())))
-                })
-                .collect()
-        };
-        let cur = named("__c");
-        let nx = named("__n");
-        let inp: HashMap<Nid, BV> = view
-            .inputs
-            .iter()
-            .map(|(nid, bv)| (*nid, BV::new_const(format!("i{nid}__x"), bv.get_size())))
-            .collect();
-        let mut subs: Vec<(&BV, &BV)> = Vec::new();
-        for (nid, bv) in &view.state_curr {
-            if let Some(c) = cur.get(nid) {
-                subs.push((bv, c));
-            }
-        }
-        for (nid, bv) in &view.state_next {
-            if let Some(n) = nx.get(nid) {
-                subs.push((bv, n));
-            }
-        }
-        for (nid, bv) in &view.inputs {
-            if let Some(i) = inp.get(nid) {
-                subs.push((bv, i));
-            }
-        }
-        let transition = view.transition.substitute(&subs);
-
-        // Predicate z3 Bools over cur and nx.
-        let build_over = |frame: &HashMap<Nid, BV>, p: &PredicateExpr| -> Option<Bool> {
-            let lookup = |name: &str| {
-                name_to_nid
-                    .get(name)
-                    .and_then(|nid| frame.get(nid))
-                    .cloned()
-            };
-            p.build_constraint(&lookup)
-        };
-        let (pred_cur, pred_nx): (Vec<Bool>, Vec<Bool>) = {
-            let mut pc = Vec::new();
-            let mut pn = Vec::new();
-            for p in preds {
-                match (build_over(&cur, p), build_over(&nx, p)) {
-                    (Some(c), Some(n)) => {
-                        pc.push(c);
-                        pn.push(n);
-                    }
-                    _ => {
-                        return PassResult::Unknown(PredicateExpr::unknown_register_reason(
-                            "predicate references unknown register",
-                            preds,
-                            name_to_nid.keys().map(String::as_str),
-                        ));
-                    }
-                }
-            }
-            (pc, pn)
-        };
-
-        // Init / bad over cur (+ bad over nx).
-        let props = extract_props(file);
-        let init_cur = init_bool(&view, &props, &cur, &nid_to_name);
-        let bad_cur = bad_bool(&view, &props, &cur);
-
-        let mk_solver = || {
-            let s = z3::Solver::new();
-            let mut pr = z3::Params::new();
-            pr.set_u32("timeout", timeout_ms);
-            s.set_params(&pr);
-            s
-        };
-        let cube_bool = |c: &Cube, frame_preds: &[Bool]| -> Bool {
-            let lits: Vec<Bool> = frame_preds
-                .iter()
-                .zip(c)
-                .map(|(p, &pos)| if pos { p.clone() } else { p.not() })
-                .collect();
-            if lits.is_empty() {
-                Bool::from_bool(true)
-            } else {
-                Bool::and(&lits.iter().collect::<Vec<_>>())
-            }
-        };
-        // All-SAT enumeration of the predicate valuations satisfying `phi`
-        // (`phi` is over `over_preds` — either cur or nx). Bounded by `max_cubes`; `Err` carries
-        // the owner-naming reason (cap, solver budget, or a sat without a model).
-        let all_cubes =
-            |what: &str, phi: &Bool, over_preds: &[Bool]| -> Result<Vec<Cube>, String> {
-                let s = mk_solver();
-                s.assert(phi);
-                let mut out = Vec::new();
-                loop {
-                    match s.check() {
-                        z3::SatResult::Sat => {}
-                        z3::SatResult::Unsat => break,
-                        z3::SatResult::Unknown => return Err(solver_timeout(timeout_ms, what)),
-                    }
-                    let model = s.get_model().ok_or_else(|| sat_without_model(what))?;
-                    let cube: Cube = over_preds
-                        .iter()
-                        .map(|p| {
-                            model
-                                .eval(p, true)
-                                .and_then(|b| b.as_bool())
-                                .unwrap_or(false)
-                        })
-                        .collect();
-                    // block this exact valuation
-                    let block = cube_bool(&cube, over_preds).not();
-                    s.assert(&block);
-                    out.push(cube);
-                    if out.len() > max_cubes {
-                        return Err(technique_limit(
-                            &format!(
-                                "the abstract {what} enumeration exceeded its cap of {max_cubes} \
-                             cubes (the predicate abstraction enumerates cubes explicitly)"
-                            ),
-                            OTHER_ENGINES,
-                        ));
-                    }
-                }
-                Ok(out)
-            };
-
-        // Reset-initial cubes (predicate valuations consistent with Init).
-        let init_cubes = match all_cubes("init-cube", &init_cur, &pred_cur) {
-            Ok(v) => v,
-            Err(reason) => return PassResult::Unknown(reason),
-        };
-
-        // Forward BFS of may-reachable cubes; record a parent for path recovery.
-        let mut reachable: BTreeSet<Cube> = init_cubes.iter().cloned().collect();
-        let mut parent: HashMap<Cube, Cube> = HashMap::new();
-        let mut queue: VecDeque<Cube> = init_cubes.into_iter().collect();
-        while let Some(c) = queue.pop_front() {
-            // may-successors: predicate valuations of `cube(c) ∧ T` at next-state.
-            let src = Bool::and(&[&cube_bool(&c, &pred_cur), &transition]);
-            let succs = match all_cubes("post-image", &src, &pred_nx) {
-                Ok(v) => v,
-                Err(reason) => return PassResult::Unknown(reason),
-            };
-            for d in succs {
-                if reachable.insert(d.clone()) {
-                    parent.insert(d.clone(), c.clone());
-                    queue.push_back(d);
-                    if reachable.len() > max_cubes {
-                        return PassResult::Unknown(technique_limit(
-                            &format!(
-                                "the may-reachable cube set exceeded its cap of {max_cubes} \
-                                 cubes (the predicate abstraction enumerates cubes explicitly)"
-                            ),
-                            OTHER_ENGINES,
-                        ));
-                    }
-                }
-            }
-        }
-
-        // A reachable cube that intersects `bad`?
-        let bad_reach: Option<Cube> = reachable
-            .iter()
-            .find(|c| {
-                let s = mk_solver();
-                s.assert(cube_bool(c, &pred_cur));
-                s.assert(&bad_cur);
-                s.check() == z3::SatResult::Sat
-            })
-            .cloned();
-
-        let Some(bad_cube) = bad_reach else {
-            // No bad cube may-reachable ⇒ candidate safe. VERIFY the invariant
-            // R# = ⋁ reachable cube (over cur) is genuinely inductive + bad-free.
-            let inv = {
-                let disj: Vec<Bool> = reachable.iter().map(|c| cube_bool(c, &pred_cur)).collect();
-                Bool::or(&disj.iter().collect::<Vec<_>>())
-            };
-            // Init ⟹ inv
-            if sat_of(&mk_solver, &[&init_cur, &inv.not()]) != z3::SatResult::Unsat {
-                return PassResult::Unknown(invariant_check_failed(
-                    "it does not contain the initial states",
-                ));
-            }
-            // inv ⟹ ¬bad
-            if sat_of(&mk_solver, &[&inv, &bad_cur]) != z3::SatResult::Unsat {
-                return PassResult::Unknown(invariant_check_failed("it intersects `bad`"));
-            }
-            // inv ∧ T ⟹ inv'  — need inv over nx.
-            let inv_nx = {
-                let disj: Vec<Bool> = reachable.iter().map(|c| cube_bool(c, &pred_nx)).collect();
-                Bool::or(&disj.iter().collect::<Vec<_>>())
-            };
-            if sat_of(&mk_solver, &[&inv, &transition, &inv_nx.not()]) != z3::SatResult::Unsat {
-                return PassResult::Unknown(invariant_check_failed(
-                    "it is not closed under the transition relation",
-                ));
-            }
-            return PassResult::Safe;
-        };
-
-        // A bad cube is may-reachable. Is there a CONCRETE counterexample? (Sound
-        // Unsafe gate.) Bound the depth by the abstract path length.
-        let path_len = recover_path_len(&bad_cube, &parent);
-        match bmc_bad_reachable(file, (path_len + 2).max(4)) {
-            Ok(BmcOutcome::Violated { depth }) => return PassResult::Unsafe { depth },
-            Ok(BmcOutcome::NoCexWithin { .. }) => {} // spurious → refine
-            // The check said nothing; refine without it and keep its error (mununu#1224).
-            Err(e) => unconfirmed.record(&e),
-        }
-
-        // Spurious abstract counterexample → refine. First try the shared
-        // single-step primitive on a spurious edge of the abstract path; that
-        // handles locally-impossible steps. (Reachability-spurious cases — where
-        // every edge is realizable but the composed path is not — need the
-        // interpolation engine's frame refinement; P2.2b.)
-        let path = recover_path(&bad_cube, &parent);
-        let mut gaps: Vec<RefineGap> = Vec::new();
-        for w in path.windows(2) {
-            let (src, dst) = (&w[0], &w[1]);
-            let source = cube_to_predicates(src, preds);
-            let target = cube_to_predicates(dst, preds);
-            match synthesize_refinement_predicate(file, &source, &target, timeout_ms) {
-                RefineOutcome::Predicate(p) => return PassResult::Refine(p),
-                RefineOutcome::Realizable => continue,
-                RefineOutcome::Unavailable(gap) => gaps.push(gap),
-            }
-        }
-        PassResult::NoRefinement(gaps)
-    })
-}
-
 /// SAT of the conjunction of `terms` under a timeout-bounded solver.
 fn sat_of(mk: &dyn Fn() -> z3::Solver, terms: &[&Bool]) -> z3::SatResult {
     let s = mk();
@@ -575,24 +217,6 @@ fn sat_of(mk: &dyn Fn() -> z3::Solver, terms: &[&Bool]) -> z3::SatResult {
     }
     s.check()
 }
-
-// ============================================================================
-// P2.2b — the IC3 frame ladder (scalability half of §9's safety driver).
-//
-// Blocks counterexamples-to-induction (CTIs) *incrementally* over the predicate
-// abstraction — NO enumeration of the reachable cube set — so it decides designs
-// whose reachable abstract state space is large but whose inductive invariant is
-// compact (where the `verify_safety_abs` BFS hits `max_cubes`). Queries run over
-// the EXACT transition with the frames expressed as clauses over predicates
-// (Cimatti–Griggio IC3ia). Refinement of a spurious CTI reuses the shared P2.1
-// primitive; the deeper reachability-spurious refinement via path interpolation
-// is the remaining completeness half.
-//
-// SOUNDNESS is again structural: `Safe` is returned only after the converged
-// frame is *independently re-verified* as an inductive invariant; `Unsafe` only
-// via `bmc_bad_reachable`. A bug in the blocking/propagation can only cause an
-// abstain (or, bounded by `max_frames`, non-termination), never a wrong verdict.
-// ============================================================================
 
 /// A literal of the predicate abstraction: `(predicate index, polarity)`.
 type Lit = (usize, bool);
@@ -748,22 +372,15 @@ fn extract_cube(model: &z3::Model, pred_cur: &[Bool]) -> IcCube {
         .collect()
 }
 
-/// P2.2b/P2.3b — decide `AG ¬bad` by the IC3 frame ladder over the predicate
-/// abstraction, with sequence-interpolation refinement (P2.3b). Sound by independent
-/// verdict verification (see the module banner); guarded so it always terminates
-/// (abstains on non-convergence). `max_frames` bounds the ladder depth; `max_refine`
-/// the refinement loop.
+/// Decide `AG ¬bad` by the IC3 frame ladder over the predicate abstraction (see the module
+/// docs). `max_frames` bounds the ladder depth, `max_refine` the refinement loop, `timeout_ms`
+/// each solver query; past any of them the engine abstains, so it always terminates.
 ///
-/// **Honest status (the make-or-break result, 2026-07-13):** decides small designs
-/// but does NOT converge on real ones (even 644-byte `paper_v3`) — the CTI blocking
-/// hits its iteration guard and abstains. z3-SPACER decides these instantly. A
-/// competitive owned IC3/PDR is a large specialised engine; this is a research
-/// FOUNDATION whose *reusable* value is the refinement primitives in
-/// [`super::refine`] (P2.1/P2.3, reused by the branching driver P2.4), not a
-/// production safety engine — safety-at-scale is covered by
-/// [`super::native_interp`] + z3-SPACER. Its one surface is `btor2 verify --engine ic3`
-/// (`recoverability::verify_safety_with_engine`), where an abstention's reason is the
-/// report's `detail`.
+/// It is an experimental engine that decides less than the portfolio does. Its one surface is
+/// `btor2 verify --engine ic3` (`recoverability::verify_safety_with_engine`), where an
+/// abstention's reason is the report's `detail`. The manual test
+/// `abstract_ic3_abstentions_1227` of `tests/wall_class_matrix.rs` prints what it decides on
+/// the wall-class set beside the portfolio's verdict.
 pub fn verify_safety_ic3(
     file: &Btor2File,
     max_frames: usize,
@@ -836,7 +453,11 @@ fn ic3_pass(
     z3::with_z3_config(&cfg, || {
         let view = match encode_design(file) {
             Ok(v) => v,
-            Err(e) => return Ic3Pass::Unknown(format!("encode: {e}")),
+            Err(e) => {
+                return Ic3Pass::Unknown(format!(
+                    "the abstract IC3 does not take this design: {e}; instead: {OTHER_ENGINES}"
+                ));
+            }
         };
         let scope = match build_abs_scope(&view, preds, &props) {
             Some(s) => s,
@@ -966,8 +587,7 @@ enum BlockResult {
         depth: u32,
     },
     Refine(Refinement),
-    /// Neither the single-step query nor the sequence interpolation gave a predicate; the
-    /// gaps of their queries.
+    /// The sequence interpolation gave no predicate; the gaps of its queries.
     NoRefinement(Vec<RefineGap>),
     Unknown(String),
 }
@@ -975,7 +595,7 @@ enum BlockResult {
 /// Block cube `s0` at level `lvl` (prove it unreachable in ≤ `lvl` steps) via an
 /// obligation queue over the exact transition. On reaching frame 0 (an abstract
 /// counterexample to `Init`), classify concretely: a real BMC counterexample ⇒
-/// `Unsafe`; otherwise refine (P2.1) or abstain.
+/// `Unsafe`; otherwise refine over the whole path, or abstain.
 #[allow(clippy::too_many_arguments)]
 fn rec_block(
     file: &Btor2File,
@@ -1020,34 +640,18 @@ fn rec_block(
                     if let Err(e) = &checked {
                         unconfirmed.record(e);
                     }
-                    // Spurious. First try the cheap single-step refinement.
-                    let source = cube_to_predicate_list(scope, &c);
-                    let bad_atoms = bad_target_atoms(file);
-                    // Every query that gives no predicate leaves its gap: whether the step
-                    // met the grammar or was cut short is read from them (mununu#1188).
-                    let mut gaps: Vec<RefineGap> = Vec::new();
-                    match synthesize_refinement_predicate(file, &source, &bad_atoms, timeout_ms) {
-                        RefineOutcome::Predicate(p) => {
-                            return BlockResult::Refine(Refinement {
-                                predicates: vec![p],
-                                gaps,
-                            });
-                        }
-                        RefineOutcome::Realizable => {}
-                        RefineOutcome::Unavailable(gap) => gaps.push(gap),
-                    }
-                    // P2.3b — targeted per-trace refinement: SEQUENCE-interpolate the
-                    // depth-n BMC unrolling of this spurious counterexample → a SET of
-                    // reachability predicates that collectively rule the trace out.
+                    // Spurious: interpolate the bounded unrolling at every cut, for a SET of
+                    // predicates that together rule the path out. Every cut that gives none
+                    // leaves its gap: whether the step met the grammar or was cut short is
+                    // read from them (mununu#1188).
                     let seq = sequence_interpolant_predicates(file, frames.len(), timeout_ms);
-                    gaps.extend(seq.gaps);
-                    if !seq.predicates.is_empty() {
-                        return BlockResult::Refine(Refinement {
-                            predicates: seq.predicates,
-                            gaps,
-                        });
+                    if seq.predicates.is_empty() {
+                        return BlockResult::NoRefinement(seq.gaps);
                     }
-                    return BlockResult::NoRefinement(gaps);
+                    return BlockResult::Refine(Refinement {
+                        predicates: seq.predicates,
+                        gaps: seq.gaps,
+                    });
                 }
             }
         }
@@ -1153,56 +757,6 @@ fn verify_inductive(
     }
     // inv ∧ T ⟹ inv'  (inv ⟹ ¬bad is structural)
     sat_of(mk, &[&inv, &scope.transition, &inv_nx.not()]) == z3::SatResult::Unsat
-}
-
-/// A cube's literals as a `PredicateExpr` list (positive literal → the predicate,
-/// negative → its negation), for handing a spurious CTI to the refinement primitive.
-fn cube_to_predicate_list(_scope: &AbsScope, _c: &IcCube) -> Vec<PredicateExpr> {
-    // The scope holds z3 Bools, not the source PredicateExprs; the caller passes the
-    // predicate list separately. This shim returns empty (source = ⊤) so the
-    // refinement asks "from anywhere, can we reach bad?" — a coarse but sound query.
-    Vec::new()
-}
-
-/// The `bad` cone's `eq(register, const)` atoms as a `PredicateExpr` target list.
-fn bad_target_atoms(file: &Btor2File) -> Vec<PredicateExpr> {
-    // Reuse the seed extraction, then keep only atoms that appear in the bad cone —
-    // approximated here as all seeded comparison atoms (sound: a superset target only
-    // makes the refinement query easier to satisfy, never unsound).
-    seed_predicates(file)
-}
-
-fn recover_path(target: &Cube, parent: &HashMap<Cube, Cube>) -> Vec<Cube> {
-    let mut path = vec![target.clone()];
-    let mut cur = target;
-    while let Some(p) = parent.get(cur) {
-        path.push(p.clone());
-        cur = p;
-    }
-    path.reverse();
-    path
-}
-
-fn recover_path_len(target: &Cube, parent: &HashMap<Cube, Cube>) -> u32 {
-    (recover_path(target, parent).len() as u32).saturating_sub(1)
-}
-
-/// A cube's positive literals as `register == value` predicates is NOT recoverable
-/// (a cube is a valuation of *derived* predicates, not registers); instead the
-/// source/target regions handed to the refinement primitive are the cube's
-/// predicates themselves at their valuation.
-fn cube_to_predicates(cube: &Cube, preds: &[PredicateExpr]) -> Vec<PredicateExpr> {
-    preds
-        .iter()
-        .zip(cube)
-        .map(|(p, &pos)| {
-            if pos {
-                p.clone()
-            } else {
-                PredicateExpr::Not(Box::new(p.clone()))
-            }
-        })
-        .collect()
 }
 
 // ---- shared small helpers (mirrors of native_interp's, kept local so this module
@@ -1390,71 +944,7 @@ mod tests {
         true
     }
 
-    /// Trivially safe: `x` holds at 0, `bad = (x == 3)`. R# = {x==0} excludes bad
-    /// and is inductive — Safe with no refinement.
-    #[test]
-    fn abs_proves_constant_hold_safe() {
-        const HOLD: &str = "1 sort bitvec 2\n2 zero 1\n3 state 1 x\n4 init 1 3 2\n5 next 1 3 3\n\
-                            6 constd 1 3\n7 sort bitvec 1\n8 eq 7 3 6\n9 bad 8\n";
-        let file = parser::parse(HOLD).expect("parse");
-        match verify_safety_abs(&file, 8, 4096, 5_000) {
-            AbsVerdict::Safe { .. } => {}
-            v if skipped_without_cvc5(&v) => {}
-            other => panic!("expected Safe, got {other:?}"),
-        }
-    }
-
-    /// A NON-1-inductive safe design decided by the abstraction: `a` holds at 0,
-    /// `b = a + 1`, `bad = (b == 2)`. `b` reaches only 1 (since `a` stays 0), never
-    /// 2 — but `¬(b==2)` is not 1-inductive (from a free `a==1`, `b'=2`). The
-    /// `a==0` reset atom + the `b==2` bad atom give an abstraction whose
-    /// may-reachable set excludes bad → verified Safe. This is the case native
-    /// k-induction abstains on that the predicate abstraction gets.
-    #[test]
-    fn abs_proves_non_inductive_safe_via_abstraction() {
-        // a: hold at 0; b: next = a + 1; bad = (b == 2).
-        const D: &str = "1 sort bitvec 2\n2 zero 1\n3 state 1 a\n4 init 1 3 2\n5 next 1 3 3\n\
-                         6 state 1 b\n7 init 1 6 2\n8 one 1\n9 add 1 3 8\n10 next 1 6 9\n\
-                         11 constd 1 2\n12 sort bitvec 1\n13 eq 12 6 11\n14 bad 13\n";
-        let file = parser::parse(D).expect("parse");
-        match verify_safety_abs(&file, 8, 4096, 5_000) {
-            AbsVerdict::Safe { .. } => {}
-            v if skipped_without_cvc5(&v) => {}
-            // NEVER Unsafe (b never reaches 2).
-            other => panic!("expected Safe via abstraction, got {other:?}"),
-        }
-    }
-
-    /// Genuinely reachable `bad` must be `Unsafe` (via the concrete-BMC gate).
-    #[test]
-    fn abs_refutes_reachable_bad() {
-        // x init 0; next x = x + 1 (2-bit); bad = (x == 3). Reachable at depth 3.
-        const REACH: &str = "1 sort bitvec 2\n2 zero 1\n3 state 1 x\n4 init 1 3 2\n5 one 1\n\
-                             6 add 1 3 5\n7 next 1 3 6\n8 constd 1 3\n9 sort bitvec 1\n\
-                             10 eq 9 3 8\n11 bad 10\n";
-        let file = parser::parse(REACH).expect("parse");
-        match verify_safety_abs(&file, 8, 4096, 5_000) {
-            AbsVerdict::Unsafe { .. } => {}
-            v if skipped_without_cvc5(&v) => {}
-            other => panic!("expected Unsafe, got {other:?}"),
-        }
-    }
-
-    /// `bad` at init ⇒ Unsafe depth 0.
-    #[test]
-    fn abs_detects_initial_violation() {
-        const INIT_BAD: &str =
-            "1 sort bitvec 1\n2 one 1\n3 state 1 x\n4 init 1 3 2\n5 next 1 3 2\n6 bad 3\n";
-        let file = parser::parse(INIT_BAD).expect("parse");
-        match verify_safety_abs(&file, 8, 4096, 5_000) {
-            AbsVerdict::Unsafe { depth } => assert_eq!(depth, 0),
-            v if skipped_without_cvc5(&v) => {}
-            other => panic!("expected Unsafe depth 0, got {other:?}"),
-        }
-    }
-
-    // ---- P2.2b: the IC3 frame ladder (verify_safety_ic3) ----
-
+    /// Trivially safe: `x` holds at 0, `bad = (x == 3)`.
     #[test]
     fn ic3_proves_constant_hold_safe() {
         const HOLD: &str = "1 sort bitvec 2\n2 zero 1\n3 state 1 x\n4 init 1 3 2\n5 next 1 3 3\n\
@@ -1467,6 +957,7 @@ mod tests {
         }
     }
 
+    /// Genuinely reachable `bad` is `Unsafe`, through the concrete bounded check.
     #[test]
     fn ic3_refutes_reachable_bad() {
         const REACH: &str = "1 sort bitvec 2\n2 zero 1\n3 state 1 x\n4 init 1 3 2\n5 one 1\n\
@@ -1480,6 +971,7 @@ mod tests {
         }
     }
 
+    /// `bad` at the initial state is `Unsafe` at depth 0.
     #[test]
     fn ic3_detects_initial_violation() {
         const INIT_BAD: &str =
@@ -1497,7 +989,7 @@ mod tests {
     /// verdict + wall-clock — does IC3's cheap blocking + rare interpolation decide
     /// it? Ignored by default (needs an external file + cvc5).
     #[test]
-    #[ignore = "manual: manual: reads an external BTOR2 file named by MUNUNU_INTERP_PROBE"]
+    #[ignore = "manual: reads an external BTOR2 file named by MUNUNU_INTERP_PROBE"]
     fn probe_ic3_on_external_design() {
         let Ok(path) = std::env::var("MUNUNU_INTERP_PROBE") else {
             eprintln!(
@@ -1541,6 +1033,24 @@ mod tests {
             // NEVER Unsafe (b never reaches 2) — the soundness gate guarantees it.
             other => panic!("expected Safe via IC3 blocking, got {other:?}"),
         }
+    }
+
+    /// mununu#1227 — a design with a memory is refused as something this engine does not carry,
+    /// with the engine that decides it; it used to be called a mununu defect to report.
+    #[test]
+    fn x1227_a_design_with_a_memory_is_a_limitation_that_names_the_other_engines() {
+        const MEMORY: &str = "1 sort bitvec 2\n2 sort array 1 1\n3 state 2 mem\n4 input 1 i\n\
+                              5 next 2 3 3\n6 read 1 3 4\n7 constd 1 3\n8 sort bitvec 1\n\
+                              9 eq 8 6 7\n10 bad 9\n";
+        let file = parser::parse(MEMORY).expect("parse");
+        let AbsVerdict::Unknown { reason, refinement } = verify_safety_ic3(&file, 32, 8, 5_000)
+        else {
+            panic!("a memory is not taken by this engine");
+        };
+        assert_eq!(refinement, None, "{reason}");
+        assert!(reason.contains("a mununu limitation"), "{reason}");
+        assert!(reason.contains(OTHER_ENGINES), "{reason}");
+        assert!(!reason.contains("please report"), "{reason}");
     }
 
     /// The design of the mununu#1188 reproducer: a 3-bit `x` from 0 that steps by 2, and
@@ -1666,8 +1176,7 @@ mod tests {
     }
 
     /// ENUMERATING (mununu#1188, class `member-stop-reason`) — every kind of refinement gap,
-    /// at both sites of the IC3 pass that report a barren refinement and at the single-step
-    /// pass's: an answered query (no interpolant, one outside the grammar) is the technique's
+    /// at both sites of the IC3 pass that report a barren refinement: an answered query (no interpolant, one outside the grammar) is the technique's
     /// ceiling and names no kind; every other kind is named, carries its fact, and is never
     /// called the ceiling — alone, and beside an answered query in either order. Exhaustive
     /// over [`GapKind::ALL`], so a new kind is judged here before it ships.
@@ -1720,21 +1229,6 @@ mod tests {
                         );
                     }
                 }
-            }
-        }
-        // The single-step pass has no ceiling of its own to claim: with every query answered
-        // it says what it lacks, and with one cut short it says what the IC3 pass says.
-        for kind in GapKind::ALL {
-            let (reason, told) = no_single_step_refinement(&[gap(kind)]);
-            assert!(!reason.contains(GRAMMAR_CEILING), "{kind:?}: {reason}");
-            if kind.solver_answered() {
-                assert_eq!(told, None, "{kind:?}: {reason}");
-            } else {
-                assert_eq!(
-                    (reason, told),
-                    barren_refinement(BarrenStep::NoPredicate, &[gap(kind)]),
-                    "{kind:?}"
-                );
             }
         }
     }

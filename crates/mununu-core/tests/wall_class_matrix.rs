@@ -2177,3 +2177,109 @@ fn response_early_ladder_cost_1211() {
         );
     }
 }
+
+/// mununu#1227 — where the experimental abstract IC3 engine (`btor2 verify --engine ic3`) stops
+/// on the matrix, and with which reason, beside the reach portfolio's verdict on the same model.
+///
+/// The matrix's cases are not safety questions, so each is read as the safety question the
+/// k-liveness rung asks of it (the commit-and-count monitor at 1 and 4 counter bits), and the
+/// small in-repo safety models are added. Prints one row per model; asserts only that the
+/// engine never contradicts the portfolio.
+///
+/// engine: abstract IC3 over predicate abstraction (z3 frame queries, cvc5 interpolation) —
+/// role: subject; reach portfolio — role: oracle.
+#[test]
+#[ignore = "manual: a hand-run measurement of the experimental ic3 engine's abstentions (mununu#1227)"]
+fn abstract_ic3_abstentions_1227() {
+    use mununu_core::adapter::btor2::kliveness_monitor::emit_response_kliveness_monitor;
+    use mununu_core::adapter::reach_portfolio::{ReachVerdict, decide_reach_portfolio};
+    use mununu_core::adapter::recoverability::{SafetyEngine, verify_safety_with_engine};
+    use std::time::{Duration, Instant};
+
+    let mut models: Vec<(String, String)> = Vec::new();
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    for f in [
+        "btor2/safety_demo.btor",
+        "btor2/btor2tools_suite/twocount2c.btor2",
+        "btor2/btor2tools_suite/twocount2.btor2",
+        "btor2/btor2tools_suite/count2.btor2",
+        "btor2/btor2tools_suite/noninitstate.btor2",
+        "btor2/btor2tools_suite/twocount32.btor2",
+        "btor2/btor2tools_suite/ponylink-slaveTXlen-sat.btor2",
+        "btor2/btor2tools_suite/count4.btor2",
+        "btor2/btor2tools_suite/recount4.btor2",
+        "btor2/btor2tools_suite/factorial4even.btor2",
+        "verify/bench_predicate_image_a4/adversarial/cap_overflow.btor",
+        "verify/bench_predicate_image_a4/adversarial/sparse_predicates.btor",
+    ] {
+        let text = std::fs::read_to_string(examples.join(f)).expect("the example reads");
+        models.push((f.rsplit('/').next().unwrap_or(f).to_string(), text));
+    }
+    for w in [1, 4] {
+        for c in cases() {
+            let pins: Vec<(String, u64)> = c.pin.iter().map(|(n, v)| (n.to_string(), *v)).collect();
+            let model = pin_inputs_to_constants(c.btor2, &pins).0;
+            let good = parse_response_atom(c.target).expect("the target is an atom");
+            let ante = good.negated();
+            if let Ok(m) = emit_response_kliveness_monitor(
+                &model,
+                (ante.signal.as_str(), ante.op, ante.value),
+                (good.signal.as_str(), good.op, good.value),
+                &[],
+                !c.pin.is_empty(),
+                w,
+            ) {
+                models.push((format!("{} w{w}", c.name), m));
+            }
+        }
+        for c in response_cases() {
+            let atom = |s: &str| parse_response_atom(s).expect("an atom");
+            let (ante, cons) = (atom("pending == 1"), atom("ack == 1"));
+            let fair: Vec<_> = c.fair.iter().map(|s| atom(s)).collect();
+            let fair: Vec<_> = fair
+                .iter()
+                .map(|a| (a.signal.as_str(), a.op, a.value))
+                .collect();
+            let m = emit_response_kliveness_monitor(
+                &timed_handshake(c.n, c.beside, c.stall, c.gated),
+                (ante.signal.as_str(), ante.op, ante.value),
+                (cons.signal.as_str(), cons.op, cons.value),
+                &fair,
+                false,
+                w,
+            )
+            .expect("the monitor builds");
+            models.push((format!("{} w{w}", c.name), m));
+        }
+    }
+    let mut contradictions = Vec::new();
+    for (name, model) in models {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let subject = model.clone();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(verify_safety_with_engine(&subject, SafetyEngine::Ic3));
+        });
+        let answer = rx.recv_timeout(Duration::from_secs(120));
+        let took = started.elapsed().as_secs_f64();
+        let oracle = mununu_core::adapter::btor2::parser::parse(&model)
+            .map(|f| decide_reach_portfolio(&f).verdict)
+            .expect("the model parses");
+        let (cell, reason) = match &answer {
+            Ok(Ok((v, detail))) => (format!("{v:?}"), detail.clone().unwrap_or_default()),
+            Ok(Err(e)) => ("refused".to_string(), e.clone()),
+            Err(_) => ("no answer".to_string(), "120 s".to_string()),
+        };
+        println!("{name:36} ic3 {cell:10} {took:6.1}s  portfolio {oracle:?}  :: {reason}");
+        if let Ok(Ok((v, _))) = &answer
+            && matches!(
+                (v, oracle),
+                (PropertyVerdict::Holds, ReachVerdict::Reachable)
+                    | (PropertyVerdict::Violated, ReachVerdict::Unreachable)
+            )
+        {
+            contradictions.push(name);
+        }
+    }
+    assert!(contradictions.is_empty(), "{contradictions:?}");
+}
