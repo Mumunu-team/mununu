@@ -1268,7 +1268,10 @@ whatever the engines answered, with no counterexample, and an `assumptions-not-a
 every register's verdict and `returns_to_reset` `unknown`, with the encodings the inventory
 had called unreachable or absorbing listed as `undecided`. When every run of the design breaks
 an applied assumption, `sv verify-recoverability` answers `unknown` and `ladder_stop` says the
-assumptions leave the design no run. To get a verdict, write the assumption in an applied form
+assumptions leave the design no run. When an assumption applied through the signal fixes the
+condition the design's reset reads (`rc == 2'b00` under `if (!rc[0])`), a `holds` of `sv
+verify-recoverability` is `unknown` with the `held-in-reset` note, as on `sv verify-auto`. To get
+a verdict, write the assumption in an applied form
 when that is what it means, or run on a copy of the source without the `assume` statements the
 question does not need. Until mununu#1468 no assumption was read on these verbs; until
 mununu#1476 `sv verify-liveness` and `sv check-fsm` read none and said nothing, and a request
@@ -2769,26 +2772,49 @@ pin). A `violated` is never withheld, and a `cover` under such a disable is unre
 A condition can be true at every cycle for a reason the set-up does not show: a register the
 design never changes (`disable iff (!armed)`), a tautology (`go || !go`), an applied `assume`
 (`disable iff (!rst_n || mode)` beside `assume property (mode)`). And it can be true exactly where
-the assertion could fail (`disable iff (st == 3)` on `st != 3`). Each was `holds`. For every
-assertion under a `disable iff` that the engines answer HOLDS for, two questions are asked of the
-model the run decided on:
+the assertion could fail (`disable iff (st == 3)` on `st != 3`). Each was `holds`. The question
+is whether an attempt of the assertion can run to its end un-aborted where it could fail, not
+whether some cycle is enabled (the rulings of 2026-12-31): `disable iff (tog) go |=> st != 3`
+with `tog` toggling at every clock has an enabled cycle, and no attempt has two in a row. For
+every assertion under a `disable iff` that the engines answer HOLDS for, these questions are
+asked in order of the model the run decided on:
 
-| is the condition false at some cycle the design reaches? | can the assertion fail at all where it is enabled? | the row |
+| the question | the answer that withholds | the row |
 |---|---|---|
-| no | not asked | `unknown`, `never-checked-disable-iff` ("NEVER CHECKED") |
-| yes | no: it holds whatever the registers of the design do | `unknown`, `never-checked-disable-iff` ("NEVER CHECKED WHERE IT COULD FAIL") |
-| yes | yes | `holds` |
-| not decided, either question | | `unknown`, `never-checked-disable-iff`: the reason says it was not decided and names `MUNUNU_PROPERTY_BUDGET_MS` |
+| 1. is the condition false at some cycle the design reaches? | no | `unknown`, `never-checked-disable-iff` ("NEVER CHECKED") |
+| 2. can an attempt run to its end with the condition false at each cycle it looks at? | no: the condition is true at one of those cycles on every run | `unknown`, `never-checked-disable-iff` ("NO ATTEMPT COMPLETES") |
+| 3. can the body fail at a state at which it is enabled? | no: the condition is true at every state at which the body is false, whatever the registers of the design hold | `unknown`, `never-checked-disable-iff` ("NEVER CHECKED WHERE IT COULD FAIL": the body cannot fail in any state at which the `disable iff` leaves it enabled) |
+| any of them is not decided | | `unknown`, `never-checked-disable-iff`: the reason says which was not decided and names `MUNUNU_PROPERTY_BUDGET_MS` |
+| none withholds | | `holds` |
+
+A row that keeps its `holds` is asked one more thing: is the assertion enabled in a bounded
+number of cycles only (its condition is true for ever from some cycle on, on every run)? When it
+is, the report carries a `disable-iff-enabled-in-a-prefix` note (a scope caveat, with
+`property` set) that says in how many cycles at the start of a run the assertion is enabled
+("the first cycle", "the first 3 cycles"; counted to 8, "more than 8" past it). The row stays
+`holds` and so does its strict reading: `disable iff (seen_q)`, `seen_q` set one cycle after the
+start, is checked at the first cycle only, and the note says so. The cycles are those of the run
+as mununu starts it: with a declared reset the run starts from the state that reset leaves, so a
+flag that a register sets at the first clock whatever the reset is already set there, the
+condition is true at every cycle of the run, and the row is `unknown` by question 1 (its reason
+says this).
 
 - engine: `exact-symbolic` (full-state ROBDD, bit-blast μ-fixpoint), under the per-property
-  budget; role: decider of the vacuity fact, never of a row. The first question is `AG condition`
-  (guarded by the assumption monitor when the row was judged under the assumptions); the second
-  is the row's own formula on the model with every register free.
-- The second question also withholds an assertion under a `disable iff` whose body is true at
+  budget, each question also under the rescue slice (`MUNUNU_RESCUE_SLICE_MS`, 60 s by default);
+  role: decider of the vacuity fact, never of a row. Question 1 is `AG condition` (guarded by
+  the assumption monitor when the row was judged under the assumptions). Question 2 is the
+  assertion as it is lowered, with every boolean block of its body replaced by `false`: the
+  strongest body there is, so when it holds the assertion holds whatever its body says.
+  Question 3 is the row's own formula on the model with every register free. The prefix
+  question is `AF AG condition`, then `AX^n AG condition` for the count.
+- Question 3 also withholds an assertion under a `disable iff` whose body is true at
   every state by itself: its pass says nothing about the design either way.
-- What is not covered: a condition that is false at some reachable cycle and true from some
-  cycle on (`disable iff (seen_q)`, `seen_q` set one cycle after the start): the assertion is
-  checked at the first cycle only and keeps its `holds`. A `cover` that was reached is not asked.
+- What is not covered: a `disable iff` on a register that is set in the cycle the failure
+  happens (`disable iff (lk_q)`, `lk_q` true exactly when `st == 3` on the states the design
+  reaches). The failure is masked on this design only, which is also what a reset or a flush
+  under a `disable iff` does; no question above tells the two apart, and the row keeps its
+  `holds` (open). A body the translator cannot guard cycle by cycle has no question 2. A `cover`
+  that was reached is not asked.
 - A question the exact engine cannot answer (a cone past its width, a memory it does not take)
   withholds the row. How often that happens on large designs is not measured yet.
 
@@ -2947,11 +2973,57 @@ input at 1 at some cycle, and one that has it at 0?
 | not decided | the rows are read as if the input may be tied at either level: `unknown` with `held-in-reset` when one of them would hold the design in reset, and the notes say "may be tied (not decided)" |
 
 - engine: `exact-symbolic` (full-state ROBDD, bit-blast μ-fixpoint), under the per-property
-  budget, two questions per level (`EF (ok ∧ sig = v ∧ EG ok)` and `E (G ok ∧ GF sig = v)`);
+  budget and, each, under the rescue slice (`MUNUNU_RESCUE_SLICE_MS`), two questions per level,
+  each asked as a statement about every run from every start state ("no run that keeps the
+  assumptions for ever has `sig = v` at some cycle", "… infinitely often"), and one more per
+  level when both values recur ("no run has `sig = v` and later the other value");
   role: decider of the tie, never of a row. The bare forms are still read by their shape, with
   no question.
 
-Not a tie: a signal wider than one bit, an internal net that follows no input, and an assumption
+**The tie is asked of the condition that loads the registers** (mununu#1464, the ruling of
+2026-12-31). The reset of a design is not always a one-bit input: `if (!rc[0])` (a bit of a
+vector), `if (!(|rc))` (a reduction), `if (mode == 2'd0)` (a decoded field, a field of a packed
+struct), `if (!(rst_n | never))` with `never` a register that stays 0. The conditions are read
+off the next value of each register (the select of an `if`, at any depth; an operand of a
+one-bit `&`, `|`, `!`; the whole next value of a one-bit register), whatever they read. A
+condition that reads a register it loads (`if (cnt == 7) cnt <= 0`) is a step of the design and
+is not asked.
+
+| what fixes the condition | how it is found | read as |
+|---|---|---|
+| the pin of an input wider than one bit (`--pin rc=0` under `if (!rc[0])`) | the value the pins give it, no engine question | the tie of the condition: `held-in-reset`, or `reset-tied-not-declared`, as for a one-bit reset |
+| the applied assumptions (`assume (!rc[0])`, `assume (mode == 0)`, `assume (!rst_n)` beside `never`) | the same questions as for an input, asked of the condition | the same |
+| assumptions on a register with no initializer (`rq <= rst_n;` beside `assume (rq)`) | the questions are asked of every start state | the tie of `rst_n` (it was missed: a start state at which the assumption is already broken answered "no run" for both values) |
+| `assume ($stable(rst_n))`, `!$changed(rst_n)` | no run has one value and later the other | never changes: the runs at each level are examined, so nothing is held in reset; a register the reset would reload gets `reset-tied-not-declared` ("never changes on a run"), strict `unknown` |
+| not decided (the question stopped at its time limit, `MUNUNU_RESCUE_SLICE_MS`, 60 s by default, or the engine does not take the cone) | | `unknown`, the note says "may" and gives the reason |
+
+The note names a condition by what it loads and what it reads ("the condition under which `st`
+is loaded (it reads `rc`)"), and its remedy is the pin or the assumption that fixes it. There is
+no `--reset` declaration for a reset over several bits (a mununu limitation): the run examines
+it only when the condition is left free. Not found: a condition that is constant on the states
+the run reaches with no assumption and no wide pin involved (`--pin rst_n=0` under
+`if (!(rst_n | never))`).
+
+**A pin that selects a mode is not a reset** (mununu#1486, the ruling of 2026-12-31). A tie
+that freezes one register is not read as holding the design in reset when a register the
+property depends on still moves and has a reset of its own that the run holds inactive, unless
+the property reads only registers the tie freezes (`--reset rst_n=low --pin en=0` on
+`lk <= arm & en` beside a counter: not withheld). A pin is not reported as a reset the run never
+passes through for a register that a declared reset brings to its start value
+(`--reset rst_n=low --pin load=0` on `else if (load) q <= 5`). With no reset declared the two
+are not told apart, and the readings are as before.
+
+**A declared reset that resets nothing is said** (mununu#1486). When no register is loaded at
+the active level of a declared reset (`--reset go=high` on an input that enables a counter),
+the report carries a `declared-reset-loads-nothing` note (a scope caveat; on `sv verify-auto`
+and the recoverability verbs): the declaration only ties the input for the whole run, and the
+runs on which it has its other value are not examined. The note says what to write instead:
+drop the `--reset` entry, or `--pin NAME=VALUE` when the tie is intended. When registers are
+loaded with constants at the level the run holds the input at (a reset declared at the wrong
+level, `--reset rst_n=high` on `if (!rst_n)`; also an input that sets a sticky register), the
+note says so and names the declaration to write if the input is a reset (`--reset rst_n=low`). The verdict and its strict reading are not changed by it.
+
+Not a tie: an internal net that follows no input, and an assumption
 `--assumes ignore` or `assumes=ignore` leaves out. The reading by what the assumptions imply is
 `sv verify-auto`'s. `sv verify-recoverability`, `sv verify-liveness` and `sv check-fsm` apply an
 assumption that is nothing but ties in the bare forms as the pins they are, and so read those

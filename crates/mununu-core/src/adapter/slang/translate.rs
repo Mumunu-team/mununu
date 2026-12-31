@@ -298,6 +298,11 @@ pub struct TranslationReport {
     /// condition is not listed). `sv verify-auto` reads it to say WHICH rows a condition that
     /// is true at every cycle leaves unchecked.
     pub property_disables: Vec<(String, String)>,
+    /// mununu#1465 (round 6) — for a translated `assert` under a kept `disable iff`, the
+    /// question of whether one of its attempts can run to its end un-aborted, as
+    /// `(property name, formula)`: [`attempt_never_completes_formula`]. `sv verify-auto` asks
+    /// it of a row that holds; a property with no such question is not listed.
+    pub attempt_never_completes: Vec<(String, String)>,
     /// mununu#897 — every instance occurrence in the elaborated design as `(module, prefix)`:
     /// the body's definition name and the hierarchical prefix its registers carry after the
     /// flatten (`""` for the top, `"u_rx."`, `"gen_cnts[1].u_ack_sm."`). What lets an annotation
@@ -697,6 +702,12 @@ pub fn translate_ast_json_with_source(
                 report
                     .property_disables
                     .extend(own_disables.into_iter().map(|c| (name.clone(), c)));
+                // mununu#1465 — as the next: it reads the atoms the formula reads.
+                if let Some(question) = attempt_never_completes_formula(spec, kind) {
+                    report
+                        .attempt_never_completes
+                        .push((name.clone(), question));
+                }
                 // mununu#1411 — before the minted expressions are taken below: the antecedent's
                 // atoms are the formula's own, so this mints nothing the formula did not.
                 let antecedent_never = antecedent_never_formula(spec, kind);
@@ -2313,6 +2324,48 @@ fn antecedent_never_formula(spec: &Value, kind: SvaKind) -> Option<String> {
     }
     let body = antecedent_never_body(spec)?;
     let formula = format!("nu X. (({body}) && [] X)");
+    crate::mu_calculus::parser::parse(&formula).ok()?;
+    Some(formula)
+}
+
+/// mununu#1465 (round 6, the ruling of 2026-12-31: the vacuity question of a `disable iff`
+/// is whether an attempt can complete un-aborted, not whether some cycle is enabled) — the
+/// assertion with every boolean block of its body replaced by `false`, under its kept
+/// `disable iff` as the assertion itself carries it and the same `nu X. (… && [] X)` wrapper:
+/// "at every reachable cycle, the disable is true at a cycle the attempt that starts there
+/// looks at". `None` for a property with no kept `disable iff` at its top, for a `cover` or an
+/// `assume`, and for a body the per-block guard does not take (the assertion then keeps the
+/// first-cycle form, whose question is the one already asked: is the condition ever false).
+///
+/// SOUNDNESS: it is the lowering the assertion is decided by, with the strongest body
+/// ([`super::assume_guarantee::with_every_block_false`]): when it holds on a model, the
+/// assertion holds on that model whatever its body says, so its HOLDS says nothing about the
+/// design. The reader only withholds a HOLDS. Tests:
+/// `x1465_the_attempt_question_is_the_assertion_with_every_block_false` (the shapes),
+/// `x1465_a_disable_true_wherever_the_assertion_could_fail_is_withheld_by_reachability` (the
+/// rows).
+fn attempt_never_completes_formula(spec: &Value, kind: SvaKind) -> Option<String> {
+    if kind != SvaKind::Assert {
+        return None;
+    }
+    fn body(spec: &Value) -> Option<String> {
+        match spec.get("kind").and_then(Value::as_str)? {
+            "Clocking" => body(child(spec, "expr").ok()?),
+            "DisableIff" => {
+                let cond_node = child(spec, "condition").ok()?;
+                if constant_disable(cond_node).is_some() {
+                    return None;
+                }
+                let mut unused = Vec::new();
+                let inner = property_body_as(child(spec, "expr").ok()?, &mut unused, false).ok()?;
+                let cond = bool_expr(cond_node).ok()?;
+                let strongest = super::assume_guarantee::with_every_block_false(&inner).ok()?;
+                super::assume_guarantee::guard_with_disable(&strongest, &cond, false).ok()
+            }
+            _ => None,
+        }
+    }
+    let formula = format!("nu X. (({}) && [] X)", body(spec)?);
     crate::mu_calculus::parser::parse(&formula).ok()?;
     Some(formula)
 }
@@ -5203,6 +5256,65 @@ mod tests {
         for (what, spec) in &none {
             assert_eq!(
                 antecedent_never_formula(spec, SvaKind::Assert),
+                None,
+                "{what}"
+            );
+        }
+    }
+
+    /// mununu#1465 (round 6) — the question of whether an attempt can complete un-aborted is
+    /// the assertion under its `disable iff` with every block of its body `false`. What varies
+    /// is the shape of the body under the disable; a property with no kept `disable iff`, a
+    /// `cover` and an `assume` have no question.
+    #[test]
+    fn x1465_the_attempt_question_is_the_assertion_with_every_block_false() {
+        let nv = |addr: u64, name: &str| serde_json::json!({"kind": "NamedValue", "symbol": format!("{addr} {name}")});
+        let simple =
+            |addr: u64, name: &str| serde_json::json!({"kind": "Simple", "expr": nv(addr, name)});
+        let imp = |op: &str, left: Value| serde_json::json!({"kind": "Binary", "op": op, "left": left, "right": simple(9, "c")});
+        let seq = serde_json::json!({"kind": "SequenceConcat", "elements": [
+            {"sequence": simple(1, "a"), "min": 0, "max": 0},
+            {"sequence": simple(2, "b"), "min": 1, "max": 1}
+        ]});
+        let under = |body: Value| {
+            serde_json::json!({"kind": "Clocking",
+            "expr": {"kind": "DisableIff", "condition": nv(5, "d"), "expr": body}})
+        };
+        // (the body, its spec, the cycles of an attempt at which the disable is looked at)
+        let shapes: Vec<(&str, Value, usize)> = vec![
+            ("c", simple(9, "c"), 1),
+            ("a |-> c", imp("OverlappedImplication", simple(1, "a")), 1),
+            (
+                "a |=> c",
+                imp("NonOverlappedImplication", simple(1, "a")),
+                2,
+            ),
+            ("(a ##1 b) |=> c", imp("NonOverlappedImplication", seq), 3),
+        ];
+        for (what, body, cycles) in &shapes {
+            let spec = under(body.clone());
+            let q = attempt_never_completes_formula(&spec, SvaKind::Assert)
+                .unwrap_or_else(|| panic!("{what}: a question"));
+            let parsed = crate::mu_calculus::parser::parse(&q).expect("parses");
+            // It reads the disable and nothing of the body.
+            assert_eq!(
+                crate::adapter::btor2::symbolic_bitblast::formula_seed_atoms(&parsed),
+                vec!["d".to_string()],
+                "{what}: {q}"
+            );
+            // One step per cycle of the attempt after the first, and the wrapper's.
+            assert_eq!(q.matches("[]").count(), *cycles, "{what}: {q}");
+            // It is the assertion's own lowering with the strongest body.
+            let f = translate_one(&spec, SvaKind::Assert, &mut Vec::new()).expect("translates");
+            assert_eq!(f.matches("[]").count(), *cycles, "{what}: {f}");
+            assert_eq!(attempt_never_completes_formula(&spec, SvaKind::Cover), None);
+            assert_eq!(
+                attempt_never_completes_formula(&spec, SvaKind::Assume),
+                None
+            );
+            // No `disable iff`: no question.
+            assert_eq!(
+                attempt_never_completes_formula(body, SvaKind::Assert),
                 None,
                 "{what}"
             );

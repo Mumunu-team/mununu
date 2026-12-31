@@ -1782,6 +1782,19 @@ pub fn request_notes(
             notes.push(crate::adapter::btor2::held_in_reset::tied_not_declared_note(&tied));
         }
     }
+    // mununu#1486 — a declared reset under which no register is loaded only ties the input:
+    // said here as `sv verify-auto` says it.
+    {
+        let declared: Vec<String> = resets.iter().map(|(name, _)| name.clone()).collect();
+        let idle = crate::adapter::btor2::held_in_reset::declared_resets_that_load_nothing(
+            model, &declared,
+        );
+        if !idle.is_empty() {
+            notes.push(
+                crate::adapter::btor2::held_in_reset::declared_reset_loads_nothing_note(&idle),
+            );
+        }
+    }
     // A model or a target that does not parse is the verb's error, said by the verb.
     let Ok(file) = crate::adapter::btor2::parser::parse(model) else {
         return notes;

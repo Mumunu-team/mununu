@@ -561,6 +561,43 @@ impl ReadAssumptions {
         Self::withheld(verdict)
     }
 
+    /// The verdict of `AG EF target` under the assumptions applied through the signal: a
+    /// `holds` of a run they hold in reset is `unknown`, as `sv verify-auto` reads the same
+    /// assumptions ([`crate::adapter::slang::verify_auto::reset_tied_by_the_assumptions`]). An
+    /// assumption applied as a tie of an input is read off the model like a pin and is not
+    /// asked about here; one that says more (`assume property (rc == 2'b00)` where the reset
+    /// is `!rc[0]`) is a question about the model. Its notes join `notes`, one per kind.
+    // SOUNDNESS: withholding only. Cases:
+    // `x1464_x1476_a_reset_an_applied_assumption_ties_is_read_on_recoverability`.
+    fn withhold_held_in_reset(
+        &self,
+        verdict: PropertyVerdict,
+        model: &str,
+        target: &str,
+        resets: &[(String, u64)],
+        notes: &mut Vec<VerificationNote>,
+    ) -> PropertyVerdict {
+        if verdict != PropertyVerdict::Holds || self.monitored.is_empty() {
+            return verdict;
+        }
+        let (held, found) = crate::adapter::slang::verify_auto::reset_tied_by_the_assumptions(
+            model,
+            &format!("mu X. (({target}) || <> X)"),
+            &self.applied,
+            resets,
+        );
+        for note in found {
+            if !notes.iter().any(|n| n.kind == note.kind) {
+                notes.push(note);
+            }
+        }
+        if held {
+            PropertyVerdict::Unknown
+        } else {
+            verdict
+        }
+    }
+
     /// The notes of the run: [`ASSUMPTIONS_APPLIED`], [`ASSUMPTIONS_NOT_APPLIED`]. Read after
     /// [`Self::monitor_on`] or [`Self::decline_monitor`]; an assumption still pending is
     /// listed as not applied.
@@ -1172,6 +1209,8 @@ pub fn sv_verify_recoverability_explained(
             };
             attribution.trace = attribution.trace.map(|t| names.tidy(t));
             let verdict = assumed.withhold(verdict, &mut attribution);
+            let verdict =
+                assumed.withhold_held_in_reset(verdict, &model, target, resets, &mut start);
             Ok(((verdict, attribution, tied.applied), start))
         },
     )
@@ -3777,6 +3816,116 @@ endmodule
         }
     }
 
+    /// mununu#1476 beside mununu#1484 — one `assume` of the source that is not applied, on
+    /// each verb that reads the source's assumptions. Each verb says it with ONE kind of
+    /// note, and the strict reading of its verdict rests on that note alone:
+    ///
+    /// | the verb | the note | the verdict | strictly |
+    /// |---|---|---|---|
+    /// | `sv verify-auto`, an assertion | `dropped-assume` | `violated` | `unknown`: the run may be one the assumption excludes |
+    /// | the same | | `holds` | `holds`: judged on more runs |
+    /// | `sv verify-auto`, an unreached cover | | `violated` | `violated` |
+    /// | `sv verify-auto`, a reached cover | | `holds` | `unknown` |
+    /// | `sv verify-recoverability`, `sv verify-liveness` | `assumptions-not-applied` | withheld where computed, `holds` and `violated` alike | `unknown`, the same reason |
+    ///
+    /// The notes are the producers' own (`finish_assumptions`, [`ReadAssumptions::notes`]).
+    #[test]
+    fn x1476_x1484_an_assumption_not_applied_has_one_note_and_one_strict_reading_per_verb() {
+        use crate::adapter::slang::verify_auto::{
+            AssumptionReport, AutoVerifyReport, DROPPED_ASSUME, finish_assumptions,
+        };
+        use crate::run_verdict::{DeclaredInputs, RunVerdict, verb_for_cli};
+        let why = "it could not be translated: `not` of a sequence";
+        let json_notes = |notes: &[VerificationNote]| -> Vec<serde_json::Value> {
+            notes
+                .iter()
+                .map(|n| {
+                    serde_json::json!({
+                        "kind": n.kind, "level": n.level.label(), "summary": n.summary,
+                        "detail": n.detail, "items": n.items,
+                    })
+                })
+                .collect()
+        };
+        let resets = ["rst_n=low".to_string()];
+        let says = |v: &RunVerdict| {
+            format!(
+                "{} {}",
+                v.reason.clone().unwrap_or_default(),
+                v.strict_reason.clone().unwrap_or_default()
+            )
+        };
+
+        let mut auto = AutoVerifyReport {
+            assumptions: AssumptionReport {
+                mode: "precondition".to_string(),
+                unapplied: vec![("m_env".to_string(), why.to_string())],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        finish_assumptions(&mut auto);
+        assert!(auto.notes.iter().any(|n| n.kind == DROPPED_ASSUME));
+        assert!(auto.notes.iter().all(|n| n.kind != ASSUMPTIONS_NOT_APPLIED));
+        const SAFE: &str = "nu X. ((cnt != 5) && [] X)";
+        const COVER: &str = "mu X. ((full) || <> X)";
+        let verb = verb_for_cli("sv verify-auto").expect("a verdict verb");
+        for (formula, outcome, strict) in [
+            (SAFE, "violated", "unknown"),
+            (SAFE, "holds", "holds"),
+            (COVER, "violated", "violated"),
+            (COVER, "holds", "unknown"),
+        ] {
+            let v = RunVerdict::derive(
+                &serde_json::json!({
+                    "properties": [{"name": "p", "formula": formula, "outcome": outcome}],
+                    "unsupported": [],
+                    "notes": json_notes(&auto.notes),
+                }),
+                &DeclaredInputs::rtl(verb, &resets, &[]),
+            );
+            let at = format!("sv verify-auto, {formula}, {outcome}");
+            assert_eq!(v.outcome.as_str(), outcome, "{at}");
+            assert_eq!(v.strict_outcome.as_str(), strict, "{at}: {}", says(&v));
+            assert_eq!(
+                says(&v).contains(DROPPED_ASSUME),
+                strict != outcome,
+                "{at}: {}",
+                says(&v)
+            );
+        }
+
+        let read = read_assumptions(
+            Ok(vec![SourceAssumption {
+                name: "m_env".to_string(),
+                formula: Err(why.to_string()),
+            }]),
+            X1476_MODEL,
+            &[("rst_n".to_string(), 1)],
+            &[],
+        );
+        let notes = read.notes();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, ASSUMPTIONS_NOT_APPLIED);
+        for cli in ["sv verify-recoverability", "sv verify-liveness"] {
+            let verb = verb_for_cli(cli).expect("a verdict verb");
+            for verdict in [PropertyVerdict::Holds, PropertyVerdict::Violated] {
+                let reported = ReadAssumptions::withheld(verdict);
+                let v = RunVerdict::derive(
+                    &serde_json::json!({
+                        "outcome": reported.as_str(), "lift_notes": json_notes(&notes),
+                    }),
+                    &DeclaredInputs::rtl(verb, &resets, &[]),
+                );
+                let at = format!("{cli}, {verdict:?}");
+                assert_eq!(v.outcome.as_str(), "unknown", "{at}");
+                assert_eq!(v.strict_outcome.as_str(), "unknown", "{at}");
+                assert!(says(&v).contains("m_env"), "{at}: {}", says(&v));
+                assert!(!says(&v).contains(DROPPED_ASSUME), "{at}: {}", says(&v));
+            }
+        }
+    }
+
     /// mununu#1476, the ruling of 2026-12-31 — the class: an `assume` of the source on a verb
     /// that takes its property from the request. What varies is the shape of the assumption
     /// (the table at [`read_assumptions`]) and the verb (its second table). Before the fix
@@ -4114,6 +4263,71 @@ endmodule
             }
             let reported = assumed.withhold(verdict, &mut attribution);
             assert_eq!(reported, want, "{row}: {:?}", assumed.not_applied);
+        }
+    }
+
+    /// mununu#1464 beside mununu#1476 — an assumption that `sv verify-recoverability` applies
+    /// through the signal `mununu_assume_ok` and that fixes the condition the design's reset
+    /// reads: the runs that keep it never leave (or never pass through) that reset. What
+    /// varies is what the assumption says of the reset condition `!rc[0]` of `cnt`, a counter
+    /// that runs otherwise; `por` is another reset of the design, declared.
+    ///
+    /// | the assumption | the reset condition | `AG EF (cnt == 0)` | the note |
+    /// |---|---|---|---|
+    /// | `rc == 0` | true for ever | `unknown` (`holds` when only the signal was read) | `held-in-reset` |
+    /// | `rc == 1`, `por` not declared | false for ever, `cnt` starts at 1 | `holds` | `reset-tied-not-declared` |
+    /// | `rc != 3` | free | `holds` | none |
+    #[test]
+    fn x1464_x1476_a_reset_an_applied_assumption_ties_is_read_on_recoverability() {
+        use crate::adapter::btor2::held_in_reset::{HELD_IN_RESET, RESET_TIED_NOT_DECLARED};
+        use crate::adapter::recoverability::{
+            apply_pins, request_notes, verify_recoverability_under_assumptions,
+        };
+        // `if (!rc[0]) cnt <= 0; else cnt <= cnt + 1;`, `if (!por) seen <= 0; else seen <= 1;`
+        let design = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 2 rc\n4 input 1 por\n\
+             5 state 2 cnt\n6 zero 2\n7 one 2\n8 init 2 5 7\n9 add 2 5 7\n10 slice 1 3 0 0\n\
+             11 ite 2 10 9 6\n12 next 2 5 11\n13 state 1 seen\n14 next 1 13 4\n";
+        let por = [("por".to_string(), 1u64)];
+        let exact = crate::adapter::btor2::symbolic_bitblast::ExactSymbolicOptions::default();
+        for (assumption, resets, want, kind) in [
+            (
+                "rc == 0",
+                &por[..],
+                PropertyVerdict::Unknown,
+                Some(HELD_IN_RESET),
+            ),
+            (
+                "rc == 1",
+                &por[..0],
+                PropertyVerdict::Holds,
+                Some(RESET_TIED_NOT_DECLARED),
+            ),
+            ("!(rc == 3)", &por[..], PropertyVerdict::Holds, None),
+        ] {
+            // The verb's own sequence ([`sv_verify_recoverability_explained`]).
+            let mut assumed = read_assumptions(
+                Ok(vec![x1476_invariant("a_rc", assumption)]),
+                design,
+                resets,
+                &[],
+            );
+            let tied = apply_pins(design, resets, &assumed.pins, &[]).expect("tied");
+            let model = assumed.monitor_on(&tied.btor2, !resets.is_empty());
+            assert_eq!(assumed.monitored, ["a_rc"], "{assumption}");
+            let mut notes = request_notes(&tied, resets, "cnt == 0", &[]);
+            let (decided, _) =
+                verify_recoverability_under_assumptions(&model, "cnt == 0", &[], &exact)
+                    .unwrap_or_else(|e| panic!("{assumption}: {e}"));
+            assert_eq!(decided, PropertyVerdict::Holds, "{assumption}: the engine");
+            let reported =
+                assumed.withhold_held_in_reset(decided, &model, "cnt == 0", resets, &mut notes);
+            assert_eq!(reported, want, "{assumption}");
+            let about: Vec<&str> = notes
+                .iter()
+                .map(|n| n.kind.as_str())
+                .filter(|k| *k == HELD_IN_RESET || *k == RESET_TIED_NOT_DECLARED)
+                .collect();
+            assert_eq!(about, kind.into_iter().collect::<Vec<_>>(), "{assumption}");
         }
     }
 }

@@ -494,7 +494,7 @@ impl RunVerdict {
         let mut first_undecided: Option<String> = None;
         // For the strict reading: the rows that hold, with their formula, and the violated ones.
         let mut holding: Vec<(String, Option<&str>)> = Vec::new();
-        let mut violated: Vec<String> = Vec::new();
+        let mut violated: Vec<(String, Option<&str>)> = Vec::new();
         for (list, outcome_key, witness_keys) in PROPERTY_LISTS {
             let Some(entries) = report.get(*list).and_then(Value::as_array) else {
                 continue;
@@ -517,7 +517,10 @@ impl RunVerdict {
                     }
                     PropertyVerdict::Violated => {
                         counts.violated += 1;
-                        violated.push(entry_name(entry));
+                        violated.push((
+                            entry_name(entry),
+                            entry.get("formula").and_then(Value::as_str),
+                        ));
                         if counterexample.is_none() {
                             counterexample = witness_keys
                                 .iter()
@@ -1007,8 +1010,8 @@ struct StrictRows<'a> {
     lists_properties: bool,
     /// The rows that hold: name and formula.
     holding: &'a [(String, Option<&'a str>)],
-    /// The rows that are violated, by name.
-    violated: &'a [String],
+    /// The rows that are violated: name and formula.
+    violated: &'a [(String, Option<&'a str>)],
     /// [`free_start_violations`].
     from_free_start: &'a [Option<String>],
     /// The summary of the report's `reset-tied-not-declared` note, when it has one
@@ -1044,7 +1047,9 @@ pub enum CaveatReading {
     NoPassTransfers,
     /// The model has every run of the design and more (a net or a module cut to free values,
     /// an assumption that was not applied): a `holds` that speaks of every run transfers, one
-    /// that needs some run to exist does not.
+    /// that needs some run to exist does not. Dually (mununu#1484), a `violated` transfers
+    /// only when it says that no run exists ([`fails_only_for_lack_of_a_run`]: an unreached
+    /// `cover`); a counterexample run may be one of the runs the design does not have.
     OnlyAPassAboutEveryRunTransfers,
     /// The rows the note is about are `unknown` where the verdict is computed: no `holds` is
     /// left for the strict reading to withdraw.
@@ -1065,6 +1070,7 @@ pub enum CaveatReading {
 /// | `memory-past-the-end` (at this level) | "can make a property hold that the design need not satisfy" | no pass transfers |
 /// | `control-slice`, `blackbox-cut` | an over-approximation: a result about every run transfers, one that needs a run to exist may rest on a free value | only a pass about every run |
 /// | `dropped-immediate-assume` | "an existential or branching HOLDS does not transfer" | only a pass about every run |
+/// | `dropped-assume` (mununu#1484) | the rows were judged without an `assume` of the source: on runs the assumption excludes | only a pass about every run |
 /// | `disable-iff-never-enabled`, `held-in-reset`, `portfolio-soundness-alarm`, `portfolio-rescue-contradiction` | the row is `unknown` already | withheld where computed |
 /// | `assumptions-not-applied` (mununu#1468) | the verb reports `unknown`, both directions: "no verdict is given" | withheld where computed |
 /// | `controller-does-not-enforce` | mununu#1433, mununu#1471: a current run withholds the controller and reports `unknown` | its own row |
@@ -1086,6 +1092,12 @@ pub const SOUNDNESS_CAVEAT_READINGS: &[(&str, CaveatReading)] = &[
     ),
     (
         "dropped-immediate-assume",
+        CaveatReading::OnlyAPassAboutEveryRunTransfers,
+    ),
+    // mununu#1484 — `sv verify-auto` judged its rows without an `assume` of the source it
+    // could not apply ([`crate::adapter::slang::verify_auto::DROPPED_ASSUME`]).
+    (
+        crate::adapter::slang::verify_auto::DROPPED_ASSUME,
         CaveatReading::OnlyAPassAboutEveryRunTransfers,
     ),
     (
@@ -1141,6 +1153,34 @@ pub fn speaks_of_every_run(formula: &str) -> bool {
     crate::mu_calculus::parser::parse(formula).is_ok_and(|f| every_run(&f, f.root(), false))
 }
 
+/// mununu#1484 — whether a `violated` of `formula` says that NO run of the model does
+/// something: the formula only asks for some run to exist (`<>` modalities and fixpoints, no
+/// `[]`, negation on the atoms only: a `cover`, an `EF`). Its violation is "no run reaches
+/// this", a statement about every run, so it transfers from a model that has every run of the
+/// design and more. The violation of any other formula is shown by a run, which the design
+/// may not have.
+// SOUNDNESS: for such a formula φ and models M ⊆ M' (every run of M is a run of M'), φ is
+// monotone in the set of runs (it has existential modalities only), so M' ⊭ φ gives M ⊭ φ. A
+// formula that does not parse is not one. Cases:
+// `x1484_a_violated_on_a_model_with_more_runs_than_the_design_is_a_strict_unknown`.
+pub fn fails_only_for_lack_of_a_run(formula: &str) -> bool {
+    use crate::mu_calculus::{ModalKind, Node, NodeId};
+    fn some_run(f: &crate::mu_calculus::Formula, id: NodeId, negated: bool) -> bool {
+        match f.node(id) {
+            Node::True | Node::False | Node::Predicate(_) | Node::Variable(_) => true,
+            Node::Not(inner) => some_run(f, *inner, !negated),
+            Node::And(a, b) | Node::Or(a, b) => {
+                some_run(f, *a, negated) && some_run(f, *b, negated)
+            }
+            Node::Modal { kind, target, .. } => {
+                (*kind == ModalKind::Diamond) != negated && some_run(f, *target, negated)
+            }
+            Node::Mu { body, .. } | Node::Nu { body, .. } => !negated && some_run(f, *body, false),
+        }
+    }
+    crate::mu_calculus::parser::parse(formula).is_ok_and(|f| some_run(&f, f.root(), false))
+}
+
 /// mununu#1410 — the strict reading of a run's outcome, and the reason when it differs. The one
 /// place the ruling of 2026-12-30 (part 1) lives:
 ///
@@ -1158,7 +1198,9 @@ pub fn speaks_of_every_run(formula: &str) -> bool {
 /// | synthesis, with a `controller-does-not-enforce` or `controller-not-checked` note (mununu#1433, mununu#1420) | `holds` | `unknown` |
 /// | any, with a soundness caveat under which no pass transfers (mununu#1467, [`CaveatReading::NoPassTransfers`]: `--merge-clock-domains`) | `holds` | `unknown` |
 /// | RTL, with a soundness caveat under which only a pass about every run transfers ([`CaveatReading::OnlyAPassAboutEveryRunTransfers`]: a cut) | `holds`, some property that holds needs a run to exist | `unknown` |
-/// | any of the two rows above | `violated` | `violated`; under merged clocks the object says the trace is one of the merged model ([`RunVerdict::counterexample_model`]) |
+/// | any, under a caveat under which no pass transfers | `violated` | `violated`; under merged clocks the object says the trace is one of the merged model ([`RunVerdict::counterexample_model`]) |
+/// | RTL, with a soundness caveat under which only a pass about every run transfers (mununu#1484: `--cutpoint`, a black box, an `assume` of the source that was not applied) | `violated`, some violated property has a counterexample run (it is not an unreached `cover`, [`fails_only_for_lack_of_a_run`]) | `unknown`: the run may be one the design does not have |
+/// | the same | `violated`, every violated property is an unreached `cover` or `EF` | `violated` |
 ///
 /// A reset tied with a pin is not a declaration: `resets` is what counts. A pin that holds the
 /// design in reset is caught where the verdict is computed, on every surface. A pin that holds
@@ -1186,7 +1228,10 @@ pub fn speaks_of_every_run(formula: &str) -> bool {
 // synthesis row in
 // `x1433_a_realizable_beside_a_controller_that_does_not_enforce_is_a_strict_unknown`; the
 // caveat rows (every kind of [`SOUNDNESS_CAVEAT_READINGS`] and an unlisted one x every verb x
-// every outcome) in `x1467_a_holds_under_a_caveat_that_says_it_does_not_transfer_is_a_strict_unknown`.
+// every outcome) in `x1467_a_holds_under_a_caveat_that_says_it_does_not_transfer_is_a_strict_unknown`;
+// the `violated` row of a model with more runs than the design (every such kind x every verb
+// x a universal and an existential row) in
+// `x1484_a_violated_on_a_model_with_more_runs_than_the_design_is_a_strict_unknown`.
 fn strict_reading(
     outcome: PropertyVerdict,
     declared: &DeclaredInputs,
@@ -1293,11 +1338,61 @@ fn strict_reading(
             );
         }
     }
+    // mununu#1484 (the ruling of 2026-12-31) — the dual: on a model with every run of the
+    // design and more, a counterexample is a run of the model, and may be one of the runs
+    // the design does not have (a value a cut left free, a run an assumption that was not
+    // applied forbids). Only a violation that says "no run reaches this" transfers.
+    if outcome == PropertyVerdict::Violated
+        && let Some((kind, summary)) = rows.caveats.iter().find(|(kind, _)| {
+            caveat_reading(kind) == CaveatReading::OnlyAPassAboutEveryRunTransfers
+        })
+    {
+        let rests_on_a_run: Option<String> = match verb.property {
+            PropertyClass::NotRtl => None,
+            PropertyClass::UniversalSafety | PropertyClass::NotUniversalSafety => {
+                Some("the violation".to_string())
+            }
+            PropertyClass::ByFormula => {
+                let with_a_run: Vec<&str> = rows
+                    .violated
+                    .iter()
+                    .filter(|(_, formula)| !formula.is_some_and(fails_only_for_lack_of_a_run))
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                if with_a_run.is_empty() && rows.lists_properties {
+                    None
+                } else if with_a_run.is_empty() {
+                    Some("the violation".to_string())
+                } else {
+                    Some(format!(
+                        "the violation of {} of the {} violated ({})",
+                        with_a_run.len(),
+                        rows.violated.len(),
+                        listed(&with_a_run)
+                    ))
+                }
+            }
+        };
+        if let Some(what) = rests_on_a_run {
+            return (
+                PropertyVerdict::Unknown,
+                Some(format!(
+                    "the `violated` was computed under the `{kind}` caveat of this report \
+                     ({}), and {what} is shown by a run of the model: the model has runs the \
+                     design may not have, and the counterexample may be one of them, so the \
+                     strict reading is `unknown`. The note's `detail` says what was left free \
+                     or not applied and what in the request changes it; the trace is in the \
+                     report, to be checked against the design.",
+                    summary.trim_end_matches('.')
+                )),
+            );
+        }
+    }
     // Whether every violation of the run is noted as reading a register that starts at any
     // value, and how the reason names them.
     let all_from_free_start = if rows.lists_properties {
         !rows.violated.is_empty()
-            && rows.violated.iter().all(|name| {
+            && rows.violated.iter().all(|(name, _)| {
                 rows.from_free_start
                     .iter()
                     .any(|p| p.as_deref() == Some(name.as_str()))
@@ -1306,7 +1401,11 @@ fn strict_reading(
         !rows.from_free_start.is_empty()
     };
     let which = {
-        let names: Vec<&str> = rows.violated.iter().map(String::as_str).collect();
+        let names: Vec<&str> = rows
+            .violated
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
         if names.is_empty() {
             "the violation reads".to_string()
         } else {
@@ -2741,6 +2840,141 @@ mod tests {
         assert_eq!(seen, 2 * 9);
     }
 
+    /// mununu#1484 (the ruling of 2026-12-31) — a `violated` found on a model that has runs the
+    /// design does not have is not a strict `violated`. What varies is why the model has more
+    /// runs (the caveat's kind) and what the violated row says; the kinds are read from
+    /// [`SOUNDNESS_CAVEAT_READINGS`], so one added later is covered:
+    ///
+    /// | the caveat | the violated row | `outcome` | `strict_outcome` | parent commit |
+    /// |---|---|---|---|---|
+    /// | `control-slice` (`--cutpoint`), `blackbox-cut`, `dropped-immediate-assume`, `dropped-assume` (an `assume` of the source that was not applied) | an assertion (`AG`), a response, `AG EF` | `violated` | `unknown`, the caveat the reason | `violated` |
+    /// | the same | an unreached `cover` / `EF` of `sv verify-auto` | `violated` | `violated` | the same |
+    /// | the same, an assertion and an unreached `cover` both violated | | `violated` | `unknown`, the assertion named | `violated` |
+    /// | the same, on a single-property RTL verb (recoverability, liveness, justice, a game, `btor2 verify`) | the property | `violated` | `unknown` | `violated` |
+    /// | the same, on a verb that reads no RTL | | `violated` | `violated` | the same |
+    /// | a caveat under which no pass transfers (merged clocks) | any | `violated` | `violated`, the trace marked | the same |
+    /// | no caveat | any | `violated` | `violated` | the same |
+    #[test]
+    fn x1484_a_violated_on_a_model_with_more_runs_than_the_design_is_a_strict_unknown() {
+        const SAFE: &str = "nu X. ((q != 3) && [] X)";
+        const RESPONSE: &str = "nu X. (((!(req)) || (mu Y. ((ack) || [] Y))) && [] X)";
+        const AG_EF: &str = "nu X. ((mu Y. ((idle) || <> Y)) && [] X)";
+        const COVER: &str = "mu X. ((q == 3) || <> X)";
+        const GUARDED_COVER: &str = "mu X. ((mununu_assume_ok && (q == 3)) || <> X)";
+        for (formula, lacks_a_run) in [
+            (SAFE, false),
+            (RESPONSE, false),
+            (AG_EF, false),
+            (COVER, true),
+            (GUARDED_COVER, true),
+            ("not a formula", false),
+        ] {
+            assert_eq!(
+                fails_only_for_lack_of_a_run(formula),
+                lacks_a_run,
+                "{formula}"
+            );
+        }
+        let more_runs: Vec<&str> = SOUNDNESS_CAVEAT_READINGS
+            .iter()
+            .filter(|(_, r)| *r == CaveatReading::OnlyAPassAboutEveryRunTransfers)
+            .map(|(kind, _)| *kind)
+            .collect();
+        for kind in [
+            "control-slice",
+            "blackbox-cut",
+            "dropped-immediate-assume",
+            crate::adapter::slang::verify_auto::DROPPED_ASSUME,
+        ] {
+            assert!(more_runs.contains(&kind), "{kind}");
+        }
+        let resets = ["rst_n=low".to_string()];
+        let mut seen = 0;
+        for kind in &more_runs {
+            let note = json!({"kind": kind, "level": SOUNDNESS_CAVEAT,
+                              "summary": format!("what `{kind}` says.")});
+            for verb in VERDICT_VERBS {
+                let declared = if verb.rtl {
+                    DeclaredInputs::rtl(verb, &resets, &[])
+                } else {
+                    DeclaredInputs::not_rtl()
+                };
+                // (the violated rows, whether the strict reading keeps the `violated`)
+                let rows: Vec<(Vec<&str>, bool)> = match verb.property {
+                    PropertyClass::ByFormula => vec![
+                        (vec![SAFE], false),
+                        (vec![RESPONSE], false),
+                        (vec![AG_EF], false),
+                        (vec![COVER], true),
+                        (vec![GUARDED_COVER], true),
+                        (vec![COVER, SAFE], false),
+                    ],
+                    _ => vec![(vec![SAFE], !verb.rtl)],
+                };
+                for (formulas, kept) in rows {
+                    let report = |notes: Value| match verb.property {
+                        PropertyClass::ByFormula => json!({
+                            "properties": formulas.iter().enumerate().map(|(i, f)| json!({
+                                "name": format!("p{i}"), "formula": f, "outcome": "violated",
+                                "trace": {"steps": [1]},
+                            })).collect::<Vec<_>>(),
+                            "unsupported": [], "notes": notes,
+                        }),
+                        _ => json!({
+                            "outcome": "violated", "trace": {"steps": [1]},
+                            "lift_notes": notes,
+                        }),
+                    };
+                    let at = format!("`{}`, {kind}, {formulas:?}", verb.cli);
+                    let without = RunVerdict::derive(&report(json!([])), &declared);
+                    assert_eq!(
+                        (without.outcome, without.strict_outcome),
+                        (PropertyVerdict::Violated, PropertyVerdict::Violated),
+                        "{at}"
+                    );
+                    let with = RunVerdict::derive(&report(json!([note])), &declared);
+                    assert_eq!(with.outcome, PropertyVerdict::Violated, "{at}");
+                    if kept {
+                        assert_eq!(with.strict_outcome, PropertyVerdict::Violated, "{at}");
+                        assert_eq!(with.strict_reason, None, "{at}");
+                    } else {
+                        assert_eq!(with.strict_outcome, PropertyVerdict::Unknown, "{at}");
+                        let reason = with.strict_reason.as_deref().unwrap_or_default();
+                        assert!(reason.contains(&format!("`{kind}`")), "{at}: {reason}");
+                        assert!(reason.contains("may be one of them"), "{at}: {reason}");
+                        // Only the rows shown by a run are named.
+                        if formulas.len() == 2 {
+                            assert!(
+                                reason.contains("1 of the 2 violated (p1)"),
+                                "{at}: {reason}"
+                            );
+                        }
+                    }
+                    // The same note below the caveat level changes nothing.
+                    let info = RunVerdict::derive(
+                        &report(json!([{"kind": kind, "level": "info", "summary": "s"}])),
+                        &declared,
+                    );
+                    assert_eq!(info.strict_outcome, PropertyVerdict::Violated, "{at}");
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen >= more_runs.len() * VERDICT_VERBS.len());
+        // A model that lacks runs (merged clocks) keeps its `violated`, as before.
+        let merged = RunVerdict::derive(
+            &json!({
+                "properties": [{"name": "p", "formula": SAFE, "outcome": "violated",
+                                "trace": {"steps": [1]}}],
+                "unsupported": [],
+                "notes": [{"kind": "clock-domains-merged", "level": SOUNDNESS_CAVEAT,
+                           "summary": "merged."}],
+            }),
+            &DeclaredInputs::rtl(&VERDICT_VERBS[0], &resets, &[]),
+        );
+        assert_eq!(merged.strict_outcome, PropertyVerdict::Violated);
+    }
+
     /// mununu#1467 (the ruling of 2026-12-30) — the strict reading of a run whose report
     /// carries a soundness caveat. What varies is the caveat's kind; the cases are every kind
     /// of [`SOUNDNESS_CAVEAT_READINGS`] and one that is not in the table, on every verdict
@@ -2749,7 +2983,7 @@ mod tests {
     /// | reading of the kind | `holds` | `violated`, `unknown` |
     /// |---|---|---|
     /// | no pass transfers (`clock-domains-merged`, the clock-root kinds, `memory-past-the-end`, an unlisted kind) | strict `unknown`, the caveat named in the reason, on every verb | as without the note |
-    /// | only a pass about every run transfers (`control-slice`, `blackbox-cut`, `dropped-immediate-assume`) | strict `unknown` on an RTL verb whose pass needs a run to exist (recoverability, a game), and on `sv verify-auto` when a row that holds has a `<>`; as without the note otherwise | as without the note |
+    /// | only a pass about every run transfers (`control-slice`, `blackbox-cut`, `dropped-immediate-assume`, `dropped-assume`) | strict `unknown` on an RTL verb whose pass needs a run to exist (recoverability, a game), and on `sv verify-auto` when a row that holds has a `<>`; as without the note otherwise | `violated` (mununu#1484): strict `unknown` on an RTL verb, but for an unreached `cover` of `sv verify-auto`; `unknown`: as without the note |
     /// | withheld where computed, own rule | as without the note | as without the note |
     /// | any kind, the note at `info` | as without the note | as without the note |
     ///
@@ -2835,6 +3069,16 @@ mod tests {
                                     // mununu#1433's own row, pinned by its own test.
                                     CaveatReading::OwnRule => true,
                                 };
+                            // mununu#1484 — and a `violated` shown by a run of a model with
+                            // more runs than the design.
+                            let withdrawn = withdrawn
+                                || (outcome == "violated"
+                                    && level == SOUNDNESS_CAVEAT
+                                    && *reading == CaveatReading::OnlyAPassAboutEveryRunTransfers
+                                    && verb.rtl
+                                    && without.strict_outcome == PropertyVerdict::Violated
+                                    && !(verb.property == PropertyClass::ByFormula
+                                        && formula == COVER));
                             if withdrawn {
                                 assert_eq!(with.strict_outcome, PropertyVerdict::Unknown, "{at}");
                                 let reason = with.strict_reason.as_deref().unwrap_or_default();

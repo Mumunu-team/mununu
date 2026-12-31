@@ -88,7 +88,8 @@ A script that gates on mununu passes `--strict` and reads `verdict.strict_outcom
 | a synthesis whose controller failed its check and is withheld (`controller-does-not-enforce`, mununu#1471) | `unknown` | `unknown` |
 | a synthesis whose report carries a `controller-not-checked` note (mununu#1420) | `holds` | `unknown` |
 | any run whose report carries a soundness caveat that says no pass transfers to the design (mununu#1467: the merged-clock notes, `memory-past-the-end`, a caveat of a kind not listed below) | `holds` | `unknown` |
-| any run whose report carries a soundness caveat that says the model has runs the design lacks (`control-slice`, `blackbox-cut`, `dropped-immediate-assume`), and a property that holds needs a run to exist (it is not a universal safety assertion, and the verb's pass is not about every run) | `holds` | `unknown` |
+| any RTL run whose report carries a soundness caveat that says the model has runs the design lacks (`control-slice`, `blackbox-cut`, `dropped-immediate-assume`, `dropped-assume`), and a violated property that is not a `cover` or `EF` that was not reached (mununu#1484) | `violated` | `unknown` |
+| any run whose report carries a soundness caveat that says the model has runs the design lacks (`control-slice`, `blackbox-cut`, `dropped-immediate-assume`, `dropped-assume`), and a property that holds needs a run to exist (it is not a universal safety assertion, and the verb's pass is not about every run) | `holds` | `unknown` |
 
 #### A `holds` beside a caveat that says it does not transfer (mununu#1467)
 
@@ -99,11 +100,13 @@ A note at level `soundness-caveat` says the model the run decided on is not the 
 | the caveat | what it says | the strict reading of a `holds` |
 |---|---|---|
 | `clock-domains-merged`, `clock-rooted-at-black-box`, `clock-undriven`, `clock-constant`, `clock-multi-driven`; `memory-past-the-end` | the model is not shown to have every run of the design | `unknown`, on every verb |
-| `control-slice`, `blackbox-cut`, `dropped-immediate-assume` | the model has every run of the design and more | `holds` for a pass about every run (a universal safety assertion on `sv verify-auto`; `sv verify-liveness`, `btor2 verify`, `btor2 verify-liveness`, `--justice`); `unknown` for a pass that needs a run to exist (a `cover`, recoverability, `btor2 game`) |
+| `control-slice`, `blackbox-cut`, `dropped-immediate-assume`, `dropped-assume` (mununu#1484: a concurrent `assume` of the source that `sv verify-auto` was asked to apply and could not) | the model has every run of the design and more | `holds` for a pass about every run (a universal safety assertion on `sv verify-auto`; `sv verify-liveness`, `btor2 verify`, `btor2 verify-liveness`, `--justice`); `unknown` for a pass that needs a run to exist (a `cover`, recoverability, `btor2 game`) |
 | `disable-iff-never-enabled`, `held-in-reset`, `portfolio-soundness-alarm`, `portfolio-rescue-contradiction`; `assumptions-not-applied` (mununu#1468: the recoverability verbs report `unknown` beside it) | already withheld where it was computed | the rows decide |
 | `controller-does-not-enforce` | its own rule (mununu#1433, mununu#1471): the controller failed its check and is withheld, and `outcome` is `unknown` already | `unknown` |
 | `controller-not-checked` (a scope caveat, read by its kind) | its own rule (mununu#1420): the controller returned was not checked | `unknown` |
 | a soundness caveat of any other kind | not classified | `unknown` |
+
+**A `violated` beside a caveat that says the model has more runs than the design** (mununu#1484, the ruling of 2026-12-31): the counterexample may be one of the runs the design does not have (a value of a cut signal the logic behind it never produces, a run an assumption that was not applied excludes). `outcome` stays `violated`, with its trace. `strict_outcome` is `unknown`, with the caveat's kind and summary as `strict_reason`, on the RTL verbs (`sv verify-auto`, `sv verify-liveness`, `sv verify-recoverability`, `btor2 verify`, `btor2 verify-liveness`, `btor2 verify-recoverability`, `--justice`). The exception is a `cover` or an `EF` that was not reached (a formula with `<>` and no `[]`): it fails only for lack of a run, and a model with more runs has no fewer, so it stays a strict `violated`. `--assumes ignore` is a request, not a caveat: the rows are judged without the assumptions and a `violated` is strict.
 
 A `violated` is not withdrawn. Under a merged-clock caveat its counterexample is kept, and `counterexample_model` says which model it is a run of. A `verify` project's cut notes are not read by this rule (open).
 

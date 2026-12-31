@@ -129,7 +129,9 @@ fn try_pin_line(line: &str, want: &HashMap<&str, u64>) -> Option<String> {
     let line = match value {
         0 => format!("{nid} zero {sid} {sym}"),
         1 => format!("{nid} one {sid} {sym}"),
-        v => format!("{nid} constd {sid} {v}"),
+        // The name is kept, as on the two lines above (mununu#1464, round 6): the readers of
+        // the ties tell a pinned input from a constant of the design by it.
+        v => format!("{nid} constd {sid} {v} {sym}"),
     };
     Some(line)
 }

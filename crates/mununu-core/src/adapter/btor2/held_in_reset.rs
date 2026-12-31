@@ -29,7 +29,24 @@
 //! from the way one assumption is written ([`assumed_ties`], kept as the reading of the bare
 //! forms, which needs no engine).
 
-use crate::adapter::btor2::ast::{Btor2File, Nid, Node};
+//!
+//! Round 6 (the maintainer's rulings of 2026-12-31):
+//!
+//! - mununu#1464 — the tie question is asked of the CONDITION THAT LOADS THE REGISTERS, not
+//!   only of a one-bit input ([`load_condition_sites`]): a bit of a vector, a reduction, a
+//!   decoded field, a field of a packed struct, a condition that reads a register. A condition
+//!   the pinned inputs fix is tied with no question ([`tie_pinned_conditions`]); one the
+//!   applied assumptions may fix is decided on the model ([`implied_tie`]), whose questions are
+//!   asked of EVERY start state (a register with no initializer starts at any value), and
+//!   which also says when the condition never changes on a run (`$stable(rst_n)`).
+//! - mununu#1486 — a pin that selects a mode is not a reset: a tie does not hold the design
+//!   in reset while a register the property depends on still moves and has a reset of its
+//!   own that the run holds inactive ([`FrozenByTies::read_by`]), and a register the declared
+//!   reset brings to its start value is not left stale by a pin
+//!   ([`FrozenByTies::tied_not_declared`]). A declared reset under which no register is
+//!   loaded is said ([`declared_resets_that_load_nothing`]).
+
+use crate::adapter::btor2::ast::{Btor2File, Line, Nid, Node, Op};
 use crate::adapter::btor2::parser;
 use crate::adapter::btor2::ternary::{B0, B1, BX, Sim, State, Word, known};
 use std::collections::{HashMap, HashSet};
@@ -60,7 +77,27 @@ pub struct HeldInReset {
     /// The reading is then "once each register of `through` has been written", which the run
     /// is not shown to reach.
     pub unfollowed: Vec<String>,
+    /// `Some` when the tie is no named one-bit input but a condition that loads registers
+    /// (mununu#1464, round 6): what it loads and reads. `tie` then names it by
+    /// [`LOAD_CONDITION_PREFIX`], which is no name of the design.
+    pub condition: Option<LoadCondition>,
 }
+
+/// mununu#1464 (round 6) — a condition that loads registers, in the words a note uses.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoadCondition {
+    /// The registers whose load it selects, by name, sorted.
+    pub loads: Vec<String>,
+    /// The named signals it reads through operators (inputs, pinned inputs, registers), sorted.
+    pub reads: Vec<String>,
+    /// The pinned inputs that fix it, by name, when they do; empty when the applied
+    /// assumptions do.
+    pub pinned: Vec<String>,
+}
+
+/// The name a load condition is given as a tie and in the model of [`named_conditions`],
+/// followed by its node id. No signal of a design starts with it.
+pub const LOAD_CONDITION_PREFIX: &str = "mununu_load_condition_";
 
 /// mununu#1464 — what was shown of an input the applied assumptions hold at one level.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -73,6 +110,9 @@ pub enum TieStrength {
     /// Not decided: the question could not be answered (the reason), and with the input at
     /// that level the reading applies. The verdict is withheld on the possibility.
     Undecided(String),
+    /// At one level for the whole of each run that keeps the assumptions, at either level
+    /// (`$stable(rst_n)`, `!$changed(rst_n)`): no run passes through a change of it.
+    NeverChanges,
 }
 
 /// mununu#1464 — one input the applied assumptions hold at one level.
@@ -83,6 +123,9 @@ pub struct ImpliedTie {
     /// The assumptions, as a note names them.
     pub by: String,
     pub strength: TieStrength,
+    /// `Some` when what is tied is a load condition: its node and what it is. `signal` is
+    /// then its [`LOAD_CONDITION_PREFIX`] name.
+    pub condition: Option<(Nid, LoadCondition)>,
 }
 
 /// mununu#1431 — a tie that is no declared reset and that keeps the run from ever passing
@@ -103,6 +146,8 @@ pub struct TiedNotDeclared {
     /// the input there and the question was not answered (mununu#1464). A tie that starts
     /// late is not reported: the run can pass through the reset before it.
     pub strength: TieStrength,
+    /// As [`HeldInReset::condition`].
+    pub condition: Option<LoadCondition>,
 }
 
 /// What one tie does to the registers of the model.
@@ -145,6 +190,8 @@ pub struct FrozenByTies {
     strengths: HashMap<String, TieStrength>,
     /// mununu#1478 — the registers that run on their own and are not followed value by value.
     not_followed: Vec<Nid>,
+    /// The ties that are load conditions, by the name they were tied under.
+    conditions: HashMap<String, LoadCondition>,
 }
 
 /// Whether a tie of `tied_btor2` holds the design in reset, as far as the property over `atoms`
@@ -378,6 +425,7 @@ pub fn frozen_under(tied_btor2: &str, assumed: &[(String, u64, String)]) -> Opti
             value: *value,
             by: by.clone(),
             strength: TieStrength::Always,
+            condition: None,
         })
         .collect();
     frozen_under_ties(tied_btor2, &ties)
@@ -402,7 +450,8 @@ fn free_one_bit_inputs(tied_btor2: &str) -> HashSet<String> {
         .collect()
 }
 
-/// mununu#1464 — [`frozen_under`] for ties of any [`TieStrength`].
+/// mununu#1464 — [`frozen_under`] for ties of any [`TieStrength`], on one-bit inputs and on
+/// load conditions ([`ImpliedTie::condition`]).
 pub fn frozen_under_ties(tied_btor2: &str, assumed: &[ImpliedTie]) -> Option<FrozenByTies> {
     if assumed.is_empty() {
         return frozen_by_ties(tied_btor2);
@@ -410,13 +459,19 @@ pub fn frozen_under_ties(tied_btor2: &str, assumed: &[ImpliedTie]) -> Option<Fro
     let inputs = free_one_bit_inputs(tied_btor2);
     let applies: Vec<&ImpliedTie> = assumed
         .iter()
-        .filter(|t| inputs.contains(t.signal.as_str()) && t.value <= 1)
+        .filter(|t| t.value <= 1 && (t.condition.is_some() || inputs.contains(t.signal.as_str())))
         .collect();
     let pins: Vec<(String, u64)> = applies
         .iter()
+        .filter(|t| t.condition.is_none())
         .map(|t| (t.signal.clone(), t.value))
         .collect();
-    let (pinned, _) = crate::adapter::btor2::pin::pin_inputs_to_constants(tied_btor2, &pins);
+    let (mut pinned, _) = crate::adapter::btor2::pin::pin_inputs_to_constants(tied_btor2, &pins);
+    for t in &applies {
+        if let Some((nid, _)) = &t.condition {
+            pinned = tie_condition(&pinned, *nid, t.value == 1, &t.signal);
+        }
+    }
     let named: Vec<(String, String)> = applies
         .iter()
         .map(|t| (t.signal.clone(), t.by.clone()))
@@ -426,7 +481,586 @@ pub fn frozen_under_ties(tied_btor2: &str, assumed: &[ImpliedTie]) -> Option<Fro
         .iter()
         .map(|t| (t.signal.clone(), t.strength.clone()))
         .collect();
+    for t in &applies {
+        if let Some((_, what)) = &t.condition {
+            frozen.conditions.insert(t.signal.clone(), what.clone());
+        }
+    }
     Some(frozen)
+}
+
+/// The constants of a model that kept a name, by node, with their width: what a pin or a
+/// declared reset leaves of an input ([`crate::adapter::btor2::pin::pin_inputs_to_constants`]).
+fn named_constant_lines(btor2: &str) -> HashMap<Nid, (String, u32)> {
+    let widths: HashMap<&str, u32> = btor2
+        .lines()
+        .filter_map(|l| {
+            let t: Vec<&str> = l.split_whitespace().collect();
+            (t.len() >= 4 && t[1] == "sort" && t[2] == "bitvec")
+                .then(|| Some((t[0], t[3].parse().ok()?)))
+                .flatten()
+        })
+        .collect();
+    btor2
+        .lines()
+        .filter_map(|l| {
+            let t: Vec<&str> = l.split_whitespace().collect();
+            let (sort, name) = match t.as_slice() {
+                [_, "zero" | "one" | "ones", sort, name] => (sort, name),
+                [_, "constd" | "const" | "consth", sort, _, name] => (sort, name),
+                _ => return None,
+            };
+            (!name.starts_with(';'))
+                .then(|| Some((t[0].parse().ok()?, (name.to_string(), *widths.get(sort)?))))
+                .flatten()
+        })
+        .collect()
+}
+
+/// mununu#1464 (round 6) — one condition that loads registers: a one-bit operator node that
+/// selects what a register's next value is.
+#[derive(Debug, Clone)]
+pub struct ConditionSite {
+    pub nid: Nid,
+    /// [`LOAD_CONDITION_PREFIX`] and the node id.
+    pub name: String,
+    pub what: LoadCondition,
+    /// The inputs and registers it reads through operators only, by node.
+    pub leaves: HashSet<Nid>,
+    /// Its value under the constants of the model (the pins, the declared resets), when they
+    /// fix it whatever the registers and the free inputs are.
+    pub known: Option<bool>,
+    /// Whether it reads a pinned input wider than one bit.
+    reads_a_wide_pin: bool,
+    /// At each level (0, 1): whether holding it there gives some register it selects a next
+    /// value with a bit that is known, which is not known with the condition free.
+    pub loads_a_constant: [bool; 2],
+}
+
+/// mununu#1464 (round 6) — the conditions that load the registers of a model. What varies is
+/// what the reset condition of a design reads; the cases are enumerated from the next-state
+/// function of each register, where the condition is, whatever it reads:
+///
+/// | in the next value of a register | a site |
+/// |---|---|
+/// | the select of an `ite`, at any depth of the tree of `ite`s (`if (c) q <= K; else …`) | `c` |
+/// | an operand of a one-bit `and` / `or` / `not` of a one-bit register (`q <= c & d`, what a one-bit `if` becomes) | the operand |
+/// | the whole next value of a one-bit register (`rq <= rc[0]`: the condition under which it is loaded with 1) | the value |
+///
+/// A site is the operator node, with inversions and aliases taken off. One that is a named
+/// one-bit input, a register or a constant is no site: an input is tied by its name
+/// ([`frozen_under_ties`]), a register is followed by the simulation. One that reads a
+/// register it loads (`if (cnt == 7) cnt <= 0`, the select of a `case (state)`) is no site
+/// either: it is a step of the design, not a reset of it.
+///
+/// So the forms are not listed: `!rc[0]` is a `slice`, `|r3` a `redor`, `mode == 2'd0` an
+/// `eq`, a field of a packed struct a `slice`, `!(rst_n | never)` an `or` that reads a
+/// register. `btor2` is the text `file` was parsed from.
+// SOUNDNESS: a site is only ever a candidate for a tie, and a tie only withholds; a site that
+// is missed is the behaviour before. Cases: `x1464_the_conditions_that_load_the_registers`.
+pub fn load_condition_sites(btor2: &str, file: &Btor2File) -> Vec<ConditionSite> {
+    let by_nid: HashMap<Nid, &Line> = file.lines.iter().map(|l| (l.nid, l)).collect();
+    let one_bit = |sort: &Nid| parser::bv_width(file, *sort) == Some(1);
+    let sim = Sim::new(file);
+    // The operator behind inversions and no-op aliases.
+    let bare = |mut n: Nid| -> Nid {
+        for _ in 0..64 {
+            match by_nid.get(&n).map(|l| (&l.node, &l.immediates)) {
+                Some((
+                    Node::Op {
+                        op: Op::Not, args, ..
+                    },
+                    _,
+                )) if args.len() == 1 => {
+                    n = args[0].nid();
+                }
+                Some((
+                    Node::Op {
+                        op: Op::Uext, args, ..
+                    },
+                    imm,
+                )) if args.len() == 1 && imm.first() == Some(&0) => {
+                    n = args[0].nid();
+                }
+                _ => break,
+            }
+        }
+        n
+    };
+    let is_site = |n: Nid| matches!(by_nid.get(&n).map(|l| &l.node), Some(Node::Op { sort, .. }) if one_bit(sort));
+    // Each site with the registers it selects the load of, in file order of the registers.
+    let mut selects: Vec<(Nid, Vec<Nid>)> = Vec::new();
+    for cell in sim.cells.iter().filter(|c| c.memory.is_none()) {
+        let Some(next) = cell.next else {
+            continue;
+        };
+        let mut found: Vec<Nid> = Vec::new();
+        if cell.width == 1 {
+            found.push(bare(next.nid()));
+        }
+        let mut seen: HashSet<Nid> = HashSet::new();
+        let mut stack = vec![next.nid()];
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            let Some(line) = by_nid.get(&n) else {
+                continue;
+            };
+            let Node::Op { op, args, sort, .. } = &line.node else {
+                continue;
+            };
+            match op {
+                Op::Ite if args.len() == 3 => {
+                    found.push(bare(args[0].nid()));
+                    stack.push(args[1].nid());
+                    stack.push(args[2].nid());
+                }
+                Op::Uext if args.len() == 1 && line.immediates.first() == Some(&0) => {
+                    stack.push(args[0].nid());
+                }
+                Op::And | Op::Or | Op::Not if one_bit(sort) => {
+                    for a in args {
+                        found.push(bare(a.nid()));
+                        stack.push(a.nid());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for site in found.into_iter().filter(|n| is_site(*n)) {
+            match selects.iter_mut().find(|(n, _)| *n == site) {
+                Some((_, cells)) if !cells.contains(&cell.nid) => cells.push(cell.nid),
+                Some(_) => {}
+                None => selects.push((site, vec![cell.nid])),
+            }
+        }
+    }
+    if selects.is_empty() {
+        return Vec::new();
+    }
+    let constants = named_constant_lines(btor2);
+    let symbols = parser::collect_symbols(file);
+    let registers = parser::canonical_register_names(file);
+    let none = HashMap::new();
+    let any = sim.any_state();
+    let free = sim.eval(&any, &none);
+    let bit = |values: &HashMap<Nid, Word>, n: Nid| match values.get(&n).map(Vec::as_slice) {
+        Some([B0]) => Some(false),
+        Some([B1]) => Some(true),
+        _ => None,
+    };
+    let next_of: HashMap<Nid, Nid> = sim
+        .cells
+        .iter()
+        .filter_map(|c| Some((c.nid, c.next?.nid())))
+        .collect();
+    selects
+        .into_iter()
+        .filter_map(|(nid, cells)| {
+            // What the site reads, through operators only.
+            let mut leaves: HashSet<Nid> = HashSet::new();
+            let mut reads: Vec<String> = Vec::new();
+            let mut reads_a_wide_pin = false;
+            let mut pinned: Vec<String> = Vec::new();
+            let mut seen: HashSet<Nid> = HashSet::new();
+            let mut stack = vec![nid];
+            while let Some(n) = stack.pop() {
+                if !seen.insert(n) {
+                    continue;
+                }
+                match by_nid.get(&n).map(|l| &l.node) {
+                    Some(Node::Op { args, .. }) => stack.extend(args.iter().map(|a| a.nid())),
+                    Some(Node::Input { .. }) => {
+                        leaves.insert(n);
+                        reads.extend(symbols.get(&n).cloned());
+                    }
+                    Some(Node::State { .. }) => {
+                        leaves.insert(n);
+                        reads.extend(registers.get(&n).or_else(|| symbols.get(&n)).cloned());
+                    }
+                    Some(Node::Const { .. }) => {
+                        if let Some((name, width)) = constants.get(&n) {
+                            reads.push(name.clone());
+                            pinned.push(name.clone());
+                            reads_a_wide_pin |= *width > 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // A step of the design, not a reset of it.
+            if cells.iter().any(|c| leaves.contains(c)) {
+                return None;
+            }
+            let known = bit(&free, nid);
+            let loads_at = |level: u8| {
+                let held: HashMap<Nid, Word> = HashMap::from([(nid, vec![level])]);
+                let values = sim.eval(&any, &held);
+                cells.iter().filter_map(|c| next_of.get(c)).any(|n| {
+                    match (values.get(n), free.get(n)) {
+                        (Some(with), Some(without)) => {
+                            with.iter().zip(without).any(|(w, f)| *w != BX && *f == BX)
+                        }
+                        _ => false,
+                    }
+                })
+            };
+            let loads_a_constant = if known.is_some() {
+                [false, false]
+            } else {
+                [loads_at(B0), loads_at(B1)]
+            };
+            let mut loads: Vec<String> = cells
+                .iter()
+                .filter_map(|c| registers.get(c).or_else(|| symbols.get(c)).cloned())
+                .collect();
+            loads.sort();
+            loads.dedup();
+            reads.sort();
+            reads.dedup();
+            pinned.sort();
+            pinned.dedup();
+            Some(ConditionSite {
+                nid,
+                name: format!("{LOAD_CONDITION_PREFIX}{nid}"),
+                what: LoadCondition {
+                    loads,
+                    reads,
+                    pinned: if known.is_some() { pinned } else { Vec::new() },
+                },
+                leaves,
+                known,
+                reads_a_wide_pin,
+                loads_a_constant,
+            })
+        })
+        .collect()
+}
+
+/// `btor2` with the node `nid` (a one-bit operator) replaced by the constant `value`, under
+/// the name `name`: the tie of a load condition, written as
+/// [`crate::adapter::btor2::pin::pin_inputs_to_constants`] writes the tie of an input, so
+/// that [`frozen_by_ties`] reads both the same way. A node id the text does not have leaves
+/// it as it is.
+pub fn tie_condition(btor2: &str, nid: Nid, value: bool, name: &str) -> String {
+    let id = nid.to_string();
+    let mut out = String::with_capacity(btor2.len() + 32);
+    for line in btor2.lines() {
+        let mut tokens = line.split_whitespace();
+        match (tokens.next(), tokens.next(), tokens.next()) {
+            (Some(first), Some(_), Some(sort)) if first == id => {
+                out.push_str(&format!(
+                    "{id} {} {sort} {name}",
+                    if value { "one" } else { "zero" }
+                ));
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// mununu#1464 (round 6) — `model_btor2` with a name for each load condition the applied
+/// assumptions may fix, and those conditions: the sites of [`load_condition_sites`] that the
+/// constants of the model do not fix, that load a constant at one level at least, and that
+/// read an input or a register the assumption monitor reads
+/// ([`crate::adapter::btor2::assume_monitor::ASSUME_OK_SYMBOL`], through registers too). The
+/// name is a no-op alias appended to the model, so a question of [`implied_tie_questions`]
+/// can read the condition. With no monitor, or no such site: the model as it is, and none.
+pub fn named_conditions(model_btor2: &str) -> (String, Vec<ConditionSite>) {
+    use crate::adapter::btor2::assume_monitor::ASSUME_OK_SYMBOL;
+    let unchanged = || (model_btor2.to_string(), Vec::new());
+    let Ok(file) = parser::parse(model_btor2) else {
+        return unchanged();
+    };
+    let monitored = file
+        .lines
+        .iter()
+        .any(|l| matches!(&l.node, Node::Op { symbol: Some(s), .. } if s == ASSUME_OK_SYMBOL));
+    if !monitored {
+        return unchanged();
+    }
+    let cone =
+        crate::adapter::btor2::dep_graph::cone_leaf_nids(&file, &[ASSUME_OK_SYMBOL.to_string()]);
+    let sites: Vec<ConditionSite> = load_condition_sites(model_btor2, &file)
+        .into_iter()
+        .filter(|s| s.known.is_none() && s.loads_a_constant.contains(&true))
+        .filter(|s| s.leaves.iter().any(|l| cone.contains(l)))
+        .collect();
+    if sites.is_empty() {
+        return unchanged();
+    }
+    let sort_of: HashMap<Nid, Nid> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::Op { sort, .. } => Some((l.nid, *sort)),
+            _ => None,
+        })
+        .collect();
+    let mut next = file.lines.iter().map(|l| l.nid).max().unwrap_or(0) + 1;
+    let mut named = model_btor2.to_string();
+    if !named.ends_with('\n') {
+        named.push('\n');
+    }
+    for site in &sites {
+        if let Some(sort) = sort_of.get(&site.nid) {
+            named.push_str(&format!(
+                "{next} uext {sort} {} 0 {}\n",
+                site.nid, site.name
+            ));
+            next += 1;
+        }
+    }
+    (named, sites)
+}
+
+/// mununu#1464 (round 6) — `tied_btor2` with each load condition the pinned inputs fix tied
+/// at the value they give it, and what each is, by the name it is tied under: the sites of
+/// [`load_condition_sites`] that have one value whatever the registers and the free inputs
+/// are, and that read a pinned input wider than one bit (`--pin ctrl=0` under `if (!ctrl[3])`,
+/// `--pin mode=0` under `if (mode == 2'd0)`). `None` when the model has no such site (the
+/// usual case: no input wider than one bit is pinned).
+///
+/// A condition that reads one-bit ties only is not tied here: the tie of the input is
+/// followed as it was. No engine question: the value is the pins'.
+// SOUNDNESS: the condition has that value at every cycle of every run of the model (the
+// three-valued evaluation with every register and every free input unknown, the argument at
+// `Sim::eval`), so tying it changes no run. The readers only withhold. Cases:
+// `x1464_a_reset_condition_a_pinned_wide_input_fixes_is_a_tie`.
+pub fn tie_pinned_conditions(tied_btor2: &str) -> Option<(String, HashMap<String, LoadCondition>)> {
+    if !named_constant_lines(tied_btor2)
+        .values()
+        .any(|(_, width)| *width > 1)
+    {
+        return None;
+    }
+    let file = parser::parse(tied_btor2).ok()?;
+    let fixed: Vec<ConditionSite> = load_condition_sites(tied_btor2, &file)
+        .into_iter()
+        .filter(|s| s.known.is_some() && s.reads_a_wide_pin)
+        .collect();
+    if fixed.is_empty() {
+        return None;
+    }
+    let mut text = tied_btor2.to_string();
+    let mut what = HashMap::new();
+    for site in fixed {
+        text = tie_condition(&text, site.nid, site.known == Some(true), &site.name);
+        what.insert(site.name, site.what);
+    }
+    Some((text, what))
+}
+
+/// mununu#1486 — the declared resets of `tied_btor2` under which no register is loaded:
+/// `(name, the value the run holds it at, whether that value loads a register)`, in the order
+/// of `declared`. A declared reset is held at its inactive level for the whole run; when its
+/// active level loads no register, the declaration resets nothing, and all it does is tie the
+/// input (`--reset go=high` on an input that enables a counter). When the level the run
+/// holds it at does load one, the declaration may have the wrong level (`--reset rst_n=high`
+/// on `if (!rst_n)`); a register an input sets and nothing clears (`seen <= seen | en`) reads
+/// the same way, so the note says "if it is a reset".
+///
+/// The active level **loads** a register when, for some values of the other inputs, the
+/// register's next value has a bit that is fixed because of that level: walking the tree of
+/// `ite`s of the next value with the reset active, taking the branch a select has when it is
+/// known and both when it is not, a value with a known bit is reached either through a
+/// select the reset decides, or is itself a value the inactive level does not give.
+///
+/// | the next value of some register | loads? |
+/// |---|---|
+/// | `if (!rst_n) q <= K; else …` | yes |
+/// | `if (ce) begin if (!rst_n) q <= K; … end` (a reset under an enable) | yes |
+/// | `s1 <= rst_n` (the first stage of a synchroniser), `q <= rst_n & d` | yes |
+/// | `if (go && q != 3) q <= q + 1` (`go` declared as a reset) | no |
+/// | `if (clr) q <= 0`, `clr` another input (`go` declared) | no: the constant is not `go`'s |
+/// | no register reads the input | no |
+/// | an input that sets a register nothing clears (`seen <= seen \| en`), declared high | yes: a constant is loaded, as a set does |
+/// | `if (!rst_n) q <= K`, declared `rst_n=high` | no at the declared level, yes at the level the run holds: the wrong level |
+///
+/// engine: none. Two three-valued evaluations of the model per declared reset (its two
+/// levels, every register and every other free input unknown) and a walk of each register's
+/// next value.
+// SOUNDNESS: informative only (a note; no verdict reads it). Cases:
+// `x1486_a_declared_reset_under_which_no_register_is_loaded_is_said`.
+pub fn declared_resets_that_load_nothing(
+    tied_btor2: &str,
+    declared: &[String],
+) -> Vec<(String, u64, bool)> {
+    if declared.is_empty() {
+        return Vec::new();
+    }
+    let Ok(file) = parser::parse(tied_btor2) else {
+        return Vec::new();
+    };
+    let by_nid: HashMap<Nid, &Line> = file.lines.iter().map(|l| (l.nid, l)).collect();
+    let fall = crate::adapter::btor2::both_edges::FALL_SUFFIX;
+    let ties = named_constant_lines(tied_btor2);
+    let sim = Sim::new(&file);
+    let any = sim.any_state();
+    let as_tied = sim.eval(&any, &HashMap::new());
+    let bit = |values: &HashMap<Nid, Word>, n: Nid| match values.get(&n).map(Vec::as_slice) {
+        Some([B0]) => Some(false),
+        Some([B1]) => Some(true),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for name in declared {
+        // The input and its copy for the falling edge (mununu#1466).
+        let nodes: Vec<Nid> = ties
+            .iter()
+            .filter(|(_, (n, width))| {
+                *width == 1 && (n == name || n.strip_suffix(fall) == Some(name.as_str()))
+            })
+            .map(|(nid, _)| *nid)
+            .collect();
+        // Not a tie of this model: nothing is said of it here.
+        let Some(held_at) = nodes.first().and_then(|n| bit(&as_tied, *n)) else {
+            continue;
+        };
+        let held: HashMap<Nid, Word> = nodes
+            .iter()
+            .map(|n| (*n, vec![if held_at { B0 } else { B1 }]))
+            .collect();
+        let other_level = sim.eval(&any, &held);
+        // Whether some register is loaded with the input at the level of `at`, which it is
+        // not with the input at the level of `away`.
+        let loads = |at: &HashMap<Nid, Word>, away: &HashMap<Nid, Word>| -> bool {
+            let mut visited: HashSet<(Nid, bool)> = HashSet::new();
+            for cell in &sim.cells {
+                let Some(next) = cell.next else {
+                    continue;
+                };
+                let mut stack: Vec<(Nid, bool)> = vec![(next.nid(), false)];
+                while let Some((n, through)) = stack.pop() {
+                    if !visited.insert((n, through)) {
+                        continue;
+                    }
+                    let fixed_by_the_level = match (at.get(&n), away.get(&n)) {
+                        (Some(a), Some(i)) => a
+                            .iter()
+                            .zip(i)
+                            .any(|(a, i)| *a != BX && (through || a != i)),
+                        _ => false,
+                    };
+                    if fixed_by_the_level {
+                        return true;
+                    }
+                    let Some(line) = by_nid.get(&n) else {
+                        continue;
+                    };
+                    match &line.node {
+                        Node::Op {
+                            op: Op::Ite, args, ..
+                        } if args.len() == 3 => {
+                            let select = args[0];
+                            let read = |values: &HashMap<Nid, Word>| {
+                                bit(values, select.nid()).map(|b| b != select.is_negated())
+                            };
+                            match read(at) {
+                                Some(taken) => stack.push((
+                                    args[if taken { 1 } else { 2 }].nid(),
+                                    through || read(away) != Some(taken),
+                                )),
+                                None => {
+                                    stack.push((args[1].nid(), through));
+                                    stack.push((args[2].nid(), through));
+                                }
+                            }
+                        }
+                        Node::Op {
+                            op: Op::Uext, args, ..
+                        } if args.len() == 1 && line.immediates.first() == Some(&0) => {
+                            stack.push((args[0].nid(), through));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        };
+        if !loads(&other_level, &as_tied) {
+            out.push((
+                name.clone(),
+                u64::from(held_at),
+                loads(&as_tied, &other_level),
+            ));
+        }
+    }
+    out
+}
+
+/// The kind of [`declared_reset_loads_nothing_note`].
+pub const DECLARED_RESET_LOADS_NOTHING: &str = "declared-reset-loads-nothing";
+
+/// mununu#1486 — the note of a declared reset under which no register is loaded
+/// ([`declared_resets_that_load_nothing`]): what the declaration did, and what to change.
+pub fn declared_reset_loads_nothing_note(
+    idle: &[(String, u64, bool)],
+) -> crate::adapter::slang::verify_auto::VerificationNote {
+    let level = |held_at: u64| if held_at == 1 { "low" } else { "high" };
+    let other = |held_at: u64| if held_at == 1 { "high" } else { "low" };
+    let shown = idle
+        .iter()
+        .map(|(name, held_at, _)| {
+            format!(
+                "`{name}` (`--reset {name}={}`, held at {held_at})",
+                level(*held_at)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The declarations at the wrong level: registers are loaded where the run holds the
+    // input, so the other declaration is the one to write.
+    let wrong_level: Vec<String> = idle
+        .iter()
+        .filter(|(_, _, loaded_where_held)| *loaded_where_held)
+        .map(|(name, held_at, _)| {
+            format!(
+                "`{name}` loads registers with constants at {held_at}, the level this run \
+                 holds it at: if it is a reset, the declaration has the wrong level, write \
+                 `--reset {name}={}`; if it is not, drop its `--reset` (API `resets`) entry",
+                other(*held_at)
+            )
+        })
+        .collect();
+    let not_a_reset: Vec<String> = idle
+        .iter()
+        .filter(|(_, _, loaded_where_held)| !*loaded_where_held)
+        .map(|(name, _, _)| format!("`{name}`"))
+        .collect();
+    let mut advice = wrong_level;
+    if !not_a_reset.is_empty() {
+        advice.push(format!(
+            "{} loads no register at either level: drop its `--reset` (API `resets`) entry, \
+             or, if the design is meant to run with it tied, say so with `--pin NAME=VALUE` \
+             (API `pins`)",
+            not_a_reset.join(", ")
+        ));
+    }
+    crate::adapter::slang::verify_auto::VerificationNote {
+        kind: DECLARED_RESET_LOADS_NOTHING.to_string(),
+        level: crate::adapter::slang::verify_auto::NoteLevel::ScopeCaveat,
+        summary: format!(
+            "{} declared reset(s) reset nothing: {shown}. No register of the design is loaded \
+             when the input is at its declared active level, so the declaration only ties the \
+             input for the whole run, as a `--pin` (API `pins`) would, and the runs on which \
+             it has the other value are not examined",
+            idle.len()
+        ),
+        detail: format!(
+            "A declared reset is applied before the run starts and held at its inactive level \
+             during it. For an input that is no reset at that level this removes every run on \
+             which the input has its other value, and a failure that needs that value is not \
+             found. {}. The active level is the one at which the reset branch of the RTL is \
+             taken: `if (!NAME)` is active low, `if (NAME)` active high.",
+            advice.join("; ")
+        ),
+        items: idle.iter().map(|(name, _, _)| name.clone()).collect(),
+        property: None,
+    }
 }
 
 /// mununu#1464 — the free one-bit inputs of `model_btor2` the applied assumptions read: the
@@ -464,13 +1098,17 @@ pub fn inputs_the_assumptions_read(model_btor2: &str) -> Vec<String> {
     out
 }
 
-/// What [`implied_tie`] found for one input.
+/// What [`implied_tie`] found for one input or load condition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Implied {
     /// The assumptions hold it at this value, at every cycle or from some cycle on.
     Tied(u64, TieStrength),
-    /// Some run that keeps the assumptions has it at 0 infinitely often, and some run at 1.
+    /// Some run that keeps the assumptions has it at 0 infinitely often, and some run at 1,
+    /// and some run has it at both values.
     Free,
+    /// Each value is taken by some run that keeps the assumptions, and no such run has both:
+    /// the signal never changes on a run (`$stable(rst_n)`).
+    NeverChanges,
     /// No run keeps the assumptions for ever, so they fix nothing: the contradiction is
     /// reported where the consistency of the assumptions is (mununu#1449).
     NoRun,
@@ -478,74 +1116,116 @@ pub enum Implied {
     Undecided(String),
 }
 
-/// mununu#1464 — the questions [`implied_tie`] asks about the input `signal`, in the syntax
-/// of [`crate::mu_calculus::parser`], with `ok` the assumption monitor's signal:
-/// `[some run that keeps the assumptions for ever has signal == 0 at some cycle, the same
-/// with 1, some such run has signal == 0 infinitely often, the same with 1]`.
-pub fn implied_tie_questions(signal: &str) -> [String; 4] {
+/// mununu#1464 — the questions [`implied_tie`] asks about the one-bit signal `signal`.
+///
+/// Each is a statement about EVERY run from EVERY start state, in the syntax of
+/// [`crate::mu_calculus::parser`], with `ok` the assumption monitor's signal: the engine's
+/// "holds" is "holds at every start state", so "some run does X" is asked as its negation,
+/// "no run does X" (round 6: asked as "some run does X", the question was answered "no" as
+/// soon as one start state had no such run, and a model with a register that has no
+/// initializer has a start state at which the assumptions are already broken).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TieQuestions {
+    /// `[v]`: no run that keeps the assumptions for ever has `signal == v` at any cycle.
+    pub never: [String; 2],
+    /// `[v]`: no run that keeps the assumptions for ever has `signal == v` infinitely often.
+    pub never_again: [String; 2],
+    /// `[v]`: no run that keeps the assumptions for ever has `signal == v` at a cycle and
+    /// the other value at a later one.
+    pub never_leaves: [String; 2],
+}
+
+/// The [`TieQuestions`] of `signal`.
+pub fn implied_tie_questions(signal: &str) -> TieQuestions {
     let ok = crate::adapter::btor2::assume_monitor::ASSUME_OK_SYMBOL;
-    // `EF (ok ∧ signal = v ∧ EG ok)`.
-    let once =
-        |v: u8| format!("mu Y. (({ok} && (({signal} == {v}) && (nu Z. ({ok} && <> Z)))) || <> Y)");
-    // `E (G ok ∧ GF signal = v)`.
-    let again = |v: u8| format!("nu Z. (mu Y. ({ok} && ((({signal} == {v}) && <> Z) || <> Y)))");
-    [once(0), once(1), again(0), again(1)]
+    // `AF ¬ok`: every run from here breaks an assumption.
+    let breaks = format!("(mu Z. ((!({ok})) || [] Z))");
+    // `AG ¬(ok ∧ signal = v ∧ EG ok)`.
+    let never =
+        |v: u8| format!("nu Y. ((((!({ok})) || ((!({signal} == {v})) || {breaks}))) && [] Y)");
+    // The dual of `E (G ok ∧ GF signal = v)`.
+    let never_again =
+        |v: u8| format!("mu Z. (nu Y. ((!({ok})) || (((!({signal} == {v})) || [] Z) && [] Y)))");
+    // `AG (ok ∧ signal = v → AX AG ¬(ok ∧ signal = 1 - v ∧ EG ok))`.
+    let never_leaves = |v: u8| {
+        format!(
+            "nu Y. ((((!({ok})) || ((!({signal} == {v})) || [] (nu W. ((((!({ok})) || \
+             ((!({signal} == {})) || {breaks}))) && [] W))))) && [] Y)",
+            1 - v
+        )
+    };
+    TieQuestions {
+        never: [never(0), never(1)],
+        never_again: [never_again(0), never_again(1)],
+        never_leaves: [never_leaves(0), never_leaves(1)],
+    }
 }
 
 /// mununu#1464 — what the applied assumptions, the pins and the declared resets of a run
-/// imply together for the one-bit input `signal`: whether every run that keeps the
-/// assumptions for ever has it at one value, at every cycle or from some cycle on.
+/// imply together for the one-bit signal `signal` (a free input, or a load condition under
+/// the name [`named_conditions`] gives it): whether every run that keeps the assumptions for
+/// ever has it at one value, at every cycle or from some cycle on, or never changes it.
 ///
 /// `holds` decides one formula of [`implied_tie_questions`] on the model the verdicts are
 /// computed on (the monitor in, the pins and the declared resets tied): `Ok(true)` when the
-/// formula holds at the start states, `Ok(false)` when it does not, `Err` with the reason when
-/// it gives no answer. The questions are asked in order and only as far as needed.
+/// formula holds at every start state, `Ok(false)` when it does not, `Err` with the reason
+/// when it gives no answer. The questions are asked in order and only as far as needed.
 ///
-/// | some run has `signal == 0` | some run has `signal == 1` | read as |
+/// | no run has `signal == 0` | no run has `signal == 1` | read as |
 /// |---|---|---|
-/// | no | no | no run keeps the assumptions: [`Implied::NoRun`] |
-/// | no | yes | tied to 1 at every cycle |
-/// | yes | no | tied to 0 at every cycle |
-/// | yes | yes | asked again with "infinitely often": one "no" is a tie from some cycle on, two "yes" is [`Implied::Free`] |
+/// | yes | yes | no run keeps the assumptions: [`Implied::NoRun`] |
+/// | yes | no | tied to 1 at every cycle |
+/// | no | yes | tied to 0 at every cycle |
+/// | no | no | asked again with "infinitely often": one "no run" is a tie from some cycle on; none, asked whether a run can leave a value: no run can is [`Implied::NeverChanges`], else [`Implied::Free`] |
 /// | not answered | | [`Implied::Undecided`] |
 ///
 /// It covers every way of writing the tie, because the way is not read: `rst_n |-> 1'b0`,
 /// `!(rst_n && 1'b1)`, a wire or an `always_comb` of the input, two assumptions that fix it
 /// between them (`rst_n == en` and `!en`), an assumption and a pin (`rst_n || go` with
-/// `--pin go=0`), a register copy (`r1 <= rst_n` and `!r1`), and `started |-> !rst_n`, which
-/// leaves the input free at the first cycle only.
+/// `--pin go=0`), a register copy with or without an initializer (`r1 <= rst_n` and `!r1`),
+/// `started |-> !rst_n`, which leaves the input free at the first cycle only, and
+/// `$stable(rst_n)`, which leaves it at either level and never lets it change.
 ///
 /// engine: `exact-symbolic` (full-state ROBDD, bit-blast μ-fixpoint, the inputs the
 /// questions read sampled into the state), on the cone of the assumption monitor and the
-/// input; role: decider of the tie, which guards a `holds` and never makes one. The caller
-/// asks only about an input whose tie would change what a row reports.
+/// signal; role: decider of the tie, which guards a `holds` and never makes one. The caller
+/// asks only about a signal whose tie would change what a row reports.
 // SOUNDNESS: a tie is reported only when the engine shows that no run keeping the
-// assumptions for ever has the input at the other value (at any cycle, or infinitely often),
-// so tying it in a copy of the model removes no such run from some cycle on; the readers
-// ([`FrozenByTies::read_by`], [`FrozenByTies::tied_not_declared`]) only turn a `holds` into
-// `unknown`, and the second is not asked of a tie that starts late. An undecided input is
-// read at both levels and withholds on the possibility, never keeps a `holds`. Cases: the
-// ways of writing a tie of the issue, the controls that must not be read as one, and an
-// engine that gives no answer, in `x1464_a_reset_the_assumptions_tie_is_read_whatever_the_way_it_is_written`.
+// assumptions for ever, from any start state, has the signal at the other value (at any
+// cycle, or infinitely often), so tying it in a copy of the model removes no such run from
+// some cycle on; the readers ([`FrozenByTies::read_by`], [`FrozenByTies::tied_not_declared`])
+// only turn a `holds` into `unknown`, and the second is not asked of a tie that starts late.
+// An undecided signal is read at both levels and withholds on the possibility, never keeps a
+// `holds`. Cases: the ways of writing a tie of the issue, the controls that must not be read
+// as one, and an engine that gives no answer, in
+// `x1464_a_reset_the_assumptions_tie_is_read_whatever_the_way_it_is_written`; what the
+// reset condition reads, a register with no initializer and a signal that never changes, in
+// `x1464_the_tie_is_asked_of_the_condition_that_loads_the_registers`.
 pub fn implied_tie(signal: &str, holds: &mut dyn FnMut(&str) -> Result<bool, String>) -> Implied {
-    let [once0, once1, again0, again1] = implied_tie_questions(signal);
-    let (some0, some1) = match (holds(&once0), holds(&once1)) {
+    let q = implied_tie_questions(signal);
+    let (never0, never1) = match (holds(&q.never[0]), holds(&q.never[1])) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(why), _) | (_, Err(why)) => return Implied::Undecided(why),
     };
-    match (some0, some1) {
-        (false, false) => Implied::NoRun,
-        (false, true) => Implied::Tied(1, TieStrength::Always),
-        (true, false) => Implied::Tied(0, TieStrength::Always),
-        (true, true) => match (holds(&again0), holds(&again1)) {
-            (Ok(true), Ok(true)) => Implied::Free,
-            (Ok(false), Ok(true)) => Implied::Tied(1, TieStrength::FromSomeCycleOn),
-            (Ok(true), Ok(false)) => Implied::Tied(0, TieStrength::FromSomeCycleOn),
-            // Each value recurs on no run, and each occurs on some run that keeps the
-            // assumptions for ever: the two answers disagree.
-            (Ok(false), Ok(false)) => Implied::Undecided(
-                "the answers of the engine to the four questions contradict each other".to_string(),
+    match (never0, never1) {
+        (true, true) => Implied::NoRun,
+        (true, false) => Implied::Tied(1, TieStrength::Always),
+        (false, true) => Implied::Tied(0, TieStrength::Always),
+        (false, false) => match (holds(&q.never_again[0]), holds(&q.never_again[1])) {
+            (Ok(true), Ok(false)) => Implied::Tied(1, TieStrength::FromSomeCycleOn),
+            (Ok(false), Ok(true)) => Implied::Tied(0, TieStrength::FromSomeCycleOn),
+            // Each value is taken on some run that keeps the assumptions for ever, and
+            // neither recurs on any: the answers disagree.
+            (Ok(true), Ok(true)) => Implied::Undecided(
+                "the answers of the engine to the questions contradict each other".to_string(),
             ),
+            (Ok(false), Ok(false)) => {
+                match (holds(&q.never_leaves[0]), holds(&q.never_leaves[1])) {
+                    (Ok(true), Ok(true)) => Implied::NeverChanges,
+                    (Ok(_), Ok(_)) => Implied::Free,
+                    (Err(why), _) | (_, Err(why)) => Implied::Undecided(why),
+                }
+            }
             (Err(why), _) | (_, Err(why)) => Implied::Undecided(why),
         },
     }
@@ -585,8 +1265,33 @@ fn shown(word: &[u8]) -> String {
 
 /// What each tie of the model does to its registers. `None` when the model has no tie that a
 /// register reads (the usual case with nothing declared and nothing pinned).
+///
+/// A tie is a one-bit input the run holds (a declared reset, a pin), or a load condition the
+/// pinned inputs fix ([`tie_pinned_conditions`], mununu#1464 round 6): the one place every
+/// reader of the ties passes through (`sv verify-auto`, the recoverability verbs).
 pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
-    // The ties, as `pin` writes them: `<nid> one|zero <sort> <name>`.
+    match tie_pinned_conditions(tied_btor2) {
+        Some((with_conditions, what)) => {
+            let mut frozen = frozen_by_ties_as_written(&with_conditions)?;
+            frozen.conditions = what;
+            Some(frozen)
+        }
+        None => frozen_by_ties_as_written(tied_btor2),
+    }
+}
+
+/// [`frozen_by_ties`] of the ties the text has as one-bit named constants.
+fn frozen_by_ties_as_written(tied_btor2: &str) -> Option<FrozenByTies> {
+    // The ties, as `pin` writes them: `<nid> one|zero <sort> <name>`, one bit wide. A pinned
+    // input wider than one bit is no tie itself: the conditions it fixes are
+    // ([`tie_pinned_conditions`]).
+    let one_bit_sorts: HashSet<&str> = tied_btor2
+        .lines()
+        .filter_map(|l| {
+            let t: Vec<&str> = l.split_whitespace().collect();
+            (t.len() >= 4 && t[1] == "sort" && t[2] == "bitvec" && t[3] == "1").then(|| t[0])
+        })
+        .collect();
     let written: Vec<(Nid, String, bool)> = tied_btor2
         .lines()
         .filter_map(|line| {
@@ -597,7 +1302,9 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
                 "zero" => false,
                 _ => return None,
             };
-            tokens.next()?;
+            if !one_bit_sorts.contains(tokens.next()?) {
+                return None;
+            }
             let name = tokens.next()?;
             (!name.starts_with(';')).then(|| (nid, name.to_string(), value))
         })
@@ -672,7 +1379,7 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
         // when it ticks is then unknown at both levels of the tie. The closed reading below
         // takes such a divider at any value, as it takes an enable that is a free input.
         // SOUNDNESS: withholding only (the closed reading's one reader). Cases and the test:
-        // `x1478_a_tie_behind_a_divider_past_the_bound_is_withheld_not_passed`.
+        // `x1478_a_tie_behind_a_divider_is_seen_at_every_width`.
         let any_value = |cells: &[Nid]| -> HashMap<Nid, Word> {
             sim.cells
                 .iter()
@@ -755,6 +1462,7 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
         assumed: HashMap::new(),
         strengths: HashMap::new(),
         not_followed,
+        conditions: HashMap::new(),
     })
 }
 
@@ -803,15 +1511,22 @@ impl FrozenByTies {
         out
     }
 
+    fn condition(&self, label: &str) -> Option<LoadCondition> {
+        self.conditions
+            .get(label.split('=').next().unwrap_or(label))
+            .cloned()
+    }
+
     /// The registers of `cone` a tie freezes, when the rule of [`held_in_reset`] says the tie
     /// holds the design in reset: `at_tie` and `at_other` are the settled registers at the two
-    /// levels.
+    /// levels. With them, whether the property reads only registers the tie leaves at one
+    /// value, one of them frozen (the second arm of the rule).
     fn frozen(
         cone: &HashSet<Nid>,
         frontier: &HashSet<Nid>,
         at_tie: &State,
         at_other: &State,
-    ) -> Option<Vec<Nid>> {
+    ) -> Option<(Vec<Nid>, bool)> {
         let frozen: Vec<Nid> = cone
             .iter()
             .copied()
@@ -826,11 +1541,41 @@ impl FrozenByTies {
         let read_directly = !frontier.is_empty()
             && frontier.iter().all(|c| settles(at_tie, *c))
             && frontier.iter().any(|c| frozen.contains(c));
-        (!released || read_directly).then_some(frozen)
+        (!released || read_directly).then_some((frozen, read_directly))
     }
 
     /// The first tie that holds the design in reset for the property over `atoms`
     /// ([`held_in_reset`]).
+    ///
+    /// mununu#1486 (the ruling of 2026-12-31) — a tie that freezes a register is not a tie
+    /// that holds the design in reset when the design is seen to run under it: a pin that
+    /// selects a mode (`--pin en=0` on `lk_q <= arm & en`, beside the declared reset). What
+    /// varies is what else the property depends on; the tie is NOT read as holding the
+    /// design in reset when
+    ///
+    /// 1. the property does not read only registers the tie leaves at one value (the second
+    ///    arm of the rule of [`held_in_reset`] does not apply), and
+    /// 2. some register in the property's cone still moves under the ties of the run (it does
+    ///    not settle), and
+    /// 3. that register has a reset of its own that the run holds inactive: at the other
+    ///    level of ANOTHER tie of the run it settles.
+    ///
+    /// A register behind a divider past the bound of mununu#1478 is not shown to move by not
+    /// settling: condition 2 is then also asked of the closed reading, so the exemption does
+    /// not undo the withholding past the bound.
+    ///
+    /// So the registers are out of a reset they have, and they move: the frozen register is a
+    /// mode the pin selects. With one tie only (a reset declared at the wrong level, a reset
+    /// pinned active, nothing else tied) nothing changes.
+    // SOUNDNESS: this narrows a guard that only withholds, so what it lets through is the
+    // behaviour before the guard for those runs: a `holds` computed on the design with the
+    // input tied, which is what the pin asked for. It cannot let through a run whose only
+    // tie holds the design in reset (condition 3 needs a second tie), nor one in which the
+    // property reads only frozen registers (condition 1). Missed by it: a design held in
+    // reset by one tie in which a register of the cone both keeps running during that reset
+    // and is reset by a second tied input. Cases:
+    // `x1486_a_pin_that_selects_a_mode_is_not_a_reset`, and with a divider past the bound
+    // `x1478_x1486_a_mode_pin_and_a_divider_past_the_bound_keep_both_readings`.
     pub fn read_by(&self, atoms: &[String]) -> Option<HeldInReset> {
         let cone = self.registers_in_cone(atoms);
         let frontier = crate::adapter::btor2::dep_graph::frontier_state_nids(&self.file, atoms);
@@ -845,12 +1590,32 @@ impl FrozenByTies {
             } else {
                 self.names(&self.not_followed)
             },
+            condition: self.condition(&tie.label),
+        };
+        // mununu#1486 — conditions 2 and 3 above. With registers that run on their own and are
+        // not followed value by value (mununu#1478), a register written under an enable they
+        // drive does not settle because it is not followed, which is no evidence that it
+        // moves: it must then also move in the closed reading, which takes those registers at
+        // any value.
+        let runs_out_of_a_reset = |tie: &TieFacts| {
+            cone.iter().any(|c| {
+                !settles(&self.at_tie, *c)
+                    && tie
+                        .closed
+                        .as_ref()
+                        .is_none_or(|(closed_at_tie, _)| !settles(closed_at_tie, *c))
+                    && self
+                        .ties
+                        .iter()
+                        .any(|other| other.label != tie.label && settles(&other.at_other, *c))
+            })
         };
         self.ties
             .iter()
             .find_map(|tie| {
                 Self::frozen(&cone, &frontier, &self.at_tie, &tie.at_other)
-                    .map(|frozen| held(tie, frozen, &[]))
+                    .filter(|(_, read_directly)| *read_directly || !runs_out_of_a_reset(tie))
+                    .map(|(frozen, _)| held(tie, frozen, &[]))
             })
             .or_else(|| {
                 // The property reads only registers that have one value at each level (the
@@ -877,17 +1642,21 @@ impl FrozenByTies {
                         .at_tie
                         .keys()
                         .any(|c| settles(&tie.at_other, *c) && !settles(&self.at_tie, *c));
-                    (frozen_somewhere && !released_somewhere).then(|| held(tie, carriers, &[]))
+                    (frozen_somewhere && !released_somewhere && !runs_out_of_a_reset(tie))
+                        .then(|| held(tie, carriers, &[]))
                 })
             })
             .or_else(|| {
                 self.ties.iter().find_map(|tie| {
                     let (copies, with_tie, with_other) = tie.copies.as_ref()?;
                     // The copies are tied here, so they are no evidence themselves.
-                    let frozen: Vec<Nid> = Self::frozen(&cone, &frontier, with_tie, with_other)?
-                        .into_iter()
-                        .filter(|c| !copies.contains(c))
-                        .collect();
+                    let (frozen, read_directly) =
+                        Self::frozen(&cone, &frontier, with_tie, with_other)?;
+                    if !read_directly && runs_out_of_a_reset(tie) {
+                        return None;
+                    }
+                    let frozen: Vec<Nid> =
+                        frozen.into_iter().filter(|c| !copies.contains(c)).collect();
                     (!frozen.is_empty()).then(|| held(tie, frozen, copies))
                 })
             })
@@ -899,8 +1668,12 @@ impl FrozenByTies {
                 // has been written, which the run is not shown to reach.
                 self.ties.iter().find_map(|tie| {
                     let (closed_at_tie, closed_at_other) = tie.closed.as_ref()?;
-                    let frozen = Self::frozen(&cone, &frontier, closed_at_tie, closed_at_other)?;
-                    Some(held(tie, frozen.clone(), &frozen))
+                    let (frozen, read_directly) =
+                        Self::frozen(&cone, &frontier, closed_at_tie, closed_at_other)?;
+                    // mununu#1486 — a mode pin is not a reset here either: a wide divider
+                    // somewhere in the design does not make it one.
+                    (read_directly || !runs_out_of_a_reset(tie))
+                        .then(|| held(tie, frozen.clone(), &frozen))
                 })
             })
     }
@@ -923,6 +1696,13 @@ impl FrozenByTies {
     /// ([`crate::adapter::btor2::reset_init::inject_reset_init`]). A register that starts at
     /// the value the other level loads, or at any value, is not reported either: the start
     /// states include the one that reset leaves.
+    ///
+    /// mununu#1486 (the ruling of 2026-12-31) — neither is a register a DECLARED reset of
+    /// the run brings to one value (it settles at the active level of a declared reset, with
+    /// the other ties as the run has them): the run starts it at the value that reset leaves,
+    /// so it did pass through a reset, and the tie in question is a pin that selects a mode
+    /// (`--pin load=0` on `else if (load) q <= 5`, `--pin test_mode=0` on a register that
+    /// samples it), not a reset the run skipped. With no reset declared nothing changes.
     // SOUNDNESS: a `Some` only ever turns a strict `holds` into `unknown`
     // (`run_verdict::strict_reading`); the verdict itself is not touched: it is correct for the
     // design with the input tied, which is what the tie asked for. A `None` is the behaviour
@@ -931,25 +1711,37 @@ impl FrozenByTies {
     // the same register with no initializer, or with the initializer equal to the reset value:
     // `None`; the same tie declared as the reset: `None`; a property that reads another
     // register: `None`; the pin at the reset level: `None` here, held in reset there; a reset
-    // that loads one bit of a register, and a register behind a synchroniser: `Some`).
+    // that loads one bit of a register, and a register behind a synchroniser: `Some`). The
+    // mununu#1486 exemption narrows the note to registers no declared reset brings to their
+    // start value; for the others the `holds` is about the design after the declared reset
+    // with the input tied, which is what the declaration and the pin asked for. Cases:
+    // `x1486_a_pin_that_selects_a_mode_is_not_a_reset`.
     pub fn tied_not_declared(
         &self,
         atoms: &[String],
         declared: &[String],
     ) -> Option<TiedNotDeclared> {
         let cone = self.registers_in_cone(atoms);
+        let is_declared = |tie: &TieFacts| {
+            let signal = tie.label.split('=').next().unwrap_or(&tie.label);
+            declared.iter().any(|d| d == signal)
+        };
+        // mununu#1486 — a register the reset phase of a declared reset brings to one value.
+        let started_by_a_declared_reset = |c: &Nid| {
+            self.ties
+                .iter()
+                .any(|d| is_declared(d) && settles(&d.at_other, *c))
+        };
         self.ties
             .iter()
-            .filter(|tie| {
-                let signal = tie.label.split('=').next().unwrap_or(&tie.label);
-                !declared.iter().any(|d| d == signal)
-            })
+            .filter(|tie| !is_declared(tie))
             // mununu#1464 — a tie that starts late leaves the first cycles to the reset.
             .filter(|tie| self.strength(&tie.label) != TieStrength::FromSomeCycleOn)
             .find_map(|tie| {
                 let mut stale: Vec<(Nid, String, String)> = cone
                     .iter()
                     .filter(|c| !self.memories.contains(c))
+                    .filter(|c| !started_by_a_declared_reset(c))
                     .filter_map(|c| {
                         let (start, loaded) = (self.start.get(c)?, tie.at_other.get(c)?);
                         let here = self.at_tie.get(c)?;
@@ -981,8 +1773,62 @@ impl FrozenByTies {
                     registers,
                     assumed_by: self.assumed_by(&tie.label),
                     strength: self.strength(&tie.label),
+                    condition: self.condition(&tie.label),
                 })
             })
+    }
+}
+
+/// How a note names a load condition: what it loads and what it reads.
+fn condition_in_words(what: &LoadCondition) -> String {
+    let list = |names: &[String]| {
+        let shown = names
+            .iter()
+            .take(4)
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match names.len().saturating_sub(4) {
+            0 => shown,
+            more => format!("{shown} and {more} more"),
+        }
+    };
+    let loads = if what.loads.is_empty() {
+        "registers of the design are loaded".to_string()
+    } else {
+        format!(
+            "{} {} loaded",
+            list(&what.loads),
+            if what.loads.len() == 1 { "is" } else { "are" }
+        )
+    };
+    let reads = if what.reads.is_empty() {
+        String::new()
+    } else {
+        format!(" (it reads {})", list(&what.reads))
+    };
+    format!("the condition under which {loads}{reads}")
+}
+
+/// What fixes a load condition, and what the user can change about it.
+fn condition_fixed_by(what: &LoadCondition, assumed_by: Option<&String>) -> (String, String) {
+    match assumed_by {
+        Some(assumption) => (
+            format!(" by the assumption `{assumption}` of the source"),
+            format!("remove or correct the assumption `{assumption}`"),
+        ),
+        None => {
+            let pins = what
+                .pinned
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!(" by the pinned inputs it reads ({pins}: `--pin`, API `pins`)"),
+                format!("change or drop the `--pin` (API `pins`) of {pins}"),
+            )
+        }
     }
 }
 
@@ -992,6 +1838,7 @@ pub fn tied_not_declared_note(
     tied: &TiedNotDeclared,
 ) -> crate::adapter::slang::verify_auto::VerificationNote {
     let signal = tied.tie.split('=').next().unwrap_or(&tied.tie);
+    let value = tied.tie.split('=').nth(1).unwrap_or("?");
     let shown = tied
         .registers
         .iter()
@@ -1005,6 +1852,65 @@ pub fn tied_not_declared_note(
         0 => shown,
         more => format!("{shown}; and {more} more"),
     };
+    let items: Vec<String> = tied
+        .registers
+        .iter()
+        .take(8)
+        .map(|(name, _, _)| name.clone())
+        .collect();
+    let closing = "A declared reset is applied before the run starts, until the design \
+                   settles, so a register it assigns starts at its reset value, whatever its \
+                   declaration initializer. The verdict of this run is unchanged; under \
+                   `--strict` a HOLDS of it is `unknown`.";
+    // mununu#1464 (round 6) — the tie is a condition that loads registers, not a named input.
+    if let Some(what) = &tied.condition {
+        let subject = condition_in_words(what);
+        let (by, change) = condition_fixed_by(what, tied.assumed_by.as_ref());
+        let (is_fixed, undecided) = match &tied.strength {
+            TieStrength::Undecided(why) => (
+                format!("may be {value} at every cycle of the run (not decided)"),
+                format!(
+                    " mununu could not decide whether it is ({why}): a mununu limitation, \
+                     nothing to change in the design; the strict reading is withheld on the \
+                     possibility."
+                ),
+            ),
+            TieStrength::NeverChanges => (
+                format!(
+                    "never changes on a run (the runs on which it is {value} are the ones on \
+                     which the design runs)"
+                ),
+                String::new(),
+            ),
+            _ => (
+                format!("is {value} at every cycle of the run"),
+                String::new(),
+            ),
+        };
+        return crate::adapter::slang::verify_auto::VerificationNote {
+            kind: RESET_TIED_NOT_DECLARED.to_string(),
+            level: crate::adapter::slang::verify_auto::NoteLevel::ScopeCaveat,
+            summary: format!(
+                "{subject} {is_fixed}{by}, and at its other value it loads registers with \
+                 values that are not the ones this run starts them at ({listed}): the run \
+                 never passes through that load, so a HOLDS is about the design from its \
+                 initial values with the condition fixed, not about the design after it. If \
+                 that condition is the design's reset, {change} so that the run can pass \
+                 through it"
+            ),
+            detail: format!(
+                "The condition is no input of one bit, so it is named here by what it loads \
+                 and reads.{undecided} `--reset NAME=low|high` (API `resets`) declares a reset \
+                 by the name of an input and one of two levels, which does not say a \
+                 condition over several bits: for such a reset there is no declaration (a \
+                 mununu limitation), and the run examines it only when the condition is left \
+                 free. {closing} If the condition is not a reset and fixing it is what you \
+                 intend, the default reading is the one to use."
+            ),
+            items,
+            property: None,
+        };
+    }
     let (by, remedy, detail) = match &tied.assumed_by {
         None => (
             String::new(),
@@ -1035,6 +1941,18 @@ pub fn tied_not_declared_note(
                  do: {detail}"
             ),
         ),
+        // Round 6 — `$stable(rst_n)`: at one level for the whole of each run.
+        TieStrength::NeverChanges => (
+            format!(
+                "never changes on a run that keeps the applied assumptions (on the runs the \
+                 design is seen to move in it is at {value} from the first cycle)"
+            ),
+            format!(
+                "The applied assumptions leave `{signal}` at either level and never let it \
+                 change, so no run has it at its other level and then at this one: a run is \
+                 either held there for ever or never passes through it. {detail}"
+            ),
+        ),
         _ => (format!("is tied ({})", tied.tie), detail),
     };
     crate::adapter::slang::verify_auto::VerificationNote {
@@ -1049,18 +1967,10 @@ pub fn tied_not_declared_note(
              state the reset leaves"
         ),
         detail: format!(
-            "{detail} A declared reset is applied before the run starts, until the design \
-             settles, so a register it assigns starts at its reset value, whatever its \
-             declaration initializer. The verdict of this run is unchanged; under `--strict` a \
-             HOLDS of it is `unknown`. If `{signal}` is not a reset and the tie is what you \
+            "{detail} {closing} If `{signal}` is not a reset and the tie is what you \
              intend, the default reading is the one to use."
         ),
-        items: tied
-            .registers
-            .iter()
-            .take(8)
-            .map(|(name, _, _)| name.clone())
-            .collect(),
+        items,
         property: None,
     }
 }
@@ -1082,6 +1992,73 @@ pub fn held_in_reset_note(
     };
     let listed = list(&held.registers);
     let signal = held.tie.split('=').next().unwrap_or(&held.tie);
+    let value = held.tie.split('=').nth(1).unwrap_or("?");
+    // mununu#1464 (round 6) — the tie is a condition that loads registers, not a named input.
+    if let Some(what) = &held.condition {
+        let subject = condition_in_words(what);
+        let (by, change) = condition_fixed_by(what, held.assumed_by.as_ref());
+        let (holds_it, is_fixed, how_sure) = match &held.strength {
+            TieStrength::FromSomeCycleOn => (
+                "the run holds the design in reset from some cycle on",
+                format!("is {value} from some cycle of the run on"),
+                " The applied assumptions leave the condition free for a bounded number of \
+                 cycles at the start of the run and fix it ever after."
+                    .to_string(),
+            ),
+            TieStrength::Undecided(why) => (
+                "the run may hold the design in reset",
+                format!("may be {value} at every cycle of the run (not decided)"),
+                format!(
+                    " mununu could not decide whether it is ({why}): a mununu limitation, \
+                     nothing to change in the design. The HOLDS is withheld on the \
+                     possibility."
+                ),
+            ),
+            _ => (
+                "the run holds the design in reset",
+                format!("is {value} at every cycle of the run"),
+                String::new(),
+            ),
+        };
+        // mununu#1478 — frozen only once the registers of `through` have been written.
+        let once = if held.through.is_empty() {
+            String::new()
+        } else if held.unfollowed.is_empty() {
+            format!(
+                " once {} has sampled it under an enable, which mununu does not show the run \
+                 reaches,",
+                list(&held.through)
+            )
+        } else {
+            format!(
+                " once {} has been written (under an enable driven by {}: register(s) that run \
+                 on their own, past the {} bits mununu follows value by value or in a model too \
+                 large for that), which mununu does not show the run reaches,",
+                list(&held.through),
+                list(&held.unfollowed),
+                crate::adapter::btor2::ternary::SPLIT_BITS
+            )
+        };
+        return crate::adapter::slang::verify_auto::VerificationNote {
+            kind: HELD_IN_RESET.to_string(),
+            level: crate::adapter::slang::verify_auto::NoteLevel::SoundnessCaveat,
+            summary: format!(
+                "{holds_it}: {subject} {is_fixed}{by}, and with it there{once} registers the \
+                 property depends on keep one constant value ({listed}), so a HOLDS says \
+                 nothing about the design out of reset and is reported `unknown`. If that \
+                 condition is the design's reset, {change} so that the design leaves it"
+            ),
+            detail: format!(
+                "The condition is no input of one bit, so it is named here by what it loads \
+                 and reads. With it at its other value at least one of these registers \
+                 changes, so it is what freezes them. A VIOLATED is never withheld. If \
+                 fixing the condition there is what you intend, no flag keeps the verdict: a \
+                 mununu limitation.{how_sure}"
+            ),
+            items: held.registers.iter().take(8).cloned().collect(),
+            property: None,
+        };
+    }
     let (shown_how, other_level) = if held.through.is_empty() {
         (
             format!(
@@ -1140,7 +2117,7 @@ pub fn held_in_reset_note(
     };
     // mununu#1464 — how the assumptions tie it, when it is not at every cycle.
     let (holds_it, is_tied, how_sure) = match &held.strength {
-        TieStrength::Always => (
+        TieStrength::Always | TieStrength::NeverChanges => (
             "the run holds the design in reset",
             format!("is tied ({})", held.tie),
             String::new(),
@@ -2129,6 +3106,90 @@ mod tests {
         }
     }
 
+    /// mununu#1478 beside mununu#1486 and mununu#1464 — a second tie of the run (a mode pin,
+    /// a wide pin a reset condition reads) and a divider that runs on its own, within the
+    /// bound followed value by value (5 bits) and past it (8 bits). The reading must not
+    /// depend on the width.
+    ///
+    /// | the run | read as |
+    /// |---|---|
+    /// | the wrong reset level, the reset sampled when the divider ticks or the divider a clock enable, beside a tied input that clears the counter | held in reset by the reset: past the bound the counter does not settle because it is not followed, which is no sign that it runs |
+    /// | the same at the right level | not held |
+    /// | a mode pin that freezes a register beside a declared reset at the right level, the divider elsewhere in the design | not held: a mode pin is no reset |
+    /// | the same, the property reads only the frozen register | held by the pin |
+    /// | a wide pin that fixes the reset condition of registers the divider gates | held by the condition; past the bound the note names the divider |
+    #[test]
+    fn x1478_x1486_a_mode_pin_and_a_divider_past_the_bound_keep_both_readings() {
+        for width in [5u32, 8] {
+            for copy in [true, false] {
+                // `clr` clears the counter whatever the divider does.
+                let model = behind_a_divider(width, false, copy).replace("36 next 2 30 35\n", "")
+                    + "40 input 1 clr\n41 ite 2 40 31 35\n42 next 2 30 41\n";
+                for (level, want) in [(0, Some("rst_n=0")), (1, None)] {
+                    let model = tied(&model, &[("rst_n", level)], &[("clr", 0)]);
+                    let held = held_in_reset(&model, &atoms(&["cnt"]));
+                    assert_eq!(
+                        held.as_ref().map(|h| h.tie.as_str()),
+                        want,
+                        "{width} bits, a copy: {copy}, rst_n={level}"
+                    );
+                    if let Some(held) = held {
+                        assert_eq!(
+                            held.unfollowed.is_empty(),
+                            width <= crate::adapter::btor2::ternary::SPLIT_BITS,
+                            "{width} bits, a copy: {copy}"
+                        );
+                    }
+                }
+            }
+            // `lk <= rst_n ? arm & en : 0`, `cnt` counts out of reset, `div` runs beside them.
+            let lock = format!(
+                "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_n\n4 input 1 en\n\
+                 5 input 1 arm\n6 state 1 lk\n7 zero 1\n8 and 1 5 4\n9 ite 1 3 8 7\n\
+                 10 next 1 6 9\n11 state 2 cnt\n12 zero 2\n13 one 2\n14 add 2 11 13\n\
+                 15 ite 2 3 14 12\n16 next 2 11 15\n20 sort bitvec {width}\n\
+                 21 state 20 div\n22 one 20\n23 add 20 21 22\n24 next 20 21 23\n"
+            );
+            let model = tied(&lock, &[("rst_n", 1)], &[("en", 0)]);
+            assert_eq!(
+                held_in_reset(&model, &atoms(&["lk", "cnt"])),
+                None,
+                "{width} bits elsewhere: a mode pin is no reset"
+            );
+            assert_eq!(
+                held_in_reset(&model, &atoms(&["lk"])).map(|h| h.tie),
+                Some("en=0".to_string()),
+                "{width} bits elsewhere: the property reads only the frozen register"
+            );
+            // `if (tick) begin if (!rc[0]) cnt <= 0; else if (en) cnt <= cnt + 1; end`.
+            let wide = format!(
+                "1 sort bitvec 1\n2 sort bitvec 2\n3 sort bitvec 4\n4 input 3 rc\n\
+                 5 input 1 en\n6 state 2 cnt\n7 zero 2\n8 one 2\n9 add 2 6 8\n\
+                 10 ite 2 5 9 6\n20 slice 1 4 0 0\n21 ite 2 20 10 7\n\
+                 22 sort bitvec {width}\n23 state 22 div\n24 one 22\n25 add 22 23 24\n\
+                 26 next 22 23 25\n27 zero 22\n28 eq 1 23 27\n29 ite 2 28 21 6\n\
+                 30 next 2 6 29\n"
+            );
+            let held = held_in_reset(&tied(&wide, &[], &[("rc", 0)]), &atoms(&["cnt"]))
+                .unwrap_or_else(|| panic!("{width} bits: the wide pin at the reset level"));
+            assert_eq!(held.tie, "mununu_load_condition_20=0", "{width} bits");
+            assert!(held.condition.is_some(), "{width} bits");
+            let note = held_in_reset_note(&held);
+            assert_eq!(
+                note.summary.contains("run on their own") && note.summary.contains("div"),
+                width > crate::adapter::btor2::ternary::SPLIT_BITS,
+                "{width} bits: {}",
+                note.summary
+            );
+            assert!(note.summary.contains("`rc`"), "{}", note.summary);
+            assert_eq!(
+                held_in_reset(&tied(&wide, &[], &[("rc", 1)]), &atoms(&["cnt"])),
+                None,
+                "{width} bits: the wide pin at the running level"
+            );
+        }
+    }
+
     /// mununu#1466 — a tie on a design clocked on both edges holds the input at both edges.
     /// The model is the lift's for `always @(negedge clk) r <= rst_n ? d : 0;` and the same
     /// on the rising edge for `q`, composed into one step per clock period: the falling
@@ -2254,5 +3315,494 @@ mod tests {
         for (body, want) in rows {
             assert_eq!(&exact(body), want, "`{body}`");
         }
+    }
+
+    /// A 2-bit counter `cnt` that runs under `en`, with a 4-bit control input `rc` and a
+    /// load of 0 selected by a condition: `condition` are the lines that define it (ids 12 to
+    /// 29), `counter_next` is node 30, the next value of `cnt` (node 11 is the running value,
+    /// node 7 the 0).
+    fn loaded_under(condition: &str, counter_next: &str) -> String {
+        format!(
+            "1 sort bitvec 1\n2 sort bitvec 2\n3 sort bitvec 4\n4 input 3 rc\n5 input 1 en\n\
+             6 state 2 cnt\n7 zero 2\n8 one 2\n9 add 2 6 8\n11 ite 2 5 9 6\n{condition}\
+             30 {counter_next}\n31 next 2 6 30\n"
+        )
+    }
+
+    /// mununu#1464 (round 6) — the conditions that load the registers, read off the next
+    /// value of each register. What varies is what the condition reads and how it stands in
+    /// the next value.
+    #[test]
+    fn x1464_the_conditions_that_load_the_registers() {
+        // (the case, the model, the sites by node, sorted)
+        let cases: Vec<(&str, String, Vec<Nid>)> = vec![
+            (
+                "a bit of a vector: `if (!rc[0]) cnt <= 0`",
+                loaded_under("20 slice 1 4 0 0\n", "ite 2 20 11 7"),
+                vec![20],
+            ),
+            (
+                "the same, the select inverted",
+                loaded_under("20 slice 1 4 0 0\n", "ite 2 -20 7 11"),
+                vec![20],
+            ),
+            (
+                "a reduction: `if (!(|rc)) cnt <= 0`",
+                loaded_under("20 redor 1 4\n", "ite 2 20 11 7"),
+                vec![20],
+            ),
+            (
+                "a decoded field: `if (rc[1:0] == 2'd0) cnt <= 0`",
+                loaded_under("12 slice 2 4 1 0\n20 eq 1 12 7\n", "ite 2 20 7 11"),
+                vec![20],
+            ),
+            (
+                "a condition that reads a register: `if (!(rst_n | never)) cnt <= 0`",
+                loaded_under(
+                    "12 state 1 never\n13 next 1 12 12\n14 input 1 rst_n\n20 or 1 14 12\n",
+                    "ite 2 20 11 7",
+                ),
+                vec![20],
+            ),
+            (
+                "a step of the design, not a reset of it: `if (cnt == 1) cnt <= 0`",
+                loaded_under("20 eq 1 6 8\n", "ite 2 20 7 11"),
+                vec![],
+            ),
+            (
+                "a named one-bit input: tied by its name, no site",
+                loaded_under("14 input 1 rst_n\n", "ite 2 14 11 7"),
+                vec![],
+            ),
+            (
+                "the whole next value of a one-bit register: `rq <= rc[0]`, `if (!rq) cnt <= 0`",
+                loaded_under(
+                    "12 state 1 rq\n13 slice 1 4 0 0\n14 next 1 12 13\n",
+                    "ite 2 12 11 7",
+                ),
+                vec![13],
+            ),
+            (
+                "an operand of a one-bit `and`: `q <= rc[3] & d`",
+                loaded_under(
+                    "12 state 1 q\n13 input 1 d\n14 slice 1 4 3 3\n15 and 1 14 13\n\
+                     16 next 1 12 15\n",
+                    "ite 2 5 9 6",
+                ),
+                vec![14, 15],
+            ),
+        ];
+        for (case, model, want) in &cases {
+            let file = parser::parse(model).unwrap_or_else(|e| panic!("{case}: {e:?}\n{model}"));
+            let sites = load_condition_sites(model, &file);
+            let mut found: Vec<Nid> = sites.iter().map(|s| s.nid).collect();
+            found.sort_unstable();
+            assert_eq!(&found, want, "{case}\n{model}");
+            for site in &sites {
+                assert_eq!(site.name, format!("{LOAD_CONDITION_PREFIX}{}", site.nid));
+                assert_eq!(site.known, None, "{case}: nothing is pinned");
+            }
+        }
+        // What a site says: the registers it loads, what it reads, the level that loads a
+        // constant.
+        let file = parser::parse(&cases[0].1).expect("parses");
+        let site = &load_condition_sites(&cases[0].1, &file)[0];
+        assert_eq!(site.what.loads, vec!["cnt".to_string()]);
+        assert_eq!(site.what.reads, vec!["rc".to_string()]);
+        assert!(site.what.pinned.is_empty());
+        assert_eq!(site.loads_a_constant, [true, false]);
+        let file = parser::parse(&cases[3].1).expect("parses");
+        let site = &load_condition_sites(&cases[3].1, &file)[0];
+        assert_eq!(
+            site.loads_a_constant,
+            [false, true],
+            "`rc[1:0] == 0` loads at 1"
+        );
+        let file = parser::parse(&cases[4].1).expect("parses");
+        let site = &load_condition_sites(&cases[4].1, &file)[0];
+        assert_eq!(
+            site.what.reads,
+            vec!["never".to_string(), "rst_n".to_string()]
+        );
+        // Tying one writes it as a pin writes an input.
+        let tied = tie_condition(&cases[0].1, 20, false, "mununu_load_condition_20");
+        assert!(
+            tied.contains("\n20 zero 1 mununu_load_condition_20\n"),
+            "{tied}"
+        );
+        assert_eq!(tie_condition(&cases[0].1, 99, true, "x"), cases[0].1);
+    }
+
+    /// mununu#1464 (round 6) — a reset condition a pinned input wider than one bit fixes is
+    /// a tie, as the pin of a one-bit reset is. What varies is the condition and the value
+    /// pinned; the property reads `cnt`.
+    ///
+    /// | the reset | `--pin` | read as |
+    /// |---|---|---|
+    /// | `if (!rc[0]) cnt <= 0` | `rc=0`, `rc=2` (bit 0 is 0) | held in reset (the parent: nothing) |
+    /// | the same | `rc=1`, `rc=3` | not held; with `cnt` initialised to 1, a reset the run never passes through |
+    /// | `if (rc[1:0] == 0) cnt <= 0` | `rc=0`, `rc=4` | held in reset |
+    /// | the same | `rc=1` | not held |
+    /// | `if (!(|rc)) cnt <= 0` | `rc=0` | held in reset |
+    /// | any | none | nothing |
+    #[test]
+    fn x1464_a_reset_condition_a_pinned_wide_input_fixes_is_a_tie() {
+        let bit = loaded_under("20 slice 1 4 0 0\n", "ite 2 20 11 7");
+        let field = loaded_under("12 slice 2 4 1 0\n20 eq 1 12 7\n", "ite 2 20 7 11");
+        let reduction = loaded_under("20 redor 1 4\n", "ite 2 20 11 7");
+        // (the case, the model, the pin of `rc`, the tie that holds the design in reset)
+        let cases: &[(&str, &str, Option<u64>, Option<&str>)] = &[
+            (
+                "bit, rc=0",
+                &bit,
+                Some(0),
+                Some("mununu_load_condition_20=0"),
+            ),
+            (
+                "bit, rc=2",
+                &bit,
+                Some(2),
+                Some("mununu_load_condition_20=0"),
+            ),
+            ("bit, rc=1", &bit, Some(1), None),
+            ("bit, rc=3", &bit, Some(3), None),
+            ("bit, free", &bit, None, None),
+            (
+                "field, rc=0",
+                &field,
+                Some(0),
+                Some("mununu_load_condition_20=1"),
+            ),
+            (
+                "field, rc=4",
+                &field,
+                Some(4),
+                Some("mununu_load_condition_20=1"),
+            ),
+            ("field, rc=1", &field, Some(1), None),
+            (
+                "reduction, rc=0",
+                &reduction,
+                Some(0),
+                Some("mununu_load_condition_20=0"),
+            ),
+            ("reduction, rc=8", &reduction, Some(8), None),
+        ];
+        for (case, model, pin, want) in cases {
+            let pins: Vec<(&str, u64)> = pin.iter().map(|v| ("rc", *v)).collect();
+            let model = tied(model, &[], &pins);
+            let held = held_in_reset(&model, &atoms(&["cnt"]));
+            assert_eq!(
+                held.as_ref().map(|h| h.tie.as_str()),
+                *want,
+                "{case}\n{model}"
+            );
+            // The ties as the text has them (what the parent read) say nothing of it.
+            assert_eq!(
+                frozen_by_ties_as_written(&model).and_then(|f| f.read_by(&atoms(&["cnt"]))),
+                None,
+                "{case}: no one-bit tie holds it"
+            );
+            let Some(held) = held else {
+                continue;
+            };
+            assert_eq!(held.registers, vec!["cnt".to_string()], "{case}");
+            let what = held.condition.as_ref().expect("a load condition");
+            assert_eq!(what.loads, vec!["cnt".to_string()], "{case}");
+            assert_eq!(what.pinned, vec!["rc".to_string()], "{case}");
+            let note = held_in_reset_note(&held);
+            assert_eq!(note.kind, HELD_IN_RESET);
+            // In the user's names: the registers, the pinned input, the flag. The name the
+            // tie has inside is not one, and neither is a `--reset` of it.
+            for part in ["`cnt`", "`rc`", "`--pin`", "API `pins`"] {
+                assert!(
+                    note.summary.contains(part),
+                    "{case}: `{part}` in {}",
+                    note.summary
+                );
+            }
+            for text in [&note.summary, &note.detail] {
+                assert!(!text.contains(LOAD_CONDITION_PREFIX), "{case}: {text}");
+                assert!(!text.contains("--reset mununu"), "{case}: {text}");
+            }
+        }
+        // Pinned at the level the design runs under, and `cnt` starts at a value the load
+        // would replace: a reset the run never passes through.
+        let initialised = format!("{bit}32 init 2 6 8\n");
+        let model = tied(&initialised, &[], &[("rc", 1)]);
+        let skipped = tied_not_declared(&model, &atoms(&["cnt"]), &[]).expect("named");
+        assert_eq!(skipped.tie, "mununu_load_condition_20=1");
+        assert_eq!(
+            skipped.registers,
+            vec![("cnt".to_string(), "1".to_string(), "0".to_string())]
+        );
+        let note = tied_not_declared_note(&skipped);
+        assert_eq!(note.kind, RESET_TIED_NOT_DECLARED);
+        assert!(note.summary.contains("`rc`"), "{}", note.summary);
+        assert!(
+            note.summary.contains("change or drop the `--pin`"),
+            "{}",
+            note.summary
+        );
+        assert!(
+            !note.summary.contains(LOAD_CONDITION_PREFIX),
+            "{}",
+            note.summary
+        );
+        assert!(
+            note.detail.contains("a mununu limitation"),
+            "{}",
+            note.detail
+        );
+        // The initializer equal to what the load writes: nothing to say.
+        let same = format!("{bit}32 init 2 6 7\n");
+        assert_eq!(
+            tied_not_declared(&tied(&same, &[], &[("rc", 1)]), &atoms(&["cnt"]), &[]),
+            None
+        );
+    }
+
+    /// mununu#1486 (the ruling of 2026-12-31) — a declared reset under which no register is
+    /// loaded is said. What varies is how the declared input stands in the next values of the
+    /// registers. A declaration is `(input, the inactive value the run holds)`.
+    #[test]
+    fn x1486_a_declared_reset_under_which_no_register_is_loaded_is_said() {
+        // `if (en) begin if (!rst_n) cnt <= 0; else cnt <= cnt + 1; end`.
+        let under_enable = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_n\n4 input 1 en\n\
+                            5 state 2 cnt\n6 zero 2\n7 one 2\n8 add 2 5 7\n9 ite 2 3 8 6\n\
+                            10 ite 2 4 9 5\n11 next 2 5 10\n";
+        // `s1 <= rst_n;` and a counter that reads no input.
+        let first_stage = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_n\n5 state 1 s1\n\
+                           6 next 1 5 3\n7 state 2 cnt\n8 one 2\n9 add 2 7 8\n10 next 2 7 9\n";
+        // `q <= rst_n & d`.
+        let anded = "1 sort bitvec 1\n3 input 1 rst_n\n4 input 1 d\n5 state 1 q\n6 and 1 3 4\n\
+                     7 next 1 5 6\n";
+        // `if (go && cnt != 3) cnt <= cnt + 1;`, and `if (clr) cnt <= 0;` in front of it.
+        let enabled = |cleared: bool| {
+            format!(
+                "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 go\n4 input 1 clr\n5 state 2 cnt\n\
+                 6 zero 2\n7 one 2\n8 add 2 5 7\n9 ones 2\n10 neq 1 5 9\n11 and 1 3 10\n\
+                 12 ite 2 11 8 5\n13 ite 2 4 6 12\n14 next 2 5 {}\n",
+                if cleared { 13 } else { 12 }
+            )
+        };
+        let (plain, cleared) = (enabled(false), enabled(true));
+        type Declared<'a> = &'a [(&'a str, u64)];
+        // (the case, the model, the declared resets, the ones that load nothing: the name,
+        // the value held, whether that value loads a register)
+        type Idle<'a> = &'a [(&'a str, u64, bool)];
+        let cases: &[(&str, &str, Declared, Idle)] = &[
+            (
+                "`if (!rst_n) cnt <= 0`, declared low",
+                COUNTER,
+                &[("rst_n", 1)],
+                &[],
+            ),
+            (
+                "the same, declared at the wrong level: nothing is loaded at the declared level, \
+                 and the level the run holds loads",
+                COUNTER,
+                &[("rst_n", 0)],
+                &[("rst_n", 0, true)],
+            ),
+            (
+                "a reset under an enable",
+                under_enable,
+                &[("rst_n", 1)],
+                &[],
+            ),
+            (
+                "the first stage of a synchroniser",
+                first_stage,
+                &[("rst_n", 1)],
+                &[],
+            ),
+            ("`q <= rst_n & d`", anded, &[("rst_n", 1)], &[]),
+            (
+                "an enable declared as a reset (`--reset go=high`)",
+                &plain,
+                &[("go", 0)],
+                &[("go", 0, false)],
+            ),
+            (
+                "the same beside a clear another input drives: the constant is not `go`'s",
+                &cleared,
+                &[("go", 0)],
+                &[("go", 0, false)],
+            ),
+            ("the clear declared: it loads", &cleared, &[("clr", 0)], &[]),
+            (
+                "the enable of `COUNTER` declared low: `seen <= seen | en` is set where the run \
+                 holds it, which a reset declared at the wrong level also shows",
+                COUNTER,
+                &[("en", 1)],
+                &[("en", 1, true)],
+            ),
+            (
+                "a reset and an enable, both declared high-active: the enable sets `seen` \
+                 (`seen <= seen | en`), a register loaded with a constant, so neither is named",
+                COUNTER,
+                &[("rst_n", 1), ("en", 0)],
+                &[],
+            ),
+            (
+                "an input no register reads",
+                RESET_WRITES_NOTHING,
+                &[("rst_n", 1)],
+                &[("rst_n", 1, false)],
+            ),
+            ("nothing declared", COUNTER, &[], &[]),
+        ];
+        for (case, model, declared, want) in cases {
+            let model = tied(model, declared, &[]);
+            let names: Vec<String> = declared.iter().map(|(n, _)| n.to_string()).collect();
+            let idle = declared_resets_that_load_nothing(&model, &names);
+            let want: Vec<(String, u64, bool)> = want
+                .iter()
+                .map(|(n, v, loaded)| (n.to_string(), *v, *loaded))
+                .collect();
+            assert_eq!(idle, want, "{case}\n{model}");
+        }
+        // A pin is no declaration: nothing is said of it here.
+        let pinned = tied(&plain, &[], &[("go", 0)]);
+        assert!(declared_resets_that_load_nothing(&pinned, &[]).is_empty());
+        // The note: what the declaration did, and what to write instead, in the user's names.
+        let note = declared_reset_loads_nothing_note(&[
+            ("go".to_string(), 0, false),
+            ("rst_n".to_string(), 0, true),
+        ]);
+        assert_eq!(note.kind, DECLARED_RESET_LOADS_NOTHING);
+        assert_eq!(
+            note.level,
+            crate::adapter::slang::verify_auto::NoteLevel::ScopeCaveat
+        );
+        assert_eq!(note.items, vec!["go".to_string(), "rst_n".to_string()]);
+        for part in ["`--reset go=high`", "held at 0", "`--pin`", "API `pins`"] {
+            assert!(note.summary.contains(part), "`{part}` in {}", note.summary);
+        }
+        for part in [
+            "`go` loads no register at either level",
+            "`--pin NAME=VALUE`",
+            "API `resets`",
+            "active low",
+            // The wrong level is told from an input that is no reset, with what to write.
+            "`rst_n` loads registers with constants at 0",
+            "if it is a reset, the declaration has the wrong level",
+            "write `--reset rst_n=low`",
+        ] {
+            assert!(note.detail.contains(part), "`{part}` in {}", note.detail);
+        }
+    }
+
+    /// mununu#1486 (the ruling of 2026-12-31) — a pin that selects a mode is not a reset: it
+    /// is not read as holding the design in reset while the registers still move out of a
+    /// reset they have, nor as a reset the run skipped when the declared reset starts the
+    /// register. What varies is what is tied beside the pin and what the property reads.
+    ///
+    /// The lock: `if (!rst_n) {lk, cnt} <= 0; else begin lk <= arm & en; cnt <= cnt + 1; end`.
+    ///
+    /// | the ties | the property reads | held in reset |
+    /// |---|---|---|
+    /// | `--reset rst_n=low`, `--pin en=0` | `lk`, `cnt` | no (the parent: `en=0`) |
+    /// | the same | `lk` only: every register it reads is frozen | `en=0`, as before |
+    /// | `--pin en=0` alone | `lk`, `cnt` | `en=0`, as before: no reset is known to be released |
+    /// | `--reset rst_n=high` (the wrong level), `--pin en=1` | `lk`, `cnt` | `rst_n=0`, as before |
+    ///
+    /// The loader: `if (!rst_n) q <= 0; else if (load) q <= 2; else q <= q + 1;`, `q`
+    /// initialised to 0.
+    ///
+    /// | the ties | a reset the run never passes through |
+    /// |---|---|
+    /// | `--reset rst_n=low`, `--pin load=0` | none (the parent: `load=0`) |
+    /// | `--pin rst_n=1`, `--pin load=0`, nothing declared | `load=0`, as before: open, no reset is declared to tell them apart |
+    /// | `--pin rst_n=1` alone, `q` initialised to 1 | `rst_n=1`, as before |
+    #[test]
+    fn x1486_a_pin_that_selects_a_mode_is_not_a_reset() {
+        let lock = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_n\n4 input 1 en\n\
+                    5 input 1 arm\n6 state 1 lk\n7 zero 1\n8 and 1 5 4\n9 ite 1 3 8 7\n\
+                    10 next 1 6 9\n11 state 2 cnt\n12 zero 2\n13 one 2\n14 add 2 11 13\n\
+                    15 ite 2 3 14 12\n16 next 2 11 15\n";
+        type Ties<'a> = &'a [(&'a str, u64)];
+        // (the case, resets, pins, the property's registers, the tie that holds in reset)
+        type Case<'a> = (&'a str, Ties<'a>, Ties<'a>, &'a [&'a str], Option<&'a str>);
+        let cases: &[Case] = &[
+            (
+                "the reset declared, a mode pinned",
+                &[("rst_n", 1)],
+                &[("en", 0)],
+                &["lk", "cnt"],
+                None,
+            ),
+            (
+                "the same, the property reads only what the pin freezes",
+                &[("rst_n", 1)],
+                &[("en", 0)],
+                &["lk"],
+                Some("en=0"),
+            ),
+            (
+                "the pin alone",
+                &[],
+                &[("en", 0)],
+                &["lk", "cnt"],
+                Some("en=0"),
+            ),
+            (
+                "the reset at the wrong level beside a pin",
+                &[("rst_n", 0)],
+                &[("en", 1)],
+                &["lk", "cnt"],
+                Some("rst_n=0"),
+            ),
+            (
+                "the reset declared, nothing pinned",
+                &[("rst_n", 1)],
+                &[],
+                &["lk", "cnt"],
+                None,
+            ),
+        ];
+        for (case, resets, pins, reads, want) in cases {
+            let model = tied(lock, resets, pins);
+            assert_eq!(
+                held_in_reset(&model, &atoms(reads))
+                    .as_ref()
+                    .map(|h| h.tie.as_str()),
+                *want,
+                "{case}\n{model}"
+            );
+        }
+        let loader = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_n\n4 input 1 load\n\
+                      5 state 2 q\n6 zero 2\n7 one 2\n8 add 2 5 7\n9 constd 2 2\n\
+                      10 ite 2 4 9 8\n11 ite 2 3 10 6\n12 next 2 5 11\n";
+        let from_zero = format!("{loader}13 init 2 5 6\n");
+        let from_one = format!("{loader}13 init 2 5 7\n");
+        let declared = vec!["rst_n".to_string()];
+        let skipped = |model: &str, resets: Ties, pins: Ties, declared: &[String]| {
+            tied_not_declared(&tied(model, resets, pins), &atoms(&["q"]), declared).map(|t| t.tie)
+        };
+        assert_eq!(
+            skipped(&from_zero, &[("rst_n", 1)], &[("load", 0)], &declared),
+            None,
+            "the declared reset starts `q`: the pin of `load` selects a mode"
+        );
+        assert_eq!(
+            skipped(&from_zero, &[], &[("rst_n", 1), ("load", 0)], &[]),
+            Some("load=0".to_string()),
+            "nothing declared: as before"
+        );
+        assert_eq!(
+            skipped(&from_one, &[], &[("rst_n", 1)], &[]),
+            Some("rst_n=1".to_string()),
+            "a reset pinned inactive and not declared: as before"
+        );
+        // Neither reading says the loader is held in reset by the mode pin.
+        assert_eq!(
+            held_in_reset(
+                &tied(&from_zero, &[("rst_n", 1)], &[("load", 0)]),
+                &atoms(&["q"])
+            ),
+            None
+        );
     }
 }

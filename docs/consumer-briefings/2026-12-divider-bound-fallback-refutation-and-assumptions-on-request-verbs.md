@@ -18,6 +18,7 @@
   - Withheld means: `unknown` on recoverability; `inconclusive` on liveness, with no deciding member and no trace; on `check-fsm`, every register's verdict and `returns_to_reset` `unknown`, and the encodings the inventory called unreachable or absorbing listed under `undecided`.
   - `sv verify-liveness` reported `violated` for a request that starves only on a run the file's assumptions exclude. It reports `holds` when the assumption is applied, `inconclusive` when it is not.
   - `sv verify-recoverability` under an assumption applied through the signal is decided by the exact engine alone. When it gives no verdict the answer is `unknown` and `ladder_stop` says the cube ladder was not run; when every run breaks an assumption, `unknown` and `ladder_stop` says the assumptions leave the design no run.
+  - An assumption applied through the signal that fixes the condition the design's reset reads (`rc == 2'b00` under `if (!rc[0])`) holds the design in reset: `sv verify-recoverability` reports a `holds` of such a run as `unknown` with `held-in-reset`, the reading `sv verify-auto` has (#1464).
 - **No field was added, removed or renamed.** The note kinds are the existing `held-in-reset`, `assumptions-applied`, `assumptions-not-applied`. `ladder_stop` is a sentence, as before.
 
 ## Per consumer
