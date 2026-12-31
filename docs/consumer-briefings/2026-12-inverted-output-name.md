@@ -31,7 +31,7 @@
 
 mununu#1458, found by reading while fixing mununu#1369 and reproduced on 2026-12-31: on a register `q` that stays 0 with `output -3 q_n`, `btor2 verify-recoverability --target "q_n == 0"` answered `holds` and `--target "q_n == 1"` answered `violated` (the exact engine). Both are now the opposite, and equal to the answers on the same design written with a `not` node.
 
-<sweep>
+Image sweep (`make e2e` in `mununu-sva`) on the code head 2bf73de7: 156 passed, 0 failed, 0 CRASHED.
 
 ## Not covered here
 
