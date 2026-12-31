@@ -8094,15 +8094,43 @@ pub fn exact_two_player_recurrence_stall_lasso(
 /// initial state (`EF p`, `EF AG p`, a `cover`), so the environment's cycle-0 choice is
 /// existential too. `false` when a first modality is universal, when they disagree
 /// (`EF a ∧ AG b`), and for a modality-free formula — those keep the universal reading.
+///
+/// The first modalities of a fixpoint are its own, the ones outside every fixpoint nested in
+/// it: `EF AG p` = `μY. ((νX. (p ∧ [] X)) ∨ <> Y)` steps with `<>`, and the `[]` belongs to the
+/// `AG p` it reaches. Read as a disagreement, it took the universal reading, and an `EF AG p`
+/// the environment reaches by its cycle-0 choice was reported violated.
+// SOUNDNESS: the existential reading of a sampled cycle-0 input is exact for a property whose
+// first step is the environment's: with `s` the start valuation, some `(s, i)` satisfies it iff
+// `s` does before the lift. Cases (`EF`, `EF AG`, `AG`, `AG EF`, a negation, a conjunction):
+// `an_existential_property_reads_the_sampled_cycle0_input_existentially`.
 fn first_modalities_existential(formula: &Formula) -> bool {
-    fn walk(f: &Formula, id: crate::mu_calculus::NodeId, negated: bool, seen: &mut (bool, bool)) {
+    /// Whether `id` has a modality outside every fixpoint nested in it.
+    fn steps(f: &Formula, id: crate::mu_calculus::NodeId) -> bool {
         match f.node(id) {
-            MuNode::Not(a) => walk(f, *a, !negated, seen),
+            MuNode::Modal { .. } => true,
+            MuNode::Not(a) => steps(f, *a),
+            MuNode::And(a, b) | MuNode::Or(a, b) => steps(f, *a) || steps(f, *b),
+            _ => false,
+        }
+    }
+    /// The modalities met first under `id`; with `own`, those outside every nested fixpoint.
+    fn walk(
+        f: &Formula,
+        id: crate::mu_calculus::NodeId,
+        negated: bool,
+        own: bool,
+        seen: &mut (bool, bool),
+    ) {
+        match f.node(id) {
+            MuNode::Not(a) => walk(f, *a, !negated, own, seen),
             MuNode::And(a, b) | MuNode::Or(a, b) => {
-                walk(f, *a, negated, seen);
-                walk(f, *b, negated, seen);
+                walk(f, *a, negated, own, seen);
+                walk(f, *b, negated, own, seen);
             }
-            MuNode::Mu { body, .. } | MuNode::Nu { body, .. } => walk(f, *body, negated, seen),
+            MuNode::Mu { .. } | MuNode::Nu { .. } if own => {}
+            MuNode::Mu { body, .. } | MuNode::Nu { body, .. } => {
+                walk(f, *body, negated, steps(f, *body), seen);
+            }
             MuNode::Modal { kind, .. } => {
                 let existential = (*kind == ModalKind::Diamond) != negated;
                 if existential {
@@ -8115,7 +8143,7 @@ fn first_modalities_existential(formula: &Formula) -> bool {
         }
     }
     let mut seen = (false, false);
-    walk(formula, formula.root(), false, &mut seen);
+    walk(formula, formula.root(), false, false, &mut seen);
     seen == (true, false)
 }
 

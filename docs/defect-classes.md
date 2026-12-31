@@ -368,6 +368,8 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 | a negated multi-cycle part (`not (a ##1 b)`) | refused with the reason | mununu#1279 |
 | an eventuality (`s_eventually`, `##[m:$]`) | refused, as before | XL.2 |
 | a cover under applied `assume`s whose formula is not relativizable | checked without the assumptions, and the scope note says so: open (the reach may use an input the assumptions forbid) | — |
+| the input of cycle 0, for a property that asks for some run (`EF t`, a cover) | read existentially: the environment picks it | mununu#757 |
+| the same for `EF AG t`, an existential fixpoint with a universal one inside | read existentially; the exact engine took the `[]` of the inner `AG` for a first step of the property, read the input universally, and answered `violated` where the environment's first choice reaches `AG t` | `an_existential_property_reads_the_sampled_cycle0_input_existentially` |
 | the "target UNREACHABLE … never reaches `<atom>`" line of an unreachable multi-cycle cover | names the first atom, not the sequence: open | — |
 
 **Enumerating test:** `every_cover_body_shape_is_read_over_one_run_or_refused` (`adapter/slang/translate.rs`); `x1279_a_cover_of_a_sequence_steps_to_some_next_state` pins the issue's cover through `translate_one`.

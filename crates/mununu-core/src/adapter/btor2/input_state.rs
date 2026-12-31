@@ -780,5 +780,35 @@ mod tests {
             ExactVerdict::Violated,
             "`!EF !ok` is `AG ok` — the negation flips the first modality to universal"
         );
+        // A fixpoint inside another: the outer one's steps come first. `!ok` is for ever.
+        for (formula, want, why) in [
+            (
+                "mu Y. ((nu X. ((!(ok)) && [] X)) || <> Y)",
+                ExactVerdict::Holds,
+                "`EF AG !ok`: `a = 0` at cycle 0 breaks it for good",
+            ),
+            (
+                "mu Y. ((nu X. (prev_ok && [] X)) || <> Y)",
+                ExactVerdict::Violated,
+                "`EF AG prev_ok`: every state can break it",
+            ),
+            (
+                "nu Y. ((mu X. (ok || <> X)) && [] Y)",
+                ExactVerdict::Violated,
+                "`AG EF ok` keeps the universal reading",
+            ),
+            (
+                "(!(nu Y. ((mu X. (ok || <> X)) && [] Y)))",
+                ExactVerdict::Holds,
+                "`!AG EF ok` is `EF AG !ok`",
+            ),
+            (
+                "((mu X. (ok || <> X)) && (nu X. (ok && [] X)))",
+                ExactVerdict::Violated,
+                "`EF ok && AG ok` disagree: the universal reading",
+            ),
+        ] {
+            assert_eq!(verdict(formula), want, "{why}");
+        }
     }
 }
