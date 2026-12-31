@@ -683,6 +683,13 @@
             "null"
           ]
         },
+        "counterexample_model": {
+          "description": "When `violated` on a model whose clocks are not the design's (`--merge-clock-domains`, mununu#1467): `\"merged-clock-model\"`. The counterexample is a run of the model in which every clock ticks on every step; whether the design has that run is what the report's `clock-domains-merged` caveat says. Absent on every other run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "counts": {
           "allOf": [
             {

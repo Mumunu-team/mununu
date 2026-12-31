@@ -127,13 +127,26 @@ const PASSES: &[(&str, Time)] = &[
     ("withhold_vacuous_passes", Time::NoSearch),
     ("flag_never_enabled_disables", Time::NoSearch),
     ("flag_held_in_reset", Time::NoSearch),
+    // mununu#1464 — the questions about a tie go through the `decide` it is given; the run
+    // passes `decide_on_model`, which enters a child of the property's budget per question.
+    ("flag_held_in_reset_deciding", Time::NoSearch),
+    // mununu#1465 — each question is asked through `decide_on_model`, under a child of the
+    // property's budget; a stop withholds the row with the reason.
+    (
+        "check_disables_by_reachability",
+        Time::Bounded("decide_on_model("),
+    ),
     (
         "check_assertion_antecedents",
         Time::Bounded("Budget::child("),
     ),
     (
         "finish_fault_posture",
-        Time::Through(&["check_antecedent_vacuity", "check_assertion_antecedents"]),
+        Time::Through(&[
+            "check_antecedent_vacuity",
+            "check_assertion_antecedents",
+            "check_disables_by_reachability",
+        ]),
     ),
     ("reopen_violations_decided_without_fairness", Time::NoSearch),
     (
