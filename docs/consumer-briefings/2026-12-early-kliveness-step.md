@@ -41,7 +41,7 @@ mununu#1211; the order is the maintainer's decision of 2026-12-31 on the measure
 | two violated rows | `violated` in under 1 s | `violated` in 1 s |
 | the 200-step row | undecided at 121 s | the same |
 
-<sweep>
+Image-sweep: 157 passed, 0 failed, 0 CRASHED — head fdcafdc2
 
 ## Not covered here
 
