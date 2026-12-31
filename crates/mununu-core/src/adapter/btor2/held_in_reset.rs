@@ -879,12 +879,14 @@ pub fn tie_pinned_conditions(tied_btor2: &str) -> Option<(String, HashMap<String
 /// | no register reads the input | no |
 /// | an input that sets a register nothing clears (`seen <= seen \| en`), declared high | yes: a constant is loaded, as a set does |
 /// | `if (!rst_n) q <= K`, declared `rst_n=high` | no at the declared level, yes at the level the run holds: the wrong level |
+/// | a register mununu added for the properties: a `$past` copy of the input (`go__past <= go`), the latch of an `assume` that reads it ([`added_for_the_properties`]) | not looked at: no register of the design is loaded |
 ///
 /// engine: none. Two three-valued evaluations of the model per declared reset (its two
 /// levels, every register and every other free input unknown) and a walk of each register's
 /// next value.
-// SOUNDNESS: informative only (a note; no verdict reads it). Cases:
-// `x1486_a_declared_reset_under_which_no_register_is_loaded_is_said`.
+// SOUNDNESS: withholding only: `outcome` is unchanged, and the strict reading of a `holds`
+// beside the note is `unknown` (`run_verdict::strict_reading`, the ruling of 2026-12-31).
+// Cases: `x1486_a_declared_reset_under_which_no_register_is_loaded_is_said`.
 pub fn declared_resets_that_load_nothing(
     tied_btor2: &str,
     declared: &[String],
@@ -906,6 +908,7 @@ pub fn declared_resets_that_load_nothing(
         Some([B1]) => Some(true),
         _ => None,
     };
+    let names = parser::canonical_register_names(&file);
     let mut out = Vec::new();
     for name in declared {
         // The input and its copy for the falling edge (mununu#1466).
@@ -933,6 +936,12 @@ pub fn declared_resets_that_load_nothing(
                 let Some(next) = cell.next else {
                     continue;
                 };
+                if names
+                    .get(&cell.nid)
+                    .is_some_and(|n| added_for_the_properties(n))
+                {
+                    continue;
+                }
                 let mut stack: Vec<(Nid, bool)> = vec![(next.nid(), false)];
                 while let Some((n, through)) = stack.pop() {
                     if !visited.insert((n, through)) {
@@ -990,6 +999,16 @@ pub fn declared_resets_that_load_nothing(
         }
     }
     out
+}
+
+/// Whether the register `name` is one mununu added to the model for its properties: the
+/// monitor of the assumptions (`mununu_…`, [`crate::adapter::btor2::assume_monitor`]) and the
+/// `$past` copies (`x__past`, `x__past3`, [`crate::adapter::btor2::shadow`]).
+fn added_for_the_properties(name: &str) -> bool {
+    name.starts_with("mununu_")
+        || name
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .ends_with("__past")
 }
 
 /// The kind of [`declared_reset_loads_nothing_note`].

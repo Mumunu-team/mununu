@@ -3042,7 +3042,9 @@ runs on which it has its other value are not examined. The note says what to wri
 drop the `--reset` entry, or `--pin NAME=VALUE` when the tie is intended. When registers are
 loaded with constants at the level the run holds the input at (a reset declared at the wrong
 level, `--reset rst_n=high` on `if (!rst_n)`; also an input that sets a sticky register), the
-note says so and names the declaration to write if the input is a reset (`--reset rst_n=low`). The verdict and its strict reading are not changed by it.
+note says so and names the declaration to write if the input is a reset (`--reset rst_n=low`). `outcome` is unchanged; the strict
+reading of a `holds` beside the note is `unknown`, with the note's summary as `strict_reason` (the
+ruling of 2026-12-31): the runs the declaration removed were not examined.
 
 Not a tie: an internal net that follows no input, and an assumption
 `--assumes ignore` or `assumes=ignore` leaves out. The reading by what the assumptions imply is

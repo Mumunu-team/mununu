@@ -22280,7 +22280,7 @@ module uart_tx(); endmodule"#;
     /// | reset `if (!rc[0])`, `assume (!rc[0])` | `unknown`, `held-in-reset` | `held-in-reset` | `unknown` |
     /// | reset `if (!rc[0])`, `--pin rc=0` | the same | the same | `unknown` |
     /// | reset `if (!rst_n)`, `rq <= rst_n`, `assume (!rq)` | the same | the same | `unknown` |
-    /// | reset `if (!rst_n)`, `--reset rst_n=low --reset go=high` | `holds` (`go` is held at 0) | `declared-reset-loads-nothing` | `holds` |
+    /// | reset `if (!rst_n)`, `--reset rst_n=low --reset go=high` | `holds` (`go` is held at 0) | `declared-reset-loads-nothing` | `unknown` |
     /// | reset `if (!rst_n)`, `--reset rst_n=low`, `disable iff (tog)` on `go \|=> st != 3`, `tog` toggling | `unknown`, `never-checked-disable-iff` | | `unknown` |
     /// | reset `if (!rst_n)`, no reset declared, `disable iff (started)`, `started` set at the first clock | `holds` | `disable-iff-enabled-in-a-prefix` | `holds` |
     /// | reset `if (!rst_n)`, `--reset rst_n=low`, an assumption that is not applied (`not (go && rc[1])`) | `violated` | `dropped-assume` | `unknown` |
@@ -22369,7 +22369,7 @@ module uart_tx(); endmodule"#;
                 &[],
                 "holds",
                 Some(DECLARED_RESET_LOADS_NOTHING),
-                "holds",
+                "unknown",
             ),
             (
                 "r6_toggling_disable",
@@ -24004,15 +24004,28 @@ module uart_tx(); endmodule"#;
     }
 
     /// mununu#1486 — a declared reset under which no register is loaded is said once in the
-    /// report, whatever the rows are; one that loads a register is not. The strict reading
-    /// is not changed by it.
+    /// report, whatever the rows are; one that loads a register is not. A `$past` copy of the
+    /// input and the latch of an assumption that reads it are registers mununu added: `go`
+    /// loads nothing of the design beside them either.
     #[test]
     fn x1486_a_declared_reset_that_resets_nothing_is_noted_in_the_report() {
         use crate::adapter::btor2::held_in_reset::DECLARED_RESET_LOADS_NOTHING;
-        // (the declared reset, the value the run holds it at, noted)
-        for (name, held_at, noted) in [("go", 0u64, true), ("rst_n", 1, false)] {
+        let plain = x1464_fsm(0, false);
+        let shadowed = format!(
+            "{plain}80 state 1 go__past\n81 next 1 80 4\n82 state 1 go__past2\n83 next 1 82 80\n"
+        );
+        let assumed = x1464_assumed(&plain, &["!(go)"], &[]);
+        // (the model, the declared reset, the value the run holds it at, noted)
+        for (design, name, held_at, noted) in [
+            (&plain, "go", 0u64, true),
+            (&plain, "rst_n", 1, false),
+            (&shadowed, "go", 0, true),
+            (&shadowed, "rst_n", 1, false),
+            (&assumed, "go", 0, true),
+            (&assumed, "rst_n", 1, false),
+        ] {
             let model = crate::adapter::btor2::pin::pin_inputs_to_constants(
-                &x1464_fsm(0, false),
+                design,
                 &[(name.to_string(), held_at)],
             )
             .0;
