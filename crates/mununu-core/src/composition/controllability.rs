@@ -167,7 +167,10 @@ impl ControllabilityChecker {
     /// has uncontrollable labels.
     ///
     /// Rule: if either component transition is uncontrollable, the composed transition
-    /// is treated as uncontrollable.
+    /// is treated as uncontrollable — unless that member only CARRIES the label, unclassified
+    /// (a CTXDSL automaton's `alphabet { label x; }`, the ruling of 2026-12-31): such a member
+    /// takes part in the step and has no say in its class, so the other member's class stands.
+    /// Where both only carry it, nobody decides it and it is uncontrollable.
     #[inline]
     pub(crate) fn composed_has_uncontrollable_labels(
         left: &Transition<DefaultStateIdx, DefaultLabelIdx>,
@@ -175,7 +178,12 @@ impl ControllabilityChecker {
         left_clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
         right_clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
     ) -> bool {
-        Self::has_uncontrollable_labels(left, left_clts)
-            || Self::has_uncontrollable_labels(right, right_clts)
+        let left_carries = left_clts.carries_unclassified(left);
+        let right_carries = right_clts.carries_unclassified(right);
+        if left_carries && right_carries {
+            return true;
+        }
+        (!left_carries && Self::has_uncontrollable_labels(left, left_clts))
+            || (!right_carries && Self::has_uncontrollable_labels(right, right_clts))
     }
 }

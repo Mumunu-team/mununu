@@ -416,16 +416,15 @@ fn controller_automaton(
             ));
         }
     }
-    let withheld = controller.symbols_on_no_transition();
-    if !withheld.is_empty() {
-        states.push_str("state k_withheld_labels; ");
-    }
-    for symbol in withheld {
-        transitions.push_str(&format!(
-            "transition k_withheld_labels -> k_withheld_labels on label {symbol};\n"
-        ));
-    }
-    format!("automaton K {{\n states {{ {states} }}\n transitions {{\n{transitions} }}\n }}")
+    // The labels the controller holds, as the emitters write them (the ruling of 2026-12-31):
+    // in the automaton's own `alphabet { }` block, those it never enables included.
+    let mut carried: Vec<String> = controller.alphabet().into_iter().collect();
+    carried.sort();
+    let carried: String = carried.iter().map(|l| format!("label {l}; ")).collect();
+    format!(
+        "automaton K {{\n alphabet {{ {carried} }}\n states {{ {states} }}\n transitions \
+         {{\n{transitions} }}\n }}"
+    )
 }
 
 /// The oracle: plant and controller composed, the objective over every path of the result.

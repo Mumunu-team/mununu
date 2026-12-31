@@ -10858,18 +10858,16 @@ fn controller_ctxdsl_string(
     let context_ident = sanitize_identifier_cli(&format!("{}_{}_controller", automaton, formula));
     let automaton_ident = format!("{context_ident}_automaton");
 
-    // mununu#1470 — the labels the controller holds and never enables. Each is written on a
-    // state no move reaches, which keeps it in the automaton's alphabet: composed with the
-    // plant as written, the controller then stops the label, as the check assumed.
+    // mununu#1470 — the labels the controller holds and never enables. They are listed in the
+    // automaton's own `alphabet { }` block with the labels of its moves (the ruling of
+    // 2026-12-31; before, on a state no move reaches): composed with the plant as written, the
+    // controller then stops them, as the check assumed, and it classifies none of its labels,
+    // so the plant's `controllable { }` block still says who decides each.
     let withheld: Vec<String> = controller
         .symbols_on_no_transition()
         .into_iter()
         .map(|symbol| sanitize_identifier_cli(&symbol))
         .collect();
-    let mut withheld_state = "withheld_labels".to_owned();
-    while seen_state_idents.contains(&withheld_state) {
-        withheld_state.push('_');
-    }
 
     writeln!(
         out,
@@ -10910,6 +10908,29 @@ fn controller_ctxdsl_string(
         .map_err(|err| format!("failed to write controller DSL: {err}"))?;
     writeln!(out, "        automaton {automaton_ident} {{")
         .map_err(|err| format!("failed to write controller DSL: {err}"))?;
+    let carried: Vec<String> = label_entries
+        .iter()
+        .filter(|(_, _, payload)| !payload.is_empty())
+        .map(|(_, ident, _)| format!("label {ident};"))
+        .chain(
+            withheld
+                .iter()
+                .map(|symbol| format!("label {symbol}; // never enabled by the controller")),
+        )
+        .collect();
+    if !carried.is_empty() {
+        writeln!(
+            out,
+            "            alphabet {{ // the labels the controller takes part in; it classifies none"
+        )
+        .map_err(|err| format!("failed to write controller DSL: {err}"))?;
+        for line in &carried {
+            writeln!(out, "                {line}")
+                .map_err(|err| format!("failed to write controller DSL: {err}"))?;
+        }
+        writeln!(out, "            }}")
+            .map_err(|err| format!("failed to write controller DSL: {err}"))?;
+    }
     writeln!(out, "            states {{")
         .map_err(|err| format!("failed to write controller DSL: {err}"))?;
     for state in controller.states() {
@@ -10926,13 +10947,6 @@ fn controller_ctxdsl_string(
             line.push_str(raw);
         }
         writeln!(out, "{line}").map_err(|err| format!("failed to write controller DSL: {err}"))?;
-    }
-    if !withheld.is_empty() {
-        writeln!(
-            out,
-            "                state {withheld_state}; // never reached: it holds the labels the controller never enables"
-        )
-        .map_err(|err| format!("failed to write controller DSL: {err}"))?;
     }
     writeln!(out, "            }}")
         .map_err(|err| format!("failed to write controller DSL: {err}"))?;
@@ -10967,13 +10981,6 @@ fn controller_ctxdsl_string(
             writeln!(out, "{line}")
                 .map_err(|err| format!("failed to write controller DSL: {err}"))?;
         }
-    }
-    for symbol in &withheld {
-        writeln!(
-            out,
-            "                transition {withheld_state} -> {withheld_state} on label {symbol};"
-        )
-        .map_err(|err| format!("failed to write controller DSL: {err}"))?;
     }
     writeln!(out, "            }}")
         .map_err(|err| format!("failed to write controller DSL: {err}"))?;

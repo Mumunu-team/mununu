@@ -7,6 +7,7 @@
 //! `wall_class_matrix`, `properties`, `api_graph_valuations`.
 
 mod asynchronous_examples;
+mod carried_labels;
 mod context_dsl_controllability;
 mod context_dsl_integration;
 mod ctxdsl_undeclared_atom_variable_1106;

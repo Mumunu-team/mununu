@@ -91,6 +91,7 @@ An automaton is a labeled transition system with states, transitions, and option
 ```
 automata {
     automaton SpiMaster {
+        alphabet { ... }
         controllable { ... }
         variables { ... }
         states { ... }
@@ -160,6 +161,31 @@ states {
 ```
 
 The block lives inside the optional outer state block and coexists with `vars { … }` / `valuations { … }` in any order. `unknown` ⇒ `KleeneBot` (the abstraction is too coarse to decide the predicate at that cube — the CEGAR loop refines it).
+
+### Alphabet (the labels an automaton carries)
+
+> Source of truth: [`declare_carried_labels`](../crates/mununu-core/src/context_dsl/realize.rs), [`CltsBuilder::declare_unclassified`](../crates/mununu-core/src/clts/mod.rs) — surface: CLI+API
+
+An automaton's own `alphabet` block lists labels the automaton **carries**: it takes part in every step on them, and it does not say who decides them.
+
+```
+automaton Watch {
+    alphabet { label go; label tick; }
+    states { state W0 initial; state W1; }
+    transitions {
+        transition W0 -> W1 on label go;
+        transition W1 -> W0 on label tick;
+    }
+}
+```
+
+- A carried label is in the automaton's alphabet whether or not a transition uses it. In a composition a partner's step on it needs this automaton's, so a carried label this automaton offers in no state is **stopped**, and one it offers in some states is stopped in the others.
+- The automaton does not classify a carried label. In a composition its class (controllable, internal, the environment's) is the one the other members give it: a label the plant lists in `controllable { }` stays controllable when a partner only carries it, and no `[mununu#592]` note is written for it. Without the block, a partner that merely takes the label on a transition reads it as the environment's and the composed step is uncontrollable (see [Composition](Composition)).
+- On its own (an `eval` or `synth` over the automaton alone) a carried label is the environment's. A label that every member of a composition only carries is the environment's there too.
+- A label listed in the block and also in `controllable { }` or `internal { }` of the same automaton is classified by that block; the `alphabet` entry adds nothing.
+- The block takes the same entries as `controllable { }` (`label x;`, `label x[i];` in a parameterised automaton). With no block nothing changes: the alphabet is the labels of the transitions and of the `controllable` / `internal` blocks.
+
+This is the form a controller written by `mununu context synth --emit-dsl` has: it lists the plant's labels it takes part in, those it never enables included, and classifies none, so the automaton can be pasted beside its plant and composed with it as written.
 
 ### Controllable
 

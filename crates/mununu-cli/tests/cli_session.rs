@@ -3687,9 +3687,32 @@ fn x1469_context_synth_does_not_resolve_a_forking_label_in_the_controllers_favou
 fn emitted_controller_as_k(emitted: &str, keep_withheld_labels: bool) -> String {
     let mut states = String::new();
     let mut transitions = String::new();
-    for line in emitted.lines() {
-        let line = line.split("//").next().unwrap_or("").trim();
-        if !keep_withheld_labels && line.contains("withheld_labels") {
+    let mut carried = String::new();
+    let (mut in_automaton, mut in_alphabet) = (false, false);
+    for raw in emitted.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.starts_with("automaton ") {
+            in_automaton = true;
+            continue;
+        }
+        if !in_automaton {
+            continue;
+        }
+        // The automaton's own `alphabet { }` block: the labels the controller carries. The
+        // ones it never enables are marked so by the emitter.
+        if line.starts_with("alphabet {") {
+            in_alphabet = true;
+            continue;
+        }
+        if in_alphabet {
+            if line == "}" {
+                in_alphabet = false;
+            } else if line.starts_with("label ")
+                && (keep_withheld_labels || !raw.contains("never enabled"))
+            {
+                carried.push_str(line);
+                carried.push(' ');
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix("state ") {
@@ -3701,8 +3724,124 @@ fn emitted_controller_as_k(emitted: &str, keep_withheld_labels: bool) -> String 
         }
     }
     format!(
-        "        automaton K {{\n states {{ {states} }}\n transitions {{\n{transitions} }}\n }}"
+        "        automaton K {{\n alphabet {{ {carried} }}\n states {{ {states} }}\n \
+         transitions {{\n{transitions} }}\n }}"
     )
+}
+
+/// The automaton of a controller written by `--emit-dsl`, VERBATIM: the text from
+/// `automaton <name> {` to its closing brace, and the name.
+fn emitted_controller_verbatim(emitted: &str) -> (String, String) {
+    // The header comment also says "automaton": the block is the one inside `automata { }`.
+    let automata = emitted.find("automata {").expect("an automata block");
+    let start = automata
+        + emitted[automata..]
+            .find("automaton ")
+            .expect("an automaton");
+    let rest = &emitted[start..];
+    let open = rest.find('{').expect("the automaton's block");
+    let name = rest["automaton ".len()..open].trim().to_owned();
+    let mut depth = 0usize;
+    let mut end = rest.len();
+    for (at, c) in rest.char_indices().skip(open) {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = at + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    (name, rest[..end].to_owned())
+}
+
+/// The maintainer's ruling of 2026-12-31 — the controller `context synth --emit-dsl` writes
+/// is pasted beside its plant AS WRITTEN and composed with it. It lists the labels it takes
+/// part in in its own `alphabet { }` block (those it never enables included, with no state
+/// made up to hold them) and classifies none: the composition is built with no "controllable
+/// in more than one automaton" error and no mununu#592 note, the objective holds over every
+/// path of it, and a label the plant declares controllable is still controllable there.
+#[test]
+fn context_synth_writes_a_controller_that_composes_with_its_plant_as_written()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let file = write_synth_plants(
+        temp.path(),
+        "plants.ctxdsl",
+        "",
+        "    mu_formulas {\n        formula safe { over Gate; body = ltl G (!Lost); }\n    }",
+    )?;
+    let emitted = temp.path().join("safe.k.ctxdsl");
+    let (code, doc) = synth_json(
+        &file,
+        "Gate",
+        "safe",
+        &["--emit-dsl", emitted.to_str().unwrap()],
+    )?;
+    assert_eq!(code, 0, "{doc}");
+    let text = fs::read_to_string(&emitted)?;
+    assert!(
+        !text.contains("withheld_labels"),
+        "no state is made up to hold a label: {text}"
+    );
+    assert!(
+        text.contains("label defer; // never enabled by the controller"),
+        "{text}"
+    );
+    // The written controller is itself a model that loads.
+    let (name, automaton) = emitted_controller_verbatim(&text);
+    let composed = write_synth_plants(
+        temp.path(),
+        "safe.loop.ctxdsl",
+        &automaton,
+        &format!(
+            "    composition {{ asynchronous sys {{ members [Gate, {name}]; }} }}\n    \
+             mu_formulas {{\n        \
+             formula every_path {{ over sys; body = ltl G (!Lost); }}\n        \
+             formula serve_is_the_controllers {{ over sys; \
+             body = mu X. (<(labels = {{serve}}, ctrl = controllable)> true || <> X); }}\n        \
+             formula defer_is_stopped {{ over sys; \
+             body = nu X. ([(labels = {{defer}})] false && [] X); }}\n    }}"
+        ),
+    )?;
+    for formula in ["every_path", "serve_is_the_controllers", "defer_is_stopped"] {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("mununu")
+            .args([
+                "context",
+                "eval",
+                "--automaton",
+                "sys",
+                "--formula",
+                formula,
+            ])
+            .arg("--json")
+            .arg(&composed)
+            .output()?;
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !said.contains("mununu#592") && !said.contains("more than one automaton"),
+            "{formula}: {said}"
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(doc["verdict"]["outcome"], "holds", "{formula}: {said}");
+    }
+    // Synthesis over the composition still has `serve` to decide: the same objective is
+    // realizable there, and withholding nothing more is needed.
+    let (code, doc) = synth_json(&composed, "sys", "every_path", &[])?;
+    assert_eq!(
+        (code, &doc["verdict"]["outcome"]),
+        (0, &"holds".into()),
+        "{doc}"
+    );
+    Ok(())
 }
 
 /// mununu#1470 — the reproducer. The controller `context synth` writes out, composed with its
