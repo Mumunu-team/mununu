@@ -5549,6 +5549,9 @@ fn render_verify_auto_text(
                         if !step.inputs.is_empty() {
                             println!("              in: {}", render_cells(&step.inputs));
                         }
+                        if !step.signals.is_empty() {
+                            println!("              signals: {}", render_cells(&step.signals));
+                        }
                         if !step.faults.is_empty() {
                             println!("              fault: {}", render_faults(&step.faults));
                         }
@@ -5564,12 +5567,27 @@ fn render_verify_auto_text(
                             std::cmp::Ordering::Greater => "   ",
                         };
                         println!("          {marker} {}", render_cells(&step.state));
+                        if !step.signals.is_empty() {
+                            println!("              signals: {}", render_cells(&step.signals));
+                        }
                         if !step.faults.is_empty() {
                             println!("              fault: {}", render_faults(&step.faults));
                         }
                     }
                     println!("          (cycle repeats forever - the property is avoided)");
                 }
+            }
+            // mununu#1369 — a signal the property reads with no value at some steps.
+            for gap in &trace.signal_gaps {
+                let steps = if gap.from == gap.through {
+                    format!("[{}]", gap.from)
+                } else {
+                    format!("[{}..{}]", gap.from, gap.through)
+                };
+                println!(
+                    "          signal {} has no value at {steps}: {}",
+                    gap.signal, gap.reason
+                );
             }
             if let Some(hidden) = trace
                 .steps

@@ -679,6 +679,38 @@ named through a bound checker's port (`u_x_sva.state_q`) shows the design's name
 flattened netlist has that net on the same bits; and the clock, which the model steps implicitly, is
 not listed among the inputs.
 
+### A counterexample shows the signals the property reads (mununu#1369)
+
+> Source of truth: [`TraceNames::attach_signals`](../crates/mununu-core/src/trace.rs#L323) — surface: (CLI+API), every counterexample of `sv verify-auto` and its route
+
+A step's `state` and `inputs` are the model's registers and free inputs. A property may read a name
+that is neither: an output of combinational logic (`assign y = q + d`), or a register behind an
+asynchronous reset the run did not declare, which the model holds as `b = clr_n ? <register> : 0`.
+Each step lists such a signal under **`signals`**, with the value the model gives it at that step
+from the step's own registers and inputs. Only the names the row's property reads are listed.
+
+```text
+  [assert] two_resets_sva_0: VIOLATED (1 cell(s))
+        formula: nu X. (((!(((armed && clr_n__past) && (!(clr_n)))) || (b == 3))) && [] X)
+        counterexample (reset -> violation):
+          [0] armed=0
+              in: clr_n=1
+          [1] armed=1
+              in: clr_n=0
+              signals: b=0
+          signal b has no value at [0]: its value at this cycle depends on a register or an input the path gives no value (…)
+```
+
+A signal has a value at a step only when the step's listed values fix it. Where they do not, the step
+has no entry for it and the trace's **`signal_gaps`** says so: `{signal, from, through, reason}`,
+one entry per run of steps. Above, `b` at cycle 0 is the unnamed register behind `clr_n`, which starts
+at any value (the report's `violated-from-free-start` note names it); at cycle 1 `clr_n` is low and
+`b` is 0 whatever the register holds. The path does not carry that register's start value
+(mununu#1459). A path written as runs carries the signals as cells of role `"signals"`.
+
+The value is the model's: the Verilator replay compares registers, not these signals (mununu#1460),
+and the liveness and recoverability verbs do not list them yet (the same issue).
+
 **Each violated row's path search runs under a slice of its own (mununu#1257).** The verdicts are
 fixed before the search starts, so the search of one row takes at most the rescue slice
 (`MUNUNU_RESCUE_SLICE_MS`, 60 s by default; `0` leaves the run's budget alone to bound it) and
@@ -737,7 +769,7 @@ written as before, one object per step in `steps`. A longer one is written whole
 and says so with **`encoding: "runs"`**:
 
 - `steps` is empty, and **`runs`** has one entry per cell — `register`, `role` (`"state"`,
-  `"inputs"` or `"monitor"`: where a step would list it), `bits`, and its `runs` over the path.
+  `"inputs"`, `"monitor"` or `"signals"`: where a step would list it), `bits`, and its `runs` over the path.
 - A run is `{from, through, value, hex}`: the cell holds that value from step `from` to step
   `through`, inclusive. With **`stride`**, the cell counts: its value at step `from + k` is
   `value + k × stride` modulo 2^`bits` (a down-counter's stride is 2^`bits` − 1). A cell wider than
