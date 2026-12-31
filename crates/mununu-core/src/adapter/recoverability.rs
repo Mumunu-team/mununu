@@ -1143,13 +1143,23 @@ pub enum LadderStop {
     RefinementFailed(String),
     /// More predicates are free at the start of a run than the ladder enumerates.
     TooManyFreeStartPredicates {
-        /// How many are free.
-        free: usize,
+        /// How many read a register with no start value, or an input: each of their values
+        /// is a real start state.
+        registers: usize,
+        /// How many read a memory's content or a wire, whose start value the ladder does not
+        /// compute.
+        contents: usize,
         /// How many it enumerates.
         cap: usize,
     },
     /// The refinement loop ended and the abstraction is undecided at a start state.
     UndecidedAtStart,
+    /// mununu#1476 — the ladder was not run: the source's `assume` statements are applied
+    /// through a signal only the exact engine reads, and the exact engine gave no verdict.
+    NotRunUnderAssumptions,
+    /// mununu#1476 — the source's `assume` statements cannot all hold on any run of the
+    /// design: every run breaks one, so there is no run to give a verdict for.
+    AssumptionsNeverHold,
 }
 
 impl LadderStop {
@@ -1172,13 +1182,25 @@ impl LadderStop {
             Self::RefinementFailed(error) => {
                 format!("the predicate-cube ladder's refinement loop stopped on an error: {error}")
             }
-            Self::TooManyFreeStartPredicates { free, cap } => format!(
-                "{free} of the ladder's predicates are free at the start of a run (they read \
-                 a register with no start value, a memory or a wire), past the {cap} it \
-                 enumerates"
+            Self::TooManyFreeStartPredicates {
+                registers,
+                contents,
+                cap,
+            } => format!(
+                "{} of the ladder's predicates are free at the start of a run ({registers} \
+                 read a register with no start value or an input, {contents} a memory's \
+                 content or a wire), past the {cap} it enumerates",
+                registers + contents
             ),
             Self::UndecidedAtStart => "the predicate-cube ladder refined to its end and the \
                  abstraction is still undecided at a start state"
+                .to_string(),
+            Self::NotRunUnderAssumptions => "the predicate-cube ladder was not run: the \
+                 source's `assume` statements are applied through a signal only the exact \
+                 engine reads, and the exact engine returned no verdict"
+                .to_string(),
+            Self::AssumptionsNeverHold => "every run of the design breaks an `assume` \
+                 statement of the source, so there is no run to give a verdict for"
                 .to_string(),
         }
     }
@@ -1186,7 +1208,7 @@ impl LadderStop {
     /// One line for the recoverability verbs' report: [`Self::what`], then what the request
     /// can change, or that it is a limit.
     pub fn one_line(&self) -> String {
-        let remedy = match self {
+        let remedy: &str = match self {
             Self::TargetNotEquality => {
                 "Write the target as an equality if it can be; otherwise this is a mununu \
                  limitation."
@@ -1204,13 +1226,38 @@ impl LadderStop {
             Self::PredicatesOnWideArithmetic => {
                 "Run without `--predicate` (API `predicates`); the ladder then seeds its own."
             }
+            // mununu#1483 — the remedy is by what is free. It told a run whose reset WAS
+            // declared, and whose free predicates read a memory that reset writes, to "give
+            // those registers a reset value and declare the reset": nothing the user could do.
+            Self::TooManyFreeStartPredicates { contents: 0, .. } => {
+                "A register the design's reset does not write starts at any value, and so \
+                 does every register when no reset is declared: reset those registers in \
+                 the design, or declare the reset if it is not (`--reset SIGNAL=low|high`, \
+                 API `resets`)."
+            }
+            Self::TooManyFreeStartPredicates { registers: 0, .. } => {
+                "A mununu limitation: the ladder does not compute the start value of a \
+                 memory's content or of a wire, whatever the reset writes there, and nothing \
+                 in the design or the request changes it."
+            }
             Self::TooManyFreeStartPredicates { .. } => {
-                "Give those registers a reset value and declare the reset (`--reset \
-                 SIGNAL=low|high`, API `resets`)."
+                "For the registers: reset them in the design, or declare the reset if it is \
+                 not (`--reset SIGNAL=low|high`, API `resets`). For the memory content and \
+                 the wires this is a mununu limitation: the ladder does not compute their \
+                 start value, whatever the reset writes there."
             }
             Self::UndecidedAtStart => {
                 "A limit of the technique on this design; `--refine` (API `refine`) reports \
                  what stands in the way in the target's cone."
+            }
+            Self::NotRunUnderAssumptions => {
+                "A mununu limitation: nothing in the design changes it. A copy of the source \
+                 without the `assume` statements the question does not need is decided \
+                 without the signal."
+            }
+            Self::AssumptionsNeverHold => {
+                "Correct the `assume` statements, or the reset and pins declared: together \
+                 they leave the design no run. This is not a mununu limitation."
             }
         };
         format!("{}. {remedy}", self.what())
@@ -1275,6 +1322,156 @@ pub fn verify_recoverability_explained(
         return Ok((PropertyVerdict::Unknown, attribution));
     }
     Ok((verdict, attribution))
+}
+
+/// mununu#1476 — `AG EF good` on the runs that keep every applied `assume` of the source:
+/// the entry of `sv verify-recoverability` when an assumption is applied through the signal
+/// `mununu_assume_ok` (`sv_verify::ReadAssumptions::monitor_on`). `btor2_content` is the
+/// model after [`apply_pins`] with the monitor of that signal.
+///
+/// The property is the one `sv verify-auto` decides for an `AG EF` row of the same source
+/// ([`crate::adapter::slang::assume_guarantee::relativize`]): from every state reached with
+/// every assumption kept, some run keeps them and reaches `good`. Before it, the check
+/// `sv verify-auto` makes of the assumptions themselves: when every run breaks one, there is
+/// no verdict to give.
+///
+/// engine: `exact-symbolic` (full-state ROBDD, bit-blast μ-fixpoint, the planner's ladder,
+/// the request's options); decider. The predicate-cube ladder is not run: its cubes do not
+/// carry the signal, so an abstention of the exact engine is `unknown` with
+/// [`LadderStop::NotRunUnderAssumptions`]. The caller's `extra_predicates` refine that ladder
+/// only, and are checked for the names they use and otherwise unused here.
+// SOUNDNESS: definite verdicts come from the exact engine alone, on the guarded formula; the
+// held-in-reset guard withholds a `holds` as on the plain verb. Cases (an assumption that
+// removes the run a VIOLATED rests on, one that removes the way back a HOLDS rests on, one
+// no run keeps, a tie beside it): `x1476_recoverability_is_decided_on_the_runs_the_assumptions_keep`.
+pub fn verify_recoverability_under_assumptions(
+    btor2_content: &str,
+    good: &str,
+    extra_predicates: &[PredicateSpec],
+    exact_opts: &ExactSymbolicOptions,
+) -> Result<(PropertyVerdict, RecoverabilityAttribution), String> {
+    use crate::adapter::btor2::assume_monitor::ASSUME_OK_SYMBOL;
+    let target = parse_predicate_expr(good).map_err(|e| {
+        format!(
+            "recoverability target `{good}` is not a register-comparison atom (`REG op VALUE`): {e}"
+        )
+    })?;
+    check_request_names(btor2_content, good, &target, extra_predicates)?;
+    let parse = |text: &str| {
+        mu_parser::parse(text).map_err(|e| {
+            format!("building the formula of `AG EF {good}` under the source's assumptions: {e}")
+        })
+    };
+    let guarded = crate::adapter::slang::assume_guarantee::relativize(
+        &format!("nu Y. ((mu X. (({good}) || <> X)) && [] Y)"),
+        ASSUME_OK_SYMBOL,
+        false,
+    )
+    .map_err(|e| {
+        format!(
+            "`AG EF {good}` could not be read under the source's assumptions ({e}): a mununu \
+             defect, please report it"
+        )
+    })?;
+    let formula = parse(&guarded)?;
+    let rescue_opts = ExactSymbolicOptions {
+        cap_ladder: true,
+        ..*exact_opts
+    };
+    let budget = exact_opts
+        .time_budget_ms
+        .map(std::time::Duration::from_millis);
+    let run = |formula: &crate::mu_calculus::Formula| {
+        exact_ladder(
+            btor2_content,
+            formula,
+            &std::collections::HashSet::new(),
+            &rescue_opts,
+            budget,
+            None,
+        )
+    };
+    let unknown = |stop: LadderStop, reason: Option<String>| {
+        (
+            PropertyVerdict::Unknown,
+            RecoverabilityAttribution {
+                engine: RecoverabilityEngine::Exact,
+                exact_abstention: reason.as_deref().map(abstention_kind),
+                exact_abstention_reason: reason,
+                ladder_stop: Some(stop),
+                trace: None,
+            },
+        )
+    };
+    // Every run breaks an assumption: nothing to decide. The main run is read only once
+    // this check has answered that some run keeps them: were it skipped on an abstention, a
+    // `holds` of the guarded formula could be the vacuous one.
+    match some_run_keeps_the_assumptions(btor2_content, exact_opts) {
+        Ok(true) => {}
+        Ok(false) => return Ok(unknown(LadderStop::AssumptionsNeverHold, None)),
+        Err(reason) => return Ok(unknown(LadderStop::NotRunUnderAssumptions, Some(reason))),
+    }
+    let ladder = run(&formula);
+    match ladder.result {
+        Ok((v, witness)) => {
+            let verdict = PropertyVerdict::from(v);
+            let attribution = RecoverabilityAttribution {
+                engine: if ladder.stage == LADDER_STAGE_RESTRICTED {
+                    RecoverabilityEngine::ExactReachRestricted
+                } else {
+                    RecoverabilityEngine::Exact
+                },
+                exact_abstention: None,
+                exact_abstention_reason: None,
+                ladder_stop: None,
+                trace: witness
+                    .map(|w| crate::adapter::slang::verify_auto::lasso_trace(w, btor2_content)),
+            };
+            if verdict == PropertyVerdict::Holds
+                && target_held_in_reset(btor2_content, good).is_some()
+            {
+                return Ok((PropertyVerdict::Unknown, attribution));
+            }
+            Ok((verdict, attribution))
+        }
+        Err(reason) => Ok(unknown(LadderStop::NotRunUnderAssumptions, Some(reason))),
+    }
+}
+
+/// mununu#1476 — whether some run of `btor2_content` (a model with the monitor of
+/// `mununu_assume_ok`) keeps every applied assumption for ever: the check `sv verify-auto`
+/// makes before it reads a row decided under assumptions. `Ok(false)`: every run breaks one,
+/// and a verdict "on the runs that keep them" would be about no run. `Err(reason)`: the
+/// check gave no answer, in the engine's words; the caller withholds.
+///
+/// engine: `exact-symbolic` (full-state ROBDD, μ-fixpoint `mu Y. (!ok || [] Y)`, the
+/// request's options with the cap ladder); role: decider of the check, never of the property.
+pub(crate) fn some_run_keeps_the_assumptions(
+    btor2_content: &str,
+    exact_opts: &ExactSymbolicOptions,
+) -> Result<bool, String> {
+    use crate::adapter::btor2::assume_monitor::ASSUME_OK_SYMBOL;
+    let never = mu_parser::parse(&format!("mu Y. ((!({ASSUME_OK_SYMBOL})) || [] Y)"))
+        .map_err(|e| format!("building the check of the source's assumptions: {e}"))?;
+    let rescue_opts = ExactSymbolicOptions {
+        cap_ladder: true,
+        ..*exact_opts
+    };
+    let ladder = exact_ladder(
+        btor2_content,
+        &never,
+        &std::collections::HashSet::new(),
+        &rescue_opts,
+        exact_opts
+            .time_budget_ms
+            .map(std::time::Duration::from_millis),
+        None,
+    );
+    match ladder.result?.0.into() {
+        PropertyVerdict::Violated => Ok(true),
+        PropertyVerdict::Holds => Ok(false),
+        _ => Err("the exact engine left the check undecided".to_string()),
+    }
 }
 
 /// [`crate::adapter::btor2::held_in_reset::held_in_reset`] for the model and the target of a
@@ -3656,11 +3853,11 @@ pub fn verify_recoverability_scalable_explained(
         &free_init_bits,
         &free_select_bits,
     );
-    let free = free_init_bits.len() + free_select_bits.len();
     let stop = matches!(verdict, PropertyVerdict::Unknown).then(|| {
-        if free > MAX_FREE_RESET_BITS {
+        if free_init_bits.len() + free_select_bits.len() > MAX_FREE_RESET_BITS {
             LadderStop::TooManyFreeStartPredicates {
-                free,
+                registers: free_init_bits.len(),
+                contents: free_select_bits.len(),
                 cap: MAX_FREE_RESET_BITS,
             }
         } else {
@@ -4669,7 +4866,11 @@ mod tests {
             PropertyVerdict::Holds,
             "capped counter: bad (a==5) unreachable ⇒ safe (Holds)"
         );
-        // UNSAFE: `a` counts up freely (0,1,2,3,4,5,…) so `bad = (a==5)` IS reached ⇒ Violated.
+        // UNSAFE: `a` counts up freely (0,1,2,3,4,5,…) so `bad = (a==5)` IS reached. The cube
+        // does not show it: its abstraction has no must path from the start to `bad`, only a
+        // step out of `a != 5` that may land on either side. It answered `Violated` by reading
+        // that one side as the step (mununu#1483, `hyper-must-member-reading`), which refutes
+        // a safe design as readily; it abstains now, and the path search refutes this one.
         let unsafe_design = "\
 1 sort bitvec 1
 2 sort bitvec 8
@@ -4685,8 +4886,8 @@ mod tests {
 ";
         assert_eq!(
             verify_safety_scalable(unsafe_design).expect("decides"),
-            PropertyVerdict::Violated,
-            "free counter: bad (a==5) reachable ⇒ unsafe (Violated)"
+            PropertyVerdict::Unknown,
+            "free counter: bad (a==5) is reachable, and the cube has no must path to it"
         );
     }
 
@@ -4716,7 +4917,9 @@ mod tests {
         );
         // WRAP variant (soundness guard): `b` WRAPS instead of saturating, so at b==MAX→0 with a high,
         // `a > b` IS reached ⇒ `a <= b` is NOT invariant (the inequality check correctly declines to seed
-        // it) and the design is genuinely unsafe ⇒ Violated. (Portfolio ground truth: reachable.)
+        // it) and the design is genuinely unsafe (portfolio ground truth: reachable). The cube
+        // must not call it safe; it has no must path to `bad`, so it does not refute it either
+        // (mununu#1483: its `Violated` was one side of a step that may land on either).
         let wrap = |w: u32| -> String {
             format!(
                 "1 sort bitvec 1\n2 sort bitvec {w}\n3 state 2 a\n4 state 2 b\n5 zero 2\n6 one 2\n\
@@ -4726,8 +4929,9 @@ mod tests {
         };
         assert_eq!(
             verify_safety_scalable(&wrap(8)).expect("decides"),
-            PropertyVerdict::Violated,
-            "the wrapping variant is genuinely unsafe (b wraps below a) ⇒ Violated"
+            PropertyVerdict::Unknown,
+            "the wrapping variant is genuinely unsafe (b wraps below a): never Holds, and not \
+             refuted without a must path"
         );
     }
 
@@ -5121,7 +5325,11 @@ mod tests {
                 HELD,
                 "st == 0",
                 preds("st", 6),
-                Some(LadderStop::TooManyFreeStartPredicates { free: 8, cap: 4 }),
+                Some(LadderStop::TooManyFreeStartPredicates {
+                    registers: 8,
+                    contents: 0,
+                    cap: 4,
+                }),
             ),
             ("a design it decides", RESPONDER, "st == 0", vec![], None),
         ] {
@@ -5150,8 +5358,24 @@ mod tests {
             LadderStop::ArrayFreeModelUndecided,
             LadderStop::PredicatesOnWideArithmetic,
             LadderStop::RefinementFailed("the solver returned no model".to_string()),
-            LadderStop::TooManyFreeStartPredicates { free: 8, cap: 4 },
+            LadderStop::TooManyFreeStartPredicates {
+                registers: 8,
+                contents: 0,
+                cap: 4,
+            },
+            LadderStop::TooManyFreeStartPredicates {
+                registers: 0,
+                contents: 8,
+                cap: 4,
+            },
+            LadderStop::TooManyFreeStartPredicates {
+                registers: 5,
+                contents: 3,
+                cap: 4,
+            },
             LadderStop::UndecidedAtStart,
+            LadderStop::NotRunUnderAssumptions,
+            LadderStop::AssumptionsNeverHold,
         ];
         for stop in &stops {
             // Exhaustive: a new stop does not compile until it has a row above.
@@ -5161,7 +5385,9 @@ mod tests {
                 | LadderStop::PredicatesOnWideArithmetic
                 | LadderStop::RefinementFailed(_)
                 | LadderStop::TooManyFreeStartPredicates { .. }
-                | LadderStop::UndecidedAtStart => {}
+                | LadderStop::UndecidedAtStart
+                | LadderStop::NotRunUnderAssumptions
+                | LadderStop::AssumptionsNeverHold => {}
             }
             let line = stop.one_line();
             assert!(line.starts_with(&stop.what()), "{line}");
@@ -5175,6 +5401,22 @@ mod tests {
             stops[3].one_line().contains("the solver returned no model"),
             "{}",
             stops[3].one_line()
+        );
+        // mununu#1483 — the remedy follows what is free: a reset to write or to declare for a
+        // register, and no reset at all for a memory's content or a wire, whose start value
+        // the ladder does not compute even when the declared reset writes it.
+        let (registers, contents, both) = (
+            stops[4].one_line(),
+            stops[5].one_line(),
+            stops[6].one_line(),
+        );
+        assert!(registers.contains("`--reset"), "{registers}");
+        assert!(!registers.contains("limitation"), "{registers}");
+        assert!(contents.contains("mununu limitation"), "{contents}");
+        assert!(!contents.contains("`--reset"), "{contents}");
+        assert!(
+            both.contains("`--reset") && both.contains("mununu limitation"),
+            "{both}"
         );
     }
 
@@ -7450,6 +7692,83 @@ mod held_in_reset_tests {
             kinds_and_strict(LARGE, "o == 0", declared, false).0,
             [MEMORY_OUTSIDE_RESET_PHASE, PROPERTY_READS_FREE_START]
         );
+    }
+
+    /// mununu#1483 — a memory in the target's cone sends the model past the exact engine to
+    /// the predicate-cube ladder, and what the ladder answers there must be a refutation or
+    /// nothing. The machine is `0 -go-> 1`, `1 -> (lock ? 3 : 2)`, `2 -done-> 0`, with `3` a
+    /// trap and `lock` a bit read from the memory. The cube of state 1 has one branch into the
+    /// trap and one out of it, and which a run takes is the memory's content, which the cubes
+    /// do not carry: the ladder knows only that state 1 steps into {2, 3}. Rows:
+    ///
+    /// | the memory | the branch of state 1 | truth | the ladder |
+    /// |---|---|---|---|
+    /// | all zeros, never written | `lock ? 3 : 2` | recoverable | `unknown` (was `violated`) |
+    /// | no start value, never written | `lock ? 3 : 2` | not recoverable | `unknown`, never `holds` |
+    /// | all zeros, never written | `lock ? 3 : 3` | not recoverable | `violated`, kept |
+    /// | no memory: `lock` is the constant 0 | `lock ? 3 : 2` | recoverable | exact: `holds` |
+    #[test]
+    fn x1483_a_branch_a_memory_decides_is_not_refuted_by_the_branch_it_never_takes() {
+        fn machine(memory: &str, lock: &str, branch: &str) -> String {
+            format!(
+                "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_n\n4 input 1 go\n5 input 1 done\n\
+                 6 input 2 ra\n7 sort array 2 1\n9 zero 1\n{memory}{lock}\
+                 13 state 2 st_q\n14 zero 2\n15 one 2\n16 constd 2 2\n\
+                 17 constd 2 3\n18 eq 1 13 14\n19 eq 1 13 15\n20 eq 1 13 16\n21 ite 2 4 15 14\n\
+                 {branch}23 ite 2 5 14 16\n24 ite 2 20 23 17\n25 ite 2 19 22 24\n\
+                 26 ite 2 18 21 25\n27 ite 2 3 26 14\n28 next 2 13 27\n"
+            )
+        }
+        let zeros = "8 state 7 mem\n10 init 7 8 9\n11 next 7 8 8\n";
+        let free = "8 state 7 mem\n11 next 7 8 8\n";
+        let read = "12 read 1 8 6\n";
+        let either = "22 ite 2 12 17 16\n";
+        let trap = "22 ite 2 12 17 17\n";
+        let rows: [(&str, String, PropertyVerdict, RecoverabilityEngine); 4] = [
+            (
+                "a memory of zeros, the trap branch never taken",
+                machine(zeros, read, either),
+                PropertyVerdict::Unknown,
+                RecoverabilityEngine::CubeLadder,
+            ),
+            (
+                "a memory with no start value",
+                machine(free, read, either),
+                PropertyVerdict::Unknown,
+                RecoverabilityEngine::CubeLadder,
+            ),
+            (
+                "both branches into the trap",
+                machine(zeros, read, trap),
+                PropertyVerdict::Violated,
+                RecoverabilityEngine::CubeLadder,
+            ),
+            (
+                "no memory",
+                machine("", "12 and 1 9 9\n", either),
+                PropertyVerdict::Holds,
+                RecoverabilityEngine::Exact,
+            ),
+        ];
+        for (name, model, want, engine) in rows {
+            let resets = vec![("rst_n".to_string(), 1u64)];
+            let tied = apply_pins(&model, &resets, &[], &[]).expect("the reset is an input");
+            let (verdict, attribution) = verify_recoverability_explained(
+                &tied.btor2,
+                "st_q == 0",
+                &[],
+                &ExactSymbolicOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(verdict, want, "{name}: {attribution:?}");
+            assert_eq!(attribution.engine, engine, "{name}");
+            // An `unknown` of the ladder says where it stopped (mununu#1384).
+            assert_eq!(
+                attribution.ladder_stop.is_some(),
+                want == PropertyVerdict::Unknown,
+                "{name}: {attribution:?}"
+            );
+        }
     }
 
     /// mununu#1410, the ruling of 2026-12-30: a HOLDS of a run that holds the design in reset
