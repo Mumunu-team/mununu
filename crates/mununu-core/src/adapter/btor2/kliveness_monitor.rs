@@ -341,11 +341,22 @@ pub fn kliveness_ladder(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     members: crate::adapter::reach_portfolio::ReachMembers,
 ) -> KlivenessLadder {
+    kliveness_ladder_over(monitor, cancel, members, KLIVENESS_WIDTHS)
+}
+
+/// [`kliveness_ladder`] over the given widths only (a prefix or a suffix of
+/// [`KLIVENESS_WIDTHS`]).
+pub fn kliveness_ladder_over(
+    monitor: &dyn Fn(u32) -> Result<String, AdapterError>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    members: crate::adapter::reach_portfolio::ReachMembers,
+    widths: &[(u32, &'static str)],
+) -> KlivenessLadder {
     use crate::adapter::reach_portfolio::{ReachVerdict, decide_reach_portfolio_with_members};
     use crate::adapter::run_budget;
     let mut tried: Vec<String> = Vec::new();
     let mut member_notes: Vec<String> = Vec::new();
-    for &(w, label) in KLIVENESS_WIDTHS {
+    for &(w, label) in widths {
         if run_budget::expired()
             || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
         {

@@ -65,9 +65,7 @@
 //! the mununu-sva toolchain, per the [`crate::adapter::reach_rescue`] no-target
 //! lesson).
 
-use crate::adapter::btor2::kliveness_monitor::{
-    KlivenessLadder, emit_response_kliveness_monitor, kliveness_ladder,
-};
+use crate::adapter::btor2::kliveness_monitor::{KlivenessLadder, emit_response_kliveness_monitor};
 use crate::adapter::btor2::l2s_monitor::{
     emit_l2s_monitor_from_formula, emit_response_l2s_monitor,
     emit_response_l2s_monitor_under_fairness,
@@ -520,6 +518,10 @@ pub fn response_liveness_rescue_atoms(
     )
     .ok()?;
     let file = parser::parse(&monitored).ok()?;
+    let early = kliveness_before_l2s(design_btor2, ante, cons, &[], reset_pinned);
+    if let Some(proved) = early.proved {
+        return Some((LivenessVerdict::Holds, proved));
+    }
     let outcome = decide_reach_portfolio(&file);
     Some(kliveness_after_l2s(
         design_btor2,
@@ -528,7 +530,92 @@ pub fn response_liveness_rescue_atoms(
         &[],
         reset_pinned,
         outcome,
+        &early,
     ))
+}
+
+/// The bounds the early step tries: the first three of the ladder (`k = 1, 3, 15`).
+const EARLY_KLIVENESS_WIDTHS: usize = 3;
+
+/// The early step's own limit, in milliseconds. A limit of mununu's, not a setting: with rIC3
+/// the three bounds take under a second either way, and without it the step must not hold l2s
+/// back for long.
+const EARLY_KLIVENESS_MS: u64 = 3_000;
+
+/// What the early step ([`kliveness_before_l2s`]) left for the rest of the row.
+#[derive(Default)]
+struct EarlyLadder {
+    /// A proved bound: the row HOLDS, reported as the fallback reports it.
+    proved: Option<ReachOutcome>,
+    /// How many leading bounds were found reachable; the ladder after l2s starts past them.
+    reachable: usize,
+    /// Why the step proved nothing, when that is not "every bound it tried is reachable".
+    note: Option<String>,
+}
+
+/// mununu#1211 — the first three bounds of the k-liveness ladder (`k = 1, 3, 15`) BEFORE l2s,
+/// under [`EARLY_KLIVENESS_MS`]. A proved bound is HOLDS and l2s does not run.
+///
+/// Why first: where the request reads a wide datapath register, l2s runs every member to its
+/// 60 s budget before the fallback proves the row in a second or two. Measured 2026-12-31 in
+/// `mununu-sva` on the timed-handshake rows of `tests/wall_class_matrix.rs`
+/// (`response_early_ladder_cost_1211`): the gated row answers in 1.7 s where l2s alone is
+/// undecided at 60 s; the holding rows l2s decides take 0.7–1.0 s here against 0.5–1.2 s; a
+/// violated row pays 0.6–0.7 s before l2s finds its lasso in 0.3 s.
+///
+/// engine: proof-directed reach portfolio (rIC3 in its own portfolio mode, Pono `ic3bits`,
+/// native k-induction) on the commit-and-count monitor of `¬φ`, widths 1, 2 and 4 bits, under a
+/// 3 s budget of its own inside the run's — role: decider on proofs, before l2s.
+///
+/// SOUNDNESS: as [`kliveness_after_l2s`] — HOLDS only, from an `Unreachable` on the concrete
+/// design's monitor. A reachable bound is never a violation; it only tells the later ladder
+/// where to start. Pinned by `x1211_a_proved_early_bound_is_holds_and_a_reachable_one_is_not_a_verdict`.
+fn kliveness_before_l2s(
+    design_btor2: &str,
+    ante: &Atom,
+    cons: &Atom,
+    fair: &[(&str, CmpOp, u128)],
+    reset_pinned: bool,
+) -> EarlyLadder {
+    use crate::adapter::btor2::kliveness_monitor::KLIVENESS_WIDTHS;
+    use crate::adapter::run_budget::{self, Budget, SetBy};
+    let budget = Budget::child(
+        &run_budget::current(),
+        Some(EARLY_KLIVENESS_MS),
+        SetBy::Mununu,
+    );
+    let _guard = run_budget::enter(&budget);
+    let ladder = response_kliveness_over(
+        design_btor2,
+        ante,
+        cons,
+        fair,
+        reset_pinned,
+        None,
+        &KLIVENESS_WIDTHS[..EARLY_KLIVENESS_WIDTHS],
+    );
+    match ladder {
+        KlivenessLadder::Holds { bound, members } => {
+            let mut unreachable_by = vec!["kliveness", bound];
+            unreachable_by.extend(members);
+            EarlyLadder {
+                proved: Some(ReachOutcome {
+                    verdict: ReachVerdict::Unreachable,
+                    unreachable_by,
+                    ..ReachOutcome::default()
+                }),
+                ..EarlyLadder::default()
+            }
+        }
+        KlivenessLadder::Undecided { tried, .. } => EarlyLadder {
+            reachable: tried.iter().filter(|t| t.ends_with(" reachable")).count(),
+            ..EarlyLadder::default()
+        },
+        KlivenessLadder::Failed(note) => EarlyLadder {
+            note: Some(note),
+            ..EarlyLadder::default()
+        },
+    }
 }
 
 /// Track V, V2 — the response verbs' proof fallback. When the l2s portfolio left the monitor
@@ -554,14 +641,46 @@ fn kliveness_after_l2s(
     fair: &[(&str, CmpOp, u128)],
     reset_pinned: bool,
     mut outcome: ReachOutcome,
+    early: &EarlyLadder,
 ) -> (LivenessVerdict, ReachOutcome) {
+    // mununu#1211 — the early step's failure (a monitor that does not build, members that
+    // contradict each other on a bound) reaches the report whatever l2s then says.
+    if let Some(note) = &early.note {
+        outcome.abstained.push(("kliveness", note.clone()));
+    }
     let verdict = match outcome.verdict {
         ReachVerdict::Unreachable => return (LivenessVerdict::Holds, outcome),
         ReachVerdict::Reachable => return (LivenessVerdict::Violated, outcome),
         ReachVerdict::Contradiction => return (LivenessVerdict::Inconclusive, outcome),
         ReachVerdict::Unknown => LivenessVerdict::Inconclusive,
     };
-    match response_kliveness(design_btor2, ante, cons, fair, reset_pinned, None) {
+    // The bounds the early step found reachable are not tried again: the ladder starts past
+    // them, and its note still names them.
+    use crate::adapter::btor2::kliveness_monitor::KLIVENESS_WIDTHS;
+    let skipped = early.reachable.min(KLIVENESS_WIDTHS.len());
+    let ladder = match response_kliveness_over(
+        design_btor2,
+        ante,
+        cons,
+        fair,
+        reset_pinned,
+        None,
+        &KLIVENESS_WIDTHS[skipped..],
+    ) {
+        KlivenessLadder::Undecided {
+            tried,
+            member_notes,
+        } => KlivenessLadder::Undecided {
+            tried: KLIVENESS_WIDTHS[..skipped]
+                .iter()
+                .map(|(_, label)| format!("{label} reachable"))
+                .chain(tried)
+                .collect(),
+            member_notes,
+        },
+        other => other,
+    };
+    match ladder {
         KlivenessLadder::Holds { bound, members } => {
             outcome.verdict = ReachVerdict::Unreachable;
             outcome.unreachable_by = vec!["kliveness", bound];
@@ -639,8 +758,9 @@ pub fn member_notes(outcome: &ReachOutcome) -> Vec<String> {
 /// Track V, V2 — the k-liveness width ladder alone on `(⋀_j GF fair_j) → AG(ante → AF cons)`
 /// (the commit-and-count monitor of
 /// [`emit_response_kliveness_monitor`](crate::adapter::btor2::kliveness_monitor::emit_response_kliveness_monitor)).
-/// [`KlivenessLadder::Holds`] is a proof; nothing else is a verdict. The response verbs reach it
-/// only after l2s leaves the row undecided; V3's recoverability pre-check calls it on the
+/// [`KlivenessLadder::Holds`] is a proof; nothing else is a verdict. The response verbs run its
+/// first three bounds before l2s ([`kliveness_before_l2s`], mununu#1211) and the rest after l2s
+/// leaves the row undecided; V3's recoverability pre-check calls it on the
 /// strengthening `AG(¬good → AF good)`.
 ///
 /// engine: proof-directed reach portfolio (rIC3 in its own portfolio mode, Pono `ic3bits`, native
@@ -654,7 +774,28 @@ pub fn response_kliveness(
     reset_pinned: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> KlivenessLadder {
-    kliveness_ladder(
+    response_kliveness_over(
+        design_btor2,
+        ante,
+        cons,
+        fair,
+        reset_pinned,
+        cancel,
+        crate::adapter::btor2::kliveness_monitor::KLIVENESS_WIDTHS,
+    )
+}
+
+/// [`response_kliveness`] over the given widths only.
+pub fn response_kliveness_over(
+    design_btor2: &str,
+    ante: &Atom,
+    cons: &Atom,
+    fair: &[(&str, CmpOp, u128)],
+    reset_pinned: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    widths: &[(u32, &'static str)],
+) -> KlivenessLadder {
+    crate::adapter::btor2::kliveness_monitor::kliveness_ladder_over(
         &|w| {
             emit_response_kliveness_monitor(
                 design_btor2,
@@ -667,6 +808,7 @@ pub fn response_kliveness(
         },
         cancel,
         crate::adapter::reach_portfolio::ReachMembers::PROOF_DIRECTED,
+        widths,
     )
 }
 
@@ -691,6 +833,23 @@ pub fn response_liveness_rescue_under_fairness(
     fairness_atoms: &[Atom],
     reset_pinned: bool,
 ) -> Option<(LivenessVerdict, ReachOutcome)> {
+    let fair: Vec<(&str, CmpOp, u128)> = fairness_atoms
+        .iter()
+        .map(|a| (a.signal.as_str(), a.op, a.value))
+        .collect();
+    // The l2s monitor is built first: an atom that binds no signal is `None`, as before.
+    emit_response_l2s_monitor_under_fairness(
+        design_btor2,
+        (&ante.signal, ante.op, ante.value),
+        (&cons.signal, cons.op, cons.value),
+        &fair,
+        reset_pinned,
+    )
+    .ok()?;
+    let early = kliveness_before_l2s(design_btor2, ante, cons, &fair, reset_pinned);
+    if let Some(proved) = early.proved {
+        return Some((LivenessVerdict::Holds, proved));
+    }
     let (_, outcome) = response_liveness_rescue_under_fairness_cancellable(
         design_btor2,
         ante,
@@ -700,10 +859,6 @@ pub fn response_liveness_rescue_under_fairness(
         None,
         crate::adapter::reach_portfolio::ReachMembers::ALL,
     )?;
-    let fair: Vec<(&str, CmpOp, u128)> = fairness_atoms
-        .iter()
-        .map(|a| (a.signal.as_str(), a.op, a.value))
-        .collect();
     Some(kliveness_after_l2s(
         design_btor2,
         ante,
@@ -711,6 +866,7 @@ pub fn response_liveness_rescue_under_fairness(
         &fair,
         reset_pinned,
         outcome,
+        &early,
     ))
 }
 
@@ -1379,6 +1535,79 @@ mod tests {
         assert_eq!(
             PropertyVerdict::from(LivenessVerdict::Inconclusive).as_str(),
             "unknown"
+        );
+    }
+
+    /// mununu#1211 — the early step, on the three things a bound can be. A proved bound is
+    /// HOLDS, named as the fallback names it, on both response entries. A design that stalls
+    /// has every early bound reachable: the step gives no verdict, counts them so the later
+    /// ladder starts past them, and the row is VIOLATED by l2s. An atom that binds no signal
+    /// leaves a reason and no verdict.
+    #[test]
+    fn x1211_a_proved_early_bound_is_holds_and_a_reachable_one_is_not_a_verdict() {
+        let ante = parse_response_atom("st == 1").expect("atom parses");
+        let cons = parse_response_atom("st == 2").expect("atom parses");
+
+        // Which member proves a bound depends on the host: rIC3 and Pono do (the image has
+        // them), native k-induction alone does not prove `k = 3` here. With them the step
+        // proves it and both entries name it; without, the step leaves no verdict and l2s
+        // decides. HOLDS either way.
+        let early = kliveness_before_l2s(RESPONDER, &ante, &cons, &[], false);
+        assert!(early.note.is_none(), "{:?}", early.note);
+        let proved_early = crate::adapter::require_tool(
+            "rIC3 or Pono (the early k-liveness proof)",
+            early.proved.is_some(),
+        );
+        if let Some(proved) = &early.proved {
+            assert_eq!(proved.verdict, ReachVerdict::Unreachable);
+            assert_eq!(proved.unreachable_by.first(), Some(&"kliveness"));
+            assert!(
+                proved
+                    .unreachable_by
+                    .get(1)
+                    .is_some_and(|b| b.starts_with("k=")),
+                "{:?}",
+                proved.unreachable_by
+            );
+        } else {
+            assert!(
+                early.reachable >= 1,
+                "`k = 1` is reachable on the responder"
+            );
+        }
+        for (verdict, outcome) in [
+            response_liveness_rescue_atoms(RESPONDER, &ante, &cons, false).expect("ok"),
+            response_liveness_rescue_under_fairness(RESPONDER, &ante, &cons, &[], false)
+                .expect("ok"),
+        ] {
+            assert_eq!(verdict, LivenessVerdict::Holds);
+            assert_eq!(
+                outcome.unreachable_by.first() == Some(&"kliveness"),
+                proved_early,
+                "{outcome:?}"
+            );
+        }
+
+        let early = kliveness_before_l2s(STALLER, &ante, &cons, &[], false);
+        assert!(early.proved.is_none(), "a reachable bound is not a verdict");
+        assert!(early.reachable <= EARLY_KLIVENESS_WIDTHS);
+        assert!(early.note.is_none(), "{:?}", early.note);
+        for (verdict, outcome) in [
+            response_liveness_rescue_atoms(STALLER, &ante, &cons, false).expect("ok"),
+            response_liveness_rescue_under_fairness(STALLER, &ante, &cons, &[], false).expect("ok"),
+        ] {
+            assert_eq!(verdict, LivenessVerdict::Violated, "{outcome:?}");
+            assert!(!outcome.reachable_by.contains(&"kliveness"), "{outcome:?}");
+        }
+
+        let nowhere = parse_response_atom("no_such == 1").expect("atom parses");
+        let early = kliveness_before_l2s(RESPONDER, &nowhere, &cons, &[], false);
+        assert!(early.proved.is_none());
+        assert!(early.note.is_some(), "the step says why it proved nothing");
+        assert!(response_liveness_rescue_atoms(RESPONDER, &nowhere, &cons, false).is_none());
+        assert!(
+            response_liveness_rescue_under_fairness(RESPONDER, &nowhere, &cons, &[], false)
+                .is_none()
         );
     }
 }

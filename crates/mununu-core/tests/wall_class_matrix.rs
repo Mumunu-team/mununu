@@ -1944,7 +1944,10 @@ fn response_cases() -> Vec<ResponseCase> {
 /// change of mununu#1210 (debug build, `mununu-sva`, 504 s): l2s decides `hs_midsq32_n10` and
 /// `hs_stall_fair_midsq32_n10` (holds, 1 s each) and `hs_stall_midsq32_n10` (violated, 0 s);
 /// `hs_gated_midsq32_n10` is the one row the fallback proves and l2s does not (61 s), and
-/// `hs_midsq32_n200` stays undecided on both.
+/// `hs_midsq32_n200` stays undecided on both. Measured again 2026-12-31 on `23249674` plus the
+/// change of mununu#1211 (the first three bounds before l2s; 444 s): the `shipped` column proves
+/// the gated row at `k=15` in 2 s (was 61 s), names k-liveness on every holding row, and takes
+/// 1 s on the two violated rows.
 #[test]
 #[ignore = "manual: the response levers on the timed-handshake family; an undecided column waits out its 60 s member budgets, about 16 min in all; run with --ignored --nocapture in mununu-sva"]
 fn response_fallback_marginal_reach() {
@@ -2079,4 +2082,98 @@ fn response_fallback_marginal_reach() {
          marginal reach. Either l2s now decides the multiplier rows (then the fallback needs a \
          new class representative or is retired), or the fallback lost its proof."
     );
+}
+
+/// MEASUREMENT for mununu#1211 — the first three bounds of the k-liveness ladder, as the response
+/// verbs run them before l2s: what they prove and what they cost on every response row, the rows
+/// l2s decides at once among them (a violated row is where an early step can only cost). Under a
+/// 3 s and a 10 s limit, beside l2s alone capped at 60 s. Measured 2026-12-31, debug build in
+/// `mununu-sva`, 141 s: the gated row is proved in 1.7 s (l2s: undecided at 60 s); the holding
+/// rows take 0.7–1.0 s (l2s: 0.5–1.2 s); the violated rows 0.6–0.7 s (l2s: 0.3 s); the two limits
+/// give the same times.
+#[test]
+#[ignore = "manual: timing of an early k-liveness ladder on the timed-handshake family; run with --ignored --nocapture in mununu-sva"]
+fn response_early_ladder_cost_1211() {
+    use mununu_core::adapter::liveness_rescue::{
+        LivenessVerdict, response_liveness_rescue_under_fairness_cancellable,
+    };
+    use mununu_core::adapter::reach_portfolio::ReachMembers;
+    use mununu_core::adapter::run_budget::{self, Budget, SetBy};
+    use std::time::Instant;
+    let request = parse_response_atom("pending == 1").expect("request atom");
+    let grant = parse_response_atom("ack == 1").expect("grant atom");
+    println!(
+        "\n{:26} {:10} {:34} {:34} {:20}",
+        "case", "oracle", "k<=15, 3s", "k<=15, 10s", "l2s (60s cap)"
+    );
+    for c in response_cases() {
+        let model = timed_handshake(c.n, c.beside, c.stall, c.gated);
+        let fair: Vec<_> = c
+            .fair
+            .iter()
+            .map(|s| parse_response_atom(s).expect("fairness atom"))
+            .collect();
+        let fair_tuples: Vec<_> = fair
+            .iter()
+            .map(|a| (a.signal.as_str(), a.op, a.value))
+            .collect();
+        let early = |ms: u64| {
+            let budget = Budget::child(&run_budget::current(), Some(ms), SetBy::Mununu);
+            let _guard = run_budget::enter(&budget);
+            let t = Instant::now();
+            let ladder = mununu_core::adapter::liveness_rescue::response_kliveness_over(
+                &model,
+                &request,
+                &grant,
+                &fair_tuples,
+                false,
+                None,
+                &mununu_core::adapter::btor2::kliveness_monitor::KLIVENESS_WIDTHS[..3],
+            );
+            let secs = t.elapsed().as_secs_f64();
+            match ladder {
+                KlivenessLadder::Holds { bound, members } => {
+                    format!("H[{bound} {}] {secs:.1}s", members.join("+"))
+                }
+                KlivenessLadder::Undecided { tried, .. } => {
+                    format!("- {secs:.1}s ({})", tried.join(", "))
+                }
+                KlivenessLadder::Failed(note) => format!("FAILED {note}"),
+            }
+        };
+        let e3 = early(3_000);
+        let e10 = early(10_000);
+        // l2s alone, capped at 60 s so the undecided rows do not wait out every member.
+        let budget = Budget::child(&run_budget::current(), Some(60_000), SetBy::Mununu);
+        let guard = run_budget::enter(&budget);
+        let t = Instant::now();
+        let (l2s, _) = response_liveness_rescue_under_fairness_cancellable(
+            &model,
+            &request,
+            &grant,
+            &fair,
+            false,
+            None,
+            ReachMembers::ALL,
+        )
+        .expect("the l2s monitor builds");
+        let l2s_cell = format!(
+            "{} {:.1}s",
+            match l2s {
+                LivenessVerdict::Holds => "H",
+                LivenessVerdict::Violated => "V",
+                LivenessVerdict::Inconclusive => "-",
+            },
+            t.elapsed().as_secs_f64()
+        );
+        drop(guard);
+        println!(
+            "{:26} {:10} {:34} {:34} {:20}",
+            c.name,
+            format!("{:?}", c.oracle),
+            e3,
+            e10,
+            l2s_cell
+        );
+    }
 }
