@@ -521,8 +521,8 @@ impl Cell {
             Cell::Refused(_) => 'R',
             Cell::Unrealizable => 'U',
             Cell::Withheld { .. } => 'W',
-            Cell::Built { check, .. } if *check == "enforces" => 'E',
-            Cell::Built { .. } => 'N',
+            // `collect` asserts that a controller that is returned passed its check.
+            Cell::Built { .. } => 'E',
         }
     }
 }
@@ -609,19 +609,17 @@ fn cell(r: &RealizedContext, shape: &Shape, mode: Option<ControllerMode>, idle: 
         .controller_check
         .as_ref()
         .map_or("absent", ControllerCheck::name);
-    // The oracle. The parity-game controller is a graph of game positions, not of plant
-    // states: it cannot be composed with the plant by name, and its check says `not-checked`.
-    if ran != ControllerMode::ParityGame.name() {
-        assert_eq!(
-            check, "enforces",
-            "{at}: a controller that is returned passed"
-        );
-        assert!(
-            closed_loop_satisfies(shape, &synthesis),
-            "{at}: the controller returned, composed with the plant as `--emit-dsl` writes it, \
-             does not satisfy the objective over every path"
-        );
-    }
+    // The oracle, in every mode: `parity-game` builds an automaton over the plant's labels
+    // like the others since mununu#1420.
+    assert_eq!(
+        check, "enforces",
+        "{at}: a controller that is returned passed"
+    );
+    assert!(
+        closed_loop_satisfies(shape, &synthesis),
+        "{at}: the controller returned, composed with the plant as `--emit-dsl` writes it, \
+         does not satisfy the objective over every path"
+    );
     Cell::Built {
         check,
         notes,
@@ -644,31 +642,31 @@ fn objective_document(shape: &Shape) -> RealizedContext {
 /// The recorded table: per shape, without and with `may_disable_all`, one letter for the
 /// default and one for each mode of `MODES` in order — `E` a controller is returned and the
 /// closed loop satisfies the objective, `W` a controller was built, failed its check and is
-/// withheld (the run is not decided), `N` a controller is returned unchecked (`parity-game`),
+/// withheld (the run is not decided),
 /// `R` the mode refuses the request, `U` the objective is unrealizable.
 const TABLE: [(&str, &str, &str); 22] = [
-    ("propositional", "EEEEEEN", "EEEEEER"),
-    ("ltl X b", "EEEEEEN", "EEEEEER"),
-    ("ltl G b", "EEEEEEN", "EEEEEER"),
-    ("ltl b W c", "EEEEEEN", "EEEEEER"),
-    ("ltl b R c", "EEEEEEN", "EEEEEER"),
-    ("nu, by hand", "EEEEEEN", "EEEEEER"),
-    ("ltl G b, idle needed", "EEEEEEN", "EEEEEER"),
-    ("ltl F b", "EWEEEEN", "EWEEERR"),
-    ("ltl b U c", "EWEEEEN", "EWEEERR"),
-    ("ltl X F b", "EWEEEEN", "EWEEERR"),
-    ("ltl a || F b", "EWEEEEN", "EWEEERR"),
-    ("mu, by hand", "EWEEEEN", "EWEEERR"),
-    ("nu && mu, by hand", "EWEEEEN", "EWEEERR"),
-    ("ltl G F b", "EWEEEEN", "EWEEERR"),
-    ("ltl G (a -> F b)", "EWEEEEN", "EWEEERR"),
-    ("ltl G F b, idle needed", "EEEEEEN", "EEEEERR"),
-    ("ltl G F b, goals that lose", "EWEEEEN", "EWEEERR"),
-    ("ltl G (a -> F b), goals that lose", "EWEWEEN", "EWEWERR"),
-    ("two recurrences, by hand", "EWWWWEN", "WWWWWRR"),
-    ("two reachabilities, by hand", "WWWWWWN", "WWWWWRR"),
-    ("GR(1), by hand", "EWEWEEN", "EWEWERR"),
-    ("response with a bare goal, by hand", "WWWWWWN", "WWWWWRR"),
+    ("propositional", "EEEEEEE", "EEEEEER"),
+    ("ltl X b", "EEEEEEE", "EEEEEER"),
+    ("ltl G b", "EEEEEEE", "EEEEEER"),
+    ("ltl b W c", "EEEEEEE", "EEEEEER"),
+    ("ltl b R c", "EEEEEEE", "EEEEEER"),
+    ("nu, by hand", "EEEEEEE", "EEEEEER"),
+    ("ltl G b, idle needed", "EEEEEEE", "EEEEEER"),
+    ("ltl F b", "EWEEEEE", "EWEEERR"),
+    ("ltl b U c", "EWEEEEE", "EWEEERR"),
+    ("ltl X F b", "EWEEEEE", "EWEEERR"),
+    ("ltl a || F b", "EWEEEEE", "EWEEERR"),
+    ("mu, by hand", "EWEEEEE", "EWEEERR"),
+    ("nu && mu, by hand", "EWEEEEE", "EWEEERR"),
+    ("ltl G F b", "EWEEEEE", "EWEEERR"),
+    ("ltl G (a -> F b)", "EWEEEEE", "EWEEERR"),
+    ("ltl G F b, idle needed", "EEEEEEE", "EEEEERR"),
+    ("ltl G F b, goals that lose", "EWEEEEE", "EWEEERR"),
+    ("ltl G (a -> F b), goals that lose", "EWEWEEE", "EWEWERR"),
+    ("two recurrences, by hand", "EWWWWEW", "WWWWWRR"),
+    ("two reachabilities, by hand", "WWWWWWE", "WWWWWRR"),
+    ("GR(1), by hand", "EWEWEEE", "EWEWERR"),
+    ("response with a bare goal, by hand", "WWWWWWW", "WWWWWRR"),
 ];
 
 /// mununu#1433, mununu#1470, mununu#1471 — the class. For every objective shape × controller
@@ -676,8 +674,7 @@ const TABLE: [(&str, &str, &str); 22] = [
 /// (the plant as written, the controller as `--emit-dsl` writes it) and the objective is
 /// model-checked over every path of the composition: it holds, in every cell. Every other cell
 /// is one of: the controller failed synthesis's own check and is withheld, with the typed note
-/// `controller-does-not-enforce`, no `realizable` and the outcome `unknown`; the controller is
-/// returned unchecked with the typed note `controller-not-checked` (`parity-game`); the mode
+/// `controller-does-not-enforce`, no `realizable` and the outcome `unknown`; the mode
 /// refuses the request; the objective is unrealizable. With no mode named the first mode is
 /// `projection` for an objective with no least fixpoint and `functional` otherwise, and a
 /// result built by another mode names the modes that failed before it.
@@ -776,17 +773,9 @@ fn x1433_every_mode_enforces_the_objective_or_says_it_does_not() {
                             }
                             None => assert!(failed.is_empty(), "{at}: {failed:?}"),
                         }
-                        if *check == "enforces" {
-                            assert!(notes.is_empty(), "{at}: {notes:?}");
-                            continue;
-                        }
-                        // Returned unchecked: `parity-game` only, and the report says so.
-                        assert_eq!(mode, Some(ControllerMode::ParityGame), "{at}");
-                        assert_eq!(*check, "not-checked", "{at}");
-                        assert_eq!(notes.len(), 1, "{at}: {notes:?}");
-                        assert_eq!(notes[0].0, NOTE_CONTROLLER_NOT_CHECKED, "{at}");
-                        assert_eq!(notes[0].1, "scope-caveat", "{at}");
-                        assert!(notes[0].2.contains("not checked"), "{at}");
+                        // No mode returns a controller unchecked for these shapes.
+                        assert_eq!(*check, "enforces", "{at}");
+                        assert!(notes.is_empty(), "{at}: {notes:?}");
                     }
                 }
             }
@@ -903,36 +892,36 @@ fn label_contract_shapes() -> Vec<Shape> {
 
 /// The recorded cells of mununu#1469, as `TABLE` records them.
 const LABEL_CONTRACT_TABLE: [(&str, &str, &str); 30] = [
-    ("Det: ltl X b", "EEEEEEN", "EEEEEER"),
-    ("Det: ltl G b", "EEEEEEN", "EEEEEER"),
-    ("Det: ltl F b", "EEEEEEN", "EEEEERR"),
-    ("Det: nu, by hand", "EEEEEEN", "EEEEEER"),
-    ("Det: mu, by hand", "EEEEEEN", "EEEEERR"),
+    ("Det: ltl X b", "EEEEEEE", "EEEEEER"),
+    ("Det: ltl G b", "EEEEEEE", "EEEEEER"),
+    ("Det: ltl F b", "EEEEEEE", "EEEEERR"),
+    ("Det: nu, by hand", "EEEEEEE", "EEEEEER"),
+    ("Det: mu, by hand", "EEEEEEE", "EEEEERR"),
     ("CtrlFork: ltl X b", "UUUUUUU", "UUUUUUR"),
     ("CtrlFork: ltl G b", "UUUUUUU", "EEEEEER"),
     ("CtrlFork: ltl F b", "UUUUUUU", "UUUUURR"),
     ("CtrlFork: nu, by hand", "UUUUUUU", "EEEEEER"),
     ("CtrlFork: mu, by hand", "UUUUUUU", "UUUUURR"),
-    ("BothGood: ltl X b", "EEEEEEN", "EEEEEER"),
-    ("BothGood: ltl G b", "EEEEEEN", "EEEEEER"),
-    ("BothGood: ltl F b", "EEEEEEN", "EEEEERR"),
-    ("BothGood: nu, by hand", "EEEEEEN", "EEEEEER"),
-    ("BothGood: mu, by hand", "EEEEEEN", "EEEEERR"),
+    ("BothGood: ltl X b", "EEEEEEE", "EEEEEER"),
+    ("BothGood: ltl G b", "EEEEEEE", "EEEEEER"),
+    ("BothGood: ltl F b", "EEEEEEE", "EEEEERR"),
+    ("BothGood: nu, by hand", "EEEEEEE", "EEEEEER"),
+    ("BothGood: mu, by hand", "EEEEEEE", "EEEEERR"),
     ("EnvFork: ltl X b", "UUUUUUU", "UUUUUUR"),
     ("EnvFork: ltl G b", "UUUUUUU", "UUUUUUR"),
     ("EnvFork: ltl F b", "UUUUUUU", "UUUUURR"),
     ("EnvFork: nu, by hand", "UUUUUUU", "UUUUUUR"),
     ("EnvFork: mu, by hand", "UUUUUUU", "UUUUURR"),
-    ("Mixed: ltl X b", "EEEEEEN", "EEEEEER"),
-    ("Mixed: ltl G b", "EEEEEEN", "EEEEEER"),
-    ("Mixed: ltl F b", "EEEEEEN", "EEEEERR"),
-    ("Mixed: nu, by hand", "EEEEEEN", "EEEEEER"),
-    ("Mixed: mu, by hand", "EEEEEEN", "EEEEERR"),
-    ("Blind: ltl X b", "WWWWWWN", "WWWWWWR"),
-    ("Blind: ltl G b", "WWWWWWN", "EEEEEER"),
-    ("Blind: ltl F b", "WWWWWWN", "WWWWWRR"),
-    ("Blind: nu, by hand", "WWWWWWN", "EEEEEER"),
-    ("Blind: mu, by hand", "WWWWWWN", "WWWWWRR"),
+    ("Mixed: ltl X b", "EEEEEEE", "EEEEEER"),
+    ("Mixed: ltl G b", "EEEEEEE", "EEEEEER"),
+    ("Mixed: ltl F b", "EEEEEEE", "EEEEERR"),
+    ("Mixed: nu, by hand", "EEEEEEE", "EEEEEER"),
+    ("Mixed: mu, by hand", "EEEEEEE", "EEEEERR"),
+    ("Blind: ltl X b", "WWWWWWW", "WWWWWWR"),
+    ("Blind: ltl G b", "WWWWWWW", "EEEEEER"),
+    ("Blind: ltl F b", "WWWWWWW", "WWWWWRR"),
+    ("Blind: nu, by hand", "WWWWWWW", "EEEEEER"),
+    ("Blind: mu, by hand", "WWWWWWW", "WWWWWRR"),
 ];
 
 /// mununu#1469 — a controller enables or disables labels; which transition of an enabled label
@@ -1133,19 +1122,19 @@ fn waiting_shapes() -> Vec<Shape> {
 
 /// The recorded cells of the ruling of 2026-12-31, as `TABLE` records them.
 const WAITING_TABLE: [(&str, &str, &str); 42] = [
-    ("Wait: ltl X b", "EEEEEEN", "EEEEEER"),
-    ("Wait: ltl G b", "EEEEEEN", "EEEEEER"),
-    ("Wait: ltl F b", "EEEEEEN", "EEEEERR"),
-    ("Wait: ltl G F b", "EEEEEEN", "EEEEERR"),
-    ("Wait: ltl G (a -> F b)", "EWEEEEN", "EWEEERR"),
-    ("Wait: nu, by hand", "EEEEEEN", "EEEEEER"),
-    ("Wait: mu, by hand", "EEEEEEN", "EEEEERR"),
+    ("Wait: ltl X b", "EEEEEEE", "EEEEEER"),
+    ("Wait: ltl G b", "EEEEEEE", "EEEEEER"),
+    ("Wait: ltl F b", "EEEEEEE", "EEEEERR"),
+    ("Wait: ltl G F b", "EEEEEEE", "EEEEERR"),
+    ("Wait: ltl G (a -> F b)", "EWEEEEE", "EWEEERR"),
+    ("Wait: nu, by hand", "EEEEEEE", "EEEEEER"),
+    ("Wait: mu, by hand", "EEEEEEE", "EEEEERR"),
     ("WaitLoop: ltl X b", "UUUUUUU", "UUUUUUR"),
-    ("WaitLoop: ltl G b", "EEEEEEN", "EEEEEER"),
+    ("WaitLoop: ltl G b", "EEEEEEE", "EEEEEER"),
     ("WaitLoop: ltl F b", "UUUUUUU", "UUUUURR"),
     ("WaitLoop: ltl G F b", "UUUUUUU", "UUUUURR"),
     ("WaitLoop: ltl G (a -> F b)", "UUUUUUU", "UUUUURR"),
-    ("WaitLoop: nu, by hand", "EEEEEEN", "EEEEEER"),
+    ("WaitLoop: nu, by hand", "EEEEEEE", "EEEEEER"),
     ("WaitLoop: mu, by hand", "UUUUUUU", "UUUUURR"),
     ("CtrlFork: ltl X b", "UUUUUUU", "UUUUUUR"),
     ("CtrlFork: ltl G b", "UUUUUUU", "EEEEEER"),
@@ -1161,20 +1150,20 @@ const WAITING_TABLE: [(&str, &str, &str); 42] = [
     ("EnvFork: ltl G (a -> F b)", "UUUUUUU", "UUUUURR"),
     ("EnvFork: nu, by hand", "UUUUUUU", "UUUUUUR"),
     ("EnvFork: mu, by hand", "UUUUUUU", "UUUUURR"),
-    ("Keep: ltl X b", "EEEEEEN", "EEEEEER"),
-    ("Keep: ltl G b", "EEEEEEN", "EEEEEER"),
-    ("Keep: ltl F b", "EEEEEEN", "EEEEERR"),
-    ("Keep: ltl G F b", "EEEEEEN", "EEEEERR"),
-    ("Keep: ltl G (a -> F b)", "EEEEEEN", "EEEEERR"),
-    ("Keep: nu, by hand", "EEEEEEN", "EEEEEER"),
-    ("Keep: mu, by hand", "EEEEEEN", "EEEEERR"),
-    ("Sink: ltl X b", "EEEEEEN", "EEEEEER"),
-    ("Sink: ltl G b", "EEEEEEN", "EEEEEER"),
-    ("Sink: ltl F b", "EEEEEEN", "EEEEERR"),
-    ("Sink: ltl G F b", "EEEEEEN", "EEEEERR"),
-    ("Sink: ltl G (a -> F b)", "EEEEEEN", "EEEEERR"),
-    ("Sink: nu, by hand", "EEEEEEN", "EEEEEER"),
-    ("Sink: mu, by hand", "EEEEEEN", "EEEEERR"),
+    ("Keep: ltl X b", "EEEEEEE", "EEEEEER"),
+    ("Keep: ltl G b", "EEEEEEE", "EEEEEER"),
+    ("Keep: ltl F b", "EEEEEEE", "EEEEERR"),
+    ("Keep: ltl G F b", "EEEEEEE", "EEEEERR"),
+    ("Keep: ltl G (a -> F b)", "EEEEEEE", "EEEEERR"),
+    ("Keep: nu, by hand", "EEEEEEE", "EEEEEER"),
+    ("Keep: mu, by hand", "EEEEEEE", "EEEEERR"),
+    ("Sink: ltl X b", "EEEEEEE", "EEEEEER"),
+    ("Sink: ltl G b", "EEEEEEE", "EEEEEER"),
+    ("Sink: ltl F b", "EEEEEEE", "EEEEERR"),
+    ("Sink: ltl G F b", "EEEEEEE", "EEEEERR"),
+    ("Sink: ltl G (a -> F b)", "EEEEEEE", "EEEEERR"),
+    ("Sink: nu, by hand", "EEEEEEE", "EEEEEER"),
+    ("Sink: mu, by hand", "EEEEEEE", "EEEEERR"),
 ];
 
 /// The maintainer's ruling of 2026-12-31 — "stops the plant" means a full deadlock only: a

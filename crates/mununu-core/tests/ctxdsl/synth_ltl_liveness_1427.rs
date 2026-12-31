@@ -258,8 +258,8 @@ context looped {
 "#;
 
 /// Realizable by default: each `ltl` form against its hand-written fixpoint in the five modes
-/// that read the evaluator (answer and controller size), and in `parity-game`, which is held
-/// to agreeing with the hand-written form only (mununu#1420). On `Stuck` both are lost by
+/// that read the evaluator (answer and controller size), and in `parity-game`, whose
+/// controller is built from its own game. On `Stuck` both are lost by
 /// default (the controller must take `worse`: withholding it would stop the plant) and won
 /// when it may stop in `Ok`.
 #[test]

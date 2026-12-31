@@ -3844,6 +3844,67 @@ fn context_synth_writes_a_controller_that_composes_with_its_plant_as_written()
     Ok(())
 }
 
+/// mununu#1420 — the reproducer. `--controller-mode parity-game` writes a controller that is an
+/// automaton over the plant's labels, checked on the plant composed with it like every other
+/// mode's: the run is a strict `holds` (it was a strict `unknown` beside `not-checked`, and
+/// the controller was a graph of game positions no composition reads), and the text
+/// `--emit-dsl` writes, pasted beside the plant as written, satisfies the objective over every
+/// path. Safety, recurrence and response, so both fixpoints and their nesting are covered.
+#[test]
+fn x1420_context_synth_checks_the_parity_game_controller_on_the_plant_composed_with_it()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let objectives = [
+        ("safe", "ltl G (!Lost)"),
+        ("recur", "ltl G (F Serve)"),
+        ("respond", "ltl G (Idle -> F Serve)"),
+    ];
+    let formulas: String = objectives
+        .iter()
+        .map(|(name, body)| format!("        formula {name} {{ over Gate; body = {body}; }}\n"))
+        .collect();
+    let file = write_synth_plants(
+        temp.path(),
+        "plants.ctxdsl",
+        "",
+        &format!("    mu_formulas {{\n{formulas}    }}"),
+    )?;
+    for (formula, body) in objectives {
+        let emitted = temp.path().join(format!("{formula}.k.ctxdsl"));
+        let (code, doc) = synth_json(
+            &file,
+            "Gate",
+            formula,
+            &[
+                "--controller-mode",
+                "parity-game",
+                "--emit-dsl",
+                emitted.to_str().unwrap(),
+            ],
+        )?;
+        let at = format!("{formula}: {doc}");
+        assert_eq!(code, 0, "{at}");
+        assert_eq!(doc["verdict"]["outcome"], "holds", "{at}");
+        assert_eq!(doc["verdict"]["strict_outcome"], "holds", "{at}");
+        assert_eq!(doc["diagnostics"]["controller_mode"], "parity-game", "{at}");
+        assert_eq!(doc["diagnostics"]["controller_check"], "enforces", "{at}");
+        let text = fs::read_to_string(&emitted)?;
+        let (name, automaton) = emitted_controller_verbatim(&text);
+        let composed = write_synth_plants(
+            temp.path(),
+            &format!("{formula}.loop.ctxdsl"),
+            &automaton,
+            &format!(
+                "    composition {{ asynchronous sys {{ members [Gate, {name}]; }} }}\n    \
+                 mu_formulas {{ formula every_path {{ over sys; body = {body}; }} }}"
+            ),
+        )?;
+        let closed = eval_json(&composed, "sys", "every_path")?;
+        assert_eq!(closed["verdict"]["outcome"], "holds", "{formula}: {closed}");
+    }
+    Ok(())
+}
+
 /// mununu#1470 — the reproducer. The controller `context synth` writes out, composed with its
 /// plant as written, satisfies the objective over every path — which is what the check now
 /// runs on. `X (X Serve)` used to get a controller cut at the first step (one state, no move)
@@ -3930,7 +3991,7 @@ fn x1470_context_synth_writes_a_controller_that_keeps_the_objective_composed_wit
 /// The controller that is built fails its check on the plant composed with it, in every mode,
 /// and is withheld: the outcome is `unknown`, `realizable` is not stated (it was `true`, with
 /// `enforces`), no controller is written, and the note says what failed and, with no mode
-/// named, which modes were tried. `parity-game` is not checked: `holds`, and a strict `unknown`.
+/// named, which modes were tried. `parity-game` is checked like the others since mununu#1420.
 #[test]
 fn x1471_context_synth_withholds_a_controller_that_fails_its_check() -> Result<(), Box<dyn Error>> {
     let temp = tempdir()?;
@@ -3948,6 +4009,7 @@ fn x1471_context_synth_withholds_a_controller_that_fails_its_check() -> Result<(
         Some("permissive"),
         Some("signature-memory"),
         Some("product-game"),
+        Some("parity-game"),
     ] {
         let mut extra = vec!["--emit-dsl", emitted.to_str().unwrap()];
         if let Some(mode) = mode {
@@ -3987,18 +4049,5 @@ fn x1471_context_synth_withholds_a_controller_that_fails_its_check() -> Result<(
             }
         }
     }
-    let (code, doc) = synth_json(
-        &file,
-        "Blind",
-        "safe",
-        &["--controller-mode", "parity-game"],
-    )?;
-    assert_eq!(code, 3, "{doc}");
-    assert_eq!(doc["verdict"]["outcome"], "holds", "{doc}");
-    assert_eq!(doc["verdict"]["strict_outcome"], "unknown", "{doc}");
-    assert_eq!(
-        doc["diagnostics"]["controller_check"], "not-checked",
-        "{doc}"
-    );
     Ok(())
 }

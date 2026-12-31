@@ -1108,7 +1108,8 @@ pub const SOUNDNESS_CAVEAT_READINGS: &[(&str, CaveatReading)] = &[
         CaveatReading::WithheldWhereComputed,
     ),
     ("controller-does-not-enforce", CaveatReading::OwnRule),
-    // mununu#1420 — a controller returned unchecked (`parity-game`): read by kind, at any level.
+    // A controller returned unchecked (an objective the check does not read): read by kind,
+    // at any level.
     ("controller-not-checked", CaveatReading::OwnRule),
 ];
 
@@ -1167,8 +1168,8 @@ pub fn speaks_of_every_run(formula: &str) -> bool {
 ///
 /// The synthesis row: a synthesis that answers `holds` beside a controller that is not shown to
 /// enforce the objective. `controller-not-checked`: the controller returned was not checked
-/// on the plant composed with it (`parity-game`, whose controller is not an automaton over
-/// the plant's labels, mununu#1420; an objective the check does not read). `outcome` stays
+/// on the plant composed with it (an objective the check does not read: a controllable
+/// diamond, a negated controllable box; a composition past the check's size). `outcome` stays
 /// `holds`, because it answers "does a controller exist" by the game alone; a caller that asks
 /// for no caveat is asking for a controller it can use, and the run did not show one (the
 /// maintainer's ruling of 2026-12-30). `controller-does-not-enforce` beside `holds` is the
@@ -2933,8 +2934,7 @@ mod tests {
     #[test]
     fn x1433_a_realizable_beside_a_controller_that_does_not_enforce_is_a_strict_unknown() {
         let violates = "the controller of mode `projection` does not enforce the objective";
-        let unchecked =
-            "the controller of mode `parity-game` was not checked against the objective";
+        let unchecked = "the controller of mode `functional` was not checked against the objective";
         let note = |kind: &str, level: &str, summary: &str| json!({"kind": kind, "level": level, "summary": summary, "detail": "…"});
         let does_not_enforce = note(
             crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE,

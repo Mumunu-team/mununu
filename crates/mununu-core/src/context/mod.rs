@@ -775,22 +775,30 @@ impl Context {
             .diagnostics
             .is_none_or(|diag| diag.proof_obligations);
 
-        // ParityGame: full parity-game synthesis via Zielonka.
-        if effective_mode == ControllerMode::ParityGame {
-            let mut controller = build_parity_game_controller(self, clts, formula, env)?;
-            let kept = controller.state_count();
-            diagnostics
-                .messages
-                .push(format!("Controller mode: `{}`.", effective_mode.name()));
-            diagnostics.messages.push(format!(
-                "Parity-game controller: {} positions in winning region.",
-                kept
-            ));
-            // Realizability: at least one initial product position survived
-            // the winning-region prune. The helper marks initial states only
-            // for `(plant_initial, formula_root)` positions that Eve wins.
-            let realizable = !controller.initial_states().is_empty();
-            if !realizable {
+        // `parity-game`: the solver's own game (Zielonka). Its strategy is turned into the
+        // plant moves a controller keeps ([`controller_build::parity_core`]), and from there
+        // on it is a controller like every other mode's: an automaton over the plant's
+        // labels, checked on the plant composed with it (mununu#1420).
+        let game_core = if effective_mode == ControllerMode::ParityGame {
+            use crate::mu_calculus::parity_game::{Player, Position, build_parity_game, solve};
+            let game = build_parity_game(formula, clts, env);
+            let solution = solve(&game);
+            // The plant's initial states the controller wins the game from.
+            let won: Vec<StateId<DefaultStateIdx>> = clts
+                .states()
+                .filter(|state| {
+                    clts.initial_states().contains(state)
+                        && game
+                            .position_idx
+                            .get(&Position {
+                                state: state.index(),
+                                node: game.formula.root(),
+                                choice: 0,
+                            })
+                            .is_some_and(|p| solution.winner.get(*p) == Some(&Player::Eve))
+                })
+                .collect();
+            if won.is_empty() {
                 return build_unrealizable_initials_synthesis(
                     self,
                     clts,
@@ -800,109 +808,109 @@ impl Context {
                     &options,
                 );
             }
-            if options.minimize
-                && let Some((minimized, report)) = self.minimise_controller(&controller)?
-            {
-                diagnostics.minimization = Some(report.clone());
-                controller = minimized;
-            }
-            // The controller's states are positions of the solver's own game and its moves
-            // carry a label of its own, so it is not an automaton to compose with the plant
-            // and the closed-loop check does not read it; the report says so, and the strict
-            // reading of the run is `unknown` (mununu#1420).
-            record_controller_check(
-                &mut diagnostics,
-                ControllerCheck::NotChecked(
-                    "the controller of mode `parity-game` is a graph of game positions, not \
-                     an automaton over the plant's labels, so it cannot be composed with the \
-                     plant"
-                        .to_owned(),
-                ),
-                None,
-                effective_mode,
-                &options,
-            );
-            return Ok(ControllerSynthesis {
-                controller,
-                not_decided: None,
-                withheld: false,
-                realizable: true,
-                diagnostics,
-            });
-        }
+            let eve_wins = solution
+                .winner
+                .iter()
+                .filter(|winner| **winner == Player::Eve)
+                .count();
+            diagnostics.messages.push(format!(
+                "Parity game: {} positions, {eve_wins} won by the controller.",
+                game.len()
+            ));
+            Some((
+                controller_build::parity_core(clts, &game, &solution, &won),
+                won,
+            ))
+        } else {
+            None
+        };
 
         // The controller as an automaton to compose with the plant: the objective's leading
         // steps, the part the mode builds over the states its core is won from, and the
         // states in which nothing more is asked (`controller_build`).
-        let (leads, core_node) = controller_build::peel(formula);
-        let mut after = Vec::with_capacity(leads.len());
-        for lead in &leads {
-            let (controller_build::Lead::Step { target: node, .. }
-            | controller_build::Lead::OrElse { rest: node }) = lead;
-            after.push(self.evaluate_mu(
-                source,
-                &controller_build::sub_formula(formula, *node),
-                env,
-                options.evaluation,
-            )?);
-        }
+        let (leads, after, core, initial) = if let Some((core, won)) = game_core {
+            // The game is played on the whole objective: no leading step is taken off it.
+            (Vec::new(), Vec::new(), Some(core), won)
+        } else {
+            let (leads, core_node) = controller_build::peel(formula);
+            let mut after = Vec::with_capacity(leads.len());
+            for lead in &leads {
+                let (controller_build::Lead::Step { target: node, .. }
+                | controller_build::Lead::OrElse { rest: node }) = lead;
+                after.push(self.evaluate_mu(
+                    source,
+                    &controller_build::sub_formula(formula, *node),
+                    env,
+                    options.evaluation,
+                )?);
+            }
+            let leading = controller_build::Leading {
+                leads: &leads,
+                after: &after,
+            };
+            let initial: Vec<StateId<DefaultStateIdx>> = clts
+                .states()
+                .filter(|state| {
+                    clts.initial_states().contains(state)
+                        && keep_bits.get(state.index()).is_some_and(|bit| *bit)
+                })
+                .collect();
+            let whole = core_node == formula.root();
+            let core_formula = controller_build::sub_formula(formula, core_node);
+            // The core is evaluated on its own when the objective has leading steps: the states
+            // the whole objective holds in are not the states its core is won from.
+            let core_is_condition = controller_build::is_state_condition(formula, core_node);
+            let own_evaluation = if whole || core_is_condition {
+                None
+            } else if effective_mode != ControllerMode::Projection {
+                let (bits, wm) = self.evaluate_mu_with_witnesses(
+                    source,
+                    &core_formula,
+                    env,
+                    options.evaluation,
+                )?;
+                Some((bits, Some(wm)))
+            } else {
+                Some((
+                    self.evaluate_mu(source, &core_formula, env, options.evaluation)?,
+                    None,
+                ))
+            };
+            let core = if core_is_condition {
+                // A state condition: once it is checked nothing more is asked of the run.
+                None
+            } else {
+                let (winning, witnesses) = match &own_evaluation {
+                    Some((bits, wm)) => (bits, wm.as_ref()),
+                    None => (&keep_bits, witness_map.as_ref()),
+                };
+                let reached = if whole {
+                    visited.clone()
+                } else {
+                    controller_build::core_states(clts, &leading, winning, &initial)
+                };
+                // Fixpoint nesting order, for rank-based selection (`functional`,
+                // `signature-memory`, `permissive`) and the obligation memory of `product-game`.
+                let nesting = core_formula.fixpoint_nesting_order();
+                let obligations = core_formula.mu_obligations();
+                Some(controller_build::build_core(
+                    clts,
+                    effective_mode,
+                    &controller_build::Solved {
+                        winning,
+                        reached: &reached,
+                        witnesses,
+                        nesting: &nesting,
+                        obligations: &obligations,
+                    },
+                    may_disable_all,
+                ))
+            };
+            (leads, after, core, initial)
+        };
         let leading = controller_build::Leading {
             leads: &leads,
             after: &after,
-        };
-        let initial: Vec<StateId<DefaultStateIdx>> = clts
-            .states()
-            .filter(|state| {
-                clts.initial_states().contains(state)
-                    && keep_bits.get(state.index()).is_some_and(|bit| *bit)
-            })
-            .collect();
-        let whole = core_node == formula.root();
-        let core_formula = controller_build::sub_formula(formula, core_node);
-        // The core is evaluated on its own when the objective has leading steps: the states
-        // the whole objective holds in are not the states its core is won from.
-        let core_is_condition = controller_build::is_state_condition(formula, core_node);
-        let own_evaluation = if whole || core_is_condition {
-            None
-        } else if effective_mode != ControllerMode::Projection {
-            let (bits, wm) =
-                self.evaluate_mu_with_witnesses(source, &core_formula, env, options.evaluation)?;
-            Some((bits, Some(wm)))
-        } else {
-            Some((
-                self.evaluate_mu(source, &core_formula, env, options.evaluation)?,
-                None,
-            ))
-        };
-        let core = if core_is_condition {
-            // A state condition: once it is checked nothing more is asked of the run.
-            None
-        } else {
-            let (winning, witnesses) = match &own_evaluation {
-                Some((bits, wm)) => (bits, wm.as_ref()),
-                None => (&keep_bits, witness_map.as_ref()),
-            };
-            let reached = if whole {
-                visited.clone()
-            } else {
-                controller_build::core_states(clts, &leading, winning, &initial)
-            };
-            // Fixpoint nesting order, for rank-based selection (`functional`,
-            // `signature-memory`, `permissive`) and the obligation memory of `product-game`.
-            let nesting = core_formula.fixpoint_nesting_order();
-            let obligations = core_formula.mu_obligations();
-            Some(controller_build::build_core(
-                clts,
-                effective_mode,
-                &controller_build::Solved {
-                    winning,
-                    reached: &reached,
-                    witnesses,
-                    nesting: &nesting,
-                    obligations: &obligations,
-                },
-                may_disable_all,
-            ))
         };
         let mut controller = controller_build::assemble(
             clts,
@@ -1501,11 +1509,11 @@ pub enum ControllerMode {
     ProductGame,
     /// Full parity-game synthesis. Builds the explicit game over
     /// `(plant_state, formula_subnode)` positions, solves via Zielonka's
-    /// recursive algorithm, and projects Eve's positional strategy back to
-    /// a plant Mealy controller. Correct for arbitrary alternation
-    /// (parity properties of any depth) — strictly more general than
-    /// `ProductGame` at the cost of a larger state space (one product
-    /// state per pair of plant state and formula sub-node).
+    /// recursive algorithm, and turns the controller's positional strategy
+    /// into an automaton over the plant's labels: one state per plant state
+    /// and set of sub-formulas still open there (`controller_build::parity_core`,
+    /// mununu#1420). It is checked on the plant composed with it like the
+    /// controller of every other mode.
     ///
     /// Reference: Zielonka 1998 (positional determinacy of parity games);
     /// Emerson-Jutla. See `crate::mu_calculus::parity_game` for the
@@ -1599,8 +1607,7 @@ impl ControllerMode {
     ///   obligation it is serving, is the next mode tried (it refuses a least fixpoint under
     ///   `may_disable_all`, and is skipped there).
     ///
-    /// `parity-game` refuses `may_disable_all` and is held to no agreement with the other
-    /// modes yet (mununu#1420), so it is never the default. Whatever mode runs, the controller
+    /// `parity-game` refuses `may_disable_all`, so it is never the default. Whatever mode runs, the controller
     /// is then checked in closed loop ([`Context::check_closed_loop`]); the rule is measured
     /// per objective shape by `x1433_every_mode_enforces_the_objective_or_says_it_does_not`
     /// (`tests/ctxdsl`).
@@ -2751,15 +2758,7 @@ fn record_controller_check(
             ),
         }),
         ControllerCheck::NotChecked(why) => {
-            let remedy = if mode == ControllerMode::ParityGame {
-                format!(
-                    "The modes {} build a controller the check reads: {}.",
-                    CHECKED_MODES,
-                    options.surface.no_mode_remedy()
-                )
-            } else {
-                "A mununu limitation; nothing is wrong with the model.".to_owned()
-            };
+            let remedy = "A mununu limitation; nothing is wrong with the model.";
             Some(SynthesisNote {
                 kind: NOTE_CONTROLLER_NOT_CHECKED.to_owned(),
                 level: crate::run_verdict::SCOPE_CAVEAT.to_owned(),
@@ -2787,7 +2786,7 @@ fn record_controller_check(
 
 /// mununu#1433 — the modes tried, in this order, when no mode is named and the controller of
 /// the mode chosen by the objective fails the closed-loop check. `signature-memory` selects
-/// as `functional` does and `parity-game` is not checked, so neither is a candidate.
+/// as `functional` does, so it is no candidate; `parity-game` is tried only when it is named.
 const DEFAULT_FALLBACKS: [ControllerMode; 4] = [
     ControllerMode::Functional,
     ControllerMode::ProductGame,
@@ -2847,10 +2846,6 @@ fn no_mode_enforces(
     synthesis.not_decided = Some(detail);
 }
 
-/// The modes whose controller the closed-loop check reads, as a message lists them.
-const CHECKED_MODES: &str =
-    "`projection`, `functional`, `permissive`, `signature-memory` and `product-game`";
-
 /// mununu#1412 — records that the synthesis ran under the opt-in reading, and which steps of
 /// the formula it does not change (they keep the default reading; silence would be a defect).
 fn note_may_disable_all(diagnostics: &mut ControllerDiagnostics, formula: &Formula) {
@@ -2905,114 +2900,6 @@ fn note_may_disable_all(diagnostics: &mut ControllerDiagnostics, formula: &Formu
             .collect::<Vec<_>>()
             .join(" "),
     ));
-}
-
-/// Build a parity-game controller for `ControllerMode::ParityGame`.
-///
-/// Constructs the explicit parity game over `(plant_state, formula_node)`
-/// positions, solves it via Zielonka, and projects Eve's positional strategy
-/// to a CLTS whose state space is the winning region. State names follow
-/// the `<plant_name>__pg_n<node_id>` pattern (one state per game position).
-///
-/// Transitions emitted from each game position:
-/// - Eve-owned, in winning region: ONE outgoing edge per Eve's chosen move.
-/// - Adam-owned, in winning region: all moves into the winning region (the
-///   environment may take any of them; the controller is correct against
-///   all).
-/// - Modal positions retain their original CLTS labels.
-/// - Internal formula-structure moves (And/Or/Nu/Mu/Variable) are emitted
-///   with synthetic labels for traceability.
-fn build_parity_game_controller(
-    ctx: &Context,
-    clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
-    formula: &Formula,
-    env: &crate::mu_calculus::Environment,
-) -> Result<Clts<DefaultStateIdx, DefaultLabelIdx>, ContextError> {
-    use crate::mu_calculus::parity_game::{Player, build_parity_game, position_name, solve};
-
-    let game = build_parity_game(formula, clts, env);
-    let solution = solve(&game);
-
-    // Identify Eve-winning positions.
-    let n = game.len();
-    let eve_winning: Vec<bool> = (0..n).map(|i| solution.winner[i] == Player::Eve).collect();
-
-    // Allocate one CLTS state per Eve-winning game position.
-    let mut label_store = ctx.label_store.clone();
-    let pg_label = label_store
-        .intern(["pg_step"])
-        .map_err(ContextError::Controller)?;
-    let mut builder = CltsBuilder::with_label_store(label_store);
-    builder.reserve_states(eve_winning.iter().filter(|w| **w).count());
-    let mut mapping: HashMap<usize, StateId<DefaultStateIdx>> = HashMap::new();
-
-    for (idx, pos) in game.positions.iter().enumerate() {
-        if !eve_winning[idx] {
-            continue;
-        }
-        let name = position_name(*pos, clts);
-        let state_id = builder
-            .state_with_name(name)
-            .ok_or(ContextError::Controller(CltsError::IdOverflow {
-                kind: "state",
-                value: usize::MAX,
-            }))?;
-        // Mark initial: the position must correspond to a plant initial AND
-        // to the formula root. The parity-game module NNF-transforms the
-        // formula internally, so use the NNF formula's root from the game,
-        // not the original formula's root (their NodeIds differ).
-        let state_obj = StateId::<DefaultStateIdx>::from_index(pos.state)
-            .expect("plant state index fits storage");
-        if pos.node == game.formula.root()
-            && pos.choice == 0
-            && clts.initial_states().contains(&state_obj)
-        {
-            builder.initial_state_id(state_id);
-        }
-        let vars = clts.state_variables(state_obj);
-        builder.with_variables_for_state(state_id, vars.iter().map(|s| s.as_str()));
-        mapping.insert(idx, state_id);
-    }
-
-    // Emit transitions. For Eve-owned positions in winning region, follow
-    // Eve's strategy (single edge). For Adam-owned positions, keep ALL
-    // edges into the winning region.
-    for (idx, _pos) in game.positions.iter().enumerate() {
-        if !eve_winning[idx] {
-            continue;
-        }
-        let src_mapped = mapping[&idx];
-
-        let edges: Vec<usize> = match game.owners[idx] {
-            Player::Eve => {
-                // Use the strategy if available
-                solution.eve_strategy[idx]
-                    .into_iter()
-                    .filter(|t| eve_winning[*t])
-                    .collect()
-            }
-            Player::Adam => {
-                // Keep all edges that stay in winning region
-                game.edges[idx]
-                    .iter()
-                    .copied()
-                    .filter(|t| eve_winning[*t])
-                    .collect()
-            }
-        };
-
-        for t in edges {
-            let target_mapped = match mapping.get(&t) {
-                Some(id) => *id,
-                None => continue,
-            };
-            // Synthetic label `pg_step` per transition. Keeps the controller
-            // shape consistent with the existing CLTS abstraction.
-            builder.transition_ids(src_mapped, &[pg_label], target_mapped);
-        }
-    }
-
-    builder.build().map_err(ContextError::Controller)
 }
 
 /// Render a signature as a state-name suffix segment. `usize::MAX` is rendered
@@ -3188,14 +3075,14 @@ context two {{
 "#
             )
         };
-        // The modes whose controller copies the plant's steps. `ParityGame` steps on its own
-        // `pg_step` label, interned into its builder (checked below); `Gr1` synthesises from an
-        // LTL specification, not from a plant.
+        // The modes whose controller copies the plant's steps: all of them (`parity-game` too
+        // since mununu#1420) but `Gr1`, which synthesises from an LTL specification, not from
+        // a plant.
         let copying = ControllerMode::ALL
             .into_iter()
-            .filter(|m| !matches!(m, ControllerMode::ParityGame | ControllerMode::Gr1))
+            .filter(|m| !matches!(m, ControllerMode::Gr1))
             .collect::<Vec<_>>();
-        assert_eq!(copying.len(), 5);
+        assert_eq!(copying.len(), 6);
         for composition in ["", "composition { asynchronous Sys { members [A, B]; } }"] {
             for (round, mode) in (0..8).flat_map(|r| copying.iter().map(move |m| (r, *m))) {
                 let doc = parse(&src(composition))?;
@@ -3251,26 +3138,6 @@ context two {{
                 );
             }
         }
-        // The parity-game controller: every step has a name in its own store.
-        let doc = parse(&src(""))?;
-        let realized = crate::context_dsl::realize::realize(&doc, &[])?;
-        let f = realized.formulas.get("always").ok_or("formula")?;
-        let env = realized.environment_for("B");
-        let synth = realized.context.synthesise_controller_with_options(
-            "B",
-            &f.formula,
-            &env,
-            ControllerSynthesisOptions {
-                mode: Some(ControllerMode::ParityGame),
-                ..Default::default()
-            },
-        )?;
-        let c = &synth.controller;
-        assert!(c.states().all(|st| {
-            c.outgoing(st)
-                .iter()
-                .all(|t| t.labels().iter().all(|id| c.label_payload(*id).is_some()))
-        }));
         Ok(())
     }
 
