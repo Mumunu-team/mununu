@@ -53,6 +53,9 @@ A safety property the source violates could therefore hold on the model.
 | `mununu/docker/Dockerfile.extract` | yes, to drop the two subcommands | it ships the `mununu-extract` binary |
 | rosf and monono images | no | they do not carry `mununu-extract` |
 
+The release archives carry `mununu-extract`: 0.5.12 has the two subcommands, the next release
+does not.
+
 ## Provenance
 
 - mununu#1501 has the two inputs and the models they gave.

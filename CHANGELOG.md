@@ -42,3 +42,10 @@ another repository consumes are described one by one under
 - **The usage ledger is removed.** `MUNUNU_USAGE_LEDGER` and `[licensing] ledger` are ignored, no
   record is written and an existing ledger file is left as it is; while either is set,
   `sv verify-auto` says so in one stderr `warning:` line.
+
+### Removed
+
+- **`mununu-extract circt` and `mununu-extract llvm` are removed**, with `tools/circt_extract.py` and
+  `tools/llvm_extract.py`. An operation they did not know was read as 0 or left out with no
+  message, so a property the source violates could hold on the model (mununu#1501,
+  [the briefing](docs/consumer-briefings/2026-12-extract-circt-and-llvm-removed.md)).
