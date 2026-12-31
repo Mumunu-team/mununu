@@ -37,6 +37,10 @@
 //!    known-safe and one known-unsafe property, verifying the adapter produces
 //!    a model that gives the expected verdict.
 
+// A crash is a defect of the class (docs/policies/failure-paths.md): no module under here unwraps
+// outside its tests. An `expect` names the invariant the code itself set up.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod aiger;
 pub mod btor2;
 pub mod btormc;

@@ -61,6 +61,12 @@ pub fn widen_sidecar(
     for (_, content) in additional_sv {
         typedefs.extend(typedef_extract::extract_typedef_enums(content));
     }
+    for (signal, typedef, why) in ann.typedefs_not_usable(&typedefs) {
+        summary.push(format!(
+            "`{signal}` does not take its values from the typedef `{typedef}`: {why}; list them \
+             under the signal's `variants` and `value_map` in the sidecar"
+        ));
+    }
     let widened = ann.apply_type_driven_widening(&typedefs);
     if !widened.is_empty() {
         summary.push(format!(
@@ -170,6 +176,24 @@ module m(input logic clk); my_state_e st; endmodule
             { "name": "st", "abstraction": "discover", "type_name": "my_state_e" }
         ]
     }"#;
+
+    /// mununu#966 — a typedef whose encodings cannot be listed leaves the signal alone, and the
+    /// summary says which signal, which typedef and why.
+    #[test]
+    fn x966_a_typedef_that_is_not_usable_is_in_the_summary() {
+        let w = widen_sidecar(
+            SIDECAR_TYPE_NAME,
+            "typedef enum { A, B } my_state_e; module m(input logic clk); endmodule",
+            &[],
+        );
+        assert!(w.widened_json.is_none());
+        assert_eq!(w.summary.len(), 1, "{:?}", w.summary);
+        let line = &w.summary[0];
+        assert!(
+            line.contains("`st`") && line.contains("`my_state_e`") && line.contains("32 bits"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn type_name_sidecar_widens_from_typedef() {

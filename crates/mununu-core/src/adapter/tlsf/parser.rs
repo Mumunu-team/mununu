@@ -291,8 +291,9 @@ impl<'a> Lexer<'a> {
             '"' => {
                 self.advance();
                 let mut s = String::new();
-                while self.peek_char().is_some_and(|c| c != '"') {
-                    s.push(self.advance().unwrap());
+                while let Some(ch) = self.peek_char().filter(|c| *c != '"') {
+                    self.advance();
+                    s.push(ch);
                 }
                 if self.peek_char() == Some('"') {
                     self.advance();
@@ -301,11 +302,12 @@ impl<'a> Lexer<'a> {
             }
             _ if c.is_alphabetic() || c == '_' => {
                 let mut ident = String::new();
-                while self
+                while let Some(ch) = self
                     .peek_char()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    .filter(|c| c.is_alphanumeric() || *c == '_')
                 {
-                    ident.push(self.advance().unwrap());
+                    self.advance();
+                    ident.push(ch);
                 }
                 Ok(match ident.as_str() {
                     "INFO" => Token::Info,

@@ -44,10 +44,10 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use crate::adapter::btor2::aig::{AigModel, AigNode, BuildLimits, BuildStop, Lit};
+use crate::adapter::btor2::aig::{AigModel, AigNode, BuildLimits, BuildStop, Lit, Stop};
 use crate::adapter::btor2::ast::Btor2File;
 use crate::adapter::btor2::native_bmc::BmcTrace;
 use crate::adapter::btor2::sat_bmc::{btor2_witness_with_free, cell_name};
@@ -98,47 +98,6 @@ pub enum Ic3Outcome {
     /// The search stopped (the deadline, a cancellation, the frame bound, or a check that did not
     /// pass) at `frames` frames; `reason` says which.
     Stopped { frames: u32, reason: String },
-}
-
-struct Stop {
-    deadline: Option<Instant>,
-    cancel: Option<Arc<AtomicBool>>,
-}
-
-impl Stop {
-    fn halted(&self) -> bool {
-        self.cancel
-            .as_ref()
-            .is_some_and(|c| c.load(Ordering::Relaxed))
-            || self.deadline.is_some_and(|d| Instant::now() >= d)
-    }
-
-    fn reason(&self, otherwise: &str) -> String {
-        if self
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(Ordering::Relaxed))
-        {
-            "cancelled".to_string()
-        } else if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            super::aig::DEADLINE_REACHED.to_string()
-        } else {
-            otherwise.to_string()
-        }
-    }
-
-    fn clone_spec(&self) -> Stop {
-        Stop {
-            deadline: self.deadline,
-            cancel: self.cancel.clone(),
-        }
-    }
-}
-
-impl cadical::Callbacks for Stop {
-    fn terminate(&mut self) -> bool {
-        self.halted()
-    }
 }
 
 /// The solver stopped before answering (the deadline or a cancellation) — propagated as an error
@@ -571,7 +530,7 @@ impl<'m> Ic3<'m> {
     /// A fresh solver holding `T`, the `init` equalities and every live frame clause.
     fn rebuild(&mut self) {
         let mut solver: cadical::Solver<Stop> = cadical::Solver::new();
-        solver.set_callbacks(Some(self.stop.clone_spec()));
+        solver.set_callbacks(Some(self.stop.clone()));
         solver.add_clause([1]);
         for cl in &self.trans {
             solver.add_clause(cl.iter().copied());
@@ -1326,7 +1285,7 @@ impl<'m> Ic3<'m> {
             });
             if let Some(inv) = self.propagate()? {
                 let frames = self.k() as u32;
-                let mut fresh = Ic3::new(self.model, self.stop.clone_spec());
+                let mut fresh = Ic3::new(self.model, self.stop.clone());
                 return Ok(match fresh.certify(&inv) {
                     Ok(()) => Ic3Outcome::Safe {
                         frames,

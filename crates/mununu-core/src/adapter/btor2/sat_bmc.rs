@@ -22,10 +22,10 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use crate::adapter::btor2::aig::{AigModel, AigNode, BuildLimits, BuildStop, Lit};
+use crate::adapter::btor2::aig::{AigModel, AigNode, BuildLimits, BuildStop, Lit, Stop};
 use crate::adapter::btor2::ast::Btor2File;
 
 /// How far and how long the search may go.
@@ -100,20 +100,6 @@ pub enum SatBmcOutcome {
     NoCounterexample { depth: u32 },
     /// The search stopped before `max_depth`; every depth below `depth` was refuted.
     Stopped { depth: u32, reason: String },
-}
-
-struct Stop {
-    deadline: Option<Instant>,
-    cancel: Option<Arc<AtomicBool>>,
-}
-
-impl cadical::Callbacks for Stop {
-    fn terminate(&mut self) -> bool {
-        self.cancel
-            .as_ref()
-            .is_some_and(|c| c.load(Ordering::Relaxed))
-            || self.deadline.is_some_and(|d| Instant::now() >= d)
-    }
 }
 
 /// The unrolled solver.
@@ -551,33 +537,16 @@ pub fn sat_bmc_built(
 
 /// [`sat_bmc`] over an already-built model.
 pub fn sat_bmc_model(model: &AigModel, opts: &SatBmcOptions) -> Result<SatBmcOutcome, String> {
-    let halted = || {
-        opts.cancel
-            .as_ref()
-            .is_some_and(|c| c.load(Ordering::Relaxed))
-            || opts.deadline.is_some_and(|d| Instant::now() >= d)
+    let stop = Stop {
+        deadline: opts.deadline,
+        cancel: opts.cancel.clone(),
     };
+    let halted = || stop.halted();
     let stopped = |depth: u32, why_budget: &str| SatBmcOutcome::Stopped {
         depth,
-        reason: if opts
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(Ordering::Relaxed))
-        {
-            "cancelled".to_string()
-        } else if opts.deadline.is_some_and(|d| Instant::now() >= d) {
-            super::aig::DEADLINE_REACHED.to_string()
-        } else {
-            why_budget.to_string()
-        },
+        reason: stop.reason(why_budget),
     };
-    let mut u = Unroller::new(
-        model,
-        Stop {
-            deadline: opts.deadline,
-            cancel: opts.cancel.clone(),
-        },
-    );
+    let mut u = Unroller::new(model, stop.clone());
     if model.bads.is_empty() {
         return Ok(SatBmcOutcome::NoCounterexample {
             depth: opts.max_depth,

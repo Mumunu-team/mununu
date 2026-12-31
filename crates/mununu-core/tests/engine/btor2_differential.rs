@@ -890,12 +890,6 @@ struct JusticeTally {
 /// the draw must contain violated sets, or the "never proves a violated set" check is vacuous.
 /// Set 2026-11-12 when the gate draw (48 cases) gave 24 proved / 9 unproved holds / 15
 /// violated; the explorer's constraint-free draws prove 158–169 of ~220 holds per 400.
-///
-/// **Known explorer finding (2026-11-12):** with a `constraint` whose signals are all outside
-/// the justice literals' cone, the EXACT rung reports `Violated` on a design with no
-/// constraint-satisfying infinite path: the cone slice's selective pullback drops the disjoint
-/// constraint. k-liveness is the one that is right there. The gate draw does not contain such
-/// a case; the fix (pull back every `constraint` / `fair`) pins the shrunk design.
 const MIN_PROVED_PERCENT_OF_HOLDS: usize = 50;
 
 fn check_justice_floor(t: JusticeTally) -> Result<(), String> {

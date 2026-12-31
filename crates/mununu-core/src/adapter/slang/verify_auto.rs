@@ -2806,8 +2806,30 @@ fn withhold_violated_over_free_leaves(report: &mut AutoVerifyReport, model_btor2
     }) {
         return;
     }
-    let Ok(file) = crate::adapter::btor2::parser::parse(model_btor2) else {
-        return;
+    // SOUNDNESS: withholding (mununu#966). This pass is what shows that a verdict does not rest on
+    // a value the hardware never takes; where it cannot read the model or the formula it has shown
+    // nothing, so the verdict is withheld with the reason instead of shipped unchecked. Pinned by
+    // `x966_a_verdict_the_transfer_check_cannot_read_is_withheld`.
+    let unchecked = |p: &mut PropertyVerdict, what: &str, why: String| {
+        p.outcome = VerifyOutcome::Unknown { unknown_cells: 0 };
+        p.bottom_reason = Some(BottomReason::EngineDidNotComplete {
+            engine: "the check that a verdict transfers to the hardware".to_string(),
+            detail: format!("it could not read {what}: {why} (a mununu defect; please report it)"),
+        });
+    };
+    let file = match crate::adapter::btor2::parser::parse(model_btor2) {
+        Ok(file) => file,
+        Err(e) => {
+            for p in report.properties.iter_mut() {
+                if matches!(
+                    p.outcome,
+                    VerifyOutcome::Violated { .. } | VerifyOutcome::Holds
+                ) {
+                    unchecked(p, "the model", e.message.clone());
+                }
+            }
+            return;
+        }
     };
     let clock_nets = report.diagnostics.trace_names.clocks.clone();
     for p in report.properties.iter_mut() {
@@ -2816,8 +2838,12 @@ fn withhold_violated_over_free_leaves(report: &mut AutoVerifyReport, model_btor2
         if !violated && !holds {
             continue;
         }
-        let Ok(formula) = crate::mu_calculus::parser::parse(&p.formula) else {
-            continue;
+        let formula = match crate::mu_calculus::parser::parse(&p.formula) {
+            Ok(formula) => formula,
+            Err(e) => {
+                unchecked(p, "the property's formula", e.to_string());
+                continue;
+            }
         };
         let quantification = path_quantification(&formula);
         // SOUNDNESS: on a model with MORE runs than the hardware, a verdict transfers when the
@@ -6726,6 +6752,24 @@ pub(crate) fn prepare_model(
         v.sort();
         v
     };
+    // mununu#966 — a value the input cannot hold would be read truncated by the model and whole by
+    // the formulas, and be reported as the one asked for.
+    if !config_pins.is_empty() {
+        let wide = crate::adapter::btor2::pin::values_wider_than_their_input(
+            &crate::adapter::btor2::parser::parse(&btor2)?,
+            config_pins.iter().map(|(name, v)| (name.as_str(), *v)),
+        );
+        if !wide.is_empty() {
+            return Err(AdapterError {
+                kind: AdapterErrorKind::UnsupportedConstruct,
+                location: None,
+                message: format!(
+                    "--pin (API `pins`): a value does not fit the input it is for: {}",
+                    wide.join("; ")
+                ),
+            });
+        }
+    }
     let (btor2, pinned_configs) =
         crate::adapter::btor2::pin::pin_inputs_to_constants(&btor2, &config_pins);
     // mununu#459 — a user config pin must name a real primary input AND take effect.
@@ -14611,6 +14655,58 @@ mod tests {
         let before = report.notes.len();
         note_free_start_values(&mut report, NO_INIT);
         assert_eq!(report.notes.len(), before);
+    }
+
+    /// mununu#966 — the transfer check withholds what it cannot read. It returned early on a model
+    /// that does not parse, and skipped a formula that does not, so the verdict shipped unchecked.
+    #[test]
+    fn x966_a_verdict_the_transfer_check_cannot_read_is_withheld() {
+        const DESIGN: &str = "1 sort bitvec 1\n2 input 1 d\n3 state 1 q\n4 next 1 3 2\n";
+        let run = |model: &str, formula: &str, outcome: VerifyOutcome| {
+            let mut report = AutoVerifyReport {
+                properties: vec![PropertyVerdict {
+                    name: "p".into(),
+                    label: None,
+                    kind: SvaKind::Assert,
+                    formula: formula.into(),
+                    outcome,
+                    seeded_predicates: Vec::new(),
+                    counterexample: None,
+                    bottom_reason: None,
+                    decided_by: Some("exact-symbolic".into()),
+                    vacuity: None,
+                    portfolio: None,
+                }],
+                ..Default::default()
+            };
+            withhold_violated_over_free_leaves(&mut report, model);
+            report.properties.remove(0)
+        };
+        let good = "nu X. ((q == 0) && [] X)";
+        for outcome in [
+            VerifyOutcome::Holds,
+            VerifyOutcome::Violated { false_cells: 1 },
+        ] {
+            for (model, formula, what) in [
+                ("1 sort nonsense\n", good, "the model"),
+                (DESIGN, "nu X. ((", "the property's formula"),
+            ] {
+                let p = run(model, formula, outcome.clone());
+                assert!(
+                    matches!(p.outcome, VerifyOutcome::Unknown { .. }),
+                    "{what}: {:?}",
+                    p.outcome
+                );
+                let line = p
+                    .bottom_reason
+                    .as_ref()
+                    .map(BottomReason::one_line)
+                    .unwrap_or_default();
+                assert!(line.contains(what), "{line}");
+            }
+            let p = run(DESIGN, good, outcome.clone());
+            assert!(p.bottom_reason.is_none(), "readable: {:?}", p.bottom_reason);
+        }
     }
 
     /// mununu#1126 — the other direction: an existential HOLDS (a cover, an `EF`) whose cone

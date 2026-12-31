@@ -72,8 +72,15 @@ pub fn extract_case_literals(source: &str) -> HashMap<String, Vec<u64>> {
     let cleaned = strip_all_comments(source);
     let mut out: HashMap<String, std::collections::BTreeSet<u64>> = HashMap::new();
     for cap in CASE_BLOCK_RE.captures_iter(&cleaned) {
-        let signal = cap.name("signal").unwrap().as_str().to_string();
-        let body = cap.name("body").unwrap().as_str();
+        let signal = cap
+            .name("signal")
+            .expect("the pattern matches only with this group")
+            .as_str()
+            .to_string();
+        let body = cap
+            .name("body")
+            .expect("the pattern matches only with this group")
+            .as_str();
         let entry = out.entry(signal).or_default();
         for label in scan_case_labels(body) {
             entry.insert(label);
@@ -122,7 +129,10 @@ static CASE_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
 fn scan_case_labels(body: &str) -> Vec<u64> {
     let mut out = Vec::new();
     for cap in CASE_LABEL_RE.captures_iter(body) {
-        let labels_text = cap.name("labels").unwrap().as_str();
+        let labels_text = cap
+            .name("labels")
+            .expect("the pattern matches only with this group")
+            .as_str();
         for item in labels_text.split(',') {
             let trimmed = item.trim();
             // Skip identifier labels (typedef variants) and `default`.

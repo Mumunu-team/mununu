@@ -2171,7 +2171,8 @@ pub fn parse_replay_output(text: &str) -> ReplayParse {
             p.matched = Some(true);
         } else if let Some(rest) = line.strip_prefix("MISMATCH (") {
             p.matched = Some(false);
-            p.mismatches = rest.trim_end_matches(')').trim().parse().unwrap_or(0);
+            // A count this reader cannot parse is still a mismatch: never zero beside `MISMATCH`.
+            p.mismatches = rest.trim_end_matches(')').trim().parse().unwrap_or(1);
         } else if let Some(rest) = line.strip_prefix("cycle ") {
             if p.first_mismatch.is_none()
                 && let Some((cyc, tail)) = rest.split_once(": ")

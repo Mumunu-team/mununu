@@ -546,6 +546,30 @@ mod tests {
         }
     }
 
+    /// mununu#966 — a plugin is identified by the file yosys would load: a path as given, a bare
+    /// name beside the yosys binary with or without `.so`; one found nowhere has no identity, so
+    /// the lift bypasses the cache.
+    #[test]
+    fn a_plugin_is_identified_by_the_file_yosys_would_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("share/yosys/plugins");
+        let yosys = dir.path().join("bin/yosys");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        std::fs::write(&yosys, "").unwrap();
+        let file = plugins.join("x966_plugin.so");
+        std::fs::write(&file, "plugin").unwrap();
+        let stamp = file_stamp(&file).unwrap();
+        for arg in ["x966_plugin", "x966_plugin.so", file.to_str().unwrap()] {
+            let id = ToolIdentity::of_plugin(arg, &yosys).expect(arg);
+            assert_eq!((id.path.as_str(), &id.identity), (arg, &stamp));
+        }
+        for arg in ["x966_absent", "plugins/x966_plugin.so"] {
+            let e = ToolIdentity::of_plugin(arg, &yosys).expect_err(arg);
+            assert!(e.contains(&format!("`{arg}`")), "{e}");
+        }
+    }
+
     /// mununu#1138 — the include directories' order is part of the key: `-I A -I B` and
     /// `-I B -I A` resolve a shadowed header differently and must never share a model.
     #[test]
