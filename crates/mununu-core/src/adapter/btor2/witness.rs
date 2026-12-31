@@ -152,8 +152,9 @@ pub fn parse_btor2_witness(text: &str) -> Result<Btor2Witness, String> {
 struct Cell {
     /// The simulator's key: the symbol, else the simulator's own `st_n<nid>` / `in_n<nid>`.
     key: String,
-    /// The symbol, when the cell has one — only named cells enter the trace, as in native BMC.
-    name: Option<String>,
+    /// The name the trace lists the cell under ([`parser::path_cell_name`]): its symbol, else
+    /// the generated name every path producer uses (mununu#1459).
+    name: String,
     width: u32,
 }
 
@@ -210,9 +211,9 @@ pub fn replay_witness(
     let mut inputs: Vec<Cell> = Vec::new();
     let mut key_of: HashMap<Nid, (String, u32)> = HashMap::new();
     for l in &file.lines {
-        let (sort, is_state) = match &l.node {
-            Node::State { sort, .. } => (*sort, true),
-            Node::Input { sort, .. } => (*sort, false),
+        let (sort, is_state, raw_symbol) = match &l.node {
+            Node::State { sort, symbol } => (*sort, true, symbol),
+            Node::Input { sort, symbol } => (*sort, false, symbol),
             _ => continue,
         };
         let width = parser::bv_width(file, sort).ok_or_else(|| {
@@ -227,10 +228,11 @@ pub fn replay_witness(
                 l.nid
             ));
         }
-        let name = symbols.get(&l.nid).cloned();
-        let key = name
-            .clone()
+        let key = symbols
+            .get(&l.nid)
+            .cloned()
             .unwrap_or_else(|| format!("{}{}", if is_state { "st_n" } else { "in_n" }, l.nid));
+        let name = parser::path_cell_name(&symbols, l.nid, raw_symbol, is_state);
         key_of.insert(l.nid, (key.clone(), width));
         let cell = Cell { key, name, width };
         if is_state {
@@ -298,10 +300,9 @@ pub fn replay_witness(
     let frame_of = |cells: &[Cell], vals: &HashMap<String, u128>| -> Vec<(String, CexValue)> {
         let mut out: Vec<(String, CexValue)> = cells
             .iter()
-            .filter_map(|c| {
-                let name = c.name.clone()?;
+            .map(|c| {
                 let value = vals.get(&c.key).copied().unwrap_or(0);
-                Some((name, CexValue::from_u128(value, c.width)))
+                (c.name.clone(), CexValue::from_u128(value, c.width))
             })
             .collect();
         out.sort();
@@ -899,25 +900,23 @@ fn shrink_by_replay(file: &Btor2File, trace: &BmcTrace, frame_budget: usize) -> 
             _ => None,
         })
         .collect();
-    let mut state_idx: HashMap<&str, (usize, u32, bool)> = HashMap::new();
-    let mut input_idx: HashMap<&str, (usize, u32)> = HashMap::new();
+    // Keyed by the name a path lists the cell under (`parser::path_cell_name`), so a cell with
+    // no symbol is found too (mununu#1459).
+    let mut state_idx: HashMap<String, (usize, u32, bool)> = HashMap::new();
+    let mut input_idx: HashMap<String, (usize, u32)> = HashMap::new();
     let (mut n_states, mut n_inputs) = (0usize, 0usize);
     for l in &file.lines {
-        let (sort, is_state) = match &l.node {
-            Node::State { sort, .. } => (*sort, true),
-            Node::Input { sort, .. } => (*sort, false),
+        let (sort, is_state, raw_symbol) = match &l.node {
+            Node::State { sort, symbol } => (*sort, true, symbol),
+            Node::Input { sort, symbol } => (*sort, false, symbol),
             _ => continue,
         };
         let width = parser::bv_width(file, sort)?;
-        if let Some(name) = symbols.get(&l.nid) {
-            if is_state {
-                state_idx.insert(
-                    name.as_str(),
-                    (n_states, width, !with_next.contains(&l.nid)),
-                );
-            } else {
-                input_idx.insert(name.as_str(), (n_inputs, width));
-            }
+        let name = parser::path_cell_name(&symbols, l.nid, raw_symbol, is_state);
+        if is_state {
+            state_idx.insert(name, (n_states, width, !with_next.contains(&l.nid)));
+        } else {
+            input_idx.insert(name, (n_inputs, width));
         }
         if is_state {
             n_states += 1;
@@ -1852,6 +1851,34 @@ mod tests {
         let (w, why) = shortest_path_for(&file, shipped(unnamed.clone()), 2);
         assert!(why.is_some_and(|w| w.contains("replay removed no cycle")));
         assert_eq!(w.trace, Some(unnamed));
+    }
+
+    /// mununu#1459 — a path that lists a register under the model's own name (the register has
+    /// no symbol) is still shortened: the replay finds the cell by that name. Two idle cycles
+    /// are removed from a path that counts to 2.
+    #[test]
+    fn x1459_a_path_over_a_register_with_no_name_is_still_shortened() {
+        let file = parser::parse(
+            "1 sort bitvec 1\n2 input 1 go\n3 sort bitvec 2\n4 state 3\n5 zero 3\n6 init 3 4 5\n\
+             7 one 3\n8 add 3 4 7\n9 ite 3 2 8 4\n10 next 3 4 9\n11 constd 3 2\n12 eq 1 4 11\n\
+             13 bad 12\n",
+        )
+        .expect("parses");
+        let frames = |name: &str, width: u32, values: &[u64]| -> Vec<Vec<(String, CexValue)>> {
+            values
+                .iter()
+                .map(|v| vec![(name.to_string(), CexValue::from_u64(*v, width))])
+                .collect()
+        };
+        let idle = BmcTrace {
+            states: frames("state_4", 2, &[0, 0, 1, 1, 2]),
+            inputs: frames("go", 1, &[0, 1, 0, 1, 0]),
+        };
+        let short = shrink_by_replay(&file, &idle, SHRINK_FRAME_BUDGET).expect("shortened");
+        assert_eq!(
+            crate::adapter::btor2::cex_value::u64_frames(&short.states),
+            crate::adapter::btor2::cex_value::u64_frames(&frames("state_4", 2, &[0, 1, 2]))
+        );
     }
 
     /// REPRODUCER (mununu#1076) — the fallback names the members that proved `bad` unreachable

@@ -388,9 +388,9 @@ pub(crate) fn operand_bv(view: &Btor2SmtView, op: &Operand) -> Option<BV> {
     })
 }
 
-/// Build `Nid → symbol` maps for the NAMED state cells and inputs — the cells the
-/// witness trace ([`BmcTrace`]) reports. An anonymous state/input (no `symbol`) is
-/// not surfaced in the trace.
+/// Build the `Nid → name` maps of the state cells and inputs the witness trace ([`BmcTrace`])
+/// reports: every one, a cell with no symbol under its generated name
+/// ([`parser::path_cell_name`](crate::adapter::btor2::parser::path_cell_name), mununu#1459).
 fn symbol_maps(file: &Btor2File) -> (HashMap<Nid, String>, HashMap<Nid, String>) {
     // A flattened design's registers mostly carry no symbol of their own: yosys names them through
     // a width-matched `uext … 0 <name>` alias (`u_rx.state_q`), which `collect_symbols` forwards to
@@ -400,15 +400,17 @@ fn symbol_maps(file: &Btor2File) -> (HashMap<Nid, String>, HashMap<Nid, String>)
     let mut input_syms = HashMap::new();
     for l in &file.lines {
         match &l.node {
-            Node::State { .. } => {
-                if let Some(s) = names.get(&l.nid) {
-                    state_syms.insert(l.nid, s.clone());
-                }
+            // mununu#1459 — a cell with no name of its own is listed too, under the one
+            // generated name every path producer uses.
+            Node::State { symbol, .. } => {
+                let name =
+                    crate::adapter::btor2::parser::path_cell_name(&names, l.nid, symbol, true);
+                state_syms.insert(l.nid, name);
             }
-            Node::Input {
-                symbol: Some(s), ..
-            } => {
-                input_syms.insert(l.nid, s.clone());
+            Node::Input { symbol, .. } => {
+                let name =
+                    crate::adapter::btor2::parser::path_cell_name(&names, l.nid, symbol, false);
+                input_syms.insert(l.nid, name);
             }
             _ => {}
         }
