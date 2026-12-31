@@ -5426,7 +5426,6 @@ context mixed {
             controllable { label bad; }
             states { state Ok initial; state Bad; }
             transitions {
-                transition Ok -> Ok on label tick;
                 transition Ok -> Bad on label bad;
                 transition Bad -> Ok on label back;
             }
@@ -5523,7 +5522,8 @@ context mixed {
             );
         }
 
-        // Unrealizable by default, realizable if the controller may idle: the API's own name.
+        // Unrealizable by default (`bad` is the only move of `Ok`, and withholding it would
+        // stop the plant), realizable if the controller may stop it: the API's own name.
         let Json(lost) = run("safe", serde_json::json!({})).await.unwrap();
         assert_eq!(
             (lost.outcome.as_str(), lost.realizable),
@@ -5533,7 +5533,7 @@ context mixed {
             .diagnostics
             .messages
             .iter()
-            .find(|m| m.contains("may disable every controllable move"))
+            .find(|m| m.contains("A controller exists if it may stop the plant"))
             .unwrap_or_else(|| panic!("{:?}", lost.diagnostics.messages));
         assert!(
             hint.contains("set `options.may_disable_all` to `true` in the request")
@@ -5596,7 +5596,6 @@ context mixed {
             controllable { label bad; }
             states { state Ok initial; state Bad; }
             transitions {
-                transition Ok -> Ok on label tick;
                 transition Ok -> Bad on label bad;
                 transition Bad -> Bad on label tick;
             }
@@ -5644,7 +5643,8 @@ context mixed {
         );
         assert!(opt_in.diagnostics.may_disable_all);
         assert_eq!(opt_in.diagnostics.all_controllable_disabled, vec!["Ok"]);
-        assert!(opt_in.diagnostics.closed_loop_deadlocks.is_empty());
+        // `Ok` has no environment move: withholding `bad` there is a full stop.
+        assert_eq!(opt_in.diagnostics.closed_loop_deadlocks, vec!["Ok"]);
 
         // The model's clause, with no option in the request.
         let Json(declared) = run("declared", serde_json::json!({})).await.unwrap();

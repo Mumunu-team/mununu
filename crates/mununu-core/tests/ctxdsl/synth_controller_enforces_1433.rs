@@ -28,7 +28,7 @@ const ALPHABET: &str = "label start; label finish; label stall; label pause; lab
 /// `Keep` and `Sink` need the idle step: every controllable move is bad. `Trap` is the plant of
 /// mununu#1427 on which the response fixpoint with a bare goal accepts the initial state and no
 /// strategy wins.
-const PLANTS: [Plant; 12] = [
+const PLANTS: [Plant; 14] = [
     Plant {
         name: "Shop",
         controllable: "label finish; label stall; label pause; label resume; label wait;",
@@ -188,6 +188,36 @@ const PLANTS: [Plant; 12] = [
                 transition LB -> LB on label tick;
             }",
     },
+    // The ruling of 2026-12-31 — what varies is what remains when the controller withholds
+    // every controllable move of the deciding state. `CtrlFork` above: nothing (a full stop).
+    // `EnvFork` above: a move of the environment with a bad target. `Wait`: a move of the
+    // environment into the good state.
+    Plant {
+        name: "Wait",
+        controllable: "label fa;",
+        body: "states { state WA initial; state WG; state WB; }
+            transitions {
+                transition WA -> WG on label fa;
+                transition WA -> WB on label fa;
+                transition WA -> WG on label fu;
+                transition WG -> WA on label back;
+                transition WB -> WB on label tick;
+            }",
+    },
+    // `WaitLoop`: the only move of the environment stays in the state (an environment that may
+    // stay silent for ever, written as a model writes it).
+    Plant {
+        name: "WaitLoop",
+        controllable: "label fa;",
+        body: "states { state QA initial; state QG; state QB; }
+            transitions {
+                transition QA -> QG on label fa;
+                transition QA -> QB on label fa;
+                transition QA -> QA on label tick;
+                transition QG -> QA on label back;
+                transition QB -> QB on label tick;
+            }",
+    },
 ];
 
 struct Plant {
@@ -257,6 +287,9 @@ fn shapes() -> Vec<Shape> {
             "nu X. ((!Stuck) && C X)",
             "nu X. ((!Stuck) && [] X)",
         ),
+        // (The name is of the rule of 2026-12-29, under which `Keep` and `Sink` needed the
+        // opt-in. Since the ruling of 2026-12-31 the controller withholds the bad move and
+        // waits for the environment's, by default.)
         ltl("ltl G b, idle needed", "Keep", "G Ok"),
         // A least fixpoint only.
         ltl("ltl F b", "Shop", "F Hold"),
@@ -398,8 +431,9 @@ fn controller_automaton(
 /// The oracle: plant and controller composed, the objective over every path of the result.
 fn closed_loop_satisfies(shape: &Shape, synthesis: &ControllerSynthesis) -> bool {
     let controller = &synthesis.controller;
-    // The states the controller idles in, by the plant's own facts: the plant has a
-    // controllable move there and the controller keeps none.
+    // The states the controller stops the plant in, by the plant's own facts: the plant has
+    // a move there and the controller keeps none at all (the ruling of 2026-12-31: a state
+    // where a move of the environment remains is not a stop, and takes no idle step).
     let plant_doc = realized(&document(&plants(shape.plant), "", ""));
     let plant = plant_doc.context.clts(shape.plant).expect("the plant");
     let idles: Vec<String> = if synthesis.diagnostics.may_disable_all {
@@ -414,14 +448,7 @@ fn closed_loop_satisfies(shape: &Shape, synthesis: &ControllerSynthesis) -> bool
                 else {
                     return false;
                 };
-                plant
-                    .outgoing(plant_state)
-                    .iter()
-                    .any(|t| t.is_controllable(plant))
-                    && !controller
-                        .outgoing(*s)
-                        .iter()
-                        .any(|t| t.is_controllable(controller))
+                !plant.outgoing(plant_state).is_empty() && controller.outgoing(*s).is_empty()
             })
             .map(|s| controller.state_name(s).expect("a named state").to_owned())
             .collect()
@@ -627,7 +654,7 @@ const TABLE: [(&str, &str, &str); 22] = [
     ("ltl b W c", "EEEEEEN", "EEEEEER"),
     ("ltl b R c", "EEEEEEN", "EEEEEER"),
     ("nu, by hand", "EEEEEEN", "EEEEEER"),
-    ("ltl G b, idle needed", "UUUUUUU", "EEEEEER"),
+    ("ltl G b, idle needed", "EEEEEEN", "EEEEEER"),
     ("ltl F b", "EWEEEEN", "EWEEERR"),
     ("ltl b U c", "EWEEEEN", "EWEEERR"),
     ("ltl X F b", "EWEEEEN", "EWEEERR"),
@@ -636,7 +663,7 @@ const TABLE: [(&str, &str, &str); 22] = [
     ("nu && mu, by hand", "EWEEEEN", "EWEEERR"),
     ("ltl G F b", "EWEEEEN", "EWEEERR"),
     ("ltl G (a -> F b)", "EWEEEEN", "EWEEERR"),
-    ("ltl G F b, idle needed", "UUUUUUU", "EEEEERR"),
+    ("ltl G F b, idle needed", "EEEEEEN", "EEEEERR"),
     ("ltl G F b, goals that lose", "EWEEEEN", "EWEEERR"),
     ("ltl G (a -> F b), goals that lose", "EWEWEEN", "EWEWERR"),
     ("two recurrences, by hand", "EWWWWEN", "WWWWWRR"),
@@ -1048,4 +1075,196 @@ fn x1469_the_step_bounded_controllable_box_reads_a_label_not_a_transition() {
             .all(|s| sat.get(s.index()).is_some_and(|bit| *bit));
         assert_eq!(at_initial, holds, "{plant}: {body}");
     }
+}
+
+/// The plants of the ruling of 2026-12-31 with their start, good and bad states, and the
+/// objectives asked of each: a step, a safety, a reachability, a recurrence, a response and the
+/// two fixpoints by hand.
+fn waiting_shapes() -> Vec<Shape> {
+    let mut all = Vec::new();
+    for (plant, start, good, bad) in [
+        ("Wait", "WA", "WG", "WB"),
+        ("WaitLoop", "QA", "QG", "QB"),
+        ("CtrlFork", "CA", "CG", "CB"),
+        ("EnvFork", "EA", "EG", "EB"),
+        ("Keep", "Ok", "Ok", "Bad"),
+        ("Sink", "Up", "Up", "Down"),
+    ] {
+        let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+        all.push(ltl(
+            leak(format!("{plant}: ltl X b")),
+            plant,
+            &format!("X {good}"),
+        ));
+        all.push(ltl(
+            leak(format!("{plant}: ltl G b")),
+            plant,
+            &format!("G (!{bad})"),
+        ));
+        all.push(ltl(
+            leak(format!("{plant}: ltl F b")),
+            plant,
+            &format!("F {good}"),
+        ));
+        all.push(ltl(
+            leak(format!("{plant}: ltl G F b")),
+            plant,
+            &format!("G (F {good})"),
+        ));
+        all.push(ltl(
+            leak(format!("{plant}: ltl G (a -> F b)")),
+            plant,
+            &format!("G ({start} -> F {good})"),
+        ));
+        all.push(shape(
+            leak(format!("{plant}: nu, by hand")),
+            plant,
+            &format!("nu X. ((!{bad}) && C X)"),
+            &format!("nu X. ((!{bad}) && [] X)"),
+        ));
+        all.push(shape(
+            leak(format!("{plant}: mu, by hand")),
+            plant,
+            &format!("mu X. ({good} || (C X && <> true))"),
+            &format!("mu X. ({good} || ([] X && <> true))"),
+        ));
+    }
+    all
+}
+
+/// The recorded cells of the ruling of 2026-12-31, as `TABLE` records them.
+const WAITING_TABLE: [(&str, &str, &str); 42] = [
+    ("Wait: ltl X b", "EEEEEEN", "EEEEEER"),
+    ("Wait: ltl G b", "EEEEEEN", "EEEEEER"),
+    ("Wait: ltl F b", "EEEEEEN", "EEEEERR"),
+    ("Wait: ltl G F b", "EEEEEEN", "EEEEERR"),
+    ("Wait: ltl G (a -> F b)", "EWEEEEN", "EWEEERR"),
+    ("Wait: nu, by hand", "EEEEEEN", "EEEEEER"),
+    ("Wait: mu, by hand", "EEEEEEN", "EEEEERR"),
+    ("WaitLoop: ltl X b", "UUUUUUU", "UUUUUUR"),
+    ("WaitLoop: ltl G b", "EEEEEEN", "EEEEEER"),
+    ("WaitLoop: ltl F b", "UUUUUUU", "UUUUURR"),
+    ("WaitLoop: ltl G F b", "UUUUUUU", "UUUUURR"),
+    ("WaitLoop: ltl G (a -> F b)", "UUUUUUU", "UUUUURR"),
+    ("WaitLoop: nu, by hand", "EEEEEEN", "EEEEEER"),
+    ("WaitLoop: mu, by hand", "UUUUUUU", "UUUUURR"),
+    ("CtrlFork: ltl X b", "UUUUUUU", "UUUUUUR"),
+    ("CtrlFork: ltl G b", "UUUUUUU", "EEEEEER"),
+    ("CtrlFork: ltl F b", "UUUUUUU", "UUUUURR"),
+    ("CtrlFork: ltl G F b", "UUUUUUU", "UUUUURR"),
+    ("CtrlFork: ltl G (a -> F b)", "UUUUUUU", "UUUUURR"),
+    ("CtrlFork: nu, by hand", "UUUUUUU", "EEEEEER"),
+    ("CtrlFork: mu, by hand", "UUUUUUU", "UUUUURR"),
+    ("EnvFork: ltl X b", "UUUUUUU", "UUUUUUR"),
+    ("EnvFork: ltl G b", "UUUUUUU", "UUUUUUR"),
+    ("EnvFork: ltl F b", "UUUUUUU", "UUUUURR"),
+    ("EnvFork: ltl G F b", "UUUUUUU", "UUUUURR"),
+    ("EnvFork: ltl G (a -> F b)", "UUUUUUU", "UUUUURR"),
+    ("EnvFork: nu, by hand", "UUUUUUU", "UUUUUUR"),
+    ("EnvFork: mu, by hand", "UUUUUUU", "UUUUURR"),
+    ("Keep: ltl X b", "EEEEEEN", "EEEEEER"),
+    ("Keep: ltl G b", "EEEEEEN", "EEEEEER"),
+    ("Keep: ltl F b", "EEEEEEN", "EEEEERR"),
+    ("Keep: ltl G F b", "EEEEEEN", "EEEEERR"),
+    ("Keep: ltl G (a -> F b)", "EEEEEEN", "EEEEERR"),
+    ("Keep: nu, by hand", "EEEEEEN", "EEEEEER"),
+    ("Keep: mu, by hand", "EEEEEEN", "EEEEERR"),
+    ("Sink: ltl X b", "EEEEEEN", "EEEEEER"),
+    ("Sink: ltl G b", "EEEEEEN", "EEEEEER"),
+    ("Sink: ltl F b", "EEEEEEN", "EEEEERR"),
+    ("Sink: ltl G F b", "EEEEEEN", "EEEEERR"),
+    ("Sink: ltl G (a -> F b)", "EEEEEEN", "EEEEERR"),
+    ("Sink: nu, by hand", "EEEEEEN", "EEEEEER"),
+    ("Sink: mu, by hand", "EEEEEEN", "EEEEERR"),
+];
+
+/// The maintainer's ruling of 2026-12-31 — "stops the plant" means a full deadlock only: a
+/// controller may withhold every controllable move of a state as long as a move of the
+/// environment remains. What varies: what remains at the deciding state when every
+/// controllable move is withheld (a move of the environment into the good state; a move of the
+/// environment that stays in the state; nothing; a move of the environment with a bad target;
+/// the plants `Keep` and `Sink` of mununu#1412, where a `tick` of the environment loops) × the
+/// objective's shape × the controller mode × `may_disable_all`. A run is a maximal path of the
+/// closed loop: where only moves of the environment remain one of them is taken, so waiting
+/// meets `F` and `G F` exactly where every such move makes progress, and an environment that
+/// may stay silent (`WaitLoop`) meets neither. Every controller returned is composed with its
+/// plant by `cell` and the objective holds over every path.
+#[test]
+fn x1485_a_controller_may_wait_where_the_environment_has_a_move() {
+    let mut measured = Vec::new();
+    for shape in waiting_shapes() {
+        let r = objective_document(&shape);
+        let mut rows = Vec::new();
+        for idle in [false, true] {
+            let mut row = String::new();
+            for mode in std::iter::once(None).chain(MODES.into_iter().map(Some)) {
+                row.push(cell(&r, &shape, mode, idle).letter());
+            }
+            assert!(
+                !row.contains('U') || row.chars().all(|c| c == 'U' || c == 'R'),
+                "{}: may_disable_all={idle}: {row}",
+                shape.name
+            );
+            rows.push(row);
+        }
+        // The other reader of the controllable box, model checking, reads the same rule.
+        let rf = &r.formulas["objective"];
+        let formula = rf
+            .objective_for_synthesis()
+            .formula()
+            .expect("an objective synthesis reads");
+        let env = r.environment_for(shape.plant);
+        let holds = r
+            .context
+            .evaluate_mu(shape.plant, formula, &env, None)
+            .expect("the plant evaluates");
+        let plant = r.context.clts(shape.plant).expect("the plant");
+        let at_initial = plant
+            .initial_states()
+            .iter()
+            .all(|s| holds.get(s.index()).is_some_and(|bit| *bit));
+        assert_eq!(
+            at_initial,
+            !rows[0].starts_with('U'),
+            "{}: the game formula, model-checked",
+            shape.name
+        );
+        measured.push((shape.name, rows[0].clone(), rows[1].clone()));
+    }
+    for (name, off, on) in &measured {
+        let plant = name.split(':').next().expect("a plant name");
+        let safety = name.ends_with("G b") || name.contains("nu,");
+        let won = |row: &str| row.starts_with('E');
+        let lost = |row: &str| row.chars().all(|c| c == 'U' || c == 'R');
+        match plant {
+            // The environment's move makes progress: waiting wins everything, in both readings.
+            "Wait" => assert!(won(off) && won(on), "{name}: {off} {on}"),
+            // The environment may stay in the state for ever: waiting keeps a safety objective
+            // and reaches nothing, in both readings (the state is never a full stop).
+            "WaitLoop" => {
+                assert_eq!(won(off), safety, "{name}: {off}");
+                assert_eq!(lost(off), !safety, "{name}: {off}");
+                // A state with a move of the environment is no stop, so the opt-in changes
+                // nothing.
+                assert_eq!(won(on), safety, "{name}: {on}");
+                assert_eq!(lost(on), !safety, "{name}: {on}");
+            }
+            // Nothing remains: a full stop, which only `may_disable_all` allows, and which
+            // reaches nothing.
+            "CtrlFork" => {
+                assert!(lost(off), "{name}: {off}");
+                assert_eq!(won(on), safety, "{name}: {on}");
+            }
+            // The environment's move is bad: no controller, in either reading.
+            "EnvFork" => assert!(lost(off) && lost(on), "{name}: {off} {on}"),
+            // `tick` loops on the good state: the controller withholds the bad move and waits.
+            "Keep" | "Sink" => assert!(won(off) && won(on), "{name}: {off} {on}"),
+            other => panic!("no expectation for `{other}`"),
+        }
+    }
+    let recorded: Vec<(&str, String, String)> = WAITING_TABLE
+        .iter()
+        .map(|(name, off, on)| (*name, (*off).to_owned(), (*on).to_owned()))
+        .collect();
+    assert_eq!(measured, recorded, "the table (default, then each mode)");
 }

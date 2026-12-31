@@ -67,11 +67,11 @@ controllers {
 }
 ```
 
-### Letting the controller disable everything (`may_disable_all`)
+### Letting the controller stop the plant (`may_disable_all`)
 
 > Source of truth: [`ControllerSynthesisOptions::may_disable_all`](../crates/mununu-core/src/context/mod.rs) — surface: CLI+API
 
-By default the controller must leave one controllable move wherever the plant has one. At a state whose every controllable move is bad (an interlock whose only controllable move is the one to withhold) no controller exists under that reading. Opt in to let it withhold them all:
+By default the controller may withhold every controllable move of a state as long as a move of the environment remains there: it waits, and the environment moves. What it may not do is stop the plant, that is, leave a state with no move at all where the plant has one. At a state whose moves are all controllable and all bad no controller exists under that reading. Opt in to let it withhold them all and stop there:
 
 ```
 controllers {
@@ -85,7 +85,7 @@ controllers {
 
 The same option is `--may-disable-all` on `mununu context synth` and `"options": { "may_disable_all": true }` on `POST /api/v1/context/synth`. A request only opts in: it cannot override a controller that declares `may_disable_all = false;`.
 
-Under the opt-in the controller idles where it disables everything, and idling counts as staying in the state: a safety objective is kept, a goal is never reached by stopping. The result lists the states concerned in `diagnostics.all_controllable_disabled`, and in `diagnostics.closed_loop_deadlocks` those where the environment cannot move either (the closed loop stops there). It is not available in the modes `parity-game` and `gr1`, and in `product-game` only for a safety objective. Details: [`docs/synthesis.md`](../docs/synthesis.md).
+Under the opt-in a stop counts as staying in the state for ever: a safety objective is kept, a goal is never reached by stopping. The result lists in `diagnostics.all_controllable_disabled` the states where the controller withholds every controllable move (with or without the opt-in), and in `diagnostics.closed_loop_deadlocks` those where the closed loop stops. A controller that waits for the environment satisfies `F goal` or `G F goal` only when every move the environment has there leads on to the goal; an environment that may stay silent is written as an uncontrollable move that stays in the state. It is not available in the modes `parity-game` and `gr1`, and in `product-game` only for a safety objective. Details: [`docs/synthesis.md`](../docs/synthesis.md).
 
 ## Realizability
 

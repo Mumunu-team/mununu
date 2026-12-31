@@ -49,7 +49,16 @@ use super::{
 pub struct Position {
     pub state: usize,
     pub node: NodeId,
+    /// `0` for a position of the formula. At a controllable box whose state has controllable
+    /// moves the controller first chooses ([`WAIT`], or `k` for the `k`-th controllable label
+    /// of the state, from 1), and the position that follows carries the choice: there the
+    /// environment answers with one of its own moves or with a transition under that label.
+    pub choice: u32,
 }
+
+/// The choice "withhold every controllable move and wait for the environment" at a
+/// controllable box ([`Position::choice`]).
+pub const WAIT: u32 = u32::MAX;
 
 /// Game-graph player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +189,7 @@ pub fn build_parity_game(
         let pos = Position {
             state: init.index(),
             node: formula.root(),
+            choice: 0,
         };
         queue.push(pos);
         intern_position(&mut game, pos, formula, &var_priority);
@@ -307,10 +317,12 @@ fn expand_position(
             let p_l = Position {
                 state: pos.state,
                 node: *l,
+                choice: 0,
             };
             let p_r = Position {
                 state: pos.state,
                 node: *r,
+                choice: 0,
             };
             game.owners[pos_idx] = Player::Adam;
             add_edge(game, formula, var_priority, pos_idx, p_l, queue);
@@ -320,10 +332,12 @@ fn expand_position(
             let p_l = Position {
                 state: pos.state,
                 node: *l,
+                choice: 0,
             };
             let p_r = Position {
                 state: pos.state,
                 node: *r,
+                choice: 0,
             };
             game.owners[pos_idx] = Player::Eve;
             add_edge(game, formula, var_priority, pos_idx, p_l, queue);
@@ -338,71 +352,92 @@ fn expand_position(
                 .expect("position state index fits storage");
             match guard.control {
                 Control::Controllable => {
-                    // Synthesis (Skolem) semantics — de Alfaro–Godefroid–Jagadeesan
-                    // LICS 2004, matching `evaluator::modal_trit_core`'s
-                    // `Control::Controllable` arm: `[ctrl=Controllable] φ` means
-                    //   (∀ uncontrollable/env move → φ) ∧ (∃ controllable move → φ).
-                    // The guard's `control` field selects the *operator*, not an
-                    // edge filter, so we range over BOTH controllabilities (only
-                    // the label / current-/next-state filters apply here) and
-                    // assign game ownership by the transition group: environment
-                    // moves are Adam's (∀), controllable moves are Eve's (∃).
-                    // `kind` (Box/Diamond) is subsumed by the controllability
-                    // structure, exactly as in the evaluator.
+                    // The controllable box, by the rule the fixpoint evaluator reads
+                    // (`modal_forall`): every uncontrollable move leads into φ, and one of —
+                    // the state has no controllable move; one controllable LABEL has all its
+                    // transitions leading into φ (mununu#1469: the controller enables a label,
+                    // the plant picks the transition); the state has a move the controller
+                    // cannot withhold, and it withholds every controllable one and waits (the
+                    // maintainer's ruling of 2026-12-31). As a game: the controller chooses a
+                    // label or to wait (Eve), then the environment answers with one of its own
+                    // moves or with a transition under the chosen label (Adam, at the position
+                    // that carries the choice). `kind` (Box/Diamond) is subsumed by the
+                    // controllability structure, exactly as in the evaluator; the guard's
+                    // label and variable filters select the moves the box constrains.
                     //
-                    // In the turn-based plant each state is pure (all-env or
-                    // all-ctrl), so exactly one group is non-empty and the owner
-                    // is unambiguous.
+                    // SOUNDNESS: exact for the rule above, which is the evaluator's; the two
+                    // are held to the same winner at the initial states by
+                    // `x1485_a_controller_may_wait_where_the_environment_has_a_move` and
+                    // `x1469_a_controllable_label_with_two_targets_is_the_plants_choice`
+                    // (`tests/ctxdsl`: a row has `U` in the parity-game column exactly when
+                    // it has it in every other).
+                    let step = |transition: &crate::clts::Transition<
+                        DefaultStateIdx,
+                        DefaultLabelIdx,
+                    >| Position {
+                        state: transition.target().index(),
+                        node: *target,
+                        choice: 0,
+                    };
                     let mut env_targets: Vec<Position> = Vec::new();
-                    let mut ctrl_targets: Vec<Position> = Vec::new();
+                    // The controllable labels of the state the box constrains, in the plant's
+                    // order, each with the targets of its transitions.
+                    let mut labels: Vec<(Vec<usize>, Vec<Position>)> = Vec::new();
+                    let mut waits = false;
                     for transition in clts.outgoing(state_id) {
+                        let controllable = transition.is_controllable(clts);
+                        waits |= !controllable;
                         if !guard_matches_labels_and_vars(state_id, transition, guard, clts) {
                             continue;
                         }
-                        let next = Position {
-                            state: transition.target().index(),
-                            node: *target,
-                        };
-                        if transition.is_controllable(clts) {
-                            ctrl_targets.push(next);
-                        } else {
-                            env_targets.push(next);
+                        if !controllable {
+                            env_targets.push(step(transition));
+                            continue;
+                        }
+                        let key = transition.label_key();
+                        match labels.iter_mut().find(|(k, _)| *k == key) {
+                            Some((_, targets)) => targets.push(step(transition)),
+                            None => labels.push((key, vec![step(transition)])),
                         }
                     }
-                    match (env_targets.is_empty(), ctrl_targets.is_empty()) {
-                        (true, true) => {
-                            // No matched moves: ∀env and ∃ctrl both vacuous → φ
-                            // holds here (Eve wins), matching the evaluator's
-                            // `if ctrl_seen { .. } else { true }` and the empty-Box
-                            // convention.
+                    let answers: Option<Vec<Position>> = match pos.choice {
+                        // The controller has not chosen yet.
+                        0 if labels.is_empty() => Some(env_targets),
+                        0 => None,
+                        WAIT => Some(env_targets),
+                        k => {
+                            let chosen = usize::try_from(k)
+                                .ok()
+                                .and_then(|k| labels.get(k.wrapping_sub(1)))
+                                .map(|(_, targets)| targets.clone())
+                                .unwrap_or_default();
+                            Some(env_targets.into_iter().chain(chosen).collect())
+                        }
+                    };
+                    match answers {
+                        // The environment answers. With no move to answer with, the box holds
+                        // (the empty-box convention, as in the evaluator).
+                        Some(answers) if answers.is_empty() => {
                             set_terminal(game, pos_idx, true);
                         }
-                        (false, true) => {
-                            // env-turn: ∀ environment move → Adam owns; the ∃ctrl
-                            // conjunct is vacuously true (no controllable move).
+                        Some(answers) => {
                             game.owners[pos_idx] = Player::Adam;
-                            for next in env_targets {
+                            for next in answers {
                                 add_edge(game, formula, var_priority, pos_idx, next, queue);
                             }
                         }
-                        (true, false) => {
-                            // ctrl-turn: ∃ controllable move → Eve owns; the ∀env
-                            // conjunct is vacuously true (no environment move).
+                        // The controller chooses: a label, or to wait where a move it cannot
+                        // withhold remains.
+                        None => {
                             game.owners[pos_idx] = Player::Eve;
-                            for next in ctrl_targets {
-                                add_edge(game, formula, var_priority, pos_idx, next, queue);
+                            let mut options: Vec<u32> = (1..=labels.len())
+                                .filter_map(|k| u32::try_from(k).ok())
+                                .collect();
+                            if waits {
+                                options.push(WAIT);
                             }
-                        }
-                        (false, false) => {
-                            // Mixed-controllability state — not produced by the
-                            // turn-based plant. Sound fallback: treat every move
-                            // adversarially (Adam owns all), which UNDER-approximates
-                            // Eve's winning region (never claims a controller that
-                            // does not exist) at the cost of completeness. A precise
-                            // And-split (Adam chooses the ∀env vs ∃ctrl conjunct via
-                            // intermediate positions) is future work.
-                            game.owners[pos_idx] = Player::Adam;
-                            for next in env_targets.into_iter().chain(ctrl_targets) {
+                            for choice in options {
+                                let next = Position { choice, ..pos };
                                 add_edge(game, formula, var_priority, pos_idx, next, queue);
                             }
                         }
@@ -422,6 +457,7 @@ fn expand_position(
                         let next = Position {
                             state: transition.target().index(),
                             node: *target,
+                            choice: 0,
                         };
                         add_edge(game, formula, var_priority, pos_idx, next, queue);
                     }
@@ -440,6 +476,7 @@ fn expand_position(
             let next = Position {
                 state: pos.state,
                 node: *body,
+                choice: 0,
             };
             game.owners[pos_idx] = Player::Eve; // free move; either player works
             add_edge(game, formula, var_priority, pos_idx, next, queue);
@@ -452,6 +489,7 @@ fn expand_position(
             let next = Position {
                 state: pos.state,
                 node: body,
+                choice: 0,
             };
             game.owners[pos_idx] = Player::Eve; // free move
             add_edge(game, formula, var_priority, pos_idx, next, queue);
@@ -801,7 +839,11 @@ pub fn position_name(pos: Position, clts: &Clts<DefaultStateIdx, DefaultLabelIdx
     let state = StateId::<DefaultStateIdx>::from_index(pos.state)
         .expect("position state index fits storage");
     let plant_name = clts.state_name(state).unwrap_or("state");
-    format!("{plant_name}__pg_n{}", pos.node.index())
+    match pos.choice {
+        0 => format!("{plant_name}__pg_n{}", pos.node.index()),
+        WAIT => format!("{plant_name}__pg_n{}_wait", pos.node.index()),
+        k => format!("{plant_name}__pg_n{}_label{k}", pos.node.index()),
+    }
 }
 
 #[cfg(test)]
@@ -856,6 +898,7 @@ context test {
             // Use the NNF formula's root (NodeIds may differ from the
             // original formula's root after the to_nnf transform).
             node: game.formula.root(),
+            choice: 0,
         };
         let initial_idx = game.position_idx[&initial_pos];
         assert_eq!(solution.winner[initial_idx], Player::Eve);
@@ -872,6 +915,7 @@ context test {
             // Use the NNF formula's root (NodeIds may differ from the
             // original formula's root after the to_nnf transform).
             node: game.formula.root(),
+            choice: 0,
         };
         let initial_idx = game.position_idx[&initial_pos];
         assert_eq!(solution.winner[initial_idx], Player::Adam);
@@ -901,6 +945,7 @@ context test {
         let initial_pos = Position {
             state: 0,
             node: game.formula.root(),
+            choice: 0,
         };
         let initial_idx = game.position_idx[&initial_pos];
         assert_eq!(solution.winner[initial_idx], Player::Adam);
@@ -921,6 +966,7 @@ context test {
         let initial_pos = Position {
             state: 0,
             node: game.formula.root(),
+            choice: 0,
         };
         let initial_idx = game.position_idx[&initial_pos];
         // Outer NNF: ! (mu Y. true || <> Y) → nu Y. false && [] Y. The
@@ -942,6 +988,7 @@ context test {
         let initial_pos = Position {
             state: 0,
             node: game.formula.root(),
+            choice: 0,
         };
         let initial_idx = game.position_idx[&initial_pos];
         assert_eq!(solution.winner[initial_idx], Player::Eve);
@@ -961,6 +1008,7 @@ context test {
         let initial_pos = Position {
             state: 0,
             node: game.formula.root(),
+            choice: 0,
         };
         let initial_idx = game.position_idx[&initial_pos];
         assert_eq!(solution.winner[initial_idx], Player::Eve);

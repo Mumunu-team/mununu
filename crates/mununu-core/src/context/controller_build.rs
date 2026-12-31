@@ -175,7 +175,14 @@ pub(super) struct Solved<'a> {
 ///   Under `may_disable_all` none when that is worse than the state's own (it idles).
 /// - `product-game`: as `functional`, by the rank of the obligation being served first.
 ///
-/// A state where the plant has controllable moves and the mode keeps none keeps them all,
+/// **Where the environment has a move** (the maintainer's ruling of 2026-12-31: a controller
+/// may withhold every controllable move as long as a move it cannot withhold remains) the
+/// state's rank is the rank waiting gives it, so a label is kept only when it does no worse
+/// than waiting: `functional`, `signature-memory` and `product-game` keep their label when its
+/// worst target is no worse than the worst target of the environment's moves, and none
+/// otherwise. A state where the mode keeps no label then keeps none.
+///
+/// A state with no move of the environment where the mode keeps no label keeps them all,
 /// unless `may_disable_all`: there the objective asks nothing of the next move (the goal of
 /// `F b` is reached), and a controller must not stop the plant.
 pub(super) fn build_core(
@@ -264,15 +271,28 @@ pub(super) fn build_core(
                 .unwrap_or_default()
         };
         let own = signature(*state);
+        // The moves the controller cannot withhold. Where there is one, withholding every
+        // controllable move does not stop the plant, and the state's rank counts on that.
+        let waits = outgoing.iter().any(|t| !t.is_controllable(plant));
+        let waiting: Vec<usize> = outgoing
+            .iter()
+            .filter(|t| !t.is_controllable(plant))
+            .map(|t| signature(t.target()))
+            .max()
+            .unwrap_or_default();
+        let waiting_served = outgoing
+            .iter()
+            .filter(|t| !t.is_controllable(plant))
+            .map(|t| rank(t.target(), next_slot))
+            .max()
+            .unwrap_or(0);
         let mut chosen: Vec<&Vec<usize>> = match mode {
             ControllerMode::Projection => all.iter().filter(|g| stays(g)).collect(),
             ControllerMode::Permissive => {
                 all.iter().filter(|g| stays(g) && worst(g) <= own).collect()
             }
-            ControllerMode::ProductGame => all
-                .iter()
-                .filter(|g| stays(g))
-                .min_by_key(|g| {
+            ControllerMode::ProductGame => {
+                let key = |g: &Vec<usize>| {
                     let served = g
                         .iter()
                         .filter_map(|i| outgoing.get(*i))
@@ -280,9 +300,14 @@ pub(super) fn build_core(
                         .max()
                         .unwrap_or(0);
                     (served, worst(g))
-                })
-                .into_iter()
-                .collect(),
+                };
+                all.iter()
+                    .filter(|g| stays(g))
+                    .min_by_key(|g| key(g))
+                    .filter(|g| !waits || key(g) <= (waiting_served, waiting.clone()))
+                    .into_iter()
+                    .collect()
+            }
             _ => all
                 .iter()
                 .filter(|g| stays(g))
@@ -292,10 +317,16 @@ pub(super) fn build_core(
                 // SOUNDNESS: pinned by `x1412_functional_idles_rather_than_leave`
                 // (tests/ctxdsl/synth_may_disable_all_1412.rs).
                 .filter(|g| !may_disable_all || worst(g) <= own)
+                // The ruling of 2026-12-31 — where the environment has a move, the label is
+                // kept only when it does no worse than waiting for that move.
+                // SOUNDNESS: a proposal; the check on the composition decides. Pinned by
+                // `x1485_a_controller_may_wait_where_the_environment_has_a_move`
+                // (`tests/ctxdsl`).
+                .filter(|g| !waits || worst(g) <= waiting)
                 .into_iter()
                 .collect(),
         };
-        if chosen.is_empty() && !may_disable_all {
+        if chosen.is_empty() && !waits && !may_disable_all {
             chosen = all.iter().collect();
         }
         kept.extend(chosen.into_iter().flatten().copied());
@@ -516,7 +547,11 @@ pub(super) fn assemble(
                         ControllerMode::Projection | ControllerMode::Permissive => fine,
                         _ => fine.into_iter().take(1).collect(),
                     };
-                    let chosen = if chosen.is_empty() && !may_disable_all {
+                    // No label is good: where the environment has a move the controller
+                    // withholds them all and waits (the ruling of 2026-12-31); with none it
+                    // must not stop the plant, unless `may_disable_all`.
+                    let waits = outgoing.iter().any(|t| !t.is_controllable(plant));
+                    let chosen = if chosen.is_empty() && !waits && !may_disable_all {
                         all.iter().collect()
                     } else {
                         chosen

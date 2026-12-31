@@ -3553,8 +3553,9 @@ struct ContextSynthesizeArgs {
     /// (`diagnostics.controller_check` and `notes` in `--dump-json`).
     #[arg(long = "controller-mode", value_name = "NAME")]
     controller_mode: Option<String>,
-    /// Let the controller withhold every controllable move of a state and idle there
-    /// (off by default: it must leave one wherever the plant has one). Same as the CTXDSL
+    /// Let the controller stop the plant: withhold every move of a state that has no move of
+    /// the environment, and stay there (off by default: it may withhold every controllable
+    /// move of a state only where a move of the environment remains). Same as the CTXDSL
     /// clause `may_disable_all = true;` of a `controller` and the API's
     /// `options.may_disable_all`. It only opts in: a declaration for the same automaton and
     /// formula that says `may_disable_all = false;` makes the flag an error. Not available

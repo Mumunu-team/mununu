@@ -948,23 +948,24 @@ impl Context {
             // its check is withheld, and `realizable` is not stated on its own.
             return self.withheld(diagnostics);
         }
-        if may_disable_all {
-            diagnostics.all_controllable_disabled = closed.all_controllable_disabled;
-            diagnostics.closed_loop_deadlocks = closed.closed_loop_deadlocks;
-            if !diagnostics.all_controllable_disabled.is_empty() {
-                diagnostics.messages.push(format!(
-                    "The controller disables every controllable move in: {}.",
-                    diagnostics.all_controllable_disabled.join(", ")
-                ));
-            }
-            if !diagnostics.closed_loop_deadlocks.is_empty() {
-                diagnostics.messages.push(format!(
-                    "The closed loop can stop (no move at all) in: {}. may_disable_all accepts \
-                     this for a safety objective; to rule it out, ask for progress in the \
-                     formula.",
-                    diagnostics.closed_loop_deadlocks.join(", ")
-                ));
-            }
+        // The states where the controller waits for the environment (it keeps no controllable
+        // move of the plant's) are reported in both readings since the ruling of 2026-12-31:
+        // a controller may do so by default wherever a move of the environment remains.
+        diagnostics.all_controllable_disabled = closed.all_controllable_disabled;
+        diagnostics.closed_loop_deadlocks = closed.closed_loop_deadlocks;
+        if !diagnostics.all_controllable_disabled.is_empty() {
+            diagnostics.messages.push(format!(
+                "The controller disables every controllable move in: {}.",
+                diagnostics.all_controllable_disabled.join(", ")
+            ));
+        }
+        if !diagnostics.closed_loop_deadlocks.is_empty() {
+            diagnostics.messages.push(format!(
+                "The closed loop can stop (no move at all) in: {}. may_disable_all accepts \
+                 this for a safety objective; to rule it out, ask for progress in the \
+                 formula.",
+                diagnostics.closed_loop_deadlocks.join(", ")
+            ));
         }
 
         if effective_mode == ControllerMode::ProductGame {
@@ -1712,9 +1713,11 @@ pub struct ControllerSynthesisOptions<'a> {
     /// Legacy alias: when `true` and no mode is named, equivalent to `mode = Functional`.
     /// Deprecated — use `mode` directly.
     pub extract_strategy: bool,
-    /// mununu#1412 — the opt-in reading of the game: the controller may withhold every
-    /// controllable move of a state and idle there. Off by default (the controller must leave
-    /// one controllable move wherever the plant has one). Surfaces: the CTXDSL clause
+    /// mununu#1412 — the opt-in reading of the game: the controller may stop the plant, that
+    /// is, withhold every move of a state that has no move of the environment, and stay
+    /// there. Off by default: a controller may withhold every controllable move of a state
+    /// only where a move of the environment remains (the ruling of 2026-12-31: only a state
+    /// with no move at all, where the plant has one, is a stop). Surfaces: the CTXDSL clause
     /// `may_disable_all = true;` of a `controller`, `options.may_disable_all` on the API,
     /// `--may-disable-all` on `context synth`. Synthesis reads it in one place
     /// ([`Context::synthesise_controller_with_options`]) and sets
@@ -1836,16 +1839,18 @@ pub struct ControllerDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counterstrategy: Option<CounterStrategy>,
     /// mununu#1412 — `true` when the synthesis ran under the opt-in reading in which the
-    /// controller may withhold every controllable move of a state. Absent under the default.
+    /// controller may stop the plant (leave a state with no move at all). Absent under the
+    /// default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub may_disable_all: bool,
-    /// Under `may_disable_all`: the controller states in which the plant has a controllable
-    /// move and the controller allows none of them.
+    /// The plant states in which the plant has a controllable move and the controller allows
+    /// none of them. In either reading: by default the controller may do so where a move of
+    /// the environment remains, and waits for it there.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub all_controllable_disabled: Vec<String>,
-    /// Under `may_disable_all`: the states of `all_controllable_disabled` in which the plant has
-    /// no uncontrollable move either, so the closed loop stops there (a deadlock the reading
-    /// accepts for a safety objective; nonblocking is a separate property).
+    /// Under `may_disable_all`: the plant states in which the plant has a move and the closed
+    /// loop has none, so it stops there (a deadlock the reading accepts for a safety
+    /// objective; nonblocking is a separate property).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub closed_loop_deadlocks: Vec<String>,
     /// mununu#1433 — the mode the controller was built in, in the spelling of
@@ -2567,16 +2572,16 @@ impl Context {
         if !clts.initial_states().iter().any(|state| wins(*state)) {
             return;
         }
+        // The states the opt-in changes: every move is controllable (so withholding them all
+        // is a full stop) and none of them is good.
         let mut idling: Vec<&str> = clts
             .states()
             .filter(|state| wins(*state))
             .filter(|state| {
-                let mut controllable = clts
-                    .outgoing(*state)
-                    .iter()
-                    .filter(|t| t.is_controllable(clts))
-                    .peekable();
-                controllable.peek().is_some() && !controllable.any(|t| wins(t.target()))
+                let outgoing = clts.outgoing(*state);
+                !outgoing.is_empty()
+                    && outgoing.iter().all(|t| t.is_controllable(clts))
+                    && !outgoing.iter().any(|t| wins(t.target()))
             })
             .filter_map(|state| clts.state_name(state))
             .collect();
@@ -2593,19 +2598,19 @@ impl Context {
         };
         let remedy = options.surface.may_disable_all_remedy();
         let message = format!(
-            "A controller exists if it may disable every controllable move of a state: in \
-             {shown}{more} every controllable move is bad, and by default a controller must \
-             leave one controllable move wherever the plant has one. To let it withhold them \
-             all and stay in the state, {remedy}."
+            "A controller exists if it may stop the plant: in {shown}{more} every move is \
+             controllable and bad, and by default a controller must not leave a state with no \
+             move at all where the plant has one. To let it withhold them all and stay in the \
+             state, {remedy}."
         );
         // The same, typed, for the run-level verdict: this `violated` is for the default
         // reading.
         diagnostics.notes.push(SynthesisNote::scope(
             NOTE_MAY_DISABLE_ALL_WOULD_CHANGE,
             &format!(
-                "the answer is for a controller that must leave one controllable move wherever \
-                 the plant has one; a controller exists if it may disable every controllable \
-                 move of a state ({shown}{more}): to allow that, {remedy}"
+                "the answer is for a controller that must not stop the plant (leave a state \
+                 with no move at all where the plant has one); a controller exists if it may \
+                 stop it ({shown}{more}): to allow that, {remedy}"
             ),
             &message,
         ));
@@ -2779,8 +2784,9 @@ fn note_may_disable_all(diagnostics: &mut ControllerDiagnostics, formula: &Formu
     use crate::mu_calculus::{Control, ModalKind, Node};
     diagnostics.may_disable_all = true;
     diagnostics.messages.push(
-        "Reading: may_disable_all. The controller may withhold every controllable move of a \
-         state and idle there; idling counts as a step that stays in the state."
+        "Reading: may_disable_all. The controller may stop the plant: it may withhold every \
+         move of a state that has no move of the environment, and the plant then stays in that \
+         state for ever."
             .to_owned(),
     );
     let mut diamond = false;
@@ -2815,9 +2821,9 @@ fn note_may_disable_all(diagnostics: &mut ControllerDiagnostics, formula: &Formu
     // The same, typed, for the run-level verdict: the answer is for this reading.
     diagnostics.notes.push(SynthesisNote::scope(
         NOTE_MAY_DISABLE_ALL,
-        "the answer is under `may_disable_all`: the controller may withhold every \
-         controllable move of a state and idle there, and idling counts as a step that stays \
-         in the state",
+        "the answer is under `may_disable_all`: the controller may stop the plant (withhold \
+         every move of a state that has no move of the environment), and the plant then stays \
+         in that state for ever",
         &diagnostics
             .messages
             .iter()
@@ -2884,7 +2890,10 @@ fn build_parity_game_controller(
         // not the original formula's root (their NodeIds differ).
         let state_obj = StateId::<DefaultStateIdx>::from_index(pos.state)
             .expect("plant state index fits storage");
-        if pos.node == game.formula.root() && clts.initial_states().contains(&state_obj) {
+        if pos.node == game.formula.root()
+            && pos.choice == 0
+            && clts.initial_states().contains(&state_obj)
+        {
             builder.initial_state_id(state_id);
         }
         let vars = clts.state_variables(state_obj);

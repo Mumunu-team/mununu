@@ -522,7 +522,6 @@ context mixed {
             controllable { label bad; }
             states { state Ok initial; state Bad; }
             transitions {
-                transition Ok -> Ok on label tick;
                 transition Ok -> Bad on label bad;
                 transition Bad -> Ok on label back;
             }
@@ -926,7 +925,7 @@ context cyc {
 }
 
 /// mununu#1412 — `context synth --may-disable-all`: off by default; with it the controller may
-/// idle; a `controller` clause is honoured without the flag, and its `false` is not overridden;
+/// stop the plant (`bad` is the only move of `Ok`); a `controller` clause is honoured without the flag, and its `false` is not overridden;
 /// `parity-game` and `gr1` refuse the flag; the JSON summary names the states.
 #[test]
 fn x1412_context_synth_may_disable_all_is_an_opt_in() -> Result<(), Box<dyn Error>> {
@@ -942,7 +941,6 @@ context mixed {
             controllable { label bad; }
             states { state Ok initial; state Bad; }
             transitions {
-                transition Ok -> Ok on label tick;
                 transition Ok -> Bad on label bad;
                 transition Bad -> Bad on label tick;
             }
@@ -3417,6 +3415,117 @@ fn x1485_context_eval_and_synth_do_not_depend_on_the_name_of_a_state() -> Result
         let (code, doc) = synth_json(&file, "P", "recur_bad", &[])?;
         assert_eq!(code, 2, "{goal}: {doc}");
         assert_eq!(doc["verdict"]["outcome"], "violated", "{goal}: {doc}");
+    }
+    Ok(())
+}
+
+/// The maintainer's ruling of 2026-12-31 — "stops the plant" means a state with no move at all.
+/// In `M0` the one controllable label forks to `Good` and to `Bad`, and the environment's `ok`
+/// leads to `Good`: a controller that withholds `go` and waits keeps the plant out of `Bad`
+/// and reaches `Good` again and again, with and without `--may-disable-all` (it was `violated`
+/// in both readings: the controller had to leave `go`). The report names `M0` as a state
+/// where every controllable move is withheld. The controller written out, composed with the
+/// plant, satisfies both objectives over every path. With the environment's move a loop on
+/// `M0` (`Quiet`) the environment may stay silent for ever: the safety objective is still
+/// kept, the recurrence is not. With no move of the environment (`Alone`) withholding `go` is
+/// a full stop: only `--may-disable-all` allows it, and it reaches nothing.
+#[test]
+fn x1485_context_synth_lets_a_controller_wait_where_the_environment_has_a_move()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let plant = |name: &str, env: &str| {
+        format!(
+            "automaton {name} {{
+                controllable {{ label go_{name}; }}
+                states {{ state M0 initial; state Good; state Bad; }}
+                transitions {{
+                    transition M0 -> Good on label go_{name};
+                    transition M0 -> Bad on label go_{name};
+                    {env}
+                    transition Good -> M0 on label again;
+                    transition Bad -> Bad on label again;
+                }}
+            }}"
+        )
+    };
+    let plants = format!(
+        "{}\n{}\n{}",
+        plant("Wait", "transition M0 -> Good on label ok;"),
+        plant("Quiet", "transition M0 -> M0 on label ok;"),
+        plant("Alone", "")
+    );
+    let alphabet =
+        "alphabet { label go_Wait; label go_Quiet; label go_Alone; label ok; label again; }";
+    let formulas: String = ["Wait", "Quiet", "Alone"]
+        .iter()
+        .map(|p| {
+            format!(
+                "formula safe_{p} {{ over {p}; body = ltl G (!Bad); }}
+                 formula recur_{p} {{ over {p}; body = ltl G (F (Good)); }}\n"
+            )
+        })
+        .collect();
+    let file = temp.path().join("wait.ctxdsl");
+    fs::write(
+        &file,
+        format!(
+            "context waiting {{ {alphabet} automata {{ {plants} }} mu_formulas {{ {formulas} }} }}"
+        ),
+    )?;
+    // (plant, objective, the outcome by default, the outcome under `--may-disable-all`)
+    for (p, objective, default, stop) in [
+        ("Wait", "safe", "holds", "holds"),
+        ("Wait", "recur", "holds", "holds"),
+        ("Quiet", "safe", "holds", "holds"),
+        ("Quiet", "recur", "violated", "violated"),
+        ("Alone", "safe", "violated", "holds"),
+        ("Alone", "recur", "violated", "violated"),
+    ] {
+        let name = format!("{objective}_{p}");
+        for (extra, expected) in [(&[][..], default), (&["--may-disable-all"][..], stop)] {
+            let emitted = temp.path().join(format!("{name}.k.ctxdsl"));
+            let mut args = extra.to_vec();
+            args.extend(["--emit-dsl", emitted.to_str().unwrap()]);
+            let (code, doc) = synth_json(&file, p, &name, &args)?;
+            let at = format!("{name} {extra:?}: {doc}");
+            assert_eq!(doc["verdict"]["outcome"], expected, "{at}");
+            assert_eq!(code, if expected == "holds" { 0 } else { 2 }, "{at}");
+            if expected != "holds" {
+                continue;
+            }
+            assert_eq!(doc["verdict"]["strict_outcome"], "holds", "{at}");
+            assert_eq!(doc["diagnostics"]["controller_check"], "enforces", "{at}");
+            assert_eq!(
+                doc["diagnostics"]["all_controllable_disabled"],
+                serde_json::json!(["M0"]),
+                "{at}"
+            );
+            // A stop is reported only where the closed loop has no move at all.
+            let stops = &doc["diagnostics"]["closed_loop_deadlocks"];
+            if p == "Alone" {
+                assert_eq!(*stops, serde_json::json!(["M0"]), "{at}");
+                continue;
+            }
+            assert!(stops.is_null(), "{at}");
+            // The controller as written, composed with its plant: every path satisfies it.
+            let k = emitted_controller_as_k(&fs::read_to_string(&emitted)?, true);
+            let body = if objective == "safe" {
+                "ltl G (!Bad)"
+            } else {
+                "ltl G (F (Good))"
+            };
+            let composed = temp.path().join(format!("{name}.loop.ctxdsl"));
+            fs::write(
+                &composed,
+                format!(
+                    "context waiting {{ {alphabet} automata {{ {plants}\n{k} }}
+                     composition {{ asynchronous sys {{ members [{p}, K]; }} }}
+                     mu_formulas {{ formula every_path {{ over sys; body = {body}; }} }} }}"
+                ),
+            )?;
+            let doc = eval_json(&composed, "sys", "every_path")?;
+            assert_eq!(doc["verdict"]["outcome"], "holds", "{at}: composed: {doc}");
+        }
     }
     Ok(())
 }

@@ -149,9 +149,11 @@ pub struct SynthesisOptions {
     pub controller_mode: Option<String>,
     /// Output format for the controller: "ctxdsl" (default), "xstate", "systemverilog".
     pub output_format: Option<String>,
-    /// mununu#1412 — opt in to the reading in which the controller may withhold every
-    /// controllable move of a state and idle there. Absent or `false`: the default reading
-    /// (one controllable move is left wherever the plant has one). It may only opt in: a
+    /// mununu#1412 — opt in to the reading in which the controller may stop the plant:
+    /// withhold every move of a state that has no move of the environment, and stay there.
+    /// Absent or `false`: the default reading (the controller may withhold every
+    /// controllable move of a state only where a move of the environment remains, so the
+    /// closed loop never stops where the plant has a move). It may only opt in: a
     /// `controller` declaration for the same automaton and formula that says
     /// `may_disable_all = false;` makes the request an error. Same name as the CTXDSL clause
     /// and as `--may-disable-all`.
