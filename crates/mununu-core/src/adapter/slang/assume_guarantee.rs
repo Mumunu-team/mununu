@@ -12,9 +12,23 @@
 //! - where it quantifies EXISTENTIALLY (a `cover`, a `<>`, the `EF` of recoverability) it becomes
 //!   `(ok && B)` — the witness must stay on assumption-respecting states;
 //! - an existential fixpoint in a universal position (`AG EF b`'s `EF b`) is guarded as a whole,
-//!   `(!ok || EF (ok && b))`, and dually.
+//!   `(!kept || EF (kept && b))`, and dually, with `kept` the states from which SOME run keeps
+//!   the assumptions for ever, `nu K. (ok && <> K)` ([`kept_for_ever`]).
 //!
-//! Because `ok` is monotone along every path, guarding the blocks equals rewriting every modality
+//! **Why `kept` and not `ok` there** (mununu#1498). `ok` says that no assumption has broken so
+//! far. A state from which every continuation breaks one still has it: the choice that dooms the
+//! run comes some cycles before the break (`assume property (!x2)`, `x2` a copy of the input two
+//! cycles late). What that costs depends on what the answer rests on:
+//!
+//! | the block | the answer rests on | guarded by |
+//! |---|---|---|
+//! | `AG B` (a safety assertion) | VIOLATED: a run prefix on which every assumption holds, the documented reading (a break after the failure does not undo it). HOLDS: no such prefix, the stronger statement | `ok` |
+//! | `EF t` (a cover) | HOLDS: a run prefix that reaches `t`, the same reading (the ruling of 2026-12-30). VIOLATED: no prefix reaches it, the stronger statement | `ok` |
+//! | `AG AF b`, `AG (a -> AF b)`, `EG p` | a whole run that keeps `ok` for ever, or that there is none: exact | `ok` |
+//! | `AG EF b`, `EF AG b`, an `EF` or an `EG` inside an `AG` | whether SOME continuation of a reached state exists: at a doomed state none that keeps the assumptions does, and what its prefixes reach is no evidence for either answer | `kept` |
+//!
+//! Both signals are monotone along every path (`ok` never comes back, and a state with a successor
+//! in `kept` is in it), so guarding the blocks equals rewriting every modality
 //! (`AG (!ok || B)` ≡ `!ok || AG_{ok} B`), and keeps the formula in the shapes the reachability and
 //! liveness-to-safety rescue lanes reduce. A shape this cannot guard soundly — a negated modality,
 //! a fixpoint mixing `[]` and `<>`, a guarded modality — is refused, and the caller checks that
@@ -107,6 +121,47 @@ pub(super) fn print(f: &Formula, id: NodeId) -> Result<String, String> {
 struct Guards {
     excused: String,
     owed: String,
+    /// The guards from the first fixpoint of the opposite quantifier on (mununu#1498): the
+    /// assumptions' own, over the states from which some run keeps them for ever. `None` when
+    /// they are these.
+    at_alternation: Option<Box<Guards>>,
+}
+
+/// The variable [`kept_for_ever`] and [`broken_on_every_run`] bind: no signal of a design has
+/// this name, so it captures no atom of what is written inside.
+const KEPT: &str = "mununu_kept";
+
+/// The states from which some run keeps `ok` for ever: `nu K. (ok && <> K)`. With no signal,
+/// the states from which some run of the model never ends (`nu K. <> K`), which is what a
+/// BTOR2 `constraint` leaves: the engine's `<>` follows only steps on which every constraint
+/// holds.
+// SOUNDNESS: exact, for a signal that is true at every cycle at which it is asked and for a
+// finite model: a greatest fixpoint of the predecessor. Cases:
+// `x1498_every_shape_is_guarded_by_what_its_answer_rests_on`, and on models
+// `x1498_a_state_that_can_no_longer_keep_an_assumption_is_on_no_run`.
+pub fn kept_for_ever(ok: Option<&str>) -> String {
+    match ok {
+        Some(ok) => format!("(nu {KEPT}. (({ok}) && <> {KEPT}))"),
+        None => format!("(nu {KEPT}. (<> {KEPT}))"),
+    }
+}
+
+/// The complement of [`kept_for_ever`], written as its dual: every run breaks `ok` at some
+/// cycle, or (with no signal) every run of the model ends.
+pub fn broken_on_every_run(ok: Option<&str>) -> String {
+    match ok {
+        Some(ok) => format!("(mu {KEPT}. ((!({ok})) || [] {KEPT}))"),
+        None => format!("(mu {KEPT}. ([] {KEPT}))"),
+    }
+}
+
+/// The guards of [`kept_for_ever`], at every block.
+fn guards_on_complete_runs(ok: Option<&str>) -> Guards {
+    Guards {
+        excused: broken_on_every_run(ok),
+        owed: kept_for_ever(ok),
+        at_alternation: None,
+    }
 }
 
 fn guard(block: String, g: &Guards, pol: Polarity) -> String {
@@ -120,8 +175,10 @@ fn rel(f: &Formula, id: NodeId, g: &Guards, pol: Polarity) -> Result<String, Str
     if is_boolean(f, id) {
         // A negated block under a universal guard prints as `!(owed && X)` — the same boolean as
         // `excused || !X`, in the single-negation shape the liveness rescue reduces as an
-        // antecedent.
+        // antecedent. Not for the guards of `kept_for_ever`: a negated fixpoint is written as
+        // its dual.
         if pol == Polarity::Universal
+            && !g.owed.contains(KEPT)
             && let Node::Not(inner) = f.node(id)
         {
             return Ok(format!("(!(({} && {})))", g.owed, print(f, *inner)?));
@@ -161,6 +218,13 @@ fn rel(f: &Formula, id: NodeId, g: &Guards, pol: Polarity) -> Result<String, Str
                 "nu"
             };
             let own = fixpoint_polarity(f, *body)?.unwrap_or(pol);
+            // mununu#1498 — the quantifier changes here: from this fixpoint in, and for its
+            // own guard, a state counts only when some run keeps the assumptions from it.
+            let g = if own == pol {
+                g
+            } else {
+                g.at_alternation.as_deref().unwrap_or(g)
+            };
             let inner = format!("({kw} {}. ({}))", f.var(*var).name, rel(f, *body, g, own)?);
             if own == pol {
                 inner
@@ -190,6 +254,7 @@ pub fn guard_with_disable(body: &str, disable: &str, existential: bool) -> Resul
         &Guards {
             excused: disable.to_string(),
             owed: format!("(!({disable}))"),
+            at_alternation: None,
         },
         existential,
     )?;
@@ -271,6 +336,36 @@ pub fn relativize(formula: &str, ok: &str, existential: bool) -> Result<String, 
         &Guards {
             excused: format!("(!({ok}))"),
             owed: ok.to_string(),
+            at_alternation: Some(Box::new(guards_on_complete_runs(Some(ok)))),
+        },
+        existential,
+    )
+}
+
+/// [`relativize`] with every block guarded by [`kept_for_ever`]: `formula` on the runs that keep
+/// the assumptions for ever, and on no prefix of another run. For a question about a row whose
+/// own answer rests on whole runs (is the antecedent of `AG (a -> AF b)` reached where a run
+/// goes on), where a doomed prefix is no evidence.
+pub fn relativize_to_complete_runs(
+    formula: &str,
+    ok: &str,
+    existential: bool,
+) -> Result<String, String> {
+    guard_blocks(formula, &guards_on_complete_runs(Some(ok)), existential)
+}
+
+/// mununu#1498 — [`relativize`] for a model whose restriction is in its transition relation
+/// (BTOR2 `constraint` lines) and has no signal: a block of the outer quantifier is left as it
+/// is, because the engine's modalities already follow only the steps the constraints allow; from
+/// the first fixpoint of the opposite quantifier on, a state counts only when some run of the
+/// model goes on from it for ever.
+pub fn relativize_to_unending_runs(formula: &str, existential: bool) -> Result<String, String> {
+    guard_blocks(
+        formula,
+        &Guards {
+            excused: "false".to_string(),
+            owed: "true".to_string(),
+            at_alternation: Some(Box::new(guards_on_complete_runs(None))),
         },
         existential,
     )
@@ -398,11 +493,6 @@ mod tests {
             r("mu X. ((st == 2) || <> X)", true),
             same("mu X. ((ok && (st == 2)) || <> X)")
         );
-        // Recoverability: the EF block in a universal position is guarded as a whole.
-        assert_eq!(
-            r("nu Y. ((mu X. ((st == 0) || <> X)) && [] Y)", false),
-            same("nu Y. (((!(ok)) || (mu X. ((ok && (st == 0)) || <> X))) && [] Y)")
-        );
         // Liveness: AF under AG — universal throughout.
         assert_eq!(
             r("nu X. ((mu Y. ((cnt == 0) || [] Y)) && [] X)", false),
@@ -423,6 +513,94 @@ mod tests {
         assert!(!root_is_existential("nu X. ((mu Y. (p || [] Y)) && [] X)"));
         assert!(!root_is_existential("(!(a)) || b"));
         assert!(!root_is_existential("not a formula ("));
+    }
+
+    /// mununu#1498 — the class: the guard of a block. What varies is the block's quantifier
+    /// against the one it stands under; the cases are the alternations [`rel`] walks through.
+    /// A block of the root's own quantifier is guarded by the signal (a run prefix is the
+    /// documented evidence), everything from the first change of quantifier in by the states
+    /// from which some run keeps the assumptions for ever.
+    #[test]
+    fn x1498_every_shape_is_guarded_by_what_its_answer_rests_on() {
+        let kept = kept_for_ever(Some("ok"));
+        let broken = broken_on_every_run(Some("ok"));
+        for (shape, existential, want) in [
+            // One quantifier: the signal, whatever the fixpoints.
+            (
+                "nu X. (p && [] X)",
+                false,
+                "nu X. (((!(ok)) || p) && [] X)".to_string(),
+            ),
+            (
+                "mu X. (p || <> X)",
+                true,
+                "mu X. ((ok && p) || <> X)".to_string(),
+            ),
+            (
+                "nu X. (p && <> X)",
+                true,
+                "nu X. ((ok && p) && <> X)".to_string(),
+            ),
+            (
+                "nu X. ((mu Y. (p || [] Y)) && [] X)",
+                false,
+                "nu X. ((mu Y. (((!(ok)) || p) || [] Y)) && [] X)".to_string(),
+            ),
+            // `AG EF p`, `AG EG p`, `EF AG p`.
+            (
+                "nu Y. ((mu X. (p || <> X)) && [] Y)",
+                false,
+                format!("nu Y. (({broken} || (mu X. (({kept} && p) || <> X))) && [] Y)"),
+            ),
+            (
+                "nu Y. ((nu X. (p && <> X)) && [] Y)",
+                false,
+                format!("nu Y. (({broken} || (nu X. (({kept} && p) && <> X))) && [] Y)"),
+            ),
+            (
+                "mu X. ((nu Y. (p && [] Y)) || <> X)",
+                true,
+                format!("mu X. (({kept} && (nu Y. (({broken} || p) && [] Y))) || <> X)"),
+            ),
+            // `AG (a -> EF p)`: the antecedent is of the outer quantifier. The guards of what
+            // is inside hold where the signal does, so the two agree.
+            (
+                "nu Y. (((!(a)) || (mu X. (p || <> X))) && [] Y)",
+                false,
+                format!(
+                    "nu Y. (((!(ok && a)) || ({broken} || (mu X. (({kept} && p) || <> X)))) && [] Y)"
+                ),
+            ),
+        ] {
+            let got = relativize(shape, "ok", existential).expect("relativizes");
+            assert_eq!(printed(&got), printed(&want), "{shape}");
+            // Guarded a second time or printed and read back, it is the same formula: the
+            // variable of the guard is bound in each occurrence of its own.
+            assert_eq!(printed(&printed(&got)), printed(&got), "{shape}");
+        }
+        // With no signal (the constraints of the model): nothing at the root's quantifier.
+        assert_eq!(
+            printed(
+                &relativize_to_unending_runs("nu Y. ((mu X. (p || <> X)) && [] Y)", false)
+                    .expect("relativizes")
+            ),
+            printed(&format!(
+                "nu Y. (({} || (mu X. (({} && p) || <> X))) && [] Y)",
+                broken_on_every_run(None),
+                kept_for_ever(None)
+            ))
+        );
+        // A question about whole runs is guarded by them at every block.
+        assert_eq!(
+            printed(&relativize_to_complete_runs("nu X. ((!(a)) && [] X)", "ok", false).unwrap()),
+            printed(&format!("nu X. (({broken} || (!(a))) && [] X)"))
+        );
+        // A kept `disable iff` is not an assumption: its guard is the condition everywhere.
+        assert!(
+            !guard_with_disable("(mu X. (p || <> X))", "d", false)
+                .expect("guards")
+                .contains(KEPT)
+        );
     }
 
     #[test]

@@ -1188,6 +1188,26 @@ input is the environment's choice: a property whose first temporal operator is e
 cannot make a reachable cover look unreachable (mununu#757); universal properties quantify that
 input universally.
 
+**A state that can no longer keep an assumption (mununu#1498).** An assumption may break some
+cycles after the choice that makes the break certain: `assume property (!x2)`, `x2` a copy of the
+input `x` two cycles late, still holds in the two cycles after `x` was high. Such a state is on no
+run that keeps the assumptions. What it counts for depends on what the answer rests on, and is the
+same whatever the distance:
+
+| the property | the answer | a prefix that keeps the assumptions so far and cannot go on keeping them |
+|---|---|---|
+| a safety assertion (`AG B`, `a \|-> b`, `a \|=> b`) | `violated` | counts: a failure reached before any assumption breaks is a failure |
+| the same | `holds` | counts: `B` was shown on it too, which is more than was asked |
+| a `cover`, an `EF` | `holds` (reached) | counts: the witness is a prefix on which every assumption holds |
+| the same | `violated` (not reached) | counts: not reached on it either |
+| a response (`a \|-> s_eventually b`) | `holds`, `violated` | does not count: the answer is about runs that keep the assumptions for ever |
+| recoverability (`AG EF t`, the request of `verify-recoverability`), `EF AG t`, an `EF` or `EG` inside an `AG` | `holds`, `violated` | does not count, as a state to recover from or as a way back: both are read on the states from which some run keeps the assumptions for ever, `nu K. (ok && <> K)` |
+
+The BTOR2 `constraint` lines of a model given to `btor2 verify-recoverability` restrict its runs in
+the same way and are read in the same way. The verb then has the exact engine alone: when it gives
+no verdict, or when no run keeps the constraints for ever, the answer is `unknown` and
+`ladder_stop` says which.
+
 **Applied:** `assume property (B)`, `A |=> B`, and the bounded sequence `A1 ##1 … ##1 An |=> B`
 (the form `A[*n] |=> B` translates to, as in a datasheet's "a heartbeat at least every 8 cycles":
 `(!hb)[*7] |=> hb`), all over booleans (expressions included), each with an optional `disable iff`.
@@ -1233,8 +1253,9 @@ unknown). `sv mutate` and a `verify` project's `sv-yosys` sources run this verb 
 rows.
 
 The check is this verb's, for SVA `assume` statements. No other restriction is checked for
-leaving a run: a BTOR2 `constraint` that is never true (`btor2 verify`,
-`btor2 verify-recoverability`, `btor2 verify-liveness`), a `--fairness` atom that never recurs
+leaving a run, but for the BTOR2 `constraint` lines of `btor2 verify-recoverability` (mununu#1498:
+`unknown` when no run keeps them): a `constraint` that is never true (`btor2 verify`,
+`btor2 verify-liveness`), a `--fairness` atom that never recurs
 (`btor2 verify-liveness`, `sv verify-liveness`) and a `@mununu_assume GF` atom on this verb still
 give `holds` with nothing said (a mununu limitation); `btor2 verify-liveness --justice` is `holds`
 when no fair path exists, which is the HWMCC reading.
@@ -1242,8 +1263,8 @@ when no fair path exists, which is the HWMCC reading.
 **The verbs that take their property from the request read the `assume` statements of the
 file** (mununu#1468, mununu#1476; the ruling of 2026-12-31). An assumption constrains every proof
 run on the file that carries it, so on `sv verify-recoverability`, `sv verify-liveness` and
-`sv check-fsm` each one is applied or the verdict is withheld, `holds` and `violated` alike. One
-reader sorts them ([`read_assumptions`](../crates/mununu-core/src/adapter/sv_verify.rs)):
+`sv check-fsm` each one is applied, or a verdict it could change is withheld and the report says
+so. One reader sorts them ([`read_assumptions`](../crates/mununu-core/src/adapter/sv_verify.rs)):
 
 | the assumption | how it is read |
 |---|---|
@@ -1261,12 +1282,17 @@ reader sorts them ([`read_assumptions`](../crates/mununu-core/src/adapter/sv_ver
 | `sv check-fsm`, with or without `--liveness` | applied | not applied (a mununu limitation) |
 
 An `assumptions-applied` note lists what was applied and how; the tied inputs are among the
-pins of a recoverability run. When an assumption is not applied the verdict is withheld,
-whatever the engines answered, with no counterexample, and an `assumptions-not-applied` note
-(a soundness caveat) names each one with the reason: `unknown` on `sv verify-recoverability`,
-`inconclusive` on `sv verify-liveness` with no deciding member listed, and on `sv check-fsm`
-every register's verdict and `returns_to_reset` `unknown`, with the encodings the inventory
-had called unreachable or absorbing listed as `undecided`. When every run of the design breaks
+pins of a recoverability run. When an assumption is not applied, an `assumptions-not-applied`
+note names each one with the reason, and what is reported depends on what the property is about:
+
+| the verb | the engines, without the assumption | reported |
+|---|---|---|
+| `sv verify-liveness`, every form | `holds` | `holds`: the property is about every run, so it holds on the fewer runs the assumption leaves. The note is a scope caveat that says the proof did not use the assumption (the ruling of 2026-12-31) |
+| the same | `violated` | `unknown`, no deciding member and no counterexample: the run may be one the assumption removes. With `--response`, the pairs that were proved keep their members |
+| `sv verify-recoverability` | `holds`, `violated` | `unknown`: a state may lose its way back when runs are removed, and the state a violation rests on may be one only a removed run reaches |
+| `sv check-fsm` | any | every register's verdict and `returns_to_reset` `unknown`, the encodings the inventory had called unreachable or absorbing listed as `undecided` |
+
+Where a verdict is withheld the note is a soundness caveat. When every run of the design breaks
 an applied assumption, `sv verify-recoverability` answers `unknown` and `ladder_stop` says the
 assumptions leave the design no run. When an assumption applied through the signal fixes the
 condition the design's reset reads (`rc == 2'b00` under `if (!rc[0])`), a `holds` of `sv
@@ -2809,12 +2835,17 @@ says this).
   question is `AF AG condition`, then `AX^n AG condition` for the count.
 - Question 3 also withholds an assertion under a `disable iff` whose body is true at
   every state by itself: its pass says nothing about the design either way.
-- What is not covered: a `disable iff` on a register that is set in the cycle the failure
-  happens (`disable iff (lk_q)`, `lk_q` true exactly when `st == 3` on the states the design
-  reaches). The failure is masked on this design only, which is also what a reset or a flush
-  under a `disable iff` does; no question above tells the two apart, and the row keeps its
-  `holds` (open). A body the translator cannot guard cycle by cycle has no question 2. A `cover`
-  that was reached is not asked.
+- A `disable iff` on a register that is set in the cycle the failure happens (`disable iff
+  (lk_q)`, `lk_q` true exactly when `st == 3` on the states the design reaches) masks the
+  failure on this design only, which is also what a reset or a flush under a `disable iff`
+  does. The row and its strict reading stay `holds`, and the report carries an informational
+  `disable-iff-masks-failures` note (`property` set): the condition is false in cycles the
+  design reaches, and every one of them is disabled. The question is the assertion with its
+  `disable iff` taken away, asked of the same engine on the same runs; when it is not answered,
+  nothing is said. The note is in the report's `notes`, not in `verdict.notes`, which carries
+  the caveats only.
+- A body the translator cannot guard cycle by cycle has no question 2. A `cover` that was
+  reached is not asked.
 - A question the exact engine cannot answer (a cone past its width, a memory it does not take)
   withholds the row. How often that happens on large designs is not measured yet.
 
@@ -2864,7 +2895,10 @@ yet taken from a run in the image.
 
 `sv verify-liveness`, `btor2 verify-liveness` and `btor2 verify-liveness --justice` take no reset
 declaration: a mununu limitation. Their `holds` is never a strict `holds`, and the reason says
-so. `btor2 verify` takes none either and needs none for the strict reading: its properties are
+so. A `violated` of the first two is a strict `unknown` when the property reads a register with no
+start value: the counterexample may start from a value the design never has after reset. The
+report names those registers (`property-reads-free-start`, and `free-start-values` for every one of
+the design); a declaration initializer (`logic q = 1'b0;`) fixes a start value. `btor2 verify` takes none either and needs none for the strict reading: its properties are
 universal safety assertions.
 
 **What the established tools do, and where this goes beyond them.** What was consulted:
@@ -3021,7 +3055,9 @@ runs on which it has its other value are not examined. The note says what to wri
 drop the `--reset` entry, or `--pin NAME=VALUE` when the tie is intended. When registers are
 loaded with constants at the level the run holds the input at (a reset declared at the wrong
 level, `--reset rst_n=high` on `if (!rst_n)`; also an input that sets a sticky register), the
-note says so and names the declaration to write if the input is a reset (`--reset rst_n=low`). The verdict and its strict reading are not changed by it.
+note says so and names the declaration to write if the input is a reset (`--reset rst_n=low`). `outcome` is unchanged; the strict
+reading of a `holds` beside the note is `unknown`, with the note's summary as `strict_reason` (the
+ruling of 2026-12-31): the runs the declaration removed were not examined.
 
 Not a tie: an internal net that follows no input, and an assumption
 `--assumes ignore` or `assumes=ignore` leaves out. The reading by what the assumptions imply is

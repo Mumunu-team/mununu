@@ -1352,7 +1352,7 @@ fn btor2_verify_liveness_handler_impl(
 
     Ok(Json(Btor2VerifyLivenessResponse {
         lift_notes: crate::api::models::lift_note_views(
-            &crate::adapter::liveness_rescue::atom_range_notes(&request.content, &atoms),
+            &crate::adapter::liveness_rescue::request_notes(&request.content, &atoms),
         ),
         outcome: crate::verdict::PropertyVerdict::from(verdict)
             .as_str()
@@ -1397,7 +1397,7 @@ fn btor2_verify_liveness_all_handler_impl(
 
     Ok(Json(Btor2VerifyLivenessResponse {
         lift_notes: crate::api::models::lift_note_views(
-            &crate::adapter::liveness_rescue::atom_range_notes(&request.content, &atoms),
+            &crate::adapter::liveness_rescue::request_notes(&request.content, &atoms),
         ),
         outcome: crate::verdict::PropertyVerdict::from(verdict)
             .as_str()
@@ -1466,7 +1466,7 @@ fn btor2_verify_liveness_under_fairness_handler_impl(
 
     Ok(Json(Btor2VerifyLivenessResponse {
         lift_notes: crate::api::models::lift_note_views(
-            &crate::adapter::liveness_rescue::atom_range_notes(&request.content, &atoms),
+            &crate::adapter::liveness_rescue::request_notes(&request.content, &atoms),
         ),
         outcome: crate::verdict::PropertyVerdict::from(verdict)
             .as_str()
@@ -7094,6 +7094,50 @@ members = ["x"]
             .expect("verify-liveness --response runs");
         assert_eq!(out.outcome, "violated", "response: {out:?}");
         assert!(out.property.contains("&&"), "conjunction echoed: {out:?}");
+    }
+
+    /// mununu#1410 — a `violated` whose run may start from a register with no start value is a
+    /// strict `unknown` on every form of the liveness route that takes atoms, and the note
+    /// names the register; the same design with the register initialised keeps it strictly.
+    #[tokio::test]
+    async fn x1410_a_liveness_violated_from_a_free_start_is_a_strict_unknown_on_every_form() {
+        use crate::run_verdict::{DeclaredInputs, RunVerdict, verb_for_cli};
+        // `st` never changes: a request at its start value starves.
+        const FREE: &str = "1 sort bitvec 1\n2 state 1 st\n3 next 1 2 2\n";
+        let started = format!("{FREE}4 one 1\n5 init 1 2 4\n");
+        let verb = verb_for_cli("btor2 verify-liveness").expect("a verdict verb");
+        for (content, strict) in [(FREE, "unknown"), (started.as_str(), "violated")] {
+            let pair = |fairness: &[&str]| Btor2VerifyLivenessRequest {
+                content: content.to_string(),
+                request: Some("st == 1".to_string()),
+                grant: Some("st == 0".to_string()),
+                fairness: fairness.iter().map(|f| f.to_string()).collect(),
+                ..Default::default()
+            };
+            let (one, fair) = (pair(&[]), pair(&["st == 1"]));
+            let all = Btor2VerifyLivenessRequest {
+                content: content.to_string(),
+                responses: vec!["st == 1 => st == 0".to_string()],
+                ..Default::default()
+            };
+            for (form, request) in [("one", one), ("fairness", fair), ("responses", all)] {
+                let Json(out) = btor2_verify_liveness_handler(Json(request))
+                    .await
+                    .unwrap_or_else(|e| panic!("{form}: {e:?}"));
+                assert_eq!(out.outcome, "violated", "{form}: {out:?}");
+                let report = serde_json::to_value(&out).expect("json");
+                let v = RunVerdict::derive(&report, &DeclaredInputs::rtl(verb, &[], &[]));
+                assert_eq!(v.strict_outcome.as_str(), strict, "{form}: {out:?}");
+                assert_eq!(
+                    report["lift_notes"].as_array().is_some_and(|notes| notes
+                        .iter()
+                        .any(|n| n["kind"] == "property-reads-free-start"
+                            && n["items"] == serde_json::json!(["st"]))),
+                    strict == "unknown",
+                    "{form}: {out:?}"
+                );
+            }
+        }
     }
 
     /// 0.5 — one liveness route: a fairness-assumed response and the conflicting combinations.

@@ -300,6 +300,17 @@ pub fn fsm_liveness_scan(
         .collect();
     registers.sort_by_key(|(nid, _, _)| *nid);
 
+    // mununu#1498 — on a model with `constraint` lines an encoding is absorbing when it cannot
+    // be left on the runs that keep them for ever: the reading `AG EF` has on every verb
+    // (`recoverability::recoverability_engines`). `Some(false)`: no such run was shown, and
+    // absorption is not decided.
+    let constrained = crate::adapter::recoverability::has_constraint_lines(&seeded).then(|| {
+        crate::adapter::recoverability::some_run_keeps_the_constraints(
+            &seeded,
+            &crate::adapter::btor2::symbolic_bitblast::ExactSymbolicOptions::default(),
+        ) == Ok(true)
+    });
+
     let mut out = Vec::new();
     for (cell_nid, sort, name) in registers {
         let Some(width) = parser::bv_width(&file, sort) else {
@@ -356,7 +367,20 @@ pub fn fsm_liveness_scan(
                 }
             }
             // Reachable: can it always be left? `AG EF (reg != v)` over the post-reset model.
-            let formula = format!("nu X. ((mu Y. (({name} != {v}) || <> Y)) && [] X)");
+            let mut formula = format!("nu X. ((mu Y. (({name} != {v}) || <> Y)) && [] X)");
+            match constrained {
+                None => {}
+                Some(false) => {
+                    f.undecided.push(v);
+                    continue;
+                }
+                Some(true) => {
+                    formula = crate::adapter::slang::assume_guarantee::relativize_to_unending_runs(
+                        &formula, false,
+                    )
+                    .map_err(|e| crate::adapter::owner::mununu_defect(&e))?;
+                }
+            }
             let parsed = crate::mu_calculus::parser::parse(&formula).map_err(|e| {
                 crate::adapter::owner::mununu_defect(&format!(
                     "the absorption formula mununu built for `{name}` did not parse: {e}"

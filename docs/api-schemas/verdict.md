@@ -85,6 +85,7 @@ A script that gates on mununu passes `--strict` and reads `verdict.strict_outcom
 | RTL, no reset declared | `violated` otherwise | `violated` |
 | RTL, no reset declared | `unknown`, `skipped` | the same |
 | any RTL run whose report carries a `reset-tied-not-declared` note | `holds` | `unknown` |
+| any RTL run whose report carries a `declared-reset-loads-nothing` note (mununu#1486: no register is loaded at the declared active level, so the declaration only ties the input) | `holds` | `unknown` |
 | a synthesis whose controller failed its check and is withheld (`controller-does-not-enforce`, mununu#1471) | `unknown` | `unknown` |
 | a synthesis whose report carries a `controller-not-checked` note (mununu#1420) | `holds` | `unknown` |
 | any run whose report carries a soundness caveat that says no pass transfers to the design (mununu#1467: the merged-clock notes, `memory-past-the-end`, a caveat of a kind not listed below) | `holds` | `unknown` |
@@ -101,7 +102,7 @@ A note at level `soundness-caveat` says the model the run decided on is not the 
 |---|---|---|
 | `clock-domains-merged`, `clock-rooted-at-black-box`, `clock-undriven`, `clock-constant`, `clock-multi-driven`; `memory-past-the-end` | the model is not shown to have every run of the design | `unknown`, on every verb |
 | `control-slice`, `blackbox-cut`, `dropped-immediate-assume`, `dropped-assume` (mununu#1484: a concurrent `assume` of the source that `sv verify-auto` was asked to apply and could not) | the model has every run of the design and more | `holds` for a pass about every run (a universal safety assertion on `sv verify-auto`; `sv verify-liveness`, `btor2 verify`, `btor2 verify-liveness`, `--justice`); `unknown` for a pass that needs a run to exist (a `cover`, recoverability, `btor2 game`) |
-| `disable-iff-never-enabled`, `held-in-reset`, `portfolio-soundness-alarm`, `portfolio-rescue-contradiction`; `assumptions-not-applied` (mununu#1468: the recoverability verbs report `unknown` beside it) | already withheld where it was computed | the rows decide |
+| `disable-iff-never-enabled`, `held-in-reset`, `portfolio-soundness-alarm`, `portfolio-rescue-contradiction`; `assumptions-not-applied` (mununu#1468, mununu#1476: `sv verify-recoverability`, and `sv verify-liveness` for a `violated`, report `unknown` beside it; beside a `holds` of `sv verify-liveness`, proved without the assumption, the note is a scope caveat) | already withheld where it was computed | the rows decide |
 | `controller-does-not-enforce` | its own rule (mununu#1433, mununu#1471): the controller failed its check and is withheld, and `outcome` is `unknown` already | `unknown` |
 | `controller-not-checked` (a scope caveat, read by its kind) | its own rule (mununu#1420): the controller returned was not checked | `unknown` |
 | a soundness caveat of any other kind | not classified | `unknown` |
@@ -124,10 +125,12 @@ A **universal safety assertion** is "at every reachable state, P": on `sv verify
 
 **The caveats travel with the outcome.** `verdict.notes` is not a second verdict, and it is not empty by default: a `holds` with a line in it is a `holds` under that caveat. Two lines matter most to a caller that did not declare a reset:
 
-- `free-start-values: N register(s) start at any value: the design does not initialise them and no reset was declared …`: on `sv verify-auto` and the two recoverability verbs, whenever `assumptions.resets` is `"none-declared"` and the design leaves a register without a start value. It is the report's own note, a scope caveat on every verb that reports it (it was `info` on `sv verify-auto` until 2026-12-30, and so was missing here). The recoverability verbs add `no-reset-declared: …`, and `btor2 game` under the clock-and-reset posture says it in its own line.
+- `free-start-values: N register(s) start at any value: the design does not initialise them and no reset was declared …`: on `sv verify-auto`, the two recoverability verbs, and `sv verify-liveness` and `btor2 verify-liveness` with atoms, whenever `assumptions.resets` is `"none-declared"` and the design leaves a register without a start value. It is the report's own note, a scope caveat on every verb that reports it (it was `info` on `sv verify-auto` until 2026-12-30, and so was missing here). The recoverability verbs add `no-reset-declared: …`, and `btor2 game` under the clock-and-reset posture says it in its own line.
 - a `soundness-caveat` line (`disable-iff-never-enabled: …`, `blackbox-cut: …`, `clock-domains-merged: …`): the report says a verdict may not transfer to the design.
 
-`btor2 verify`, `btor2 verify-liveness`, `sv verify-liveness` and `btor2 verify-liveness --justice` report no start-value note, so on them the missing declaration is in `assumptions.resets` and `assumptions.start_condition` only.
+On the liveness verbs a `property-reads-free-start` note beside it names the registers the property reads that start at any value; a `violated` with that note is a strict `unknown`, as on the recoverability verbs: the counterexample may start from a value the reset never leaves there.
+
+`btor2 verify` and `btor2 verify-liveness --justice` report no start-value note, so on them the missing declaration is in `assumptions.resets` and `assumptions.start_condition` only.
 
 ### Which field is authoritative
 

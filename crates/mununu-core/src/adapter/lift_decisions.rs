@@ -703,8 +703,9 @@ pub(crate) fn free_start_note(
             if reader.declares_resets() {
                 remedy.as_str()
             } else {
-                "To fix a register's start value, reset it in the RTL or give it a declaration \
-                 initializer (`logic q = 1'b0;`)."
+                "To fix a register's start value, give it a declaration initializer (`logic q = \
+                 1'b0;`): this verb takes no reset declaration, so a reset of the design is an \
+                 input like any other here and sets no start value."
             }
         ),
         items: free.iter().take(FREE_START_NAMES_LISTED).cloned().collect(),

@@ -780,5 +780,69 @@ mod tests {
             ExactVerdict::Violated,
             "`!EF !ok` is `AG ok` — the negation flips the first modality to universal"
         );
+        // A fixpoint inside another: the outer one's steps come first. `!ok` is for ever.
+        for (formula, want, why) in [
+            (
+                "mu Y. ((nu X. ((!(ok)) && [] X)) || <> Y)",
+                ExactVerdict::Holds,
+                "`EF AG !ok`: `a = 0` at cycle 0 breaks it for good",
+            ),
+            (
+                "mu Y. ((nu X. (prev_ok && [] X)) || <> Y)",
+                ExactVerdict::Violated,
+                "`EF AG prev_ok`: every state can break it",
+            ),
+            (
+                "nu Y. ((mu X. (ok || <> X)) && [] Y)",
+                ExactVerdict::Violated,
+                "`AG EF ok` keeps the universal reading",
+            ),
+            (
+                "(!(nu Y. ((mu X. (ok || <> X)) && [] Y)))",
+                ExactVerdict::Holds,
+                "`!AG EF ok` is `EF AG !ok`",
+            ),
+            (
+                "((mu X. (ok || <> X)) && (nu X. (ok && [] X)))",
+                ExactVerdict::Violated,
+                "`EF ok && AG ok` disagree: the universal reading",
+            ),
+        ] {
+            assert_eq!(verdict(formula), want, "{why}");
+        }
+        // Where the cycle-0 input is the only choice there is, the reading decides the verdict:
+        // `now` is `a` at cycle 0 and that value ever after.
+        const ONCE: &str = "1 sort bitvec 1\n2 input 1 a\n3 zero 1\n4 one 1\n5 state 1 seen\n\
+                            6 init 1 5 3\n7 next 1 5 4\n8 state 1 q\n9 init 1 8 3\n\
+                            10 ite 1 5 8 2 now\n11 next 1 8 10\n";
+        for (formula, want, why) in [
+            (
+                "mu Y. ((nu X. (now && [] X)) || <> Y)",
+                ExactVerdict::Holds,
+                "`EF AG now`: `a = 1` at cycle 0, and no later choice",
+            ),
+            (
+                "(!(nu Y. ((mu X. ((!(now)) || <> X)) && [] Y)))",
+                ExactVerdict::Holds,
+                "`!AG EF !now` is `EF AG now`",
+            ),
+            (
+                "mu Y. ((nu X. ((seen && (!(now))) && [] X)) || <> Y)",
+                ExactVerdict::Holds,
+                "`EF AG (seen && !now)`: `a = 0` at cycle 0",
+            ),
+            (
+                "nu Y. ((mu X. (now || <> X)) && [] Y)",
+                ExactVerdict::Violated,
+                "`AG EF now`: `a = 0` at cycle 0 loses it for good",
+            ),
+        ] {
+            let parsed = crate::mu_calculus::parser::parse(formula).expect("formula");
+            assert_eq!(
+                exact_symbolic_verdict(ONCE, &parsed).expect("decides"),
+                want,
+                "{why}"
+            );
+        }
     }
 }

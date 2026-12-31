@@ -303,6 +303,11 @@ pub struct TranslationReport {
     /// `(property name, formula)`: [`attempt_never_completes_formula`]. `sv verify-auto` asks
     /// it of a row that holds; a property with no such question is not listed.
     pub attempt_never_completes: Vec<(String, String)>,
+    /// mununu#1465 (the ruling of 2026-12-31 on a masked failure) — for the same properties,
+    /// the assertion with its `disable iff` taken away, as `(property name, formula)`:
+    /// [`without_its_disable_formula`]. `sv verify-auto` asks it of a row that holds, to say
+    /// whether the disable covers a cycle in which the assertion would have failed.
+    pub without_disable: Vec<(String, String)>,
     /// mununu#897 — every instance occurrence in the elaborated design as `(module, prefix)`:
     /// the body's definition name and the hierarchical prefix its registers carry after the
     /// flatten (`""` for the top, `"u_rx."`, `"gen_cnts[1].u_ack_sm."`). What lets an annotation
@@ -707,6 +712,9 @@ pub fn translate_ast_json_with_source(
                     report
                         .attempt_never_completes
                         .push((name.clone(), question));
+                }
+                if let Some(question) = without_its_disable_formula(spec, kind) {
+                    report.without_disable.push((name.clone(), question));
                 }
                 // mununu#1411 — before the minted expressions are taken below: the antecedent's
                 // atoms are the formula's own, so this mints nothing the formula did not.
@@ -2361,6 +2369,35 @@ fn attempt_never_completes_formula(spec: &Value, kind: SvaKind) -> Option<String
                 let cond = bool_expr(cond_node).ok()?;
                 let strongest = super::assume_guarantee::with_every_block_false(&inner).ok()?;
                 super::assume_guarantee::guard_with_disable(&strongest, &cond, false).ok()
+            }
+            _ => None,
+        }
+    }
+    let formula = format!("nu X. (({}) && [] X)", body(spec)?);
+    crate::mu_calculus::parser::parse(&formula).ok()?;
+    Some(formula)
+}
+
+/// mununu#1465 (the ruling of 2026-12-31 on a masked failure) — the assertion as if it had no
+/// `disable iff`: the body as [`property_body_as`] lowers it, under the wrapper of every
+/// `assert`. `None` for a property with no kept `disable iff` at its top and for a `cover` or
+/// an `assume`.
+///
+/// SOUNDNESS: no verdict reads it. The assertion under its disable is weaker, so when the row
+/// holds and this fails, each failing attempt is one the disable aborts. Test:
+/// `x1465_the_assertion_without_its_disable_reads_the_body_alone`.
+fn without_its_disable_formula(spec: &Value, kind: SvaKind) -> Option<String> {
+    if kind != SvaKind::Assert {
+        return None;
+    }
+    fn body(spec: &Value) -> Option<String> {
+        match spec.get("kind").and_then(Value::as_str)? {
+            "Clocking" => body(child(spec, "expr").ok()?),
+            "DisableIff" => {
+                if constant_disable(child(spec, "condition").ok()?).is_some() {
+                    return None;
+                }
+                property_body_as(child(spec, "expr").ok()?, &mut Vec::new(), false).ok()
             }
             _ => None,
         }
@@ -5315,6 +5352,48 @@ mod tests {
             // No `disable iff`: no question.
             assert_eq!(
                 attempt_never_completes_formula(body, SvaKind::Assert),
+                None,
+                "{what}"
+            );
+        }
+    }
+
+    /// mununu#1465 — the assertion without its `disable iff` is what the same body translates to
+    /// with none written. What varies is the shape of the body.
+    #[test]
+    fn x1465_the_assertion_without_its_disable_reads_the_body_alone() {
+        let nv = |addr: u64, name: &str| serde_json::json!({"kind": "NamedValue", "symbol": format!("{addr} {name}")});
+        let simple =
+            |addr: u64, name: &str| serde_json::json!({"kind": "Simple", "expr": nv(addr, name)});
+        let imp = |op: &str| serde_json::json!({"kind": "Binary", "op": op, "left": simple(1, "a"), "right": simple(9, "c")});
+        let under = |body: &Value| {
+            serde_json::json!({"kind": "Clocking",
+            "expr": {"kind": "DisableIff", "condition": nv(5, "d"), "expr": body}})
+        };
+        let bodies: Vec<(&str, Value)> = vec![
+            ("c", simple(9, "c")),
+            ("a |-> c", imp("OverlappedImplication")),
+            ("a |=> c", imp("NonOverlappedImplication")),
+            (
+                "s_eventually c",
+                serde_json::json!({"kind": "Unary", "op": "SEventually", "expr": simple(9, "c")}),
+            ),
+        ];
+        for (what, body) in &bodies {
+            let q = without_its_disable_formula(&under(body), SvaKind::Assert)
+                .unwrap_or_else(|| panic!("{what}: a question"));
+            let alone = translate_one(body, SvaKind::Assert, &mut Vec::new()).expect("translates");
+            assert_eq!(q, alone, "{what}");
+            for kind in [SvaKind::Cover, SvaKind::Assume] {
+                assert_eq!(
+                    without_its_disable_formula(&under(body), kind),
+                    None,
+                    "{what}"
+                );
+            }
+            // No `disable iff`: no question.
+            assert_eq!(
+                without_its_disable_formula(body, SvaKind::Assert),
                 None,
                 "{what}"
             );
