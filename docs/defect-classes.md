@@ -909,54 +909,71 @@ The seams and controls, same file unless said:
 
 ### `controller-does-not-enforce`
 
-**What varies:** the objective's shape × the controller mode × whether the controller may disable every controllable move (`may_disable_all`). Synthesis decides realizability once, on the plant; the mode then decides which moves of the winning region the controller keeps ([`synthesise_controller_with_options`](../crates/mununu-core/src/context/mod.rs)). The default mode, `projection`, keeps every move between winning states. That enforces an objective with no least fixpoint and does not enforce one with a least fixpoint: on the automaton of mununu#1433, `ltl G (Work -> F Idle)` was reported realizable and the controller returned kept `Work -> Stuck`, from which `Idle` is never reached. **The rule** (the maintainer's ruling on mununu#1433): for an objective with a least fixpoint, the default controller mode is one that enforces the objective; `projection` stays available by name. The default is chosen in one place from the objective ([`ControllerMode::default_for`](../crates/mununu-core/src/context/mod.rs)): `projection` with no least fixpoint, `functional` with one, `product-game` with more (`functional` under `may_disable_all`, which `product-game` refuses there); when the controller of that mode fails the check, the other checked modes are tried and the first controller that passes is returned. Every controller, in every mode, is checked against its objective after it is built ([`Context::check_closed_loop`](../crates/mununu-core/src/context/enforcement.rs)): the objective with each controllable box read as the plain box is model-checked on the controller. A controller that fails is still returned, with the typed note `controller-does-not-enforce` (level `soundness-caveat`) that names the mode and how to ask for the default on the surface that ran; a controller the check does not read gets `controller-not-checked`.
+**What varies:** the objective's shape × the controller mode × whether the controller may disable every controllable move (`may_disable_all`) × how the plant answers a label at the deciding state (one target, several). Synthesis decides the game on the plant; the mode then decides which labels of the winning region the controller keeps ([`synthesise_controller_with_options`](../crates/mununu-core/src/context/mod.rs)). Four defects came out of that one seam, each a controller handed out that is not a controller for its objective:
 
-Measured by composing each controller with its plant and model-checking the objective over every path of the composition (`E` enforces, `V` violates and the note says so, `R` the mode refuses the request, `U` unrealizable); first without, then with `may_disable_all`:
+- mununu#1433: the default mode `projection` kept every move between winning states, which does not enforce an objective with a least fixpoint.
+- mununu#1469: the controllable box counted one good **transition** as enough. A controller enables labels; the plant chooses the transition. A label with a good and a bad target was resolved in the controller's favour, `realizable` was reported, and the controller composed with its plant reached the bad target.
+- mununu#1470: the check read the objective on the controller alone. A controller of one state and no move satisfies every box there, so `X b` and `X (X b)` were reported `enforces`; composed with the plant it blocks the plant or lets it go anywhere.
+- mununu#1471: a controller that failed the check was still returned beside `realizable`, and with no controller found the answer was `realizable: false` beside an abstention.
 
-| objective shape | default | `projection` | `functional` | `permissive` | `signature-memory` | `product-game` |
+**The rules** (the maintainer's rulings on mununu#1433 and of 2026-12-30). (1) A controller enables or disables labels; which transition of an enabled label fires is the plant's choice, in every mode ([`ControllableChoices`](../crates/mununu-core/src/mu_calculus/evaluator.rs)). (2) Every controller is checked on the plant composed with it ([`Context::check_closed_loop`](../crates/mununu-core/src/context/enforcement.rs)): no uncontrollable move of the plant blocked, the plant not stopped where it has a controllable move (unless `may_disable_all`), every run satisfying the objective. (3) A controller that fails is withheld: `outcome` is `unknown`, `realizable` is absent, `controller_withheld` is `true`, and the typed note `controller-does-not-enforce` (level `soundness-caveat`) carries the reason. (4) With no mode named, the first mode follows the objective ([`ControllerMode::default_for`](../crates/mununu-core/src/context/mod.rs): `projection` with no least fixpoint, `functional` otherwise), the other checked modes are tried when its controller fails, and the result names the mode used and the modes that failed. (5) A controller the check does not read (`parity-game`) is returned with `controller-not-checked`, and its strict reading is `unknown`.
+
+Measured by composing each returned controller with its plant, as `--emit-dsl` writes it, and model-checking the objective over every path of the composition (`E` returned and the composition satisfies the objective, `W` built, failed the check, withheld, `R` the mode refuses the request, `U` unrealizable); first without, then with `may_disable_all`:
+
+| objective shape | no mode named | `projection` | `functional` | `permissive` | `signature-memory` | `product-game` |
 |---|---|---|---|---|---|---|
-| propositional; `ltl G b`, `b W c`, `b R c`; `nu` by hand | E / E | E / E | E / E | E / E | E / E | E / E |
+| propositional; `ltl X b`; `ltl G b`, `b W c`, `b R c`; `nu` by hand | E / E | E / E | E / E | E / E | E / E | E / E |
 | `ltl G b` where every controllable move is bad | U / E | U / E | U / E | U / E | U / E | U / E |
-| `ltl X b` (a first step outside any fixpoint) | E / E (`projection` fails, `functional` is returned) | V / V | E / E | V / V | E / E | E / E |
-| `ltl F b`, `b U c`, `X F b`, `a \|\| F b`; `mu` by hand; `nu && mu` by hand | E / E | V / V | E / E | E / E | E / E | E / R |
-| `ltl G F b`, `ltl G (a -> F b)` | E / E | V / V | E / E | E / E | E / E | E / R |
+| `ltl F b`, `b U c`, `X F b`, `a \|\| F b`; `mu` by hand; `nu && mu` by hand | E / E | W / W | E / E | E / E | E / E | E / R |
+| `ltl G F b`, `ltl G (a -> F b)` | E / E | W / W | E / E | E / E | E / E | E / R |
 | `ltl G F b` where every controllable move is bad | U / E | U / E | U / E | U / E | U / E | U / R |
-| `ltl G F b` on a plant where some goal states lose | E / E | V / V | E / E | E / E | E / E | E / R |
-| `ltl G (a -> F b)` on the same plant | E / E | V / V | E / E | V / V | E / E | E / R |
-| GR(1) nest by hand (`nu mu nu`) | E / E | V / V | E / E | V / V | E / E | E / R |
-| two recurrences by hand (`nu Y. (mu X1 … && mu X2 …)`) | E / **V** | V / V | V / V | V / V | V / V | E / R |
-| two reachabilities by hand (`mu … && mu …`) | **V / V** | V / V | V / V | V / V | V / V | V / R |
-| the response fixpoint with a bare goal (mununu#1427's `Trap`) | **V / V** | V / V | V / V | V / V | V / V | V / R |
+| `ltl G F b` on a plant where some goal states lose | E / E | W / W | E / E | E / E | E / E | E / R |
+| `ltl G (a -> F b)` on the same plant; GR(1) nest by hand | E / E | W / W | E / E | W / W | E / E | E / R |
+| two recurrences by hand (`nu Y. (mu X1 … && mu X2 …)`) | E (`functional` fails, `product-game` is returned) / **W** | W / W | W / W | W / W | W / W | E / R |
+| two reachabilities by hand (`mu … && mu …`) | **W / W** | W / W | W / W | W / W | W / W | W / R |
+| the response fixpoint with a bare goal (mununu#1427's `Trap`) | **W / W** | W / W | W / W | W / W | W / W | W / R |
 
-`parity-game`: its controller is a graph of game positions, which neither the composition nor the check reads; every realizable cell carries `controller-not-checked`, and it refuses `may_disable_all`. `gr1` does not pass through this code (it reads the structured specification).
+By how the plant answers a label (mununu#1469), each for `X b`, `G b`, `F b`, a `nu` and a `mu` by hand, the same in every mode:
+
+| the deciding state | without `may_disable_all` | with it |
+|---|---|---|
+| each label has one target | E | E |
+| the one controllable label has a good and a bad target | U | U; E for the two safety shapes (enable nothing) |
+| a controllable label with two good targets | E | E |
+| the environment's label has a good and a bad target | U | U |
+| one label forks to the bad state, another has the good target only | E (the forking label is not enabled) | E |
+| two winning targets of one label that need different labels next | W: the game is won state by state and no controller wins | W; E for the two safety shapes (enable nothing after the label) |
+
+`parity-game`: its controller is a graph of game positions, which neither the composition nor the check reads; every realizable cell carries `controller-not-checked` and is a strict `unknown`, and it refuses `may_disable_all`. Its answer is gated by the evaluator's (an objective the rule makes unrealizable is `U` there too). `gr1` does not pass through this code (it reads the structured specification).
 
 | Case | Behaviour | Landed |
 |---|---|---|
-| no mode named, an objective with one least fixpoint | `functional`; enforces in every measured cell. Before: `projection`, which violated in every one | mununu#1433 |
-| no mode named, two or more least fixpoints, default reading of the box | `product-game`; enforces two recurrences. Its counter never advanced (it compared a rank that starts at 1 with 0), so before it too looped on one goal; fixed here | mununu#1433 |
-| no mode named, no least fixpoint | `projection`, as before; enforces | as before |
-| `projection` (or any mode) by name whose controller violates | returned as before, with the typed note naming the mode, the default mode and the flag or request option that asks for it. Before: no word, or for depth ≥ 2 a "Trust level: LOW" line on the CLI only that named `product-game` whether or not it would help | mununu#1433 |
-| a `controller` declaration | always the default for its objective (it has no mode clause); its graph and exports follow | mununu#1433 |
-| `functional` / `signature-memory` / `permissive` on a recurrence where some goal states lose | followed the ranks of the FIRST solve of the inner least fixpoint, in which the losing goals still count; looped between two states that are never a goal. The ranks are now those of the last solve (`IterationRanks::begin_solve`). `permissive` still keeps rank-tied moves and can violate (reported) | mununu#1433 |
-| no mode named, the mode chosen by the objective fails the check | the modes `functional`, `product-game`, `permissive`, `projection` are tried in that order and the first controller that passes is returned, with a message naming the mode. Measured on `ltl X b`: `projection` (no least fixpoint) fails, `functional` passes. A named mode is never replaced | mununu#1433 |
-| **open:** no mode named, two or more least fixpoints under `may_disable_all` | every candidate fails; the first is returned with the note "no mode builds a controller that enforces the objective … a mununu limitation". `product-game` has no idle step | — |
-| **open:** a hand-written conjunction of reachabilities; the response fixpoint with a bare goal | no controller exists; `realizable` is the per-state reading of the formula. Reported by the note in every mode, and with no mode named by "no mode builds a controller that enforces the objective". The `ltl` forms of these are either not read (`F a && F b`, not decided) or written so the problem does not arise (response) | — |
-| `parity-game` | not checked, and says so | mununu#1433 |
-| the run-level verdict of a synthesis whose controller does not enforce | `verdict.outcome` stays `holds` (a controller exists), the note is in `verdict.notes`, `verdict.strict_outcome` is `unknown` with the note's summary as the reason, `--strict` exits `3`. `controller-not-checked` is carried and changes neither reading. Tests: `x1433_a_realizable_beside_a_controller_that_does_not_enforce_is_a_strict_unknown` (`run_verdict.rs`), `x1433_the_run_verdict_is_strict_only_when_the_controller_enforces` (`mununu-cli/tests/cli_session.rs`) | mununu#1433 |
-| the check itself cannot read the objective (a controllable diamond, a negated controllable box, an environment step; under `may_disable_all` a box with state guards) | `controller-not-checked` with the reason | mununu#1433 |
+| no mode named, an objective with a least fixpoint | `functional` first; `product-game`, `permissive`, `projection` when its controller fails the check; the result names the mode and the modes that failed (`diagnostics.controller_modes_failed`) | mununu#1433; the order for two or more least fixpoints by the ruling of 2026-12-30 |
+| no mode named, no least fixpoint | `projection` first, as before | as before |
+| a controllable label with two targets from one state | the plant's choice: the controllable box needs one label all of whose transitions lead into the target, in the unbounded and the step-bounded box | mununu#1469 |
+| an objective with leading steps (`X b`, `X (X b)`, `a \|\| F b`) | the controller has a state per leading step and follows the plant once nothing more is asked; before, the step was cut and the controller for `X b` was the winning region of nothing | mununu#1470 |
+| a controller that omits an uncontrollable move of the plant, has no state for where the plant goes, or stops the plant | fails the check (`x1470_a_controller_that_omits_a_move_of_the_plant_fails_the_check`) | mununu#1470 |
+| a controller that withholds a label in every state, written as CTXDSL | the text keeps the label in the controller's alphabet (a state no move reaches carries it), so the composition a user writes stops the label. Before, the label was the plant's alone there, and a controller reported `enforces` did not enforce composed as written | mununu#1470 |
+| a label with several targets, or a plant with several initial states (unrolled copies of an initial location) | the controller is deterministic over labels: a state stands for the set of plant states the labels seen leave possible. Before, it had one state per plant state, and composed with the plant it was paired with the wrong one (it then blocked a move of the environment, as on the two-automaton vault of `adapter_solidity_viability`) | mununu#1470 |
+| a controller that fails its check, a mode named or not | withheld; `unknown`; `realizable` absent; the note says why | mununu#1471 |
+| `parity-game` | not checked, says so, strict `unknown` | mununu#1433, mununu#1420 |
+| the check itself cannot read the objective (a controllable diamond, a negated controllable box, an environment step; under `may_disable_all` a box with state guards) | `controller-not-checked` with the reason; strict `unknown` | mununu#1433 |
+| **open:** no mode named, two or more least fixpoints under `may_disable_all` | every candidate fails; `unknown`, "No mode builds a controller that passes the closed-loop check … a mununu limitation". `product-game` has no idle step | — |
+| **open:** the game is won state by state and no controller wins (two reachabilities by hand, the response with a bare goal, two winning targets that need different labels) | `unknown` in every mode; synthesis does not tell "no controller exists" from "these modes do not build it" | — |
+| **open:** the controllable step of the 3-valued evaluation and of `parity-game`'s own game | still read per transition; mununu#1473 | — |
 
 **Readers of the default mode**, from the uses of `ControllerSynthesisOptions::mode` and of the two name resolvers:
 
 - `context synth` (CLI): `--controller-mode` left out is `None`; the help says how the default is chosen; the run prints the mode and the check;
-- `POST /api/v1/context/synth`: `options.controller_mode` absent is `None`; `diagnostics.controller_mode`, `diagnostics.controller_check`, `notes`;
-- the controller graphs of a `controllers { }` block (`POST /api/v1/context/graphs` with `include_controllers`): `None`;
+- `POST /api/v1/context/synth`: `options.controller_mode` absent is `None`; `diagnostics.controller_mode`, `diagnostics.controller_modes_failed`, `diagnostics.controller_check`, `controller_withheld`, `notes`;
+- the controller graphs of a `controllers { }` block (`POST /api/v1/context/graphs` with `include_controllers`): `None`; each declared controller has a row in `controllers` with its outcome, mode, check and notes, and a withheld one has no graph (before, the check was dropped and a controller that failed was drawn);
 - a `controller` declaration ([`as_synthesis_options`](../crates/mununu-core/src/context_dsl/runtime.rs)): `None`;
 - `--extract-strategy` / `options.extract_strategy`: `functional`, as before;
 - the CLI and the API parsed a mode name in two functions with two default arms; both now call [`ControllerMode::requested`](../crates/mununu-core/src/context/mod.rs);
 - MCP: no synthesis tool;
-- mununu-ui: sends `controller_mode: "projection"` by name on every request and labels it the default. Not changed here; filed as mununu-ui#97.
+- mununu-ui: sends `controller_mode: "projection"` by name on every request and labels it the default (mununu-ui#97); reads `realizable` as a required boolean and has no field for the withheld state (mununu-ui#99). Not changed here.
 
-**Enumerating test:** `x1433_every_mode_enforces_the_objective_or_says_it_does_not` (`tests/ctxdsl/synth_controller_enforces_1433.rs`) runs the table above: 22 shapes on six plants × the default and six modes × both readings; every cell is composed and model-checked, held to agree with the check synthesis ran, and held to carry the note exactly when it violates. The cells in which the default violates are a named list in the test.
+**Enumerating tests:** `x1433_every_mode_enforces_the_objective_or_says_it_does_not` (`tests/ctxdsl/synth_controller_enforces_1433.rs`) runs the first table: 22 shapes on six plants × no mode and six modes × both readings; `x1469_a_controllable_label_with_two_targets_is_the_plants_choice` (same file) runs the second: six plants × five shapes × no mode and six modes × both readings. Every controller returned checked is composed with its plant, written as `--emit-dsl` writes it, and the objective is model-checked on the composition; every other cell is held to its recorded letter and to its note. `x1470_a_controller_that_omits_a_move_of_the_plant_fails_the_check` (`context/enforcement.rs`) holds the check itself to hand-written controllers.
 
 The seams and controls:
 

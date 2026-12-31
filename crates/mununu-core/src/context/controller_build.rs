@@ -1,0 +1,789 @@
+//! The controller a synthesis hands out, as an automaton a user composes with the plant.
+//!
+//! > Source of truth: [`assemble`] — surface: (CLI+API), `context synth` and
+//! > `POST /api/v1/context/synth` (the controller of every mode but `parity-game`).
+//!
+//! The contract (the maintainer's ruling of 2026-12-30, mununu#1469 / mununu#1470): **a
+//! controller enables or disables labels; which transition of an enabled label fires is the
+//! plant's choice**, and the controller is used composed with the plant. Three things follow
+//! for the automaton:
+//!
+//! 1. A controllable label is kept or dropped whole: every transition of the plant under a
+//!    kept label set is in the controller ([`choices`]).
+//! 2. Every uncontrollable move of the plant is in the controller, also one that leaves the
+//!    states the objective is won from. Where the objective asks nothing more of the run (after
+//!    the goal of `F b`, off the `b` side of `a || F b`) the controller follows the plant and
+//!    withholds nothing: the states named `<plant state>__free`.
+//! 3. The objective is followed from its first step: a leading state condition and a leading
+//!    `X` (`X b`, `X (X b)`, `b && G F c`, `X (b U c)`) are steps of the controller before the
+//!    part a mode builds ([`peel`]), in the states named `<plant state>__step_<n>`.
+//!
+//! What this module builds is a proposal. [`super::Context::check_closed_loop`] decides, on
+//! the plant composed with it, whether it is a controller for the objective; one that is not
+//! is withheld.
+
+use super::{ContextError, ControllerMode};
+use crate::clts::{Clts, CltsBuilder, CltsError, DefaultLabelIdx, DefaultStateIdx, StateId};
+use crate::mu_calculus::{
+    Control, Formula, FormulaVarId, Guard, ModalKind, Node, NodeId, WitnessMap,
+};
+use bitvec::prelude::{BitVec, Lsb0};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+type Plant = Clts<DefaultStateIdx, DefaultLabelIdx>;
+type PlantState = StateId<DefaultStateIdx>;
+
+fn bit(bits: &BitVec<usize, Lsb0>, state: PlantState) -> bool {
+    bits.get(state.index()).is_some_and(|b| *b)
+}
+
+/// One leading step of an objective, taken before the part a mode builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Lead {
+    /// `[(ctrl = controllable)] ψ` (`controllable`) or `[] ψ`: one move, into `ψ`.
+    Step { target: NodeId, controllable: bool },
+    /// `b || ψ` with `b` a state condition: where `ψ` does not hold, `b` does, and nothing
+    /// more is asked.
+    OrElse { rest: NodeId },
+}
+
+/// Whether the sub-formula at `id` is a state condition: atoms and boolean connectives only.
+pub(super) fn is_state_condition(formula: &Formula, id: NodeId) -> bool {
+    match formula.node(id) {
+        Node::True | Node::False | Node::Predicate(_) => true,
+        Node::Not(inner) => is_state_condition(formula, *inner),
+        Node::And(l, r) | Node::Or(l, r) => {
+            is_state_condition(formula, *l) && is_state_condition(formula, *r)
+        }
+        Node::Variable(_) | Node::Modal { .. } | Node::Mu { .. } | Node::Nu { .. } => false,
+    }
+}
+
+/// A box that takes one unrestricted step: no label, bound or state condition in its guard.
+fn is_plain_step(guard: &Guard) -> Option<bool> {
+    let unrestricted = guard.labels.is_empty()
+        && guard.max_steps.is_none()
+        && guard.current == Default::default()
+        && guard.next == Default::default();
+    match guard.control {
+        Control::Controllable if unrestricted => Some(true),
+        Control::All if unrestricted => Some(false),
+        _ => None,
+    }
+}
+
+/// Splits an objective into its leading steps and the node the rest starts at (the core).
+///
+/// A leading conjunct that is a state condition is dropped (the initial state satisfies the
+/// whole objective, so it satisfies the conjunct); a leading disjunct that is one becomes
+/// [`Lead::OrElse`]; an unrestricted box becomes [`Lead::Step`]. The first node that is none
+/// of these is the core: a fixpoint, a conjunction of two temporal parts, a state condition.
+/// Every node on the way is outside any fixpoint, so the core is a closed formula.
+pub(super) fn peel(formula: &Formula) -> (Vec<Lead>, NodeId) {
+    let mut leads = Vec::new();
+    let mut at = formula.root();
+    loop {
+        match formula.node(at) {
+            Node::And(l, r) if is_state_condition(formula, *l) => at = *r,
+            Node::And(l, r) if is_state_condition(formula, *r) => at = *l,
+            Node::Or(l, r) if is_state_condition(formula, *l) => {
+                leads.push(Lead::OrElse { rest: *r });
+                at = *r;
+            }
+            Node::Or(l, r) if is_state_condition(formula, *r) => {
+                leads.push(Lead::OrElse { rest: *l });
+                at = *l;
+            }
+            Node::Modal {
+                kind: ModalKind::Box,
+                guard,
+                target,
+            } => match is_plain_step(guard) {
+                Some(controllable) => {
+                    leads.push(Lead::Step {
+                        target: *target,
+                        controllable,
+                    });
+                    at = *target;
+                }
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    (leads, at)
+}
+
+/// The sub-formula of `formula` rooted at `at`, for a node outside every fixpoint.
+pub(super) fn sub_formula(formula: &Formula, at: NodeId) -> Formula {
+    Formula::new(at, formula.nodes().to_vec(), formula.vars().to_vec())
+}
+
+/// The controllable moves of `state` as the controller chooses among them: one entry per
+/// label set, in the order the plant lists them, with the indices (into `plant.outgoing`) of
+/// every transition under it.
+pub(super) fn choices(plant: &Plant, state: PlantState) -> Vec<Vec<usize>> {
+    let mut order: Vec<Vec<usize>> = Vec::new();
+    let mut by_key: HashMap<Vec<usize>, usize> = HashMap::new();
+    for (index, transition) in plant.outgoing(state).iter().enumerate() {
+        if !transition.is_controllable(plant) {
+            continue;
+        }
+        let slot = *by_key.entry(transition.label_key()).or_insert_with(|| {
+            order.push(Vec::new());
+            order.len() - 1
+        });
+        if let Some(group) = order.get_mut(slot) {
+            group.push(index);
+        }
+    }
+    order
+}
+
+/// The part of a controller a mode builds, over the states the core objective is won from.
+pub(super) struct Core {
+    /// Per core state: the plant state it stands on and its name.
+    states: Vec<(PlantState, String)>,
+    /// The core state a plant state is entered at.
+    entry: HashMap<PlantState, usize>,
+    /// Per core state: the plant moves it keeps (index into `plant.outgoing`) and the core
+    /// state each leads to; `None` when the move leaves the states the core is won from.
+    moves: Vec<Vec<(usize, Option<usize>)>>,
+}
+
+/// What a mode needs to choose: the evaluation of the core objective.
+pub(super) struct Solved<'a> {
+    /// The states the core objective holds in.
+    pub winning: &'a BitVec<usize, Lsb0>,
+    /// The states of `winning` the controller can be in.
+    pub reached: &'a BitVec<usize, Lsb0>,
+    pub witnesses: Option<&'a WitnessMap>,
+    pub nesting: &'a [(FormulaVarId, bool)],
+    pub obligations: &'a [FormulaVarId],
+}
+
+/// Builds the core of a controller in `mode` (every mode but `parity-game` and `gr1`, which
+/// do not pass here).
+///
+/// Uncontrollable moves are all kept. Among the controllable label sets, only one whose
+/// transitions ALL stay in the winning states can be chosen (mununu#1469); which of those a
+/// mode keeps is its own rule, read on the worst transition of the set:
+///
+/// - `projection`: all of them.
+/// - `permissive`: those whose every target has a signature at most the state's own.
+/// - `functional`, `signature-memory`: the one whose worst target has the smallest signature.
+///   Under `may_disable_all` none when that is worse than the state's own (it idles).
+/// - `product-game`: as `functional`, by the rank of the obligation being served first.
+///
+/// A state where the plant has controllable moves and the mode keeps none keeps them all,
+/// unless `may_disable_all`: there the objective asks nothing of the next move (the goal of
+/// `F b` is reached), and a controller must not stop the plant.
+pub(super) fn build_core(
+    plant: &Plant,
+    mode: ControllerMode,
+    solved: &Solved<'_>,
+    may_disable_all: bool,
+) -> Core {
+    let memory = match mode {
+        ControllerMode::ProductGame => solved.obligations.len().max(1),
+        _ => 1,
+    };
+    let signature = |state: PlantState| -> Vec<usize> {
+        solved
+            .witnesses
+            .map(|w| w.signature(state.index(), solved.nesting))
+            .unwrap_or_default()
+    };
+    let rank = |state: PlantState, obligation: usize| -> usize {
+        match (solved.witnesses, solved.obligations.get(obligation)) {
+            (Some(w), Some(var)) => w.iteration_ranks.get_rank(*var, state.index()),
+            _ => 0,
+        }
+    };
+
+    let mut states = Vec::new();
+    let mut index: HashMap<(PlantState, usize), usize> = HashMap::new();
+    let mut entry = HashMap::new();
+    for state in plant.states() {
+        if !bit(solved.reached, state) {
+            continue;
+        }
+        let base = plant.state_name(state).unwrap_or("state");
+        for slot in 0..memory {
+            let name = match mode {
+                ControllerMode::ProductGame => format!("{base}__pg_{slot}"),
+                ControllerMode::SignatureMemory if solved.witnesses.is_some() => {
+                    format!("{base}__sig_{}", super::format_signature(&signature(state)))
+                }
+                _ => base.to_owned(),
+            };
+            index.insert((state, slot), states.len());
+            if slot == 0 {
+                entry.insert(state, states.len());
+            }
+            states.push((state, name));
+        }
+    }
+
+    let mut moves = Vec::with_capacity(states.len());
+    for (at, (state, _)) in states.iter().enumerate() {
+        let slot = at % memory;
+        // The obligation served after this state: the next one when this state has reached
+        // the current one (its rank is 1, the first iteration; mununu#1433).
+        let next_slot = if mode == ControllerMode::ProductGame && rank(*state, slot) <= 1 {
+            (slot + 1) % memory
+        } else {
+            slot
+        };
+        let outgoing = plant.outgoing(*state);
+        let lands = |transition_index: usize| -> Option<usize> {
+            let target = outgoing.get(transition_index)?.target();
+            index.get(&(target, next_slot)).copied()
+        };
+        let mut kept: Vec<usize> = outgoing
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.is_controllable(plant))
+            .map(|(i, _)| i)
+            .collect();
+
+        let all = choices(plant, *state);
+        let stays = |group: &Vec<usize>| {
+            group.iter().all(|i| {
+                outgoing
+                    .get(*i)
+                    .is_some_and(|t| bit(solved.winning, t.target()))
+            })
+        };
+        let worst = |group: &Vec<usize>| -> Vec<usize> {
+            group
+                .iter()
+                .filter_map(|i| outgoing.get(*i))
+                .map(|t| signature(t.target()))
+                .max()
+                .unwrap_or_default()
+        };
+        let own = signature(*state);
+        let mut chosen: Vec<&Vec<usize>> = match mode {
+            ControllerMode::Projection => all.iter().filter(|g| stays(g)).collect(),
+            ControllerMode::Permissive => {
+                all.iter().filter(|g| stays(g) && worst(g) <= own).collect()
+            }
+            ControllerMode::ProductGame => all
+                .iter()
+                .filter(|g| stays(g))
+                .min_by_key(|g| {
+                    let served = g
+                        .iter()
+                        .filter_map(|i| outgoing.get(*i))
+                        .map(|t| rank(t.target(), next_slot))
+                        .max()
+                        .unwrap_or(0);
+                    (served, worst(g))
+                })
+                .into_iter()
+                .collect(),
+            _ => all
+                .iter()
+                .filter(|g| stays(g))
+                .min_by_key(|g| worst(g))
+                // mununu#1412 — under the opt-in reading the controller idles rather than
+                // take a move that worsens its rank.
+                // SOUNDNESS: pinned by `x1412_functional_idles_rather_than_leave`
+                // (tests/ctxdsl/synth_may_disable_all_1412.rs).
+                .filter(|g| !may_disable_all || worst(g) <= own)
+                .into_iter()
+                .collect(),
+        };
+        if chosen.is_empty() && !may_disable_all {
+            chosen = all.iter().collect();
+        }
+        kept.extend(chosen.into_iter().flatten().copied());
+        kept.sort_unstable();
+        moves.push(kept.into_iter().map(|i| (i, lands(i))).collect());
+    }
+    Core {
+        states,
+        entry,
+        moves,
+    }
+}
+
+/// A state of the assembled controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum At {
+    /// Before the lead of this index, on this plant state.
+    Lead(usize, PlantState),
+    /// A state of the core.
+    Core(usize),
+    /// Nothing more is asked: the controller follows the plant.
+    Free(PlantState),
+}
+
+/// A controller state that follows one plant state: the plant state it is on, its name, and
+/// the moves it keeps (the index of the plant's transition, the tracked state it leads to).
+struct Tracked {
+    on: PlantState,
+    name: String,
+    moves: Vec<(usize, usize)>,
+}
+
+/// The most states a controller automaton may have. A plant whose labels have several
+/// targets can need a set of tracked states per controller state; past this the mode refuses.
+const MAX_CONTROLLER_STATES: usize = 50_000;
+
+/// What [`assemble`] needs of the objective's leading steps: each with the states its rest
+/// holds in.
+pub(super) struct Leading<'a> {
+    pub leads: &'a [Lead],
+    /// Per lead: the states in which the formula after it holds.
+    pub after: &'a [BitVec<usize, Lsb0>],
+}
+
+/// The controller automaton: the leading steps, the core, and the states in which nothing more
+/// is asked. `initial` are the plant's initial states the objective holds in.
+///
+/// SOUNDNESS: nothing here is trusted. The automaton is checked on the plant composed with
+/// it ([`super::Context::check_closed_loop`]) and withheld when it fails. Cases and the test
+/// that pins them: objective shape × mode × `may_disable_all` in
+/// `x1433_every_mode_enforces_the_objective_or_says_it_does_not` (`tests/ctxdsl`).
+pub(super) fn assemble(
+    plant: &Plant,
+    mode: ControllerMode,
+    leading: &Leading<'_>,
+    core: Option<&Core>,
+    initial: &[PlantState],
+    may_disable_all: bool,
+) -> Result<Plant, ContextError> {
+    // mununu#1353 — the controller copies the plant's steps by label id, so it is built over
+    // the plant's own labels.
+    let mut builder = CltsBuilder::with_label_store(
+        plant
+            .label_store_builder()
+            .map_err(ContextError::Controller)?,
+    );
+    let overflow = || {
+        ContextError::Controller(CltsError::IdOverflow {
+            kind: "state",
+            value: usize::MAX,
+        })
+    };
+    // First the controller as it follows one plant state at a time (`tracked`): per state,
+    // the plant state it is on and the moves it keeps. Then, below, the automaton over labels.
+    let mut ids: HashMap<At, usize> = HashMap::new();
+    let mut tracked: Vec<Tracked> = Vec::new();
+    let mut names: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<At> = VecDeque::new();
+
+    // Where a plant state is, `from` leads in: the first step still to take, or the core.
+    let enter = |from: usize, state: PlantState| -> At {
+        for (offset, lead) in leading.leads.iter().enumerate().skip(from) {
+            match lead {
+                Lead::Step { .. } => return At::Lead(offset, state),
+                Lead::OrElse { .. } => {
+                    if !leading.after.get(offset).is_some_and(|sat| bit(sat, state)) {
+                        return At::Free(state);
+                    }
+                }
+            }
+        }
+        match core.and_then(|core| core.entry.get(&state)) {
+            Some(core_state) => At::Core(*core_state),
+            None => At::Free(state),
+        }
+    };
+
+    let mut state_of = |at: At,
+                        tracked: &mut Vec<Tracked>,
+                        queue: &mut VecDeque<At>|
+     -> Result<usize, ContextError> {
+        if let Some(id) = ids.get(&at) {
+            return Ok(*id);
+        }
+        let plant_name = |s: PlantState| plant.state_name(s).unwrap_or("state");
+        let (on, wanted) = match at {
+            At::Lead(lead, s) => {
+                let steps_taken = leading
+                    .leads
+                    .iter()
+                    .take(lead)
+                    .filter(|l| matches!(l, Lead::Step { .. }))
+                    .count();
+                (s, format!("{}__step_{steps_taken}", plant_name(s)))
+            }
+            At::Core(c) => match core.and_then(|core| core.states.get(c)) {
+                Some((s, name)) => (*s, name.clone()),
+                None => return Err(overflow()),
+            },
+            // An objective with no step at all (a state condition): the controller is the plant,
+            // under the plant's names.
+            At::Free(s) if leading.leads.is_empty() && core.is_none() => {
+                (s, plant_name(s).to_owned())
+            }
+            At::Free(s) => (s, format!("{}__free", plant_name(s))),
+        };
+        let mut name = wanted.clone();
+        let mut n = 2;
+        while !names.insert(name.clone()) {
+            name = format!("{wanted}_{n}");
+            n += 1;
+        }
+        let id = tracked.len();
+        tracked.push(Tracked {
+            on,
+            name,
+            moves: Vec::new(),
+        });
+        ids.insert(at, id);
+        queue.push_back(at);
+        Ok(id)
+    };
+
+    // The core first, in the plant's order, so a controller with no leading step and no
+    // state outside the core is the automaton it always was.
+    if let Some(core) = core {
+        for c in 0..core.states.len() {
+            state_of(At::Core(c), &mut tracked, &mut queue)?;
+        }
+    }
+    let mut starts: Vec<usize> = Vec::new();
+    for state in initial {
+        let id = state_of(enter(0, *state), &mut tracked, &mut queue)?;
+        starts.push(id);
+    }
+    starts.sort_unstable();
+    starts.dedup();
+
+    while let Some(at) = queue.pop_front() {
+        let from = state_of(at, &mut tracked, &mut queue)?;
+        let (on, kept): (PlantState, Vec<(usize, At)>) = match at {
+            At::Free(s) => (
+                s,
+                plant
+                    .outgoing(s)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (i, At::Free(t.target())))
+                    .collect(),
+            ),
+            At::Core(c) => {
+                let Some(core) = core else { continue };
+                let Some((s, _)) = core.states.get(c) else {
+                    continue;
+                };
+                let outgoing = plant.outgoing(*s);
+                (
+                    *s,
+                    core.moves
+                        .get(c)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(i, lands)| {
+                            let target = outgoing.get(*i)?.target();
+                            Some((*i, lands.map_or(At::Free(target), At::Core)))
+                        })
+                        .collect(),
+                )
+            }
+            At::Lead(lead, s) => {
+                let outgoing = plant.outgoing(s);
+                let after = leading.after.get(lead);
+                let good = |i: usize| {
+                    outgoing
+                        .get(i)
+                        .is_some_and(|t| after.is_some_and(|sat| bit(sat, t.target())))
+                };
+                let controllable = matches!(
+                    leading.leads.get(lead),
+                    Some(Lead::Step {
+                        controllable: true,
+                        ..
+                    })
+                );
+                let mut kept: Vec<usize> = if controllable {
+                    let mut kept: Vec<usize> = outgoing
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| !t.is_controllable(plant))
+                        .map(|(i, _)| i)
+                        .collect();
+                    let all = choices(plant, s);
+                    let fine: Vec<&Vec<usize>> = all
+                        .iter()
+                        .filter(|group| group.iter().all(|i| good(*i)))
+                        .collect();
+                    let chosen: Vec<&Vec<usize>> = match mode {
+                        ControllerMode::Projection | ControllerMode::Permissive => fine,
+                        _ => fine.into_iter().take(1).collect(),
+                    };
+                    let chosen = if chosen.is_empty() && !may_disable_all {
+                        all.iter().collect()
+                    } else {
+                        chosen
+                    };
+                    kept.extend(chosen.into_iter().flatten().copied());
+                    kept
+                } else {
+                    (0..outgoing.len()).collect()
+                };
+                kept.sort_unstable();
+                (
+                    s,
+                    kept.into_iter()
+                        .filter_map(|i| {
+                            let target = outgoing.get(i)?.target();
+                            let next = if good(i) {
+                                enter(lead + 1, target)
+                            } else {
+                                At::Free(target)
+                            };
+                            Some((i, next))
+                        })
+                        .collect(),
+                )
+            }
+        };
+        debug_assert_eq!(tracked.get(from).map(|t| t.on), Some(on));
+        for (i, next) in kept {
+            let to = state_of(next, &mut tracked, &mut queue)?;
+            if let Some(state) = tracked.get_mut(from) {
+                state.moves.push((i, to));
+            }
+        }
+    }
+
+    // The automaton. A controller sees the plant's labels, not which target of a label was
+    // taken, nor which initial state the plant started in. So a state of the automaton is the
+    // SET of tracked states the labels seen so far leave possible, and the automaton is
+    // deterministic over labels: composed with the plant it is in one state after each run of
+    // labels, whatever the plant chose. (With one tracked state per plant state, a label with
+    // two targets sent the automaton to both, and the composition paired the plant in one
+    // target with the automaton in the other.) Where every label has one target and the plant
+    // one initial state, every set has one member and the automaton is the tracked one.
+    //
+    // In a set, an uncontrollable label is followed from every member. A controllable label
+    // is enabled when no member withholds it where its plant state offers it: a member whose
+    // plant state does not have the label is not harmed by enabling it.
+    let key_of = |state: &Tracked, i: usize| plant.outgoing(state.on).get(i).map(|t| t.label_key());
+    let mut set_ids: HashMap<Vec<usize>, StateId<DefaultStateIdx>> = HashMap::new();
+    let mut sets: VecDeque<Vec<usize>> = VecDeque::new();
+    let mut used: HashSet<String> = tracked.iter().map(|t| t.name.clone()).collect();
+    let mut set_state = |set: Vec<usize>,
+                         builder: &mut CltsBuilder<DefaultStateIdx, DefaultLabelIdx>,
+                         sets: &mut VecDeque<Vec<usize>>|
+     -> Result<StateId<DefaultStateIdx>, ContextError> {
+        if let Some(id) = set_ids.get(&set) {
+            return Ok(*id);
+        }
+        if set_ids.len() >= MAX_CONTROLLER_STATES {
+            return Err(ContextError::Unsupported(format!(
+                "the controller needs more than {MAX_CONTROLLER_STATES} states to follow a plant \
+                 whose labels have several targets. A mununu limitation: no option changes it"
+            )));
+        }
+        let members: Vec<&Tracked> = set.iter().filter_map(|m| tracked.get(*m)).collect();
+        let id = match members.as_slice() {
+            [only] => {
+                let id = builder
+                    .state_with_name(only.name.clone())
+                    .ok_or_else(overflow)?;
+                let variables = plant.state_variables(only.on);
+                builder.with_variables_for_state(id, variables.iter().map(String::as_str));
+                // Preserve structured signal valuations (e.g. `grant0 = 1`) onto the
+                // controller state — the RTL emitter derives Moore outputs from them, and
+                // traces read them.
+                if let Some(valuation) = plant.state_valuation(only.on) {
+                    builder.with_valuation_for_state(id, valuation.clone());
+                }
+                id
+            }
+            // Several plant states are possible: no one state's variables or values hold.
+            several => {
+                let first = several.first().map_or("state", |t| t.name.as_str());
+                let wanted = format!("{first}__or_{}_more", several.len().saturating_sub(1));
+                let mut name = wanted.clone();
+                let mut n = 2;
+                while !used.insert(name.clone()) {
+                    name = format!("{wanted}_{n}");
+                    n += 1;
+                }
+                builder.state_with_name(name).ok_or_else(overflow)?
+            }
+        };
+        set_ids.insert(set.clone(), id);
+        sets.push_back(set);
+        Ok(id)
+    };
+
+    // The core first, in the plant's order, so a controller with no leading step and no
+    // state outside the core is the automaton it always was (a core state no run reaches
+    // included).
+    if let Some(core) = core {
+        for c in 0..core.states.len() {
+            set_state(vec![c], &mut builder, &mut sets)?;
+        }
+    }
+    if !starts.is_empty() {
+        let start = set_state(starts, &mut builder, &mut sets)?;
+        builder.initial_state_id(start);
+    }
+
+    while let Some(set) = sets.pop_front() {
+        let from = set_state(set.clone(), &mut builder, &mut sets)?;
+        // Per label set, in the order the members keep them: the label ids, whether the
+        // controller decides it, and the tracked states it leads to.
+        let mut order: Vec<Vec<usize>> = Vec::new();
+        let mut by_label: HashMap<Vec<usize>, (usize, usize, Vec<usize>)> = HashMap::new();
+        for member in &set {
+            let Some(state) = tracked.get(*member) else {
+                continue;
+            };
+            for (i, to) in &state.moves {
+                let Some(key) = key_of(state, *i) else {
+                    continue;
+                };
+                let entry = by_label.entry(key.clone()).or_insert_with(|| {
+                    order.push(key);
+                    (*member, *i, Vec::new())
+                });
+                entry.2.push(*to);
+            }
+        }
+        for key in order {
+            let Some((member, i, mut targets)) = by_label.remove(&key) else {
+                continue;
+            };
+            let Some(transition) = tracked
+                .get(member)
+                .and_then(|state| plant.outgoing(state.on).get(i))
+            else {
+                continue;
+            };
+            if transition.is_controllable(plant) {
+                let withheld_somewhere = set.iter().filter_map(|m| tracked.get(*m)).any(|state| {
+                    let offers = plant
+                        .outgoing(state.on)
+                        .iter()
+                        .any(|t| t.label_key() == key);
+                    let keeps = state
+                        .moves
+                        .iter()
+                        .any(|(i, _)| key_of(state, *i).as_ref() == Some(&key));
+                    offers && !keeps
+                });
+                if withheld_somewhere {
+                    continue;
+                }
+            }
+            targets.sort_unstable();
+            targets.dedup();
+            let to = set_state(targets, &mut builder, &mut sets)?;
+            builder.transition_ids(from, transition.labels(), to);
+        }
+    }
+
+    // mununu#1353 — the plant's alphabet with its classes: a step the controller disables is
+    // still in its alphabet, so composed with the plant it blocks that step.
+    builder.declare_alphabet_of(plant);
+    builder.build().map_err(ContextError::Controller)
+}
+
+/// The states of `winning` the core of a controller can be in: what the objective's leading
+/// steps can reach from `initial`, closed under the plant's moves inside `winning`. An
+/// over-approximation is harmless (an unreachable controller state).
+pub(super) fn core_states(
+    plant: &Plant,
+    leading: &Leading<'_>,
+    winning: &BitVec<usize, Lsb0>,
+    initial: &[PlantState],
+) -> BitVec<usize, Lsb0> {
+    let mut now: HashSet<PlantState> = initial.iter().copied().collect();
+    for (offset, lead) in leading.leads.iter().enumerate() {
+        let after = leading.after.get(offset);
+        let holds = |s: PlantState| after.is_some_and(|sat| bit(sat, s));
+        now = match lead {
+            Lead::OrElse { .. } => now.into_iter().filter(|s| holds(*s)).collect(),
+            Lead::Step { .. } => now
+                .into_iter()
+                .flat_map(|s| plant.outgoing(s).iter().map(|t| t.target()))
+                .filter(|s| holds(*s))
+                .collect(),
+        };
+    }
+    let mut reached = BitVec::<usize, Lsb0>::repeat(false, plant.state_count());
+    let mut queue: VecDeque<PlantState> = VecDeque::new();
+    for state in now {
+        if bit(winning, state) && !bit(&reached, state) {
+            reached.set(state.index(), true);
+            queue.push_back(state);
+        }
+    }
+    while let Some(state) = queue.pop_front() {
+        for transition in plant.outgoing(state) {
+            let target = transition.target();
+            if bit(winning, target) && !bit(&reached, target) {
+                reached.set(target.index(), true);
+                queue.push_back(target);
+            }
+        }
+    }
+    reached
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mu_calculus::parser::parse;
+
+    /// mununu#1470 — what is taken off the front of an objective before a mode builds its
+    /// part: a leading state condition, a leading unrestricted box. A fixpoint, a box that
+    /// names labels and a conjunction of two temporal parts are where the core starts.
+    #[test]
+    fn x1470_the_leading_steps_of_an_objective_are_peeled_down_to_its_core() {
+        let c = "[(ctrl = controllable)]";
+        let shape = |body: &str| -> (Vec<&'static str>, bool) {
+            let formula = parse(&body.replace("C ", &format!("{c} ")))
+                .unwrap_or_else(|e| panic!("{body}: {e:?}"));
+            let (leads, core) = peel(&formula);
+            (
+                leads
+                    .iter()
+                    .map(|lead| match lead {
+                        Lead::Step {
+                            controllable: true, ..
+                        } => "step",
+                        Lead::Step {
+                            controllable: false,
+                            ..
+                        } => "plain-step",
+                        Lead::OrElse { .. } => "or-else",
+                    })
+                    .collect(),
+                core == formula.root(),
+            )
+        };
+        for (body, leads) in [
+            ("b", vec![]),
+            ("C b", vec!["step"]),
+            ("C (C b)", vec!["step", "step"]),
+            ("[] b", vec!["plain-step"]),
+            ("a && (nu X. (b && C X))", vec![]),
+            ("a || (mu X. (b || (C X && <> true)))", vec!["or-else"]),
+            ("C (a || (C b))", vec!["step", "or-else", "step"]),
+            ("nu X. (b && C X)", vec![]),
+            ("[(labels = {go}, ctrl = controllable)] b", vec![]),
+            ("(nu X. (b && C X)) && (mu Y. (a || C Y))", vec![]),
+            ("<> b", vec![]),
+        ] {
+            let (found, core_is_root) = shape(body);
+            assert_eq!(found, leads, "{body}");
+            // The core is the whole objective exactly when nothing leads it but a dropped
+            // conjunct.
+            assert_eq!(
+                core_is_root,
+                leads.is_empty() && !body.starts_with("a && "),
+                "{body}"
+            );
+        }
+    }
+}

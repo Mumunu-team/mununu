@@ -654,9 +654,12 @@ impl RunVerdict {
                     report,
                     &[crate::adapter::btor2::held_in_reset::RESET_TIED_NOT_DECLARED],
                 ),
-                controller_does_not_enforce: note_summary(
+                controller_not_shown: note_summary(
                     report,
-                    &[crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE],
+                    &[
+                        crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE,
+                        crate::context::NOTE_CONTROLLER_NOT_CHECKED,
+                    ],
                 ),
                 caveats: &soundness_caveats(report),
             },
@@ -1011,9 +1014,9 @@ struct StrictRows<'a> {
     /// The summary of the report's `reset-tied-not-declared` note, when it has one
     /// (mununu#1431).
     tied_not_declared: Option<String>,
-    /// The summary of the report's `controller-does-not-enforce` note, when it has one
-    /// (mununu#1433).
-    controller_does_not_enforce: Option<String>,
+    /// The summary of the report's `controller-does-not-enforce` or `controller-not-checked`
+    /// note, when it has one (mununu#1433, mununu#1420).
+    controller_not_shown: Option<String>,
     /// [`soundness_caveats`]: the report's notes at level `soundness-caveat`, `(kind, summary)`.
     caveats: &'a [(String, String)],
 }
@@ -1064,7 +1067,8 @@ pub enum CaveatReading {
 /// | `dropped-immediate-assume` | "an existential or branching HOLDS does not transfer" | only a pass about every run |
 /// | `disable-iff-never-enabled`, `held-in-reset`, `portfolio-soundness-alarm`, `portfolio-rescue-contradiction` | the row is `unknown` already | withheld where computed |
 /// | `assumptions-not-applied` (mununu#1468) | the verb reports `unknown`, both directions: "no verdict is given" | withheld where computed |
-/// | `controller-does-not-enforce` | mununu#1433 | its own row |
+/// | `controller-does-not-enforce` | mununu#1433, mununu#1471: a current run withholds the controller and reports `unknown` | its own row |
+/// | `controller-not-checked` (a scope caveat today; listed so that its reading does not depend on its level) | mununu#1420: the controller returned was not checked on the plant composed with it | its own row |
 pub const SOUNDNESS_CAVEAT_READINGS: &[(&str, CaveatReading)] = &[
     ("clock-domains-merged", CaveatReading::NoPassTransfers),
     ("clock-rooted-at-black-box", CaveatReading::NoPassTransfers),
@@ -1104,6 +1108,8 @@ pub const SOUNDNESS_CAVEAT_READINGS: &[(&str, CaveatReading)] = &[
         CaveatReading::WithheldWhereComputed,
     ),
     ("controller-does-not-enforce", CaveatReading::OwnRule),
+    // mununu#1420 — a controller returned unchecked (`parity-game`): read by kind, at any level.
+    ("controller-not-checked", CaveatReading::OwnRule),
 ];
 
 /// The reading of a soundness caveat of kind `kind` ([`SOUNDNESS_CAVEAT_READINGS`]).
@@ -1149,7 +1155,7 @@ pub fn speaks_of_every_run(formula: &str) -> bool {
 /// | RTL, no reset declared | `violated` otherwise | `violated` |
 /// | RTL, no reset declared | `unknown`, `skipped` | the same |
 /// | any, with a `reset-tied-not-declared` note (mununu#1431) | `holds` | `unknown` |
-/// | synthesis, with a `controller-does-not-enforce` note (mununu#1433) | `holds` | `unknown` |
+/// | synthesis, with a `controller-does-not-enforce` or `controller-not-checked` note (mununu#1433, mununu#1420) | `holds` | `unknown` |
 /// | any, with a soundness caveat under which no pass transfers (mununu#1467, [`CaveatReading::NoPassTransfers`]: `--merge-clock-domains`) | `holds` | `unknown` |
 /// | RTL, with a soundness caveat under which only a pass about every run transfers ([`CaveatReading::OnlyAPassAboutEveryRunTransfers`]: a cut) | `holds`, some property that holds needs a run to exist | `unknown` |
 /// | any of the two rows above | `violated` | `violated`; under merged clocks the object says the trace is one of the merged model ([`RunVerdict::counterexample_model`]) |
@@ -1157,14 +1163,17 @@ pub fn speaks_of_every_run(formula: &str) -> bool {
 /// A reset tied with a pin is not a declaration: `resets` is what counts. A pin that holds the
 /// design in reset is caught where the verdict is computed, on every surface. A pin that holds
 /// a reset of the design at its running level, on a register whose start value that reset
-/// would replace, is the row before last: the report's note is the reason.
+/// would replace, is the `reset-tied-not-declared` row: the report's note is the reason.
 ///
-/// The last row: a synthesis whose objective is realizable and whose returned controller
-/// leaves a run that violates it (the closed-loop check of
-/// [`crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE`]). `outcome` stays `holds`, because it
-/// answers "does a controller exist"; a caller that asks for no caveat is asking for a
-/// controller it can use, and the run did not produce one. A `controller-not-checked` note is
-/// a scope caveat like any other: carried in `notes`, it changes neither reading.
+/// The synthesis row: a synthesis that answers `holds` beside a controller that is not shown to
+/// enforce the objective. `controller-not-checked`: the controller returned was not checked
+/// on the plant composed with it (`parity-game`, whose controller is not an automaton over
+/// the plant's labels, mununu#1420; an objective the check does not read). `outcome` stays
+/// `holds`, because it answers "does a controller exist" by the game alone; a caller that asks
+/// for no caveat is asking for a controller it can use, and the run did not show one (the
+/// maintainer's ruling of 2026-12-30). `controller-does-not-enforce` beside `holds` is the
+/// shape of a report written before mununu#1471, where a controller that failed its check was
+/// still returned; a current run withholds it and its outcome is `unknown` already.
 // SOUNDNESS: the reading only ever turns `holds` or `violated` into `unknown`, so it cannot
 // report a property the design violates as holding. The one row it keeps as `holds` with no
 // reset declared is the universal safety assertion, by the argument at [`is_universal_safety`].
@@ -1194,10 +1203,11 @@ fn strict_reading(
     {
         return (PropertyVerdict::Unknown, Some(reason.clone()));
     }
-    // mununu#1433 — realizable, and the controller the run returned does not enforce the
-    // objective: the strict reading has no controller to stand on.
+    // mununu#1433, mununu#1420 — realizable, and the controller the run returned is not shown
+    // to enforce the objective (it failed the check, or was not checked): the strict reading
+    // has no controller to stand on.
     if outcome == PropertyVerdict::Holds
-        && let Some(reason) = &rows.controller_does_not_enforce
+        && let Some(reason) = &rows.controller_not_shown
     {
         return (PropertyVerdict::Unknown, Some(reason.clone()));
     }
@@ -2918,8 +2928,8 @@ mod tests {
     /// mununu#1433 — a synthesis that is realizable and whose report carries
     /// `controller-does-not-enforce` is a strict `unknown` with the note as the reason:
     /// `outcome` and `realizable` are unchanged, the note is in `notes`. A
-    /// `controller-not-checked` note is carried and changes neither reading, and neither note
-    /// changes an outcome that is not `holds`.
+    /// `controller-not-checked` note does the same (mununu#1420: an unchecked controller is
+    /// not a strict `holds`), and neither note changes an outcome that is not `holds`.
     #[test]
     fn x1433_a_realizable_beside_a_controller_that_does_not_enforce_is_a_strict_unknown() {
         let violates = "the controller of mode `projection` does not enforce the objective";
@@ -2968,10 +2978,17 @@ mod tests {
                 assert_eq!(v.strict_reason, plain.strict_reason, "{outcome}");
             }
 
+            // mununu#1420, the ruling of 2026-12-30: a controller nobody checked does not
+            // read as a strict `holds` either.
             let v = run(json!([not_checked]));
             assert_eq!(v.outcome.as_str(), outcome);
-            assert_eq!(v.strict_outcome, plain.strict_outcome, "{outcome}");
-            assert_eq!(v.strict_reason, plain.strict_reason, "{outcome}");
+            if outcome == "holds" {
+                assert_eq!(v.strict_outcome.as_str(), "unknown");
+                assert_eq!(v.strict_reason.as_deref(), Some(unchecked));
+            } else {
+                assert_eq!(v.strict_outcome, plain.strict_outcome, "{outcome}");
+                assert_eq!(v.strict_reason, plain.strict_reason, "{outcome}");
+            }
             assert!(
                 v.notes.iter().any(|n| n.contains(unchecked)),
                 "{:?}",

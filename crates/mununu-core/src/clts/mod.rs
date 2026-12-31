@@ -533,6 +533,15 @@ impl<S: IdStorage, L: IdStorage> Transition<S, L> {
         &self.labels
     }
 
+    /// The label set of this transition as a key: its label ids, sorted. Two transitions
+    /// with the same key carry the same action, so a controller that enables one enables the
+    /// other, and a composition that synchronises on the action takes either (mununu#1469).
+    pub fn label_key(&self) -> Vec<usize> {
+        let mut key: Vec<usize> = self.labels.iter().map(|l| l.index()).collect();
+        key.sort_unstable();
+        key
+    }
+
     /// R.1 — Returns the KMTS modality of this transition. Sharp by
     /// default for existing (2-valued) CLTSes; `MayOnly` for
     /// KMTS-aware adapters that produce over-approximation edges.
@@ -1354,6 +1363,31 @@ impl<S: IdStorage, L: IdStorage> Clts<S, L> {
         }
 
         alphabet
+    }
+
+    /// mununu#1470 — the alphabet symbols no transition carries, sorted. A controller that
+    /// withholds a label in every state holds it in its alphabet and on no move; a text form
+    /// that lists only the labels of the moves loses it, and the composition with the plant
+    /// then leaves the label to the plant alone. The CTXDSL emitters write these symbols on a
+    /// state that is never reached, so the automaton that is read back has the same alphabet.
+    pub fn symbols_on_no_transition(&self) -> Vec<String> {
+        let mut carried: HashSet<&str> = HashSet::new();
+        for state in self.states() {
+            for transition in self.outgoing(state) {
+                for label_id in transition.labels() {
+                    if let Some(payload) = self.labels.get(*label_id) {
+                        carried.extend(payload.iter().map(String::as_str));
+                    }
+                }
+            }
+        }
+        let mut withheld: Vec<String> = self
+            .alphabet()
+            .into_iter()
+            .filter(|symbol| !carried.contains(symbol.as_str()))
+            .collect();
+        withheld.sort();
+        withheld
     }
 
     /// Returns the controllability classification for a label.

@@ -85,7 +85,8 @@ A script that gates on mununu passes `--strict` and reads `verdict.strict_outcom
 | RTL, no reset declared | `violated` otherwise | `violated` |
 | RTL, no reset declared | `unknown`, `skipped` | the same |
 | any RTL run whose report carries a `reset-tied-not-declared` note | `holds` | `unknown` |
-| a synthesis whose report carries a `controller-does-not-enforce` note (mununu#1433) | `holds` | `unknown` |
+| a synthesis whose controller failed its check and is withheld (`controller-does-not-enforce`, mununu#1471) | `unknown` | `unknown` |
+| a synthesis whose report carries a `controller-not-checked` note (mununu#1420) | `holds` | `unknown` |
 | any run whose report carries a soundness caveat that says no pass transfers to the design (mununu#1467: the merged-clock notes, `memory-past-the-end`, a caveat of a kind not listed below) | `holds` | `unknown` |
 | any run whose report carries a soundness caveat that says the model has runs the design lacks (`control-slice`, `blackbox-cut`, `dropped-immediate-assume`), and a property that holds needs a run to exist (it is not a universal safety assertion, and the verb's pass is not about every run) | `holds` | `unknown` |
 
@@ -100,12 +101,13 @@ A note at level `soundness-caveat` says the model the run decided on is not the 
 | `clock-domains-merged`, `clock-rooted-at-black-box`, `clock-undriven`, `clock-constant`, `clock-multi-driven`; `memory-past-the-end` | the model is not shown to have every run of the design | `unknown`, on every verb |
 | `control-slice`, `blackbox-cut`, `dropped-immediate-assume` | the model has every run of the design and more | `holds` for a pass about every run (a universal safety assertion on `sv verify-auto`; `sv verify-liveness`, `btor2 verify`, `btor2 verify-liveness`, `--justice`); `unknown` for a pass that needs a run to exist (a `cover`, recoverability, `btor2 game`) |
 | `disable-iff-never-enabled`, `held-in-reset`, `portfolio-soundness-alarm`, `portfolio-rescue-contradiction`; `assumptions-not-applied` (mununu#1468: the recoverability verbs report `unknown` beside it) | already withheld where it was computed | the rows decide |
-| `controller-does-not-enforce` | its own rule (mununu#1433) | `unknown` |
+| `controller-does-not-enforce` | its own rule (mununu#1433, mununu#1471): the controller failed its check and is withheld, and `outcome` is `unknown` already | `unknown` |
+| `controller-not-checked` (a scope caveat, read by its kind) | its own rule (mununu#1420): the controller returned was not checked | `unknown` |
 | a soundness caveat of any other kind | not classified | `unknown` |
 
 A `violated` is not withdrawn. Under a merged-clock caveat its counterexample is kept, and `counterexample_model` says which model it is a run of. A `verify` project's cut notes are not read by this rule (open).
 
-**A synthesis whose controller does not enforce the objective** (mununu#1433): `outcome` and `realizable` say that a controller exists; the controller the run returned was model-checked against the objective and leaves a run that violates it (`diagnostics.controller_check: "violates"`, the typed note in `notes` and `verdict.notes`). The strict reading is `unknown` with the note's summary as `strict_reason`, and `--strict` exits `3`: a caller that accepts no caveat is asking for a controller it can use. The note's `detail` says how to ask for the mode whose controller enforces. A `controller-not-checked` note (a `parity-game` controller) is a scope caveat: it is in `verdict.notes` and changes neither reading.
+**A synthesis whose controller fails its check** (mununu#1433, mununu#1471): the controller the run built was checked on the plant composed with it and failed (`diagnostics.controller_check: "violates"`, the typed note `controller-does-not-enforce` in `notes` and `verdict.notes`). The controller is withheld; `outcome` and `strict_outcome` are `unknown`, `realizable` is absent, and `detail` carries the reason. The run does not say `violated`: it has not shown that no controller exists. **A controller that was not checked** (`controller-not-checked`, a `parity-game` controller, mununu#1420) is returned with `outcome: holds`; its strict reading is `unknown` with the note's summary as `strict_reason`, and `--strict` exits `3`: a caller that accepts no caveat is asking for a controller shown to work.
 
 A **universal safety assertion** is "at every reachable state, P": on `sv verify-auto`, a row whose `formula` is `nu X. (P && [] X)` with no `<>` and no `mu` in it (an `assert property` with no eventuality); every property of `btor2 verify`. It keeps its `holds` because the run that asserts the reset and then releases it is one of the runs the model has, so every state the design reaches after reset was checked. Recoverability (`AG EF`), response liveness, justice, a `cover` and a game are not universal safety assertions: their `holds` can rest on the environment asserting the free reset, or on something that happened before it.
 

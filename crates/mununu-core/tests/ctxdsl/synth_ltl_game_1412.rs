@@ -161,7 +161,11 @@ fn realized(src: &str) -> RealizedContext {
     realize(&doc, &[]).expect("the context realises")
 }
 
-/// `(realizable, controller states, messages)` of synthesising `formula` over `automaton`.
+/// `(the game is won, controller states, messages)` of synthesising `formula` over
+/// `automaton`. The game is won when a controller is returned, and also when one was built,
+/// failed its check and is withheld (mununu#1471: `projection` on a reachability objective):
+/// this file is about which game an `ltl` body is read as, and
+/// `tests/ctxdsl/synth_controller_enforces_1433.rs` records which cells withhold.
 fn synth(
     r: &RealizedContext,
     automaton: &str,
@@ -191,7 +195,7 @@ fn synth(
         )
         .unwrap_or_else(|e| panic!("{formula} in {mode:?}: {e}"));
     (
-        s.realizable,
+        s.realizable || s.withheld,
         s.controller.state_count(),
         s.diagnostics.messages,
     )
