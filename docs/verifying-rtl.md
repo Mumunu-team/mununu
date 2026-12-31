@@ -2835,12 +2835,17 @@ says this).
   question is `AF AG condition`, then `AX^n AG condition` for the count.
 - Question 3 also withholds an assertion under a `disable iff` whose body is true at
   every state by itself: its pass says nothing about the design either way.
-- What is not covered: a `disable iff` on a register that is set in the cycle the failure
-  happens (`disable iff (lk_q)`, `lk_q` true exactly when `st == 3` on the states the design
-  reaches). The failure is masked on this design only, which is also what a reset or a flush
-  under a `disable iff` does; no question above tells the two apart, and the row keeps its
-  `holds` (open). A body the translator cannot guard cycle by cycle has no question 2. A `cover`
-  that was reached is not asked.
+- A `disable iff` on a register that is set in the cycle the failure happens (`disable iff
+  (lk_q)`, `lk_q` true exactly when `st == 3` on the states the design reaches) masks the
+  failure on this design only, which is also what a reset or a flush under a `disable iff`
+  does. The row and its strict reading stay `holds`, and the report carries an informational
+  `disable-iff-masks-failures` note (`property` set): the condition is false in cycles the
+  design reaches, and every one of them is disabled. The question is the assertion with its
+  `disable iff` taken away, asked of the same engine on the same runs; when it is not answered,
+  nothing is said. The note is in the report's `notes`, not in `verdict.notes`, which carries
+  the caveats only.
+- A body the translator cannot guard cycle by cycle has no question 2. A `cover` that was
+  reached is not asked.
 - A question the exact engine cannot answer (a cone past its width, a memory it does not take)
   withholds the row. How often that happens on large designs is not measured yet.
 

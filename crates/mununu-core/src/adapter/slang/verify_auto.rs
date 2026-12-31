@@ -8316,7 +8316,10 @@ fn constant_condition(condition: &str) -> Option<bool> {
 /// | each attempt meets the condition at one of its cycles | 3 | `unknown` |
 /// | the body cannot fail in any state at which it is enabled | 2 | `unknown`, the reason says that |
 /// | the assertion is enabled in the first N cycles only | the last | `holds`, noted with N |
-/// | a register the condition reads is set in the cycle of the failure (`disable iff (lk_q)`, `lk_q` true exactly when `st == 3`) | none: the masked failure is what a reset or a flush under a `disable iff` also is | `holds`: open, the rule is the maintainer's to give |
+/// | a register the condition reads is set in the cycle of the failure (`disable iff (lk_q)`, `lk_q` true exactly when `st == 3`) | the assertion without its disable (`without_disable`) | `holds`, strict `holds`, with an informational [`DISABLE_MASKS_FAILURES`] note (the ruling of 2026-12-31): the masked failure is what a reset or a flush under a `disable iff` also is |
+///
+/// The question of the last row is asked of a row that keeps its HOLDS; answered "holds" or
+/// not answered, nothing is said.
 ///
 /// A row that is not a HOLDS, a row already withheld and a `cover` or `EF` that holds (it was
 /// reached, so it was enabled) are not asked. Neither is a row whose condition is false under
@@ -8343,6 +8346,7 @@ fn check_disables_by_reachability(
     model_btor2: &str,
     property_disables: &[(String, String)],
     attempt_questions: &[(String, String)],
+    without_disable: &[(String, String)],
     config_values: &[(String, u64)],
     opts: &VerifyAutoOptions,
 ) {
@@ -8528,6 +8532,36 @@ fn check_disables_by_reachability(
                 ));
             }
         }
+        // And: does the disable cover a cycle in which the assertion would have failed?
+        // SOUNDNESS: the row holds, so when the assertion without its disable fails on the
+        // same model and the same runs, each failing attempt is one the disable aborts. No
+        // verdict moves, and a question with no answer says nothing. Test:
+        // `x1465_a_failure_the_disable_masks_on_every_run_is_noted`.
+        if detail.is_none()
+            && !report.notes.iter().any(|n| {
+                n.kind == DISABLE_MASKS_FAILURES && n.property.as_deref() == Some(property.as_str())
+            })
+            && let Some((_, question)) = without_disable.iter().find(|(name, _)| name == property)
+        {
+            let guarded = report.properties[idx].formula.contains(ASSUME_OK_SYMBOL);
+            let question = substitute_config_in_formula(question, &held);
+            let question = if guarded {
+                super::assume_guarantee::relativize(&question, ASSUME_OK_SYMBOL, false).ok()
+            } else {
+                Some(question)
+            };
+            if let Some(question) = question {
+                let answer = answers
+                    .entry(question.clone())
+                    .or_insert_with(|| decide_on_model(model_btor2, &question, opts))
+                    .clone();
+                if answer == Ok(false) {
+                    report
+                        .notes
+                        .push(disable_masks_failures_note(property, condition, guarded));
+                }
+            }
+        }
         if let Some(detail) = detail {
             let p = &mut report.properties[idx];
             p.vacuity = Some(VacuityFinding {
@@ -8542,6 +8576,43 @@ fn check_disables_by_reachability(
 
 /// The kind of [`enabled_in_a_prefix_note`].
 pub const ENABLED_IN_A_PREFIX: &str = "disable-iff-enabled-in-a-prefix";
+
+/// The kind of [`disable_masks_failures_note`].
+pub const DISABLE_MASKS_FAILURES: &str = "disable-iff-masks-failures";
+
+/// mununu#1465 (the ruling of 2026-12-31) — the note of an assertion that holds and whose
+/// condition is false in cycles the design reaches, every one of them disabled. Informational:
+/// it is what a reset or a flush under a `disable iff` does on purpose, and also what a
+/// condition that covers the failure by mistake does. The row and its strict reading stay
+/// `holds`.
+fn disable_masks_failures_note(
+    property: &str,
+    condition: &str,
+    under_assumptions: bool,
+) -> VerificationNote {
+    VerificationNote {
+        kind: DISABLE_MASKS_FAILURES.to_string(),
+        level: NoteLevel::Info,
+        summary: format!(
+            "`{property}` holds, and without its `disable iff` it would not: the condition it \
+             asserts is false in cycles the design reaches{}, and every one of them is \
+             disabled (`{condition}` as the property reads it)",
+            if under_assumptions {
+                " on the runs that keep the applied assumptions"
+            } else {
+                ""
+            }
+        ),
+        detail: "That is what a reset or a flush under a `disable iff` does on purpose, so the \
+                 verdict and its strict reading are unchanged. If the `disable iff` is not \
+                 meant to cover those cycles (a register it reads that is set in the cycle of \
+                 the failure), run the assertion without it: the counterexample shows one of \
+                 them."
+            .to_string(),
+        items: vec![property.to_string()],
+        property: Some(property.to_string()),
+    }
+}
 
 /// How far [`check_disables_by_reachability`] counts the cycles in which an assertion is
 /// enabled; past it the note says "more than".
@@ -8765,6 +8836,7 @@ pub(crate) fn finish_fault_posture(
         &prepared.btor2,
         &prepared.extraction.property_disables,
         &prepared.extraction.attempt_never_completes,
+        &prepared.extraction.without_disable,
         &prepared.applied_config_values,
         &planner_opts,
     );
@@ -10577,6 +10649,7 @@ pub(crate) fn verify_auto_impl(
             &btor2,
             &extraction.property_disables,
             &extraction.attempt_never_completes,
+            &extraction.without_disable,
             &applied_config_values,
             opts,
         );
@@ -22271,6 +22344,68 @@ module uart_tx(); endmodule"#;
         }
     }
 
+    /// mununu#1465 — a failure that the `disable iff` covers in every cycle it happens is a
+    /// `holds` with an informational note, through the verb on a real lift. `st` counts to 3 and
+    /// stays, `lk` is set in the cycle `st` becomes 3; `p_masked` is written under `lk`,
+    /// `p_free` (true of the design whatever the disable) under it too.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1465_a_failure_the_disable_masks_on_every_run_is_noted() {
+        let source = "module masked (input logic clk, input logic rst_n, input logic go, \
+                      output logic [1:0] q);\n\
+                      \x20   logic [1:0] st;\n\
+                      \x20   logic lk;\n\
+                      \x20   always_ff @(posedge clk) begin\n\
+                      \x20       if (!rst_n) begin st <= 2'd0; lk <= 1'b0; end\n\
+                      \x20       else if (go && st != 2'd3) begin\n\
+                      \x20           st <= st + 2'd1;\n\
+                      \x20           lk <= (st == 2'd2);\n\
+                      \x20       end\n\
+                      \x20   end\n\
+                      \x20   assign q = st;\n\
+                      \x20   p_masked: assert property (@(posedge clk) disable iff (lk) st != 2'd3);\n\
+                      \x20   p_free: assert property (@(posedge clk) disable iff (lk) !lk || st == 2'd3);\n\
+                      \x20   p_seen: assert property (@(posedge clk) disable iff (st == 2'd1) \
+                      !lk || st == 2'd3);\n\
+                      endmodule\n";
+        let sources = vec![("masked.sv".to_string(), source.to_string())];
+        let yopts = YosysOptions {
+            top: Some("masked".to_string()),
+            ..Default::default()
+        };
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                exact_symbolic: true,
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs");
+        let row = |label: &str| {
+            report
+                .properties
+                .iter()
+                .find(|p| p.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("no `{label}`"))
+        };
+        let noted = |label: &str| {
+            report.notes.iter().any(|n| {
+                n.kind == DISABLE_MASKS_FAILURES
+                    && n.property.as_deref() == Some(row(label).name.as_str())
+            })
+        };
+        assert_eq!(row("p_masked").outcome.label(), "holds");
+        assert!(noted("p_masked"), "{:?}", report.notes);
+        // It cannot fail where it is enabled, whatever the design: withheld, not noted.
+        assert_eq!(row("p_free").outcome.label(), "unknown");
+        assert!(!noted("p_free"));
+        // True of the design without the disable: nothing to say.
+        assert_eq!(row("p_seen").outcome.label(), "holds");
+        assert!(!noted("p_seen"));
+    }
+
     /// Round 6 (mununu#1464, #1465, #1484, #1486; the rulings of 2026-12-31) through the verb
     /// on real lifts. `st` goes 0, 1 (on `go`), 3 and stays, so `p: st != 3` is false of the
     /// design out of reset; the reset condition, the ties and the `disable iff` vary.
@@ -24273,13 +24408,22 @@ module uart_tx(); endmodule"#;
                 &disables,
                 &attempts,
                 &[],
+                &[],
                 &VerifyAutoOptions {
                     replan_defer: true,
                     ..(*opts).clone()
                 },
             );
             assert_eq!(member.properties[0].outcome.label(), "holds", "{case}");
-            check_disables_by_reachability(&mut report, model, &disables, &attempts, &[], opts);
+            check_disables_by_reachability(
+                &mut report,
+                model,
+                &disables,
+                &attempts,
+                &[],
+                &[],
+                opts,
+            );
             let p = &report.properties[0];
             assert_eq!(
                 p.outcome.label(),
@@ -24339,7 +24483,15 @@ module uart_tx(); endmodule"#;
                 "{case}"
             );
             let once = report.clone();
-            check_disables_by_reachability(&mut report, model, &disables, &attempts, &[], opts);
+            check_disables_by_reachability(
+                &mut report,
+                model,
+                &disables,
+                &attempts,
+                &[],
+                &[],
+                opts,
+            );
             assert_eq!(
                 report
                     .properties
@@ -24361,7 +24513,7 @@ module uart_tx(); endmodule"#;
             ..Default::default()
         };
         let disables = vec![("p".to_string(), "tog".to_string())];
-        check_disables_by_reachability(&mut report, &plain, &disables, &[], &[], &opts);
+        check_disables_by_reachability(&mut report, &plain, &disables, &[], &[], &[], &opts);
         assert_eq!(report.properties[0].outcome.label(), "holds");
         // The third question not answered (a formula the engine does not read): withheld,
         // and the reason says it was not decided.
@@ -24369,7 +24521,7 @@ module uart_tx(); endmodule"#;
             "p".to_string(),
             "nu X. ((no_such_signal) && [] X)".to_string(),
         )];
-        check_disables_by_reachability(&mut report, &plain, &disables, &unread, &[], &opts);
+        check_disables_by_reachability(&mut report, &plain, &disables, &unread, &[], &[], &opts);
         assert_eq!(report.properties[0].outcome.label(), "unknown");
         let reason = report.properties[0]
             .bottom_reason
@@ -24419,6 +24571,131 @@ module uart_tx(); endmodule"#;
             decide_on_model(&free, "nu X. ((armed == 0) && [] X)", &opts),
             Ok(false)
         );
+    }
+
+    /// mununu#1465 (the ruling of 2026-12-31 on a masked failure) — a HOLDS whose condition is
+    /// false in reachable cycles that are all disabled keeps its HOLDS, in the row and in the
+    /// strict reading, with an informational note. What varies is why the assertion holds under
+    /// its disable. `st` goes 0, 1, 2 and, on `go`, 3, where it stays; `lk` is set in the cycle
+    /// `st` becomes 3.
+    ///
+    /// | the assertion | the runs | the note |
+    /// |---|---|---|
+    /// | `disable iff (lk) st != 3` | all | yes |
+    /// | `disable iff (lk) go \|=> st != 3` | all | yes: each failing attempt meets `lk` |
+    /// | `disable iff (lk) st != 3 \|\| lk` | all | no: the condition is never false |
+    /// | `disable iff (lk) st != 3` | those that keep `!go` | no: `st` never becomes 3 on one |
+    /// | the same | those that keep `go` | yes, "on the runs that keep the applied assumptions" |
+    /// | the same, the question not answered | all | no |
+    /// | the same, no question from the translator | all | no |
+    ///
+    /// A row that is violated is not asked. A second pass says nothing more.
+    #[test]
+    fn x1465_a_failure_the_disable_masks_on_every_run_is_noted() {
+        const OK: &str = "mununu_assume_ok";
+        const MODEL: &str = "1 sort bitvec 2\n2 sort bitvec 1\n3 zero 1\n4 one 1\n5 ones 1\n\
+             6 state 1 st\n7 init 1 6 3\n8 state 2 lk\n9 zero 2\n10 init 2 8 9\n\
+             11 input 2 go\n12 constd 1 2\n13 eq 2 6 12\n14 ite 1 11 5 6\n15 add 1 6 4\n\
+             16 eq 2 6 5\n17 ite 1 16 6 15\n18 ite 1 13 14 17\n19 next 1 6 18\n\
+             20 eq 2 18 5\n21 next 2 8 20\n";
+        let kept_low = x1464_assumed(MODEL, &["(!(go))"], &[]);
+        let kept_high = x1464_assumed(MODEL, &["go"], &[]);
+        let plain = "nu X. ((lk || (st != 3)) && [] X)".to_string();
+        let guarded = format!("nu X. (((!({OK})) || (lk || (st != 3))) && [] X)");
+        let body = "nu X. ((st != 3) && [] X)";
+        type Case<'a> = (&'a str, &'a str, String, Option<&'a str>, bool);
+        let cases: Vec<Case> = vec![
+            ("st != 3", MODEL, plain.clone(), Some(body), true),
+            (
+                "go |=> st != 3",
+                MODEL,
+                "nu X. (((!(((!(lk)) && go))) || [] (lk || (st != 3))) && [] X)".to_string(),
+                Some("nu X. (((!(go)) || [] (st != 3)) && [] X)"),
+                true,
+            ),
+            (
+                "st != 3 || lk",
+                MODEL,
+                "nu X. ((lk || ((st != 3) || lk)) && [] X)".to_string(),
+                Some("nu X. (((st != 3) || lk) && [] X)"),
+                false,
+            ),
+            ("under !go", &kept_low, guarded.clone(), Some(body), false),
+            ("under go", &kept_high, guarded, Some(body), true),
+            (
+                "not answered",
+                MODEL,
+                plain.clone(),
+                Some("nu X. ((no_such_signal) && [] X)"),
+                false,
+            ),
+            ("no question", MODEL, plain, None, false),
+        ];
+        let opts = VerifyAutoOptions::default();
+        for (case, model, formula, question, noted) in &cases {
+            // The row is what the engine says, not what the test says.
+            assert_eq!(decide_on_model(model, formula, &opts), Ok(true), "{case}");
+            let mut report = AutoVerifyReport {
+                properties: vec![
+                    x1449_row("p", formula, VerifyOutcome::Holds),
+                    x1449_row(
+                        "broken",
+                        formula,
+                        VerifyOutcome::Violated { false_cells: 1 },
+                    ),
+                ],
+                ..Default::default()
+            };
+            let of_both = |text: &str| -> Vec<(String, String)> {
+                ["p", "broken"]
+                    .iter()
+                    .map(|p| (p.to_string(), text.to_string()))
+                    .collect()
+            };
+            let disables = of_both("lk");
+            let questions = question.map(of_both).unwrap_or_default();
+            for pass in 1..=2 {
+                check_disables_by_reachability(
+                    &mut report,
+                    model,
+                    &disables,
+                    &[],
+                    &questions,
+                    &[],
+                    &opts,
+                );
+                let notes: Vec<&VerificationNote> = report
+                    .notes
+                    .iter()
+                    .filter(|n| n.kind == DISABLE_MASKS_FAILURES)
+                    .collect();
+                assert_eq!(notes.len(), usize::from(*noted), "{case}, pass {pass}");
+                for note in notes {
+                    assert_eq!(note.level, NoteLevel::Info, "{case}");
+                    assert_eq!(note.property.as_deref(), Some("p"), "{case}");
+                    assert_eq!(
+                        note.summary.contains("keep the applied assumptions"),
+                        *case == "under go",
+                        "{case}: {}",
+                        note.summary
+                    );
+                }
+            }
+            assert_eq!(
+                report
+                    .properties
+                    .iter()
+                    .map(|p| p.outcome.label())
+                    .collect::<Vec<_>>(),
+                vec!["holds", "violated"],
+                "{case}"
+            );
+            // The strict reading of the row alone does not move.
+            report.properties.truncate(1);
+            report.assumptions = Default::default();
+            let verdict = run_verdict_of(&report, &["rst_n=low".to_string()], &[]);
+            assert_eq!(verdict.strict_outcome.as_str(), "holds", "{case}");
+        }
     }
 
     /// mununu#1426 — which properties a never-enabled `disable iff` leaves unchecked, and what
