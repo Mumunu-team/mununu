@@ -2808,9 +2808,11 @@ asked in order of the model the run decided on:
 | the question | the answer that withholds | the row |
 |---|---|---|
 | 1. is the condition false at some cycle the design reaches? | no | `unknown`, `never-checked-disable-iff` ("NEVER CHECKED") |
-| 2. can an attempt run to its end with the condition false at each cycle it looks at? | no: the condition is true at one of those cycles on every run | `unknown`, `never-checked-disable-iff` ("NO ATTEMPT COMPLETES") |
+| 2. can an attempt run to its end with the condition false at each of its cycles? | no: the condition is true at one of them on every run | `unknown`, `never-checked-disable-iff` ("NO ATTEMPT COMPLETES") |
+| 2b. of an implication over more than one cycle: can an attempt that matches the antecedent get to its consequent with the condition false all the way? (mununu#1508) | no, and the antecedent does match somewhere: each match is aborted before its consequent is decided (`disable iff (st == 1) (st == 0 && go) \|-> ##3 st != 3` on a machine that goes from 0 through 1) | `unknown`, `never-checked-disable-iff` ("NO MATCH IS CHECKED") |
 | 3. can the body fail at a state at which it is enabled? | no: the condition is true at every state at which the body is false, whatever the registers of the design hold | `unknown`, `never-checked-disable-iff` ("NEVER CHECKED WHERE IT COULD FAIL": the body cannot fail in any state at which the `disable iff` leaves it enabled) |
-| any of them is not decided | | `unknown`, `never-checked-disable-iff`: the reason says which was not decided and names `MUNUNU_PROPERTY_BUDGET_MS` |
+| 1, 2 or 3 is not decided | | `unknown`, `never-checked-disable-iff`: the reason says which was not decided and names `MUNUNU_PROPERTY_BUDGET_MS` |
+| 2b is not decided | | `holds`, with an informational `disable-iff-match-not-decided` note, as the antecedent check does when it is not decided |
 | none withholds | | `holds` |
 
 A row that keeps its `holds` is asked one more thing: is the assertion enabled in a bounded
@@ -2844,8 +2846,7 @@ says this).
   `disable iff` taken away, asked of the same engine on the same runs; when it is not answered,
   nothing is said. The note is in the report's `notes`, not in `verdict.notes`, which carries
   the caveats only.
-- A body the translator cannot guard cycle by cycle has no question 2. A `cover` that was
-  reached is not asked.
+- A `cover` that was reached is not asked.
 - A question the exact engine cannot answer (a cone past its width, a memory it does not take)
   withholds the row. How often that happens on large designs is not measured yet.
 
@@ -3605,19 +3606,25 @@ caveat listing the conditions; a HOLDS there says nothing about the design, and 
 it is not reported: the row is `unknown` with `bottom_reason.kind = "never-checked-disable-iff"`
 (§"A pass under a `disable iff` that is never false"). A `cover` under a disable is read as "some run reaches the body while
 not disabled" (`!c && body`); it was read as "reaches the disable or the body", reached wherever
-the disable was. A cover whose sequence has a cycle with nothing to guard (`a ##1 b ##2 c`)
-is refused under a disable: a hit disabled in the gap would count.
+the disable was. The disable is asked at each cycle of the match, a gap included
+(`a ##1 b ##2 c`; refused until mununu#1508).
 
-**A kept `disable iff` voids the attempt at any of its cycles** (fixed 2026-10-15, mununu#705). A
-`disable iff (D)` kept as a guard (then only a compound condition such as OpenTitan's `!rst_ni ||
-!req_chk_i`; since mununu#1339, every one) was checked only at the attempt's first cycle, so an attempt disabled mid-way still
-had to complete — a spurious VIOLATED. Each boolean block of the body is now guarded by `D` at the
-cycle it is evaluated: exact for `a |=> c`, never weaker than SVA for longer attempts.
+**A kept `disable iff` voids the attempt at any of its cycles** (mununu#705, mununu#708, completed
+by mununu#1508).
+> Source of truth: [`guard_with_disable`](../crates/mununu-core/src/adapter/slang/assume_guarantee.rs) — surface: (CLI+API)
 
-**…and at the cycle the attempt starts** (fixed 2026-10-16, mununu#708). A body that evaluates
-nothing at its first cycle (`##1 req |-> …`) has no block there, so the per-block guard never read
-`D` at the start: OpenTitan's `prim_esc_rxtx` `EscRespCheck_A` was a spurious VIOLATED that
-SymbiYosys (abc pdr) proves. Such a body is now also guarded as a whole, `(D || …)`.
+IEEE 1800 §16.12 aborts an attempt when the condition is true at any cycle from its start to its
+end, whether or not the property looks at a signal there. The guard is on what the attempt still
+owes at each of its cycles: `disable iff (D) a |-> ##2 c` is `D || !a || [] (D || [] (D || c))`,
+and a `cover` has the dual, `!D && …` with `<>`. The cycles are the ones of every form that is
+translated: a delay, a ranged delay, a repetition, `|=>`, a sequence on either side, `throughout`,
+the `until` family, `s_eventually`, `always`, `nexttime`. An attempt that starts in a disabled
+cycle is aborted too, and an aborted match of an antecedent or of a cover is no match. An `assume`
+is read the same way: an attempt the disable aborts restricts nothing.
+
+Until mununu#1508 the guard was at the start and at the cycles at which the body reads a signal, so
+a cycle at which the attempt only waits did not look at `D`: a pipeline with
+`disable iff (!rst_n || flush) vld |-> ##2 v2`, flushed in the middle, was `violated`.
 
 **An assertion in a sub-instance reads that instance's signals** (fixed 2026-10-16, mununu#709).
 > Source of truth: [`scope_refs`](../crates/mununu-core/src/adapter/slang/translate.rs#L1293) — surface: (CLI+API)
