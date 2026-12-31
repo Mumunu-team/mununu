@@ -32,7 +32,7 @@
 
 mununu#1369, the maintainer's rule of 2026-12-30 on that issue. Measured in `mununu-sva` on 2026-12-30 on the design of mununu#1346 (`b` cleared by `clr_n`, which the run does not declare; `--reset rst_n=low`): the path of `(armed && $past(clr_n) && !clr_n) |-> b == 3` had no entry for `b`; it now shows `b=0` at the failing step and a gap at cycle 0, on the exact, the symbolic and the explicit engine. On `assign y = q + d`, a three-step path and a 17-step lasso show `y = q + d` at every step.
 
-<sweep>
+Image sweep (`make e2e` in `mununu-sva`) on the code head dcf97c70: 156 passed, 0 failed, 0 CRASHED. No verdict changes; the sweep was run because the shape of the report does.
 
 ## Not covered here
 
