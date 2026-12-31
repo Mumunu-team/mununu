@@ -69,15 +69,6 @@ const CONTROLLABLE: &str = "controllable { label arm; label disarm; label fire; 
 /// older inference.)
 const NOTHING_CONTROLLABLE: &str = "controllable { label unused; }";
 
-/// The five modes that read the winning region off the fixpoint evaluator. `ParityGame` solves
-/// its own game and, on a plant whose states mix controllable and uncontrollable moves, answers
-/// some hand-written controllable-box formulas differently (`nu X. ((!Firing) &&
-/// [(ctrl = controllable)] X)` is unrealizable there and realizable in the other five): not
-/// this change's subject, so that mode is held only to agreeing with the hand-written form.
-fn reads_the_evaluator(mode: ControllerMode) -> bool {
-    !matches!(mode, ControllerMode::ParityGame)
-}
-
 /// A door the controller may open or leave closed; once opening, the environment finishes.
 const DOOR: &str = r#"
 context door {
@@ -268,9 +259,9 @@ fn x1412_the_game_fragment_shape_by_shape() {
             let (a, a_states, _) = synth(&r, "Modes", ltl_body, mode, false);
             let (b, b_states, _) = synth(&r, "Modes", hand, mode, false);
             assert_eq!((a, a_states), (b, b_states), "{mode:?} {ltl_body}");
-            if reads_the_evaluator(mode) {
-                assert!(a, "{mode:?} {ltl_body}");
-            }
+            // In every mode: `parity-game` used to answer "unrealizable" here, on a plant
+            // whose states mix controllable and uncontrollable moves (mununu#1420).
+            assert!(a, "{mode:?} {ltl_body}");
         }
         // Reachability: the controller takes `open`, the environment can only finish. Over
         // every path `F Open` is false (the `wait` loop), so this was "unrealizable".

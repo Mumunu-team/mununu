@@ -24,7 +24,7 @@
 | **monono** | none unless a model names a state like a generated variable (`G1`, `F2`, …): then an `ltl` verdict may change, to the correct one | re-run `context eval` on models with such names |
 | **mununu-ui** | the same result changes; the CTXDSL editor does not know the automaton-level `alphabet { }` block | follow-up below |
 
-### Follow-up for mununu-ui (not done in this change)
+### Follow-up for mununu-ui (not done in this change; filed as mununu-ui#100)
 
 1. Regenerate `src/api/types.ts` (`npm run generate:types`); the descriptions of `may_disable_all`, `all_controllable_disabled`, `closed_loop_deadlocks` and `notes` changed.
 2. The synthesis panel: show `all_controllable_disabled` whenever present (not only under the opt-in), worded "the controller waits for the environment in …"; reword the opt-in checkbox to "The controller may stop the plant"; show the `plain-diamond` note like the other scope caveats.
