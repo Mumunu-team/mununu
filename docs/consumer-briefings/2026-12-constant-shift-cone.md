@@ -33,7 +33,7 @@
 - **Fixes:** #1499.
 - **Class:** `dependency-the-cone-leaves-out` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1499_a_bit_outside_the_cone_never_changes_the_result_for_every_operator`, `x1499_a_shift_by_a_constant_past_the_width_gives_the_verdict_of_the_whole_register`, `x1499_a_shift_amount_is_read_whole_at_every_width_of_the_amount`.
-- **Measured:** the end-to-end sweep in the `mununu-sva` image: <sweep>.
+- **Measured:** the end-to-end sweep in the `mununu-sva` image: 157 passed, 0 failed, 0 crashed, on 51419d00.
 
 ## Not covered here
 
