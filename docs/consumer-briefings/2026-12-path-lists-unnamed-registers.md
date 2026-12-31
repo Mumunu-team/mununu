@@ -33,7 +33,7 @@
 
 mununu#1459. Measured in `mununu-sva` on 2026-12-31 on the design of mununu#1346 (`b` cleared by `clr_n`, which the run does not declare; `--reset rst_n=low`): on `assert property (@(posedge clk) b != 4'd5)` the path is `[0] armed=0, state_11=5`, `in: clr_n=1`, `signals: b=5`; before, the step had no entry for the register and `b` had a gap there. The bench for that row builds and runs under Verilator (1 check, `state_11` skipped with its reason).
 
-<sweep>
+Image sweep (`make e2e` in `mununu-sva`) on the code head eb082cfc: 156 passed, 0 failed, 0 CRASHED. No verdict changes; the sweep was run because every safety path does.
 
 ## Not covered here
 
