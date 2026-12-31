@@ -323,6 +323,9 @@ pub(crate) fn guard_accesses_past_the_end(
     let own_write_reads = reads_seen_only_by_their_own_write(&file, &root, &to_guard);
     let mut rewriter = Rewriter::new(&file);
     let mut out = String::with_capacity(btor2.len() + 512);
+    // The accesses guarded, by memory: one with none is a memory whose index cannot leave the
+    // array after all (every address is narrower than `ABITS`, or a constant inside).
+    let mut guarded_accesses: HashMap<&str, usize> = HashMap::new();
     for raw in btor2.lines() {
         let nid = raw
             .split_whitespace()
@@ -341,13 +344,17 @@ pub(crate) fn guard_accesses_past_the_end(
                     && !own_write_reads.contains(&l.nid) =>
                 {
                     let mem = root.get(&args[0].nid()).and_then(|r| to_guard.get(r))?;
-                    Some((l.nid, *op, *sort, args.clone(), symbol.clone(), *mem))
+                    // An address that cannot name a slot outside the array is left as it is.
+                    rewriter
+                        .can_leave_the_array(args[1], mem)
+                        .then(|| (l.nid, *op, *sort, args.clone(), symbol.clone(), *mem))
                 }
                 _ => None,
             });
         match access {
             Some((nid, op, sort, args, symbol, mem)) => {
                 rewriter.guard(&mut out, nid, op, sort, &args, symbol.as_deref(), mem, raw);
+                *guarded_accesses.entry(mem.name.as_str()).or_default() += 1;
                 match op {
                     Op::Read => {
                         tally.reads += 1;
@@ -362,6 +369,17 @@ pub(crate) fn guard_accesses_past_the_end(
             }
         }
     }
+    // A memory none of whose accesses was guarded is exact: the dump's `ABITS` is the width
+    // of the widest address, and every address the model carries stays inside the array.
+    let untouched: Vec<String> = tally
+        .guarded_names
+        .iter()
+        .filter(|name| !guarded_accesses.contains_key(name.as_str()))
+        .cloned()
+        .collect();
+    tally.guarded_names.retain(|name| !untouched.contains(name));
+    tally.guarded -= untouched.len();
+    tally.exact += untouched.len();
     (out, Some(tally))
 }
 
@@ -566,6 +584,91 @@ impl<'a> Rewriter<'a> {
             }
             _ => address.nid(),
         }
+    }
+
+    /// The least and the greatest value the bit-vector node `nid` can take, read from its
+    /// shape: a constant is its value; a zero-extension has the bounds of what it extends; a
+    /// concatenation those of its parts, side by side; a low slice no more than what it is a
+    /// slice of; an `ite` the hull of its branches. Any other node, and one wider than 64
+    /// bits, is anything its width allows.
+    // SOUNDNESS: over-approximate (the interval contains every value the node takes, by
+    // induction on the rules above; the fallback is the whole range of the width), so "the
+    // address cannot leave the array" is only said when it cannot. Cases and the test:
+    // `x1483_an_address_that_cannot_leave_the_array_is_not_guarded`.
+    fn bounds(&self, operand: Operand, depth: u32) -> Option<(u128, u128)> {
+        let width = self.width_of(operand.nid())?;
+        let whole = (0u128, slots_of(width) - 1);
+        if operand.is_negated() || width > 64 || depth > 32 {
+            return Some(whole);
+        }
+        let line = self.file.lookup(operand.nid())?;
+        Some(match &line.node {
+            Node::Const { value, .. } => {
+                match crate::adapter::btor2::bit_blast::eval_const_value(value, width) {
+                    Ok(v) => {
+                        let v = v.to_u128().unwrap_or(whole.1);
+                        (v, v)
+                    }
+                    Err(_) => whole,
+                }
+            }
+            Node::Op { op, args, .. } => match (op, args.as_slice()) {
+                (Op::Uext, [inner]) => self.bounds(*inner, depth + 1).unwrap_or(whole),
+                (Op::Concat, [high, low]) => {
+                    match (
+                        self.bounds(*high, depth + 1),
+                        self.bounds(*low, depth + 1),
+                        self.width_of(low.nid()),
+                    ) {
+                        (Some(h), Some(l), Some(low_width)) if low_width < 64 => {
+                            ((h.0 << low_width) | l.0, (h.1 << low_width) | l.1)
+                        }
+                        _ => whole,
+                    }
+                }
+                (Op::Slice, [inner]) if line.immediates.get(1) == Some(&0) => {
+                    match self.bounds(*inner, depth + 1) {
+                        // The slice keeps every bit that can be set.
+                        Some(b) if b.1 <= whole.1 => b,
+                        _ => whole,
+                    }
+                }
+                (Op::Ite, [_, then, other]) => {
+                    match (
+                        self.bounds(*then, depth + 1),
+                        self.bounds(*other, depth + 1),
+                    ) {
+                        (Some(t), Some(e)) => (t.0.min(e.0), t.1.max(e.1)),
+                        _ => whole,
+                    }
+                }
+                _ => whole,
+            },
+            _ => whole,
+        })
+    }
+
+    /// Whether the address of an access to `mem` can name a slot outside the array: the
+    /// whole address ([`Self::whole_address`]) against `OFFSET .. OFFSET + SIZE`. `true`
+    /// when its width is unknown (the access is then handled, and left, by [`Self::guard`]).
+    ///
+    /// mununu#1483 — until this the test was on the dump's `ABITS` alone, the width of the
+    /// WIDEST address of the memory: a 4-word memory read at a 2-bit index and cleared in a
+    /// `for (int i …)` loop has 32-bit write addresses, so every access got a guard that is
+    /// never false and the read a free value no run can observe, and the report said the
+    /// index could leave the array.
+    fn can_leave_the_array(&self, address: Operand, mem: &MemoryShape) -> bool {
+        let whole = self.whole_address(address, mem.abits);
+        let whole = if whole == address.nid() {
+            address
+        } else {
+            Operand(whole)
+        };
+        let Some((low, high)) = self.bounds(whole, 0) else {
+            return true;
+        };
+        let end = u128::from(mem.offset) + u128::from(mem.size);
+        low < u128::from(mem.offset) || high >= end
     }
 
     /// The range test `OFFSET <= address < OFFSET + SIZE` over the whole address, as a 1-bit
@@ -1044,6 +1147,84 @@ mod tests {
             (ops(Op::Ugte), ops(Op::Ult), ops(Op::And)),
             (1, 1, 3),
             "{out}"
+        );
+    }
+
+    /// mununu#1483 — `logic mem [0:3]` read at a 2-bit `ra` and cleared by the reset in a
+    /// `for (int i = 0; i < 4; i++)` loop: the dump's `ABITS` is 32, the width of the loop's
+    /// addresses, and `write_btor` slices every address to the 2 bits the words need.
+    /// `{extend}` is how the 2-bit read address is widened to 32 bits; node 16 is the address
+    /// of the second write.
+    fn four_words_under_a_two_bit_index(extend: &str, second_write: &str) -> String {
+        format!(
+            "1 sort bitvec 1\n2 sort bitvec 2\n3 sort bitvec 32\n4 input 2 ra\n\
+             5 input 1 rst_n\n6 sort array 2 1\n7 state 6 mem\n{extend}\n9 slice 2 8 1 0\n\
+             10 read 1 7 9\n11 output 10 lock\n12 zero 1\n13 constd 3 0\n14 slice 2 13 1 0\n\
+             15 write 6 7 14 12\n16 constd 3 {second_write}\n17 slice 2 16 1 0\n\
+             18 write 6 15 17 12\n19 ite 6 5 7 18\n20 next 6 7 19\n"
+        )
+    }
+
+    /// mununu#1483 — the class: an access whose address cannot name a slot outside the array
+    /// although the dump's `ABITS` (the widest address of the memory) says an index could.
+    /// What varies is the shape of the address the model carries, against the array's words:
+    ///
+    /// | the address | 4 words | 3 words |
+    /// |---|---|---|
+    /// | a 2-bit input zero-extended to `ABITS` (`uext`) | inside: left as it is | can be 3: guarded |
+    /// | the same, widened by a concatenation with zeros | inside | guarded |
+    /// | a constant below the size (the reset's loop) | inside | inside |
+    /// | the constant 3 | inside | past the end: guarded |
+    /// | an input as wide as `ABITS` (the rows of mununu#1338) | guarded | guarded |
+    ///
+    /// Before the fix every access of the 4-word memory was guarded (1 read, 2 writes here),
+    /// the read got a free value no run can observe, and the note said the index of a 4-word
+    /// memory under a 2-bit index could leave the array.
+    #[test]
+    fn x1483_an_address_that_cannot_leave_the_array_is_not_guarded() {
+        let wide = |size: u64| MemoryShape {
+            width: 1,
+            ..shape(size, 0, 32)
+        };
+        for (how, extend) in [
+            ("uext", "8 uext 3 4 30"),
+            ("concat", "21 sort bitvec 30\n22 zero 21\n8 concat 3 22 4"),
+        ] {
+            let model = four_words_under_a_two_bit_index(extend, "3");
+            let (out, tally) = guard_accesses_past_the_end(&model, &[wide(4)]);
+            let tally = tally.expect("a tally");
+            assert_eq!(out, model, "{how}: the model is left as it is");
+            assert_eq!(
+                (tally.guarded, tally.exact, tally.reads, tally.writes),
+                (0, 1, 0, 0),
+                "{how}"
+            );
+            assert!(tally.guarded_names.is_empty(), "{how}");
+            assert!(note(&tally).is_none(), "{how}: nothing to say");
+            // Three words: `ra` can be 3 and so is the second write's address.
+            let (out, tally) = guard_accesses_past_the_end(&model, &[wide(3)]);
+            let tally = tally.expect("a tally");
+            assert_eq!(
+                (tally.guarded, tally.exact, tally.reads, tally.writes),
+                (1, 0, 1, 1),
+                "{how}: the read and the write at 3, not the write at 0"
+            );
+            parse(&out).unwrap_or_else(|e| panic!("{how}: {}\n{out}", e.message));
+            assert!(note(&tally).is_some(), "{how}");
+            // Three words, the loop stopping at 2: the read alone can leave.
+            let inside = four_words_under_a_two_bit_index(extend, "2");
+            let (_, tally) = guard_accesses_past_the_end(&inside, &[wide(3)]);
+            assert_eq!(
+                tally.map(|t| (t.guarded, t.reads, t.writes)),
+                Some((1, 1, 0)),
+                "{how}"
+            );
+        }
+        // The rows of mununu#1338 are as they were: an input as wide as the address.
+        let (_, tally) = guard_accesses_past_the_end(INT_INDEX, &[shape(13, 0, 32)]);
+        assert_eq!(
+            tally.map(|t| (t.guarded, t.reads, t.writes)),
+            Some((1, 1, 1))
         );
     }
 

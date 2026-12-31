@@ -54,6 +54,12 @@ pub struct HeldInReset {
     /// How sure the tie is, when the assumptions wrote it (mununu#1464); [`TieStrength::Always`]
     /// for a declaration and a pin.
     pub strength: TieStrength,
+    /// mununu#1478 — empty unless the registers of `through` are written under an enable
+    /// that registers running on their own drive (a free-running divider) and that are, all
+    /// together, wider than the simulation follows value by value: those registers, by name.
+    /// The reading is then "once each register of `through` has been written", which the run
+    /// is not shown to reach.
+    pub unfollowed: Vec<String>,
 }
 
 /// mununu#1464 — what was shown of an input the applied assumptions hold at one level.
@@ -111,6 +117,11 @@ struct TieFacts {
     /// with the registers from some cycle on when each copy has the tie's value, at the tie
     /// and at the other level.
     copies: Option<(Vec<Nid>, State, State)>,
+    /// mununu#1478 — `Some` when registers that run on their own are not followed value by
+    /// value ([`Sim::not_followed`]): the set the design does not leave once it is in it
+    /// ([`Sim::closed_from_nothing`]) with those registers at any value, at the tie and at
+    /// the other level.
+    closed: Option<(State, State)>,
 }
 
 /// What the ties of a model do to its registers, found once per model ([`frozen_by_ties`]);
@@ -132,6 +143,8 @@ pub struct FrozenByTies {
     assumed: HashMap<String, String>,
     /// The strength of each such tie, by signal; a signal not listed is [`TieStrength::Always`].
     strengths: HashMap<String, TieStrength>,
+    /// mununu#1478 — the registers that run on their own and are not followed value by value.
+    not_followed: Vec<Nid>,
 }
 
 /// Whether a tie of `tied_btor2` holds the design in reset, as far as the property over `atoms`
@@ -655,7 +668,21 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
         // mununu#1468 — from any state, a free-running divider followed value by value
         // (`Sim::settle_from_any`): a register written when it ticks has its value.
         let at_tie = sim.settle_from_any(&none, &tie_nodes);
-        let closed_at_tie = sim.closed_from_nothing(&none);
+        // mununu#1478 — a divider wider than that is not followed, and a register written
+        // when it ticks is then unknown at both levels of the tie. The closed reading below
+        // takes such a divider at any value, as it takes an enable that is a free input.
+        // SOUNDNESS: withholding only (the closed reading's one reader). Cases and the test:
+        // `x1478_a_tie_behind_a_divider_past_the_bound_is_withheld_not_passed`.
+        let any_value = |cells: &[Nid]| -> HashMap<Nid, Word> {
+            sim.cells
+                .iter()
+                .filter(|c| cells.contains(&c.nid))
+                .map(|c| (c.nid, vec![BX; c.width as usize]))
+                .collect()
+        };
+        let not_followed_at_tie = sim.not_followed(&none, &tie_nodes);
+        let closed_at_tie = sim.closed_from_nothing(&any_value(&not_followed_at_tie));
+        let mut not_followed = not_followed_at_tie.clone();
         let start = sim.initial_state();
         let ties: Vec<TieFacts> = read
             .into_iter()
@@ -665,7 +692,17 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
                     .map(|tie| (*tie, vec![u8::from(!value)]))
                     .collect();
                 let at_other = sim.settle_from_any(&other, &tie_nodes);
-                let closed_at_other = sim.closed_from_nothing(&other);
+                let not_followed_at_other = sim.not_followed(&other, &tie_nodes);
+                let mut other_closed = other.clone();
+                other_closed.extend(any_value(&not_followed_at_other));
+                let closed_at_other = sim.closed_from_nothing(&other_closed);
+                for cell in &not_followed_at_other {
+                    if !not_followed.contains(cell) {
+                        not_followed.push(*cell);
+                    }
+                }
+                let closed = (!not_followed_at_tie.is_empty() || !not_followed_at_other.is_empty())
+                    .then(|| (closed_at_tie.clone(), closed_at_other.clone()));
                 // The copies of the tie under an enable.
                 let copies: Vec<Nid> = sim
                     .cells
@@ -696,6 +733,7 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
                     label: format!("{name}={}", u8::from(value)),
                     at_other,
                     copies,
+                    closed,
                 }
             })
             .collect();
@@ -705,9 +743,9 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
             .filter(|c| c.memory.is_some())
             .map(|c| c.nid)
             .collect();
-        (at_tie, start, ties, memories)
+        (at_tie, start, ties, memories, not_followed)
     };
-    let (at_tie, start, ties, memories) = facts;
+    let (at_tie, start, ties, memories, not_followed) = facts;
     Some(FrozenByTies {
         file,
         at_tie,
@@ -716,6 +754,7 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
         memories,
         assumed: HashMap::new(),
         strengths: HashMap::new(),
+        not_followed,
     })
 }
 
@@ -801,6 +840,11 @@ impl FrozenByTies {
             through: self.names(through),
             assumed_by: self.assumed_by(&tie.label),
             strength: self.strength(&tie.label),
+            unfollowed: if through.is_empty() {
+                Vec::new()
+            } else {
+                self.names(&self.not_followed)
+            },
         };
         self.ties
             .iter()
@@ -845,6 +889,18 @@ impl FrozenByTies {
                         .filter(|c| !copies.contains(c))
                         .collect();
                     (!frozen.is_empty()).then(|| held(tie, frozen, copies))
+                })
+            })
+            .or_else(|| {
+                // mununu#1478 — registers written under an enable a divider drives, the
+                // divider past what the simulation follows value by value: unknown at both
+                // levels above, and frozen at the tie's level in the set the design does
+                // not leave once it is in it. Each is its own `through`: frozen once it
+                // has been written, which the run is not shown to reach.
+                self.ties.iter().find_map(|tie| {
+                    let (closed_at_tie, closed_at_other) = tie.closed.as_ref()?;
+                    let frozen = Self::frozen(&cone, &frontier, closed_at_tie, closed_at_other)?;
+                    Some(held(tie, frozen.clone(), &frozen))
                 })
             })
     }
@@ -1034,7 +1090,7 @@ pub fn held_in_reset_note(
             ),
             "With".to_string(),
         )
-    } else {
+    } else if held.unfollowed.is_empty() {
         (
             format!(
                 "once {} has sampled it (a copy of `{signal}` under an enable), registers the \
@@ -1043,6 +1099,22 @@ pub fn held_in_reset_note(
                 list(&held.through)
             ),
             "Once the copy has sampled it, with".to_string(),
+        )
+    } else {
+        // mununu#1478 — the enable is driven by registers that run on their own, past the
+        // width followed value by value.
+        (
+            format!(
+                "once {} has been written from it (under an enable driven by {}: register(s) \
+                 that run on their own, and that are together wider than the {} bits mununu \
+                 follows value by value or sit in a model too large for that), registers the \
+                 property depends on keep one constant value ({listed}); mununu does not show \
+                 that the run gets there, so the HOLDS is not kept",
+                list(&held.through),
+                list(&held.unfollowed),
+                crate::adapter::btor2::ternary::SPLIT_BITS
+            ),
+            "Once that has happened, with".to_string(),
         )
     };
     let (by, remedy, pin_too) = match &held.assumed_by {
@@ -1919,8 +1991,9 @@ mod tests {
         let fronts: &[(&str, &str, bool)] = &[
             ("a divider", &divider, true),
             ("a toggle as a clock enable", &toggle, true),
-            // A limit, recorded: the guard does not see it and the run keeps its verdict.
-            ("a divider of 8 bits", &wide, false),
+            // mununu#1478 — past the bound: seen through the closed reading, as a copy
+            // under an enable (`x1478_a_tie_behind_a_divider_is_seen_at_every_width`).
+            ("a divider of 8 bits", &wide, true),
         ];
         for (front, model, seen) in fronts {
             for by_pin in [false, true] {
@@ -1942,6 +2015,116 @@ mod tests {
                     None,
                     "{front}, the right level, by pin: {by_pin}: a correct run keeps its verdict"
                 );
+            }
+        }
+    }
+
+    /// The fronts of mununu#1478: a divider `width` bits wide that runs on its own, counting
+    /// up or down, with `tick` (node 14) true when it is 0.
+    ///
+    /// `copy`: `if (tick) rst_s <= rst_n;`, and the counter is in reset while `!rst_s`.
+    /// Otherwise the divider is a clock enable of the design:
+    /// `if (tick) begin if (!rst_n) cnt <= 0; else if (en) cnt <= cnt + 1; end`.
+    fn behind_a_divider(width: u32, down: bool, copy: bool) -> String {
+        let count = if down { "sub" } else { "add" };
+        let divider = format!(
+            "5 sort bitvec {width}\n6 state 5 div\n7 one 5\n8 {count} 5 6 7\n9 next 5 6 8\n\
+             10 zero 5\n14 eq 1 6 10\n"
+        );
+        if copy {
+            behind(
+                &format!("{divider}11 state 1 rst_s\n12 ite 1 14 3 11\n13 next 1 11 12\n"),
+                "35 ite 2 11 34 31",
+            )
+        } else {
+            behind(&divider, "37 ite 2 3 34 31\n35 ite 2 14 37 30")
+        }
+    }
+
+    /// mununu#1478 (the maintainer's ruling of 2026-12-31: following a reset through a
+    /// divider has a bound, and past it the tool withholds; a `holds` must not stand).
+    ///
+    /// The class: a tie that reaches the registers it resets only when a register that runs
+    /// on its own allows it. What varies: the divider's width (against the 6 bits followed
+    /// value by value), its direction, and what it gates (a copy of the reset in front of the
+    /// design; the design's own registers, as a clock enable). Each at both levels of the
+    /// tie, declared and pinned.
+    ///
+    /// | width | the wrong level, before | now | the right level |
+    /// |---|---|---|---|
+    /// | 1 to 5 bits | held in reset | held in reset | not held |
+    /// | 6 bits, a copy of the reset | NOT seen: the copy got its value in the last exact cycle, and the counter behind it never did | held in reset | not held |
+    /// | 6 bits, a clock enable | held in reset | held in reset | not held |
+    /// | 7, 8, 16 bits | NOT seen: a `holds` stood | held once the gated register has been written (`through`): the `holds` is withheld | not held |
+    #[test]
+    fn x1478_a_tie_behind_a_divider_is_seen_at_every_width() {
+        for width in [1u32, 3, 4, 5, 6, 7, 8, 16] {
+            for down in [false, true] {
+                for copy in [true, false] {
+                    let model = behind_a_divider(width, down, copy);
+                    for by_pin in [false, true] {
+                        let case = format!(
+                            "{width} bits, {}, {}, by pin: {by_pin}",
+                            if down { "down" } else { "up" },
+                            if copy { "a copy" } else { "a clock enable" }
+                        );
+                        let tie = |level: u64| -> String {
+                            if by_pin {
+                                tied(&model, &[], &[("rst_n", level)])
+                            } else {
+                                tied(&model, &[("rst_n", level)], &[])
+                            }
+                        };
+                        let held = held_in_reset(&tie(0), &atoms(&["cnt"]))
+                            .unwrap_or_else(|| panic!("{case}: the wrong level is not seen"));
+                        assert_eq!(held.tie, "rst_n=0", "{case}");
+                        assert_eq!(held.registers, ["cnt"], "{case}");
+                        assert_eq!(
+                            held_in_reset(&tie(1), &atoms(&["cnt"])),
+                            None,
+                            "{case}: the right level keeps its verdict"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// mununu#1478 — past the bound the result says what was and was not shown: the gated
+    /// registers in `through`, the divider in `unfollowed`, and the note names both and the
+    /// bound. Within the bound the reading is from any state and names neither.
+    #[test]
+    fn x1478_past_the_bound_the_reading_names_the_divider_it_does_not_follow() {
+        // (width, a copy, through, unfollowed)
+        let cases: &[(u32, bool, &[&str], &[&str])] = &[
+            (5, true, &[], &[]),
+            (6, true, &[], &[]),
+            (6, false, &[], &[]),
+            (7, true, &["rst_s"], &["div"]),
+            (7, false, &["cnt"], &["div"]),
+            (16, true, &["rst_s"], &["div"]),
+        ];
+        for (width, copy, through, unfollowed) in cases {
+            let model = tied(
+                &behind_a_divider(*width, false, *copy),
+                &[("rst_n", 0)],
+                &[],
+            );
+            let held = held_in_reset(&model, &atoms(&["cnt"])).expect("held");
+            assert_eq!(held.through, *through, "{width} bits, a copy: {copy}");
+            assert_eq!(held.unfollowed, *unfollowed, "{width} bits, a copy: {copy}");
+            let note = held_in_reset_note(&held);
+            assert_eq!(note.kind, HELD_IN_RESET);
+            assert_eq!(
+                note.summary.contains("run on their own"),
+                !unfollowed.is_empty(),
+                "{}",
+                note.summary
+            );
+            if !unfollowed.is_empty() {
+                for part in ["`rst_n`", "div", "6 bits", "--reset rst_n=low|high"] {
+                    assert!(note.summary.contains(part), "`{part}` in {}", note.summary);
+                }
             }
         }
     }

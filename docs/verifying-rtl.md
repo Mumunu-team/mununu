@@ -175,9 +175,16 @@ restriction) or `cube-ladder`; `exact_abstention` is the typed reason when the l
 (`bit-cap`, `arena-overflow`, `iteration-budget`, `latency`, `arena-safety`, …). When the
 ladder answers `unknown`, `ladder_stop` says where it stopped (mununu#1384): a target that is
 not an equality, predicates given on a design with wide arithmetic, an error of its refinement
-loop (with the error), more predicates free at the start of a run than it enumerates, or an
+loop (with the error), more predicates free at the start of a run than it enumerates (counted
+by what they read: a register with no start value or an input, for which the remedy is a reset
+written or declared; a memory's content or a wire, whose start value the ladder does not
+compute, a mununu limitation whatever the reset writes there, mununu#1483), or an
 abstraction still undecided at a start state — each with what the request can change, or that
-it is a limit. An input error (a target that is not a register comparison, a model that does
+it is a limit. A `violated` of the ladder is a refutation on its abstraction and carries no
+counterexample; `engine` says it was the ladder. Where one step of the abstraction may go to
+several cubes and the design's own state decides which (a branch a memory read takes), the
+ladder refutes only when every such cube is refuted: it answered `violated` on a correct
+design whose one branch led to a trap until mununu#1483, and answers `unknown` there now. An input error (a target that is not a register comparison, a model that does
 not parse, a name the design does not have) is an error with and without `--refine`,
 `--partition` and `--discover-assumptions`. Within
 the cap the deciding width is the cone's *shape*, not its bit count — see
@@ -1230,26 +1237,42 @@ leaving a run: a BTOR2 `constraint` that is never true (`btor2 verify`,
 `btor2 verify-recoverability`, `btor2 verify-liveness`), a `--fairness` atom that never recurs
 (`btor2 verify-liveness`, `sv verify-liveness`) and a `@mununu_assume GF` atom on this verb still
 give `holds` with nothing said (a mununu limitation); `btor2 verify-liveness --justice` is `holds`
-when no fair path exists, which is the HWMCC reading. `sv verify-liveness` does not apply the
-design's `assume` statements and does not say so (a mununu limitation).
+when no fair path exists, which is the HWMCC reading.
 
-**`sv verify-recoverability` reads the `assume` statements of the file** (mununu#1468). An
-assumption constrains every proof run on the file that carries it, so each one is applied or
-the verdict is withheld:
+**The verbs that take their property from the request read the `assume` statements of the
+file** (mununu#1468, mununu#1476; the ruling of 2026-12-31). An assumption constrains every proof
+run on the file that carries it, so on `sv verify-recoverability`, `sv verify-liveness` and
+`sv check-fsm` each one is applied or the verdict is withheld, `holds` and `violated` alike. One
+reader sorts them ([`read_assumptions`](../crates/mununu-core/src/adapter/sv_verify.rs)):
 
-| the assumption | on this verb |
+| the assumption | how it is read |
 |---|---|
-| its whole body holds one-bit inputs at 0 or 1 at every cycle (`assume property (!done)`, `en == 1'b1`, `!a && b`) | applied: each input is tied for the run, as `--pin` ties it. An `assumptions-applied` note lists the assumptions, and the inputs are among the pins of the run |
-| the same, against a `--pin` or against the inactive level of a declared reset, on a signal that is no one-bit input, or on an input a falling-edge register reads | not applied |
-| anything else (a disjunction, an implication, a sequence, `$past`, a comparison of two signals, an immediate `assume`, one the translator does not carry) | not applied |
+| its whole body holds one-bit inputs at 0 or 1 at every cycle (`assume property (!done)`, `en == 1'b1`, `!a && b`) | a tie: each input is tied for the run, as `--pin` ties it |
+| the same, against a `--pin` or against the inactive level of a declared reset, or on an input a falling-edge register reads | not applied |
+| any other invariant (`a \|\| !b`, a comparison, a register; also what a `disable iff` makes of an invariant) and an implication over a fixed number of cycles with no `disable iff` (`a \|=> b`, `a ##1 b \|=> c`), over signals of the design as written | through the signal `mununu_assume_ok`, as `sv verify-auto` applies it |
+| an implication under a `disable iff`, an assumption with `$past` or with an expression the translator names, an unbounded sequence, a liveness assumption, an immediate `assume`, one the translator does not carry, any of the third row on a design clocked on both edges | not applied |
 
-When an assumption is not applied the verdict is `unknown`, whatever the engines answered,
-with no counterexample, and an `assumptions-not-applied` note (a soundness caveat) names each
-one with the reason. `AG EF target` is neither kept nor refuted by removing runs, so neither
-verdict of the model without the assumption is a verdict of the design under it. To get a
-verdict, write the assumption as a tie when that is what it means, or run on a copy of the
-source without the `assume` statements the question does not need. Until mununu#1468 no
-assumption was read here and nothing said so.
+| the verb | a tie | through the signal |
+|---|---|---|
+| `sv verify-recoverability` | applied | applied: `AG EF target` is decided on the runs that keep the assumptions, by the exact engine alone (the predicate-cube ladder does not read the signal; when the exact engine gives no verdict, `ladder_stop` says so) |
+| `sv verify-recoverability --refine` | applied | not applied: run without `--refine` |
+| `sv verify-liveness --request … --grant …`, with or without `--fairness` | applied | applied: a request is owed its grant on the runs that keep the assumptions |
+| `sv verify-liveness --response` | applied | not applied: ask one pair at a time |
+| `sv check-fsm`, with or without `--liveness` | applied | not applied (a mununu limitation) |
+
+An `assumptions-applied` note lists what was applied and how; the tied inputs are among the
+pins of a recoverability run. When an assumption is not applied the verdict is withheld,
+whatever the engines answered, with no counterexample, and an `assumptions-not-applied` note
+(a soundness caveat) names each one with the reason: `unknown` on `sv verify-recoverability`,
+`inconclusive` on `sv verify-liveness` with no deciding member listed, and on `sv check-fsm`
+every register's verdict and `returns_to_reset` `unknown`, with the encodings the inventory
+had called unreachable or absorbing listed as `undecided`. When every run of the design breaks
+an applied assumption, `sv verify-recoverability` answers `unknown` and `ladder_stop` says the
+assumptions leave the design no run. To get a verdict, write the assumption in an applied form
+when that is what it means, or run on a copy of the source without the `assume` statements the
+question does not need. Until mununu#1468 no assumption was read on these verbs; until
+mununu#1476 `sv verify-liveness` and `sv check-fsm` read none and said nothing, and a request
+that starves only on a run the file's assumptions exclude was reported `violated`.
 
 **The report.** Assumptions never appear among `properties`, so `--expect-*`, `--fail-on` and the
 pass/fail totals count guarantees only. A note of kind `assumptions` lists what was applied: every
@@ -2404,7 +2427,11 @@ Every lift now reads the memories' shapes (`SIZE`, `OFFSET`, the index's width) 
 and, for an array its index can leave, makes each read `in_range ? read : free` — the free value
 counted by `x-read-as-free` like any other — and drops each write past the end. The range is
 tested on the address the design computes, so an `int` index at 13 is past the end and 16 is not
-slot 0 again. An array its index cannot leave is untouched. The `memory-past-the-end` note (Info)
+slot 0 again. An array its index cannot leave is untouched: by the index's width, and also when the
+address is the index widened (a zero-extension, a concatenation under constant zeros, a mux of
+such), as it is when another port of the same memory is addressed by a wider signal and the
+dump gives the memory that wider address (a 4-word memory read through a 2-bit index and
+cleared by a loop was reported guarded, and its read was free, until mununu#1483). The `memory-past-the-end` note (Info)
 says how many memories were guarded, how many reads are free and how many writes dropped; the
 tally is `diagnostics.memory_range` on the API.
 
@@ -2880,8 +2907,20 @@ When the enable comes from registers that run on their own (a free-running divid
 used as a clock enable: at most 6 bits of them, on a model of at most 4,000 lines), the
 simulation is run from each of their values and the results joined, so the copy is seen to
 take the tie when the divider ticks (mununu#1468: these were `holds` on
-`sv verify-recoverability`, and on every verb that reads the guard). A wider divider is not
-followed.
+`sv verify-recoverability`, and on every verb that reads the guard). Six bits is the bound that
+is followed value by value, and it is met in full: a value a register takes in the last
+followed cycle now reaches the registers behind it (a 6-bit divider was `holds`,
+mununu#1478).
+
+**Past the bound the verdict is withheld, not kept** (mununu#1478, the ruling of 2026-12-31).
+With a wider divider, or on a larger model, the registers that run on their own are taken at
+any value, and the question becomes: once the registers behind the enable have been written
+from the tie, is the design held in reset? When it is, a `holds` is `unknown` with
+`held-in-reset`, and the note says that mununu does not show the run gets there, names the
+registers it does not follow, and says what to declare. The right level is not withheld by
+this reading at any width. To get a verdict on a design whose divider is wider than 6 bits,
+declare the reset at the level of the RTL's reset branch; nothing else in the request changes
+the bound (a mununu limitation).
 
 **A tie an `assume` writes is the same tie** (mununu#1450). An applied assumption that holds a
 one-bit input at one value at every cycle is read as the pin it amounts to: `assume property
@@ -2914,11 +2953,10 @@ input at 1 at some cycle, and one that has it at 0?
 
 Not a tie: a signal wider than one bit, an internal net that follows no input, and an assumption
 `--assumes ignore` or `assumes=ignore` leaves out. The reading by what the assumptions imply is
-`sv verify-auto`'s. `sv verify-recoverability` applies an assumption that is nothing but ties in
-the bare forms as the pins they are, and so reads those the same way; an assumption in any
-other form is not applied there and the verdict is withheld (`assumptions-not-applied`,
-mununu#1468, [above](#sva-assume-statements-are-preconditions---assumes)). The other verbs do
-not apply source assumptions.
+`sv verify-auto`'s. `sv verify-recoverability`, `sv verify-liveness` and `sv check-fsm` apply an
+assumption that is nothing but ties in the bare forms as the pins they are, and so read those
+the same way; what they do with every other form is in the table
+[above](#sva-assume-statements-are-preconditions---assumes) (mununu#1468, mununu#1476).
 
 - engine: none. The three-valued simulation of the BTOR2 model (each bit 0, 1 or unknown), from
   every register unknown until the state repeats, at both levels of each tie that a register

@@ -411,8 +411,9 @@ const RESULT_READS: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/mununu-core/src/adapter/recoverability.rs",
-        1,
-        "the outcome of the exact engine's ladder (`LadderOutcome`)",
+        3,
+        "the outcome of the exact engine's ladder (`LadderOutcome`): the plain verb, the verb \
+         on the runs the assumptions keep, and the check that some run keeps them",
     ),
     (
         "crates/mununu-core/src/adapter/slang/verify_auto.rs",

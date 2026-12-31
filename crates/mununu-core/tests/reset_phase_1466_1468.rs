@@ -16,6 +16,9 @@
 //! (`adapter/btor2/held_in_reset.rs`),
 //! `x1468_the_notes_of_a_single_property_verb_are_read_by_the_strict_reading`
 //! (`run_verdict.rs`).
+//!
+//! mununu#1478 and mununu#1483 added theirs at the end of this file, on the same terms
+//! (`make verify-repro TEST=r1478_1483_`).
 
 use mununu_core::adapter::btor2::ast::{Node, Op};
 use mununu_core::adapter::btor2::both_edges::compose_clock_cycle;
@@ -162,4 +165,85 @@ fn r1466_1468_a_violated_recoverability_target_over_open_storage_is_a_strict_unk
         assert_eq!(run.outcome.as_str(), "violated", "`{cli}`");
         assert_eq!(run.strict_outcome.as_str(), "unknown", "`{cli}`");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// mununu#1478 and mununu#1483 — REPRODUCERS, on the same terms as the ones above: only API the
+// parent had (`held_in_reset`, `apply_pins`, `verify_recoverability_explained`), in a file no
+// fix touches, so `make verify-repro TEST=r1478_1483_` builds against the parent and fails
+// there. The class tables are beside the code:
+// `x1478_a_tie_behind_a_divider_is_seen_at_every_width` (`adapter/btor2/held_in_reset.rs`),
+// `x1483_a_hyper_must_edge_decides_a_modality_only_when_every_member_agrees`
+// (`mu_calculus/evaluator.rs`) and
+// `x1483_a_branch_a_memory_decides_is_not_refuted_by_the_branch_it_never_takes`
+// (`adapter/recoverability.rs`).
+// ---------------------------------------------------------------------------------------------
+
+/// `if (div == 0) rst_s <= rst_n;` behind a free-running divider of `width` bits that counts
+/// up or down, and a counter `cnt` that `rst_s` resets.
+fn behind_a_divider(width: u32, down: bool) -> String {
+    let step = if down { "sub" } else { "add" };
+    format!(
+        "1 sort bitvec 1\n2 sort bitvec {width}\n3 input 1 rst_n\n4 input 1 en\n\
+         5 state 2 div\n6 one 2\n7 {step} 2 5 6\n8 next 2 5 7\n9 zero 2\n10 eq 1 5 9\n\
+         11 state 1 rst_s\n12 ite 1 10 3 11\n13 next 1 11 12\n20 sort bitvec 2\n30 state 20 cnt\n\
+         31 zero 20\n32 one 20\n33 add 20 30 32\n34 ite 20 4 33 30\n35 ite 20 11 34 31\n\
+         36 next 20 30 35\n"
+    )
+}
+
+/// The wrong reset level behind a divider at the bound of what the simulation follows value
+/// by value (6 bits) and past it (7, 16), counting up and down. The parent saw the tie up to
+/// 5 bits: at 6 the copy was written in the last cycle followed exactly and the registers
+/// behind it never took it, and past 6 the divider was not followed at all, so `held_in_reset`
+/// was `None` and a `holds` of the run stood. The right level is not held at any width.
+#[test]
+fn r1478_1483_a_wrong_level_behind_a_divider_is_held_in_reset_at_every_width() {
+    let reads = ["cnt".to_string()];
+    for width in [5u32, 6, 7, 16] {
+        for down in [false, true] {
+            let model = behind_a_divider(width, down);
+            let wrong = held(&model, &[("rst_n".to_string(), 0)]);
+            let found = held_in_reset(&wrong, &reads)
+                .unwrap_or_else(|| panic!("{width} bits, down {down}: held in reset"));
+            assert_eq!(found.tie, "rst_n=0", "{width} bits, down {down}");
+            assert_eq!(found.registers, ["cnt"], "{width} bits, down {down}");
+            assert!(
+                held_in_reset(&held(&model, &active_low("rst_n")), &reads).is_none(),
+                "{width} bits, down {down}: the right level"
+            );
+        }
+    }
+}
+
+/// A correct design with a memory in the target's cone: `0 -go-> 1`,
+/// `1 -> (mem[ra] ? 3 : 2)`, `2 -done-> 0`, `3` a trap, and a memory of zeros nothing writes,
+/// so the trap branch is never taken and `st_q == 0` is recoverable from every reachable
+/// state. The memory sends the model past the exact engine to the predicate-cube ladder,
+/// whose abstraction knows only that state 1 steps into {2, 3}. The parent read the trap
+/// member as the step and answered `violated`, with no counterexample.
+#[test]
+fn r1478_1483_a_branch_a_memory_never_takes_does_not_refute_recoverability() {
+    use mununu_core::adapter::btor2::symbolic_bitblast::ExactSymbolicOptions;
+    use mununu_core::adapter::recoverability::{apply_pins, verify_recoverability_explained};
+    use mununu_core::verdict::PropertyVerdict;
+    const ROM_OF_ZEROS: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_n\n4 input 1 go\n\
+        5 input 1 done\n6 input 2 ra\n7 sort array 2 1\n8 state 7 mem\n9 zero 1\n10 init 7 8 9\n\
+        11 next 7 8 8\n12 read 1 8 6\n13 state 2 st_q\n14 zero 2\n15 one 2\n16 constd 2 2\n\
+        17 constd 2 3\n18 eq 1 13 14\n19 eq 1 13 15\n20 eq 1 13 16\n21 ite 2 4 15 14\n\
+        22 ite 2 12 17 16\n23 ite 2 5 14 16\n24 ite 2 20 23 17\n25 ite 2 19 22 24\n\
+        26 ite 2 18 21 25\n27 ite 2 3 26 14\n28 next 2 13 27\n";
+    let tied = apply_pins(ROM_OF_ZEROS, &active_low("rst_n"), &[], &[]).expect("tied");
+    let (verdict, _) = verify_recoverability_explained(
+        &tied.btor2,
+        "st_q == 0",
+        &[],
+        &ExactSymbolicOptions::default(),
+    )
+    .expect("the verb runs");
+    assert_ne!(
+        verdict,
+        PropertyVerdict::Violated,
+        "the design is correct: the trap branch needs a word that is 1, and every word is 0"
+    );
 }

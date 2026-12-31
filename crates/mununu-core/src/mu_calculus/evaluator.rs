@@ -118,6 +118,84 @@ fn transition_target_in_set_box<S: IdStorage, L: IdStorage>(
         .unwrap_or(false)
 }
 
+/// Does a `[]` step along `transition` stay inside `targets`, for the bound being computed?
+///
+/// A hyper-must edge `s ⤳ T` says every concrete state of `s` has a successor in SOME member
+/// of `T`, and not which. The two bounds of `[]φ` therefore read `T` differently, and the
+/// bound is carried by `modality_filter` (`modal_image`: the definite-true pass ranges over
+/// every edge, the not-false pass over the must edges):
+///
+/// - definite-true (`All`): the step is good only if EVERY member of `T` is in `targets`;
+/// - not-false (`MustOnly`): the step refutes `[]φ` only if NO member of `T` is in `targets`,
+///   so it stays good while SOME member is.
+///
+/// SOUNDNESS: the not-false pass read `T` as the definite-true pass does until mununu#1483, so
+/// one definitely-false member of `T` made `[]φ` definitely false: a `violated` for
+/// `AG EF target` on a design whose one branch out of a cube reaches a trap and whose
+/// other does not (measured on a memory read that never takes the trap branch). This is
+/// the dual of the `<>` fix of 2026-07-11 (`hyper_must_diamond_is_universal_not_existential`).
+/// The cases (one, the other, both, neither member in `targets` × `[]` and `<>`) are pinned by
+/// `x1483_a_hyper_must_edge_decides_a_modality_only_when_every_member_agrees`. A `Sharp`, a
+/// `MayOnly` and a one-member edge read the same under both bounds.
+#[inline]
+fn box_step_stays_in<S: IdStorage, L: IdStorage>(
+    transition: &Transition<S, L>,
+    targets: &BitVec<usize, Lsb0>,
+    modality_filter: TransitionModalityFilter,
+) -> bool {
+    match modality_filter {
+        TransitionModalityFilter::All => transition_target_in_set_box(transition, targets),
+        TransitionModalityFilter::MustOnly => transition_target_in_set_diamond(transition, targets),
+    }
+}
+
+/// The successors a bounded `[]` walk follows along `transition`, for the bound being computed.
+///
+/// A hyper-must edge of several members promises a successor in one of them and names none.
+/// On the definite-true pass (`All`) the walk therefore follows EVERY member; on the not-false
+/// pass (`MustOnly`) it can refute nothing through the edge and follows none. Any other edge
+/// is its one target.
+///
+/// SOUNDNESS: both readings only move a verdict towards `unknown` (fewer definite `true` on
+/// the first pass, fewer definite `false` on the second), the same direction as
+/// [`box_step_stays_in`]; the walk used to follow the edge's first member on both passes, as
+/// if the edge promised it (mununu#1483). Pinned by
+/// `x1483_a_hyper_must_edge_decides_a_modality_only_when_every_member_agrees`.
+fn bounded_box_successors<S: IdStorage, L: IdStorage>(
+    transition: &Transition<S, L>,
+    modality_filter: TransitionModalityFilter,
+) -> smallvec::SmallVec<[StateId<S>; 4]> {
+    match transition.modality() {
+        TransitionModality::MustHyperOnly(members) if members.len() > 1 => match modality_filter {
+            TransitionModalityFilter::All => (**members).clone(),
+            TransitionModalityFilter::MustOnly => smallvec::SmallVec::new(),
+        },
+        _ => smallvec::smallvec![transition.target()],
+    }
+}
+
+/// A hyper-must edge of several members on the definite-true pass of a bounded `<>`: it
+/// promises a successor in one of its members and names none, so the bounded walk — which
+/// follows one recorded target per edge — can establish nothing through it and leaves it out.
+///
+/// SOUNDNESS: leaving a must edge out of the definite-true pass only loses definite `true`
+/// (mununu#1483; the walk used to follow the first member as if the edge promised it). The
+/// not-false pass still follows the first member only, which is exact where the model also
+/// carries a may edge to each member, as the predicate-cube lift's does
+/// (`kmts_lift`: the hyper edge is added beside the may edges). Pinned by
+/// `x1483_a_hyper_must_edge_decides_a_modality_only_when_every_member_agrees`.
+#[inline]
+fn promises_no_one_member<S: IdStorage, L: IdStorage>(
+    transition: &Transition<S, L>,
+    modality_filter: TransitionModalityFilter,
+) -> bool {
+    matches!(modality_filter, TransitionModalityFilter::MustOnly)
+        && matches!(
+            transition.modality(),
+            TransitionModality::MustHyperOnly(members) if members.len() > 1
+        )
+}
+
 // Type alias to reduce complexity in function signatures
 type TransitionGroupMap<'a, S, L> = HashMap<String, Vec<(&'a Transition<S, L>, usize)>>;
 
@@ -2425,11 +2503,7 @@ where
                 // Group now contains (transition, index) pairs, so guard predicates are already checked
                 for group in uncontrollable_groups.values() {
                     for (trans, _idx) in group {
-                        if !targets
-                            .get(trans.target().index())
-                            .map(|bit| *bit)
-                            .unwrap_or(false)
-                        {
+                        if !box_step_stays_in(trans, targets, modality_filter) {
                             return false;
                         }
                     }
@@ -2469,7 +2543,7 @@ where
 
                         // R.6.4 — Box aggregation over hyper-must targets.
                         if !in_uncontrollable_group
-                            && !transition_target_in_set_box(transition, targets)
+                            && !box_step_stays_in(transition, targets, modality_filter)
                         {
                             return false;
                         }
@@ -2493,7 +2567,7 @@ where
                             continue;
                         }
                         // R.6.4 — Box aggregation over hyper-must targets.
-                        if !transition_target_in_set_box(transition, targets) {
+                        if !box_step_stays_in(transition, targets, modality_filter) {
                             return false;
                         }
                     }
@@ -2516,7 +2590,7 @@ where
                 // R.6.4 — Box aggregation over hyper-must targets.
                 for group in uncontrollable_groups.values() {
                     for (trans, _idx) in group {
-                        if !transition_target_in_set_box(trans, targets) {
+                        if !box_step_stays_in(trans, targets, modality_filter) {
                             return false;
                         }
                     }
@@ -2543,7 +2617,7 @@ where
                         continue;
                     }
                     // R.6.4 — Box aggregation over hyper-must targets.
-                    let target_ok = transition_target_in_set_box(transition, targets);
+                    let target_ok = box_step_stays_in(transition, targets, modality_filter);
                     if let Some(parts) = guard_parts
                         && !parts.matches_next(transition.target().index())
                     {
@@ -2591,7 +2665,7 @@ where
                         continue;
                     }
                     // R.6.4 — Box aggregation over hyper-must targets.
-                    if !transition_target_in_set_box(transition, targets) {
+                    if !box_step_stays_in(transition, targets, modality_filter) {
                         return false;
                     }
                 }
@@ -2643,6 +2717,9 @@ where
             // Sub-group by full label set (not just uncontrollable labels)
             let mut label_set_groups: TransitionGroupMap<'_, S, L> = HashMap::new();
             for (trans, idx) in group {
+                if promises_no_one_member(trans, modality_filter) {
+                    continue;
+                }
                 let full_label_set = self.transition_label_set(trans);
                 let key = full_label_set.join(",");
                 label_set_groups.entry(key).or_default().push((trans, *idx));
@@ -2732,7 +2809,9 @@ where
                 }
                 // A.1 — the diamond ranges only over filter-admitted edges (must-edges
                 // when `MustOnly`) for the definite lower bound.
-                if !modality_filter.allows(transition) {
+                if !modality_filter.allows(transition)
+                    || promises_no_one_member(transition, modality_filter)
+                {
                     continue;
                 }
                 // Check if this controllable transition is in an uncontrollable group
@@ -2792,7 +2871,9 @@ where
                 }
                 // A.1 — the diamond BFS ranges only over filter-admitted edges
                 // (must-edges under `MustOnly`) for the definite lower bound.
-                if !modality_filter.allows(transition) {
+                if !modality_filter.allows(transition)
+                    || promises_no_one_member(transition, modality_filter)
+                {
                     continue;
                 }
                 let next = transition.target();
@@ -2860,19 +2941,21 @@ where
         // Group now contains (transition, index) pairs, so guard predicates are already checked
         for group in uncontrollable_groups.values() {
             for (trans, _idx) in group {
-                if !bit_is_set(targets, trans.target().index()) {
-                    return false;
-                }
-                if bound > 1
-                    && !self.modal_forall_bounded(
-                        trans.target(),
-                        guard,
-                        targets,
-                        bound - 1,
-                        modality_filter,
-                    )
-                {
-                    return false;
+                for next in bounded_box_successors(trans, modality_filter) {
+                    if !bit_is_set(targets, next.index()) {
+                        return false;
+                    }
+                    if bound > 1
+                        && !self.modal_forall_bounded(
+                            next,
+                            guard,
+                            targets,
+                            bound - 1,
+                            modality_filter,
+                        )
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -2900,19 +2983,21 @@ where
                 };
 
                 if !in_uncontrollable_group {
-                    if !bit_is_set(targets, transition.target().index()) {
-                        return false;
-                    }
-                    if bound > 1
-                        && !self.modal_forall_bounded(
-                            transition.target(),
-                            guard,
-                            targets,
-                            bound - 1,
-                            modality_filter,
-                        )
-                    {
-                        return false;
+                    for next in bounded_box_successors(transition, modality_filter) {
+                        if !bit_is_set(targets, next.index()) {
+                            return false;
+                        }
+                        if bound > 1
+                            && !self.modal_forall_bounded(
+                                next,
+                                guard,
+                                targets,
+                                bound - 1,
+                                modality_filter,
+                            )
+                        {
+                            return false;
+                        }
                     }
                 }
             }
@@ -2939,15 +3024,16 @@ where
                     if !modality_filter.allows(transition) {
                         continue;
                     }
-                    let next = transition.target();
-                    if !bit_is_set(targets, next.index()) {
-                        return false;
-                    }
-                    let next_depth = depth + 1;
-                    if next_depth <= bound && !visited[next.index()][next_depth as usize] {
-                        visited[next.index()][next_depth as usize] = true;
-                        if next_depth < bound {
-                            queue.push_back((next, next_depth));
+                    for next in bounded_box_successors(transition, modality_filter) {
+                        if !bit_is_set(targets, next.index()) {
+                            return false;
+                        }
+                        let next_depth = depth + 1;
+                        if next_depth <= bound && !visited[next.index()][next_depth as usize] {
+                            visited[next.index()][next_depth as usize] = true;
+                            if next_depth < bound {
+                                queue.push_back((next, next_depth));
+                            }
                         }
                     }
                 }
@@ -6214,6 +6300,97 @@ mod modal_trit_draft_tests {
             "◇p at s0 must be definite-True when ALL hyper-targets satisfy p (the legitimate \
              guarantee — the fix must not over-abstain)."
         );
+    }
+
+    /// mununu#1483 — a hyper-must edge `s0 ⤳ {s1, s2}` promises a successor in ONE of its
+    /// members and does not say which. So it decides a modality at `s0` only when both
+    /// members agree: `[]p` is definitely false only if `p` is false at both, `<>p` definitely
+    /// true only if `p` is true at both; with the members split the answer is `unknown`. The
+    /// `[]` row with `p` at one member read `false` until this fix — the not-false pass of
+    /// `[]` asked for every member where one is enough — and that single wrong `false` is what
+    /// made `AG EF target` VIOLATED on a design whose one branch reaches a trap. The table is
+    /// every placement of `p` over the two members × `[]`, `<>` × the plain and the bounded step.
+    #[test]
+    fn x1483_a_hyper_must_edge_decides_a_modality_only_when_every_member_agrees() {
+        use crate::mu_calculus::trit::Trit;
+        use smallvec::smallvec;
+        // `s0 ⤳ {s1, s2}` beside the two may edges the predicate-cube lift emits with it.
+        let mut builder = Clts::<DefaultStateIdx, DefaultLabelIdx>::builder();
+        builder.state("s0").state("s1").state("s2").initial("s0");
+        let act = builder.labels().intern(["act"]).expect("intern act");
+        let s0 = builder.state_id_or_insert("s0").expect("s0");
+        let s1 = builder.state_id_or_insert("s1").expect("s1");
+        let s2 = builder.state_id_or_insert("s2").expect("s2");
+        builder.transition_ids_with_modality(s0, &[act], s1, TransitionModality::MayOnly);
+        builder.transition_ids_with_modality(s0, &[act], s2, TransitionModality::MayOnly);
+        builder.transition_ids_with_modality(
+            s0,
+            &[act],
+            s1,
+            TransitionModality::must_hyper(smallvec![s1, s2]),
+        );
+        builder.transition_ids(s1, &[act], s1);
+        builder.transition_ids(s2, &[act], s2);
+        let clts = builder.build().expect("build");
+        let (s0, s1, s2) = (s0.index(), s1.index(), s2.index());
+
+        // (p at s1, p at s2) → the verdict at s0 of `[]p`, of `<>p`, and of their bounded
+        // forms. A bounded step follows one recorded target per edge, so it decides nothing
+        // through an edge that names no one successor: the bounded `<>` is not `true` and the
+        // bounded `[]` not `false` where the plain steps, which read every member, are. The
+        // may edges to both members still decide the other bound of each.
+        let table = [
+            (
+                (true, true),
+                Trit::True,
+                Trit::True,
+                Trit::True,
+                Trit::Unknown,
+            ),
+            (
+                (true, false),
+                Trit::Unknown,
+                Trit::Unknown,
+                Trit::Unknown,
+                Trit::Unknown,
+            ),
+            (
+                (false, true),
+                Trit::Unknown,
+                Trit::Unknown,
+                Trit::Unknown,
+                Trit::Unknown,
+            ),
+            (
+                (false, false),
+                Trit::False,
+                Trit::False,
+                Trit::Unknown,
+                Trit::False,
+            ),
+        ];
+        for ((at_s1, at_s2), boxed, diamond, bounded_box, bounded_diamond) in table {
+            let mut p = bv(&[false, false, false]);
+            p.set(s1, at_s1);
+            p.set(s2, at_s2);
+            let env = Environment::new(clts.state_count()).with_predicate("p", p);
+            for (formula, expected) in [
+                ("[ labels = {act} ] p", boxed),
+                ("< labels = {act} > p", diamond),
+                ("[ ( steps <= 1 ) ] p", bounded_box),
+                ("< ( steps <= 1 ) > p", bounded_diamond),
+            ] {
+                let parsed = parser::parse(formula).expect("parse");
+                let verdict =
+                    evaluate_tri_with_options(&parsed, &clts, &env, &EvaluationOptions::default())
+                        .expect("eval");
+                assert_eq!(
+                    verdict.verdict_at(s0),
+                    expected,
+                    "`{formula}` at s0 with p at s1: {at_s1}, at s2: {at_s2}"
+                );
+            }
+        }
     }
 
     /// R.6.3 — dual fix on the Box side: `[]false` over a CLTS where

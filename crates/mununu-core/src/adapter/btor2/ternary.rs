@@ -52,9 +52,14 @@ pub(crate) const SETTLE_CYCLES: usize = 64;
 /// The passes of the widening that follows; past it every register is left unknown.
 const WIDEN_PASSES: usize = 256;
 
+/// The passes that follow the widening, each one step of the model from the widened state
+/// ([`Sim::settle`]): a register behind one that got its value in the last exact cycles gets
+/// its own.
+const NARROW_PASSES: usize = SETTLE_CYCLES;
+
 /// The most bits of registers that run on their own that [`Sim::settle_from_any`] simulates
 /// value by value: a divider with a longer period does not tick within [`SETTLE_CYCLES`].
-const SPLIT_BITS: u32 = 6;
+pub(crate) const SPLIT_BITS: u32 = 6;
 
 /// The largest model, in lines, [`Sim::settle_from_any`] simulates value by value.
 const SPLIT_LINES: usize = 4_000;
@@ -510,7 +515,9 @@ impl<'a> Sim<'a> {
 
     /// Simulate from `start` with `held` tied until the state repeats, at most
     /// [`SETTLE_CYCLES`] cycles; then leave unknown every bit that still changes, until
-    /// nothing does.
+    /// nothing does; then step the model from that state, at most [`NARROW_PASSES`] times,
+    /// which gives a value back to each bit the widening left unknown and that has one
+    /// whatever the bits still changing are (mununu#1478).
     // SOUNDNESS: over-approximate. Let s0, s1, … be any run of the model that starts in a
     // state `start` covers, with the inputs of `held` at their values. By the soundness of
     // [`Sim::eval`], after k exact steps the result covers s_k. If the exact simulation
@@ -521,8 +528,16 @@ impl<'a> Sim<'a> {
     // several cycles of reset has its value, a counter that runs during reset and a register
     // that loads an input during reset are unknown, and unknown is every value. Starting
     // from every register unknown the exact steps only ever learn bits, so the result is the
-    // bits the tie fixes from any state. Cases and the test that pins them:
-    // `x1448_the_reset_is_applied_until_the_design_settles` (reset_init.rs).
+    // bits the tie fixes from any state. The steps after the widening keep the argument:
+    // the widened state T covers s_j for every j >= N, so by the soundness of [`Sim::eval`]
+    // step(T) covers s_j for every j >= N + 1, and k steps cover every j >= N + k; each is
+    // still "the design once the tie has been applied long enough". Before them a register
+    // that got its value in exact cycle 64 left the registers behind it unknown for good,
+    // because the widening only ever loses bits: a reset sampled when a 6-bit divider ticks
+    // was seen one cycle too late for the register it resets (mununu#1478). Cases and the
+    // tests that pin them: `x1448_the_reset_is_applied_until_the_design_settles`
+    // (reset_init.rs), `x1478_a_value_learnt_in_the_last_exact_cycle_reaches_what_reads_it`
+    // (here).
     pub fn settle(&self, start: State, held: &HashMap<Nid, Word>) -> Settled {
         let mut state = start;
         for cycle in 0..SETTLE_CYCLES {
@@ -548,6 +563,13 @@ impl<'a> Sim<'a> {
                 })
                 .collect();
             if widened == state {
+                for _ in 0..NARROW_PASSES {
+                    let after = self.step(&state, held);
+                    if after == state {
+                        break;
+                    }
+                    state = after;
+                }
                 return Settled {
                     state,
                     cycles: SETTLE_CYCLES,
@@ -616,6 +638,46 @@ impl<'a> Sim<'a> {
         self.cells.iter().filter(|c| set.contains(&c.nid)).collect()
     }
 
+    /// The registers that run on their own and that `plain`, the settled state from every
+    /// register unknown, leaves unknown: what [`Sim::settle_from_any`] splits on.
+    fn open_autonomous(
+        &self,
+        plain: &State,
+        held: &HashMap<Nid, Word>,
+        ties: &[Nid],
+    ) -> Vec<&Cell> {
+        let outside: std::collections::HashSet<Nid> =
+            ties.iter().copied().chain(held.keys().copied()).collect();
+        self.autonomous(&outside)
+            .into_iter()
+            .filter(|c| !held.contains_key(&c.nid))
+            .filter(|c| plain.get(&c.nid).is_none_or(|w| known(w).is_none()))
+            .collect()
+    }
+
+    /// Whether [`Sim::settle_from_any`] leaves a split of `bits` bits on a model of `lines`
+    /// lines undone.
+    fn past_the_split(bits: u32, lines: usize) -> bool {
+        bits > SPLIT_BITS || lines > SPLIT_LINES
+    }
+
+    /// mununu#1478 — the registers that run on their own and that [`Sim::settle_from_any`]
+    /// does NOT follow value by value under `held` and `ties`: more than [`SPLIT_BITS`] bits
+    /// of them together, or a model past [`SPLIT_LINES`] lines. Empty when it follows them
+    /// all, and when there is none. A register written under an enable one of these drives
+    /// is unknown in [`Sim::settle_from_any`] whatever the tie's level, so a reader that
+    /// compares the two levels must not read "unknown at both" as "the tie does nothing to
+    /// it" (the held-in-reset guard reads them through [`Sim::closed_from_nothing`] then).
+    pub fn not_followed(&self, held: &HashMap<Nid, Word>, ties: &[Nid]) -> Vec<Nid> {
+        let plain = self.settle(self.any_state(), held).state;
+        let open = self.open_autonomous(&plain, held, ties);
+        let bits: u32 = open.iter().map(|c| c.width).sum();
+        if bits == 0 || !Self::past_the_split(bits, self.file.lines.len()) {
+            return Vec::new();
+        }
+        open.iter().map(|c| c.nid).collect()
+    }
+
     /// The registers once the design has run long enough with `held` tied, from any state:
     /// [`Sim::settle`] from every register unknown, and, when that leaves unknown a few
     /// registers that run on their own (at most [`SPLIT_BITS`] bits of them), the join of the
@@ -632,16 +694,9 @@ impl<'a> Sim<'a> {
     // (held_in_reset.rs).
     pub fn settle_from_any(&self, held: &HashMap<Nid, Word>, ties: &[Nid]) -> State {
         let plain = self.settle(self.any_state(), held).state;
-        let outside: std::collections::HashSet<Nid> =
-            ties.iter().copied().chain(held.keys().copied()).collect();
-        let open: Vec<&Cell> = self
-            .autonomous(&outside)
-            .into_iter()
-            .filter(|c| !held.contains_key(&c.nid))
-            .filter(|c| plain.get(&c.nid).is_none_or(|w| known(w).is_none()))
-            .collect();
+        let open = self.open_autonomous(&plain, held, ties);
         let bits: u32 = open.iter().map(|c| c.width).sum();
-        if bits == 0 || bits > SPLIT_BITS || self.file.lines.len() > SPLIT_LINES {
+        if bits == 0 || Self::past_the_split(bits, self.file.lines.len()) {
             return plain;
         }
         let mut joined: Option<State> = None;
@@ -1302,5 +1357,46 @@ mod tests {
         // From any contents, the written word alone is known.
         let from_any = sim.settle(sim.any_state(), &held).state;
         assert_eq!(from_any[&6], vec![BX, BX, B1, B1, BX, BX, BX, BX]);
+    }
+
+    /// mununu#1478 — what varies: the exact cycle at which a register gets its value, against
+    /// the [`SETTLE_CYCLES`] simulated exactly. `r` is written when a 6-bit counter that runs
+    /// on its own is 0, `q` copies `r`, `p` copies `q`. From the counter at 1 the write is in
+    /// exact cycle 64, the last one, so `q` and `p` have their values one and two cycles
+    /// after the exact cycles end.
+    ///
+    /// | the counter starts at | `r` known in exact cycle | `q`, `p` before | now |
+    /// |---|---|---|---|
+    /// | 0 | 1 | known | known |
+    /// | 2 | 63 | `q` known, `p` unknown | known |
+    /// | 1 | 64 | unknown | known |
+    ///
+    /// Before the fix the widening that follows the exact cycles kept `q` and `p` unknown for
+    /// good: a join never gives a bit back.
+    #[test]
+    fn x1478_a_value_learnt_in_the_last_exact_cycle_reaches_what_reads_it() {
+        let model = "1 sort bitvec 1\n2 sort bitvec 6\n3 state 2 div\n4 one 2\n\
+                     5 add 2 3 4\n6 next 2 3 5\n7 zero 2\n8 eq 1 3 7\n9 state 1 r\n\
+                     10 one 1\n11 ite 1 8 10 9\n12 next 1 9 11\n13 state 1 q\n\
+                     14 next 1 13 9\n15 state 1 p\n16 next 1 15 13\n";
+        let file = parser::parse(model).expect("parses");
+        let sim = Sim::new(&file);
+        for start in [0u64, 2, 1] {
+            let mut state = sim.any_state();
+            state.insert(3, (0..6).map(|i| u8::from(start >> i & 1 == 1)).collect());
+            let settled = sim.settle(state, &HashMap::new());
+            assert!(
+                !settled.stable,
+                "the counter never repeats within the bound"
+            );
+            for (cell, name) in [(9, "r"), (13, "q"), (15, "p")] {
+                assert_eq!(
+                    settled.state[&cell],
+                    vec![B1],
+                    "`{name}`, the counter from {start}"
+                );
+            }
+            assert_eq!(settled.state[&3], vec![BX; 6], "the counter keeps running");
+        }
     }
 }
