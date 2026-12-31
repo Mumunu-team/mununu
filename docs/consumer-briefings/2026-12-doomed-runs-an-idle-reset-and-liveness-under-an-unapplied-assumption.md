@@ -55,6 +55,7 @@ mununu sv verify-auto dut.sv --reset rst_n=low --json | jq '.notes[] | select(.k
 - **Classes:** `doomed-prefix-read-as-a-run` (new), `cover-body-path-quantifier`, `vacuous-pass` and `note-explains-another-cause` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Engines:** `exact-symbolic` (full-state ROBDD, bit-blast μ-fixpoint) decides the recovery questions and the question behind the new note; the predicate-cube ladder abstains on a constrained model. The other changes ask no engine anything.
 - **Tests:** `x1498_a_state_that_can_no_longer_keep_an_assumption_is_on_no_run`, `an_existential_property_reads_the_sampled_cycle0_input_existentially`, `x1476_a_liveness_holds_proved_without_an_assumption_is_kept_and_a_violated_is_not`, `x1410_a_liveness_violated_from_a_free_start_is_a_strict_unknown_on_every_form`, `x1465_a_failure_the_disable_masks_on_every_run_is_noted`.
+- **Measured:** on SystemVerilog lifts with a dry-run build, the build before this change beside it: a recovery that dooms the run, with the break 2 cycles after the choice, `holds` before and `violated` after; a design stuck only after such a choice, with 2, 3 and 5 cycles, `violated` before and `holds` after; no verdict moved with 0 and 1.
 - **Image-sweep:** owed on the pull request's head.
 
 ## Not covered here
