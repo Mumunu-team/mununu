@@ -472,14 +472,26 @@ fn exact_counterexample_from_lasso(
 /// An exact-engine witness (stall lasso / trap path) of `btor2` as a raw
 /// [`crate::trace::Trace`], each cell at its real width: the counterexample the recoverability
 /// verbs report, built the way `sv verify-auto` builds an `AG EF` row's.
+///
+/// mununu#1460 — with the signals `formula` reads that are a function of the registers and
+/// inputs, as on a row of `sv verify-auto` ([`crate::trace::TraceNames::attach_signals`]), under
+/// the model's names; the caller's [`crate::trace::TraceNames::tidy`] gives them the design's.
 pub(crate) fn lasso_trace(
     lasso: crate::adapter::btor2::symbolic_bitblast::StallLasso,
     btor2: &str,
+    formula: &str,
 ) -> crate::trace::Trace {
-    counterexample_trace(
-        &exact_counterexample_from_lasso(lasso, &cell_widths_of(btor2)),
-        false,
-    )
+    let c = exact_counterexample_from_lasso(lasso, &cell_widths_of(btor2));
+    let mut trace = counterexample_trace(&c, false);
+    if let Ok(file) = crate::adapter::btor2::parser::parse(btor2) {
+        let names = crate::trace::TraceNames {
+            model: Some(crate::trace::TraceModel(std::sync::Arc::new(file))),
+            ..Default::default()
+        };
+        let states: Vec<_> = c.prefix.iter().chain(&c.cycle).cloned().collect();
+        names.attach_signals(&mut trace, &slice_seeds(formula), &states, &c.inputs);
+    }
+    trace
 }
 
 /// A counterexample as a [`crate::trace::Trace`] under the lift's own cell names, not yet tidied;

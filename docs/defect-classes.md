@@ -1015,7 +1015,7 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 | a register with a declaration initialiser | the simulator runs the initialiser; compared | already correct |
 | a register nothing initialises (the model starts it at any value), no reset declared or one that does not reach it | the trace's start value is written into it, the design settled, then compared; the bench prints how many it wrote (was: compared against the simulator's power-up value) | mununu#1347 |
 | the same, wider than 64 bits or with a name the bench cannot spell | not written; listed in `skipped` with that reason | mununu#1347 |
-| a register behind an asynchronous reset the run did not declare (its name is on the reset mux, mununu#1346) | the path lists it under the model's name with its start value (mununu#1459); the bench does not write that value to the design's register: open | mununu#1475 |
+| a register behind an asynchronous reset the run did not declare (its name is on the reset mux, mununu#1346) | the path lists it under the model's name with its start value (mununu#1459); when the property reads the design's name for it, the bench writes the register from that signal at step 0 (mununu#1475); when it does not, the bench has no name to write: a mununu limitation | mununu#1475 |
 | a register inside a generate loop or under an instance of an instance array | read through Verilator's name for the scope and compared (was: called "not an RTL signal", never compared) — see `replay-result-reading` | mununu#1207 |
 | a memory's words | open: not listed by the free-start pass as registers | — |
 
@@ -1118,14 +1118,18 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 | a cell the verifier added (`$past` shadow, slice, monitor latch) | shown under `monitor` |
 | a function of cells and inputs: combinational logic, a register behind the mux of a free input (an undeclared asynchronous reset), an output written negated | shown under `signals` where the step's values fix it, else named in `signal_gaps` (mununu#1369) |
 | the same, when it reads a register the design gives no name | the path lists the register under the model's name (`state_<nid>`), so the signal has a value at every step (mununu#1459). What varies there is the producer of the path: native BMC, the witness replay of a bit-level member, Boolector (all three through `parser::path_cell_name`), the exact engine's lasso and trap path (already listed). Boolector also gave no inputs for the failing cycle; it gives them now |
-| readers of a path that meet a cell under the model's name | the path shortener finds it by that name; the Verilator bench leaves it out of the comparison, the port list and the wave file and says why (it has no design signal to read); the bench does not write its start value — open, mununu#1475 |
+| readers of a path that meet a cell under the model's name | the path shortener finds it by that name; the Verilator bench leaves it out of the comparison, the port list and the wave file and says why (it has no design signal to read); its start value reaches the simulator through the signal that reads it (mununu#1475) |
 | a name the model does not have | not shown; an atom over it is refused before any engine runs (`atom-binds-to-nothing`) |
-| readers other than `sv verify-auto`'s row trace: the liveness and recoverability verbs, the replay bench, `replay.gtkw` | cells only — open, mununu#1460 |
+| reader: the witness of the recoverability verbs (`sv` and `btor2`) | lists the signals the target reads (`lasso_trace`, mununu#1460) |
+| reader: `verify-liveness` | returns a verdict and no path: nothing to list them on |
+| reader: `btor2 verify` | the property is a `bad` node with no names: nothing to show |
+| reader: the Verilator bench | compares each step's signals after driving the step's inputs and before the edge; drives the failing cycle's inputs before the last edge (they were never driven, so an assertion that reads an input there did not fire); not compared with one step per clock period, and the bench says so (mununu#1460) |
+| reader: `replay.gtkw` | lists them in a group of their own (mununu#1460) |
 | an output or a `uext … 0` written negated | a node of its own, shown under `signals` (class `inverted-name-read-as-its-register`, mununu#1458) |
 
-**Enumerating tests:** `x1369_a_signal_has_a_value_only_where_the_path_fixes_it`, `x1369_a_path_the_model_does_not_step_along_shows_no_signal` (`adapter/btor2/trace_signals.rs`); `x1369_a_trace_writes_its_signals_and_their_gaps` (`trace.rs`); `e2e_x1369_a_counterexample_shows_the_signals_the_property_reads` (the three engines, a finite path and a lasso); `x1459_every_path_producer_lists_a_register_with_no_name` (the producers), `x1459_a_path_over_a_register_with_no_name_is_still_shortened`, `x1459_a_register_under_the_models_own_name_is_not_compared_and_the_bench_says_so` (the readers).
+**Enumerating tests:** `x1369_a_signal_has_a_value_only_where_the_path_fixes_it`, `x1369_a_path_the_model_does_not_step_along_shows_no_signal` (`adapter/btor2/trace_signals.rs`); `x1369_a_trace_writes_its_signals_and_their_gaps` (`trace.rs`); `e2e_x1369_a_counterexample_shows_the_signals_the_property_reads` (the three engines, a finite path and a lasso); `x1459_every_path_producer_lists_a_register_with_no_name` (the producers), `x1459_a_path_over_a_register_with_no_name_is_still_shortened`, `x1459_a_register_under_the_models_own_name_is_not_compared_and_the_bench_says_so` (the readers); `x1460_the_bench_reads_a_steps_signals_after_its_inputs_and_before_the_edge`, `x1460_a_recoverability_witness_lists_the_signals_the_target_reads`, `e2e_x1460_the_bench_reads_the_signals_and_the_failing_cycles_inputs` (under Verilator).
 
-**Fixes:** mununu#1369, mununu#1459.
+**Fixes:** mununu#1369, mununu#1459, mununu#1460, mununu#1475.
 
 ### `inverted-name-read-as-its-register`
 

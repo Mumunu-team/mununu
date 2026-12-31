@@ -295,6 +295,18 @@ impl TraceNames {
             if !faults.is_empty() {
                 step.faults = faults;
             }
+            // mununu#1460 — a signal attached under the model's name (the recoverability verbs)
+            // is shown under the design's, like a register.
+            for signal in &mut step.signals {
+                if let Some(alias) = self.aliases.get(&signal.register) {
+                    signal.register = alias.clone();
+                }
+            }
+        }
+        for gap in &mut trace.signal_gaps {
+            if let Some(alias) = self.aliases.get(&gap.signal) {
+                gap.signal = alias.clone();
+            }
         }
         // 2026-10-29 — the legend: where each cell the trace shows lives in the RTL, in the order
         // the first step lists them (state, then inputs), only for cells the map knows.

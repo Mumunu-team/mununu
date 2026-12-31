@@ -2496,8 +2496,8 @@ fn attach_testbenches(
     response: &mut SvVerifyAutoResponse,
 ) -> ApiResult<()> {
     use crate::adapter::verilator::replay::{
-        BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench, gtkwave_save,
-        has_path, held_resets, run_replay,
+        BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench_with_signals,
+        gtkwave_save_with_signals, has_path, held_resets, run_replay, signal_names, step_signals,
     };
     use crate::trace::ReplayResultView;
     let clock = match &request.tb_clock {
@@ -2593,10 +2593,16 @@ fn attach_testbenches(
             }
             continue;
         }
-        let Some(bench) = counterexample_testbench(&design, cex) else {
+        // mununu#1460 — the signals the row's property reads, as its trace lists them.
+        let (signals, signal_names) = row
+            .trace
+            .as_ref()
+            .map(|t| (step_signals(t), signal_names(t)))
+            .unwrap_or_default();
+        let Some(bench) = counterexample_testbench_with_signals(&design, cex, &signals) else {
             continue;
         };
-        let gtkw = gtkwave_save(&design, cex);
+        let gtkw = gtkwave_save_with_signals(&design, cex, &signal_names);
         // 2026-10-29 — `replay: true`: the bench and the sources go to a scratch directory, `make`
         // builds and runs it there, and the row carries the verdict; the directory itself is not
         // part of the response (the VCD is reported by size, the files by content).
@@ -7780,6 +7786,69 @@ endmodule
             ),
             "{result:#}"
         );
+    }
+
+    /// mununu#1460 and mununu#1475 end to end: the bench reads the signals the property reads
+    /// and starts where the trace starts.
+    ///
+    /// | the design | on the parent | now |
+    /// |---|---|---|
+    /// | `assign y = q + d`, `q == 2 \|-> y != 9` | the failing cycle's `d` was never driven: the design's assertion did not fire, and `y` was not compared | `d = 7` is on the port before the edge: `y` is compared at every step and the assertion fires |
+    /// | `b` behind an asynchronous reset the run does not declare, `b != 5` | the register started at 0 under Verilator: the assertion did not fire | the bench writes `b` from the trace's step 0: it fires |
+    #[test]
+    #[ignore = "requires yosys-slang + verilator (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1460_the_bench_reads_the_signals_and_the_failing_cycles_inputs() {
+        let replayed = |design: &str| -> Value {
+            let auto = body(sv_verify_auto_handler_impl(request(
+                &lift_of(design, false),
+                json!({ "resets": ["rst_n=low"], "emit_testbench": true, "replay": true }),
+            )))
+            .unwrap_or_else(|refusal| panic!("{refusal}"));
+            let row = auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["outcome"] == "violated")
+                .unwrap_or_else(|| panic!("no violated row: {auto:#}"))
+                .clone();
+            let replay = row["trace"]["replay"].clone();
+            assert!(replay.is_object(), "the row carries a replay: {row:#}");
+            replay
+        };
+
+        let comb = "\
+module top(input logic clk, input logic rst_n, input logic [3:0] d, output logic [3:0] q, output logic [3:0] y);
+  always_ff @(posedge clk or negedge rst_n) if (!rst_n) q <= 4'd0; else q <= q + 4'd1;
+  assign y = q + d;
+  a_y: assert property (@(posedge clk) q == 4'd2 |-> y != 4'd9);
+endmodule
+";
+        let replay = replayed(comb);
+        let bench = replay["testbench"]["tb_cpp"].as_str().expect("a bench");
+        assert!(
+            bench.contains("check(2, \"y\", (uint64_t)dut->rootp->top__DOT__y, 9ull);"),
+            "the signal is compared at the failing cycle:\n{bench}"
+        );
+        let result = &replay["result"];
+        assert_eq!(result["outcome"], "match", "{result:#}");
+        assert_eq!(result["assertion"], "fired", "{result:#}");
+
+        let unnamed = "\
+module top(input logic clk, input logic rst_n, input logic clr_n, output logic armed, output logic [3:0] b);
+  always_ff @(posedge clk or negedge rst_n) if (!rst_n) armed <= 1'b0; else armed <= 1'b1;
+  always_ff @(posedge clk or negedge clr_n) if (!clr_n) b <= 4'd0; else b <= 4'd3;
+  a_not_five: assert property (@(posedge clk) b != 4'd5);
+endmodule
+";
+        let replay = replayed(unnamed);
+        let bench = replay["testbench"]["tb_cpp"].as_str().expect("a bench");
+        assert!(
+            bench.contains("dut->rootp->top__DOT__b = 5ull; // starts at any value: the trace's"),
+            "the register behind `b` starts where the trace starts:\n{bench}"
+        );
+        let result = &replay["result"];
+        assert_eq!(result["outcome"], "match", "{result:#}");
+        assert_eq!(result["assertion"], "fired", "{result:#}");
     }
 
     /// mununu#1207 end to end: the registers of a nested generate loop and of an instance
