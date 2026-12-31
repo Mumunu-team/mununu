@@ -38,7 +38,7 @@ mununu#1460 and mununu#1475. Measured in `mununu-sva` on 2026-12-31 (Verilator 5
 - `b` behind `negedge clr_n` with only `rst_n` declared, `assert property (@(posedge clk) b != 4'd5)`: before, `match`, `replay assertion: did not fire`; now the bench writes `b = 5`, `match — 0 of 2 checks disagree`, `Assertion failed … a_not_five`.
 - `sv verify-recoverability --target "b == 5"` on that design: the witness step lists `signals: b`.
 
-<sweep>
+Image sweep (`make e2e` in `mununu-sva`) on the code head 84fb83c1: 157 passed, 0 failed, 0 CRASHED.
 
 ## Not covered here
 
