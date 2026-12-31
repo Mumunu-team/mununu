@@ -3772,7 +3772,6 @@ fn enumerate_and_blast(
         &input_meta,
         held,
     ));
-    warnings.extend(reset_hold_warning(options));
     warnings.extend(bounded_init_warnings(
         &state_meta,
         &nondet_init_nids,
@@ -6578,27 +6577,35 @@ fn bounded_init_warnings(
     out
 }
 
-/// mununu#1297 — a sidecar `reset_sequence` that asks for more than one held cycle: the lift
-/// reads the value each register takes in ONE cycle with the reset asserted, whatever its
-/// power-up state. A register that needs a second cycle to settle stays free, which the
-/// start-value warning names. `None` for a sidecar that asks for one cycle or none.
-fn reset_hold_warning(options: &AdapterOptions) -> Option<AdapterWarning> {
+/// mununu#1448 — a sidecar `reset_sequence` that holds the reset for fewer cycles than the
+/// design needs to settle under it. The model starts from the settled state, as every reader
+/// of a declared reset does ([`super::reset_init::inject_reset_init`]), so it does not cover
+/// what a shorter reset leaves: said once, with the number to write. `None` when the hold is
+/// long enough, when the design does not settle (the registers still changing are free, and
+/// the start-value warning names them), and with no `reset_sequence`.
+///
+/// Until mununu#1448 the lift read ONE reset cycle whatever `hold_cycles` said, and the
+/// warning (mununu#1297) said a hold of several cycles was not modelled.
+fn reset_hold_warning(
+    options: &AdapterOptions,
+    start: &super::reset_init::ResetStart,
+) -> Option<AdapterWarning> {
     let json = options.sidecar_json.as_ref()?;
     let ann = serde_json::from_str::<crate::adapter::systemverilog::annotation::SvAnnotation>(json)
         .ok()?;
     let seq = ann.reset_sequence.as_ref()?;
-    (seq.hold_cycles > 1).then(|| AdapterWarning {
+    let needed = u32::try_from(start.cycles).unwrap_or(u32::MAX);
+    (start.settled && seq.hold_cycles < needed).then(|| AdapterWarning {
         kind: WarningKind::ApproximateTranslation,
         message: format!(
-            "sidecar `reset_sequence.hold_cycles` is {}: the model takes the value each \
-             register has after one cycle with `{}` asserted, from any power-up state. A \
-             register that settles only in a later cycle of the hold starts at any value \
-             (the start-value warning names it); the model has more start states than the \
-             hold leaves, never fewer. A hold of several cycles is not modelled (a mununu \
-             limitation): to start such a register where the hold leaves it, list its \
-             values as `bounded_init` on its `signals[]` entry, or reset it in one cycle in \
-             the RTL.",
-            seq.hold_cycles, seq.reset_input
+            "sidecar `reset_sequence.hold_cycles` is {}, and with `{}` asserted the design \
+             takes {} cycles to settle: the model starts from the state the reset leaves once \
+             the registers have stopped changing, not from the state after {} cycle(s). A \
+             reset released earlier can leave a register at a value the model does not start \
+             from, so a `holds` is for a reset held at least {} cycles. Set `hold_cycles` to \
+             {} when the environment holds the reset that long; a shorter hold is not \
+             modelled (a mununu limitation).",
+            seq.hold_cycles, seq.reset_input, needed, seq.hold_cycles, needed, needed
         ),
         location: None,
     })
@@ -6954,6 +6961,23 @@ fn evaluate_pure_with_uf_rep(
     })
 }
 
+/// [`eval_op`] on operand values given directly: the one concrete evaluator, for a reader
+/// that holds no environment (the three-valued simulation of [`super::ternary`], on an
+/// operator whose operand bits are all known).
+pub(crate) fn eval_op_on(
+    op: Op,
+    immediates: &[u32],
+    width: u32,
+    operands: &[Bv],
+) -> Result<Bv, String> {
+    let mut env = Env::default();
+    let args: Vec<Operand> = (1..=operands.len() as Nid).map(Operand).collect();
+    for (arg, value) in args.iter().zip(operands) {
+        env.values.insert(arg.nid(), value.clone());
+    }
+    eval_op(op, immediates, &args, width, &env)
+}
+
 fn eval_op(
     op: Op,
     immediates: &[u32],
@@ -7250,7 +7274,8 @@ pub fn translate(content: &str, options: &AdapterOptions) -> Result<AdapterOutpu
     // by the reader every other path uses. A register the reset does not set gets none and
     // starts at any value (`enumerate_and_blast`).
     let resets = explicit_lift_resets(&super::parser::parse(content)?, options)?;
-    let content = super::reset_init::inject_reset_init(content, &resets)?;
+    let reset_start = super::reset_init::reset_start(content, &resets, &[])?;
+    let content = reset_start.btor2.as_str();
     // mununu#1398 — each held reset is tied to its inactive value in the model itself, as
     // every other reader does (`reset_init::hold_declared_resets`), and not only held while
     // the states are enumerated. yosys writes a register behind an asynchronous reset as an
@@ -7262,11 +7287,12 @@ pub fn translate(content: &str, options: &AdapterOptions) -> Result<AdapterOutpu
     // its cells carry. Pinned by
     // `x1398_an_atom_no_state_carries_a_value_for_is_refused_not_decided` (the same design
     // with and without the declaration).
-    let content = super::pin::pin_inputs_to_constants(&content, &resets).0;
+    let content = super::pin::pin_inputs_to_constants(content, &resets).0;
     // A state nothing drives is free at every step (a cut point, an `x` constant of the design,
     // mununu#1216): read here as the input it is, not as a register held at one value.
     let file = super::parser::nextless_states_as_inputs(super::parser::parse(&content)?);
-    let (ir, warnings, partition_summary) = to_ir_holding(&file, options, &resets)?;
+    let (ir, mut warnings, partition_summary) = to_ir_holding(&file, options, &resets)?;
+    warnings.extend(reset_hold_warning(options, &reset_start));
 
     let state_count = ir.automata.first().map(|a| a.states.len()).unwrap_or(0);
     let signal_count = ir.signals.len();
@@ -11003,9 +11029,9 @@ mod tests {
         }
     }
 
-    /// mununu#1297 — a sidecar that asks for a reset held several cycles is told what the
-    /// model does with it: the values of one reset cycle, the rest left free. A hold of one
-    /// cycle, and no `reset_sequence`, say nothing.
+    /// mununu#1448 — the reset is applied until the design settles, so a sidecar hold as long
+    /// as that says nothing, and one that is shorter is told what the model starts from. Until
+    /// then (mununu#1297) the lift read one reset cycle and warned on every longer hold.
     #[test]
     fn x1297_a_reset_hold_of_several_cycles_is_answered() {
         // `a` takes 1 under `rst`; `b` takes `a`: it settles in the second cycle of a hold.
@@ -11032,24 +11058,30 @@ mod tests {
                 .map(|w| w.message)
                 .collect()
         };
+        // Two cycles settle the design: `b` has its value, and nothing is said.
         let two = said(&hold(2));
         assert!(
-            two.iter()
-                .any(|m| m.contains("`reset_sequence.hold_cycles` is 2")),
+            !two.iter()
+                .any(|m| m.contains("hold_cycles") || m.contains("start at any value")),
             "{two:?}"
         );
-        // `b` is the register the second cycle would have set: it is named as free.
+        assert!(!said(&hold(3)).iter().any(|m| m.contains("hold_cycles")));
+        // One cycle is shorter than the design needs: the model still starts from the
+        // settled state, and says so with the number to write.
+        let one = said(&hold(1));
         assert!(
-            two.iter()
-                .any(|m| m.contains("start at any value") && m.contains(": b.")),
-            "{two:?}"
+            one.iter()
+                .any(|m| m.contains("`reset_sequence.hold_cycles` is 1")
+                    && m.contains("takes 2 cycles to settle")
+                    && m.contains("Set `hold_cycles` to 2")),
+            "{one:?}"
         );
-        for quiet in [hold(1), AdapterOptions::default()] {
-            assert!(
-                !said(&quiet).iter().any(|m| m.contains("hold_cycles")),
-                "one cycle is what the model reads"
-            );
-        }
+        assert!(
+            !said(&AdapterOptions::default())
+                .iter()
+                .any(|m| m.contains("hold_cycles")),
+            "no `reset_sequence`, nothing to say"
+        );
     }
 
     #[test]

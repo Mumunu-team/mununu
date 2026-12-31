@@ -254,7 +254,7 @@ pub fn sv_cdc_lint(
     };
     let lifted = sv_to_btor2_with_blackboxes(&source, &yopts)
         .map_err(|e| format!("SV → BTOR2 (yosys-slang): {}", e.message))?;
-    let held = crate::adapter::btor2::reset_init::hold_declared_resets(&lifted.btor2, resets)?;
+    let held = crate::adapter::btor2::reset_init::hold_declared_resets(&lifted.btor2, resets, &[])?;
     let mut report = crate::adapter::cdc_lint::cdc_lint(
         &lifted.flat_netlist_json,
         &lifted.clock_domains,

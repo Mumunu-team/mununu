@@ -589,10 +589,12 @@ pub struct ResetSequence {
     /// active-low reset (rst_ni asserted = 0) and 1 for active-high
     /// reset. Masked to the input's bit-width.
     pub asserted_value: u64,
-    /// How many clock cycles to hold the reset asserted before
-    /// enumerating initial states. Typical values: 1 (single-cycle
-    /// reset domain), 2 (one synchronizer stage), 3 (two synchronizer
-    /// stages). Must be > 0; 0 is equivalent to omitting the field.
+    /// How many clock cycles the environment holds the reset asserted.
+    /// Typical values: 1 (single-cycle reset domain), 2 (one synchronizer
+    /// stage), 3 (two synchronizer stages). The BTOR2 lift applies the
+    /// reset until the design settles whatever this says (mununu#1448),
+    /// and warns when the number is smaller than the cycles the design
+    /// needs. Must be > 0; 0 is equivalent to omitting the field.
     pub hold_cycles: u32,
 }
 

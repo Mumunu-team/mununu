@@ -134,7 +134,7 @@ pub fn fsm_encoding_scan(
     resets: &[(String, u64)],
 ) -> Result<Vec<FsmFinding>, String> {
     let file = parser::parse(btor2).map_err(|e| format!("parsing BTOR2: {}", e.message))?;
-    let seeded = hold_declared_resets(btor2, resets)?;
+    let seeded = hold_declared_resets(btor2, resets, &[])?;
 
     // The FSM-like state registers, each under its strict-preferred name (the cell's
     // own symbol or a value-identical alias; the loose cone name only when nothing
@@ -241,7 +241,7 @@ pub fn start_value_notes(
     resets: &[(String, u64)],
 ) -> Vec<crate::adapter::slang::verify_auto::VerificationNote> {
     use crate::adapter::lift_decisions::{LiftReader, free_start_note};
-    let Ok(seeded) = hold_declared_resets(btor2, resets) else {
+    let Ok(seeded) = hold_declared_resets(btor2, resets, &[]) else {
         return Vec::new();
     };
     let reader = if liveness {
@@ -273,7 +273,7 @@ pub fn fsm_liveness_scan(
     resets: &[(String, u64)],
 ) -> Result<Vec<FsmLivenessFinding>, String> {
     let file = parser::parse(btor2).map_err(|e| format!("parsing BTOR2: {}", e.message))?;
-    let seeded = hold_declared_resets(btor2, resets)?;
+    let seeded = hold_declared_resets(btor2, resets, &[])?;
     // The start values of the model the scan runs on: the design's own `init` lines and those
     // the declared resets wrote in. A register with neither has no reset value to return to.
     let held = parser::parse(&seeded).map_err(|e| {

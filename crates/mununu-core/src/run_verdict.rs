@@ -35,8 +35,9 @@
 //!
 //! **The strict reading** (mununu#1410, the maintainer's ruling of 2026-12-30). `strict_outcome`
 //! is `outcome` read by a caller that takes nothing on trust about the reset: it differs from
-//! `outcome` only on an RTL run with no reset declared, by the table of [`strict_reading`], and
-//! `strict_reason` then says why and what to declare. `--strict` exits by it. `outcome`, and the
+//! `outcome` on an RTL run with no reset declared, and (mununu#1448) on a `violated` that
+//! starts from a register the declared reset leaves at any value, by the table of
+//! [`strict_reading`], and `strict_reason` then says why and what to declare or change. `--strict` exits by it. `outcome`, and the
 //! default exit code, are what they were. The established formal tools take the reset from a
 //! declaration and say nothing when there is none; this reading goes beyond that practice, on
 //! the ruling.
@@ -938,7 +939,9 @@ struct StrictRows<'a> {
 ///
 /// | the run | `outcome` | `strict_outcome` |
 /// |---|---|---|
-/// | not RTL, or a reset declared | any | the same |
+/// | not RTL | any | the same |
+/// | RTL, a reset declared | `violated`, every violated property noted [`VIOLATED_FROM_FREE_START`] (mununu#1448) | `unknown` |
+/// | RTL, a reset declared | anything else | the same |
 /// | RTL, no reset declared | `holds`, every property a universal safety assertion | `holds` |
 /// | RTL, no reset declared | `holds`, some property that holds is not one | `unknown` |
 /// | RTL, no reset declared | `violated`, every violated property noted [`VIOLATED_FROM_FREE_START`] | `unknown` |
@@ -961,10 +964,14 @@ struct StrictRows<'a> {
 // SOUNDNESS: the reading only ever turns `holds` or `violated` into `unknown`, so it cannot
 // report a property the design violates as holding. The one row it keeps as `holds` with no
 // reset declared is the universal safety assertion, by the argument at [`is_universal_safety`].
-// Cases: verb x declaration x property class x outcome, in
-// `x1410_the_strict_reading_for_every_verb_declaration_class_and_outcome`; the last row in
-// `x1431_a_holds_beside_a_reset_tied_and_not_declared_is_a_strict_unknown`, the synthesis
-// row in `x1433_a_realizable_beside_a_controller_that_does_not_enforce_is_a_strict_unknown`.
+// Under a declared reset the start set over-approximates the post-reset states
+// (`reset_init::inject_reset_init`), so a `holds` is kept and a `violated` that reads a
+// register left at any value is not. Cases: verb x declaration x property class x outcome, in
+// `x1410_the_strict_reading_for_every_verb_declaration_class_and_outcome`; the declared-reset
+// row in `x1448_a_violated_from_a_register_the_declared_reset_leaves_open_is_a_strict_unknown`;
+// the last row in `x1431_a_holds_beside_a_reset_tied_and_not_declared_is_a_strict_unknown`, the
+// synthesis row in
+// `x1433_a_realizable_beside_a_controller_that_does_not_enforce_is_a_strict_unknown`.
 fn strict_reading(
     outcome: PropertyVerdict,
     declared: &DeclaredInputs,
@@ -991,7 +998,53 @@ fn strict_reading(
     let (Some(verb), Some(resets)) = (declared.verb, declared.resets.as_ref()) else {
         return same;
     };
-    if !resets.is_empty() || verb.property == PropertyClass::NotRtl {
+    if verb.property == PropertyClass::NotRtl {
+        return same;
+    }
+    let listed = |names: &[&str]| {
+        let shown = names.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+        match names.len().saturating_sub(5) {
+            0 => shown,
+            more => format!("{shown} and {more} more"),
+        }
+    };
+    // Whether every violation of the run is noted as reading a register that starts at any
+    // value, and how the reason names them.
+    let all_from_free_start = if rows.lists_properties {
+        !rows.violated.is_empty()
+            && rows.violated.iter().all(|name| {
+                rows.from_free_start
+                    .iter()
+                    .any(|p| p.as_deref() == Some(name.as_str()))
+            })
+    } else {
+        !rows.from_free_start.is_empty()
+    };
+    let which = {
+        let names: Vec<&str> = rows.violated.iter().map(String::as_str).collect();
+        if names.is_empty() {
+            "the violation reads".to_string()
+        } else {
+            format!("every violated property ({}) reads", listed(&names))
+        }
+    };
+    if !resets.is_empty() {
+        // mununu#1448 — under a declared reset the start state is the one the reset leaves
+        // once the design has settled, and a register the reset phase cannot show at one
+        // value starts at any: more start states than the design may have after reset.
+        if outcome == PropertyVerdict::Violated && all_from_free_start {
+            return (
+                PropertyVerdict::Unknown,
+                Some(format!(
+                    "{which} a register the declared reset leaves at any value (it was \
+                     applied until the design settled, and did not bring that register to one \
+                     value): the counterexample may start from a state the design is never in \
+                     after reset. The `violated-from-free-start` notes name the registers; \
+                     reset them in the RTL, or pin the input that gates their reset (`--pin`, \
+                     API `pins`), and run again."
+                )),
+            );
+        }
         return same;
     }
     let remedy = if verb.declares_reset {
@@ -1004,13 +1057,6 @@ fn strict_reading(
              design.",
             verb.cli
         )
-    };
-    let listed = |names: &[&str]| {
-        let shown = names.iter().take(5).copied().collect::<Vec<_>>().join(", ");
-        match names.len().saturating_sub(5) {
-            0 => shown,
-            more => format!("{shown} and {more} more"),
-        }
     };
     match outcome {
         PropertyVerdict::Holds => {
@@ -1051,25 +1097,9 @@ fn strict_reading(
             )
         }
         PropertyVerdict::Violated => {
-            let all_from_free_start = if rows.lists_properties {
-                !rows.violated.is_empty()
-                    && rows.violated.iter().all(|name| {
-                        rows.from_free_start
-                            .iter()
-                            .any(|p| p.as_deref() == Some(name.as_str()))
-                    })
-            } else {
-                !rows.from_free_start.is_empty()
-            };
             if !all_from_free_start {
                 return same;
             }
-            let names: Vec<&str> = rows.violated.iter().map(String::as_str).collect();
-            let which = if names.is_empty() {
-                "the violation reads".to_string()
-            } else {
-                format!("every violated property ({}) reads", listed(&names))
-            };
             (
                 PropertyVerdict::Unknown,
                 Some(format!(
@@ -1933,14 +1963,26 @@ mod tests {
                     let at = format!("`{}`, declared: {label}, {case}", verb.cli);
                     // The outcome is never what the strict reading changes.
                     assert_eq!(v.outcome.as_str(), outcome, "{at}");
-                    let want = if undeclared {
+                    // mununu#1448 — with a reset declared, the one row the strict reading
+                    // changes is a violation that every violated row reads from a register
+                    // the reset leaves at any value.
+                    let from_free_start = outcome == "violated" && strict_undeclared == "unknown";
+                    let want = if undeclared || (verb.rtl && from_free_start) {
                         strict_undeclared
                     } else {
                         outcome
                     };
                     assert_eq!(v.strict_outcome.as_str(), want, "{at}");
                     assert_eq!(v.strict_reason.is_some(), want != outcome, "{at}");
-                    if let Some(reason) = &v.strict_reason {
+                    if let Some(reason) = v.strict_reason.as_ref().filter(|_| !undeclared) {
+                        assert!(
+                            reason.contains("a register the declared reset leaves at any value")
+                                && reason.contains("`--pin`")
+                                && !reason.contains("--reset"),
+                            "{at}: {reason}"
+                        );
+                    }
+                    if let Some(reason) = v.strict_reason.as_ref().filter(|_| undeclared) {
                         assert!(reason.starts_with("no reset declared"), "{at}: {reason}");
                         // The remedy is one the verb has, or the text says there is none.
                         assert_eq!(
@@ -2038,6 +2080,62 @@ mod tests {
         );
         assert_eq!(v.outcome, PropertyVerdict::Violated);
         assert_eq!(v.reason, None);
+    }
+
+    /// mununu#1448 — under a declared reset, a `violated` that every violated row reads from a
+    /// register the reset leaves at any value is a strict `unknown`; a `holds` of that run,
+    /// and a violation that reads no such register, keep their strict reading.
+    #[test]
+    fn x1448_a_violated_from_a_register_the_declared_reset_leaves_open_is_a_strict_unknown() {
+        const SAFE: &str = "nu X. ((q != 3) && [] X)";
+        let note = |property: &str| {
+            json!({
+                "kind": VIOLATED_FROM_FREE_START,
+                "level": "scope-caveat",
+                "summary": "VIOLATED, and 1 register(s) it reads start at any value",
+                "property": property,
+            })
+        };
+        let verb = verb_for_cli("sv verify-auto").expect("a verdict verb");
+        let declared = DeclaredInputs::rtl(verb, &["rst_n=low".to_string()], &[]);
+        let run = |rows: Value, notes: Value| {
+            RunVerdict::derive(&json!({"properties": rows, "notes": notes}), &declared)
+        };
+        let violated = json!([{"name": "a", "formula": SAFE, "outcome": "violated"}]);
+        let v = run(violated.clone(), json!([note("a")]));
+        assert_eq!(
+            (v.outcome.as_str(), v.strict_outcome.as_str()),
+            ("violated", "unknown")
+        );
+        let reason = v.strict_reason.expect("the reading says why");
+        assert!(
+            reason.contains("every violated property (a)")
+                && reason.contains("a register the declared reset leaves at any value")
+                && reason.contains("`violated-from-free-start`"),
+            "{reason}"
+        );
+        // A violation that reads no such register stands.
+        let v = run(violated, json!([]));
+        assert_eq!(
+            (v.outcome.as_str(), v.strict_outcome.as_str()),
+            ("violated", "violated")
+        );
+        // One of two violations reads none: the run's `violated` stands.
+        let v = run(
+            json!([{"name": "a", "formula": SAFE, "outcome": "violated"},
+                   {"name": "b", "formula": SAFE, "outcome": "violated"}]),
+            json!([note("a")]),
+        );
+        assert_eq!(v.strict_outcome.as_str(), "violated");
+        // A `holds` is a result about more start states than the design has: kept.
+        let v = run(
+            json!([{"name": "a", "formula": SAFE, "outcome": "holds"}]),
+            json!([]),
+        );
+        assert_eq!(
+            (v.outcome.as_str(), v.strict_outcome.as_str()),
+            ("holds", "holds")
+        );
     }
 
     /// mununu#1431 — a HOLDS beside a `reset-tied-not-declared` note (a pin keeps the run out

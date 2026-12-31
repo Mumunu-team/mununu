@@ -1690,7 +1690,7 @@ pub fn apply_pins(
                 .join(", ")
         ));
     }
-    let seeded = crate::adapter::btor2::reset_init::hold_declared_resets(btor2, resets)?;
+    let seeded = crate::adapter::btor2::reset_init::hold_declared_resets(btor2, resets, pins)?;
     let (pinned_btor2, mut applied) =
         crate::adapter::btor2::pin::pin_inputs_to_constants(&seeded, pins);
     let missing: Vec<&str> = pins

@@ -2584,6 +2584,33 @@ fn withhold_rows_off_the_model_edge(
     extraction.clocking_events = events;
 }
 
+/// mununu#1448 — the note of a reset phase that did not settle within the bound: said once,
+/// with what was done about it. The registers concerned are in the `free-start-values` note.
+fn reset_not_settled_note(cycles: usize, resets: &[(String, u64)]) -> VerificationNote {
+    let declared = crate::adapter::btor2::reset_init::held_reset_labels(resets).join(", ");
+    VerificationNote {
+        kind: "reset-not-settled".to_string(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "the design did not settle under the declared reset ({declared} held inactive \
+             during the run) within {cycles} reset cycles: the registers still changing then \
+             start at any value"
+        ),
+        detail: "The declared reset is applied until the registers stop changing, with the \
+                 pinned inputs tied. Here some register keeps changing while the reset is \
+                 held (a counter or a toggle that runs during reset, with or without an \
+                 initializer), so it has no one value after reset and every value is a start \
+                 state. A HOLDS is for every such value. A VIOLATED that reads such a \
+                 register may start from a value the design never has after reset: it is \
+                 noted on its row and `--strict` reports it `unknown`. To give the register \
+                 one value, reset it in the RTL. No flag changes the bound: a mununu \
+                 limitation."
+            .to_string(),
+        items: Vec::new(),
+        property: None,
+    }
+}
+
 /// A state cell with no `init` line is free at cycle 0: the design neither initialises it nor
 /// gives it a value under the reset that was pinned, so every value is a start state. That is
 /// the model's reading of an uninitialised register, and both verdicts over it are definite: a
@@ -2651,13 +2678,28 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
             more => format!("{shown} and {more} more"),
         }
     };
-    let reset = if report.diagnostics.gated_resets.is_empty() {
-        "no reset was declared (`--reset SIGNAL=low|high`, API `resets`)".to_string()
-    } else {
+    let declared = !report.diagnostics.gated_resets.is_empty();
+    let reset = if declared {
         format!(
-            "the reset pinned inactive ({}) does not give them a value",
+            "the declared reset (held inactive during the run: {}), applied until the design \
+             settles, does not leave them at one value",
             report.diagnostics.gated_resets.join(", ")
         )
+    } else {
+        "no reset was declared (`--reset SIGNAL=low|high`, API `resets`)".to_string()
+    };
+    // mununu#1448 — under a declared reset a register is left at any value when the reset
+    // phase cannot show one, which may be more values than the design has after reset.
+    let remedy = if declared {
+        "The reset was applied with the pinned inputs tied and every other input free, until \
+         the registers stopped changing. A register is left at any value when no reset reaches \
+         it and it has no declaration initializer, when an input may write it during reset (a \
+         reset branch under an enable, a load from an input), or when it keeps changing during \
+         reset. Reset the register in the RTL, or pin the input that gates its reset (`--pin`, \
+         API `pins`)."
+    } else {
+        "To fix a register's start value, reset it in the RTL or give it a declaration \
+         initializer (`logic q = 1'b0;`)."
     };
     let all = named(&mut free.iter().copied());
     report.notes.push(VerificationNote {
@@ -2675,8 +2717,7 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
         detail: format!(
             "Every value of these registers is a start state of the model: {}. A HOLDS is for \
              every such value. A VIOLATED may start from one of them; the rows that can are \
-             listed in their own notes. To fix a register's start value, reset it in the RTL \
-             or give it a declaration initializer (`logic q = 1'b0;`).",
+             listed in their own notes. {remedy}",
             listed(&all)
         ),
         items: all.iter().take(FREE_START_NAMES_LISTED).cloned().collect(),
@@ -2705,13 +2746,26 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
                 p.name,
                 touched.len()
             ),
-            detail: format!(
-                "The counterexample may start from a value of {} that the design never \
-                 establishes. It is a run of the design as written: nothing resets or \
-                 initialises those registers. If the hardware cannot start there, reset the \
-                 register in the RTL or give it a declaration initializer, and run again.",
-                listed(&touched)
-            ),
+            detail: if declared {
+                format!(
+                    "The counterexample may start from a value of {} that the design never \
+                     has after reset: the declared reset, applied until the design settles, \
+                     does not leave those registers at one value, and every value is a start \
+                     state. Under `--strict` the run is `unknown` when every violated row is \
+                     of this kind. Reset the register in the RTL, or pin the input that gates \
+                     its reset (`--pin`, API `pins`), and run again.",
+                    listed(&touched)
+                )
+            } else {
+                format!(
+                    "The counterexample may start from a value of {} that the design never \
+                     establishes. It is a run of the design as written: nothing resets or \
+                     initialises those registers. If the hardware cannot start there, reset \
+                     the register in the RTL or give it a declaration initializer, and run \
+                     again.",
+                    listed(&touched)
+                )
+            },
             items: touched.into_iter().take(FREE_START_NAMES_LISTED).collect(),
             property: Some(p.name.clone()),
         });
@@ -6343,6 +6397,9 @@ pub(crate) struct PreparedModel {
     /// run ([`never_enabled_disables`]); their HOLDS is withheld
     /// ([`flag_never_enabled_disables`]).
     never_enabled: Vec<NeverEnabledDisable>,
+    /// mununu#1450 — the inputs an applied `assume` of the source holds at one value, as
+    /// `(signal, value, the assumption's name)`: ties for [`flag_held_in_reset`].
+    assumed_ties: Vec<(String, u64, String)>,
     /// The fault posture as applied (`--fault` / `--fault-model`), `None` without one.
     fault: Option<crate::adapter::btor2::fault::FaultApplied>,
     /// slang's source index of the design (or why that run failed): the `involves` post-pass maps
@@ -6622,7 +6679,33 @@ pub(crate) fn prepare_model(
 
     // Inject `init` at the post-reset state (a reset-gated async-reset FSM starts in its real reset
     // state, not the init-less 0). Runs on the reset-FREE BTOR2 (before the pin below).
-    btor2 = crate::adapter::btor2::reset_init::inject_reset_init(&btor2, &reset_pins)?;
+    // mununu#1448 — the reset is applied until the design settles, with the `--pin` inputs
+    // tied during it as they are during the run (a reset value a strap selects, a reset
+    // behind a scan mux or under an enable). A pin that names no input ties nothing here and
+    // is refused below.
+    let reset_phase_pins: Vec<(String, u64)> = opts
+        .config_values
+        .iter()
+        .map(|(k, val)| (k.clone(), *val))
+        .collect();
+    let reset_phase_began = std::time::Instant::now();
+    let reset_start =
+        crate::adapter::btor2::reset_init::reset_start(&btor2, &reset_pins, &reset_phase_pins)?;
+    tracing::debug!(
+        target: "mununu::reset_phase",
+        elapsed_ms = reset_phase_began.elapsed().as_millis() as u64,
+        cycles = reset_start.cycles,
+        settled = reset_start.settled,
+        lines = btor2.lines().count(),
+        "reset phase simulated"
+    );
+    if !reset_start.settled {
+        // The rebuild keeps the note (a kind it does not regenerate).
+        report
+            .notes
+            .push(reset_not_settled_note(reset_start.cycles, &opts.resets));
+    }
+    btor2 = reset_start.btor2;
 
     // A design with no reset gets no start value from this tool (mununu#1283): a register the
     // design does not initialise is free at cycle 0, every value a start state. It used to be
@@ -6702,6 +6785,7 @@ pub(crate) fn prepare_model(
     }
     // Phase 4 — the `mununu_assume_ok` monitor the relativized guarantees read. Warm-up: the
     // deepest `$past` any property reads, so no assumption is enforced over a shadow's pre-fill.
+    let mut assumed_ties: Vec<(String, u64, String)> = Vec::new();
     let btor2 = if assume_candidates.is_empty() {
         btor2
     } else {
@@ -6770,9 +6854,22 @@ pub(crate) fn prepare_model(
             &shaped,
             !reset_pins.is_empty(),
         )?;
-        for ((name, _), result) in assume_candidates.iter().zip(outcome) {
+        for (((name, _), result), (f, spec)) in assume_candidates.iter().zip(outcome).zip(&shaped) {
             match result {
-                None => report.assumptions.applied.push(name.clone()),
+                None => {
+                    report.assumptions.applied.push(name.clone());
+                    // mununu#1450 — an applied assumption that holds an input at one value
+                    // ties it as a `--pin` does: recorded for the held-in-reset reading.
+                    if let crate::adapter::btor2::assume_monitor::AssumeShape::Invariant { body } =
+                        spec.shape
+                    {
+                        assumed_ties.extend(
+                            crate::adapter::btor2::held_in_reset::assumed_ties(f, body)
+                                .into_iter()
+                                .map(|(signal, value)| (signal, value, name.clone())),
+                        );
+                    }
+                }
                 Some(why) => report.assumptions.unapplied.push((name.clone(), why)),
             }
         }
@@ -6952,6 +7049,7 @@ pub(crate) fn prepare_model(
         ann_scan,
         applied_config_values,
         never_enabled,
+        assumed_ties,
         fault,
         source_index: declarations,
     })))
@@ -7314,10 +7412,36 @@ pub(crate) fn flag_never_enabled_disables(
 /// `disable iff` on the reset, [`flag_never_enabled_disables`] has already withheld the row.
 ///
 /// A portfolio member leaves it to the planner's pass over the merged report.
-pub(crate) fn flag_held_in_reset(report: &mut AutoVerifyReport, model_btor2: &str) {
-    let Some(frozen) = crate::adapter::btor2::held_in_reset::frozen_by_ties(model_btor2) else {
-        return;
+pub(crate) fn flag_held_in_reset(
+    report: &mut AutoVerifyReport,
+    model_btor2: &str,
+    assumed_ties: &[(String, u64, String)],
+) {
+    use crate::adapter::btor2::held_in_reset::{frozen_by_ties, frozen_under};
+    // mununu#1450 — a row judged under the applied assumptions is read with the inputs they
+    // hold tied; a row exempt from them (`assumes=ignore`) with the declared ties alone.
+    let ties_began = std::time::Instant::now();
+    let under_assumptions = frozen_under(model_btor2, assumed_ties);
+    tracing::debug!(
+        target: "mununu::reset_phase",
+        elapsed_ms = ties_began.elapsed().as_millis() as u64,
+        tied = under_assumptions.is_some(),
+        "ties simulated at both levels"
+    );
+    let exempt: Vec<String> = report
+        .assumptions
+        .exempt
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    let without = if assumed_ties.is_empty() || exempt.is_empty() {
+        None
+    } else {
+        frozen_by_ties(model_btor2)
     };
+    if under_assumptions.is_none() && without.is_none() {
+        return;
+    }
     let mut note: Option<VerificationNote> = None;
     // mununu#1431 — the declared resets, by name (`gated_resets` is `NAME=VALUE`).
     let declared: Vec<String> = report
@@ -7335,7 +7459,17 @@ pub(crate) fn flag_held_in_reset(report: &mut AutoVerifyReport, model_btor2: &st
         let Ok(formula) = crate::mu_calculus::parser::parse(&p.formula) else {
             continue;
         };
-        let atoms = crate::adapter::btor2::symbolic_bitblast::formula_seed_atoms(&formula);
+        let atoms = crate::adapter::btor2::held_in_reset::design_atoms(
+            crate::adapter::btor2::symbolic_bitblast::formula_seed_atoms(&formula),
+        );
+        let frozen = if !assumed_ties.is_empty() && exempt.contains(&p.name) {
+            without.as_ref()
+        } else {
+            under_assumptions.as_ref()
+        };
+        let Some(frozen) = frozen else {
+            continue;
+        };
         let Some(held) = frozen.read_by(&atoms) else {
             // mununu#1431 — a row that holds and reads a register a pin keeps at a start
             // value the design's reset would replace: the row keeps its HOLDS (it is correct
@@ -7534,7 +7668,7 @@ pub(crate) fn finish_fault_posture(
     // question is asked about a row that was never checked.
     flag_never_enabled_disables(report, &prepared.never_enabled);
     // mununu#1410 — then the rows of a run that holds the design in reset.
-    flag_held_in_reset(report, &prepared.btor2);
+    flag_held_in_reset(report, &prepared.btor2, &prepared.assumed_ties);
     // The posture's chain check next: a row it answers is not asked again below.
     if let Some(applied) = prepared.fault.as_ref() {
         let reset_pinned = !report.diagnostics.gated_resets.is_empty();
@@ -8074,6 +8208,7 @@ pub(crate) fn verify_auto_impl(
         ann_scan,
         applied_config_values,
         never_enabled,
+        assumed_ties,
         fault,
         source_index,
     } = match prepared {
@@ -9285,7 +9420,7 @@ pub(crate) fn verify_auto_impl(
     if !opts.replan_defer {
         flag_never_enabled_disables(&mut report, &never_enabled);
         // mununu#1410 — and a HOLDS of a run that holds the design in reset.
-        flag_held_in_reset(&mut report, &btor2);
+        flag_held_in_reset(&mut report, &btor2, &assumed_ties);
     }
     // PR A1 — under a fault posture, the antecedent-vacuity check of every sec_cm chain row.
     // It runs before the general check: a chain row it answers (a finding or an `antecedent-*`
@@ -12725,6 +12860,7 @@ mod tests {
             ann_scan: AnnotationScan::default(),
             applied_config_values: Vec::new(),
             never_enabled: Vec::new(),
+            assumed_ties: Vec::new(),
             fault: None,
             source_index: Err("no source index in this test".to_string()),
         };
@@ -12984,6 +13120,7 @@ mod tests {
             ann_scan: AnnotationScan::default(),
             applied_config_values: Vec::new(),
             never_enabled: Vec::new(),
+            assumed_ties: Vec::new(),
             fault: None,
             source_index: Err("no source index in this test".to_string()),
         };
@@ -16264,8 +16401,8 @@ mod tests {
     }
 
     /// mununu#1121 (U2.1) — the note on a `VIOLATED` from a free start value names the registers
-    /// and a remedy the user can take: a change to the RTL. No flag of this verb sets a start
-    /// value, so none is named.
+    /// and a remedy the user can take: a change to the RTL, and (mununu#1448, under a declared
+    /// reset) a pin on the input that gates the register's reset. No other flag is named.
     #[test]
     fn x1121_the_free_start_notes_name_the_registers_and_a_remedy_the_user_can_take() {
         const NO_INIT: &str =
@@ -16281,13 +16418,19 @@ mod tests {
                 .unwrap_or_else(|| panic!("no `{kind}` note"));
             let text = &note.detail;
             assert!(text.contains("cnt"), "the register is named: {text}");
+            // Under a declared reset an initializer is no remedy: the reset phase replaces it.
             assert!(
-                text.contains("reset") && text.contains("declaration initializer"),
+                text.contains("Reset the register in the RTL"),
                 "the remedy is an RTL change: {text}"
             );
+            // mununu#1448 — under a declared reset a pin can open the gate of a register's
+            // reset, and `--strict` is named for what it does with the row: flags of this
+            // verb. No other flag, and no sidecar, sets a start value.
             assert!(
-                !text.contains("sidecar") && !text.contains("--"),
-                "no flag or sidecar sets a start value on this verb: {text}"
+                !text.contains("sidecar")
+                    && text.matches("--").count()
+                        == text.matches("`--pin`").count() + text.matches("`--strict`").count(),
+                "no sidecar and no flag but the pin: {text}"
             );
         }
     }
@@ -19922,7 +20065,7 @@ module uart_tx(); endmodule"#;
 
         // Held in reset: the two rows that hold and read `cnt` are withheld.
         let mut held = report();
-        flag_held_in_reset(&mut held, &model("zero"));
+        flag_held_in_reset(&mut held, &model("zero"), &[]);
         assert_eq!(
             outcomes(&held),
             vec![
@@ -19946,7 +20089,7 @@ module uart_tx(); endmodule"#;
         );
         // Idempotent: a second pass changes nothing.
         let before = outcomes(&held);
-        flag_held_in_reset(&mut held, &model("zero"));
+        flag_held_in_reset(&mut held, &model("zero"), &[]);
         assert_eq!(outcomes(&held), before);
         assert_eq!(
             held.notes
@@ -19959,7 +20102,7 @@ module uart_tx(); endmodule"#;
         // The reset held at its inactive level, and no tie at all: nothing moves.
         for tie in ["one", "input"] {
             let mut free = report();
-            flag_held_in_reset(&mut free, &model(tie));
+            flag_held_in_reset(&mut free, &model(tie), &[]);
             assert_eq!(outcomes(&free), outcomes(&report()), "{tie}");
             assert!(free.notes.is_empty(), "{tie}: {:?}", free.notes);
         }
@@ -20024,7 +20167,7 @@ module uart_tx(); endmodule"#;
 
         // Pinned, not declared, and the row reads `q`.
         let mut pinned = report(&[], "q != 3");
-        flag_held_in_reset(&mut pinned, PINNED);
+        flag_held_in_reset(&mut pinned, PINNED, &[]);
         assert!(matches!(pinned.properties[0].outcome, VerifyOutcome::Holds));
         assert!(pinned.properties[0].vacuity.is_none());
         let notes: Vec<&VerificationNote> = pinned
@@ -20050,7 +20193,7 @@ module uart_tx(); endmodule"#;
             Some(notes[0].summary.as_str())
         );
         // Idempotent.
-        flag_held_in_reset(&mut pinned, PINNED);
+        flag_held_in_reset(&mut pinned, PINNED, &[]);
         assert_eq!(
             pinned
                 .notes
@@ -20062,14 +20205,64 @@ module uart_tx(); endmodule"#;
 
         // The row reads a register the reset does not write: nothing to say, strict `holds`.
         let mut other = report(&[], "seen == 0");
-        flag_held_in_reset(&mut other, PINNED);
+        flag_held_in_reset(&mut other, PINNED, &[]);
         assert!(other.notes.is_empty(), "{:?}", other.notes);
         assert_eq!(run_verdict(&other).strict_outcome.as_str(), "holds");
 
         // The tie is the declared reset's: the start state is the reset's, nothing to say.
         let mut declared = report(&["rst_n=1"], "q != 3");
-        flag_held_in_reset(&mut declared, PINNED);
+        flag_held_in_reset(&mut declared, PINNED, &[]);
         assert!(declared.notes.is_empty(), "{:?}", declared.notes);
+
+        // mununu#1450 — the same tie written by an assumption of the source, on the model
+        // with `rst_n` an input: the same note, naming the assumption, and the same strict
+        // reading.
+        let free = PINNED.replace("3 one 1 rst_n", "3 input 1 rst_n");
+        let by = |value: u64| vec![("rst_n".to_string(), value, "a_no_reset".to_string())];
+        let mut assumed = report(&[], "q != 3");
+        flag_held_in_reset(&mut assumed, &free, &by(1));
+        assert!(matches!(
+            assumed.properties[0].outcome,
+            VerifyOutcome::Holds
+        ));
+        let notes: Vec<&VerificationNote> = assumed
+            .notes
+            .iter()
+            .filter(|n| n.kind == RESET_TIED_NOT_DECLARED)
+            .collect();
+        assert_eq!(notes.len(), 1, "{:?}", assumed.notes);
+        assert!(
+            notes[0].summary.contains("the assumption `a_no_reset`")
+                && !notes[0].summary.contains("--pin"),
+            "{}",
+            notes[0].summary
+        );
+        assert_eq!(run_verdict(&assumed).strict_outcome.as_str(), "unknown");
+        // Held active by the assumption: the HOLDS is withheld, as under `--pin rst_n=0`.
+        let mut held = report(&[], "q == 3");
+        flag_held_in_reset(&mut held, &free, &by(0));
+        assert!(
+            matches!(held.properties[0].outcome, VerifyOutcome::Unknown { .. }),
+            "{:?}",
+            held.properties[0].outcome
+        );
+        let finding = held.properties[0].vacuity.as_ref().expect("a finding");
+        assert_eq!(finding.kind, VacuityKind::HeldInReset);
+        assert!(
+            finding.detail.contains("the assumption `a_no_reset`"),
+            "{}",
+            finding.detail
+        );
+        // A row exempt from the assumptions is judged without them: nothing is tied for it.
+        let mut exempt = report(&[], "q == 3");
+        exempt.assumptions.exempt = vec![("never3".to_string(), "assumes=ignore".to_string())];
+        flag_held_in_reset(&mut exempt, &free, &by(0));
+        assert!(matches!(exempt.properties[0].outcome, VerifyOutcome::Holds));
+        assert!(exempt.notes.is_empty(), "{:?}", exempt.notes);
+        // With no assumption the free input ties nothing.
+        let mut none = report(&[], "q == 3");
+        flag_held_in_reset(&mut none, &free, &[]);
+        assert!(matches!(none.properties[0].outcome, VerifyOutcome::Holds));
     }
 
     /// mununu#1431 — the issue's three designs through `sv verify-auto`, under every way the
@@ -20193,6 +20386,303 @@ module uart_tx(); endmodule"#;
                     reason.contains("`rst_n` is tied") && reason.contains("--reset rst_n=low|high"),
                     "{name}: {reason}"
                 );
+            }
+        }
+    }
+
+    /// The run-level verdict of an `sv verify-auto` report, as the CLI derives it.
+    fn run_verdict_of(
+        report: &AutoVerifyReport,
+        resets: &[String],
+        pins: &[String],
+    ) -> crate::run_verdict::RunVerdict {
+        use crate::run_verdict::{DeclaredInputs, RunVerdict, verb_for_cli};
+        let verb = verb_for_cli("sv verify-auto").expect("a verdict verb");
+        let doc = serde_json::json!({
+            "properties": report.properties.iter().map(|p| serde_json::json!({
+                "name": p.name, "formula": p.formula, "outcome": p.outcome.label(),
+            })).collect::<Vec<_>>(),
+            "unsupported": [],
+            "notes": report.notes.iter().map(|n| serde_json::json!({
+                "kind": n.kind, "level": n.level.label(), "summary": n.summary,
+                "property": n.property,
+            })).collect::<Vec<_>>(),
+        });
+        RunVerdict::derive(&doc, &DeclaredInputs::rtl(verb, resets, pins))
+    }
+
+    /// mununu#1448 — the declared reset is applied until the design settles, with the pins
+    /// tied first, through `sv verify-auto` on real lifts. `q` has the initializer 0, the
+    /// reset loads 3, and out of reset `q` counts up to 2 from below and never leaves 3: after
+    /// a real reset `q != 0` holds.
+    ///
+    /// | design | declaration | was | is |
+    /// |---|---|---|---|
+    /// | `shsync`: the reset reaches `q` through a shift-vector synchroniser | `--reset rst_n=low` | `holds` | `holds` |
+    /// | the same, `p_not0` | `--reset rst_n=high` (the wrong level) | `violated`, strict `violated` | `violated`, from a free start: strict `unknown` |
+    /// | the same, `p_no10`, which reads only the stages | `--reset rst_n=high` | `unknown`, `held-in-reset` | the same |
+    /// | `scanmux`: the reset goes through a mux `test_mode` selects | `--reset rst_n=low --pin test_mode=0` | `violated` (the start state was built before the pin was tied) | `holds` |
+    /// | the same | `--reset rst_n=low`, the select free | `violated` | `violated`, from a free start: strict `unknown` |
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1448_the_reset_is_applied_until_the_design_settles() {
+        const SHSYNC: &str = "module shsync (input logic clk, input logic rst_n, \
+             input logic step, output logic [1:0] q);\n\
+             \x20   logic [1:0] sync;\n\
+             \x20   logic [1:0] q_r = 2'd0;\n\
+             \x20   always_ff @(posedge clk or negedge rst_n) begin\n\
+             \x20       if (!rst_n) sync <= 2'b00;\n\
+             \x20       else sync <= {sync[0], 1'b1};\n\
+             \x20   end\n\
+             \x20   always_ff @(posedge clk) begin\n\
+             \x20       if (!sync[1]) q_r <= 2'd3;\n\
+             \x20       else if (step && q_r < 2'd2) q_r <= q_r + 2'd1;\n\
+             \x20   end\n\
+             \x20   assign q = q_r;\n\
+             \x20   p_no10: assert property (@(posedge clk) sync != 2'b10);\n\
+             \x20   p_not0: assert property (@(posedge clk) q != 2'd0);\n\
+             endmodule\n";
+        const SCANMUX: &str = "module scanmux (input logic clk, input logic rst_n, \
+             input logic scan_rst_n, input logic test_mode, input logic step, \
+             output logic [1:0] q);\n\
+             \x20   logic [1:0] q_r = 2'd0;\n\
+             \x20   wire r = test_mode ? scan_rst_n : rst_n;\n\
+             \x20   always_ff @(posedge clk or negedge r) begin\n\
+             \x20       if (!r) q_r <= 2'd3;\n\
+             \x20       else if (step && q_r < 2'd2) q_r <= q_r + 2'd1;\n\
+             \x20   end\n\
+             \x20   assign q = q_r;\n\
+             \x20   p_not0: assert property (@(posedge clk) q != 2'd0);\n\
+             endmodule\n";
+        let run = |name: &str, text: &str, level: &str, pins: &[(&str, u64)]| {
+            let sources = vec![(format!("{name}.sv"), text.to_string())];
+            let yopts = YosysOptions {
+                top: Some(name.to_string()),
+                ..Default::default()
+            };
+            // `low`: active low, so held at 1 during the run.
+            let held = u64::from(level == "low");
+            let report = verify_auto(
+                &sources,
+                &yopts,
+                &VerifyAutoOptions {
+                    exact_symbolic: true,
+                    resets: vec![("rst_n".to_string(), held)],
+                    config_values: pins.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+                    ..Default::default()
+                },
+            )
+            .expect("verify_auto runs");
+            let pinned: Vec<String> = pins.iter().map(|(n, v)| format!("{n}={v}")).collect();
+            let verdict = run_verdict_of(&report, &[format!("rst_n={level}")], &pinned);
+            eprintln!(
+                "  {name}, --reset rst_n={level}, {pinned:?}: {:?}",
+                report.properties[0].outcome
+            );
+            (report, verdict)
+        };
+
+        let (report, verdict) = run("shsync", SHSYNC, "low", &[]);
+        assert_eq!(verdict.outcome.as_str(), "holds", "{:?}", report.properties);
+        assert_eq!(verdict.strict_outcome.as_str(), "holds");
+
+        let (report, verdict) = run("shsync", SHSYNC, "high", &[]);
+        assert_eq!(
+            verdict.outcome.as_str(),
+            "violated",
+            "{:?}",
+            report.properties
+        );
+        assert_eq!(verdict.strict_outcome.as_str(), "unknown");
+        let stages = report
+            .properties
+            .iter()
+            .find(|p| p.label.as_deref() == Some("p_no10") || p.name.contains("p_no10"))
+            .expect("the assertion over the stages is a row");
+        assert_eq!(
+            stages.vacuity.as_ref().map(|v| v.kind),
+            Some(VacuityKind::HeldInReset),
+            "{:?}",
+            report.properties
+        );
+
+        let (report, verdict) = run("scanmux", SCANMUX, "low", &[("test_mode", 0)]);
+        assert_eq!(verdict.outcome.as_str(), "holds", "{:?}", report.properties);
+        assert_eq!(verdict.strict_outcome.as_str(), "holds");
+
+        let (report, verdict) = run("scanmux", SCANMUX, "low", &[]);
+        assert_eq!(
+            verdict.outcome.as_str(),
+            "violated",
+            "{:?}",
+            report.properties
+        );
+        assert_eq!(verdict.strict_outcome.as_str(), "unknown");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.kind == crate::run_verdict::VIOLATED_FROM_FREE_START),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    /// mununu#1450 — an `assume` of the source that holds the reset at one value is read as
+    /// the pin it amounts to. `q` has the initializer 0 and counts up to 2 out of reset.
+    ///
+    /// | the assumption | the reset loads | `p_never3: q != 3` | why |
+    /// |---|---|---|---|
+    /// | `!rst_n`, `rst_n == 1'b0`, `rst_n != 1'b1`, `!rst_n` under a default clocking, `!rst_n && !step` | 0 | `unknown`, `held-in-reset` (was `holds`) | the design never leaves reset |
+    /// | `!rst_n \|\| step`, `disable iff (step) !rst_n`, `step \|-> !rst_n` | 0 | `holds` | the input is not held at every cycle |
+    /// | none | 0 | `holds` | nothing is tied |
+    /// | `rst_n` | 3 | `holds`, `reset-tied-not-declared`, strict `unknown` (was strict `holds`) | the run never passes through the reset, which loads 3 |
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1450_an_assumption_that_ties_the_reset_is_read_as_the_pin() {
+        use crate::adapter::btor2::held_in_reset::RESET_TIED_NOT_DECLARED;
+        let design = |name: &str, assumption: &str, reset_value: u8| {
+            format!(
+                "module {name} (input logic clk, input logic rst_n, input logic step, \
+                 output logic [1:0] q);\n\
+                 \x20   logic [1:0] q_r = 2'd0;\n\
+                 \x20   always_ff @(posedge clk) begin\n\
+                 \x20       if (!rst_n) q_r <= 2'd{reset_value};\n\
+                 \x20       else if (step && q_r < 2'd2) q_r <= q_r + 2'd1;\n\
+                 \x20   end\n\
+                 \x20   assign q = q_r;\n\
+                 \x20   {assumption}\n\
+                 \x20   p_never3: assert property (@(posedge clk) q != 2'd3);\n\
+                 endmodule\n"
+            )
+        };
+        // (name, the assumption, the reset value, held in reset, tied and not declared)
+        let cases: [(&str, &str, u8, bool, bool); 10] = [
+            (
+                "asm_act",
+                "a_rst: assume property (@(posedge clk) !rst_n);",
+                0,
+                true,
+                false,
+            ),
+            (
+                "asm_eq",
+                "a_rst: assume property (@(posedge clk) rst_n == 1'b0);",
+                0,
+                true,
+                false,
+            ),
+            (
+                "asm_ne",
+                "a_rst: assume property (@(posedge clk) rst_n != 1'b1);",
+                0,
+                true,
+                false,
+            ),
+            (
+                "asm_dc",
+                "default clocking @(posedge clk); endclocking a_rst: assume property (!rst_n);",
+                0,
+                true,
+                false,
+            ),
+            (
+                "asm_and",
+                "a_rst: assume property (@(posedge clk) !rst_n && !step);",
+                0,
+                true,
+                false,
+            ),
+            (
+                "asm_or",
+                "a_rst: assume property (@(posedge clk) !rst_n || step);",
+                0,
+                false,
+                false,
+            ),
+            (
+                "asm_dis",
+                "a_rst: assume property (@(posedge clk) disable iff (step) !rst_n);",
+                0,
+                false,
+                false,
+            ),
+            (
+                "asm_impl",
+                "a_rst: assume property (@(posedge clk) step |-> !rst_n);",
+                0,
+                false,
+                false,
+            ),
+            ("asm_none", "", 0, false, false),
+            (
+                "asm_off",
+                "a_rst: assume property (@(posedge clk) rst_n);",
+                3,
+                false,
+                true,
+            ),
+        ];
+        for (name, assumption, reset_value, held, tied) in cases {
+            let sources = vec![(format!("{name}.sv"), design(name, assumption, reset_value))];
+            let yopts = YosysOptions {
+                top: Some(name.to_string()),
+                ..Default::default()
+            };
+            let report = verify_auto(
+                &sources,
+                &yopts,
+                &VerifyAutoOptions {
+                    exact_symbolic: true,
+                    ..Default::default()
+                },
+            )
+            .expect("verify_auto runs");
+            let row = report
+                .properties
+                .iter()
+                .find(|p| p.name.contains("p_never3") || p.label.as_deref() == Some("p_never3"))
+                .expect("the assertion is a row");
+            let verdict = run_verdict_of(&report, &[], &[]);
+            eprintln!(
+                "  {name}: {:?}, strict {}",
+                row.outcome,
+                verdict.strict_outcome.as_str()
+            );
+            if held {
+                assert!(
+                    matches!(row.outcome, VerifyOutcome::Unknown { .. }),
+                    "{name}: {:?}",
+                    row.outcome
+                );
+                let finding = row.vacuity.as_ref().expect("a finding");
+                assert_eq!(finding.kind, VacuityKind::HeldInReset, "{name}");
+                assert!(
+                    finding.detail.contains("the assumption `a_rst`")
+                        && !finding.detail.contains("drop any `--pin`"),
+                    "{name}: {}",
+                    finding.detail
+                );
+            } else {
+                assert!(
+                    matches!(row.outcome, VerifyOutcome::Holds),
+                    "{name}: {:?}",
+                    row.outcome
+                );
+            }
+            let noted = report
+                .notes
+                .iter()
+                .find(|n| n.kind == RESET_TIED_NOT_DECLARED);
+            assert_eq!(noted.is_some(), tied, "{name}: {:?}", report.notes);
+            if let Some(note) = noted {
+                assert!(
+                    note.summary.contains("the assumption `a_rst`")
+                        && note.summary.contains("--reset rst_n=low|high"),
+                    "{name}: {}",
+                    note.summary
+                );
+                assert_eq!(verdict.strict_outcome.as_str(), "unknown", "{name}");
             }
         }
     }
