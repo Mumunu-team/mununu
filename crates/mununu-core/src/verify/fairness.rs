@@ -33,6 +33,7 @@
 //! shipped with (`sanity_fair.ctxdsl`) are this module's test, including the two vacuity traps —
 //! an assumption no path can satisfy makes `A_C F p` true while `E_C G true` is false.
 
+use crate::mu_calculus::fresh_variable;
 use serde::{Deserialize, Serialize};
 
 /// One declared environment assumption — an unconditional fairness constraint every considered
@@ -55,9 +56,21 @@ pub enum Assumption {
     WeakEdges { labels: Vec<String> },
 }
 
+/// The state atoms the assumptions name (a label sits inside a guard, where no variable is
+/// read).
+fn spelled_by(assumptions: &[Assumption]) -> Vec<String> {
+    assumptions
+        .iter()
+        .filter_map(|a| match a {
+            Assumption::State { atom } => Some(atom.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The k-th conjunct `C_k(Z, q)` of `E_C G q`.
-fn constraint(k: usize, a: &Assumption, z: &str, q: &str) -> String {
-    let y = format!("Y{k}");
+fn constraint(k: usize, a: &Assumption, z: &str, q: &str, taken: &[&str]) -> String {
+    let y = fresh_variable(&format!("Y{k}"), taken);
     match a {
         Assumption::State { atom } => {
             // With `q = true` the step is a bare `< > Y`: the exact engine's squaring rescue
@@ -96,14 +109,20 @@ fn constraint(k: usize, a: &Assumption, z: &str, q: &str) -> String {
 /// `E_C G q` — some path from here stays in `q` forever and satisfies every assumption
 /// infinitely often. With no assumptions, `EG q`.
 pub fn fair_eg(q: &str, assumptions: &[Assumption]) -> String {
-    let z = "Z";
+    // mununu#1485 — `Z` and `Y<k>` are written around `q` and the assumptions' atoms: a
+    // variable is not given a name one of those spells (it would capture the atom).
+    let atoms = spelled_by(assumptions);
+    let mut taken: Vec<&str> = atoms.iter().map(String::as_str).collect();
+    taken.push(q);
+    let z = fresh_variable("Z", &taken);
+    let z = z.as_str();
     if assumptions.is_empty() {
         return format!("(nu {z}. (({q}) && < > {z}))");
     }
     let body = assumptions
         .iter()
         .enumerate()
-        .map(|(k, a)| constraint(k, a, z, q))
+        .map(|(k, a)| constraint(k, a, z, q, &taken))
         .collect::<Vec<_>>()
         .join(" && ");
     format!("(nu {z}. (({q}) && {body}))")
@@ -116,12 +135,23 @@ pub fn fair_af(p: &str, assumptions: &[Assumption]) -> String {
 
 /// `AG(a → A_C F b)` — the fair response pattern.
 pub fn fair_response(a: &str, b: &str, assumptions: &[Assumption]) -> String {
-    format!("(nu W. ((!({a}) || {}) && [] W))", fair_af(b, assumptions))
+    let atoms = spelled_by(assumptions);
+    let mut taken: Vec<&str> = atoms.iter().map(String::as_str).collect();
+    taken.extend([a, b]);
+    let w = fresh_variable("W", &taken);
+    format!(
+        "(nu {w}. ((!({a}) || {}) && [] {w}))",
+        fair_af(b, assumptions)
+    )
 }
 
 /// `AG(A_C F p)` — the fair always-eventually (recurrence) pattern.
 pub fn fair_always_eventually(p: &str, assumptions: &[Assumption]) -> String {
-    format!("(nu W. ({} && [] W))", fair_af(p, assumptions))
+    let atoms = spelled_by(assumptions);
+    let mut taken: Vec<&str> = atoms.iter().map(String::as_str).collect();
+    taken.push(p);
+    let w = fresh_variable("W", &taken);
+    format!("(nu {w}. ({} && [] {w}))", fair_af(p, assumptions))
 }
 
 /// The non-vacuity gate: a fair path exists from here (`E_C G true`).

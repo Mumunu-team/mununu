@@ -171,10 +171,11 @@ fn x1427_the_mode_automaton_recurrence_and_response_are_realizable_when_the_cont
 /// Each `ltl` form against its hand-written fixpoint, in `projection` and `functional`, with
 /// and without the opt-in: the same answer and the same controller.
 ///
-/// Without the opt-in the expected answer is "unrealizable" for all three, from the
-/// semantics: in `Standby` with the key on, `arm` is the only controllable move and by default
-/// the controller must leave one, so the play reaches `Armed`, where the environment's `fault`
-/// leads to `Safe`, a deadlock outside `Standby` (`G Standby` is already lost in `Armed`).
+/// The expected answer is "realizable" for all three in both readings (the ruling of
+/// 2026-12-31): in `Standby` the environment has `key_on` and `key_off`, so the controller
+/// withholds `arm`, its only controllable move there, and the plant stays in `Standby`. (Under
+/// the rule of 2026-12-29 the controller had to leave `arm`, and all three were lost by
+/// default.)
 #[test]
 fn x1427_the_mode_automaton_each_ltl_form_agrees_with_its_hand_written_fixpoint() {
     let r = realized(&modes(CONTROLLABLE));
@@ -189,7 +190,7 @@ fn x1427_the_mode_automaton_each_ltl_form_agrees_with_its_hand_written_fixpoint(
                     (b.realizable, b.controller.state_count()),
                     "{at}"
                 );
-                assert_eq!(a.realizable, may_disable_all, "{at}");
+                assert!(a.realizable, "{at}");
             }
         }
     }
@@ -204,7 +205,7 @@ fn x1427_the_mode_automaton_each_ltl_form_agrees_with_its_hand_written_fixpoint(
                 (b.realizable, b.controller.state_count()),
                 "{mode:?} {ltl} / {hand}"
             );
-            assert!(!a.realizable, "{mode:?} {ltl}");
+            assert!(a.realizable, "{mode:?} {ltl}");
         }
     }
     // A recurrence no reading wins: `Firing` infinitely often is lost to `fault`.
@@ -220,8 +221,9 @@ fn x1427_the_mode_automaton_each_ltl_form_agrees_with_its_hand_written_fixpoint(
 }
 
 /// A plant on which both liveness games are won under the default reading: the controller's
-/// only move leads to `Bad`, and the environment's `back` returns to `Ok`. `stuck` is the same
-/// plant without `back`, where they are lost.
+/// only move leads to `Bad`, and the environment's `back` returns to `Ok`. `Stuck` has no
+/// `back` and no move of the environment in `Ok`: the controller's one move there is bad, and
+/// withholding it is a full stop.
 const LOOP: &str = r#"
 context looped {
     alphabet { label tick; label bad; label back; label tock; label worse; }
@@ -239,7 +241,6 @@ context looped {
             controllable { label worse; }
             states { state Ok initial; state Bad; }
             transitions {
-                transition Ok -> Ok on label tock;
                 transition Ok -> Bad on label worse;
                 transition Bad -> Bad on label tock;
             }
@@ -257,9 +258,10 @@ context looped {
 "#;
 
 /// Realizable by default: each `ltl` form against its hand-written fixpoint in the five modes
-/// that read the evaluator (answer and controller size), and in `parity-game`, which is held
-/// to agreeing with the hand-written form only (mununu#1420). On `Stuck` both are lost by
-/// default (the controller must take `bad`) and won when it may idle in `Ok`.
+/// that read the evaluator (answer and controller size), and in `parity-game`, whose
+/// controller is built from its own game. On `Stuck` both are lost by
+/// default (the controller must take `worse`: withholding it would stop the plant) and won
+/// when it may stop in `Ok`.
 #[test]
 fn x1427_a_plant_that_returns_wins_both_liveness_games_in_every_mode() {
     let r = realized(LOOP);
@@ -291,8 +293,9 @@ fn x1427_a_plant_that_returns_wins_both_liveness_games_in_every_mode() {
 
 /// A measurement, kept as a test: the two fixpoints quoted in the issue are NOT the `ltl`
 /// reading. They have no `<> true`, so the deadlock `Safe` satisfies the progress fixpoint
-/// vacuously and "reach `Safe` and stop" counts as visiting `Standby` again. Under the default
-/// reading they are realizable where the `ltl` forms (and the facts of the plant) are not.
+/// vacuously and "reach `Safe` and stop" counts as visiting `Standby` again. Since the ruling
+/// of 2026-12-31 the `ltl` forms are realizable on this plant too, for another reason: the
+/// controller withholds `arm` and the environment's key moves keep the plant in `Standby`.
 #[test]
 fn x1427_the_fixpoints_quoted_in_the_issue_count_a_deadlock_as_progress() {
     let r = realized(&modes(CONTROLLABLE));
@@ -306,7 +309,7 @@ fn x1427_the_fixpoints_quoted_in_the_issue_count_a_deadlock_as_progress() {
                 "{mode:?} {issue_form}: won by default, through the deadlock"
             );
             assert_ne!(issue.outcome(), "violated", "{mode:?} {issue_form}");
-            assert!(!synth(&r, ltl, mode, false).realizable, "{mode:?} {ltl}");
+            assert!(synth(&r, ltl, mode, false).realizable, "{mode:?} {ltl}");
             // With the opt-in both games are won, for different reasons (a controller that
             // fails its check is withheld, as above).
             for formula in [issue_form, ltl] {
@@ -506,12 +509,41 @@ fn x1427_a_state_that_satisfied_the_path_reading_satisfies_the_liveness_game() {
     }
 }
 
-/// An unrealizable answer whose cause is a state where every controllable move is bad names
-/// the opt-in, in the words of the surface that asked; where the opt-in would not help, or was
-/// already taken, it is not mentioned.
+/// A plant on which the opt-in decides: `arm` is the only move of `Standby`, so withholding it
+/// stops the plant, and taking it leads to `Armed`, where the environment's `fault` ends in the
+/// deadlock `Safe`.
+const LATCH: &str = r#"
+context latch {
+    alphabet { label arm; label disarm; label fire; label fault; }
+    automata {
+        automaton Modes {
+            controllable { label arm; label disarm; label fire; }
+            states { state Standby initial; state Armed; state Firing; state Safe; }
+            transitions {
+                transition Standby -> Armed on label arm;
+                transition Armed -> Standby on label disarm;
+                transition Armed -> Firing on label fire;
+                transition Armed -> Safe on label fault;
+                transition Firing -> Safe on label fault;
+            }
+        }
+    }
+    mu_formulas {
+        formula l_g { over Modes; body = ltl G Standby; }
+        formula h_g { over Modes; body = nu X. (Standby && [(ctrl = controllable)] X); }
+        formula l_gf { over Modes; body = ltl G F Standby; }
+        formula l_resp { over Modes; body = ltl G (Armed -> F Standby); }
+        formula l_gf_firing { over Modes; body = ltl G F Firing; }
+    }
+}
+"#;
+
+/// An unrealizable answer whose cause is a state where every move is controllable and bad
+/// names the opt-in, in the words of the surface that asked; where the opt-in would not help,
+/// or was already taken, it is not mentioned.
 #[test]
 fn x1427_an_unrealizable_answer_names_the_opt_in_of_its_own_surface() {
-    let r = realized(&modes(CONTROLLABLE));
+    let r = realized(LATCH);
     let remedies = [
         (SynthesisSurface::Cli, "pass `--may-disable-all`"),
         (
@@ -527,7 +559,7 @@ fn x1427_an_unrealizable_answer_names_the_opt_in_of_its_own_surface() {
         s.diagnostics
             .messages
             .iter()
-            .find(|m| m.contains("may disable every controllable move"))
+            .find(|m| m.contains("A controller exists if it may stop the plant"))
             .cloned()
     };
     for mode in [ControllerMode::Projection, ControllerMode::Functional] {

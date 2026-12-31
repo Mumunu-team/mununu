@@ -608,6 +608,23 @@ impl Context {
                 });
             }
         };
+        // The one place a result is told what its formula asks (the maintainer's ruling of
+        // 2026-12-31): a plain diamond is solved and checked as written, and the result says
+        // that it asks for a possible run.
+        let mut synthesis = self.synthesise_solved(source, formula, env, options)?;
+        note_plain_diamond(&mut synthesis.diagnostics, formula);
+        Ok(synthesis)
+    }
+
+    /// [`Context::synthesise_controller_with_options`] for an objective that is read as a
+    /// game.
+    fn synthesise_solved(
+        &self,
+        source: &str,
+        formula: &Formula,
+        env: &Environment,
+        options: ControllerSynthesisOptions<'_>,
+    ) -> Result<ControllerSynthesis, ContextError> {
         // mununu#1433 — the one place the mode is chosen when the request names none: by the
         // objective ([`ControllerMode::default_for`]). The legacy `extract_strategy` asks for
         // `functional` when no mode is named, as before.
@@ -628,8 +645,7 @@ impl Context {
                 mode: Some(mode),
                 ..options
             };
-            let mut chosen =
-                self.synthesise_controller_with_options(source, formula, env, named(first))?;
+            let mut chosen = self.synthesise_solved(source, formula, env, named(first))?;
             if !chosen.withheld {
                 return Ok(chosen);
             }
@@ -638,12 +654,7 @@ impl Context {
                 if other == first {
                     continue;
                 }
-                let mut built = match self.synthesise_controller_with_options(
-                    source,
-                    formula,
-                    env,
-                    named(other),
-                ) {
+                let mut built = match self.synthesise_solved(source, formula, env, named(other)) {
                     Ok(built) => built,
                     // A mode that refuses this request (`product-game` under
                     // `may_disable_all`) is no candidate; the refusal belongs to a request
@@ -764,22 +775,30 @@ impl Context {
             .diagnostics
             .is_none_or(|diag| diag.proof_obligations);
 
-        // ParityGame: full parity-game synthesis via Zielonka.
-        if effective_mode == ControllerMode::ParityGame {
-            let mut controller = build_parity_game_controller(self, clts, formula, env)?;
-            let kept = controller.state_count();
-            diagnostics
-                .messages
-                .push(format!("Controller mode: `{}`.", effective_mode.name()));
-            diagnostics.messages.push(format!(
-                "Parity-game controller: {} positions in winning region.",
-                kept
-            ));
-            // Realizability: at least one initial product position survived
-            // the winning-region prune. The helper marks initial states only
-            // for `(plant_initial, formula_root)` positions that Eve wins.
-            let realizable = !controller.initial_states().is_empty();
-            if !realizable {
+        // `parity-game`: the solver's own game (Zielonka). Its strategy is turned into the
+        // plant moves a controller keeps ([`controller_build::parity_core`]), and from there
+        // on it is a controller like every other mode's: an automaton over the plant's
+        // labels, checked on the plant composed with it (mununu#1420).
+        let game_core = if effective_mode == ControllerMode::ParityGame {
+            use crate::mu_calculus::parity_game::{Player, Position, build_parity_game, solve};
+            let game = build_parity_game(formula, clts, env);
+            let solution = solve(&game);
+            // The plant's initial states the controller wins the game from.
+            let won: Vec<StateId<DefaultStateIdx>> = clts
+                .states()
+                .filter(|state| {
+                    clts.initial_states().contains(state)
+                        && game
+                            .position_idx
+                            .get(&Position {
+                                state: state.index(),
+                                node: game.formula.root(),
+                                choice: 0,
+                            })
+                            .is_some_and(|p| solution.winner.get(*p) == Some(&Player::Eve))
+                })
+                .collect();
+            if won.is_empty() {
                 return build_unrealizable_initials_synthesis(
                     self,
                     clts,
@@ -789,109 +808,109 @@ impl Context {
                     &options,
                 );
             }
-            if options.minimize
-                && let Some((minimized, report)) = self.minimise_controller(&controller)?
-            {
-                diagnostics.minimization = Some(report.clone());
-                controller = minimized;
-            }
-            // The controller's states are positions of the solver's own game and its moves
-            // carry a label of its own, so it is not an automaton to compose with the plant
-            // and the closed-loop check does not read it; the report says so, and the strict
-            // reading of the run is `unknown` (mununu#1420).
-            record_controller_check(
-                &mut diagnostics,
-                ControllerCheck::NotChecked(
-                    "the controller of mode `parity-game` is a graph of game positions, not \
-                     an automaton over the plant's labels, so it cannot be composed with the \
-                     plant"
-                        .to_owned(),
-                ),
-                None,
-                effective_mode,
-                &options,
-            );
-            return Ok(ControllerSynthesis {
-                controller,
-                not_decided: None,
-                withheld: false,
-                realizable: true,
-                diagnostics,
-            });
-        }
+            let eve_wins = solution
+                .winner
+                .iter()
+                .filter(|winner| **winner == Player::Eve)
+                .count();
+            diagnostics.messages.push(format!(
+                "Parity game: {} positions, {eve_wins} won by the controller.",
+                game.len()
+            ));
+            Some((
+                controller_build::parity_core(clts, &game, &solution, &won),
+                won,
+            ))
+        } else {
+            None
+        };
 
         // The controller as an automaton to compose with the plant: the objective's leading
         // steps, the part the mode builds over the states its core is won from, and the
         // states in which nothing more is asked (`controller_build`).
-        let (leads, core_node) = controller_build::peel(formula);
-        let mut after = Vec::with_capacity(leads.len());
-        for lead in &leads {
-            let (controller_build::Lead::Step { target: node, .. }
-            | controller_build::Lead::OrElse { rest: node }) = lead;
-            after.push(self.evaluate_mu(
-                source,
-                &controller_build::sub_formula(formula, *node),
-                env,
-                options.evaluation,
-            )?);
-        }
+        let (leads, after, core, initial) = if let Some((core, won)) = game_core {
+            // The game is played on the whole objective: no leading step is taken off it.
+            (Vec::new(), Vec::new(), Some(core), won)
+        } else {
+            let (leads, core_node) = controller_build::peel(formula);
+            let mut after = Vec::with_capacity(leads.len());
+            for lead in &leads {
+                let (controller_build::Lead::Step { target: node, .. }
+                | controller_build::Lead::OrElse { rest: node }) = lead;
+                after.push(self.evaluate_mu(
+                    source,
+                    &controller_build::sub_formula(formula, *node),
+                    env,
+                    options.evaluation,
+                )?);
+            }
+            let leading = controller_build::Leading {
+                leads: &leads,
+                after: &after,
+            };
+            let initial: Vec<StateId<DefaultStateIdx>> = clts
+                .states()
+                .filter(|state| {
+                    clts.initial_states().contains(state)
+                        && keep_bits.get(state.index()).is_some_and(|bit| *bit)
+                })
+                .collect();
+            let whole = core_node == formula.root();
+            let core_formula = controller_build::sub_formula(formula, core_node);
+            // The core is evaluated on its own when the objective has leading steps: the states
+            // the whole objective holds in are not the states its core is won from.
+            let core_is_condition = controller_build::is_state_condition(formula, core_node);
+            let own_evaluation = if whole || core_is_condition {
+                None
+            } else if effective_mode != ControllerMode::Projection {
+                let (bits, wm) = self.evaluate_mu_with_witnesses(
+                    source,
+                    &core_formula,
+                    env,
+                    options.evaluation,
+                )?;
+                Some((bits, Some(wm)))
+            } else {
+                Some((
+                    self.evaluate_mu(source, &core_formula, env, options.evaluation)?,
+                    None,
+                ))
+            };
+            let core = if core_is_condition {
+                // A state condition: once it is checked nothing more is asked of the run.
+                None
+            } else {
+                let (winning, witnesses) = match &own_evaluation {
+                    Some((bits, wm)) => (bits, wm.as_ref()),
+                    None => (&keep_bits, witness_map.as_ref()),
+                };
+                let reached = if whole {
+                    visited.clone()
+                } else {
+                    controller_build::core_states(clts, &leading, winning, &initial)
+                };
+                // Fixpoint nesting order, for rank-based selection (`functional`,
+                // `signature-memory`, `permissive`) and the obligation memory of `product-game`.
+                let nesting = core_formula.fixpoint_nesting_order();
+                let obligations = core_formula.mu_obligations();
+                Some(controller_build::build_core(
+                    clts,
+                    effective_mode,
+                    &controller_build::Solved {
+                        winning,
+                        reached: &reached,
+                        witnesses,
+                        nesting: &nesting,
+                        obligations: &obligations,
+                    },
+                    may_disable_all,
+                ))
+            };
+            (leads, after, core, initial)
+        };
         let leading = controller_build::Leading {
             leads: &leads,
             after: &after,
-        };
-        let initial: Vec<StateId<DefaultStateIdx>> = clts
-            .states()
-            .filter(|state| {
-                clts.initial_states().contains(state)
-                    && keep_bits.get(state.index()).is_some_and(|bit| *bit)
-            })
-            .collect();
-        let whole = core_node == formula.root();
-        let core_formula = controller_build::sub_formula(formula, core_node);
-        // The core is evaluated on its own when the objective has leading steps: the states
-        // the whole objective holds in are not the states its core is won from.
-        let core_is_condition = controller_build::is_state_condition(formula, core_node);
-        let own_evaluation = if whole || core_is_condition {
-            None
-        } else if effective_mode != ControllerMode::Projection {
-            let (bits, wm) =
-                self.evaluate_mu_with_witnesses(source, &core_formula, env, options.evaluation)?;
-            Some((bits, Some(wm)))
-        } else {
-            Some((
-                self.evaluate_mu(source, &core_formula, env, options.evaluation)?,
-                None,
-            ))
-        };
-        let core = if core_is_condition {
-            // A state condition: once it is checked nothing more is asked of the run.
-            None
-        } else {
-            let (winning, witnesses) = match &own_evaluation {
-                Some((bits, wm)) => (bits, wm.as_ref()),
-                None => (&keep_bits, witness_map.as_ref()),
-            };
-            let reached = if whole {
-                visited.clone()
-            } else {
-                controller_build::core_states(clts, &leading, winning, &initial)
-            };
-            // Fixpoint nesting order, for rank-based selection (`functional`,
-            // `signature-memory`, `permissive`) and the obligation memory of `product-game`.
-            let nesting = core_formula.fixpoint_nesting_order();
-            let obligations = core_formula.mu_obligations();
-            Some(controller_build::build_core(
-                clts,
-                effective_mode,
-                &controller_build::Solved {
-                    winning,
-                    reached: &reached,
-                    witnesses,
-                    nesting: &nesting,
-                    obligations: &obligations,
-                },
-                may_disable_all,
-            ))
         };
         let mut controller = controller_build::assemble(
             clts,
@@ -948,23 +967,24 @@ impl Context {
             // its check is withheld, and `realizable` is not stated on its own.
             return self.withheld(diagnostics);
         }
-        if may_disable_all {
-            diagnostics.all_controllable_disabled = closed.all_controllable_disabled;
-            diagnostics.closed_loop_deadlocks = closed.closed_loop_deadlocks;
-            if !diagnostics.all_controllable_disabled.is_empty() {
-                diagnostics.messages.push(format!(
-                    "The controller disables every controllable move in: {}.",
-                    diagnostics.all_controllable_disabled.join(", ")
-                ));
-            }
-            if !diagnostics.closed_loop_deadlocks.is_empty() {
-                diagnostics.messages.push(format!(
-                    "The closed loop can stop (no move at all) in: {}. may_disable_all accepts \
-                     this for a safety objective; to rule it out, ask for progress in the \
-                     formula.",
-                    diagnostics.closed_loop_deadlocks.join(", ")
-                ));
-            }
+        // The states where the controller waits for the environment (it keeps no controllable
+        // move of the plant's) are reported in both readings since the ruling of 2026-12-31:
+        // a controller may do so by default wherever a move of the environment remains.
+        diagnostics.all_controllable_disabled = closed.all_controllable_disabled;
+        diagnostics.closed_loop_deadlocks = closed.closed_loop_deadlocks;
+        if !diagnostics.all_controllable_disabled.is_empty() {
+            diagnostics.messages.push(format!(
+                "The controller disables every controllable move in: {}.",
+                diagnostics.all_controllable_disabled.join(", ")
+            ));
+        }
+        if !diagnostics.closed_loop_deadlocks.is_empty() {
+            diagnostics.messages.push(format!(
+                "The closed loop can stop (no move at all) in: {}. may_disable_all accepts \
+                 this for a safety objective; to rule it out, ask for progress in the \
+                 formula.",
+                diagnostics.closed_loop_deadlocks.join(", ")
+            ));
         }
 
         if effective_mode == ControllerMode::ProductGame {
@@ -1489,11 +1509,11 @@ pub enum ControllerMode {
     ProductGame,
     /// Full parity-game synthesis. Builds the explicit game over
     /// `(plant_state, formula_subnode)` positions, solves via Zielonka's
-    /// recursive algorithm, and projects Eve's positional strategy back to
-    /// a plant Mealy controller. Correct for arbitrary alternation
-    /// (parity properties of any depth) — strictly more general than
-    /// `ProductGame` at the cost of a larger state space (one product
-    /// state per pair of plant state and formula sub-node).
+    /// recursive algorithm, and turns the controller's positional strategy
+    /// into an automaton over the plant's labels: one state per plant state
+    /// and set of sub-formulas still open there (`controller_build::parity_core`,
+    /// mununu#1420). It is checked on the plant composed with it like the
+    /// controller of every other mode.
     ///
     /// Reference: Zielonka 1998 (positional determinacy of parity games);
     /// Emerson-Jutla. See `crate::mu_calculus::parity_game` for the
@@ -1587,8 +1607,7 @@ impl ControllerMode {
     ///   obligation it is serving, is the next mode tried (it refuses a least fixpoint under
     ///   `may_disable_all`, and is skipped there).
     ///
-    /// `parity-game` refuses `may_disable_all` and is held to no agreement with the other
-    /// modes yet (mununu#1420), so it is never the default. Whatever mode runs, the controller
+    /// `parity-game` refuses `may_disable_all`, so it is never the default. Whatever mode runs, the controller
     /// is then checked in closed loop ([`Context::check_closed_loop`]); the rule is measured
     /// per objective shape by `x1433_every_mode_enforces_the_objective_or_says_it_does_not`
     /// (`tests/ctxdsl`).
@@ -1712,9 +1731,11 @@ pub struct ControllerSynthesisOptions<'a> {
     /// Legacy alias: when `true` and no mode is named, equivalent to `mode = Functional`.
     /// Deprecated — use `mode` directly.
     pub extract_strategy: bool,
-    /// mununu#1412 — the opt-in reading of the game: the controller may withhold every
-    /// controllable move of a state and idle there. Off by default (the controller must leave
-    /// one controllable move wherever the plant has one). Surfaces: the CTXDSL clause
+    /// mununu#1412 — the opt-in reading of the game: the controller may stop the plant, that
+    /// is, withhold every move of a state that has no move of the environment, and stay
+    /// there. Off by default: a controller may withhold every controllable move of a state
+    /// only where a move of the environment remains (the ruling of 2026-12-31: only a state
+    /// with no move at all, where the plant has one, is a stop). Surfaces: the CTXDSL clause
     /// `may_disable_all = true;` of a `controller`, `options.may_disable_all` on the API,
     /// `--may-disable-all` on `context synth`. Synthesis reads it in one place
     /// ([`Context::synthesise_controller_with_options`]) and sets
@@ -1836,16 +1857,18 @@ pub struct ControllerDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counterstrategy: Option<CounterStrategy>,
     /// mununu#1412 — `true` when the synthesis ran under the opt-in reading in which the
-    /// controller may withhold every controllable move of a state. Absent under the default.
+    /// controller may stop the plant (leave a state with no move at all). Absent under the
+    /// default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub may_disable_all: bool,
-    /// Under `may_disable_all`: the controller states in which the plant has a controllable
-    /// move and the controller allows none of them.
+    /// The plant states in which the plant has a controllable move and the controller allows
+    /// none of them. In either reading: by default the controller may do so where a move of
+    /// the environment remains, and waits for it there.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub all_controllable_disabled: Vec<String>,
-    /// Under `may_disable_all`: the states of `all_controllable_disabled` in which the plant has
-    /// no uncontrollable move either, so the closed loop stops there (a deadlock the reading
-    /// accepts for a safety objective; nonblocking is a separate property).
+    /// Under `may_disable_all`: the plant states in which the plant has a move and the closed
+    /// loop has none, so it stops there (a deadlock the reading accepts for a safety
+    /// objective; nonblocking is a separate property).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub closed_loop_deadlocks: Vec<String>,
     /// mununu#1433 — the mode the controller was built in, in the spelling of
@@ -1884,7 +1907,7 @@ pub struct SynthesisNote {
     /// Machine-stable category, kebab-case: [`NOTE_NO_CONTROLLABLE_STEP`],
     /// [`NOTE_MAY_DISABLE_ALL`], [`NOTE_MAY_DISABLE_ALL_WOULD_CHANGE`],
     /// [`NOTE_OBJECTIVE_NOT_READ`], [`NOTE_CONTROLLER_DOES_NOT_ENFORCE`],
-    /// [`NOTE_CONTROLLER_NOT_CHECKED`].
+    /// [`NOTE_CONTROLLER_NOT_CHECKED`], [`NOTE_PLAIN_DIAMOND`].
     pub kind: String,
     /// `"scope-caveat"`: the note says what the answer is about. `"soundness-caveat"`: the
     /// note says the artifact is not what the answer suggests.
@@ -1910,6 +1933,11 @@ pub const NOTE_MAY_DISABLE_ALL_WOULD_CHANGE: &str = "may-disable-all-would-chang
 /// The kind of the note of a synthesis that gave no answer because the `ltl` objective has no
 /// game reading (mununu#1427); the run is `unknown` and this is why.
 pub const NOTE_OBJECTIVE_NOT_READ: &str = "objective-not-read";
+
+/// The kind of the note of an objective with a plain diamond `<> φ` (the maintainer's ruling of
+/// 2026-12-31): the formula is solved and checked as written, and a plain diamond asks that
+/// some move leads into φ, which is a possible run, not every run the controller leaves.
+pub const NOTE_PLAIN_DIAMOND: &str = "plain-diamond";
 
 impl SynthesisNote {
     /// A note that narrows what the answer is about.
@@ -2567,16 +2595,16 @@ impl Context {
         if !clts.initial_states().iter().any(|state| wins(*state)) {
             return;
         }
+        // The states the opt-in changes: every move is controllable (so withholding them all
+        // is a full stop) and none of them is good.
         let mut idling: Vec<&str> = clts
             .states()
             .filter(|state| wins(*state))
             .filter(|state| {
-                let mut controllable = clts
-                    .outgoing(*state)
-                    .iter()
-                    .filter(|t| t.is_controllable(clts))
-                    .peekable();
-                controllable.peek().is_some() && !controllable.any(|t| wins(t.target()))
+                let outgoing = clts.outgoing(*state);
+                !outgoing.is_empty()
+                    && outgoing.iter().all(|t| t.is_controllable(clts))
+                    && !outgoing.iter().any(|t| wins(t.target()))
             })
             .filter_map(|state| clts.state_name(state))
             .collect();
@@ -2593,24 +2621,81 @@ impl Context {
         };
         let remedy = options.surface.may_disable_all_remedy();
         let message = format!(
-            "A controller exists if it may disable every controllable move of a state: in \
-             {shown}{more} every controllable move is bad, and by default a controller must \
-             leave one controllable move wherever the plant has one. To let it withhold them \
-             all and stay in the state, {remedy}."
+            "A controller exists if it may stop the plant: in {shown}{more} every move is \
+             controllable and bad, and by default a controller must not leave a state with no \
+             move at all where the plant has one. To let it withhold them all and stay in the \
+             state, {remedy}."
         );
         // The same, typed, for the run-level verdict: this `violated` is for the default
         // reading.
         diagnostics.notes.push(SynthesisNote::scope(
             NOTE_MAY_DISABLE_ALL_WOULD_CHANGE,
             &format!(
-                "the answer is for a controller that must leave one controllable move wherever \
-                 the plant has one; a controller exists if it may disable every controllable \
-                 move of a state ({shown}{more}): to allow that, {remedy}"
+                "the answer is for a controller that must not stop the plant (leave a state \
+                 with no move at all where the plant has one); a controller exists if it may \
+                 stop it ({shown}{more}): to allow that, {remedy}"
             ),
             &message,
         ));
         diagnostics.messages.push(message);
     }
+}
+
+/// The maintainer's ruling of 2026-12-31 — an objective with a plain diamond is solved and
+/// checked as written, and its result says what that asks: `<> φ` holds where SOME move leads
+/// into φ, so the answer is about a run that is possible, not about every run the controller
+/// leaves. The note names the form that asks the other question.
+///
+/// What counts: a diamond with `ctrl = all` (the default) under an even number of negations,
+/// or such a box under an odd number, whose target is not the constant `true` (`<> true`, "a
+/// move exists", is the one plain modality the `ltl` game forms write, and it says nothing
+/// about where a run goes).
+fn note_plain_diamond(diagnostics: &mut ControllerDiagnostics, formula: &Formula) {
+    use crate::mu_calculus::{Control, ModalKind, Node};
+    let mut seen: HashSet<(usize, bool)> = HashSet::new();
+    let mut stack = vec![(formula.root(), false)];
+    let mut found = false;
+    while let Some((id, negated)) = stack.pop() {
+        if !seen.insert((id.index(), negated)) {
+            continue;
+        }
+        match formula.node(id) {
+            Node::True | Node::False | Node::Predicate(_) | Node::Variable(_) => {}
+            Node::Not(inner) => stack.push((*inner, !negated)),
+            Node::And(l, r) | Node::Or(l, r) => {
+                stack.push((*l, negated));
+                stack.push((*r, negated));
+            }
+            Node::Modal {
+                kind,
+                guard,
+                target,
+            } => {
+                let diamond = matches!(kind, ModalKind::Diamond) != negated;
+                let constant = matches!(formula.node(*target), Node::True | Node::False);
+                found |= diamond && guard.control == Control::All && !constant;
+                stack.push((*target, negated));
+            }
+            Node::Mu { body, .. } | Node::Nu { body, .. } => stack.push((*body, negated)),
+        }
+    }
+    if !found {
+        return;
+    }
+    let detail = "The objective has a plain diamond `<> φ`. It is solved and checked as \
+                  written: a plain diamond holds where some move leads into φ, so the answer is \
+                  about a run that is possible, not about every run the controller leaves. To \
+                  ask that the controller brings every run into φ, write the step as \
+                  `[(ctrl = controllable)] φ` (with `&& <> true` beside it where a move must \
+                  exist), or state the objective as `ltl F …`."
+        .to_owned();
+    diagnostics.notes.push(SynthesisNote::scope(
+        NOTE_PLAIN_DIAMOND,
+        "the objective has a plain diamond `<>`, which asks for a possible run, not for every \
+         run the controller leaves; it is solved and checked as written",
+        &detail,
+    ));
+    diagnostics.messages.push(detail);
 }
 
 /// mununu#1412 — the modes and formula shapes the opt-in reading is not implemented for are
@@ -2673,15 +2758,7 @@ fn record_controller_check(
             ),
         }),
         ControllerCheck::NotChecked(why) => {
-            let remedy = if mode == ControllerMode::ParityGame {
-                format!(
-                    "The modes {} build a controller the check reads: {}.",
-                    CHECKED_MODES,
-                    options.surface.no_mode_remedy()
-                )
-            } else {
-                "A mununu limitation; nothing is wrong with the model.".to_owned()
-            };
+            let remedy = "A mununu limitation; nothing is wrong with the model.";
             Some(SynthesisNote {
                 kind: NOTE_CONTROLLER_NOT_CHECKED.to_owned(),
                 level: crate::run_verdict::SCOPE_CAVEAT.to_owned(),
@@ -2709,7 +2786,7 @@ fn record_controller_check(
 
 /// mununu#1433 — the modes tried, in this order, when no mode is named and the controller of
 /// the mode chosen by the objective fails the closed-loop check. `signature-memory` selects
-/// as `functional` does and `parity-game` is not checked, so neither is a candidate.
+/// as `functional` does, so it is no candidate; `parity-game` is tried only when it is named.
 const DEFAULT_FALLBACKS: [ControllerMode; 4] = [
     ControllerMode::Functional,
     ControllerMode::ProductGame,
@@ -2769,18 +2846,15 @@ fn no_mode_enforces(
     synthesis.not_decided = Some(detail);
 }
 
-/// The modes whose controller the closed-loop check reads, as a message lists them.
-const CHECKED_MODES: &str =
-    "`projection`, `functional`, `permissive`, `signature-memory` and `product-game`";
-
 /// mununu#1412 — records that the synthesis ran under the opt-in reading, and which steps of
 /// the formula it does not change (they keep the default reading; silence would be a defect).
 fn note_may_disable_all(diagnostics: &mut ControllerDiagnostics, formula: &Formula) {
     use crate::mu_calculus::{Control, ModalKind, Node};
     diagnostics.may_disable_all = true;
     diagnostics.messages.push(
-        "Reading: may_disable_all. The controller may withhold every controllable move of a \
-         state and idle there; idling counts as a step that stays in the state."
+        "Reading: may_disable_all. The controller may stop the plant: it may withhold every \
+         move of a state that has no move of the environment, and the plant then stays in that \
+         state for ever."
             .to_owned(),
     );
     let mut diamond = false;
@@ -2815,9 +2889,9 @@ fn note_may_disable_all(diagnostics: &mut ControllerDiagnostics, formula: &Formu
     // The same, typed, for the run-level verdict: the answer is for this reading.
     diagnostics.notes.push(SynthesisNote::scope(
         NOTE_MAY_DISABLE_ALL,
-        "the answer is under `may_disable_all`: the controller may withhold every \
-         controllable move of a state and idle there, and idling counts as a step that stays \
-         in the state",
+        "the answer is under `may_disable_all`: the controller may stop the plant (withhold \
+         every move of a state that has no move of the environment), and the plant then stays \
+         in that state for ever",
         &diagnostics
             .messages
             .iter()
@@ -2826,111 +2900,6 @@ fn note_may_disable_all(diagnostics: &mut ControllerDiagnostics, formula: &Formu
             .collect::<Vec<_>>()
             .join(" "),
     ));
-}
-
-/// Build a parity-game controller for `ControllerMode::ParityGame`.
-///
-/// Constructs the explicit parity game over `(plant_state, formula_node)`
-/// positions, solves it via Zielonka, and projects Eve's positional strategy
-/// to a CLTS whose state space is the winning region. State names follow
-/// the `<plant_name>__pg_n<node_id>` pattern (one state per game position).
-///
-/// Transitions emitted from each game position:
-/// - Eve-owned, in winning region: ONE outgoing edge per Eve's chosen move.
-/// - Adam-owned, in winning region: all moves into the winning region (the
-///   environment may take any of them; the controller is correct against
-///   all).
-/// - Modal positions retain their original CLTS labels.
-/// - Internal formula-structure moves (And/Or/Nu/Mu/Variable) are emitted
-///   with synthetic labels for traceability.
-fn build_parity_game_controller(
-    ctx: &Context,
-    clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
-    formula: &Formula,
-    env: &crate::mu_calculus::Environment,
-) -> Result<Clts<DefaultStateIdx, DefaultLabelIdx>, ContextError> {
-    use crate::mu_calculus::parity_game::{Player, build_parity_game, position_name, solve};
-
-    let game = build_parity_game(formula, clts, env);
-    let solution = solve(&game);
-
-    // Identify Eve-winning positions.
-    let n = game.len();
-    let eve_winning: Vec<bool> = (0..n).map(|i| solution.winner[i] == Player::Eve).collect();
-
-    // Allocate one CLTS state per Eve-winning game position.
-    let mut label_store = ctx.label_store.clone();
-    let pg_label = label_store
-        .intern(["pg_step"])
-        .map_err(ContextError::Controller)?;
-    let mut builder = CltsBuilder::with_label_store(label_store);
-    builder.reserve_states(eve_winning.iter().filter(|w| **w).count());
-    let mut mapping: HashMap<usize, StateId<DefaultStateIdx>> = HashMap::new();
-
-    for (idx, pos) in game.positions.iter().enumerate() {
-        if !eve_winning[idx] {
-            continue;
-        }
-        let name = position_name(*pos, clts);
-        let state_id = builder
-            .state_with_name(name)
-            .ok_or(ContextError::Controller(CltsError::IdOverflow {
-                kind: "state",
-                value: usize::MAX,
-            }))?;
-        // Mark initial: the position must correspond to a plant initial AND
-        // to the formula root. The parity-game module NNF-transforms the
-        // formula internally, so use the NNF formula's root from the game,
-        // not the original formula's root (their NodeIds differ).
-        let state_obj = StateId::<DefaultStateIdx>::from_index(pos.state)
-            .expect("plant state index fits storage");
-        if pos.node == game.formula.root() && clts.initial_states().contains(&state_obj) {
-            builder.initial_state_id(state_id);
-        }
-        let vars = clts.state_variables(state_obj);
-        builder.with_variables_for_state(state_id, vars.iter().map(|s| s.as_str()));
-        mapping.insert(idx, state_id);
-    }
-
-    // Emit transitions. For Eve-owned positions in winning region, follow
-    // Eve's strategy (single edge). For Adam-owned positions, keep ALL
-    // edges into the winning region.
-    for (idx, _pos) in game.positions.iter().enumerate() {
-        if !eve_winning[idx] {
-            continue;
-        }
-        let src_mapped = mapping[&idx];
-
-        let edges: Vec<usize> = match game.owners[idx] {
-            Player::Eve => {
-                // Use the strategy if available
-                solution.eve_strategy[idx]
-                    .into_iter()
-                    .filter(|t| eve_winning[*t])
-                    .collect()
-            }
-            Player::Adam => {
-                // Keep all edges that stay in winning region
-                game.edges[idx]
-                    .iter()
-                    .copied()
-                    .filter(|t| eve_winning[*t])
-                    .collect()
-            }
-        };
-
-        for t in edges {
-            let target_mapped = match mapping.get(&t) {
-                Some(id) => *id,
-                None => continue,
-            };
-            // Synthetic label `pg_step` per transition. Keeps the controller
-            // shape consistent with the existing CLTS abstraction.
-            builder.transition_ids(src_mapped, &[pg_label], target_mapped);
-        }
-    }
-
-    builder.build().map_err(ContextError::Controller)
 }
 
 /// Render a signature as a state-name suffix segment. `usize::MAX` is rendered
@@ -3106,14 +3075,14 @@ context two {{
 "#
             )
         };
-        // The modes whose controller copies the plant's steps. `ParityGame` steps on its own
-        // `pg_step` label, interned into its builder (checked below); `Gr1` synthesises from an
-        // LTL specification, not from a plant.
+        // The modes whose controller copies the plant's steps: all of them (`parity-game` too
+        // since mununu#1420) but `Gr1`, which synthesises from an LTL specification, not from
+        // a plant.
         let copying = ControllerMode::ALL
             .into_iter()
-            .filter(|m| !matches!(m, ControllerMode::ParityGame | ControllerMode::Gr1))
+            .filter(|m| !matches!(m, ControllerMode::Gr1))
             .collect::<Vec<_>>();
-        assert_eq!(copying.len(), 5);
+        assert_eq!(copying.len(), 6);
         for composition in ["", "composition { asynchronous Sys { members [A, B]; } }"] {
             for (round, mode) in (0..8).flat_map(|r| copying.iter().map(move |m| (r, *m))) {
                 let doc = parse(&src(composition))?;
@@ -3169,26 +3138,6 @@ context two {{
                 );
             }
         }
-        // The parity-game controller: every step has a name in its own store.
-        let doc = parse(&src(""))?;
-        let realized = crate::context_dsl::realize::realize(&doc, &[])?;
-        let f = realized.formulas.get("always").ok_or("formula")?;
-        let env = realized.environment_for("B");
-        let synth = realized.context.synthesise_controller_with_options(
-            "B",
-            &f.formula,
-            &env,
-            ControllerSynthesisOptions {
-                mode: Some(ControllerMode::ParityGame),
-                ..Default::default()
-            },
-        )?;
-        let c = &synth.controller;
-        assert!(c.states().all(|st| {
-            c.outgoing(st)
-                .iter()
-                .all(|t| t.labels().iter().all(|id| c.label_payload(*id).is_some()))
-        }));
         Ok(())
     }
 

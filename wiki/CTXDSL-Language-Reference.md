@@ -91,6 +91,7 @@ An automaton is a labeled transition system with states, transitions, and option
 ```
 automata {
     automaton SpiMaster {
+        alphabet { ... }
         controllable { ... }
         variables { ... }
         states { ... }
@@ -160,6 +161,31 @@ states {
 ```
 
 The block lives inside the optional outer state block and coexists with `vars { … }` / `valuations { … }` in any order. `unknown` ⇒ `KleeneBot` (the abstraction is too coarse to decide the predicate at that cube — the CEGAR loop refines it).
+
+### Alphabet (the labels an automaton carries)
+
+> Source of truth: [`declare_carried_labels`](../crates/mununu-core/src/context_dsl/realize.rs), [`CltsBuilder::declare_unclassified`](../crates/mununu-core/src/clts/mod.rs) — surface: CLI+API
+
+An automaton's own `alphabet` block lists labels the automaton **carries**: it takes part in every step on them, and it does not say who decides them.
+
+```
+automaton Watch {
+    alphabet { label go; label tick; }
+    states { state W0 initial; state W1; }
+    transitions {
+        transition W0 -> W1 on label go;
+        transition W1 -> W0 on label tick;
+    }
+}
+```
+
+- A carried label is in the automaton's alphabet whether or not a transition uses it. In a composition a partner's step on it needs this automaton's, so a carried label this automaton offers in no state is **stopped**, and one it offers in some states is stopped in the others.
+- The automaton does not classify a carried label. In a composition its class (controllable, internal, the environment's) is the one the other members give it: a label the plant lists in `controllable { }` stays controllable when a partner only carries it, and no `[mununu#592]` note is written for it. Without the block, a partner that merely takes the label on a transition reads it as the environment's and the composed step is uncontrollable (see [Composition](Composition)).
+- On its own (an `eval` or `synth` over the automaton alone) a carried label is the environment's. A label that every member of a composition only carries is the environment's there too.
+- A label listed in the block and also in `controllable { }` or `internal { }` of the same automaton is classified by that block; the `alphabet` entry adds nothing.
+- The block takes the same entries as `controllable { }` (`label x;`, `label x[i];` in a parameterised automaton). With no block nothing changes: the alphabet is the labels of the transitions and of the `controllable` / `internal` blocks.
+
+This is the form a controller written by `mununu context synth --emit-dsl` has: it lists the plant's labels it takes part in, those it never enables included, and classifies none, so the automaton can be pasted beside its plant and composed with it as written.
 
 ### Controllable
 
@@ -429,13 +455,13 @@ controllers {
 - `source` -- the automaton (or composition) to synthesize over.
 - `satisfying` -- the mu-calculus formula the controller must enforce.
 - `minimize = true;` -- optional: minimise the synthesized controller.
-- `may_disable_all = true;` -- optional: the controller may withhold every controllable move of a state and idle there.
+- `may_disable_all = true;` -- optional: the controller may stop the plant (withhold every move of a state that has no move of the environment).
 
 ### `may_disable_all`
 
 > Source of truth: [`parse_controller_entry`](../crates/mununu-core/src/context_dsl/parser.rs), [`ControllerSynthesisOptions::may_disable_all`](../crates/mununu-core/src/context/mod.rs) — surface: CLI+API
 
-By default a controller leaves at least one controllable move wherever the plant has one, so a state whose every controllable move is bad cannot be kept. `may_disable_all = true;` lets the controller withhold them all there; it then idles, and idling counts as a step that stays in the state (so a safety objective is kept, and a goal is never "reached" by stopping).
+By default a controller may withhold every controllable move of a state where a move of the environment remains, and may not leave a state with no move at all where the plant has one. So a state whose moves are all controllable and all bad cannot be kept. `may_disable_all = true;` lets the controller withhold them all there; the plant then stops, and a stop counts as staying in the state for ever (so a safety objective is kept, and a goal is never "reached" by stopping).
 
 ```
 context mixed {
@@ -445,7 +471,6 @@ context mixed {
             controllable { label bad; }
             states { state Ok initial; state Bad; }
             transitions {
-                transition Ok -> Ok on label tick;
                 transition Ok -> Bad on label bad;
                 transition Bad -> Bad on label tick;
             }
@@ -464,12 +489,12 @@ context mixed {
 }
 ```
 
-`mununu context synth --automaton M --formula safe mixed.ctxdsl` answers `Realizable: yes` and notes `The controller disables every controllable move in: Ok.`; without the clause it answers `Realizable: no`.
+`mununu context synth --automaton M --formula safe mixed.ctxdsl` answers `Realizable: yes` and notes `The closed loop can stop (no move at all) in: Ok.`; without the clause it answers `Realizable: no`. With one more line, `transition Ok -> Ok on label tick;` (a move of the environment at `Ok`), the answer is `Realizable: yes` with or without the clause: the controller withholds `bad` and the environment's `tick` remains.
 
 - The value is `true` or `false`; with no clause the default applies. `may_disable_all = false;` says the default explicitly, and a request (`--may-disable-all`, the API's `options.may_disable_all`) may then not override it.
 - The clause applies to a synthesis over the same `source` and `satisfying` formula, on the CLI and the API.
 - `may_disable_all` is not a reserved word: a state or a label may still be called so.
-- Modes, limits and the result fields: [`docs/synthesis.md`](../docs/synthesis.md), "May the controller disable every controllable move?".
+- Modes, limits and the result fields: [`docs/synthesis.md`](../docs/synthesis.md), "May the controller stop the plant?".
 
 The synthesized controller preserves all uncontrollable transitions. If the property is unrealizable (no controller can enforce it), Mununu reports the result and can generate counterstrategy diagnostics via the CLI (`--counterexample`).
 

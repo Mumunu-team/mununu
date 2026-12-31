@@ -7,6 +7,7 @@
 //! `wall_class_matrix`, `properties`, `api_graph_valuations`.
 
 mod asynchronous_examples;
+mod carried_labels;
 mod context_dsl_controllability;
 mod context_dsl_integration;
 mod ctxdsl_undeclared_atom_variable_1106;
@@ -24,4 +25,6 @@ mod synth_controller_enforces_1433;
 mod synth_ltl_game_1412;
 mod synth_ltl_liveness_1427;
 mod synth_may_disable_all_1412;
+mod synth_names_1485;
+mod synth_plain_diamond;
 mod tier1_features;

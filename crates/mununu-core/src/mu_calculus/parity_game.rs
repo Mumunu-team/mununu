@@ -49,7 +49,16 @@ use super::{
 pub struct Position {
     pub state: usize,
     pub node: NodeId,
+    /// `0` for a position of the formula. At a controllable box whose state has controllable
+    /// moves the controller first chooses ([`WAIT`], or `k` for the `k`-th controllable label
+    /// of the state, from 1), and the position that follows carries the choice: there the
+    /// environment answers with one of its own moves or with a transition under that label.
+    pub choice: u32,
 }
+
+/// The choice "withhold every controllable move and wait for the environment" at a
+/// controllable box ([`Position::choice`]).
+pub const WAIT: u32 = u32::MAX;
 
 /// Game-graph player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +189,7 @@ pub fn build_parity_game(
         let pos = Position {
             state: init.index(),
             node: formula.root(),
+            choice: 0,
         };
         queue.push(pos);
         intern_position(&mut game, pos, formula, &var_priority);
@@ -307,10 +317,12 @@ fn expand_position(
             let p_l = Position {
                 state: pos.state,
                 node: *l,
+                choice: 0,
             };
             let p_r = Position {
                 state: pos.state,
                 node: *r,
+                choice: 0,
             };
             game.owners[pos_idx] = Player::Adam;
             add_edge(game, formula, var_priority, pos_idx, p_l, queue);
@@ -320,10 +332,12 @@ fn expand_position(
             let p_l = Position {
                 state: pos.state,
                 node: *l,
+                choice: 0,
             };
             let p_r = Position {
                 state: pos.state,
                 node: *r,
+                choice: 0,
             };
             game.owners[pos_idx] = Player::Eve;
             add_edge(game, formula, var_priority, pos_idx, p_l, queue);
@@ -338,71 +352,92 @@ fn expand_position(
                 .expect("position state index fits storage");
             match guard.control {
                 Control::Controllable => {
-                    // Synthesis (Skolem) semantics — de Alfaro–Godefroid–Jagadeesan
-                    // LICS 2004, matching `evaluator::modal_trit_core`'s
-                    // `Control::Controllable` arm: `[ctrl=Controllable] φ` means
-                    //   (∀ uncontrollable/env move → φ) ∧ (∃ controllable move → φ).
-                    // The guard's `control` field selects the *operator*, not an
-                    // edge filter, so we range over BOTH controllabilities (only
-                    // the label / current-/next-state filters apply here) and
-                    // assign game ownership by the transition group: environment
-                    // moves are Adam's (∀), controllable moves are Eve's (∃).
-                    // `kind` (Box/Diamond) is subsumed by the controllability
-                    // structure, exactly as in the evaluator.
+                    // The controllable box, by the rule the fixpoint evaluator reads
+                    // (`modal_forall`): every uncontrollable move leads into φ, and one of —
+                    // the state has no controllable move; one controllable LABEL has all its
+                    // transitions leading into φ (mununu#1469: the controller enables a label,
+                    // the plant picks the transition); the state has a move the controller
+                    // cannot withhold, and it withholds every controllable one and waits (the
+                    // maintainer's ruling of 2026-12-31). As a game: the controller chooses a
+                    // label or to wait (Eve), then the environment answers with one of its own
+                    // moves or with a transition under the chosen label (Adam, at the position
+                    // that carries the choice). `kind` (Box/Diamond) is subsumed by the
+                    // controllability structure, exactly as in the evaluator; the guard's
+                    // label and variable filters select the moves the box constrains.
                     //
-                    // In the turn-based plant each state is pure (all-env or
-                    // all-ctrl), so exactly one group is non-empty and the owner
-                    // is unambiguous.
+                    // SOUNDNESS: exact for the rule above, which is the evaluator's; the two
+                    // are held to the same winner at the initial states by
+                    // `x1485_a_controller_may_wait_where_the_environment_has_a_move` and
+                    // `x1469_a_controllable_label_with_two_targets_is_the_plants_choice`
+                    // (`tests/ctxdsl`: a row has `U` in the parity-game column exactly when
+                    // it has it in every other).
+                    let step = |transition: &crate::clts::Transition<
+                        DefaultStateIdx,
+                        DefaultLabelIdx,
+                    >| Position {
+                        state: transition.target().index(),
+                        node: *target,
+                        choice: 0,
+                    };
                     let mut env_targets: Vec<Position> = Vec::new();
-                    let mut ctrl_targets: Vec<Position> = Vec::new();
+                    // The controllable labels of the state the box constrains, in the plant's
+                    // order, each with the targets of its transitions.
+                    let mut labels: Vec<(Vec<usize>, Vec<Position>)> = Vec::new();
+                    let mut waits = false;
                     for transition in clts.outgoing(state_id) {
+                        let controllable = transition.is_controllable(clts);
+                        waits |= !controllable;
                         if !guard_matches_labels_and_vars(state_id, transition, guard, clts) {
                             continue;
                         }
-                        let next = Position {
-                            state: transition.target().index(),
-                            node: *target,
-                        };
-                        if transition.is_controllable(clts) {
-                            ctrl_targets.push(next);
-                        } else {
-                            env_targets.push(next);
+                        if !controllable {
+                            env_targets.push(step(transition));
+                            continue;
+                        }
+                        let key = transition.label_key();
+                        match labels.iter_mut().find(|(k, _)| *k == key) {
+                            Some((_, targets)) => targets.push(step(transition)),
+                            None => labels.push((key, vec![step(transition)])),
                         }
                     }
-                    match (env_targets.is_empty(), ctrl_targets.is_empty()) {
-                        (true, true) => {
-                            // No matched moves: ∀env and ∃ctrl both vacuous → φ
-                            // holds here (Eve wins), matching the evaluator's
-                            // `if ctrl_seen { .. } else { true }` and the empty-Box
-                            // convention.
+                    let answers: Option<Vec<Position>> = match pos.choice {
+                        // The controller has not chosen yet.
+                        0 if labels.is_empty() => Some(env_targets),
+                        0 => None,
+                        WAIT => Some(env_targets),
+                        k => {
+                            let chosen = usize::try_from(k)
+                                .ok()
+                                .and_then(|k| labels.get(k.wrapping_sub(1)))
+                                .map(|(_, targets)| targets.clone())
+                                .unwrap_or_default();
+                            Some(env_targets.into_iter().chain(chosen).collect())
+                        }
+                    };
+                    match answers {
+                        // The environment answers. With no move to answer with, the box holds
+                        // (the empty-box convention, as in the evaluator).
+                        Some(answers) if answers.is_empty() => {
                             set_terminal(game, pos_idx, true);
                         }
-                        (false, true) => {
-                            // env-turn: ∀ environment move → Adam owns; the ∃ctrl
-                            // conjunct is vacuously true (no controllable move).
+                        Some(answers) => {
                             game.owners[pos_idx] = Player::Adam;
-                            for next in env_targets {
+                            for next in answers {
                                 add_edge(game, formula, var_priority, pos_idx, next, queue);
                             }
                         }
-                        (true, false) => {
-                            // ctrl-turn: ∃ controllable move → Eve owns; the ∀env
-                            // conjunct is vacuously true (no environment move).
+                        // The controller chooses: a label, or to wait where a move it cannot
+                        // withhold remains.
+                        None => {
                             game.owners[pos_idx] = Player::Eve;
-                            for next in ctrl_targets {
-                                add_edge(game, formula, var_priority, pos_idx, next, queue);
+                            let mut options: Vec<u32> = (1..=labels.len())
+                                .filter_map(|k| u32::try_from(k).ok())
+                                .collect();
+                            if waits {
+                                options.push(WAIT);
                             }
-                        }
-                        (false, false) => {
-                            // Mixed-controllability state — not produced by the
-                            // turn-based plant. Sound fallback: treat every move
-                            // adversarially (Adam owns all), which UNDER-approximates
-                            // Eve's winning region (never claims a controller that
-                            // does not exist) at the cost of completeness. A precise
-                            // And-split (Adam chooses the ∀env vs ∃ctrl conjunct via
-                            // intermediate positions) is future work.
-                            game.owners[pos_idx] = Player::Adam;
-                            for next in env_targets.into_iter().chain(ctrl_targets) {
+                            for choice in options {
+                                let next = Position { choice, ..pos };
                                 add_edge(game, formula, var_priority, pos_idx, next, queue);
                             }
                         }
@@ -422,6 +457,7 @@ fn expand_position(
                         let next = Position {
                             state: transition.target().index(),
                             node: *target,
+                            choice: 0,
                         };
                         add_edge(game, formula, var_priority, pos_idx, next, queue);
                     }
@@ -440,6 +476,7 @@ fn expand_position(
             let next = Position {
                 state: pos.state,
                 node: *body,
+                choice: 0,
             };
             game.owners[pos_idx] = Player::Eve; // free move; either player works
             add_edge(game, formula, var_priority, pos_idx, next, queue);
@@ -452,6 +489,7 @@ fn expand_position(
             let next = Position {
                 state: pos.state,
                 node: body,
+                choice: 0,
             };
             game.owners[pos_idx] = Player::Eve; // free move
             add_edge(game, formula, var_priority, pos_idx, next, queue);
@@ -490,9 +528,16 @@ fn intern_position(
     game.positions.push(pos);
     game.position_idx.insert(pos, idx);
     game.owners.push(Player::Eve);
+    // A play that regenerates a fixpoint passes through its VARIABLE (whose move is to the
+    // body, not back to the binder), so the variable carries the binder's priority. With the
+    // priority on the binder alone a cycle through `X` of `mu X. …` saw only priority 0 and
+    // the controller won it: the game read every least fixpoint as a greatest one, and a
+    // strategy "winning" in it could loop for ever short of the goal (mununu#1420). Pinned
+    // by `a_play_that_regenerates_a_least_fixpoint_for_ever_is_lost` below.
     let priority = match formula.node(pos.node) {
         Node::Mu { var, .. } => *var_priority.get(var).copied().get_or_insert(1),
         Node::Nu { var, .. } => *var_priority.get(var).copied().get_or_insert(0),
+        Node::Variable(var) => var_priority.get(var).copied().unwrap_or(0),
         _ => 0,
     };
     game.priorities.push(priority);
@@ -578,15 +623,20 @@ fn transition_matches_guard(
 ///
 /// Returns a `ParitySolution` containing per-position winner and Eve's
 /// positional strategy on her winning region.
+///
+/// The strategy is the one the recursion constructs (mununu#1420): inside an attractor it is
+/// the move that brings the play one step closer to the attractor's target, at a position of
+/// the highest priority any move that stays in the subgame, and elsewhere the strategy of the
+/// subgame the position was won in. "Any successor in the winning region" is NOT a winning
+/// strategy once a priority is odd: it may stay in the region for ever without reaching the
+/// goal. Pinned by `the_strategy_reaches_the_goal_it_does_not_only_stay_in_the_region` below
+/// and by the `parity-game` column of the synthesis cell tables (`tests/ctxdsl`), where the
+/// controller built from it is checked on the plant composed with it.
 pub fn solve(game: &ParityGame) -> ParitySolution {
     let n = game.len();
     let mut universe: BitVec<usize, Lsb0> = BitVec::repeat(true, n);
-    // First, force terminal-loss positions into the right player's winning
-    // region by trimming them out of the universe (they're handled below
-    // when assembling the final winner vector).
-    let active = solve_subgame(game, &mut universe);
+    let (active, strategy) = solve_subgame(game, &mut universe);
     let mut winner = vec![Player::Adam; n];
-    let mut strategy = vec![None; n];
     for i in 0..n {
         if active[i] == Some(Player::Eve) {
             winner[i] = Player::Eve;
@@ -600,26 +650,34 @@ pub fn solve(game: &ParityGame) -> ParitySolution {
             };
         }
     }
-    // Re-derive Eve's strategy by attractor over the final winning region
-    // (the recursion above destructively mutates state; cleanest is one
-    // final attractor call).
-    let eve_winning: BitVec<usize, Lsb0> = (0..n).map(|i| winner[i] == Player::Eve).collect();
-    eve_strategy_for_region(game, &eve_winning, &mut strategy);
+    let eve_strategy = (0..n)
+        .map(|i| {
+            if winner[i] == Player::Eve && game.owners[i] == Player::Eve {
+                strategy[i]
+            } else {
+                None
+            }
+        })
+        .collect();
     ParitySolution {
         winner,
-        eve_strategy: strategy,
+        eve_strategy,
     }
 }
 
-/// Recursive Zielonka over a subgame defined by `universe`. Returns a vector
-/// where `out[i]` is `Some(winner)` for positions in the subgame and `None`
-/// otherwise.
-fn solve_subgame(game: &ParityGame, universe: &mut BitVec<usize, Lsb0>) -> Vec<Option<Player>> {
+/// Recursive Zielonka over a subgame defined by `universe`. Returns, per position, `Some`
+/// winner for positions in the subgame and `None` otherwise, and Eve's move at the positions
+/// she owns and wins in it.
+fn solve_subgame(
+    game: &ParityGame,
+    universe: &mut BitVec<usize, Lsb0>,
+) -> (Vec<Option<Player>>, Vec<Option<usize>>) {
     let n = game.len();
     let mut result = vec![None; n];
+    let mut strategy: Vec<Option<usize>> = vec![None; n];
 
     if !universe.any() {
-        return result;
+        return (result, strategy);
     }
 
     // Find max priority in the subgame
@@ -653,7 +711,7 @@ fn solve_subgame(game: &ParityGame, universe: &mut BitVec<usize, Lsb0>) -> Vec<O
     };
 
     // Compute attractor of the player to max_prio_set within universe
-    let attr_self = compute_attractor(game, universe, &max_prio_set, player);
+    let (attr_self, toward_max) = compute_attractor(game, universe, &max_prio_set, player);
 
     // Recurse on universe \ attr_self
     let mut sub_universe = universe.clone();
@@ -662,7 +720,7 @@ fn solve_subgame(game: &ParityGame, universe: &mut BitVec<usize, Lsb0>) -> Vec<O
             sub_universe.set(i, false);
         }
     }
-    let sub_result = solve_subgame(game, &mut sub_universe);
+    let (sub_result, sub_strategy) = solve_subgame(game, &mut sub_universe);
 
     // Collect opponent's wins in the subgame
     let mut opp_wins: BitVec<usize, Lsb0> = BitVec::repeat(false, n);
@@ -679,12 +737,27 @@ fn solve_subgame(game: &ParityGame, universe: &mut BitVec<usize, Lsb0>) -> Vec<O
                 result[i] = Some(player);
             }
         }
-        return result;
+        if player == Player::Eve {
+            for i in 0..n {
+                if !universe[i] || game.owners[i] != Player::Eve {
+                    continue;
+                }
+                strategy[i] = if max_prio_set[i] {
+                    // At the highest priority any move that stays in the subgame does.
+                    game.edges[i].iter().copied().find(|&s| universe[s])
+                } else if attr_self[i] {
+                    toward_max[i]
+                } else {
+                    sub_strategy[i]
+                };
+            }
+        }
+        return (result, strategy);
     }
 
     // Otherwise, opponent's region in subgame extends back: compute
     // attractor of opponent to opp_wins within full universe
-    let attr_opp = compute_attractor(game, universe, &opp_wins, opponent);
+    let (attr_opp, toward_opp) = compute_attractor(game, universe, &opp_wins, opponent);
 
     // Recurse on universe \ attr_opp
     let mut sub_universe2 = universe.clone();
@@ -693,21 +766,33 @@ fn solve_subgame(game: &ParityGame, universe: &mut BitVec<usize, Lsb0>) -> Vec<O
             sub_universe2.set(i, false);
         }
     }
-    let sub_result2 = solve_subgame(game, &mut sub_universe2);
+    let (sub_result2, sub_strategy2) = solve_subgame(game, &mut sub_universe2);
 
     for i in 0..n {
         if attr_opp[i] {
             result[i] = Some(opponent);
+            if opponent == Player::Eve && game.owners[i] == Player::Eve {
+                // Where she already won the first subgame, that strategy; on the way to it,
+                // the attractor's.
+                strategy[i] = if opp_wins[i] {
+                    sub_strategy[i]
+                } else {
+                    toward_opp[i]
+                };
+            }
         } else if sub_result2[i].is_some() {
             result[i] = sub_result2[i];
+            strategy[i] = sub_strategy2[i];
         }
     }
 
-    result
+    (result, strategy)
 }
 
 /// Attractor: the set of positions from which `player` can force play
-/// into `target` within `universe` (using only positions in `universe`).
+/// into `target` within `universe` (using only positions in `universe`), and, for each
+/// position `player` owns that is added, the move that brings the play one step closer to
+/// `target` (a successor that was in the attractor before the position was).
 ///
 /// Player-owned positions: at least one out-edge into the attractor.
 /// Opponent-owned positions: ALL out-edges (within universe) into the attractor.
@@ -716,25 +801,14 @@ fn compute_attractor(
     universe: &BitVec<usize, Lsb0>,
     target: &BitVec<usize, Lsb0>,
     player: Player,
-) -> BitVec<usize, Lsb0> {
+) -> (BitVec<usize, Lsb0>, Vec<Option<usize>>) {
     let n = game.len();
     let mut attr = target.clone();
+    let mut toward: Vec<Option<usize>> = vec![None; n];
     // Restrict to universe
     for i in 0..n {
         if !universe[i] {
             attr.set(i, false);
-        }
-    }
-    // Build reverse edges
-    let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, succs) in game.edges.iter().enumerate() {
-        if !universe[i] {
-            continue;
-        }
-        for &s in succs {
-            if universe[s] {
-                reverse[s].push(i);
-            }
         }
     }
 
@@ -757,7 +831,9 @@ fn compute_attractor(
             //   Player-owned: ANY successor in attr.
             //   Opponent-owned: ALL successors in attr (and at least one).
             let in_attr = if owner == player {
-                succs_in_universe.iter().any(|&s| snapshot[s])
+                let step = succs_in_universe.iter().copied().find(|&s| snapshot[s]);
+                toward[i] = step;
+                step.is_some()
             } else {
                 !succs_in_universe.is_empty() && succs_in_universe.iter().all(|&s| snapshot[s])
             };
@@ -767,41 +843,7 @@ fn compute_attractor(
             }
         }
     }
-    attr
-}
-
-/// Compute Eve's positional strategy on her final winning region.
-///
-/// At each Eve-owned winning position, pick a successor that's also in the
-/// winning region (one is guaranteed to exist by determinacy). For Adam
-/// positions or losing positions, the strategy is `None`.
-fn eve_strategy_for_region(
-    game: &ParityGame,
-    eve_winning: &BitVec<usize, Lsb0>,
-    strategy: &mut [Option<usize>],
-) {
-    for (i, succs) in game.edges.iter().enumerate() {
-        if !eve_winning[i] || game.owners[i] != Player::Eve {
-            continue;
-        }
-        // Pick any successor that's also winning for Eve.
-        if let Some(&pick) = succs.iter().find(|&&s| eve_winning[s]) {
-            strategy[i] = Some(pick);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers for translating game-position → state name
-// ---------------------------------------------------------------------------
-
-/// Build a human-readable name for a game position. Used by the synthesis
-/// path when emitting the controller CLTS.
-pub fn position_name(pos: Position, clts: &Clts<DefaultStateIdx, DefaultLabelIdx>) -> String {
-    let state = StateId::<DefaultStateIdx>::from_index(pos.state)
-        .expect("position state index fits storage");
-    let plant_name = clts.state_name(state).unwrap_or("state");
-    format!("{plant_name}__pg_n{}", pos.node.index())
+    (attr, toward)
 }
 
 #[cfg(test)]
@@ -835,6 +877,138 @@ context test {
 }
 "#;
 
+    /// mununu#1420 — the strategy `solve` returns is a winning one. On this plant `stay`
+    /// (listed first) keeps the play in the winning region for ever and `go` reaches the
+    /// goal; "any successor in the winning region" picked `stay`, and the controller built
+    /// from it never reached the goal. In either order of the two labels the strategy at
+    /// the controllable step of `S0` is `go`.
+    #[test]
+    fn the_strategy_reaches_the_goal_it_does_not_only_stay_in_the_region() {
+        for (first, second) in [("stay", "go"), ("go", "stay")] {
+            let to = |label: &str| if label == "go" { "Goal" } else { "S0" };
+            let src = format!(
+                "context reach {{ automata {{ automaton M {{
+                    controllable {{ label stay; label go; }}
+                    states {{ state S0 initial; state Goal; }}
+                    transitions {{
+                        transition S0 -> {} on label {first};
+                        transition S0 -> {} on label {second};
+                        transition Goal -> Goal on label tick;
+                    }}
+                }} }} mu_formulas {{ formula reach {{ over M;
+                    body = mu X. (Goal || ([(ctrl = controllable)] X && <> true)); }} }} }}",
+                to(first),
+                to(second)
+            );
+            let (clts, env, formula) = realize_formula(&src, "M", "reach");
+            let game = build_parity_game(&formula, &clts, &env);
+            let solution = solve(&game);
+            let s0 = state_index(&clts, "S0");
+            let goal = state_index(&clts, "Goal");
+            let step = game
+                .positions
+                .iter()
+                .position(|p| {
+                    p.state == s0
+                        && p.choice == 0
+                        && matches!(
+                            game.formula.node(p.node),
+                            Node::Modal { guard, .. } if guard.control == Control::Controllable
+                        )
+                })
+                .expect("the controllable step of S0");
+            assert_eq!(solution.winner[step], Player::Eve, "{first} first");
+            let chosen = solution.eve_strategy[step].expect("a move at a position Eve wins");
+            // The position that carries the choice hands the move to the plant: every
+            // transition under the chosen label leads to the goal.
+            let lands: Vec<usize> = game.edges[chosen]
+                .iter()
+                .map(|next| game.positions[*next].state)
+                .collect();
+            assert_eq!(lands, vec![goal], "{first} first: the strategy takes `go`");
+        }
+    }
+
+    /// The plant `automaton` of `ctxdsl`, and the formula `name` of its `mu_formulas` block
+    /// with the environment that binds its atoms (a state name is bound for the formulas the
+    /// document declares).
+    fn realize_formula(
+        ctxdsl: &str,
+        automaton: &str,
+        name: &str,
+    ) -> (Clts<DefaultStateIdx, DefaultLabelIdx>, Environment, Formula) {
+        let doc = context_dsl::parse(ctxdsl).expect("parse");
+        let realized = context_dsl::realize_context(&doc, &[]).expect("realize");
+        let clts = realized.context.clts(automaton).expect("automaton").clone();
+        let env = realized.environment_for(automaton);
+        let formula = realized.formulas[name].formula.clone();
+        (clts, env, formula)
+    }
+
+    fn state_index(clts: &Clts<DefaultStateIdx, DefaultLabelIdx>, name: &str) -> usize {
+        clts.states()
+            .find(|s| clts.state_name(*s) == Some(name))
+            .expect("the state")
+            .index()
+    }
+
+    /// mununu#1420 — the game on its own, with no fixpoint evaluation before it: a least
+    /// fixpoint that can only be regenerated for ever is lost. `Loop` never reaches `Goal`
+    /// and `Reach` always does; the game used to say "won" for every row.
+    #[test]
+    fn a_play_that_regenerates_a_least_fixpoint_for_ever_is_lost() {
+        // (automaton, formula, the controller wins at `S0`)
+        let rows = [
+            ("Loop", "mu X. (Goal || <> X)", false),
+            ("Reach", "mu X. (Goal || <> X)", true),
+            ("Loop", "nu X. ((!Goal) && [] X)", true),
+            ("Reach", "nu X. ((!Goal) && [] X)", false),
+            ("Loop", "nu Y. mu X. ((Goal && [] Y) || <> X)", false),
+            ("Reach", "nu Y. mu X. ((Goal && [] Y) || <> X)", true),
+            ("Loop", "mu X. ((nu Y. ((!Goal) && [] Y)) || <> X)", true),
+            ("Reach", "mu X. ((nu Y. (Goal && [] Y)) || <> X)", true),
+            ("Loop", "mu X. ((nu Y. (Goal && [] Y)) || <> X)", false),
+        ];
+        let formulas: String = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (over, body, _))| format!("formula f{i} {{ over {over}; body = {body}; }}\n"))
+            .collect();
+        let src = format!(
+            "context looping {{ automata {{
+                automaton Loop {{
+                    states {{ state S0 initial; state Goal; }}
+                    transitions {{
+                        transition S0 -> S0 on label tick;
+                        transition Goal -> Goal on label tick;
+                    }}
+                }}
+                automaton Reach {{
+                    states {{ state S0 initial; state Goal; }}
+                    transitions {{
+                        transition S0 -> Goal on label tock;
+                        transition Goal -> Goal on label tock;
+                    }}
+                }}
+            }} mu_formulas {{ {formulas} }} }}"
+        );
+        for (i, (over, body, eve_wins)) in rows.into_iter().enumerate() {
+            let (clts, env, formula) = realize_formula(&src, over, &format!("f{i}"));
+            let game = build_parity_game(&formula, &clts, &env);
+            let solution = solve(&game);
+            let root = game.position_idx[&Position {
+                state: state_index(&clts, "S0"),
+                node: game.formula.root(),
+                choice: 0,
+            }];
+            assert_eq!(
+                solution.winner[root] == Player::Eve,
+                eve_wins,
+                "{over}: {body}"
+            );
+        }
+    }
+
     #[test]
     fn build_game_for_safety_formula_terminates() {
         let (clts, env) = realize_for_test(TICK_CTXDSL, "M");
@@ -856,6 +1030,7 @@ context test {
             // Use the NNF formula's root (NodeIds may differ from the
             // original formula's root after the to_nnf transform).
             node: game.formula.root(),
+            choice: 0,
         };
         let initial_idx = game.position_idx[&initial_pos];
         assert_eq!(solution.winner[initial_idx], Player::Eve);
@@ -872,6 +1047,7 @@ context test {
             // Use the NNF formula's root (NodeIds may differ from the
             // original formula's root after the to_nnf transform).
             node: game.formula.root(),
+            choice: 0,
         };
         let initial_idx = game.position_idx[&initial_pos];
         assert_eq!(solution.winner[initial_idx], Player::Adam);
@@ -901,6 +1077,7 @@ context test {
         let initial_pos = Position {
             state: 0,
             node: game.formula.root(),
+            choice: 0,
         };
         let initial_idx = game.position_idx[&initial_pos];
         assert_eq!(solution.winner[initial_idx], Player::Adam);
@@ -921,6 +1098,7 @@ context test {
         let initial_pos = Position {
             state: 0,
             node: game.formula.root(),
+            choice: 0,
         };
         let initial_idx = game.position_idx[&initial_pos];
         // Outer NNF: ! (mu Y. true || <> Y) → nu Y. false && [] Y. The
@@ -942,6 +1120,7 @@ context test {
         let initial_pos = Position {
             state: 0,
             node: game.formula.root(),
+            choice: 0,
         };
         let initial_idx = game.position_idx[&initial_pos];
         assert_eq!(solution.winner[initial_idx], Player::Eve);
@@ -961,6 +1140,7 @@ context test {
         let initial_pos = Position {
             state: 0,
             node: game.formula.root(),
+            choice: 0,
         };
         let initial_idx = game.position_idx[&initial_pos];
         assert_eq!(solution.winner[initial_idx], Player::Eve);

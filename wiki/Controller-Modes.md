@@ -11,7 +11,7 @@ Pick a mode based on what you want from the controller: a maximally permissive s
 | `permissive` | | non-deterministic | none | Composable Ramadge-Wonham supervisor |
 | `signature-memory` | | deterministic | none (annotation only) | Like `functional` but state names expose obligation rank |
 | `product-game` | for two or more least fixpoints | deterministic | mu-obligation index | GR(1) / Buchi (alternation 2) — fair across multiple mu-obligations |
-| `parity-game` | | deterministic | full formula sub-node | Arbitrary alternation depth (parity properties) |
+| `parity-game` | | deterministic | the step sub-formulas still open | Arbitrary alternation depth (parity properties) |
 
 ## The default follows the objective, and the controller is checked
 
@@ -26,7 +26,7 @@ Whatever the mode, the controller is then checked on the plant composed with it 
   Controller against the objective: enforces it (checked on the plant composed with it)
 ```
 
-A controller that fails the check is **withheld** (mununu#1471): none is written out, the run is not decided (`Realizable: not decided`, outcome `unknown`, no `realizable` in `--json`, `controller_withheld: true`), and a note says which mode built it and what failed (`notes` in `--dump-json` and in the API response, kind `controller-does-not-enforce`). Asking for `projection` by name on a liveness objective is the usual way to see it: the winning region contains the moves that stay in it for ever without making progress. A `parity-game` controller is not checked: it is returned, and the strict reading of the run is `unknown`. The rules are in [`docs/synthesis.md`](../docs/synthesis.md), with the rule that a controller enables labels and the plant chooses which transition of an enabled label fires (mununu#1469).
+A controller that fails the check is **withheld** (mununu#1471): none is written out, the run is not decided (`Realizable: not decided`, outcome `unknown`, no `realizable` in `--json`, `controller_withheld: true`), and a note says which mode built it and what failed (`notes` in `--dump-json` and in the API response, kind `controller-does-not-enforce`). Asking for `projection` by name on a liveness objective is the usual way to see it: the winning region contains the moves that stay in it for ever without making progress. A `parity-game` controller is checked like the others (mununu#1420). The rules are in [`docs/synthesis.md`](../docs/synthesis.md), with the rule that a controller enables labels and the plant chooses which transition of an enabled label fires (mununu#1469).
 
 ## Mode reference
 
@@ -60,7 +60,7 @@ Reference: Bruse, Friedmann & Lange, **SPIN 2016**.
 
 ### Parity game (`--controller-mode parity-game`)
 
-Full parity-game synthesis. Builds the explicit parity game over `(plant_state, formula_subnode)` positions, solves via Zielonka's recursive algorithm, and projects Eve's positional strategy to a Mealy controller. **Correct for arbitrary alternation depth** (parity properties of any depth) — strictly more general than `product-game` at the cost of a larger state space (one product state per pair of plant state and formula sub-node). State names: `<state>__pg_n<node_id>`.
+Full parity-game synthesis. Builds the explicit parity game over `(plant_state, formula_subnode)` positions, solves via Zielonka's recursive algorithm, and turns the controller's positional strategy into an automaton over the plant's labels: one state per plant state and set of step sub-formulas still open there. It handles any alternation depth (parity properties of any depth), and its controller is checked on the plant composed with it like every other mode's. State names: `<state>`, then `<state>__game_<n>` when the same plant state is reached with other sub-formulas open. It refuses `--may-disable-all`.
 
 Reference: Zielonka 1998 (positional determinacy of parity games), Emerson-Jutla.
 
@@ -148,9 +148,9 @@ State counts across the modes (representative output):
 |---|---|
 | projection / functional / permissive / signature-memory | 4 (= plant size) |
 | product-game | 8 (= plant × 2 mu-obligations) |
-| parity-game | 78 (= plant × formula sub-nodes in winning region) |
+| parity-game | 6 (= plant states × the sets of step sub-formulas open there; the game has 89 positions, 78 won by the controller) |
 
-All modes happen to agree on realizability for this small system because it admits a positional strategy. Parity-game's larger state space reflects the explicit product game over `(plant_state, formula_subnode)` pairs — the canonical encoding for arbitrary alternation. Each controller but `parity-game`'s is checked on the plant composed with it after it is built, and on this model each passes (`Controller against the objective: enforces it (checked on the plant composed with it)`); with no mode named the run uses `functional`, the first mode for an objective with a least fixpoint, and keeps it because it passes. The `parity-game` controller is not checked, and the run says its strict reading is `unknown`.
+All modes agree on realizability for this small system because it admits a positional strategy. Parity-game solves the explicit product game over `(plant_state, formula_subnode)` pairs — the canonical encoding for arbitrary alternation — and keeps of it only what a controller over the plant's labels needs. Each controller is checked on the plant composed with it after it is built, and on this model each passes (`Controller against the objective: enforces it (checked on the plant composed with it)`); with no mode named the run uses `functional`, the first mode for an objective with a least fixpoint, and keeps it because it passes.
 
 ## Example: dual-channel arbiter — memory + strategy selection
 
@@ -164,9 +164,9 @@ Mode-by-mode results on the 16-state composed system:
 | Mode | Controller states | Transitions | Notes |
 |---|---|---|---|
 | `projection` | 16 | 48 | Keeps every winning controllable — not a strategy |
-| `functional` | 16 | **31** | Picks one controllable per state — disables 17 transitions |
-| `product-game` | 64 | 124 | Plant × 4 mu-obligations (YA, WA, YB, WB); the mode used when none is named |
-| `parity-game` | 585 | 729 | Full game graph, parity-correct strategy |
+| `functional` | 16 | **27** | Picks one controllable per state — disables 21 transitions |
+| `product-game` | 64 | 108 | Plant × 4 mu-obligations (YA, WA, YB, WB); the mode used when none is named |
+| `parity-game` | 32 | 96 | The game's strategy as an automaton over the plant's labels |
 
 Run it:
 
@@ -176,7 +176,7 @@ mununu context synth examples/dual_arbiter_alt4.ctxdsl \
     --controller-mode parity-game
 ```
 
-The 17-transition gap between `projection` and `functional` is the most direct evidence of strategy selection — those 17 controllables are the ones the synthesis explicitly omits.
+The 21-transition gap between `projection` and `functional` is the most direct evidence of strategy selection — those 21 controllables are the ones the synthesis explicitly omits.
 
 ## Implementation references
 

@@ -236,7 +236,7 @@ refuses to load while the broken one answers — the opposite of what you want.
 
 ## 8. Composition: declare `controllable` explicitly, or shared labels collide
 
-> Source of truth: [`classify_transition_controllability`](../crates/mununu-core/src/context_dsl/realize.rs#L3489)
+> Source of truth: [`classify_transition_controllability`](../crates/mununu-core/src/context_dsl/realize.rs#L3914)
 > — surface: CLI+API+UI.
 
 If an automaton declares **no** `controllable { … }` / `internal { … }` block,
@@ -256,6 +256,22 @@ and anything not listed becomes Uncontrollable and may be shared:
 ```
 automaton P { controllable { }  /* everything is environment-driven */ ... }
 ```
+
+A third form says "this automaton takes part in these labels and decides none
+of them": its own `alphabet { … }` block (the maintainer's ruling of
+2026-12-31; [`declare_carried_labels`](../crates/mununu-core/src/context_dsl/realize.rs)).
+
+```
+automaton Q { alphabet { label tick; label go; } ... }
+```
+
+A label listed there is carried: it is in `Q`'s alphabet whether or not a
+transition of `Q` uses it (so `Q` stops it wherever it does not offer it), it
+is never claimed by `Q`, and in a composition it keeps the class the other
+members give it. A label `P` declares controllable stays controllable beside
+`Q`, with no `[mununu#592]` note. A controller written by `context synth
+--emit-dsl` has this form, which is why it composes with its plant as written.
+A label every member only carries is the environment's.
 
 Also remember synchronous composition needs a **per-automaton skip label**;
 two automata sharing one idle label are forced to idle together. Variables

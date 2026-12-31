@@ -1538,8 +1538,8 @@ context test {
 
 /// ParityGame mode synthesizes a controller via explicit parity-game
 /// construction + Zielonka. For a simple safety formula, the controller is
-/// realizable and emits a CLTS with `__pg_n<node_id>` state names (one per
-/// game position in Eve's winning region).
+/// realizable, and it is an automaton over the plant's labels (mununu#1420): its states are
+/// named after the plant's, and it passes the check on the plant composed with it.
 #[test]
 fn parity_game_safety_realizable() {
     use mununu_core::context::{ControllerMode, ControllerSynthesisOptions};
@@ -1594,16 +1594,20 @@ context test {
         "Safety formula should be realizable in ParityGame mode"
     );
 
-    // At least one state should be annotated with `__pg_n<node_id>`
-    let has_pg_naming = parity.controller.states().any(|s| {
+    // The controller's states are the plant's, not positions of the game.
+    let names: Vec<&str> = parity
+        .controller
+        .states()
+        .filter_map(|s| parity.controller.state_name(s))
+        .collect();
+    assert_eq!(names, vec!["Good"]);
+    assert_eq!(
         parity
-            .controller
-            .state_name(s)
-            .is_some_and(|n| n.contains("__pg_n"))
-    });
-    assert!(
-        has_pg_naming,
-        "ParityGame controller should have `__pg_n<id>` state name annotations"
+            .diagnostics
+            .controller_check
+            .as_ref()
+            .map(|check| check.name()),
+        Some("enforces")
     );
 }
 

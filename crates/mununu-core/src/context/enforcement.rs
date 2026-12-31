@@ -56,10 +56,12 @@ const IDLE_ATOM: &str = "#controller-idles";
 /// `[(ctrl = controllable)] φ` ("every environment move leads into φ and the controller has a
 /// move into φ") becomes the plain box `[] φ` ("every move that is left leads into φ").
 ///
-/// With `idle_atom` (the `may_disable_all` reading): a state in which the controller withholds
-/// every controllable move also takes the idle step, which stays in the state, so there the
-/// unrestricted box additionally asks that the state itself is in φ. That is the idle step of
-/// [`EvaluationOptions::controller_may_idle`], taken only where the controller takes it.
+/// With `idle_atom` (the `may_disable_all` reading): a state in which the closed loop has no
+/// move at all, where the plant has one, is a full stop; the plant stays there for ever, so
+/// there the unrestricted box additionally asks that the state itself is in φ. That is the
+/// idle step of [`EvaluationOptions::controller_may_idle`], taken only where the controller
+/// takes it. A state where the controller withholds every controllable move and a move of the
+/// environment remains is not one: every run takes a move there.
 ///
 /// `Err` names, in the user's words, a shape this reading is not defined for.
 ///
@@ -192,11 +194,11 @@ pub(crate) struct ClosedLoop {
     pub check: ControllerCheck,
     /// Why the check failed, in the user's words. Set exactly for [`ControllerCheck::Violates`].
     pub why: Option<String>,
-    /// Under `may_disable_all`: the plant states in which the plant has a controllable move and
-    /// the closed loop leaves none.
+    /// The plant states in which the plant has a controllable move and the closed loop leaves
+    /// none.
     pub all_controllable_disabled: Vec<String>,
-    /// The states of `all_controllable_disabled` in which the plant has no uncontrollable move
-    /// either, so the closed loop stops there.
+    /// The plant states in which the plant has a move and the closed loop none: it stops
+    /// there. Reported under `may_disable_all`; without it such a controller fails the check.
     pub closed_loop_deadlocks: Vec<String>,
 }
 
@@ -244,7 +246,10 @@ impl Context {
     ///    every uncontrollable move the plant can make there. A controller that omits one,
     ///    or has no state for where the plant can go, fails here.
     /// 2. **The plant is not stopped** (not under `may_disable_all`): where the plant has a
-    ///    controllable move, the composition has one.
+    ///    move, the composition has one. Only a state with no move at all is a stop (the
+    ///    maintainer's ruling of 2026-12-31, the nonblocking reading of supervisory control):
+    ///    a controller may withhold every controllable move where a move of the environment
+    ///    remains.
     /// 3. **Every run satisfies the objective**: the objective read over every run
     ///    ([`every_run_reading`]) holds at every initial state of the composition. The atoms
     ///    keep the values they have on the plant.
@@ -254,7 +259,10 @@ impl Context {
     ///
     /// SOUNDNESS: with 1 and 2 the composition is the plant with some controllable labels
     /// withheld per state and nothing else, so a composition that satisfies the every-run
-    /// reading is a closed loop every run of which satisfies the objective. A controller whose
+    /// reading is a closed loop every run of which satisfies the objective. A run is a maximal
+    /// path of the composition: where only moves of the environment remain, one of them is
+    /// taken (no step is added in which nothing happens), and a full stop under
+    /// `may_disable_all` is a run that stays in its last state for ever. A controller whose
     /// state does not follow the plant's (a label with two targets, mununu#1469) is read as
     /// composed, pair by pair. Cases and the tests that pin them: objective shape × mode ×
     /// `may_disable_all` against the composition `context eval` builds —
@@ -365,7 +373,11 @@ impl Context {
 
         let name = |state: StateId<DefaultStateIdx>| plant.state_name(state).unwrap_or("state");
         let mut blocked: Option<String> = None;
+        // Plant states where the loop keeps no controllable move of the plant's, and those
+        // among them where it keeps no move at all (a full stop).
+        let mut waiting: Vec<StateId<DefaultStateIdx>> = Vec::new();
         let mut stopped: Vec<StateId<DefaultStateIdx>> = Vec::new();
+        let mut stopped_pairs: Vec<StateId<DefaultStateIdx>> = Vec::new();
         while let Some((plant_state, controller_state)) = queue.pop_front() {
             let Some(from) = enter(
                 (plant_state, controller_state),
@@ -377,6 +389,7 @@ impl Context {
             };
             let mut plant_has_controllable = false;
             let mut loop_has_controllable = false;
+            let mut loop_has_move = false;
             for transition in plant.outgoing(plant_state) {
                 let controllable = transition.is_controllable(plant);
                 plant_has_controllable |= controllable;
@@ -414,36 +427,30 @@ impl Context {
                     };
                     builder.transition_ids(from, transition.labels(), to);
                     loop_has_controllable |= controllable;
+                    loop_has_move = true;
                 }
             }
-            if plant_has_controllable && !loop_has_controllable && !stopped.contains(&plant_state) {
-                stopped.push(plant_state);
+            if plant_has_controllable && !loop_has_controllable && !waiting.contains(&plant_state) {
+                waiting.push(plant_state);
+            }
+            if !plant.outgoing(plant_state).is_empty() && !loop_has_move {
+                stopped_pairs.push(from);
+                if !stopped.contains(&plant_state) {
+                    stopped.push(plant_state);
+                }
             }
         }
+        waiting.sort_by_key(|state| state.index());
         stopped.sort_by_key(|state| state.index());
         let names = |states: &[StateId<DefaultStateIdx>]| -> Vec<String> {
             states.iter().map(|s| name(*s).to_owned()).collect()
         };
-        let deadlocks: Vec<StateId<DefaultStateIdx>> = stopped
-            .iter()
-            .copied()
-            .filter(|state| {
-                plant
-                    .outgoing(*state)
-                    .iter()
-                    .all(|t| t.is_controllable(plant))
-            })
-            .collect();
         let report = |check: ControllerCheck, why: Option<String>| ClosedLoop {
             check,
             why,
-            all_controllable_disabled: if may_disable_all {
-                names(&stopped)
-            } else {
-                Vec::new()
-            },
+            all_controllable_disabled: names(&waiting),
             closed_loop_deadlocks: if may_disable_all {
-                names(&deadlocks)
+                names(&stopped)
             } else {
                 Vec::new()
             },
@@ -455,9 +462,9 @@ impl Context {
             return report(
                 ControllerCheck::Violates,
                 Some(format!(
-                    "the controller withholds every controllable move of the plant in {}, where \
-                     the plant has one: composed with the plant it stops it there, which only \
-                     `may_disable_all` allows",
+                    "the controller leaves no move at all in {}, where the plant has one: \
+                     composed with the plant it stops it there, which only `may_disable_all` \
+                     allows",
                     names(&stopped)
                         .iter()
                         .map(|n| format!("`{n}`"))
@@ -506,21 +513,10 @@ impl Context {
             closed_env = closed_env.with_predicate(atom, bits);
         }
         if may_disable_all {
+            // The full stops: the composition has no move where the plant has one.
             let mut idles: BitVec<usize, Lsb0> = BitVec::repeat(false, count);
-            for (state, (plant_state, _)) in pairs.iter().enumerate() {
-                let plant_has = plant
-                    .outgoing(*plant_state)
-                    .iter()
-                    .any(|t| t.is_controllable(plant));
-                let keeps = StateId::<DefaultStateIdx>::from_index(state).is_some_and(|id| {
-                    closed
-                        .outgoing(id)
-                        .iter()
-                        .any(|t| t.is_controllable(&closed))
-                });
-                if plant_has && !keeps {
-                    idles.set(state, true);
-                }
+            for state in &stopped_pairs {
+                idles.set(state.index(), true);
             }
             closed_env = closed_env.with_predicate(IDLE_ATOM, idles);
         }
@@ -727,7 +723,7 @@ mod tests {
                 NEXT,
                 false,
                 false,
-                "withholds every controllable move",
+                "leaves no move at all",
             ),
             (
                 "one state",
@@ -735,7 +731,7 @@ mod tests {
                 NEXT_NEXT,
                 false,
                 false,
-                "withholds every controllable move",
+                "leaves no move at all",
             ),
             (
                 "one state",

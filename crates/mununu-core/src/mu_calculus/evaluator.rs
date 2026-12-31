@@ -331,9 +331,12 @@ pub struct EvaluationOptions {
     /// default; controller synthesis sets it when a controller declares `may_disable_all = true`
     /// or the request asks for it ([`crate::context::ControllerSynthesisOptions::may_disable_all`]).
     ///
-    /// With it, the controllable box holds at a state `s` when every uncontrollable move leads
-    /// into `φ` and either `s` has no controllable move, or one of them leads into `φ`, or
-    /// **`s` itself is in `φ`** — idling is a step that stays at `s`.
+    /// By default the controllable box holds at a state `s` when every uncontrollable move
+    /// leads into `φ` and one of: `s` has no controllable move; one controllable label has
+    /// all its transitions leading into `φ`; `s` has an uncontrollable move (the controller
+    /// withholds every controllable one and the environment moves: the ruling of 2026-12-31).
+    /// With this option one more: `s` has no uncontrollable move and **`s` itself is in `φ`**
+    /// — withholding everything there is a full stop, a step that stays at `s` for ever.
     ///
     /// SOUNDNESS: the idle step is a stutter, not a vacuous truth, and that is what keeps a
     /// progress obligation honest. Under a greatest fixpoint (`nu X. safe && [c] X`) a state
@@ -2557,9 +2560,24 @@ where
                 if choices.is_empty() || choices.some_label_is_good() {
                     return true;
                 }
-                // mununu#1412, the opt-in reading: every controllable move here is bad, and the
-                // controller may withhold them all and idle. Idling is a step that stays at
-                // `state`, so it is good exactly when `state` is in the target set.
+                // The maintainer's ruling of 2026-12-31 (mununu#1485): a controller MAY
+                // withhold every controllable move of a state as long as a move it cannot
+                // withhold remains, because only a state with no move at all stops the plant.
+                // Every move that then remains is uncontrollable, and those lead into the
+                // target (checked above).
+                // SOUNDNESS: the closed loop is read as composed, a run is a maximal path, so
+                // in such a state some uncontrollable move is taken; no step is added in which
+                // nothing happens. Cases (a state whose controllable moves are all bad, with
+                // and without an uncontrollable move beside it × safety, reachability,
+                // recurrence, response × every mode × `may_disable_all`) are pinned by
+                // `x1485_a_controller_may_wait_where_the_environment_has_a_move` (`tests/ctxdsl`).
+                if self.has_move_the_controller_cannot_withhold(state, modality_filter) {
+                    return true;
+                }
+                // mununu#1412, the opt-in reading: every controllable move here is bad, no
+                // other move remains, and the controller may withhold them all: a full stop.
+                // The plant then stays at `state` for ever, so the stop is good exactly when
+                // `state` is in the target set.
                 // SOUNDNESS: a stutter, not a vacuous truth — see
                 // `EvaluationOptions::controller_may_idle` for the two fixpoint polarities.
                 self.options.controller_may_idle
@@ -2957,6 +2975,21 @@ where
         true
     }
 
+    /// Whether `state` has a move a controller cannot withhold (one that is not controllable).
+    /// Where it has, the controller may withhold every controllable move without stopping the
+    /// plant (the maintainer's ruling of 2026-12-31: only a state with no move at all is a
+    /// stop).
+    fn has_move_the_controller_cannot_withhold(
+        &self,
+        state: StateId<S>,
+        modality_filter: TransitionModalityFilter,
+    ) -> bool {
+        self.clts
+            .outgoing(state)
+            .iter()
+            .any(|t| modality_filter.allows(t) && !t.is_controllable(self.clts))
+    }
+
     fn modal_forall_bounded_controllable(
         &self,
         state: StateId<S>,
@@ -3059,7 +3092,11 @@ where
                 }
                 // Uncontrollable transitions already handled in groups above
             }
-            choices.is_empty() || choices.some_label_is_good()
+            // As in the unbounded box: the controller may withhold every controllable move
+            // where a move it cannot withhold remains (the ruling of 2026-12-31).
+            choices.is_empty()
+                || choices.some_label_is_good()
+                || self.has_move_the_controller_cannot_withhold(state, modality_filter)
         };
 
         memo[idx][remaining as usize] = Some(result);

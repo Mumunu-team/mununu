@@ -1,9 +1,11 @@
 //! mununu#1412 — the opt-in reading of the synthesis game: `may_disable_all`.
 //!
-//! By default the controller must leave one controllable move wherever the plant has one. With
-//! `may_disable_all` (the clause of a `controller`, the API's `options.may_disable_all`, the
-//! CLI's `--may-disable-all`) it may withhold them all and idle; idling is a step that stays in
-//! the state.
+//! By default the controller may withhold every controllable move of a state only where a move
+//! of the environment remains (the ruling of 2026-12-31; before it, it had to leave one
+//! controllable move wherever the plant has one). With `may_disable_all` (the clause of a
+//! `controller`, the API's `options.may_disable_all`, the CLI's `--may-disable-all`) it may
+//! also stop the plant: withhold every move of a state with no move of the environment. The
+//! stop is a step that stays in the state.
 //!
 //! What varies: the fixpoint polarity of the formula × the controller mode × single automaton /
 //! composition × the plant shape (no controllable move; a good controllable move; every
@@ -127,6 +129,7 @@ context mixed {
         formula diamond { over M; body = nu X. ((!Bad) && <(ctrl = controllable)> X); }
         formula labelled { over M; body = nu X. ((!Bad) && [(labels = {bad}, ctrl = controllable)] X); }
         formula alone_safe { over Alone; body = nu X. ((!Bad) && [(ctrl = controllable)] X); }
+        formula alone_ltl_safe { over Alone; body = ltl G (!Bad); }
         formula never { over M; body = mu Y. ((Ok && Bad) || [(ctrl = controllable)] Y); }
         formula alone_never { over Alone; body = mu Y. ((Ok && Bad) || [(ctrl = controllable)] Y); }
         formula alone_goal { over Alone; body = mu Y. (Bad || [(ctrl = controllable)] Y); }
@@ -139,6 +142,7 @@ context mixed {
         controller keep { source M; satisfying safe; may_disable_all = true; }
         controller strict { source M; satisfying ltl_safe; may_disable_all = false; }
         controller unsaid { source Alone; satisfying alone_safe; }
+        controller stop { source Alone; satisfying alone_ltl_safe; may_disable_all = true; }
     }
 }
 "#;
@@ -266,13 +270,18 @@ fn winning(r: &RealizedContext, automaton: &str, formula: &str, idle: bool) -> V
 // The operator, at the seam
 // ---------------------------------------------------------------------------------------------
 
-/// Greatest fixpoint: a state whose every controllable move is bad is kept by idling, with an
-/// uncontrollable move beside it (`M`) and without one (`Alone`).
+/// Greatest fixpoint: a state whose every controllable move is bad is kept by withholding them
+/// all. With an uncontrollable move beside them (`M`) that is waiting, allowed by default (the
+/// ruling of 2026-12-31); with none (`Alone`) it is a full stop, which only the opt-in allows.
 #[test]
 fn x1412_idle_keeps_a_safety_state_whose_every_controllable_move_is_bad() {
     let r = realized(MIXED);
+    assert_eq!(winning(&r, "M", "safe", false), vec!["Ok"]);
+    assert_eq!(
+        winning(&r, "Alone", "alone_safe", false),
+        Vec::<String>::new()
+    );
     for (automaton, formula) in [("M", "safe"), ("Alone", "alone_safe")] {
-        assert_eq!(winning(&r, automaton, formula, false), Vec::<String>::new());
         assert_eq!(winning(&r, automaton, formula, true), vec!["Ok"]);
     }
 }
@@ -396,23 +405,24 @@ fn x1412_idle_is_refused_by_the_three_valued_evaluation() {
 // Synthesis
 // ---------------------------------------------------------------------------------------------
 
-/// The interlock with `fire` the only controllable label: unrealizable by default in every mode
-/// that reads the evaluator, realizable with the opt-in, for the hand-written game and for the
-/// `ltl` body (which reaches synthesis as the same objective). The result names the states
-/// where everything controllable is disabled; the environment can still move there, so none is
-/// a deadlock of the closed loop.
+/// The interlock with `fire` the only controllable label: realizable in every mode that reads
+/// the evaluator, by default and with the opt-in (the ruling of 2026-12-31; under the rule of
+/// 2026-12-29 it was unrealizable by default), for the hand-written game and for the `ltl`
+/// body (which reaches synthesis as the same objective). The result names the states where
+/// everything controllable is disabled, in both readings; the environment can still move
+/// there, so none is a deadlock of the closed loop.
 #[test]
-fn x1412_the_interlock_is_realizable_only_with_may_disable_all() {
+fn x1412_the_interlock_is_realizable_by_withholding_fire_where_the_environment_moves() {
     let r = realized(INTERLOCK);
-    for formula in ["box_game", "ltl_safety"] {
-        for mode in EVALUATOR_MODES {
-            assert!(
-                !realizable(&r, "Modes", formula, mode, false),
-                "{formula} {mode:?}"
-            );
-            let s = synth(&r, "Modes", formula, mode, true).expect("synthesis runs");
-            assert!(s.realizable, "{formula} {mode:?}");
-            assert!(s.diagnostics.may_disable_all);
+    for (formula, mode, idle) in ["box_game", "ltl_safety"].into_iter().flat_map(|formula| {
+        EVALUATOR_MODES
+            .into_iter()
+            .flat_map(move |mode| [false, true].map(|idle| (formula, mode, idle)))
+    }) {
+        {
+            let s = synth(&r, "Modes", formula, mode, idle).expect("synthesis runs");
+            assert!(s.realizable, "{formula} {mode:?} {idle}");
+            assert_eq!(s.diagnostics.may_disable_all, idle);
             assert!(
                 !s.diagnostics.all_controllable_disabled.is_empty()
                     && s.diagnostics
@@ -497,21 +507,24 @@ fn x1412_a_closed_loop_that_stops_is_reported_as_a_deadlock() {
     }
 }
 
-/// The default reading's output carries none of the new fields: absent clause, absent option,
-/// the JSON of the diagnostics is what it was.
+/// The default reading's output carries neither `may_disable_all` nor a deadlock of the closed
+/// loop: absent clause, absent option. `all_controllable_disabled` is reported in both readings
+/// since the ruling of 2026-12-31: on `M` the controller withholds `bad` in `Ok` and waits for
+/// the environment's `tick`; on `Free` it keeps a move and the field is absent.
 #[test]
-fn x1412_the_default_reading_reports_none_of_the_new_fields() {
+fn x1412_the_default_reading_reports_no_stop() {
     let r = realized(MIXED);
-    for (automaton, formula) in [("M", "safe"), ("Free", "free_safe")] {
+    for (automaton, formula, waits) in [("M", "safe", true), ("Free", "free_safe", false)] {
         let s = synth(&r, automaton, formula, ControllerMode::Functional, false).expect("runs");
         let json = serde_json::to_value(&s.diagnostics).expect("serialises");
-        for field in [
-            "may_disable_all",
-            "all_controllable_disabled",
-            "closed_loop_deadlocks",
-        ] {
+        for field in ["may_disable_all", "closed_loop_deadlocks"] {
             assert!(json.get(field).is_none(), "{formula}: {field} in {json}");
         }
+        assert_eq!(
+            json.get("all_controllable_disabled"),
+            waits.then(|| serde_json::json!(["Ok"])).as_ref(),
+            "{formula}: {json}"
+        );
         // No message says the answer was computed under the reading. (An unrealizable answer
         // the opt-in would change names it as a remedy, mununu#1427:
         // `x1427_an_unrealizable_answer_names_the_opt_in_of_its_own_surface`.)
@@ -622,7 +635,15 @@ fn x1412_the_controller_clause_is_parsed_and_reaches_synthesis() {
         Some(false)
     );
     assert_eq!(r.controllers["unsaid"].options.may_disable_all(), None);
-    for (name, expected) in [("keep", true), ("strict", false), ("unsaid", false)] {
+    assert_eq!(r.controllers["stop"].options.may_disable_all(), Some(true));
+    // `strict` says the default aloud, and on `M` the default wins by waiting for `tick`;
+    // `unsaid` and `stop` ask the same of `Alone`, where only a full stop keeps `Ok`.
+    for (name, expected) in [
+        ("keep", true),
+        ("strict", true),
+        ("unsaid", false),
+        ("stop", true),
+    ] {
         let rc = &r.controllers[name];
         let rf = &r.formulas[&rc.formula];
         let env = r.environment_for(&rc.source);

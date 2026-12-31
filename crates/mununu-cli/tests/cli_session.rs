@@ -522,7 +522,6 @@ context mixed {
             controllable { label bad; }
             states { state Ok initial; state Bad; }
             transitions {
-                transition Ok -> Ok on label tick;
                 transition Ok -> Bad on label bad;
                 transition Bad -> Ok on label back;
             }
@@ -926,7 +925,7 @@ context cyc {
 }
 
 /// mununu#1412 — `context synth --may-disable-all`: off by default; with it the controller may
-/// idle; a `controller` clause is honoured without the flag, and its `false` is not overridden;
+/// stop the plant (`bad` is the only move of `Ok`); a `controller` clause is honoured without the flag, and its `false` is not overridden;
 /// `parity-game` and `gr1` refuse the flag; the JSON summary names the states.
 #[test]
 fn x1412_context_synth_may_disable_all_is_an_opt_in() -> Result<(), Box<dyn Error>> {
@@ -942,7 +941,6 @@ context mixed {
             controllable { label bad; }
             states { state Ok initial; state Bad; }
             transitions {
-                transition Ok -> Ok on label tick;
                 transition Ok -> Bad on label bad;
                 transition Bad -> Bad on label tick;
             }
@@ -3348,6 +3346,258 @@ fn write_synth_plants(
     Ok(path)
 }
 
+/// `context eval … --json` on `file`: the document.
+fn eval_json(
+    file: &Path,
+    automaton: &str,
+    formula: &str,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+    cmd.args([
+        "--quiet",
+        "context",
+        "eval",
+        "--automaton",
+        automaton,
+        "--formula",
+        formula,
+        "--json",
+    ]);
+    cmd.arg(file);
+    Ok(serde_json::from_slice(&cmd.output()?.stdout)?)
+}
+
+/// mununu#1485 — the answer of `context eval` and of `context synth` does not depend on the
+/// name of a state. The plant of the issue (`a` may go to the goal or to the bad state, `b` to
+/// the goal only) with the goal named `G1`, the name the translation of `ltl G (F …)` gave
+/// its own fixpoint variable, and `GF1` / `P2`, the names the game translation gives: the
+/// recurrence does not hold on every path of the plant (`eval` said `holds` for `G1`), and a
+/// controller exists that enables `b` alone (`synth` said `violated` for `G1` and `P2`). A
+/// recurrence of the bad state is unrealizable under every name.
+#[test]
+fn x1485_context_eval_and_synth_do_not_depend_on_the_name_of_a_state() -> Result<(), Box<dyn Error>>
+{
+    let temp = tempdir()?;
+    for goal in ["Win", "G1", "F2", "GF1", "P2"] {
+        let file = temp.path().join(format!("{goal}.ctxdsl"));
+        fs::write(
+            &file,
+            format!(
+                "context named {{
+                    alphabet {{ label a; label b; label u1; label x; }}
+                    automata {{ automaton P {{
+                        controllable {{ label a; label b; }}
+                        states {{ state S0 initial; state {goal}; state Bad; }}
+                        transitions {{
+                            transition S0 -> {goal} on label a;
+                            transition S0 -> Bad on label a;
+                            transition S0 -> {goal} on label b;
+                            transition {goal} -> S0 on label u1;
+                            transition Bad -> Bad on label x;
+                        }}
+                    }} }}
+                    mu_formulas {{
+                        formula recur {{ over P; body = ltl G (F ({goal})); }}
+                        formula recur_bad {{ over P; body = ltl G (F (Bad)); }}
+                    }}
+                }}"
+            ),
+        )?;
+        let doc = eval_json(&file, "P", "recur")?;
+        assert_eq!(doc["verdict"]["outcome"], "violated", "{goal}: {doc}");
+        let (code, doc) = synth_json(&file, "P", "recur", &[])?;
+        assert_eq!(code, 0, "{goal}: {doc}");
+        assert_eq!(doc["verdict"]["outcome"], "holds", "{goal}: {doc}");
+        assert_eq!(
+            doc["diagnostics"]["controller_check"], "enforces",
+            "{goal}: {doc}"
+        );
+        let (code, doc) = synth_json(&file, "P", "recur_bad", &[])?;
+        assert_eq!(code, 2, "{goal}: {doc}");
+        assert_eq!(doc["verdict"]["outcome"], "violated", "{goal}: {doc}");
+    }
+    Ok(())
+}
+
+/// The maintainer's ruling of 2026-12-31 — an objective with a plain diamond is solved as
+/// written, and `context synth` says that it asks for a possible run and names the
+/// controllable box: on stdout, and as the typed note `plain-diamond` of the JSON document and
+/// of its verdict. The controllable-box form of the same goal has no such note.
+#[test]
+fn context_synth_says_that_a_plain_diamond_asks_for_a_possible_run() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let file = temp.path().join("plain_diamond.ctxdsl");
+    fs::write(
+        &file,
+        r#"
+context plain_diamond {
+    alphabet { label go; label slip; label stay; }
+    automata {
+        automaton P {
+            controllable { label go; }
+            states { state Start initial; state Goal; state Trap; }
+            transitions {
+                transition Start -> Goal on label go;
+                transition Start -> Trap on label slip;
+                transition Goal -> Goal on label stay;
+                transition Trap -> Trap on label stay;
+            }
+        }
+    }
+    mu_formulas {
+        formula may_reach { over P; body = mu X. (Goal || <> X); }
+        formula must_reach { over P; body = mu X. (Goal || ([(ctrl = controllable)] X && <> true)); }
+    }
+}
+"#,
+    )?;
+    let noted = |doc: &serde_json::Value| -> (bool, bool) {
+        let typed = doc["notes"]
+            .as_array()
+            .is_some_and(|n| n.iter().any(|note| note["kind"] == "plain-diamond"));
+        let carried = doc["verdict"]["notes"].as_array().is_some_and(|n| {
+            n.iter().any(|l| {
+                l.as_str()
+                    .is_some_and(|l| l.starts_with("plain-diamond: ") && l.contains("possible run"))
+            })
+        });
+        (typed, carried)
+    };
+    let (code, doc) = synth_json(&file, "P", "may_reach", &[])?;
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["verdict"]["outcome"], "holds", "{doc}");
+    assert_eq!(doc["verdict"]["strict_outcome"], "holds", "{doc}");
+    assert_eq!(noted(&doc), (true, true), "{doc}");
+    let (code, doc) = synth_json(&file, "P", "must_reach", &[])?;
+    assert_eq!(code, 2, "{doc}");
+    assert_eq!(doc["verdict"]["outcome"], "violated", "{doc}");
+    assert_eq!(noted(&doc), (false, false), "{doc}");
+
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args(["--quiet", "context", "synth", "--automaton", "P"])
+        .args(["--formula", "may_reach"])
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Realizable: yes"))
+        .stdout(predicate::str::contains(
+            "The objective has a plain diamond",
+        ))
+        .stdout(predicate::str::contains("[(ctrl = controllable)]"));
+    Ok(())
+}
+
+/// The maintainer's ruling of 2026-12-31 — "stops the plant" means a state with no move at all.
+/// In `M0` the one controllable label forks to `Good` and to `Bad`, and the environment's `ok`
+/// leads to `Good`: a controller that withholds `go` and waits keeps the plant out of `Bad`
+/// and reaches `Good` again and again, with and without `--may-disable-all` (it was `violated`
+/// in both readings: the controller had to leave `go`). The report names `M0` as a state
+/// where every controllable move is withheld. The controller written out, composed with the
+/// plant, satisfies both objectives over every path. With the environment's move a loop on
+/// `M0` (`Quiet`) the environment may stay silent for ever: the safety objective is still
+/// kept, the recurrence is not. With no move of the environment (`Alone`) withholding `go` is
+/// a full stop: only `--may-disable-all` allows it, and it reaches nothing.
+#[test]
+fn x1485_context_synth_lets_a_controller_wait_where_the_environment_has_a_move()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let plant = |name: &str, env: &str| {
+        format!(
+            "automaton {name} {{
+                controllable {{ label go_{name}; }}
+                states {{ state M0 initial; state Good; state Bad; }}
+                transitions {{
+                    transition M0 -> Good on label go_{name};
+                    transition M0 -> Bad on label go_{name};
+                    {env}
+                    transition Good -> M0 on label again;
+                    transition Bad -> Bad on label again;
+                }}
+            }}"
+        )
+    };
+    let plants = format!(
+        "{}\n{}\n{}",
+        plant("Wait", "transition M0 -> Good on label ok;"),
+        plant("Quiet", "transition M0 -> M0 on label ok;"),
+        plant("Alone", "")
+    );
+    let alphabet =
+        "alphabet { label go_Wait; label go_Quiet; label go_Alone; label ok; label again; }";
+    let formulas: String = ["Wait", "Quiet", "Alone"]
+        .iter()
+        .map(|p| {
+            format!(
+                "formula safe_{p} {{ over {p}; body = ltl G (!Bad); }}
+                 formula recur_{p} {{ over {p}; body = ltl G (F (Good)); }}\n"
+            )
+        })
+        .collect();
+    let file = temp.path().join("wait.ctxdsl");
+    fs::write(
+        &file,
+        format!(
+            "context waiting {{ {alphabet} automata {{ {plants} }} mu_formulas {{ {formulas} }} }}"
+        ),
+    )?;
+    // (plant, objective, the outcome by default, the outcome under `--may-disable-all`)
+    for (p, objective, default, stop) in [
+        ("Wait", "safe", "holds", "holds"),
+        ("Wait", "recur", "holds", "holds"),
+        ("Quiet", "safe", "holds", "holds"),
+        ("Quiet", "recur", "violated", "violated"),
+        ("Alone", "safe", "violated", "holds"),
+        ("Alone", "recur", "violated", "violated"),
+    ] {
+        let name = format!("{objective}_{p}");
+        for (extra, expected) in [(&[][..], default), (&["--may-disable-all"][..], stop)] {
+            let emitted = temp.path().join(format!("{name}.k.ctxdsl"));
+            let mut args = extra.to_vec();
+            args.extend(["--emit-dsl", emitted.to_str().unwrap()]);
+            let (code, doc) = synth_json(&file, p, &name, &args)?;
+            let at = format!("{name} {extra:?}: {doc}");
+            assert_eq!(doc["verdict"]["outcome"], expected, "{at}");
+            assert_eq!(code, if expected == "holds" { 0 } else { 2 }, "{at}");
+            if expected != "holds" {
+                continue;
+            }
+            assert_eq!(doc["verdict"]["strict_outcome"], "holds", "{at}");
+            assert_eq!(doc["diagnostics"]["controller_check"], "enforces", "{at}");
+            assert_eq!(
+                doc["diagnostics"]["all_controllable_disabled"],
+                serde_json::json!(["M0"]),
+                "{at}"
+            );
+            // A stop is reported only where the closed loop has no move at all.
+            let stops = &doc["diagnostics"]["closed_loop_deadlocks"];
+            if p == "Alone" {
+                assert_eq!(*stops, serde_json::json!(["M0"]), "{at}");
+                continue;
+            }
+            assert!(stops.is_null(), "{at}");
+            // The controller as written, composed with its plant: every path satisfies it.
+            let k = emitted_controller_as_k(&fs::read_to_string(&emitted)?, true);
+            let body = if objective == "safe" {
+                "ltl G (!Bad)"
+            } else {
+                "ltl G (F (Good))"
+            };
+            let composed = temp.path().join(format!("{name}.loop.ctxdsl"));
+            fs::write(
+                &composed,
+                format!(
+                    "context waiting {{ {alphabet} automata {{ {plants}\n{k} }}
+                     composition {{ asynchronous sys {{ members [{p}, K]; }} }}
+                     mu_formulas {{ formula every_path {{ over sys; body = {body}; }} }} }}"
+                ),
+            )?;
+            let doc = eval_json(&composed, "sys", "every_path")?;
+            assert_eq!(doc["verdict"]["outcome"], "holds", "{at}: composed: {doc}");
+        }
+    }
+    Ok(())
+}
+
 /// `context synth … --json` on `file`: the exit code and the document.
 fn synth_json(
     file: &Path,
@@ -3437,9 +3687,32 @@ fn x1469_context_synth_does_not_resolve_a_forking_label_in_the_controllers_favou
 fn emitted_controller_as_k(emitted: &str, keep_withheld_labels: bool) -> String {
     let mut states = String::new();
     let mut transitions = String::new();
-    for line in emitted.lines() {
-        let line = line.split("//").next().unwrap_or("").trim();
-        if !keep_withheld_labels && line.contains("withheld_labels") {
+    let mut carried = String::new();
+    let (mut in_automaton, mut in_alphabet) = (false, false);
+    for raw in emitted.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.starts_with("automaton ") {
+            in_automaton = true;
+            continue;
+        }
+        if !in_automaton {
+            continue;
+        }
+        // The automaton's own `alphabet { }` block: the labels the controller carries. The
+        // ones it never enables are marked so by the emitter.
+        if line.starts_with("alphabet {") {
+            in_alphabet = true;
+            continue;
+        }
+        if in_alphabet {
+            if line == "}" {
+                in_alphabet = false;
+            } else if line.starts_with("label ")
+                && (keep_withheld_labels || !raw.contains("never enabled"))
+            {
+                carried.push_str(line);
+                carried.push(' ');
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix("state ") {
@@ -3451,8 +3724,185 @@ fn emitted_controller_as_k(emitted: &str, keep_withheld_labels: bool) -> String 
         }
     }
     format!(
-        "        automaton K {{\n states {{ {states} }}\n transitions {{\n{transitions} }}\n }}"
+        "        automaton K {{\n alphabet {{ {carried} }}\n states {{ {states} }}\n \
+         transitions {{\n{transitions} }}\n }}"
     )
+}
+
+/// The automaton of a controller written by `--emit-dsl`, VERBATIM: the text from
+/// `automaton <name> {` to its closing brace, and the name.
+fn emitted_controller_verbatim(emitted: &str) -> (String, String) {
+    // The header comment also says "automaton": the block is the one inside `automata { }`.
+    let automata = emitted.find("automata {").expect("an automata block");
+    let start = automata
+        + emitted[automata..]
+            .find("automaton ")
+            .expect("an automaton");
+    let rest = &emitted[start..];
+    let open = rest.find('{').expect("the automaton's block");
+    let name = rest["automaton ".len()..open].trim().to_owned();
+    let mut depth = 0usize;
+    let mut end = rest.len();
+    for (at, c) in rest.char_indices().skip(open) {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = at + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    (name, rest[..end].to_owned())
+}
+
+/// The maintainer's ruling of 2026-12-31 — the controller `context synth --emit-dsl` writes
+/// is pasted beside its plant AS WRITTEN and composed with it. It lists the labels it takes
+/// part in in its own `alphabet { }` block (those it never enables included, with no state
+/// made up to hold them) and classifies none: the composition is built with no "controllable
+/// in more than one automaton" error and no mununu#592 note, the objective holds over every
+/// path of it, and a label the plant declares controllable is still controllable there.
+#[test]
+fn context_synth_writes_a_controller_that_composes_with_its_plant_as_written()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let file = write_synth_plants(
+        temp.path(),
+        "plants.ctxdsl",
+        "",
+        "    mu_formulas {\n        formula safe { over Gate; body = ltl G (!Lost); }\n    }",
+    )?;
+    let emitted = temp.path().join("safe.k.ctxdsl");
+    let (code, doc) = synth_json(
+        &file,
+        "Gate",
+        "safe",
+        &["--emit-dsl", emitted.to_str().unwrap()],
+    )?;
+    assert_eq!(code, 0, "{doc}");
+    let text = fs::read_to_string(&emitted)?;
+    assert!(
+        !text.contains("withheld_labels"),
+        "no state is made up to hold a label: {text}"
+    );
+    assert!(
+        text.contains("label defer; // never enabled by the controller"),
+        "{text}"
+    );
+    // The written controller is itself a model that loads.
+    let (name, automaton) = emitted_controller_verbatim(&text);
+    let composed = write_synth_plants(
+        temp.path(),
+        "safe.loop.ctxdsl",
+        &automaton,
+        &format!(
+            "    composition {{ asynchronous sys {{ members [Gate, {name}]; }} }}\n    \
+             mu_formulas {{\n        \
+             formula every_path {{ over sys; body = ltl G (!Lost); }}\n        \
+             formula serve_is_the_controllers {{ over sys; \
+             body = mu X. (<(labels = {{serve}}, ctrl = controllable)> true || <> X); }}\n        \
+             formula defer_is_stopped {{ over sys; \
+             body = nu X. ([(labels = {{defer}})] false && [] X); }}\n    }}"
+        ),
+    )?;
+    for formula in ["every_path", "serve_is_the_controllers", "defer_is_stopped"] {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("mununu")
+            .args([
+                "context",
+                "eval",
+                "--automaton",
+                "sys",
+                "--formula",
+                formula,
+            ])
+            .arg("--json")
+            .arg(&composed)
+            .output()?;
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !said.contains("mununu#592") && !said.contains("more than one automaton"),
+            "{formula}: {said}"
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(doc["verdict"]["outcome"], "holds", "{formula}: {said}");
+    }
+    // Synthesis over the composition still has `serve` to decide: the same objective is
+    // realizable there, and withholding nothing more is needed.
+    let (code, doc) = synth_json(&composed, "sys", "every_path", &[])?;
+    assert_eq!(
+        (code, &doc["verdict"]["outcome"]),
+        (0, &"holds".into()),
+        "{doc}"
+    );
+    Ok(())
+}
+
+/// mununu#1420 — the reproducer. `--controller-mode parity-game` writes a controller that is an
+/// automaton over the plant's labels, checked on the plant composed with it like every other
+/// mode's: the run is a strict `holds` (it was a strict `unknown` beside `not-checked`, and
+/// the controller was a graph of game positions no composition reads), and the text
+/// `--emit-dsl` writes, pasted beside the plant as written, satisfies the objective over every
+/// path. Safety, recurrence and response, so both fixpoints and their nesting are covered.
+#[test]
+fn x1420_context_synth_checks_the_parity_game_controller_on_the_plant_composed_with_it()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let objectives = [
+        ("safe", "ltl G (!Lost)"),
+        ("recur", "ltl G (F Serve)"),
+        ("respond", "ltl G (Idle -> F Serve)"),
+    ];
+    let formulas: String = objectives
+        .iter()
+        .map(|(name, body)| format!("        formula {name} {{ over Gate; body = {body}; }}\n"))
+        .collect();
+    let file = write_synth_plants(
+        temp.path(),
+        "plants.ctxdsl",
+        "",
+        &format!("    mu_formulas {{\n{formulas}    }}"),
+    )?;
+    for (formula, body) in objectives {
+        let emitted = temp.path().join(format!("{formula}.k.ctxdsl"));
+        let (code, doc) = synth_json(
+            &file,
+            "Gate",
+            formula,
+            &[
+                "--controller-mode",
+                "parity-game",
+                "--emit-dsl",
+                emitted.to_str().unwrap(),
+            ],
+        )?;
+        let at = format!("{formula}: {doc}");
+        assert_eq!(code, 0, "{at}");
+        assert_eq!(doc["verdict"]["outcome"], "holds", "{at}");
+        assert_eq!(doc["verdict"]["strict_outcome"], "holds", "{at}");
+        assert_eq!(doc["diagnostics"]["controller_mode"], "parity-game", "{at}");
+        assert_eq!(doc["diagnostics"]["controller_check"], "enforces", "{at}");
+        let text = fs::read_to_string(&emitted)?;
+        let (name, automaton) = emitted_controller_verbatim(&text);
+        let composed = write_synth_plants(
+            temp.path(),
+            &format!("{formula}.loop.ctxdsl"),
+            &automaton,
+            &format!(
+                "    composition {{ asynchronous sys {{ members [Gate, {name}]; }} }}\n    \
+                 mu_formulas {{ formula every_path {{ over sys; body = {body}; }} }}"
+            ),
+        )?;
+        let closed = eval_json(&composed, "sys", "every_path")?;
+        assert_eq!(closed["verdict"]["outcome"], "holds", "{formula}: {closed}");
+    }
+    Ok(())
 }
 
 /// mununu#1470 — the reproducer. The controller `context synth` writes out, composed with its
@@ -3541,7 +3991,7 @@ fn x1470_context_synth_writes_a_controller_that_keeps_the_objective_composed_wit
 /// The controller that is built fails its check on the plant composed with it, in every mode,
 /// and is withheld: the outcome is `unknown`, `realizable` is not stated (it was `true`, with
 /// `enforces`), no controller is written, and the note says what failed and, with no mode
-/// named, which modes were tried. `parity-game` is not checked: `holds`, and a strict `unknown`.
+/// named, which modes were tried. `parity-game` is checked like the others since mununu#1420.
 #[test]
 fn x1471_context_synth_withholds_a_controller_that_fails_its_check() -> Result<(), Box<dyn Error>> {
     let temp = tempdir()?;
@@ -3559,6 +4009,7 @@ fn x1471_context_synth_withholds_a_controller_that_fails_its_check() -> Result<(
         Some("permissive"),
         Some("signature-memory"),
         Some("product-game"),
+        Some("parity-game"),
     ] {
         let mut extra = vec!["--emit-dsl", emitted.to_str().unwrap()];
         if let Some(mode) = mode {
@@ -3598,18 +4049,5 @@ fn x1471_context_synth_withholds_a_controller_that_fails_its_check() -> Result<(
             }
         }
     }
-    let (code, doc) = synth_json(
-        &file,
-        "Blind",
-        "safe",
-        &["--controller-mode", "parity-game"],
-    )?;
-    assert_eq!(code, 3, "{doc}");
-    assert_eq!(doc["verdict"]["outcome"], "holds", "{doc}");
-    assert_eq!(doc["verdict"]["strict_outcome"], "unknown", "{doc}");
-    assert_eq!(
-        doc["diagnostics"]["controller_check"], "not-checked",
-        "{doc}"
-    );
     Ok(())
 }

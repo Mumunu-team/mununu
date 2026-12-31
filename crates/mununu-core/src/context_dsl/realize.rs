@@ -3466,6 +3466,20 @@ fn build_automaton(
         builder.set_label_controllability(id, LabelControllability::Controllable);
         builder.declare_in_alphabet(id);
     }
+    let carried: Vec<String> = automaton
+        .alphabet
+        .iter()
+        .map(|entry| entry.name.name.clone())
+        .collect();
+    declare_carried_labels(
+        name,
+        &mut builder,
+        &mut label_cache,
+        labels,
+        &carried,
+        &automaton_controllable,
+        &automaton_internal,
+    )?;
 
     builder
         .build()
@@ -3473,6 +3487,57 @@ fn build_automaton(
             name: name.to_owned(),
             error,
         })
+}
+
+/// The maintainer's ruling of 2026-12-31 — an automaton's own `alphabet { label x; }` block.
+/// A label listed there, and in neither `controllable { }` nor `internal { }`, is CARRIED: it
+/// is in the automaton's alphabet whether or not a transition uses it (so in a composition a
+/// partner's step on it needs this automaton's, and is blocked where this automaton does not
+/// offer it), and the automaton does not classify it. On its own the label is uncontrollable
+/// there; in a composition its class is the one the other members give it. This is what a
+/// controller written out by `context synth` needs: it takes part in the plant's labels,
+/// enables some of them per state, and decides nothing about who owns them.
+///
+/// SOUNDNESS: the carried label joins the synchronisation alphabet exactly as a label on an
+/// unreachable state did (mununu#1470); the class join is in
+/// `composition::MemberLabelClasses`. Cases (a carried label on no transition; on a
+/// transition; the partner controls it, hides it, only takes it, also only carries it; a third
+/// member; the unrolled path) and the test:
+/// `a_label_in_an_automatons_alphabet_block_is_carried_without_a_class` (`tests/ctxdsl`).
+fn declare_carried_labels(
+    name: &str,
+    builder: &mut crate::clts::CltsBuilder<DefaultStateIdx, DefaultLabelIdx>,
+    label_cache: &mut HashMap<String, RuntimeLabelId>,
+    labels: &LabelUniverse,
+    carried: &[String],
+    automaton_controllable: &HashSet<String>,
+    automaton_internal: &HashSet<String>,
+) -> Result<(), RealizationError> {
+    for label_name in carried {
+        if automaton_controllable.contains(label_name) || automaton_internal.contains(label_name) {
+            continue;
+        }
+        let payload = labels.payload(label_name);
+        let id = match label_cache.get(label_name) {
+            Some(id) => *id,
+            None => {
+                let id = builder.labels().intern(payload.clone()).map_err(|error| {
+                    RealizationError::AutomatonBuild {
+                        name: name.to_owned(),
+                        error,
+                    }
+                })?;
+                label_cache.insert(label_name.clone(), id);
+                id
+            }
+        };
+        builder.set_label_controllability(id, LabelControllability::Uncontrollable);
+        builder.declare_in_alphabet(id);
+        for symbol in payload {
+            builder.declare_unclassified(symbol);
+        }
+    }
+    Ok(())
 }
 
 /// Checks if an automaton has any dynamic guards that require unrolling.
@@ -3566,6 +3631,11 @@ fn build_automaton_with_unrolling(
     })?;
 
     // Build CLTS from unrolled result
+    let carried: Vec<String> = automaton
+        .alphabet
+        .iter()
+        .map(|entry| entry.name.name.clone())
+        .collect();
     build_clts_from_unrolled(
         unrolled,
         name,
@@ -3575,6 +3645,7 @@ fn build_automaton_with_unrolling(
         automaton_internal,
         &initial_location_names,
         externally_controllable,
+        &carried,
     )
 }
 
@@ -3694,6 +3765,7 @@ fn build_clts_from_unrolled(
     automaton_internal: &HashSet<String>,
     initial_location_names: &HashSet<String>,
     externally_controllable: &HashSet<String>,
+    carried: &[String],
 ) -> Result<RuntimeClts, RealizationError> {
     let mut builder = Clts::builder();
     let mut label_cache: HashMap<String, RuntimeLabelId> = HashMap::new();
@@ -3814,6 +3886,15 @@ fn build_clts_from_unrolled(
             builder.transition_ids_with_modality(from_id, &[label_id], to_id, modality);
         }
     }
+    declare_carried_labels(
+        name,
+        &mut builder,
+        &mut label_cache,
+        labels,
+        carried,
+        automaton_controllable,
+        automaton_internal,
+    )?;
 
     builder
         .build()
@@ -4607,8 +4688,8 @@ context C {
 
     /// mununu#1106 item 5 — a dead compound action let through by `allow_dead_vectors;` is a
     /// note too (the mununu#570 fixture: `Owner`'s `{a, b}` has no partner step that projects to
-    /// the same set), beside the demotion notes the same fixture produces; a composition with
-    /// nothing to say carries none.
+    /// the same set), and the only one: its partner carries the labels in its own
+    /// `alphabet { }` block, which demotes none; a composition with nothing to say carries none.
     #[test]
     fn x1106_a_dead_compound_action_let_through_is_a_note_and_a_clean_composition_has_none() {
         let src = r#"
@@ -4654,14 +4735,16 @@ context dead {
             "{}",
             dead[0]
         );
-        // The same fixture demotes `a`, `b`, `c` (controllable in Owner, carried by Partner).
+        // `Partner` lists `a`, `b`, `c` in its own `alphabet { }` block: it carries them and
+        // classifies none, so `Owner`'s classes stand and no label is demoted (the ruling of
+        // 2026-12-31; before, the block was not read and the fixture demoted all three).
         assert_eq!(
             realized
                 .notes
                 .iter()
                 .filter(|n| n.contains("[mununu#592]"))
                 .count(),
-            3,
+            0,
             "{:?}",
             realized.notes
         );
