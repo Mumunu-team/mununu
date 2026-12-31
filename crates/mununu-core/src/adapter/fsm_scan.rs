@@ -134,7 +134,7 @@ pub fn fsm_encoding_scan(
     resets: &[(String, u64)],
 ) -> Result<Vec<FsmFinding>, String> {
     let file = parser::parse(btor2).map_err(|e| format!("parsing BTOR2: {}", e.message))?;
-    let seeded = hold_declared_resets(btor2, resets, &[])?;
+    let seeded = hold_declared_resets(btor2, resets, &[])?.btor2;
 
     // The FSM-like state registers, each under its strict-preferred name (the cell's
     // own symbol or a value-identical alias; the loose cone name only when nothing
@@ -249,13 +249,20 @@ pub fn start_value_notes(
     } else {
         LiftReader::FsmEncoding
     };
-    free_start_note(
+    let mut notes: Vec<_> = free_start_note(
         reader,
-        &crate::adapter::btor2::reset_init::free_start_registers(&seeded),
+        &crate::adapter::btor2::reset_init::free_start(&seeded.btor2),
         &crate::adapter::btor2::reset_init::held_reset_labels(resets),
     )
     .into_iter()
-    .collect()
+    .collect();
+    // mununu#1468 — how the reset phase ended, as every verb that holds a declared reset
+    // says it: not settled within the bound, a memory outside it.
+    notes.extend(crate::adapter::btor2::reset_init::phase_notes(
+        &seeded.phase,
+        resets,
+    ));
+    notes
 }
 
 /// Liveness inventory of every FSM register [`fsm_encoding_scan`] would check, out of reset with
@@ -273,7 +280,7 @@ pub fn fsm_liveness_scan(
     resets: &[(String, u64)],
 ) -> Result<Vec<FsmLivenessFinding>, String> {
     let file = parser::parse(btor2).map_err(|e| format!("parsing BTOR2: {}", e.message))?;
-    let seeded = hold_declared_resets(btor2, resets, &[])?;
+    let seeded = hold_declared_resets(btor2, resets, &[])?.btor2;
     // The start values of the model the scan runs on: the design's own `init` lines and those
     // the declared resets wrote in. A register with neither has no reset value to return to.
     let held = parser::parse(&seeded).map_err(|e| {

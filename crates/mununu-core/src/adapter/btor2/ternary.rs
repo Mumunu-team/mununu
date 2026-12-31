@@ -6,6 +6,13 @@
 //! state stops changing ([`Sim::settle`]), it is the reset phase of a run: the declared reset
 //! held at its active level, the pinned inputs at their values, every other input unknown.
 //!
+//! mununu#1466 — a memory (an array-sorted state) of at most [`MEMORY_ENTRIES`] words is a
+//! register of the simulation too, its words side by side: a `read` at a known address is the
+//! word, at an unknown one the join of the words it may name; a `write` at a known address
+//! replaces the word, at an unknown one joins the data into each word it may name. A larger
+//! memory is not simulated ([`Sim::memories_outside`]): its words, and what reads them, are
+//! unknown.
+//!
 //! This is what the established formal tools do with a declared reset. Cadence's FMCAD'22
 //! tutorial on JasperGold (slides 34 to 36) says it in these words: "ternary
 //! simulation can be used to derive an over approximate set of initial states", "Initial state
@@ -44,6 +51,20 @@ pub(crate) const SETTLE_CYCLES: usize = 64;
 
 /// The passes of the widening that follows; past it every register is left unknown.
 const WIDEN_PASSES: usize = 256;
+
+/// The most bits of registers that run on their own that [`Sim::settle_from_any`] simulates
+/// value by value: a divider with a longer period does not tick within [`SETTLE_CYCLES`].
+const SPLIT_BITS: u32 = 6;
+
+/// The largest model, in lines, [`Sim::settle_from_any`] simulates value by value.
+const SPLIT_LINES: usize = 4_000;
+
+/// The most words of a memory the simulation follows (mununu#1466); a larger one is outside
+/// it ([`Sim::memories_outside`]).
+pub(crate) const MEMORY_ENTRIES: usize = 256;
+
+/// The most bits of a simulated memory, all its words together.
+const MEMORY_BITS: usize = 1 << 16;
 
 pub(crate) fn word_of(bv: &Bv) -> Word {
     (0..u64::from(bv.width()))
@@ -149,12 +170,44 @@ fn eq_words(a: &[u8], b: &[u8]) -> u8 {
     if all_known { B1 } else { BX }
 }
 
-/// A state cell of bit-vector sort.
+/// The shape of a simulated memory: its words are side by side in one [`Word`], word `i` at
+/// bits `i * element .. (i + 1) * element`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MemoryShape {
+    /// The width of an address; the memory has `2^index` words.
+    pub index: u32,
+    /// The width of a word.
+    pub element: u32,
+    /// The sorts of an address and of a word, by node id.
+    pub index_sort: Nid,
+    pub element_sort: Nid,
+}
+
+impl MemoryShape {
+    pub fn entries(&self) -> usize {
+        1usize << self.index
+    }
+
+    fn bits(&self) -> usize {
+        self.entries() * self.element as usize
+    }
+
+    /// Word `i` of the memory `flat`.
+    pub fn entry<'w>(&self, flat: &'w [u8], i: usize) -> &'w [u8] {
+        let e = self.element as usize;
+        flat.get(i * e..(i + 1) * e).unwrap_or(&[])
+    }
+}
+
+/// A state cell: a register of bit-vector sort, or a memory the simulation follows.
 #[derive(Debug, Clone)]
 pub(crate) struct Cell {
     pub nid: Nid,
     pub sort: Nid,
+    /// The bits of the cell: a register's width, or all the words of a memory.
     pub width: u32,
+    /// `Some` for a memory.
+    pub memory: Option<MemoryShape>,
     /// `None`: free at every cycle (a `--cutpoint`, a black-boxed output).
     pub next: Option<Operand>,
     /// The `init` line's node id and its value.
@@ -180,9 +233,15 @@ pub(crate) struct Settled {
 /// A model prepared for simulation.
 pub(crate) struct Sim<'a> {
     file: &'a Btor2File,
-    /// The bit width of each line's node, `None` for a line with no bit-vector value.
+    /// The bit width of each line's node (a simulated memory's: all its words), `None` for a
+    /// line with no simulated value.
     widths: Vec<Option<u32>>,
+    /// The shape of each array sort the simulation follows, by the sort's node id.
+    shapes: HashMap<Nid, MemoryShape>,
     pub cells: Vec<Cell>,
+    /// mununu#1466 — the memories (array-sorted states) too large to simulate, by node id, in
+    /// file order: their words are unknown at every cycle of the simulation.
+    pub memories_outside: Vec<Nid>,
 }
 
 impl<'a> Sim<'a> {
@@ -197,6 +256,33 @@ impl<'a> Sim<'a> {
                 _ => None,
             })
             .collect();
+        let shapes: HashMap<Nid, MemoryShape> = file
+            .lines
+            .iter()
+            .filter_map(|l| match &l.node {
+                Node::Sort {
+                    sort: Sort::Array { index, element },
+                } => {
+                    let shape = MemoryShape {
+                        index: *width_of_sort.get(index)?,
+                        element: *width_of_sort.get(element)?,
+                        index_sort: *index,
+                        element_sort: *element,
+                    };
+                    (shape.index < usize::BITS
+                        && shape.entries() <= MEMORY_ENTRIES
+                        && shape.bits() <= MEMORY_BITS)
+                        .then_some((l.nid, shape))
+                }
+                _ => None,
+            })
+            .collect();
+        let width_of = |sort: &Nid| -> Option<u32> {
+            width_of_sort
+                .get(sort)
+                .copied()
+                .or_else(|| shapes.get(sort).map(|m| m.bits() as u32))
+        };
         let widths = file
             .lines
             .iter()
@@ -204,7 +290,7 @@ impl<'a> Sim<'a> {
                 Node::Input { sort, .. }
                 | Node::State { sort, .. }
                 | Node::Const { sort, .. }
-                | Node::Op { sort, .. } => width_of_sort.get(sort).copied(),
+                | Node::Op { sort, .. } => width_of(sort),
                 _ => None,
             })
             .collect();
@@ -228,23 +314,48 @@ impl<'a> Sim<'a> {
                 Node::State { sort, .. } => Some(Cell {
                     nid: l.nid,
                     sort: *sort,
-                    width: *width_of_sort.get(sort)?,
+                    width: width_of(sort)?,
+                    memory: shapes.get(sort).copied(),
                     next: next.get(&l.nid).copied(),
                     init: init.get(&l.nid).copied(),
                 }),
                 _ => None,
             })
             .collect();
+        let memories_outside = file
+            .lines
+            .iter()
+            .filter_map(|l| match &l.node {
+                Node::State { sort, .. }
+                    if !width_of_sort.contains_key(sort) && !shapes.contains_key(sort) =>
+                {
+                    Some(l.nid)
+                }
+                _ => None,
+            })
+            .collect();
         Self {
             file,
             widths,
+            shapes,
             cells,
+            memories_outside,
+        }
+    }
+
+    /// The shape of the memory a line's node is, when the simulation follows it.
+    fn memory_of(&self, line: &crate::adapter::btor2::ast::Line) -> Option<MemoryShape> {
+        match &line.node {
+            Node::Input { sort, .. } | Node::State { sort, .. } | Node::Op { sort, .. } => {
+                self.shapes.get(sort).copied()
+            }
+            _ => None,
         }
     }
 
     /// The bits of every node in one cycle: `state` gives the registers, `held` the inputs
     /// that are tied (by node id); every other input, a register `state` does not list, a
-    /// memory and what reads one are unknown. `held` may also name a constant (an input a
+    /// memory the simulation does not follow and what reads one are unknown. `held` may also name a constant (an input a
     /// pin has already rewritten, read at its other level) or a register (one kept at a
     /// value): the node has the given bits.
     // SOUNDNESS: a bit is given a value only when it has that value whatever the unknown bits
@@ -253,7 +364,11 @@ impl<'a> Sim<'a> {
     // `eval_op`). So the concrete value of a node in any cycle that agrees with `state` and
     // `held` on their known bits agrees with the result on its known bits. Pinned against
     // the concrete evaluator on every assignment of the unknown bits by
-    // `x1448_every_operator_agrees_with_the_concrete_evaluator_on_its_known_bits`.
+    // `x1448_every_operator_agrees_with_the_concrete_evaluator_on_its_known_bits`. A memory
+    // is its words side by side, so the bitwise rules (`ite`, the join) are word by word; a
+    // `read` and a `write` are [`read_word`] and [`write_word`], pinned against a concrete
+    // memory on every assignment of the unknown bits by
+    // `x1466_a_read_and_a_write_agree_with_the_concrete_memory_on_their_known_bits`.
     pub fn eval(&self, state: &State, held: &HashMap<Nid, Word>) -> HashMap<Nid, Word> {
         let mut values: HashMap<Nid, Word> = HashMap::with_capacity(self.file.lines.len());
         for (line, width) in self.file.lines.iter().zip(&self.widths) {
@@ -290,16 +405,31 @@ impl<'a> Sim<'a> {
                             })
                         })
                         .collect();
+                    // The memory a `read` or a `write` works on: its first operand.
+                    let memory = args
+                        .first()
+                        .and_then(|a| self.file.lookup(a.nid()))
+                        .and_then(|l| self.memory_of(l));
                     match operands {
                         Some(operands) => {
-                            let mut out = apply(*op, &line.immediates, &operands, width);
+                            let mut out = match (op, memory, operands.as_slice()) {
+                                (Op::Read, Some(shape), [flat, index]) => {
+                                    read_word(&shape, flat, index)
+                                }
+                                (Op::Write, Some(shape), [flat, index, data]) => {
+                                    write_word(&shape, flat, index, data)
+                                }
+                                // A memory operator on something that is no simulated memory.
+                                (Op::Read | Op::Write, _, _) => unknown(width),
+                                _ => apply(*op, &line.immediates, &operands, width),
+                            };
                             // A malformed line (a width the operands do not give) is unknown.
                             if out.len() != width as usize {
                                 out = unknown(width);
                             }
                             out
                         }
-                        // An operand with no bit-vector value: a memory.
+                        // An operand with no simulated value: a memory too large to follow.
                         None => unknown(width),
                     }
                 }
@@ -358,10 +488,17 @@ impl<'a> Sim<'a> {
                     .init
                     .and_then(|(_, value)| {
                         let w = constants.get(&value.nid())?;
-                        Some(if value.is_negated() {
+                        let w: Word = if value.is_negated() {
                             w.iter().map(|b| not_bit(*b)).collect()
                         } else {
                             w.clone()
+                        };
+                        // `init <array sort> <memory> <word>`: every word of the memory.
+                        Some(match cell.memory {
+                            Some(shape) if w.len() == shape.element as usize => {
+                                w.repeat(shape.entries())
+                            }
+                            _ => w,
                         })
                     })
                     .filter(|w: &Word| w.len() == cell.width as usize)
@@ -426,6 +563,115 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// The registers that run on their own: a bit-vector register whose `next` reads no input,
+    /// no node of `outside` and no register outside the set (a free-running divider, a
+    /// toggle). In file order.
+    fn autonomous(&self, outside: &std::collections::HashSet<Nid>) -> Vec<&Cell> {
+        // The registers and inputs each cell's `next` reads, through operators only.
+        let leaves_of = |start: Nid| -> Vec<Nid> {
+            let mut seen = std::collections::HashSet::new();
+            let mut leaves = Vec::new();
+            let mut stack = vec![start];
+            while let Some(nid) = stack.pop() {
+                if !seen.insert(nid) {
+                    continue;
+                }
+                if outside.contains(&nid) {
+                    leaves.push(nid);
+                    continue;
+                }
+                match self.file.lookup(nid).map(|l| &l.node) {
+                    Some(Node::Op { args, .. }) => stack.extend(args.iter().map(|a| a.nid())),
+                    Some(Node::State { .. } | Node::Input { .. }) => leaves.push(nid),
+                    _ => {}
+                }
+            }
+            leaves
+        };
+        let mut reads: HashMap<Nid, Vec<Nid>> = HashMap::new();
+        let mut set: std::collections::HashSet<Nid> = std::collections::HashSet::new();
+        for cell in &self.cells {
+            if let (None, Some(next)) = (cell.memory, cell.next) {
+                reads.insert(cell.nid, leaves_of(next.nid()));
+                set.insert(cell.nid);
+            }
+        }
+        loop {
+            let out: Vec<Nid> = set
+                .iter()
+                .copied()
+                .filter(|c| {
+                    reads
+                        .get(c)
+                        .is_some_and(|r| r.iter().any(|l| !set.contains(l)))
+                })
+                .collect();
+            if out.is_empty() {
+                break;
+            }
+            for c in out {
+                set.remove(&c);
+            }
+        }
+        self.cells.iter().filter(|c| set.contains(&c.nid)).collect()
+    }
+
+    /// The registers once the design has run long enough with `held` tied, from any state:
+    /// [`Sim::settle`] from every register unknown, and, when that leaves unknown a few
+    /// registers that run on their own (at most [`SPLIT_BITS`] bits of them), the join of the
+    /// same simulation from each of their values (mununu#1468). A register written under an
+    /// enable that such a divider drives has its value there, where the simulation from
+    /// every register unknown never sees the enable rise. A register that reads a node of
+    /// `ties` (the inputs a run ties, by node: constants in the model) or of `held` does not
+    /// run on its own and is not split: a counter the reset clears is read as it was.
+    // SOUNDNESS: over-approximate, as [`Sim::settle`] is. Every run starts with the
+    // registers that are split at one of the values simulated, and the simulation from that
+    // value covers the run from `SETTLE_CYCLES` cycles on (the argument at `Sim::settle`);
+    // the join covers each of them. Cases and the test:
+    // `x1468_a_tie_is_followed_through_a_register_written_when_a_divider_ticks`
+    // (held_in_reset.rs).
+    pub fn settle_from_any(&self, held: &HashMap<Nid, Word>, ties: &[Nid]) -> State {
+        let plain = self.settle(self.any_state(), held).state;
+        let outside: std::collections::HashSet<Nid> =
+            ties.iter().copied().chain(held.keys().copied()).collect();
+        let open: Vec<&Cell> = self
+            .autonomous(&outside)
+            .into_iter()
+            .filter(|c| !held.contains_key(&c.nid))
+            .filter(|c| plain.get(&c.nid).is_none_or(|w| known(w).is_none()))
+            .collect();
+        let bits: u32 = open.iter().map(|c| c.width).sum();
+        if bits == 0 || bits > SPLIT_BITS || self.file.lines.len() > SPLIT_LINES {
+            return plain;
+        }
+        let mut joined: Option<State> = None;
+        for choice in 0..1u64 << bits {
+            let mut start = self.any_state();
+            let mut at = 0u32;
+            for cell in &open {
+                let word: Word = (0..cell.width)
+                    .map(|i| u8::from(choice >> (at + i) & 1 == 1))
+                    .collect();
+                at += cell.width;
+                start.insert(cell.nid, word);
+            }
+            let end = self.settle(start, held).state;
+            joined = Some(match joined {
+                None => end,
+                Some(so_far) => so_far
+                    .iter()
+                    .map(|(nid, word)| {
+                        let w = end
+                            .get(nid)
+                            .map_or_else(|| unknown(word.len() as u32), |e| join(word, e));
+                        (*nid, w)
+                    })
+                    .collect(),
+            });
+        }
+        joined.unwrap_or(plain)
+    }
+
     /// The smallest set of register values, bit by bit, that the model stays in once it is in
     /// it, grown from nothing: a register takes the values its `next` can give it from the
     /// values the others have so far, and a register that only ever holds its own value takes
@@ -476,6 +722,75 @@ impl<'a> Sim<'a> {
             .collect();
         grow(completed).unwrap_or_else(|| self.any_state())
     }
+}
+
+/// The addresses `index` may be: every one that agrees with its known bits. `None` when a bit
+/// has no value yet ([`BN`]).
+fn addresses(shape: &MemoryShape, index: &[u8]) -> Option<Vec<usize>> {
+    if index.contains(&BN) || index.len() != shape.index as usize {
+        return None;
+    }
+    Some(
+        (0..shape.entries())
+            .filter(|i| {
+                index
+                    .iter()
+                    .enumerate()
+                    .all(|(bit, b)| *b == BX || usize::from(*b) == (i >> bit) & 1)
+            })
+            .collect(),
+    )
+}
+
+/// `read memory index`: the word at a known address, the join of the words an unknown one
+/// may name.
+// SOUNDNESS: the concrete address is one of [`addresses`], so the concrete word agrees with
+// the join of those words on its known bits. Test:
+// `x1466_a_read_and_a_write_agree_with_the_concrete_memory_on_their_known_bits`.
+fn read_word(shape: &MemoryShape, flat: &[u8], index: &[u8]) -> Word {
+    let width = shape.element as usize;
+    let Some(named) = addresses(shape, index) else {
+        return vec![BN; width];
+    };
+    let mut out: Option<Word> = None;
+    for i in named {
+        let word = shape.entry(flat, i);
+        if word.len() != width {
+            return unknown(shape.element);
+        }
+        out = Some(match out {
+            None => word.to_vec(),
+            Some(so_far) => join(&so_far, word),
+        });
+    }
+    out.unwrap_or_else(|| unknown(shape.element))
+}
+
+/// `write memory index data`: the word at a known address is the data; each word an unknown
+/// address may name is the join of what it was and the data.
+// SOUNDNESS: the concrete write changes one word of [`addresses`] to the data and leaves
+// every other as it was; a word that may or may not be the one written covers both. Test:
+// `x1466_a_read_and_a_write_agree_with_the_concrete_memory_on_their_known_bits`.
+fn write_word(shape: &MemoryShape, flat: &[u8], index: &[u8], data: &[u8]) -> Word {
+    let width = shape.element as usize;
+    if flat.len() != shape.bits() || data.len() != width {
+        return vec![BX; shape.bits()];
+    }
+    let Some(named) = addresses(shape, index) else {
+        return vec![BN; shape.bits()];
+    };
+    let mut out = flat.to_vec();
+    let certain = named.len() == 1;
+    for i in named {
+        let slot = &mut out[i * width..(i + 1) * width];
+        let word: Word = if certain {
+            data.to_vec()
+        } else {
+            join(slot, data)
+        };
+        slot.copy_from_slice(&word);
+    }
+    out
 }
 
 /// One operator on words whose negations are already applied.
@@ -897,5 +1212,95 @@ mod tests {
             // A register that only holds its value takes none and ends unknown.
             assert_eq!(closed[&7], vec![BX]);
         }
+    }
+
+    /// mununu#1466 — the class: a read and a write of a memory, at an address and with data
+    /// whose bits are each 0, 1 or unknown, on a memory whose bits are each 0, 1 or unknown
+    /// (four one-bit words: every one of the 3^7 mixes). Under every assignment of the unknown
+    /// bits, a bit the simulation gives a value has the value the concrete memory has.
+    #[test]
+    fn x1466_a_read_and_a_write_agree_with_the_concrete_memory_on_their_known_bits() {
+        let shape = MemoryShape {
+            index: 2,
+            element: 1,
+            index_sort: 1,
+            element_sort: 2,
+        };
+        let trits = |mut n: usize, len: usize| -> Word {
+            (0..len)
+                .map(|_| {
+                    let t = [B0, B1, BX][n % 3];
+                    n /= 3;
+                    t
+                })
+                .collect()
+        };
+        let agrees = |abstract_: &[u8], concrete: &[u8]| {
+            abstract_
+                .iter()
+                .zip(concrete)
+                .all(|(a, c)| *a == BX || a == c)
+        };
+        let mut known_reads = 0usize;
+        let mut known_written = 0usize;
+        for m in 0..81 {
+            for i in 0..9 {
+                for d in 0..3 {
+                    let (memory, index, data) = (trits(m, 4), trits(i, 2), trits(d, 1));
+                    let read = read_word(&shape, &memory, &index);
+                    let written = write_word(&shape, &memory, &index, &data);
+                    assert_eq!(written.len(), 4);
+                    known_reads += usize::from(read != vec![BX]);
+                    known_written += written.iter().filter(|b| **b != BX).count();
+                    for choice in concretisations(&[memory.clone(), index.clone(), data.clone()]) {
+                        let address = choice[1].low128() as usize;
+                        let concrete: Vec<u8> = word_of(&choice[0]);
+                        assert!(
+                            agrees(&read, &concrete[address..=address]),
+                            "read {memory:?}[{index:?}] gave {read:?}, concretely {concrete:?}"
+                        );
+                        let mut after = concrete.clone();
+                        after[address] = word_of(&choice[2])[0];
+                        assert!(
+                            agrees(&written, &after),
+                            "write {memory:?}[{index:?}] <= {data:?} gave {written:?}, \
+                             concretely {after:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // The control: the simulation is not unknown everywhere.
+        assert!(known_reads > 500, "{known_reads}");
+        assert!(known_written > 3000, "{known_written}");
+        // A bit with no value yet stays without one.
+        assert_eq!(read_word(&shape, &[B0; 4], &[BN, B0]), vec![BN]);
+        assert_eq!(write_word(&shape, &[B0; 4], &[BN, B0], &[B1]), vec![BN; 4]);
+    }
+
+    /// mununu#1466 — a memory in the reset phase, on the shape the lift emits (a `write`
+    /// under an `ite` on the reset): the word the reset writes is known after one cycle, the
+    /// words it leaves keep their start value, and a memory with more words than
+    /// [`MEMORY_ENTRIES`] is listed as not simulated.
+    #[test]
+    fn x1466_a_memory_is_stepped_word_by_word_and_a_large_one_is_left_out() {
+        let model = "1 sort bitvec 1\n2 input 1 rst_n\n3 sort bitvec 2\n4 sort array 3 3\n\
+                     5 const 3 00\n6 state 4 mem\n7 init 4 6 5\n8 const 3 01\n9 const 3 11\n\
+                     10 write 4 6 8 9\n11 ite 4 2 6 10\n12 next 4 6 11\n\
+                     13 sort bitvec 9\n14 sort array 13 3\n15 state 14 big\n\
+                     16 input 13 a\n17 write 14 15 16 9\n18 next 14 15 17\n";
+        let file = parser::parse(model).expect("parses");
+        let sim = Sim::new(&file);
+        assert_eq!(sim.memories_outside, vec![15]);
+        let start = sim.initial_state();
+        assert_eq!(start[&6], vec![B0; 8]);
+        let held = HashMap::from([(2, vec![B0])]);
+        let settled = sim.settle(start, &held);
+        assert!(settled.stable);
+        // Word 1 is 3; words 0, 2 and 3 are still 0.
+        assert_eq!(settled.state[&6], vec![B0, B0, B1, B1, B0, B0, B0, B0]);
+        // From any contents, the written word alone is known.
+        let from_any = sim.settle(sim.any_state(), &held).state;
+        assert_eq!(from_any[&6], vec![BX, BX, B1, B1, BX, BX, BX, BX]);
     }
 }

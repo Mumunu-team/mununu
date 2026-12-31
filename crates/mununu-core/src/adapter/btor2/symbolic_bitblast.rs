@@ -6066,7 +6066,8 @@ pub fn game_sound_posture_model(
     use crate::adapter::btor2::ast::Node;
     // The declared reset(s), held: post-reset `init` first, so tying the reset inactive does not
     // leave a HAVOC initial state (the reset would otherwise set the start state).
-    let m = crate::adapter::btor2::reset_init::hold_declared_resets(btor2_content, resets, &[])?;
+    let m =
+        crate::adapter::btor2::reset_init::hold_declared_resets(btor2_content, resets, &[])?.btor2;
     let Ok(file) = crate::adapter::btor2::parser::parse(&m) else {
         return Ok(m);
     };

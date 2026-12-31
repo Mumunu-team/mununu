@@ -473,7 +473,8 @@ pub(crate) fn both_edges_note(
             } else {
                 format!(
                     " An input a falling-edge cell reads has a second, free copy for its value \
-                     when the clock falls: {}.",
+                     when the clock falls: {}. A declared reset (`--reset`, API `resets`) and \
+                     a pin (`--pin`, API `pins`) hold the input and its copy.",
                     copies
                         .iter()
                         .map(|c| format!("`{c}`"))

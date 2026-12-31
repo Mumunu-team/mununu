@@ -4389,7 +4389,7 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
     let content = if args.assume_clock_reset {
         game_sound_posture_model(&raw, &resets)?
     } else {
-        mununu_core::adapter::btor2::reset_init::hold_declared_resets(&raw, &resets, &[])?
+        mununu_core::adapter::btor2::reset_init::hold_declared_resets(&raw, &resets, &[])?.btor2
     };
     let posture_notes = mununu_core::adapter::btor2::symbolic_bitblast::game_posture_notes(
         &resets,
@@ -4538,12 +4538,13 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
         .collect::<Result<Vec<_>, _>>()?;
     let config_specs = parse_config_value_specs(&args.partition)?;
     let resets = declared_resets(&args.reset)?;
-    let (content, applied_pins) = mununu_core::adapter::recoverability::apply_pins(
+    let tied = mununu_core::adapter::recoverability::apply_pins(
         &content,
         &resets,
         &sorted_pins(&args.pin)?,
         &config_specs,
     )?;
+    let (content, applied_pins) = (tied.btor2.as_str(), tied.applied.clone());
 
     let mut summary = serde_json::json!({
         "file": args.file.display().to_string(),
@@ -4553,12 +4554,7 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
     // constant of the request no value of its signal reaches.
     attach_lift_notes(
         &mut summary,
-        &mununu_core::adapter::recoverability::request_notes(
-            &content,
-            &resets,
-            &args.target,
-            &extra,
-        ),
+        &mununu_core::adapter::recoverability::request_notes(&tied, &resets, &args.target, &extra),
     )?;
     if !applied_pins.is_empty() {
         summary["pins"] = serde_json::json!(applied_pins);
@@ -4569,7 +4565,7 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
     let (verdict, attribution) =
         if args.refine || !config_specs.is_empty() || args.discover_assumptions {
             let (verdict, refinement, attribution) = verify_recoverability_refined_explained(
-                &content,
+                content,
                 &args.target,
                 &extra,
                 &config_specs,
@@ -4580,7 +4576,7 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
             (verdict, Some(attribution))
         } else {
             let (verdict, attribution) = verify_recoverability_explained(
-                &content,
+                content,
                 &args.target,
                 &extra,
                 &ExactSymbolicOptions::default(),

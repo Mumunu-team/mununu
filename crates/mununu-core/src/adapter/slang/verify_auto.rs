@@ -2693,33 +2693,6 @@ fn withhold_rows_off_the_model_edge(
     extraction.clocking_events = events;
 }
 
-/// mununu#1448 — the note of a reset phase that did not settle within the bound: said once,
-/// with what was done about it. The registers concerned are in the `free-start-values` note.
-fn reset_not_settled_note(cycles: usize, resets: &[(String, u64)]) -> VerificationNote {
-    let declared = crate::adapter::btor2::reset_init::held_reset_labels(resets).join(", ");
-    VerificationNote {
-        kind: "reset-not-settled".to_string(),
-        level: NoteLevel::ScopeCaveat,
-        summary: format!(
-            "the design did not settle under the declared reset ({declared} held inactive \
-             during the run) within {cycles} reset cycles: the registers still changing then \
-             start at any value"
-        ),
-        detail: "The declared reset is applied until the registers stop changing, with the \
-                 pinned inputs tied. Here some register keeps changing while the reset is \
-                 held (a counter or a toggle that runs during reset, with or without an \
-                 initializer), so it has no one value after reset and every value is a start \
-                 state. A HOLDS is for every such value. A VIOLATED that reads such a \
-                 register may start from a value the design never has after reset: it is \
-                 noted on its row and `--strict` reports it `unknown`. To give the register \
-                 one value, reset it in the RTL. No flag changes the bound: a mununu \
-                 limitation."
-            .to_string(),
-        items: Vec::new(),
-        property: None,
-    }
-}
-
 /// A state cell with no `init` line is free at cycle 0: the design neither initialises it nor
 /// gives it a value under the reset that was pinned, so every value is a start state. That is
 /// the model's reading of an uninitialised register, and both verdicts over it are definite: a
@@ -2735,9 +2708,15 @@ fn reset_not_settled_note(cycles: usize, resets: &[(String, u64)]) -> Verificati
 /// user's choice and has its own note; it is not listed here (mununu#578).
 fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
     const KIND: &str = "free-start-values";
-    if report.notes.iter().any(|n| n.kind == KIND) {
-        return;
-    }
+    const ROW_KIND: &str = crate::run_verdict::VIOLATED_FROM_FREE_START;
+    // mununu#1466 — a second run reads the verdicts again, as `note_x_constants` does: a
+    // later stage may have moved a row (the reachability portfolio deciding VIOLATED a row
+    // the first pass saw undecided, on a design with a memory), and the row notes are what
+    // the strict reading of the run reads. Until this the first pass's notes stood, so such
+    // a row had none and its strict reading stayed `violated`.
+    report
+        .notes
+        .retain(|n| n.kind != KIND && n.kind != ROW_KIND);
     let Ok(file) = crate::adapter::btor2::parser::parse(model_btor2) else {
         return;
     };
@@ -2812,6 +2791,19 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
     };
     let all = named(&mut free.iter().copied());
     report.diagnostics.free_start_registers = all.clone();
+    // mununu#1466 — a memory is counted and named as one, not as a register.
+    let is_memory = |n: &crate::adapter::btor2::ast::Nid| {
+        crate::adapter::btor2::reset_init::is_memory(&file, *n)
+    };
+    let storage_of = |nids: &[crate::adapter::btor2::ast::Nid]| {
+        let (memories, registers): (Vec<_>, Vec<_>) =
+            nids.iter().copied().partition(|n| is_memory(n));
+        crate::adapter::btor2::reset_init::FreeStart {
+            registers: named(&mut registers.into_iter()),
+            memories: named(&mut memories.into_iter()),
+        }
+    };
+    let storage = storage_of(&free.iter().copied().collect::<Vec<_>>());
     report.notes.push(VerificationNote {
         kind: KIND.to_string(),
         // A scope caveat, as on every other verb that reports the fact
@@ -2821,13 +2813,14 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
         // nothing of it on `sv verify-auto` and said it on `sv verify-recoverability`.
         level: NoteLevel::ScopeCaveat,
         summary: format!(
-            "{} register(s) start at any value: the design does not initialise them and {reset}",
-            all.len()
+            "{} start at any value: the design does not initialise them and {reset}",
+            storage.counted()
         ),
         detail: format!(
-            "Every value of these registers is a start state of the model: {}. A HOLDS is for \
+            "Every value of these {} is a start state of the model: {}. A HOLDS is for \
              every such value. A VIOLATED may start from one of them; the rows that can are \
              listed in their own notes. {remedy}",
+            storage.noun(),
             listed(&all)
         ),
         items: all.iter().take(FREE_START_NAMES_LISTED).cloned().collect(),
@@ -2844,23 +2837,25 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
         };
         let atoms = crate::adapter::btor2::symbolic_bitblast::formula_seed_atoms(&formula);
         let cone = crate::adapter::btor2::dep_graph::cone_leaf_nids(&file, &atoms);
-        let touched = named(&mut cone.iter().copied().filter(|n| free.contains(n)));
+        let touched_cells: Vec<_> = cone.iter().copied().filter(|n| free.contains(n)).collect();
+        let touched = named(&mut touched_cells.iter().copied());
         if touched.is_empty() {
             continue;
         }
         rows.push(VerificationNote {
+            // Spelled out: the scan of the sentences that claim a transfer reads the kind here.
             kind: "violated-from-free-start".to_string(),
             level: NoteLevel::ScopeCaveat,
             summary: format!(
-                "{}: VIOLATED, and {} register(s) it reads start at any value",
+                "{}: VIOLATED, and {} it reads start at any value",
                 p.name,
-                touched.len()
+                storage_of(&touched_cells).counted()
             ),
             detail: if declared {
                 format!(
                     "The counterexample may start from a value of {} that the design never \
                      has after reset: the declared reset, applied until the design settles, \
-                     does not leave those registers at one value, and every value is a start \
+                     does not leave them at one value, and every value is a start \
                      state. Under `--strict` the run is `unknown` when every violated row is \
                      of this kind. Reset the register in the RTL, or pin the input that gates \
                      its reset (`--pin`, API `pins`), and run again.",
@@ -2870,7 +2865,7 @@ fn note_free_start_values(report: &mut AutoVerifyReport, model_btor2: &str) {
                 format!(
                     "The counterexample may start from a value of {} that the design never \
                      establishes. It is a run of the design as written: nothing resets or \
-                     initialises those registers. If the hardware cannot start there, reset \
+                     initialises them. If the hardware cannot start there, reset \
                      the register in the RTL or give it a declaration initializer, and run \
                      again.",
                     listed(&touched)
@@ -6811,17 +6806,21 @@ pub(crate) fn prepare_model(
     tracing::debug!(
         target: "mununu::reset_phase",
         elapsed_ms = reset_phase_began.elapsed().as_millis() as u64,
-        cycles = reset_start.cycles,
-        settled = reset_start.settled,
+        cycles = reset_start.phase.cycles,
+        settled = reset_start.phase.settled,
+        memories_outside = reset_start.phase.memories_outside.len(),
         lines = btor2.lines().count(),
         "reset phase simulated"
     );
-    if !reset_start.settled {
-        // The rebuild keeps the note (a kind it does not regenerate).
-        report
-            .notes
-            .push(reset_not_settled_note(reset_start.cycles, &opts.resets));
-    }
+    // How the phase ended, in the notes every verb that holds a declared reset gives
+    // (mununu#1468): not settled within the bound, a memory outside it (mununu#1466). The
+    // rebuild keeps them (kinds it does not regenerate).
+    report
+        .notes
+        .extend(crate::adapter::btor2::reset_init::phase_notes(
+            &reset_start.phase,
+            &opts.resets,
+        ));
     btor2 = reset_start.btor2;
 
     // A design with no reset gets no start value from this tool (mununu#1283): a register the
@@ -16546,6 +16545,89 @@ mod tests {
         );
     }
 
+    /// mununu#1466 — the row note of a VIOLATED that reads storage with no start value is
+    /// built from the verdicts as they stand when the pass runs, and the pass runs again
+    /// after the stages that can move a verdict. What varies is when the row became VIOLATED
+    /// and what it reads:
+    ///
+    /// | the row | the note after the last pass |
+    /// |---|---|
+    /// | VIOLATED at the first pass, reads a memory with no start value | one, naming a memory |
+    /// | not decided at the first pass, VIOLATED at the second (a memory makes the exact engine abstain and the reachability portfolio decides) | one |
+    /// | VIOLATED at the first pass, HOLDS at the second | none |
+    /// | VIOLATED, reads a register and a memory | one, counting each as what it is |
+    ///
+    /// Before the fix the pass returned at once when its model note was already there: the
+    /// second row had no note, and the strict reading of the run stayed `violated`.
+    #[test]
+    fn x1466_a_row_decided_after_the_first_pass_gets_its_free_start_note() {
+        // `mem` (four words, written by an input, no start value) read at `ra` by `o`; `q`,
+        // a register with no start value, read by `both` with the memory.
+        const MODEL: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 sort array 2 2\n4 state 3 mem\n\
+            5 input 2 a\n6 input 2 d\n7 write 3 4 5 6\n8 next 3 4 7\n9 input 2 ra\n\
+            10 read 2 4 9\n11 uext 2 10 0 o\n12 state 2 q\n13 next 2 12 12\n14 add 2 10 12\n\
+            15 uext 2 14 0 both\n";
+        const ROW: &str = crate::run_verdict::VIOLATED_FROM_FREE_START;
+        let row_notes = |report: &AutoVerifyReport| -> Vec<(String, String)> {
+            report
+                .notes
+                .iter()
+                .filter(|n| n.kind == ROW)
+                .map(|n| (n.property.clone().unwrap_or_default(), n.summary.clone()))
+                .collect()
+        };
+        let mut report = start_value_report(
+            &[
+                ("first", "nu X. ((o != 3) && [] X)", true),
+                ("late", "nu X. ((o != 2) && [] X)", false),
+                ("gone", "nu X. ((o != 1) && [] X)", true),
+                ("mixed", "nu X. ((both != 3) && [] X)", true),
+            ],
+            &["rst_n=1"],
+        );
+        note_free_start_values(&mut report, MODEL);
+        let first: Vec<String> = row_notes(&report).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(first, ["first", "gone", "mixed"]);
+        // A later stage moves two rows.
+        report.properties[1].outcome = VerifyOutcome::Violated { false_cells: 1 };
+        report.properties[2].outcome = VerifyOutcome::Holds;
+        note_free_start_values(&mut report, MODEL);
+        let rows = row_notes(&report);
+        let names: Vec<&str> = rows.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(names, ["first", "late", "mixed"]);
+        assert!(rows[0].1.contains("1 memory(ies)"), "{}", rows[0].1);
+        assert!(!rows[0].1.contains("register"), "{}", rows[0].1);
+        assert!(
+            rows[2].1.contains("1 register(s) and 1 memory(ies)"),
+            "{}",
+            rows[2].1
+        );
+        // The model note is there once, and counts the memory as one.
+        let model: Vec<&VerificationNote> = report
+            .notes
+            .iter()
+            .filter(|n| n.kind == "free-start-values")
+            .collect();
+        assert_eq!(model.len(), 1);
+        assert!(
+            model[0]
+                .summary
+                .starts_with("1 register(s) and 1 memory(ies) start at any value"),
+            "{}",
+            model[0].summary
+        );
+        // The strict reading of the run goes by the rows: every violated row is noted.
+        let json = serde_json::json!({
+            "notes": report.notes.iter().map(|n| serde_json::json!({
+                "kind": n.kind, "summary": n.summary, "property": n.property,
+            })).collect::<Vec<_>>(),
+        });
+        let noted = json["notes"]
+            .as_array()
+            .map(|a| a.iter().filter(|n| n["kind"] == ROW).count());
+        assert_eq!(noted, Some(3));
+    }
+
     /// mununu#1121 (U2.6) — a `safety-shape-not-reducible` tells the user which forms the
     /// rescue lane decides and who owns the rest; "reshape the property, or a new reducer is
     /// needed" named a fix only mununu can make. The same list feeds the one-liner, the
@@ -16655,7 +16737,7 @@ mod tests {
             items_of("violated-from-free-start"),
             ["unnamed storage read by q"]
         );
-        let other_verbs = crate::adapter::btor2::reset_init::free_start_registers(LATCHES);
+        let other_verbs = crate::adapter::btor2::reset_init::free_start(LATCHES).names();
         assert_eq!(other_verbs, want);
         for note in &report.notes {
             assert!(
@@ -20710,6 +20792,123 @@ module uart_tx(); endmodule"#;
             "{:?}",
             report.notes
         );
+    }
+
+    /// mununu#1466 — what a declared reset writes to a memory is the start of the run, and a
+    /// tie holds at both edges of the clock, through `sv verify-auto` on real lifts.
+    ///
+    /// | design | `--reset rst_n=low` | was | is |
+    /// |---|---|---|---|
+    /// | `memrst`: every word initialised to 0, the reset writes 3 to word 1, `o != 3` | | `holds` (a false pass) | `violated`, strict `violated` |
+    /// | `memclr`: every word initialised to 3, the reset clears every word, only values other than 3 are written, `o != 3` | | `violated` (the contents the reset replaced) | not `violated` |
+    /// | `memfree`: a memory no reset writes and nothing initialises, `o != 3` | | `violated`, strict `violated`, the memory counted as a register or not noted | `violated`, strict `unknown`, the row note names a memory |
+    /// | `fe`: a counter on the falling edge with a synchronous reset, read by a register on the rising edge, `!(p == 2 && q == 0)` | | `violated` (the reset free when the clock falls, the counter starting at any value) | `holds`, strict `holds` |
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1466_a_declared_reset_reaches_a_memory_and_the_falling_edge() {
+        const MEMRST: &str = "module memrst (input logic clk, input logic rst_n, \
+             input logic [1:0] ra, output logic [1:0] o);\n\
+             \x20   logic [1:0] mem [0:3];\n\
+             \x20   initial begin mem[0] = 2'd0; mem[1] = 2'd0; mem[2] = 2'd0; mem[3] = 2'd0; end\n\
+             \x20   always_ff @(posedge clk) begin\n\
+             \x20       if (!rst_n) mem[2'd1] <= 2'd3;\n\
+             \x20   end\n\
+             \x20   assign o = mem[ra];\n\
+             \x20   p_never3: assert property (@(posedge clk) o != 2'd3);\n\
+             endmodule\n";
+        const MEMCLR: &str = "module memclr (input logic clk, input logic rst_n, \
+             input logic we, input logic [1:0] wa, input logic [1:0] wd, \
+             input logic [1:0] ra, output logic [1:0] o);\n\
+             \x20   logic [1:0] mem [0:3];\n\
+             \x20   initial begin mem[0] = 2'd3; mem[1] = 2'd3; mem[2] = 2'd3; mem[3] = 2'd3; end\n\
+             \x20   always_ff @(posedge clk) begin\n\
+             \x20       if (!rst_n) begin for (int i = 0; i < 4; i++) mem[i] <= 2'd0; end\n\
+             \x20       else if (we && wd != 2'd3) mem[wa] <= wd;\n\
+             \x20   end\n\
+             \x20   assign o = mem[ra];\n\
+             \x20   p_never3: assert property (@(posedge clk) o != 2'd3);\n\
+             endmodule\n";
+        const MEMFREE: &str = "module memfree (input logic clk, input logic rst_n, \
+             input logic we, input logic [1:0] wa, input logic [1:0] wd, \
+             input logic [1:0] ra, output logic [1:0] o);\n\
+             \x20   logic [1:0] mem [0:3];\n\
+             \x20   logic q;\n\
+             \x20   always_ff @(posedge clk) begin\n\
+             \x20       if (!rst_n) q <= 1'b0; else q <= 1'b1;\n\
+             \x20       if (we && wd != 2'd3) mem[wa] <= wd;\n\
+             \x20   end\n\
+             \x20   assign o = mem[ra];\n\
+             \x20   p_never3: assert property (@(posedge clk) o != 2'd3);\n\
+             endmodule\n";
+        const FE: &str = "module fe (input logic clk, input logic rst_n, \
+             output logic [1:0] q, output logic [1:0] p);\n\
+             \x20   logic [1:0] q_r; logic [1:0] p_r;\n\
+             \x20   always_ff @(negedge clk) begin\n\
+             \x20       if (!rst_n) q_r <= 2'd0;\n\
+             \x20       else if (q_r != 2'd2) q_r <= q_r + 2'd1;\n\
+             \x20   end\n\
+             \x20   always_ff @(posedge clk) begin\n\
+             \x20       if (!rst_n) p_r <= 2'd0; else p_r <= q_r;\n\
+             \x20   end\n\
+             \x20   assign q = q_r; assign p = p_r;\n\
+             \x20   p_no_drop: assert property (@(posedge clk) !(p == 2'd2 && q == 2'd0));\n\
+             endmodule\n";
+        let run = |name: &str, text: &str| {
+            let sources = vec![(format!("{name}.sv"), text.to_string())];
+            let yopts = YosysOptions {
+                top: Some(name.to_string()),
+                ..Default::default()
+            };
+            let report = verify_auto(
+                &sources,
+                &yopts,
+                &VerifyAutoOptions {
+                    exact_symbolic: true,
+                    resets: vec![("rst_n".to_string(), 1)],
+                    ..Default::default()
+                },
+            )
+            .expect("verify_auto runs");
+            let verdict = run_verdict_of(&report, &["rst_n=low".to_string()], &[]);
+            eprintln!("  {name}: {:?}", report.properties[0].outcome);
+            (report, verdict)
+        };
+
+        let (report, verdict) = run("memrst", MEMRST);
+        assert_eq!(
+            verdict.outcome.as_str(),
+            "violated",
+            "{:?}",
+            report.properties
+        );
+        assert_eq!(verdict.strict_outcome.as_str(), "violated");
+
+        let (report, verdict) = run("memclr", MEMCLR);
+        assert_ne!(
+            verdict.outcome.as_str(),
+            "violated",
+            "{:?}",
+            report.properties
+        );
+
+        let (report, verdict) = run("memfree", MEMFREE);
+        assert_eq!(
+            verdict.outcome.as_str(),
+            "violated",
+            "{:?}",
+            report.properties
+        );
+        assert_eq!(verdict.strict_outcome.as_str(), "unknown");
+        let row = report
+            .notes
+            .iter()
+            .find(|n| n.kind == crate::run_verdict::VIOLATED_FROM_FREE_START)
+            .expect("the violated row is noted");
+        assert!(row.summary.contains("1 memory(ies)"), "{}", row.summary);
+
+        let (report, verdict) = run("fe", FE);
+        assert_eq!(verdict.outcome.as_str(), "holds", "{:?}", report.properties);
+        assert_eq!(verdict.strict_outcome.as_str(), "holds");
     }
 
     /// mununu#1450 — an `assume` of the source that holds the reset at one value is read as
