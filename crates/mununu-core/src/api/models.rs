@@ -235,8 +235,10 @@ pub struct ContextSynthesizeResponse {
     /// `controller-does-not-enforce` (level `soundness-caveat`, mununu#1433) when the
     /// controller that was built failed its closed-loop check and is withheld (the outcome is
     /// then `unknown`), `controller-not-checked` when the controller returned was not checked
-    /// against the objective, with the reason (`verdict.strict_outcome` is then `unknown`).
-    /// Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.
+    /// against the objective, with the reason (`verdict.strict_outcome` is then `unknown`),
+    /// `plain-diamond` when the objective has a plain diamond `<> φ`, which is solved and
+    /// checked as written and asks for a possible run, not for every run the controller
+    /// leaves. Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::context::SynthesisNote>,
 }

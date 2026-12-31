@@ -3419,6 +3419,74 @@ fn x1485_context_eval_and_synth_do_not_depend_on_the_name_of_a_state() -> Result
     Ok(())
 }
 
+/// The maintainer's ruling of 2026-12-31 — an objective with a plain diamond is solved as
+/// written, and `context synth` says that it asks for a possible run and names the
+/// controllable box: on stdout, and as the typed note `plain-diamond` of the JSON document and
+/// of its verdict. The controllable-box form of the same goal has no such note.
+#[test]
+fn context_synth_says_that_a_plain_diamond_asks_for_a_possible_run() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let file = temp.path().join("plain_diamond.ctxdsl");
+    fs::write(
+        &file,
+        r#"
+context plain_diamond {
+    alphabet { label go; label slip; label stay; }
+    automata {
+        automaton P {
+            controllable { label go; }
+            states { state Start initial; state Goal; state Trap; }
+            transitions {
+                transition Start -> Goal on label go;
+                transition Start -> Trap on label slip;
+                transition Goal -> Goal on label stay;
+                transition Trap -> Trap on label stay;
+            }
+        }
+    }
+    mu_formulas {
+        formula may_reach { over P; body = mu X. (Goal || <> X); }
+        formula must_reach { over P; body = mu X. (Goal || ([(ctrl = controllable)] X && <> true)); }
+    }
+}
+"#,
+    )?;
+    let noted = |doc: &serde_json::Value| -> (bool, bool) {
+        let typed = doc["notes"]
+            .as_array()
+            .is_some_and(|n| n.iter().any(|note| note["kind"] == "plain-diamond"));
+        let carried = doc["verdict"]["notes"].as_array().is_some_and(|n| {
+            n.iter().any(|l| {
+                l.as_str()
+                    .is_some_and(|l| l.starts_with("plain-diamond: ") && l.contains("possible run"))
+            })
+        });
+        (typed, carried)
+    };
+    let (code, doc) = synth_json(&file, "P", "may_reach", &[])?;
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["verdict"]["outcome"], "holds", "{doc}");
+    assert_eq!(doc["verdict"]["strict_outcome"], "holds", "{doc}");
+    assert_eq!(noted(&doc), (true, true), "{doc}");
+    let (code, doc) = synth_json(&file, "P", "must_reach", &[])?;
+    assert_eq!(code, 2, "{doc}");
+    assert_eq!(doc["verdict"]["outcome"], "violated", "{doc}");
+    assert_eq!(noted(&doc), (false, false), "{doc}");
+
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args(["--quiet", "context", "synth", "--automaton", "P"])
+        .args(["--formula", "may_reach"])
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Realizable: yes"))
+        .stdout(predicate::str::contains(
+            "The objective has a plain diamond",
+        ))
+        .stdout(predicate::str::contains("[(ctrl = controllable)]"));
+    Ok(())
+}
+
 /// The maintainer's ruling of 2026-12-31 — "stops the plant" means a state with no move at all.
 /// In `M0` the one controllable label forks to `Good` and to `Bad`, and the environment's `ok`
 /// leads to `Good`: a controller that withholds `go` and waits keeps the plant out of `Bad`

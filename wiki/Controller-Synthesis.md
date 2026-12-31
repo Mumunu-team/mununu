@@ -104,6 +104,36 @@ A controller exists when the initial state(s) of the automaton fall within the *
 
 Synthesis fails when the initial state lies outside the winning region. This means the environment can force a violation from the start. Mununu reports this as unrealizable and can optionally provide diagnostic information (counterexamples and deadlock traces) to help understand why.
 
+### A plain diamond asks for a possible run
+
+> Source of truth: [`NOTE_PLAIN_DIAMOND`](../crates/mununu-core/src/context/mod.rs) — surface: CLI+API
+
+A hand-written objective is solved as written. A plain diamond `<> X` holds where some move leads into `X`, the environment's included, so it asks whether a run that reaches the goal is possible, not whether the controller brings every run there:
+
+```
+context plain_diamond {
+    alphabet { label go; label slip; label stay; }
+    automata {
+        automaton P {
+            controllable { label go; }
+            states { state Start initial; state Goal; state Trap; }
+            transitions {
+                transition Start -> Goal on label go;
+                transition Start -> Trap on label slip;
+                transition Goal -> Goal on label stay;
+                transition Trap -> Trap on label stay;
+            }
+        }
+    }
+    mu_formulas {
+        formula may_reach { over P; body = mu X. (Goal || <> X); }
+        formula must_reach { over P; body = mu X. (Goal || ([(ctrl = controllable)] X && <> true)); }
+    }
+}
+```
+
+`mununu context synth --automaton P --formula may_reach plain_diamond.ctxdsl` answers `Realizable: yes` with the note `The objective has a plain diamond ...`: the run `go` reaches `Goal`, although the environment's `slip` can take the plant to `Trap` first. `--formula must_reach` answers `Realizable: no`: no controller keeps the environment from `slip`. The same note is the typed entry `plain-diamond` of `notes` in the JSON (`--json`, the API's response). See [`docs/synthesis.md`](../docs/synthesis.md), "What a formula means under synthesis".
+
 ## Example: Robot Arm (Tutorial 06)
 
 The robot arm has controllable actuators and uncontrollable sensors:

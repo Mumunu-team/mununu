@@ -25,4 +25,5 @@ mod synth_ltl_game_1412;
 mod synth_ltl_liveness_1427;
 mod synth_may_disable_all_1412;
 mod synth_names_1485;
+mod synth_plain_diamond;
 mod tier1_features;

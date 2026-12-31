@@ -1006,7 +1006,7 @@
           "type": "string"
         },
         "kind": {
-          "description": "Machine-stable category, kebab-case: [`NOTE_NO_CONTROLLABLE_STEP`], [`NOTE_MAY_DISABLE_ALL`], [`NOTE_MAY_DISABLE_ALL_WOULD_CHANGE`], [`NOTE_OBJECTIVE_NOT_READ`], [`NOTE_CONTROLLER_DOES_NOT_ENFORCE`], [`NOTE_CONTROLLER_NOT_CHECKED`].",
+          "description": "Machine-stable category, kebab-case: [`NOTE_NO_CONTROLLABLE_STEP`], [`NOTE_MAY_DISABLE_ALL`], [`NOTE_MAY_DISABLE_ALL_WOULD_CHANGE`], [`NOTE_OBJECTIVE_NOT_READ`], [`NOTE_CONTROLLER_DOES_NOT_ENFORCE`], [`NOTE_CONTROLLER_NOT_CHECKED`], [`NOTE_PLAIN_DIAMOND`].",
           "type": "string"
         },
         "level": {
@@ -1454,7 +1454,7 @@
       "$ref": "#/definitions/SynthesisDiagnostics"
     },
     "notes": {
-      "description": "What the answer is read with, typed (`kind`, `level`, `summary`, `detail`), and carried into `verdict.notes`: `no-controllable-step` when the answer is unrealizable and the formula restricts no controllable move (the answer is then about the plant as it stands, not about a controller), `may-disable-all` when the synthesis ran under `options.may_disable_all`, `may-disable-all-would-change` when the answer is unrealizable and that option would make it realizable, `objective-not-read` when the outcome is `unknown` because the `ltl` objective is not read as a game, `controller-does-not-enforce` (level `soundness-caveat`, mununu#1433) when the controller that was built failed its closed-loop check and is withheld (the outcome is then `unknown`), `controller-not-checked` when the controller returned was not checked against the objective, with the reason (`verdict.strict_outcome` is then `unknown`). Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.",
+      "description": "What the answer is read with, typed (`kind`, `level`, `summary`, `detail`), and carried into `verdict.notes`: `no-controllable-step` when the answer is unrealizable and the formula restricts no controllable move (the answer is then about the plant as it stands, not about a controller), `may-disable-all` when the synthesis ran under `options.may_disable_all`, `may-disable-all-would-change` when the answer is unrealizable and that option would make it realizable, `objective-not-read` when the outcome is `unknown` because the `ltl` objective is not read as a game, `controller-does-not-enforce` (level `soundness-caveat`, mununu#1433) when the controller that was built failed its closed-loop check and is withheld (the outcome is then `unknown`), `controller-not-checked` when the controller returned was not checked against the objective, with the reason (`verdict.strict_outcome` is then `unknown`), `plain-diamond` when the objective has a plain diamond `<> φ`, which is solved and checked as written and asks for a possible run, not for every run the controller leaves. Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.",
       "items": {
         "$ref": "#/definitions/SynthesisNote"
       },

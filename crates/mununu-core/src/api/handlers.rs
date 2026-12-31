@@ -5581,6 +5581,67 @@ context mixed {
         );
     }
 
+    /// The maintainer's ruling of 2026-12-31 — the synth route solves an objective with a
+    /// plain diamond as written and says, in the typed note `plain-diamond` that the verdict
+    /// carries, that it asks for a possible run; the controllable-box form has no such note.
+    #[tokio::test]
+    async fn the_synth_route_says_that_a_plain_diamond_asks_for_a_possible_run() {
+        const MODEL: &str = r#"
+context plain_diamond {
+    alphabet { label go; label slip; label stay; }
+    automata {
+        automaton P {
+            controllable { label go; }
+            states { state Start initial; state Goal; state Trap; }
+            transitions {
+                transition Start -> Goal on label go;
+                transition Start -> Trap on label slip;
+                transition Goal -> Goal on label stay;
+                transition Trap -> Trap on label stay;
+            }
+        }
+    }
+    mu_formulas {
+        formula may_reach { over P; body = mu X. (Goal || <> X); }
+        formula must_reach { over P; body = mu X. (Goal || ([(ctrl = controllable)] X && <> true)); }
+    }
+}
+"#;
+        let run = |formula: &'static str| {
+            let request: ContextSynthesizeRequest = serde_json::from_value(serde_json::json!({
+                "context": { "name": "plain_diamond.ctxdsl", "content": MODEL },
+                "automaton": "P",
+                "formula": formula,
+            }))
+            .expect("the request deserializes");
+            context_synthesize_handler(Json(request))
+        };
+        let Json(may) = run("may_reach").await.unwrap();
+        assert_eq!(may.realizable, Some(true));
+        let kinds: Vec<&str> = may.notes.iter().map(|n| n.kind.as_str()).collect();
+        assert_eq!(kinds, vec![crate::context::NOTE_PLAIN_DIAMOND]);
+        assert!(may.diagnostics.messages.contains(&may.notes[0].detail));
+        let verdict = crate::run_verdict::RunVerdict::derive(
+            &serde_json::to_value(&may).expect("the response serialises"),
+            &crate::run_verdict::DeclaredInputs::not_rtl(),
+        );
+        assert_eq!(
+            (verdict.outcome.as_str(), verdict.strict_outcome.as_str()),
+            ("holds", "holds")
+        );
+        assert!(
+            verdict
+                .notes
+                .iter()
+                .any(|l| l.starts_with("plain-diamond: ") && l.contains("possible run")),
+            "{:?}",
+            verdict.notes
+        );
+        let Json(must) = run("must_reach").await.unwrap();
+        assert_eq!(must.realizable, Some(false));
+        assert!(must.notes.is_empty(), "{:?}", must.notes);
+    }
+
     /// mununu#1412 — `options.may_disable_all` on the synth route: absent, the default reading
     /// and none of the new fields; `true`, the controller that idles, with the states where it
     /// disables everything; a `controller` clause is honoured without the option and its

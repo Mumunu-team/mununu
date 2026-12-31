@@ -608,6 +608,23 @@ impl Context {
                 });
             }
         };
+        // The one place a result is told what its formula asks (the maintainer's ruling of
+        // 2026-12-31): a plain diamond is solved and checked as written, and the result says
+        // that it asks for a possible run.
+        let mut synthesis = self.synthesise_solved(source, formula, env, options)?;
+        note_plain_diamond(&mut synthesis.diagnostics, formula);
+        Ok(synthesis)
+    }
+
+    /// [`Context::synthesise_controller_with_options`] for an objective that is read as a
+    /// game.
+    fn synthesise_solved(
+        &self,
+        source: &str,
+        formula: &Formula,
+        env: &Environment,
+        options: ControllerSynthesisOptions<'_>,
+    ) -> Result<ControllerSynthesis, ContextError> {
         // mununu#1433 — the one place the mode is chosen when the request names none: by the
         // objective ([`ControllerMode::default_for`]). The legacy `extract_strategy` asks for
         // `functional` when no mode is named, as before.
@@ -628,8 +645,7 @@ impl Context {
                 mode: Some(mode),
                 ..options
             };
-            let mut chosen =
-                self.synthesise_controller_with_options(source, formula, env, named(first))?;
+            let mut chosen = self.synthesise_solved(source, formula, env, named(first))?;
             if !chosen.withheld {
                 return Ok(chosen);
             }
@@ -638,12 +654,7 @@ impl Context {
                 if other == first {
                     continue;
                 }
-                let mut built = match self.synthesise_controller_with_options(
-                    source,
-                    formula,
-                    env,
-                    named(other),
-                ) {
+                let mut built = match self.synthesise_solved(source, formula, env, named(other)) {
                     Ok(built) => built,
                     // A mode that refuses this request (`product-game` under
                     // `may_disable_all`) is no candidate; the refusal belongs to a request
@@ -1889,7 +1900,7 @@ pub struct SynthesisNote {
     /// Machine-stable category, kebab-case: [`NOTE_NO_CONTROLLABLE_STEP`],
     /// [`NOTE_MAY_DISABLE_ALL`], [`NOTE_MAY_DISABLE_ALL_WOULD_CHANGE`],
     /// [`NOTE_OBJECTIVE_NOT_READ`], [`NOTE_CONTROLLER_DOES_NOT_ENFORCE`],
-    /// [`NOTE_CONTROLLER_NOT_CHECKED`].
+    /// [`NOTE_CONTROLLER_NOT_CHECKED`], [`NOTE_PLAIN_DIAMOND`].
     pub kind: String,
     /// `"scope-caveat"`: the note says what the answer is about. `"soundness-caveat"`: the
     /// note says the artifact is not what the answer suggests.
@@ -1915,6 +1926,11 @@ pub const NOTE_MAY_DISABLE_ALL_WOULD_CHANGE: &str = "may-disable-all-would-chang
 /// The kind of the note of a synthesis that gave no answer because the `ltl` objective has no
 /// game reading (mununu#1427); the run is `unknown` and this is why.
 pub const NOTE_OBJECTIVE_NOT_READ: &str = "objective-not-read";
+
+/// The kind of the note of an objective with a plain diamond `<> φ` (the maintainer's ruling of
+/// 2026-12-31): the formula is solved and checked as written, and a plain diamond asks that
+/// some move leads into φ, which is a possible run, not every run the controller leaves.
+pub const NOTE_PLAIN_DIAMOND: &str = "plain-diamond";
 
 impl SynthesisNote {
     /// A note that narrows what the answer is about.
@@ -2616,6 +2632,63 @@ impl Context {
         ));
         diagnostics.messages.push(message);
     }
+}
+
+/// The maintainer's ruling of 2026-12-31 — an objective with a plain diamond is solved and
+/// checked as written, and its result says what that asks: `<> φ` holds where SOME move leads
+/// into φ, so the answer is about a run that is possible, not about every run the controller
+/// leaves. The note names the form that asks the other question.
+///
+/// What counts: a diamond with `ctrl = all` (the default) under an even number of negations,
+/// or such a box under an odd number, whose target is not the constant `true` (`<> true`, "a
+/// move exists", is the one plain modality the `ltl` game forms write, and it says nothing
+/// about where a run goes).
+fn note_plain_diamond(diagnostics: &mut ControllerDiagnostics, formula: &Formula) {
+    use crate::mu_calculus::{Control, ModalKind, Node};
+    let mut seen: HashSet<(usize, bool)> = HashSet::new();
+    let mut stack = vec![(formula.root(), false)];
+    let mut found = false;
+    while let Some((id, negated)) = stack.pop() {
+        if !seen.insert((id.index(), negated)) {
+            continue;
+        }
+        match formula.node(id) {
+            Node::True | Node::False | Node::Predicate(_) | Node::Variable(_) => {}
+            Node::Not(inner) => stack.push((*inner, !negated)),
+            Node::And(l, r) | Node::Or(l, r) => {
+                stack.push((*l, negated));
+                stack.push((*r, negated));
+            }
+            Node::Modal {
+                kind,
+                guard,
+                target,
+            } => {
+                let diamond = matches!(kind, ModalKind::Diamond) != negated;
+                let constant = matches!(formula.node(*target), Node::True | Node::False);
+                found |= diamond && guard.control == Control::All && !constant;
+                stack.push((*target, negated));
+            }
+            Node::Mu { body, .. } | Node::Nu { body, .. } => stack.push((*body, negated)),
+        }
+    }
+    if !found {
+        return;
+    }
+    let detail = "The objective has a plain diamond `<> φ`. It is solved and checked as \
+                  written: a plain diamond holds where some move leads into φ, so the answer is \
+                  about a run that is possible, not about every run the controller leaves. To \
+                  ask that the controller brings every run into φ, write the step as \
+                  `[(ctrl = controllable)] φ` (with `&& <> true` beside it where a move must \
+                  exist), or state the objective as `ltl F …`."
+        .to_owned();
+    diagnostics.notes.push(SynthesisNote::scope(
+        NOTE_PLAIN_DIAMOND,
+        "the objective has a plain diamond `<>`, which asks for a possible run, not for every \
+         run the controller leaves; it is solved and checked as written",
+        &detail,
+    ));
+    diagnostics.messages.push(detail);
 }
 
 /// mununu#1412 — the modes and formula shapes the opt-in reading is not implemented for are
