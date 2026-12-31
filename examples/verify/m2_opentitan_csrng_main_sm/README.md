@@ -35,7 +35,8 @@ After the yosys-slang lift + BTOR2 emission:
   [`source/UPSTREAM_COMMIT.txt`](source/UPSTREAM_COMMIT.txt).
 - [`source/csrng_pkg.sv`](source/csrng_pkg.sv) — **stub authored in this
   repo** (NOT vendored). Defines only the two enums
-  (`acmd_e` + `main_sm_state_e`) `csrng_main_sm` consumes. The
+  (`acmd_e` + `main_sm_state_e`) `csrng_main_sm` consumes, copied from upstream, whose
+  copyright line the header keeps. The
   upstream `csrng_pkg.sv` pulls in `csrng_reg_pkg::NumApps` +
   `entropy_src_pkg::FIPS_BUS_WIDTH` and runs into a ~10-package
   transitive dep chain. Stub defines only the enums verbatim

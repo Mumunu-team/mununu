@@ -1,3 +1,8 @@
+// Copyright lowRISC contributors (OpenTitan project).
+// Licensed under the Apache License, Version 2.0, see LICENSE for details.
+// SPDX-License-Identifier: Apache-2.0
+// Modified: extracted from hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv (lowRISC/opentitan 558921ccc8ae); the changes are listed under PROVENANCE.
+//
 // rom_ctrl_fsm.sv — the OpenTitan ROM controller check FSM, extracted for isolated FSM verification.
 // The THIRD real POSITIONAL environment-strategy case (a secure-boot ROM-integrity controller — a
 // different security-critical function than edn's boot flow, otbn's compute start/stop, or csrng's RNG
