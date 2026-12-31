@@ -1889,10 +1889,13 @@ struct CodesignExtractCArgs {
     /// `coupling`-module rendezvous labels.
     #[arg(long = "synthesize-automaton")]
     synthesize_automaton: bool,
-    /// Phase L7: emit a top-level Driver automaton that non-
-    /// deterministically dispatches to each non-ISR entry point.
-    /// Useful for driver files with multiple entry points the
-    /// application calls in arbitrary order. Disabled by default.
+    /// Write the file's entry points as ONE automaton, `Driver`: an
+    /// idle state, and each function's register accesses as a path from
+    /// it and back (the application calls them one at a time, in any
+    /// order). For a driver file with several entry points, and needed
+    /// when two of them write the same register: one automaton per
+    /// function does not load as one model then. Interrupt handlers
+    /// stay apart. Disabled by default.
     #[arg(long = "driver-mode")]
     driver_mode: bool,
     /// Phase L8: include the bundled vendor-neutral CMSIS-minimal

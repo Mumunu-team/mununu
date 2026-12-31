@@ -165,19 +165,55 @@ pub fn synthesise_automaton_ctxdsl(
             state_names[i] = sanitise_state_name(hint);
         }
     }
+    let loop_names: Vec<String> = (0..accesses.len()).map(|i| format!("Loop{i}")).collect();
 
     let _ = writeln!(buf, "            states {{");
     let _ = writeln!(buf, "                state {} initial;", state_names[0]);
-    for (i, access) in accesses.iter().enumerate() {
-        if access.flow == AccessFlow::PollingLoop {
-            let _ = writeln!(buf, "                state Loop{i};");
-        }
-        let _ = writeln!(buf, "                state {};", state_names[i + 1]);
-    }
+    write_path_states(&mut buf, accesses, &state_names[1..], &loop_names);
     let _ = writeln!(buf, "            }}");
     let _ = writeln!(buf);
 
     let _ = writeln!(buf, "            transitions {{");
+    write_path_transitions(&mut buf, accesses, &state_names, &loop_names);
+    let _ = writeln!(buf, "            }}");
+    let _ = writeln!(buf, "        }}");
+    let _ = writeln!(buf, "    }}");
+
+    let _ = rm; // unused — kept for parity with coupling.rs's emitter signature.
+    buf
+}
+
+/// The state declarations of one access path after its first state: the state each access
+/// reaches (`reached[i]` after `accesses[i]`), and before it the loop state of a polling
+/// access. A name already in `reached[..i]` or declared by the caller is the caller's to
+/// leave out; this writes each name of `reached` it is given.
+fn write_path_states(
+    buf: &mut String,
+    accesses: &[RegisterAccess],
+    reached: &[String],
+    loop_names: &[String],
+) {
+    use std::fmt::Write;
+    for (i, access) in accesses.iter().enumerate() {
+        if access.flow == AccessFlow::PollingLoop {
+            let _ = writeln!(buf, "                state {};", loop_names[i]);
+        }
+        if let Some(name) = reached.get(i).filter(|n| !n.is_empty()) {
+            let _ = writeln!(buf, "                state {name};");
+        }
+    }
+}
+
+/// The transitions of one access path: `accesses[i]` leads from `state_names[i]` to
+/// `state_names[i + 1]`, through `loop_names[i]` when it is a polling loop (see
+/// [`AccessFlow`]).
+fn write_path_transitions(
+    buf: &mut String,
+    accesses: &[RegisterAccess],
+    state_names: &[String],
+    loop_names: &[String],
+) {
+    use std::fmt::Write;
     for (i, access) in accesses.iter().enumerate() {
         let label = rendezvous_label_name(&access.register, access.field.as_deref(), access.kind);
         let from = &state_names[i];
@@ -191,7 +227,7 @@ pub fn synthesise_automaton_ctxdsl(
                 );
             }
             AccessFlow::PollingLoop => {
-                let loop_state = format!("Loop{i}");
+                let loop_state = &loop_names[i];
                 let _ = writeln!(
                     buf,
                     "                transition {from} -> {loop_state} on label {label}; // {accessor} (enter loop)",
@@ -210,11 +246,116 @@ pub fn synthesise_automaton_ctxdsl(
             }
         }
     }
+}
+
+/// mununu#1361 — one automaton for a driver with several entry points: `Idle`, and each
+/// entry point's accesses as a path from `Idle` back to `Idle`.
+///
+/// The rule (maintainer, 2026-12-30): when several C functions write one register, the
+/// extraction emits one automaton for the driver, with the functions as alternative paths
+/// from an idle state, so each label has one owner. One automaton per function gave two
+/// owners of `wr_address_address` when `twim_tx` and `twim_rx` both write ADDRESS, which the
+/// realiser refuses; and two automata that share a label would synchronise on it in a
+/// composition, which two functions called one at a time do not.
+///
+/// A path's states are `<Function>_S<i>` (and `<Function>_Loop<i>`); a `MUNUNU_STATE` hint
+/// names its state as in the per-function automaton, prefixed by the function when another
+/// path already has the name, and a hint on a function's first access is not used (that
+/// state is `Idle`). Two entry points that start with the same access leave `Idle` on the
+/// same label: the choice between them is the automaton's.
+///
+/// SOUNDNESS: an over-approximation of the application — it may call any entry point, in
+/// any order, any number of times, one at a time; a function's accesses are in source order
+/// as in its own automaton. Sound for safety. It does not model two entry points running
+/// at once (an interrupt handler is composed beside the driver, not folded in). Pinned by
+/// `x1361_a_driver_is_one_automaton_and_every_label_has_one_owner`.
+pub fn synthesise_driver_automaton_ctxdsl(entries: &[(&str, &[RegisterAccess])]) -> String {
+    use std::fmt::Write;
+
+    let mut controllable_labels: Vec<String> = Vec::new();
+    for (_, accesses) in entries {
+        for access in *accesses {
+            let label =
+                rendezvous_label_name(&access.register, access.field.as_deref(), access.kind);
+            if access.kind == AccessKind::Write && !controllable_labels.contains(&label) {
+                controllable_labels.push(label);
+            }
+        }
+    }
+    let mut buf = String::new();
+    let _ = writeln!(buf, "    automata {{");
+    let _ = writeln!(buf, "        automaton Driver {{");
+    if !controllable_labels.is_empty() {
+        let _ = writeln!(buf, "            controllable {{");
+        for label in &controllable_labels {
+            let _ = writeln!(buf, "                label {label};");
+        }
+        let _ = writeln!(buf, "            }}");
+        let _ = writeln!(buf);
+    }
+
+    // Every path's names first, so a hint that collides with another path's is prefixed.
+    let mut used: Vec<String> = vec!["Idle".to_string()];
+    let mut paths: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    for (function, accesses) in entries {
+        let prefix = sanitise_ident_for_ctxdsl(function);
+        let n = accesses.len();
+        let mut names: Vec<String> = Vec::with_capacity(n + 1);
+        names.push("Idle".to_string());
+        for (i, access) in accesses.iter().enumerate().skip(1) {
+            let mut name = match &access.source_state_hint {
+                Some(hint) => sanitise_state_name(hint),
+                None => format!("{prefix}_S{i}"),
+            };
+            if used.contains(&name) {
+                name = format!("{prefix}_{name}");
+            }
+            while used.contains(&name) {
+                name.push('_');
+            }
+            used.push(name.clone());
+            names.push(name);
+        }
+        names.push("Idle".to_string());
+        let loops: Vec<String> = (0..n)
+            .map(|i| {
+                let mut name = format!("{prefix}_Loop{i}");
+                while used.contains(&name) {
+                    name.push('_');
+                }
+                name
+            })
+            .collect();
+        used.extend(
+            accesses
+                .iter()
+                .zip(&loops)
+                .filter(|(a, _)| a.flow == AccessFlow::PollingLoop)
+                .map(|(_, l)| l.clone()),
+        );
+        paths.push((names, loops));
+    }
+
+    let _ = writeln!(buf, "            states {{");
+    let _ = writeln!(buf, "                state Idle initial;");
+    for ((_, accesses), (names, loops)) in entries.iter().zip(&paths) {
+        // The state after the last access is `Idle`, declared above.
+        let mut reached: Vec<String> = names[1..].to_vec();
+        if let Some(last) = reached.last_mut() {
+            last.clear();
+        }
+        write_path_states(&mut buf, accesses, &reached, loops);
+    }
+    let _ = writeln!(buf, "            }}");
+    let _ = writeln!(buf);
+    let _ = writeln!(buf, "            transitions {{");
+    for ((function, accesses), (names, loops)) in entries.iter().zip(&paths) {
+        let _ = writeln!(buf, "                // {function}");
+        write_path_transitions(&mut buf, accesses, names, loops);
+    }
     let _ = writeln!(buf, "            }}");
     let _ = writeln!(buf, "        }}");
     let _ = writeln!(buf, "    }}");
-
-    let _ = rm; // unused — kept for parity with coupling.rs's emitter signature.
     buf
 }
 

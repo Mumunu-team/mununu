@@ -167,7 +167,7 @@ $ ./target/debug/mununu codesign extract-c examples/industrial/codesign_uart/mot
     "%union.anon.0",
     "%union.anon.2"
   ],
-  "composition_ctxdsl": "    compositions {\n        composition Codesign = asynchronous {\n            member Uart_send;\n            member UART_IRQHandler;   // ISR\n        };\n    }\n"
+  "composition_ctxdsl": "    composition {\n        // ISR member(s): UART_IRQHandler\n        asynchronous Codesign {\n            members [Uart_send, UART_IRQHandler];\n        }\n    }\n"
 }
 
 === Example 6: multi-entry driver dispatch (--driver-mode) ===
@@ -193,8 +193,7 @@ $ ./target/debug/mununu codesign extract-c examples/industrial/codesign_uart/mot
           "accessor": "(IR-resolved @AbsoluteAddress(1073807360))",
           "source_line": 4
         }
-      ],
-      "automaton_ctxdsl": "    automata {\n        automaton Uart_init {\n            controllable {\n                label wr_ctrl_tx_start;\n            }\n\n            states {\n                state S0 initial;\n                state S1;\n            }\n\n            transitions {\n                transition S0 -> S1 on label wr_ctrl_tx_start; // (IR-resolved @AbsoluteAddress(1073807360))\n            }\n        }\n    }\n"
+      ]
     },
     {
       "name": "uart_send",
@@ -228,8 +227,7 @@ $ ./target/debug/mununu codesign extract-c examples/industrial/codesign_uart/mot
           "accessor": "(IR-resolved @AbsoluteAddress(1073807360))",
           "source_line": 13
         }
-      ],
-      "automaton_ctxdsl": "    automata {\n        automaton Uart_send {\n            controllable {\n                label wr_data_byte;\n                label wr_ctrl_tx_start;\n            }\n\n            states {\n                state S0 initial;\n                state Loop0;\n                state S1;\n                state S2;\n                state S3;\n            }\n\n            transitions {\n                transition S0 -> Loop0 on label rd_status_tx_busy; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 1 }) (enter loop)\n                transition Loop0 -> Loop0 on label rd_status_tx_busy; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 1 }) (loop iteration)\n                transition Loop0 -> S1 on label rd_status_tx_busy; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 1 }) (exit loop)\n                transition S1 -> S2 on label wr_data_byte; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 2 })\n                transition S2 -> S3 on label wr_ctrl_tx_start; // (IR-resolved @AbsoluteAddress(1073807360))\n            }\n        }\n    }\n"
+      ]
     },
     {
       "name": "uart_recv",
@@ -256,8 +254,7 @@ $ ./target/debug/mununu codesign extract-c examples/industrial/codesign_uart/mot
           "accessor": "(IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 2 })",
           "source_line": 10
         }
-      ],
-      "automaton_ctxdsl": "    automata {\n        automaton Uart_recv {\n            states {\n                state S0 initial;\n                state Loop0;\n                state S1;\n                state S2;\n            }\n\n            transitions {\n                transition S0 -> Loop0 on label rd_status_tx_busy; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 1 }) (enter loop)\n                transition Loop0 -> Loop0 on label rd_status_tx_busy; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 1 }) (loop iteration)\n                transition Loop0 -> S1 on label rd_status_tx_busy; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 1 }) (exit loop)\n                transition S1 -> S2 on label rd_data_byte; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 2 })\n            }\n        }\n    }\n"
+      ]
     }
   ],
   "external_globals": [],
@@ -267,11 +264,11 @@ $ ./target/debug/mununu codesign extract-c examples/industrial/codesign_uart/mot
     "%union.anon.0",
     "%union.anon.2"
   ],
-  "driver_ctxdsl": "    automata {\n        automaton Driver {\n            controllable {\n                call_uart_init;\n                return_uart_init;\n                call_uart_send;\n                return_uart_send;\n                call_uart_recv;\n                return_uart_recv;\n            }\n\n            states {\n                state Idle initial;\n                state Calling_uart_init;\n                state Calling_uart_send;\n                state Calling_uart_recv;\n            }\n\n            transitions {\n                transition Idle -> Calling_uart_init on label call_uart_init;\n                transition Calling_uart_init -> Idle on label return_uart_init;\n                transition Idle -> Calling_uart_send on label call_uart_send;\n                transition Calling_uart_send -> Idle on label return_uart_send;\n                transition Idle -> Calling_uart_recv on label call_uart_recv;\n                transition Calling_uart_recv -> Idle on label return_uart_recv;\n            }\n        }\n    }\n"
+  "driver_ctxdsl": "    automata {\n        automaton Driver {\n            controllable {\n                label wr_ctrl_tx_start;\n                label wr_data_byte;\n            }\n\n            states {\n                state Idle initial;\n                state Uart_send_Loop0;\n                state Uart_send_S1;\n                state Uart_send_S2;\n                state Uart_recv_Loop0;\n                state Uart_recv_S1;\n            }\n\n            transitions {\n                // uart_init\n                transition Idle -> Idle on label wr_ctrl_tx_start; // (IR-resolved @AbsoluteAddress(1073807360))\n                // uart_send\n                transition Idle -> Uart_send_Loop0 on label rd_status_tx_busy; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 1 }) (enter loop)\n                transition Uart_send_Loop0 -> Uart_send_Loop0 on label rd_status_tx_busy; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 1 }) (loop iteration)\n                transition Uart_send_Loop0 -> Uart_send_S1 on label rd_status_tx_busy; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 1 }) (exit loop)\n                transition Uart_send_S1 -> Uart_send_S2 on label wr_data_byte; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 2 })\n                transition Uart_send_S2 -> Idle on label wr_ctrl_tx_start; // (IR-resolved @AbsoluteAddress(1073807360))\n                // uart_recv\n                transition Idle -> Uart_recv_Loop0 on label rd_status_tx_busy; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 1 }) (enter loop)\n                transition Uart_recv_Loop0 -> Uart_recv_Loop0 on label rd_status_tx_busy; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 1 }) (loop iteration)\n                transition Uart_recv_Loop0 -> Uart_recv_S1 on label rd_status_tx_busy; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 1 }) (exit loop)\n                transition Uart_recv_S1 -> Idle on label rd_data_byte; // (IR-resolved @InlineConstexprGep { base_addr: 1073807360, field_index: 2 })\n            }\n        }\n    }\n"
 }
 
 === Example 8: CMSIS-style struct-member access (--cmsis-stubs) ===
-$ ./target/debug/mununu codesign extract-c examples/industrial/codesign_uart/motivating_examples/example_8_cmsis_struct_access.c --register-map examples/industrial/codesign_uart/register_map.json --synthesize-automaton --cmsis-stubs --include /var/folders/cp/dgzzd8w16l90rnvkvx8532m80000gn/T/tmp.hZf13TvV5s
+$ ./target/debug/mununu codesign extract-c examples/industrial/codesign_uart/motivating_examples/example_8_cmsis_struct_access.c --register-map examples/industrial/codesign_uart/register_map.json --synthesize-automaton --cmsis-stubs --include <tmp>
 {
   "source_filename": "examples/industrial/codesign_uart/motivating_examples/example_8_cmsis_struct_access.c",
   "target_triple": "x86_64-apple-macosx26.0.0",
