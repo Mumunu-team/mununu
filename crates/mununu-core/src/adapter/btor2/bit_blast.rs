@@ -5327,8 +5327,9 @@ fn output_port_nids(surface_names: &[String], file: &Btor2File) -> Vec<(Nid, Str
 /// `(value nid, name)` per signal, in the order the properties name them.
 ///
 /// Left out, so the atom stays unbound and the property is refused: a name wider than one bit
-/// (the split carries one bit per signal), and an `output` line that reads its signal negated
-/// (the step reads the signal's value, not the line's).
+/// (the split carries one bit per signal). An `output` line that reads its signal negated does
+/// not reach here as one: the parser makes it a named `not`, a net like any other
+/// (mununu#1458).
 fn property_read_bit_nids(
     property_seeds: &[(String, Vec<String>)],
     file: &Btor2File,
@@ -12455,8 +12456,9 @@ mod tests {
 
     // mununu#1400 — which names a property reads are given a value by the lift. One name per
     // kind of thing a BTOR2 file names: a 1-bit output (the state alone; reading an input), a
-    // 1-bit named net, a 2-bit output, an output line that reads its signal negated, the
-    // register, an input, and a name the file does not have.
+    // 1-bit named net, a 2-bit output, an output line that reads its signal negated (the
+    // parser makes it a named `not`, so it is a 1-bit net: mununu#1458), the register, an
+    // input, and a name the file does not have.
     #[test]
     fn x1400_only_a_one_bit_output_or_net_a_property_reads_is_surfaced_as_a_number() {
         let src = "1 sort bitvec 1\n2 input 1 clk_i\n3 input 1 en_i\n4 input 1 rst_ni\n\
@@ -12499,7 +12501,24 @@ mod tests {
         assert_eq!(values_of(&ctxdsl, "hit_o"), set(&["0", "1"]));
         assert_eq!(values_of(&ctxdsl, "both_w"), set(&["0", "1"]));
         assert_eq!(values_of(&ctxdsl, "cnt"), set(&["0", "1", "2", "3"]));
-        for not_surfaced in ["cnt_o", "miss_o", "en_i", "absent"] {
+        // The inverted output has its own value, the opposite of `hit_o` in every state.
+        assert_eq!(values_of(&ctxdsl, "miss_o"), set(&["0", "1"]));
+        let mut blocks = 0;
+        for block in ctxdsl.split(" state s").skip(1) {
+            let bit = |name: &str| {
+                let key = format!("{name} = ");
+                block
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix(&key))
+                    .map(|v| v.trim_end_matches(';').to_string())
+            };
+            if let (Some(hit), Some(miss)) = (bit("hit_o"), bit("miss_o")) {
+                assert_ne!(hit, miss, "{block}");
+                blocks += 1;
+            }
+        }
+        assert_eq!(blocks, 5, "{ctxdsl}");
+        for not_surfaced in ["cnt_o", "en_i", "absent"] {
             assert_eq!(
                 values_of(&ctxdsl, not_surfaced),
                 set(&[]),

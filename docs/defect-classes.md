@@ -1120,8 +1120,30 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 | the same, when it reads an unnamed register that starts at any value | a gap until the path fixes the register; the start value is not carried — open, mununu#1459 |
 | a name the model does not have | not shown; an atom over it is refused before any engine runs (`atom-binds-to-nothing`) |
 | readers other than `sv verify-auto`'s row trace: the liveness and recoverability verbs, the replay bench, `replay.gtkw` | cells only — open, mununu#1460 |
-| an output or a `uext … 0` written negated, read by the alias walk | read as a rename of its register — open, mununu#1458 (the signal evaluator checks the sign itself) |
+| an output or a `uext … 0` written negated | a node of its own, shown under `signals` (class `inverted-name-read-as-its-register`, mununu#1458) |
 
 **Enumerating tests:** `x1369_a_signal_has_a_value_only_where_the_path_fixes_it`, `x1369_a_path_the_model_does_not_step_along_shows_no_signal` (`adapter/btor2/trace_signals.rs`); `x1369_a_trace_writes_its_signals_and_their_gaps` (`trace.rs`); `e2e_x1369_a_counterexample_shows_the_signals_the_property_reads` (the three engines, a finite path and a lasso).
 
 **Fixes:** mununu#1369.
+
+### `inverted-name-read-as-its-register`
+
+**What varies:** the line that puts a name on the inverse of a node (BTOR2 writes the inverse of node N as the operand `-N`), and the reader that binds the name.
+
+| Case | Behaviour |
+|---|---|
+| a `not` node, named or behind an output (what yosys writes for `assign q_n = ~q`) | a node of its own; every evaluator binds the name to its value (mununu#711) |
+| `output -N name` | the parser gives the name a `not` node under the output's id (`name_inverted_outputs_as_nodes`), so it is the row above for every reader. It was read as a rename of the register behind N: `AG EF (q_n == 0)` held where `q_n` is 1 for ever (mununu#1458) |
+| `uext <s> -N 0 name`, `sext <s> -N 0 name` | the alias walk stops at a negated operand, so the name is the operator's own value (mununu#1458) |
+| the arm a constant condition selects, written negated (`ite <s> <const> -N …`) | not followed (the sign check that was on this edge only is now the walk's first step) |
+| the arm of a reset-shaped mux on a free input, written negated (the register-naming walk) | not followed: the name picks no register (mununu#1458) |
+| a 1-bit named inverted output a property reads, in the CTXDSL lift (`property_read_bit_nids`, mununu#1400) | given its own value in every state, like any 1-bit net; it was left without a value and a property over it refused (mununu#1458) |
+| `output -N` with no name | binds nothing; left as written |
+| `bad -N`, `constraint -N`, `fair -N`, `justice … -N` | read with the sign (measured 2026-12-31 on `btor2 verify --owned-only` and `btor2 verify-liveness --justice`: each inverted line gives the opposite answer of its plain form) |
+| a named inverted output as the request or grant of `btor2 verify-liveness`, or the target of the vacuity probe | refused, as before (these monitors bind a register, an input or an output's plain driver; an internal net is not bound) — a mununu limitation |
+
+**Readers:** every reader of a name passes through `parse`, so none sees a named inverted output; the alias walk (`follow_state_alias`) is read by `collect_symbols`, `resolve_state_alias`, `resolve_register_behind` and `resolve_to_canonical_name`.
+
+**Enumerating tests:** `x1458_a_negated_edge_is_never_a_rename` (`adapter/btor2/parser.rs`, every edge plain and negated, through the four readers of the walk); `x1458_a_negated_output_is_decided_on_its_own_value` (`adapter/recoverability.rs`, the three spellings of an inverse on the exact engine); `x1400_only_a_one_bit_output_or_net_a_property_reads_is_surfaced_as_a_number` (the lift: the inverted output is the opposite of the plain one in every state).
+
+**Fixes:** mununu#1458.
