@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use thiserror::Error;
 
 use super::{Control, Formula, FormulaBuilder, FormulaVarId, Guard, ModalKind, Node, NodeId};
@@ -30,6 +32,17 @@ use super::{Control, Formula, FormulaBuilder, FormulaVarId, Guard, ModalKind, No
 /// - Malformed or duplicate guard fields inside modal guards.
 /// - Trailing characters after an otherwise valid formula.
 pub fn parse(input: &str) -> Result<Formula, ParseError> {
+    parse_with_state_names(input).map(|(formula, _)| formula)
+}
+
+/// [`parse`], with where the text names a part of the state: the byte range of each register an
+/// atom reads (either side of a comparison) and of each name in a modal guard's `req_cur` /
+/// `forb_cur` / `req_next` / `forb_next` set, in the order of the text. A fixpoint variable, a
+/// label and a keyword are none of these. For a caller that renames registers and must keep the
+/// rest of the text as written.
+pub(crate) fn parse_with_state_names(
+    input: &str,
+) -> Result<(Formula, Vec<Range<usize>>), ParseError> {
     let mut parser = Parser::new(input);
     let root = parser.parse_formula()?;
     parser.skip_whitespace();
@@ -37,9 +50,13 @@ pub fn parse(input: &str) -> Result<Formula, ParseError> {
         return Err(parser.error_here(ParseErrorKind::UnexpectedTrailing));
     }
 
-    let Parser { builder, .. } = parser;
+    let Parser {
+        builder,
+        state_names,
+        ..
+    } = parser;
 
-    Ok(Formula::new(root, builder.nodes, builder.vars))
+    Ok((Formula::new(root, builder.nodes, builder.vars), state_names))
 }
 
 /// Errors that can occur while parsing μ-calculus source.
@@ -63,6 +80,8 @@ struct Parser<'a> {
     builder: FormulaBuilder,
     binder_stack: Vec<Binder>,
     depth: usize,
+    /// See [`parse_with_state_names`].
+    state_names: Vec<Range<usize>>,
 }
 
 #[derive(Debug)]
@@ -79,6 +98,7 @@ impl<'a> Parser<'a> {
             builder: FormulaBuilder::default(),
             binder_stack: Vec::new(),
             depth: 0,
+            state_names: Vec::new(),
         }
     }
 
@@ -247,6 +267,7 @@ impl<'a> Parser<'a> {
             //
             // Without this widening, `signal == 5` would parse as `Predicate("signal")`
             // followed by garbage; the evaluator never sees the constant.
+            self.state_names.push(self.pos - identifier.len()..self.pos);
             let mut full = identifier.clone();
             self.skip_whitespace();
             if let Some(op_str) = self.try_consume_comparison_op() {
@@ -254,6 +275,9 @@ impl<'a> Parser<'a> {
                 full.push_str(op_str);
                 self.skip_whitespace();
                 if let Some(rhs) = self.parse_comparison_rhs() {
+                    if rhs.starts_with(is_ident_start) && rhs != "true" && rhs != "false" {
+                        self.state_names.push(self.pos - rhs.len()..self.pos);
+                    }
                     full.push(' ');
                     full.push_str(&rhs);
                     // H.G — an arithmetic-addend RHS `<reg> + <int>`
@@ -417,7 +441,7 @@ impl<'a> Parser<'a> {
 
                 let component = self.read_component(&[',', ')'])?;
                 self.apply_guard_component(
-                    component.as_str(),
+                    component,
                     &mut guard,
                     GuardSeen {
                         labels: &mut seen_labels,
@@ -488,8 +512,8 @@ impl<'a> Parser<'a> {
     /// more than once, or [`ParseError::Unexpected`] when a component has an
     /// unknown key or unsupported comparator.
     fn apply_guard_component(
-        &self,
-        component: &str,
+        &mut self,
+        component: &'a str,
         guard: &mut Guard,
         seen: GuardSeen<'_>,
     ) -> Result<(), ParseError> {
@@ -553,23 +577,23 @@ impl<'a> Parser<'a> {
             match key_norm.as_str() {
                 "labels" | "label" | "alphabet" => {
                     ensure_once(seen.labels, key.trim(), self.pos)?;
-                    guard.labels.extend(parse_set(value));
+                    guard.labels.extend(self.guard_set(value)?);
                 }
                 "req_cur" | "require" | "require_current" => {
                     ensure_once(seen.req_cur, key.trim(), self.pos)?;
-                    guard.current.required.extend(parse_set(value));
+                    guard.current.required.extend(self.state_set(value)?);
                 }
                 "forb_cur" | "forbid_current" => {
                     ensure_once(seen.forb_cur, key.trim(), self.pos)?;
-                    guard.current.forbidden.extend(parse_set(value));
+                    guard.current.forbidden.extend(self.state_set(value)?);
                 }
                 "req_next" | "require_next" => {
                     ensure_once(seen.req_next, key.trim(), self.pos)?;
-                    guard.next.required.extend(parse_set(value));
+                    guard.next.required.extend(self.state_set(value)?);
                 }
                 "forb_next" | "forbid_next" => {
                     ensure_once(seen.forb_next, key.trim(), self.pos)?;
-                    guard.next.forbidden.extend(parse_set(value));
+                    guard.next.forbidden.extend(self.state_set(value)?);
                 }
                 "ctrl" | "control" | "controllability" => {
                     ensure_once(seen.ctrl, key.trim(), self.pos)?;
@@ -582,38 +606,74 @@ impl<'a> Parser<'a> {
                 }
             }
         } else {
-            guard.labels.extend(parse_set(trimmed));
+            guard.labels.extend(self.guard_set(trimmed)?);
         }
         Ok(())
     }
 
-    fn read_component(&mut self, delimiters: &[char]) -> Result<String, ParseError> {
+    /// The names of a guard set: `{a, b}`, or the names without the braces. Anything beside the
+    /// braces is the next part of a guard written without parentheses (`[ req_next = {p},
+    /// forb_next = {q} ]`), which was dropped or read as more names of this set (mununu#1507).
+    fn guard_set(&self, raw: &str) -> Result<Vec<String>, ParseError> {
+        let set = raw.trim();
+        let names = set
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .unwrap_or(set);
+        if names.contains(['{', '}', '=']) {
+            return Err(ParseError::Unexpected {
+                pos: self.pos,
+                message: format!(
+                    "a guard set takes names separated by commas, and `{set}` is not one. A guard \
+                     with several parts takes parentheses: `[ (labels = {{a}}, req_next = {{p}}) \
+                     ] φ`"
+                ),
+            });
+        }
+        Ok(set_items(raw).map(str::to_owned).collect())
+    }
+
+    /// A guard set over the state, its names recorded in [`Parser::state_names`].
+    fn state_set(&mut self, raw: &'a str) -> Result<Vec<String>, ParseError> {
+        let names = self.guard_set(raw)?;
+        for name in set_items(raw) {
+            // `name` is a slice of `input`, as every guard component is.
+            let start = name.as_ptr() as usize - self.input.as_ptr() as usize;
+            if name.starts_with(is_ident_start) {
+                self.state_names.push(start..start + name.len());
+            }
+        }
+        Ok(names)
+    }
+
+    fn read_component(&mut self, delimiters: &[char]) -> Result<&'a str, ParseError> {
+        let input = self.input;
+        let start = self.pos;
         let mut depth_brace = 0usize;
-        let mut out = String::new();
         while let Some(ch) = self.peek_char() {
             if depth_brace == 0 && delimiters.contains(&ch) {
                 break;
             }
-            let ch = self.consume_char().unwrap();
+            self.consume_char();
             if ch == '{' {
                 depth_brace += 1;
             } else if ch == '}' && depth_brace > 0 {
                 depth_brace -= 1;
             }
-            out.push(ch);
         }
-        Ok(out.trim().to_owned())
+        Ok(input[start..self.pos].trim())
     }
 
-    fn read_until(&mut self, closing: char) -> Result<String, ParseError> {
-        let mut out = String::new();
+    fn read_until(&mut self, closing: char) -> Result<&'a str, ParseError> {
+        let input = self.input;
+        let start = self.pos;
         while let Some(ch) = self.peek_char() {
             if ch == closing {
                 break;
             }
-            out.push(self.consume_char().unwrap());
+            self.consume_char();
         }
-        Ok(out)
+        Ok(&input[start..self.pos])
     }
 
     fn lookup_binder(&self, name: &str) -> Option<FormulaVarId> {
@@ -826,20 +886,9 @@ fn ensure_once(flag: &mut bool, field: &str, pos: usize) -> Result<(), ParseErro
     Ok(())
 }
 
-/// Parses a comma/whitespace-separated set literal into a list of strings.
-///
-/// The input may optionally be wrapped in `{}` braces (e.g. `{a, b}`); braces
-/// and surrounding whitespace are stripped before splitting on commas.
-///
-/// # Parameters
-///
-/// * `raw` - Raw textual representation of the set, possibly including braces.
-///
-/// # Returns
-///
-/// A `Vec<String>` containing all non-empty symbols found in the set, in the
-/// order they appear after trimming.
-fn parse_set(raw: &str) -> Vec<String> {
+/// The items of a guard set, as slices of `raw`: split at commas and whitespace, with the braces
+/// around the set, if any, left out.
+fn set_items(raw: &str) -> impl Iterator<Item = &str> {
     let mut value = raw.trim();
     if let Some(idx) = value.find('{') {
         value = &value[idx + 1..];
@@ -849,15 +898,7 @@ fn parse_set(raw: &str) -> Vec<String> {
     }
     value
         .split(|ch: char| ch == ',' || ch.is_whitespace())
-        .filter_map(|s| {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            }
-        })
-        .collect()
+        .filter(|s| !s.is_empty())
 }
 
 /// Parses a controllability specifier into a [`Control`] value.
@@ -955,6 +996,32 @@ mod tests {
         for key in ["labels", "req_next", "ctrl", "steps"] {
             assert!(text.contains(key), "{text} does not name `{key}`");
         }
+    }
+
+    /// mununu#1507 — a guard with several parts and no parentheses is refused, whichever set
+    /// comes first; the parts after it were read as names of that set. With parentheses, and
+    /// for a set alone, nothing changes.
+    #[test]
+    fn x1507_a_guard_of_several_parts_without_parentheses_is_refused() {
+        for key in ["labels", "req_cur", "forb_cur", "req_next", "forb_next"] {
+            for rest in [
+                "steps <= 2",
+                "ctrl = all",
+                "alphabet = {b}",
+                "require = {b}",
+            ] {
+                for (open, close) in [('[', ']'), ('<', '>')] {
+                    let text = format!("{open} {key} = {{a}}, {rest} {close} p");
+                    let err = parse(&text).expect_err(&text).to_string();
+                    assert!(err.contains("takes parentheses"), "{text}: {err}");
+                }
+            }
+            parse(&format!("[ ({key} = {{a}}, steps <= 2) ] p")).expect("with parentheses");
+            for set in ["{a, b}", "a, b", "{a b}", "{}"] {
+                parse(&format!("[ {key} = {set} ] p")).expect("a set alone");
+            }
+        }
+        parse("[ a, b ] p").expect("labels alone");
     }
 
     #[test]

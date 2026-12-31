@@ -2787,7 +2787,8 @@ fn auto_register_state_name_predicates(
     Ok(())
 }
 
-/// Recursively extracts all predicate names from a formula AST
+/// Recursively extracts all predicate names from a formula AST: its atoms, and the state
+/// predicates its modality guards name.
 fn extract_predicate_names(formula: &crate::mu_calculus::Formula, names: &mut HashSet<String>) {
     use crate::mu_calculus::Node;
 
@@ -2811,7 +2812,10 @@ fn extract_predicate_names(formula: &crate::mu_calculus::Formula, names: &mut Ha
                 visit_node(formula, *left, names);
                 visit_node(formula, *right, names);
             }
-            Node::Modal { target, .. } => {
+            Node::Modal { target, guard, .. } => {
+                // A guard's state names are atoms: `[req_next = {q}] φ` reads the predicate
+                // `q` at the step's target (mununu#1507).
+                names.extend(guard.state_names().map(str::to_string));
                 visit_node(formula, *target, names);
             }
             Node::Mu { body, .. } => {
@@ -4274,6 +4278,28 @@ context tri_formula {
     /// another number (refused, with the comparison to write); its values are names (refused,
     /// with the name to write); a state answers to the name (the state's reading stays); and
     /// the out-of-bounds sink, which carries no variable, is in no such set.
+    /// mununu#1507 — the names of a modality guard are atoms of the formula: refused when the
+    /// automaton has no such predicate, and a 0/1 variable is read as `name == 1`.
+    #[test]
+    fn x1507_the_names_of_a_modality_guard_are_checked_and_bound_like_atoms() {
+        let states = [("s0", "flag = 0;"), ("s1", "flag = 1;")];
+        for guard in ["req_next", "forb_next", "req_cur", "forb_cur"] {
+            let doc = context_with_valuations(&states, &format!("[ ({guard} = {{flag}}) ] false"));
+            let realized = realize(&doc, &[]).expect("a 0/1 variable is bound");
+            let bits = realized.predicate_bitsets["M"]
+                .get("flag")
+                .unwrap_or_else(|| panic!("`flag` bound under {guard}"));
+            assert_eq!(bits.iter().map(|b| *b).collect::<Vec<_>>(), [false, true]);
+
+            let doc = context_with_valuations(&states, &format!("[ ({guard} = {{flga}}) ] false"));
+            let refusal = realize(&doc, &[]).expect_err("a misspelt name").to_string();
+            assert!(
+                refusal.contains("references predicate 'flga'"),
+                "{guard}: {refusal}"
+            );
+        }
+    }
+
     #[test]
     fn x1400_a_bare_atom_over_a_zero_one_variable_reads_as_equal_to_one() {
         let bits_of = |states: &[(&str, &str)], atom: &str| -> Result<Vec<bool>, String> {

@@ -97,6 +97,10 @@ All successors reachable via `ack_assert` or `ack_deassert` transitions must sat
 
 There exists a successor reachable via a `req_assert` transition that satisfies `phi`.
 
+### A guard with several parts
+
+Parts are separated by commas inside parentheses: `[ (labels = { a }, req_next = { p }) ] phi`. Without the parentheses the formula is refused.
+
 ### A label set is any-of
 
 > Source of truth: [`guard_matches_labels_and_vars`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/mu_calculus/mod.rs) — surface: CLI+API+UI.

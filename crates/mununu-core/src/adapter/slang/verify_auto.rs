@@ -3962,6 +3962,8 @@ fn seed_from_formula(
             Node::Predicate(atom) => Some(atom.as_str()),
             _ => None,
         })
+        // The state predicates a modality guard names are atoms too (mununu#1507).
+        .chain(formula.guard_state_names())
         .chain(extra_atoms.iter().map(String::as_str));
     for atom in atoms {
         if !seen.insert(atom) {
@@ -4236,69 +4238,27 @@ fn occurrences_under_top(
     out
 }
 
-/// mununu#897 — qualify every atom register of a mu-calculus formula with an instance prefix:
-/// `nu X. ((q != 3) && [] X)` under `u_a.` → `nu X. ((u_a.q != 3) && [] X)`. The atoms are read
-/// from the parsed formula (never guessed from the text), a name already carrying a `.` is left
-/// alone, and a token that is a fixpoint binder (`nu X.`) or a path head (`X.`) is not an atom.
-/// A formula that does not parse is returned unchanged — its own parse error reports it.
+/// mununu#897 — qualify every register a mu-calculus formula reads with an instance prefix:
+/// `nu X. ((q != 3) && [] X)` under `u_a.` → `nu X. ((u_a.q != 3) && [] X)`. The parser says where
+/// the names are ([`crate::mu_calculus::parser::parse_with_state_names`]: the atoms and the state
+/// sets of a modal guard), so a fixpoint variable or a label of the same name is left alone, and
+/// so is a name already carrying a `.`. A formula that does not parse is returned unchanged — its
+/// own parse error reports it.
 pub(crate) fn qualify_formula_atoms(formula: &str, prefix: &str) -> String {
-    use crate::mu_calculus::Node as MuNode;
-    if prefix.is_empty() {
-        return formula.to_string();
-    }
-    let Ok(parsed) = crate::mu_calculus::parser::parse(formula) else {
+    let Ok((_, names)) = crate::mu_calculus::parser::parse_with_state_names(formula) else {
         return formula.to_string();
     };
-    let mut registers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for node in parsed.nodes() {
-        if let MuNode::Predicate(atom) = node {
-            let expr =
-                crate::adapter::btor2::predicate_expr::parse_predicate_expr(atom).or_else(|_| {
-                    crate::adapter::btor2::predicate_expr::parse_predicate_atom_bool(atom)
-                });
-            if let Ok(expr) = expr {
-                let mut names = Vec::new();
-                atom_register_names(&expr, &mut names);
-                registers.extend(names.into_iter().filter(|n| !n.contains('.')));
-            }
+    let mut out = String::with_capacity(formula.len() + names.len() * prefix.len());
+    let mut copied = 0;
+    for name in names {
+        out.push_str(&formula[copied..name.start]);
+        if !formula[name.clone()].contains('.') {
+            out.push_str(prefix);
         }
+        out.push_str(&formula[name.clone()]);
+        copied = name.end;
     }
-    if registers.is_empty() {
-        return formula.to_string();
-    }
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '.';
-    let chars: Vec<char> = formula.chars().collect();
-    let mut out = String::with_capacity(formula.len() + 16);
-    let mut i = 0;
-    while i < chars.len() {
-        if is_ident(chars[i]) {
-            let start = i;
-            while i < chars.len() && is_ident(chars[i]) {
-                i += 1;
-            }
-            let tok: String = chars[start..i].iter().collect();
-            let next = chars[i..].iter().find(|c| !c.is_whitespace()).copied();
-            let prev_word: String = {
-                let mut j = start;
-                while j > 0 && chars[j - 1].is_whitespace() {
-                    j -= 1;
-                }
-                let end = j;
-                while j > 0 && chars[j - 1].is_alphabetic() {
-                    j -= 1;
-                }
-                chars[j..end].iter().collect()
-            };
-            let binder = matches!(prev_word.as_str(), "nu" | "mu") || next == Some('.');
-            if registers.contains(&tok) && !binder {
-                out.push_str(prefix);
-            }
-            out.push_str(&tok);
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
+    out.push_str(&formula[copied..]);
     out
 }
 
@@ -16275,6 +16235,30 @@ mod tests {
         );
     }
 
+    /// mununu#966 — the parser says which names are the design's. A label and a fixpoint variable
+    /// that share a register's name keep theirs, and a register named only in a modal guard's
+    /// state set takes the prefix (it was left bare, so it named nothing in the design).
+    #[test]
+    fn x966_the_prefix_goes_to_the_names_the_parser_reads_as_registers() {
+        for (formula, qualified) in [
+            (
+                "(q == 0) && [ (labels = {q}) ] (q == 1)",
+                "(u_a.q == 0) && [ (labels = {q}) ] (u_a.q == 1)",
+            ),
+            ("(q == 0) && (nu q. [] q)", "(u_a.q == 0) && (nu q. [] q)"),
+            (
+                "p && [ (req_cur = {p, r}, forb_next = { u_b.s }, ctrl = all) ] (a == b + 1)",
+                "u_a.p && [ (req_cur = {u_a.p, u_a.r}, forb_next = { u_b.s }, ctrl = all) ] \
+                 (u_a.a == u_a.b + 1)",
+            ),
+            ("< req_next = {q} > true", "< req_next = {u_a.q} > true"),
+            ("(q == true) || r", "(u_a.q == true) || u_a.r"),
+        ] {
+            assert_eq!(qualify_formula_atoms(formula, "u_a."), qualified);
+            assert_eq!(qualify_formula_atoms(formula, ""), formula);
+        }
+    }
+
     /// mununu#897 — one annotation in a module instantiated twice becomes two rows, named and
     /// labelled by instance, atoms qualified, side tables duplicated; a top-level annotation is
     /// unchanged; a module absent under the top keeps its row and is named in `skipped`.
@@ -19768,6 +19752,29 @@ module uart_tx(); endmodule"#;
         assert_eq!(s.specs[0].name, "busy");
         assert_eq!(s.specs[0].value, 1, "bare boolean state signal ≡ sig == 1");
         assert!(s.input_registers.is_empty(), "no free inputs here");
+    }
+
+    /// mununu#1507 — a modality guard's name is an atom: unseeded, the cube had no predicate of
+    /// that name and the guard kept no step.
+    #[test]
+    fn x1507_a_guard_name_seeds_like_the_atom_of_that_name() {
+        for guard in ["req_next", "forb_next", "req_cur", "forb_cur"] {
+            let f = mu_parser::parse(&format!(
+                "nu X. ([ ({guard} = {{busy, ready_i}}) ] false && [] X)"
+            ))
+            .unwrap();
+            let s = seed_from_formula(
+                &f,
+                |n| cells(&["busy"]).contains(n),
+                |_| false,
+                |_| None,
+                |_| Vec::new(),
+                &[],
+            );
+            let seeded: Vec<_> = s.specs.iter().map(|p| (p.name.as_str(), p.value)).collect();
+            assert_eq!(seeded, [("busy", 1)], "{guard}");
+            assert_eq!(s.unseedable, ["ready_i"], "{guard}");
+        }
     }
 
     #[test]

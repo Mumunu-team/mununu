@@ -72,7 +72,7 @@
 //! (`EF(st_q == S_WAIT)` beside `AG EF(st_q == S_IDLE)`) refuted in the same report — which proves
 //! nothing about the guarantee's truth but does mean this report has not shown it non-vacuous.
 
-use crate::mu_calculus::{Formula, ModalKind, Node};
+use crate::mu_calculus::{Formula, Guard, ModalKind, Node};
 
 /// The two canonical property shapes mununu's SVA translator emits, carrying their atom text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,8 +115,12 @@ pub(crate) fn classify_shape(f: &Formula) -> Option<Shape> {
     let is_self_modal = |id, want: ModalKind| {
         matches!(
             f.node(id),
-            Node::Modal { kind, target, .. }
-                if *kind == want && matches!(f.node(*target), Node::Variable(_))
+            // A guarded modality follows only some steps, so it is neither `AG` nor `EF`
+            // (mununu#1507).
+            Node::Modal { kind, guard, target }
+                if *kind == want
+                    && *guard == Guard::default()
+                    && matches!(f.node(*target), Node::Variable(_))
         )
     };
     // `mu X. (P || <> X)` with a single atom `P` → that atom. The inner shape of `AG EF`.
@@ -514,5 +518,24 @@ mod tests {
             !definite_pair_contradicts(&a, Definite::Violated, &b, Definite::Violated),
             "both violated just means the model reaches both sides"
         );
+    }
+
+    /// mununu#1507 — `[req_next = {q}]` follows only some steps: the formula is not `AG`, and a
+    /// row over it contradicts no `EF` row.
+    #[test]
+    fn x1507_a_guarded_modality_has_no_comparable_shape() {
+        for guard in [
+            "req_next = {q}",
+            "forb_cur = {q}",
+            "ctrl = controllable",
+            "labels = {a}",
+        ] {
+            for text in [
+                format!("nu X. ((cnt <= 1) && [ ({guard}) ] X)"),
+                format!("mu Z. ((cnt == 2) || < ({guard}) > Z)"),
+            ] {
+                assert_eq!(classify_shape(&f(&text)), None, "{text}");
+            }
+        }
     }
 }

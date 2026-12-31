@@ -315,6 +315,54 @@ fn replayed_subprocess_witness(file: &Btor2File, stdout: &str) -> Result<BmcTrac
     parse_btor2_witness(stdout).and_then(|w| trace_from_witness(file, &w))
 }
 
+/// The portfolio's members. Everything that goes over the roster (the merge, the engine order, the
+/// started set, the sweep for members a clock stopped) loops over [`Member::ALL`], and the three
+/// matches on this type ([`Member::name`], [`ReachMembers::started_mut`], [`Members::verdict`])
+/// are exhaustive: a member added here and not there does not compile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Member {
+    Exact,
+    Native,
+    Interp,
+    SatBmc,
+    Ic3,
+    Btormc,
+    Pono,
+    Ric3,
+    Ric3Bmc,
+}
+
+impl Member {
+    /// Every member, in the fixed engine order: the outcome lists' order, and the pick among
+    /// several carried traces.
+    const ALL: [Self; 9] = [
+        Self::Exact,
+        Self::Native,
+        Self::Interp,
+        Self::SatBmc,
+        Self::Ic3,
+        Self::Btormc,
+        Self::Pono,
+        Self::Ric3,
+        Self::Ric3Bmc,
+    ];
+
+    /// The name the outcome and the reports carry.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Native => "native",
+            Self::Interp => "interp",
+            Self::SatBmc => "sat-bmc",
+            Self::Ic3 => "ic3",
+            Self::Btormc => "btormc",
+            Self::Pono => "pono",
+            Self::Ric3 => "ric3",
+            Self::Ric3Bmc => "ric3-bmc",
+        }
+    }
+}
+
 /// The members' individual results for one portfolio run, named — the input of [`collect`]. A
 /// `None` is an abstention (unknown, timeout, cancelled); a refusal is recorded in `refused` beside
 /// the `None`. Adding a member is adding a field, not a positional argument.
@@ -350,6 +398,29 @@ pub(crate) struct Members {
     /// N5.4 — `(member, why)` for every member whose own witness did not replay (see
     /// [`ReachOutcome::trace_replay_failed`]).
     pub replay_failed: Vec<(&'static str, String)>,
+}
+
+impl Members {
+    /// `member`'s definite answer: `Some(true)` = `bad` reachable, `Some(false)` = unreachable. A
+    /// subprocess member's [`McVerdict::Unknown`] is no answer.
+    fn verdict(&self, member: Member) -> Option<bool> {
+        let subprocess = |v: Option<McVerdict>| match v {
+            Some(McVerdict::Violated) => Some(true),
+            Some(McVerdict::Safe) => Some(false),
+            Some(McVerdict::Unknown) | None => None,
+        };
+        match member {
+            Member::Exact => self.exact,
+            Member::Native => self.native,
+            Member::Interp => self.interp,
+            Member::SatBmc => self.sat_bmc,
+            Member::Ic3 => self.ic3,
+            Member::Btormc => subprocess(self.btormc),
+            Member::Pono => subprocess(self.pono),
+            Member::Ric3 => subprocess(self.ric3),
+            Member::Ric3Bmc => subprocess(self.ric3_bmc),
+        }
+    }
 }
 
 /// Record a member's refusal (an `Err`) and abstain; a clean result passes through.
@@ -1400,37 +1471,17 @@ pub(crate) fn member_timeouts(
 }
 
 /// Merge the members' verdicts into a [`ReachOutcome`], in the fixed engine order
-/// (`exact`, `native`, `interp`, `btormc`, `pono`, `ric3`) so the outcome is
+/// ([`Member::ALL`]) so the outcome is
 /// deterministic regardless of which driver (sequential / parallel) produced them. The
 /// members' refusals ride along untouched (mununu#734).
 fn collect(m: Members) -> ReachOutcome {
     let mut reachable_by: Vec<&'static str> = Vec::new();
     let mut unreachable_by: Vec<&'static str> = Vec::new();
-    // In-house engines report reachability as a bool (`Some(true)` = reachable).
-    for (name, v) in [
-        ("exact", m.exact),
-        ("native", m.native),
-        ("interp", m.interp),
-        ("sat-bmc", m.sat_bmc),
-        ("ic3", m.ic3),
-    ] {
-        match v {
-            Some(true) => reachable_by.push(name),
-            Some(false) => unreachable_by.push(name),
+    for member in Member::ALL {
+        match m.verdict(member) {
+            Some(true) => reachable_by.push(member.name()),
+            Some(false) => unreachable_by.push(member.name()),
             None => {}
-        }
-    }
-    // Subprocess members report an `McVerdict`.
-    for (name, v) in [
-        ("btormc", m.btormc),
-        ("pono", m.pono),
-        ("ric3", m.ric3),
-        ("ric3-bmc", m.ric3_bmc),
-    ] {
-        match v {
-            Some(McVerdict::Violated) => reachable_by.push(name),
-            Some(McVerdict::Safe) => unreachable_by.push(name),
-            Some(McVerdict::Unknown) | None => {}
         }
     }
     let mut out = ReachOutcome::from_sets(reachable_by, unreachable_by);
@@ -1455,12 +1506,10 @@ fn in_engine_order(mut notes: Vec<(&'static str, String)>) -> Vec<(&'static str,
 /// A member's position in the fixed engine order (the outcome lists' order, and the pick among
 /// several carried traces); an unknown name sorts last.
 fn member_rank(member: &str) -> usize {
-    [
-        "exact", "native", "interp", "sat-bmc", "ic3", "btormc", "pono", "ric3", "ric3-bmc",
-    ]
-    .iter()
-    .position(|m| *m == member)
-    .unwrap_or(usize::MAX)
+    Member::ALL
+        .iter()
+        .position(|m| m.name() == member)
+        .unwrap_or(usize::MAX)
 }
 
 /// N5.4 — the carried trace an outcome ships: the first in the fixed engine order.
@@ -1475,7 +1524,7 @@ fn pick_carried(traces: CarriedTraces) -> Option<CarriedTrace> {
         })
 }
 
-/// Decide `bad`-reachability of `file` across all six engines — the exact BDD
+/// Decide `bad`-reachability of `file` across the members ([`Member`]) — the exact BDD
 /// engine, the in-house native (BMC + k-induction) and interpolation engines, and
 /// the btormc, Pono and rIC3 subprocess members — merged under the
 /// differential-oracle discipline, with the subprocess members' default budget
@@ -1714,61 +1763,40 @@ impl ReachMembers {
     }
 
     /// Without `member` (by its outcome name); an unknown name changes nothing.
-    pub fn without(self, member: &str) -> Self {
+    pub fn without(mut self, member: &str) -> Self {
+        if let Some(m) = Member::ALL.into_iter().find(|m| m.name() == member) {
+            *self.started_mut(m) = false;
+        }
+        self
+    }
+
+    /// Whether this set starts `member`.
+    fn starts(mut self, member: Member) -> bool {
+        *self.started_mut(member)
+    }
+
+    /// The flag that starts `member`.
+    fn started_mut(&mut self, member: Member) -> &mut bool {
         match member {
-            "exact" => Self {
-                exact: false,
-                ..self
-            },
-            "native" => Self {
-                native: false,
-                ..self
-            },
-            "interp" => Self {
-                interp: false,
-                ..self
-            },
-            "sat-bmc" => Self {
-                sat_bmc: false,
-                ..self
-            },
-            "ic3" => Self { ic3: false, ..self },
-            "btormc" => Self {
-                btormc: false,
-                ..self
-            },
-            "pono" => Self {
-                pono: false,
-                ..self
-            },
-            "ric3" => Self {
-                ric3: false,
-                ..self
-            },
-            "ric3-bmc" => Self {
-                ric3_bmc: false,
-                ..self
-            },
-            _ => self,
+            Member::Exact => &mut self.exact,
+            Member::Native => &mut self.native,
+            Member::Interp => &mut self.interp,
+            Member::SatBmc => &mut self.sat_bmc,
+            Member::Ic3 => &mut self.ic3,
+            Member::Btormc => &mut self.btormc,
+            Member::Pono => &mut self.pono,
+            Member::Ric3 => &mut self.ric3,
+            Member::Ric3Bmc => &mut self.ric3_bmc,
         }
     }
 
     /// The outcome names of the members this set starts, in the fixed engine order.
     pub fn names(self) -> Vec<&'static str> {
-        [
-            ("exact", self.exact),
-            ("native", self.native),
-            ("interp", self.interp),
-            ("sat-bmc", self.sat_bmc),
-            ("ic3", self.ic3),
-            ("btormc", self.btormc),
-            ("pono", self.pono),
-            ("ric3", self.ric3),
-            ("ric3-bmc", self.ric3_bmc),
-        ]
-        .into_iter()
-        .filter_map(|(n, on)| on.then_some(n))
-        .collect()
+        Member::ALL
+            .into_iter()
+            .filter(|m| self.starts(*m))
+            .map(Member::name)
+            .collect()
     }
 
     /// What the shipped drivers start: [`ReachMembers::ALL`] with the owned IC3 decided by
@@ -2323,34 +2351,13 @@ fn clock_sweep_cause(wall_fired: bool, wall_ms: u128, origin: LimitOrigin) -> St
 
 /// Whether any member reached a definite verdict (a reachable or unreachable answer).
 fn any_definite(m: &Members) -> bool {
-    let definite = |v: Option<McVerdict>| matches!(v, Some(McVerdict::Violated | McVerdict::Safe));
-    [m.exact, m.native, m.interp, m.sat_bmc, m.ic3]
-        .iter()
-        .any(Option::is_some)
-        || [m.btormc, m.pono, m.ric3, m.ric3_bmc]
-            .into_iter()
-            .any(definite)
+    Member::ALL.into_iter().any(|x| m.verdict(x).is_some())
 }
 
 /// mununu#1039 — the members that were started, returned no verdict, and appear in none of the
 /// outcome's lists: the ones the portfolio's wall (or, since #1043, its run budget) stopped
 /// without a recorded cause.
 fn stopped_by_wall_unrecorded(started: &ReachMembers, m: &Members) -> Vec<&'static str> {
-    // A subprocess member's `Some(Unknown)` is no verdict. `settle_subprocess` records its timeout
-    // note on a clock stop (#1043), so the sweep only names one that settled before it saw
-    // the clock's cause.
-    let definite = |v: Option<McVerdict>| matches!(v, Some(McVerdict::Violated | McVerdict::Safe));
-    let ran: [(&'static str, bool, bool); 9] = [
-        ("exact", started.exact, m.exact.is_some()),
-        ("native", started.native, m.native.is_some()),
-        ("interp", started.interp, m.interp.is_some()),
-        ("sat-bmc", started.sat_bmc, m.sat_bmc.is_some()),
-        ("ic3", started.ic3, m.ic3.is_some()),
-        ("btormc", started.btormc, definite(m.btormc)),
-        ("pono", started.pono, definite(m.pono)),
-        ("ric3", started.ric3, definite(m.ric3)),
-        ("ric3-bmc", started.ric3_bmc, definite(m.ric3_bmc)),
-    ];
     let recorded = |name: &str| {
         m.refused
             .iter()
@@ -2358,9 +2365,14 @@ fn stopped_by_wall_unrecorded(started: &ReachMembers, m: &Members) -> Vec<&'stat
             .chain(&m.undecided)
             .any(|(n, _)| *n == name)
     };
-    ran.into_iter()
-        .filter(|&(name, on, has_verdict)| on && !has_verdict && !recorded(name))
-        .map(|(name, ..)| name)
+    Member::ALL
+        .into_iter()
+        // A subprocess member's `Some(Unknown)` is no verdict. `settle_subprocess` records its
+        // timeout note on a clock stop (#1043), so the sweep only names one that settled before
+        // it saw the clock's cause.
+        .filter(|x| started.starts(*x) && m.verdict(*x).is_none())
+        .map(Member::name)
+        .filter(|name| !recorded(name))
         .collect()
 }
 
@@ -3065,6 +3077,43 @@ mod tests {
     use super::*;
     use crate::adapter::btor2::cex_value::CexValue;
     use crate::adapter::btor2::parser;
+
+    /// mununu#966 — each member is reached by its own name and no other: `without` turns off one
+    /// flag, `verdict` reads one field, and the merge reports the names in the roster's order.
+    #[test]
+    fn x966_every_member_has_its_own_name_flag_and_result() {
+        let all: Vec<_> = Member::ALL.into_iter().map(Member::name).collect();
+        assert_eq!(ReachMembers::ALL.names(), all);
+        for (rank, member) in Member::ALL.into_iter().enumerate() {
+            assert_eq!(member_rank(member.name()), rank);
+            let left = ReachMembers::ALL.without(member.name()).names();
+            let expected: Vec<_> = all
+                .iter()
+                .copied()
+                .filter(|n| *n != member.name())
+                .collect();
+            assert_eq!(left, expected);
+        }
+        let answered = Members {
+            exact: Some(true),
+            native: Some(true),
+            interp: Some(true),
+            sat_bmc: Some(true),
+            ic3: Some(true),
+            btormc: Some(McVerdict::Violated),
+            pono: Some(McVerdict::Violated),
+            ric3: Some(McVerdict::Violated),
+            ric3_bmc: Some(McVerdict::Violated),
+            ..Members::default()
+        };
+        assert_eq!(collect(answered).reachable_by, all);
+        let undecided = Members {
+            pono: Some(McVerdict::Unknown),
+            ..Members::default()
+        };
+        assert!(!any_definite(&undecided));
+        assert_eq!(member_rank("cex"), usize::MAX);
+    }
 
     /// A stop flag already up for `cause`.
     fn raised(cause: StopCause) -> StopSignal {
