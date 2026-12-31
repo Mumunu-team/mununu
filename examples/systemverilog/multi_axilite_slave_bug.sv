@@ -1,7 +1,8 @@
-// AXI-Lite Write Slave — Buggy (Xilinx pattern)
+// AXI-Lite Write Slave — Buggy
 //
-// Based on the Xilinx Vivado AXI-lite slave template bug documented by
-// ZipCPU (zipcpu.com/formal/2019/04/16/axi-mistakes.html).
+// A constructed example of a defect class that ZipCPU describes for AXI slaves
+// (zipcpu.com/formal/2019/04/16/axi-mistakes.html). Not a copy of any vendor's
+// code and not a finding about a product.
 //
 // BUG: The slave's IDLE state accepts a new transaction (awvalid && wvalid)
 // without checking whether the previous response has been acknowledged

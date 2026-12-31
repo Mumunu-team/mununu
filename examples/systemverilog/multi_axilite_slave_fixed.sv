@@ -4,9 +4,8 @@
 // is pending (!pending). This prevents the slave from overwriting a
 // response that hasn't been acknowledged yet.
 //
-// Reference: ZipCPU's easyaxil.v pattern:
-//   assign axil_write_ready = awskd_valid && wskd_valid
-//                             && (!S_AXI_BVALID || S_AXI_BREADY);
+// The rule behind it: take a write only when the response channel is free, or
+// becomes free in the same cycle.
 
 module axilite_slave_fixed(
     input  logic clk,
