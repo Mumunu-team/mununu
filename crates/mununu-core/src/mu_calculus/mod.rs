@@ -35,6 +35,45 @@ pub use parity_game_3v::{
     clts_has_non_sharp_transitions, evaluate_3v_game, evaluate_3v_game_with_options,
 };
 pub use simplify::simplify;
+
+/// Every identifier `text` spells: the maximal runs of letters, digits and `_` that do not
+/// start with a digit, and for a dotted name (`a.b.c`) the whole of it as well.
+///
+/// For the code that writes a formula as TEXT around atoms it was given: the parser reads an
+/// identifier spelled like an enclosing fixpoint variable as that variable, so such code names
+/// its variables with [`fresh_variable`], away from these (mununu#1485).
+pub(crate) fn identifiers_in(text: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let is_part = |c: char| c.is_alphanumeric() || c == '_';
+    for dotted in text.split(|c: char| !(is_part(c) || c == '.')) {
+        for piece in dotted.split('.').chain(std::iter::once(dotted)) {
+            if piece.chars().next().is_some_and(|c| !c.is_numeric()) {
+                out.insert(piece.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// A fixpoint-variable name no identifier of `texts` spells: `base`, or `base_1`, `base_2`, …
+/// (mununu#1485). With no such identifier it is `base`, so a formula written around atoms
+/// that do not collide is spelled as it always was.
+pub(crate) fn fresh_variable(base: &str, texts: &[&str]) -> String {
+    let taken: std::collections::HashSet<String> =
+        texts.iter().flat_map(|text| identifiers_in(text)).collect();
+    if !taken.contains(base) {
+        return base.to_owned();
+    }
+    let mut n = 1usize;
+    loop {
+        let name = format!("{base}_{n}");
+        if !taken.contains(&name) {
+            return name;
+        }
+        n += 1;
+    }
+}
+
 pub use trit::{Trit, TritSet};
 
 /// Classification of a μ-calculus formula by its fixpoint structure.

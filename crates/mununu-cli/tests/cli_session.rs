@@ -3348,6 +3348,79 @@ fn write_synth_plants(
     Ok(path)
 }
 
+/// `context eval … --json` on `file`: the document.
+fn eval_json(
+    file: &Path,
+    automaton: &str,
+    formula: &str,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+    cmd.args([
+        "--quiet",
+        "context",
+        "eval",
+        "--automaton",
+        automaton,
+        "--formula",
+        formula,
+        "--json",
+    ]);
+    cmd.arg(file);
+    Ok(serde_json::from_slice(&cmd.output()?.stdout)?)
+}
+
+/// mununu#1485 — the answer of `context eval` and of `context synth` does not depend on the
+/// name of a state. The plant of the issue (`a` may go to the goal or to the bad state, `b` to
+/// the goal only) with the goal named `G1`, the name the translation of `ltl G (F …)` gave
+/// its own fixpoint variable, and `GF1` / `P2`, the names the game translation gives: the
+/// recurrence does not hold on every path of the plant (`eval` said `holds` for `G1`), and a
+/// controller exists that enables `b` alone (`synth` said `violated` for `G1` and `P2`). A
+/// recurrence of the bad state is unrealizable under every name.
+#[test]
+fn x1485_context_eval_and_synth_do_not_depend_on_the_name_of_a_state() -> Result<(), Box<dyn Error>>
+{
+    let temp = tempdir()?;
+    for goal in ["Win", "G1", "F2", "GF1", "P2"] {
+        let file = temp.path().join(format!("{goal}.ctxdsl"));
+        fs::write(
+            &file,
+            format!(
+                "context named {{
+                    alphabet {{ label a; label b; label u1; label x; }}
+                    automata {{ automaton P {{
+                        controllable {{ label a; label b; }}
+                        states {{ state S0 initial; state {goal}; state Bad; }}
+                        transitions {{
+                            transition S0 -> {goal} on label a;
+                            transition S0 -> Bad on label a;
+                            transition S0 -> {goal} on label b;
+                            transition {goal} -> S0 on label u1;
+                            transition Bad -> Bad on label x;
+                        }}
+                    }} }}
+                    mu_formulas {{
+                        formula recur {{ over P; body = ltl G (F ({goal})); }}
+                        formula recur_bad {{ over P; body = ltl G (F (Bad)); }}
+                    }}
+                }}"
+            ),
+        )?;
+        let doc = eval_json(&file, "P", "recur")?;
+        assert_eq!(doc["verdict"]["outcome"], "violated", "{goal}: {doc}");
+        let (code, doc) = synth_json(&file, "P", "recur", &[])?;
+        assert_eq!(code, 0, "{goal}: {doc}");
+        assert_eq!(doc["verdict"]["outcome"], "holds", "{goal}: {doc}");
+        assert_eq!(
+            doc["diagnostics"]["controller_check"], "enforces",
+            "{goal}: {doc}"
+        );
+        let (code, doc) = synth_json(&file, "P", "recur_bad", &[])?;
+        assert_eq!(code, 2, "{goal}: {doc}");
+        assert_eq!(doc["verdict"]["outcome"], "violated", "{goal}: {doc}");
+    }
+    Ok(())
+}
+
 /// `context synth … --json` on `file`: the exit code and the document.
 fn synth_json(
     file: &Path,

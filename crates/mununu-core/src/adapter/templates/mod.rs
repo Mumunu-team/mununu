@@ -488,7 +488,13 @@ impl TemplateRegistry {
 
         // Substitute ${PARAM} placeholders in the formula pattern; an RTL condition goes in
         // parentheses so `!${BAD}` negates the whole of `a && b`.
-        let mut formula = template.formula_pattern.clone();
+        // mununu#1485 — a fixpoint variable of the pattern that an argument spells (`X` for
+        // `TARGET = X`) is renamed first: the parser would read the argument as the variable.
+        let spelled: std::collections::HashSet<String> = effective_args
+            .values()
+            .flat_map(|value| crate::mu_calculus::identifiers_in(value))
+            .collect();
+        let mut formula = rename_captured_binders(&template.formula_pattern, &spelled);
         for (name, value) in &effective_args {
             let is_atom = template
                 .params
@@ -536,6 +542,73 @@ impl TemplateRegistry {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// `pattern` with every fixpoint variable that `spelled` contains renamed (`X` to `X_1`, or
+/// the first `X_<n>` nothing spells), everywhere but inside a `${PARAM}` placeholder.
+///
+/// SOUNDNESS: without it `reachable` with `TARGET = X` was `mu X. (X || <> X)`, which no state
+/// satisfies: an answer that depended on the name of a state (mununu#1485). Pinned by
+/// `x1485_a_template_variable_is_renamed_away_from_an_argument`.
+fn rename_captured_binders(pattern: &str, spelled: &std::collections::HashSet<String>) -> String {
+    let is_part = |c: char| c.is_alphanumeric() || c == '_';
+    // The tokens: identifiers, placeholders (kept whole), everything else.
+    let mut tokens: Vec<(bool, String)> = Vec::new();
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '$' && chars.get(i + 1) == Some(&'{') {
+            let end = (i..chars.len())
+                .find(|j| chars[*j] == '}')
+                .unwrap_or(chars.len() - 1);
+            tokens.push((false, chars[i..=end].iter().collect()));
+            i = end + 1;
+        } else if is_part(c) {
+            let end = (i..chars.len())
+                .find(|j| !is_part(chars[*j]))
+                .unwrap_or(chars.len());
+            tokens.push((true, chars[i..end].iter().collect()));
+            i = end;
+        } else {
+            tokens.push((false, c.to_string()));
+            i += 1;
+        }
+    }
+    let identifiers: Vec<&str> = tokens
+        .iter()
+        .filter(|(is_identifier, _)| *is_identifier)
+        .map(|(_, text)| text.as_str())
+        .collect();
+    let binders: std::collections::BTreeSet<&str> = identifiers
+        .windows(2)
+        .filter(|pair| matches!(pair[0], "mu" | "nu" | "μ" | "ν"))
+        .map(|pair| pair[1])
+        .filter(|binder| spelled.contains(*binder))
+        .collect();
+    if binders.is_empty() {
+        return pattern.to_owned();
+    }
+    let renamed: HashMap<&str, String> = binders
+        .iter()
+        .map(|binder| {
+            let mut n = 1usize;
+            loop {
+                let name = format!("{binder}_{n}");
+                if !spelled.contains(&name) && !identifiers.contains(&name.as_str()) {
+                    return (*binder, name);
+                }
+                n += 1;
+            }
+        })
+        .collect();
+    tokens
+        .iter()
+        .map(|(is_identifier, text)| match renamed.get(text.as_str()) {
+            Some(name) if *is_identifier => name.as_str(),
+            _ => text.as_str(),
+        })
+        .collect()
+}
 
 fn validate_param_value(param: &TemplateParam, value: &str) -> Result<(), TemplateError> {
     match &param.param_type {
@@ -671,6 +744,62 @@ mod tests {
             reg.templates.len() >= 7,
             "expected at least 7 built-in templates, got {}",
             reg.templates.len()
+        );
+    }
+
+    /// mununu#1485 — an argument spelled like a fixpoint variable of the pattern is an atom,
+    /// not the variable: every built-in template, with every argument named after each of
+    /// its pattern's variables, has as many atoms as under a neutral name.
+    #[test]
+    fn x1485_a_template_variable_is_renamed_away_from_an_argument() {
+        use crate::mu_calculus::Node;
+        let reg = TemplateRegistry::builtin();
+        let atoms = |formula: &str| -> usize {
+            crate::mu_calculus::parser::parse(formula)
+                .unwrap_or_else(|e| panic!("`{formula}`: {e:?}"))
+                .nodes()
+                .iter()
+                .filter(|n| matches!(n, Node::Predicate(_)))
+                .count()
+        };
+        let mut cells = 0;
+        for id in reg.ids() {
+            let template = &reg.templates[&id];
+            let with = |value: &str| -> Option<String> {
+                let args = template
+                    .params
+                    .iter()
+                    .map(|p| (p.name.clone(), value.to_owned()))
+                    .collect();
+                reg.instantiate(&TemplateRef {
+                    template: id.clone(),
+                    args,
+                })
+                .ok()
+                .map(|i| i.formula)
+            };
+            // A template whose parameters are not atoms (a label, a number) is not in scope.
+            let Some(neutral) = with("qq") else { continue };
+            if crate::mu_calculus::parser::parse(&neutral).is_err() {
+                continue;
+            }
+            for name in ["X", "Y", "Z", "W", "X_1"] {
+                let Some(formula) = with(name) else { continue };
+                assert_eq!(
+                    atoms(&formula),
+                    atoms(&neutral),
+                    "template `{id}` with every argument `{name}`: `{formula}`"
+                );
+                cells += 1;
+            }
+        }
+        assert!(cells >= 40, "{cells} cells");
+        assert_eq!(
+            rename_captured_binders(
+                "nu X. ((!${X} || mu Y. (${RESPONSE} || <> Y)) && [] X)",
+                &["X".to_owned(), "X_1".to_owned()].into_iter().collect()
+            ),
+            "nu X_2. ((!${X} || mu Y. (${RESPONSE} || <> Y)) && [] X_2)"
         );
     }
 

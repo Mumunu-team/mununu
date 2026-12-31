@@ -41,7 +41,7 @@ pub fn translate_universal(ltl: &LtlFormula) -> Result<Formula, TranslationError
 ///
 /// > Source of truth: this function — surface: (CLI+API), through `@mununu_guarantee ltl …`.
 pub fn translate_universal_text(ltl: &LtlFormula) -> Result<String, TranslationError> {
-    let mut fresh = 0usize;
+    let mut fresh = Fresh::for_formula(ltl);
     let text = universal(&nnf(ltl, false), &mut fresh, &[])?;
     crate::mu_calculus::parser::parse(&text).map_err(|e| TranslationError::Translation {
         message: format!("internal: the universal translation `{text}` does not parse: {e:?}"),
@@ -59,7 +59,7 @@ pub fn translate_universal_fair(
     ltl: &LtlFormula,
     fairness: &[crate::verify::fairness::Assumption],
 ) -> Result<Formula, TranslationError> {
-    let mut fresh = 0usize;
+    let mut fresh = Fresh::for_formula(ltl);
     let text = universal(&nnf(ltl, false), &mut fresh, fairness)?;
     crate::mu_calculus::parser::parse(&text).map_err(|e| TranslationError::Translation {
         message: format!("internal: the universal translation `{text}` does not parse: {e:?}"),
@@ -116,7 +116,7 @@ pub fn translate_universal_fair(
 pub fn translate_game(ltl: &LtlFormula) -> Result<Option<Formula>, TranslationError> {
     // The path translation decides what is an `ltl` formula at all (and names what is not).
     translate_universal(ltl)?;
-    let mut fresh = 0usize;
+    let mut fresh = Fresh::for_formula(ltl);
     let Some(text) = game(&nnf(ltl, false), &mut fresh) else {
         return Ok(None);
     };
@@ -127,20 +127,80 @@ pub fn translate_game(ltl: &LtlFormula) -> Result<Option<Formula>, TranslationEr
         })
 }
 
+/// The names of the fixpoint variables a translation introduces (mununu#1485).
+///
+/// The translations below write μ-calculus TEXT, and the formula parser reads an identifier
+/// that is spelled like an enclosing fixpoint variable as that variable. A variable named
+/// `G1` therefore captured an atom `G1` of the user's formula: `ltl G (F (G1))` over a state
+/// named `G1` became `nu G1. ((mu F2. (G1 || …)) && [] G1)`, which holds in every state. So a
+/// variable is never given a name the formula's atoms spell: the counter moves on past it.
+/// With no such atom the names are the ones they always were (`G1`, `F2`, …).
+// SOUNDNESS: without this an answer depended on the names of the states: a false `holds` of
+// `context eval` and a false `violated` / `holds` of `context synth`. Cases (every prefix a
+// translation uses × the every-path, fair and game translations) and the tests that pin
+// them: `x1485_a_fixpoint_variable_never_captures_an_atom` here,
+// `x1485_an_answer_does_not_depend_on_the_names_of_the_states` in `tests/ctxdsl`.
+pub(crate) struct Fresh {
+    counter: usize,
+    taken: std::collections::HashSet<String>,
+}
+
+impl Fresh {
+    fn for_formula(ltl: &LtlFormula) -> Self {
+        let mut taken = std::collections::HashSet::new();
+        atoms_of(ltl, &mut taken);
+        Fresh { counter: 0, taken }
+    }
+
+    /// The next variable with this prefix that no atom of the formula spells.
+    fn var(&mut self, prefix: &str) -> String {
+        loop {
+            self.counter += 1;
+            let name = format!("{prefix}{}", self.counter);
+            if !self.taken.contains(&name) {
+                return name;
+            }
+        }
+    }
+}
+
+/// Every identifier the atoms of `f` spell, into `out`.
+fn atoms_of(f: &LtlFormula, out: &mut std::collections::HashSet<String>) {
+    use LtlFormula as L;
+    match f {
+        L::True | L::False => {}
+        L::Predicate(p) => out.extend(crate::mu_calculus::identifiers_in(p)),
+        L::Not(a)
+        | L::Next(a)
+        | L::Always(a)
+        | L::Eventually(a)
+        | L::Recurrence(a)
+        | L::Stabilization(a) => atoms_of(a, out),
+        L::And(x, y) | L::Or(x, y) | L::Implies(x, y) => {
+            atoms_of(x, out);
+            atoms_of(y, out);
+        }
+        L::Until { left, right } | L::WeakUntil { left, right } | L::Release { left, right } => {
+            atoms_of(left, out);
+            atoms_of(right, out);
+        }
+        L::Response { trigger, response } => {
+            atoms_of(trigger, out);
+            atoms_of(response, out);
+        }
+    }
+}
+
 /// The controllable-predecessor step, as the formula parser reads it.
 const CPRE: &str = "[(ctrl = controllable)]";
 
 /// The game reading of an NNF formula as μ-calculus text; `None` outside the fragment of
 /// [`translate_game`].
-fn game(f: &LtlFormula, fresh: &mut usize) -> Option<String> {
+fn game(f: &LtlFormula, fresh: &mut Fresh) -> Option<String> {
     use LtlFormula as L;
     if is_propositional(f) {
         return Some(prop(f));
     }
-    let mut var = |p: &str| {
-        *fresh += 1;
-        format!("{p}{}", *fresh)
-    };
     Some(match f {
         L::And(x, y) if is_propositional(x) => format!("({} && {})", prop(x), game(y, fresh)?),
         L::And(x, y) if is_propositional(y) => format!("({} && {})", game(x, fresh)?, prop(y)),
@@ -148,16 +208,16 @@ fn game(f: &LtlFormula, fresh: &mut usize) -> Option<String> {
         L::Or(x, y) if is_propositional(y) => format!("({} || {})", game(x, fresh)?, prop(y)),
         L::Next(a) => format!("({CPRE} {})", game(a, fresh)?),
         L::Always(a) if is_propositional(a) => {
-            let x = var("G");
+            let x = fresh.var("G");
             format!("(nu {x}. ({} && {CPRE} {x}))", prop(a))
         }
         // `<> true` as in the path reading: a deadlock reaches nothing.
         L::Eventually(a) if is_propositional(a) => {
-            let x = var("F");
+            let x = fresh.var("F");
             format!("(mu {x}. ({} || (({CPRE} {x}) && (<> true))))", prop(a))
         }
         L::Until { left, right } if is_propositional(left) && is_propositional(right) => {
-            let x = var("U");
+            let x = fresh.var("U");
             format!(
                 "(mu {x}. ({} || ({} && (({CPRE} {x}) && (<> true)))))",
                 prop(right),
@@ -165,7 +225,7 @@ fn game(f: &LtlFormula, fresh: &mut usize) -> Option<String> {
             )
         }
         L::WeakUntil { left, right } if is_propositional(left) && is_propositional(right) => {
-            let x = var("W");
+            let x = fresh.var("W");
             format!(
                 "(nu {x}. (({q} || {p}) && ({q} || ({CPRE} {x}))))",
                 q = prop(right),
@@ -177,7 +237,7 @@ fn game(f: &LtlFormula, fresh: &mut usize) -> Option<String> {
             let L::Eventually(b) = &**a else {
                 return None;
             };
-            let y = var("GF");
+            let y = fresh.var("GF");
             format!("(nu {y}. {})", progress(&prop(b), &y, fresh))
         }
         // mununu#1427 — response `G (c || F b)` (`G (a -> F b)` after NNF, `c = !a`).
@@ -193,7 +253,7 @@ fn game(f: &LtlFormula, fresh: &mut usize) -> Option<String> {
                 }
                 _ => return None,
             };
-            let y = var("GR");
+            let y = fresh.var("GR");
             format!(
                 "(nu {y}. (({} || {}) && ({CPRE} {y})))",
                 prop(c),
@@ -206,9 +266,8 @@ fn game(f: &LtlFormula, fresh: &mut usize) -> Option<String> {
 
 /// `μX. ((b ∧ Cpre(Y)) ∨ (Cpre(X) ∧ <>true))`: the controller forces a `b`-state from which it
 /// can step back into `y`. Shared by the recurrence and the response game.
-fn progress(b: &str, y: &str, fresh: &mut usize) -> String {
-    *fresh += 1;
-    let x = format!("P{}", *fresh);
+fn progress(b: &str, y: &str, fresh: &mut Fresh) -> String {
+    let x = fresh.var("P");
     format!("(mu {x}. (({b} && ({CPRE} {y})) || (({CPRE} {x}) && (<> true))))")
 }
 
@@ -347,17 +406,13 @@ fn outside(f: &LtlFormula, why: &str) -> TranslationError {
 
 fn universal(
     f: &LtlFormula,
-    fresh: &mut usize,
+    fresh: &mut Fresh,
     fairness: &[crate::verify::fairness::Assumption],
 ) -> Result<String, TranslationError> {
     use LtlFormula as L;
     if is_propositional(f) {
         return Ok(prop(f));
     }
-    let mut var = |p: &str| {
-        *fresh += 1;
-        format!("{p}{}", *fresh)
-    };
     Ok(match f {
         L::And(x, y) => format!(
             "({} && {})",
@@ -378,14 +433,14 @@ fn universal(
         }
         L::Next(a) => format!("([] {})", universal(a, fresh, fairness)?),
         L::Always(a) => {
-            let x = var("G");
+            let x = fresh.var("G");
             format!("(nu {x}. ({} && [] {x}))", universal(a, fresh, fairness)?)
         }
         L::Eventually(a) if is_propositional(a) && !fairness.is_empty() => {
             crate::verify::fairness::fair_af(&prop(a), fairness)
         }
         L::Eventually(a) if is_propositional(a) => {
-            let x = var("F");
+            let x = fresh.var("F");
             format!("(mu {x}. ({} || (([] {x}) && (<> true))))", prop(a))
         }
         L::Eventually(_) => {
@@ -394,7 +449,7 @@ fn universal(
         L::Until { left, right }
             if is_propositional(left) && is_propositional(right) && !fairness.is_empty() =>
         {
-            let x = var("W");
+            let x = fresh.var("W");
             format!(
                 "((nu {x}. (({q} || {p}) && ({q} || ([] {x})))) && {})",
                 crate::verify::fairness::fair_af(&prop(right), fairness),
@@ -403,7 +458,7 @@ fn universal(
             )
         }
         L::Until { left, right } if is_propositional(left) && is_propositional(right) => {
-            let x = var("U");
+            let x = fresh.var("U");
             format!(
                 "(mu {x}. ({} || ({} && (([] {x}) && (<> true)))))",
                 prop(right),
@@ -415,7 +470,7 @@ fn universal(
         // as a weak-until block (`bad_monitor::weak_until_parts`), so a VIOLATED `G (a -> X (!a W
         // b))` ships its counterexample path like any other safety row.
         L::WeakUntil { left, right } if is_propositional(left) && is_propositional(right) => {
-            let x = var("W");
+            let x = fresh.var("W");
             format!(
                 "(nu {x}. (({q} || {p}) && ({q} || ([] {x}))))",
                 q = prop(right),
@@ -465,6 +520,99 @@ mod tests {
 
     fn t(s: &str) -> Result<Formula, TranslationError> {
         translate_universal(&parse(s).expect("LTL parses"))
+    }
+
+    /// mununu#1485 — what varies: the translation (every path, fair paths, game) × the shape
+    /// (every prefix a variable is named with) × the name of the atom. An atom is an atom
+    /// whatever it is called: the translation of a shape has as many atoms and as many
+    /// variable occurrences under a name a translation gives a variable (`G1`, `F2`, `P2`,
+    /// `GF1`, `Z`, `Y0`, …) as under a name it never gives.
+    #[test]
+    fn x1485_a_fixpoint_variable_never_captures_an_atom() {
+        use crate::mu_calculus::Node;
+        use crate::verify::fairness::Assumption;
+        let shapes = [
+            "G (A)",
+            "F (A)",
+            "(A) U (B)",
+            "(A) W (B)",
+            "(A) R (B)",
+            "G (F (A))",
+            "G ((A) -> F (B))",
+            "X (F (A))",
+            "(A) || (F (B))",
+            "(G (A)) && (F (B))",
+            "G ((A) -> X ((B) W (A)))",
+            "G (F ((A) || (B)))",
+        ];
+        let names = [
+            "G1", "G2", "G3", "F1", "F2", "F3", "U1", "U2", "W1", "W2", "W3", "GF1", "GR1", "P1",
+            "P2", "P3", "Z", "Z_1", "Y0", "Y1", "W", "W_1",
+        ];
+        let count = |f: &Formula| -> (usize, usize) {
+            let atoms = f
+                .nodes()
+                .iter()
+                .filter(|n| matches!(n, Node::Predicate(_)))
+                .count();
+            let variables = f
+                .nodes()
+                .iter()
+                .filter(|n| matches!(n, Node::Variable(_)))
+                .count();
+            (atoms, variables)
+        };
+        let fair = [
+            Assumption::State {
+                atom: "Y0".to_owned(),
+            },
+            Assumption::State {
+                atom: "Z".to_owned(),
+            },
+        ];
+        type Translation<'a> = (&'a str, Box<dyn Fn(&LtlFormula) -> Option<Formula> + 'a>);
+        let translations: [Translation<'_>; 3] = [
+            ("every path", Box::new(|f| translate_universal(f).ok())),
+            (
+                "fair paths",
+                Box::new(|f| translate_universal_fair(f, &fair).ok()),
+            ),
+            ("game", Box::new(|f| translate_game(f).ok().flatten())),
+        ];
+        let mut cells = 0;
+        for (which, translate) in &translations {
+            for shape in shapes {
+                let spell = |a: &str, b: &str| shape.replace('A', a).replace('B', b);
+                let neutral = parse(&spell("qa", "qb")).expect("LTL parses");
+                let Some(expected) = translate(&neutral).map(|f| count(&f)) else {
+                    continue;
+                };
+                for a in names {
+                    for b in names {
+                        if a == b {
+                            continue;
+                        }
+                        let text = spell(a, b);
+                        let formula = parse(&text).expect("LTL parses");
+                        let found = translate(&formula)
+                            .map(|f| count(&f))
+                            .unwrap_or_else(|| panic!("{which}: `{text}` is not translated"));
+                        assert_eq!(
+                            found, expected,
+                            "{which}: `{text}` has (atoms, variable occurrences) {found:?}, \
+                             and {expected:?} under neutral names"
+                        );
+                        cells += 1;
+                    }
+                }
+            }
+        }
+        assert!(cells > 10_000, "{cells} cells");
+        // With no colliding atom the names are the ones they always were.
+        assert_eq!(
+            translate_universal_text(&parse("G (F (a))").expect("parses")).expect("translates"),
+            "(nu G1. ((mu F2. (a || (([] F2) && (<> true)))) && [] G1))"
+        );
     }
 
     #[test]
