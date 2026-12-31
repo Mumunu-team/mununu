@@ -18,7 +18,7 @@
 #
 # The properties are evaluated on the hand-authored models, as validate.sh
 # does: they carry the formulas. The auto-extracted firmware.ctxdsl /
-# firmware_buggy.ctxdsl hold automata only (mununu#1361).
+# firmware_buggy.ctxdsl hold the extracted `Driver` automaton and no formula.
 #
 # Per CLAUDE.md Claims Integrity Rule 2, this script is wired so the PR
 # comment always starts with the planted-bug disclosure. The demo is a
