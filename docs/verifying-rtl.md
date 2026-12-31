@@ -84,14 +84,15 @@ mununu btor2 verify-liveness --fairness design.btor2 \
     --fairness "fair_1 == 1" --fairness "fair_2 == 1"
 ```
 
-### The proof fallback: k-liveness after l2s (Track V, 2026-11)
+### The proof step: k-liveness before and after l2s (Track V, 2026-11; mununu#1211)
 
-> Source of truth: [`response_kliveness`](../crates/mununu-core/src/adapter/liveness_rescue.rs#L619) · [`emit_response_kliveness_monitor`](../crates/mununu-core/src/adapter/btor2/kliveness_monitor.rs#L124) · [`kliveness_ladder`](../crates/mununu-core/src/adapter/btor2/kliveness_monitor.rs#L339) · [`member_notes`](../crates/mununu-core/src/adapter/liveness_rescue.rs#L579) — surface: CLI+API (`btor2 verify-liveness` in all three forms, `sv verify-liveness`, `POST /api/v1/btor2/verify-liveness`, `POST /api/v1/sv/verify-liveness`)
+> Source of truth: [`response_kliveness`](../crates/mununu-core/src/adapter/liveness_rescue.rs#L768) · [`kliveness_before_l2s`](../crates/mununu-core/src/adapter/liveness_rescue.rs#L573) · [`emit_response_kliveness_monitor`](../crates/mununu-core/src/adapter/btor2/kliveness_monitor.rs#L124) · [`kliveness_ladder`](../crates/mununu-core/src/adapter/btor2/kliveness_monitor.rs#L339) · [`member_notes`](../crates/mununu-core/src/adapter/liveness_rescue.rs#L728) — surface: CLI+API (`btor2 verify-liveness` in all three forms, `sv verify-liveness`, `POST /api/v1/btor2/verify-liveness`, `POST /api/v1/sv/verify-liveness`)
 
 l2s is complete but its proofs are hard: the safety checker has to find an invariant over the
-design and a shadow copy of it. When l2s leaves a response row **undecided**, every verb above now
-tries a second, proof-only method before reporting `unknown`. It is the k-liveness bound of the
-justice verb's `kliveness` rung, applied to the response shape:
+design and a shadow copy of it. Every verb above also has a second, proof-only method: the
+k-liveness bound of the justice verb's `kliveness` rung, applied to the response shape. It runs
+twice: its first three bounds (`k = 1, 3, 15`) **before** l2s, under a limit of 3 s, and the rest
+of its ladder **after** l2s when l2s leaves the row undecided.
 
 - **The monitor** is the Büchi automaton for the violation `F(request ∧ G ¬grant)`. A fresh
   input picks ("commits to") one request. The commitment dies for good the first time a grant
@@ -104,10 +105,18 @@ justice verb's `kliveness` rung, applied to the response shape:
   request ungranted forever: the property holds on the concrete design. A bound that is reachable
   is a long-pending request, not a counterexample, so this method never reports `violated`; the
   lasso side stays with l2s.
-- **Only on an undecided row.** A row l2s decides never reaches it, so its verdict and time are
-  unchanged. An undecided row pays at most the ladder: each width runs under the members' 60 s
-  cap, and the ladder stops at the first width no member decides.
-- **The report.** A proof reads `"decided_by": ["kliveness", "k=15", "ric3"]`. An undecided row
+- **Before l2s, three bounds in at most 3 s** (mununu#1211). A bound proved there is the row's
+  verdict and l2s does not run: a design whose request reads a wide datapath register used to
+  wait out l2s's 60 s member budgets before a proof that takes a second or two. A bound found
+  reachable there is not tried again later. On a violated row this step costs under a second
+  before l2s finds the lasso. The 3 s is a limit of mununu's own, not a setting. Without rIC3
+  and Pono the step proves little (native k-induction alone left `k = 3` undecided on the
+  smallest test design) and l2s decides as before.
+- **After l2s, the rest of the ladder, only on an undecided row.** Each width runs under the
+  members' 60 s cap, and the ladder stops at the first width no member decides.
+- **The report.** A proof reads `"decided_by": ["kliveness", "k=15", "ric3"]`, whichever of the
+  two steps found it; a holding row l2s would also have proved now usually names k-liveness,
+  because the early step got there first. An undecided row
   now carries `notes`: each member's refusal or budget abstention, and the k-liveness note
   (which bounds it tried, `k=… reachable` / `k=… undecided`). Before this change the response verbs
   reported only `decided_by`, so an undecided row looked the same whether every member refused the
@@ -119,20 +128,20 @@ planner-wiring step, measured separately.
 **Where the fallback adds reach** (mununu#1145). The wall-class matrix carries a response family,
 `response_fallback_marginal_reach` in `crates/mununu-core/tests/wall_class_matrix.rs`: a timed
 handshake (`AG(pending == 1 -> AF ack == 1)`, acknowledged `n` cycles after the request), alone or
-with a 32-bit register `acc` beside it, and three columns. Measured 2026-12-30 on `eb5d2ffb` plus
-the change of mununu#1210, debug build in `mununu-sva`; `H` holds, `V` violated, `⊥` undecided:
+with a 32-bit register `acc` beside it, and three columns. Measured 2026-12-31 on `23249674` plus
+the change of mununu#1211, debug build in `mununu-sva`; `H` holds, `V` violated, `⊥` undecided:
 
 | row | what it is | oracle | l2s alone | fallback alone | shipped |
 |---|---|---|---|---|---|
-| `hs_n10` | the handshake, `n = 10` | holds | H 2 s | H `k=15` 1 s | H 1 s |
-| `hs_add32_n10` | an adder over a free input beside it | holds | H 1 s | H `k=15` 1 s | H 1 s |
-| `hs_midsq32_n10` | a mid-square multiplier beside it | holds | H 1 s | H `k=15` 1 s | H 1 s |
-| `hs_gated_midsq32_n10` | the request is taken only while `acc[0]` is set | holds | ⊥ 61 s | H `k=15` 2 s | **H 61 s** |
+| `hs_n10` | the handshake, `n = 10` | holds | H 1 s | H `k=15` 1 s | H `k=15` 1 s |
+| `hs_add32_n10` | an adder over a free input beside it | holds | H 1 s | H `k=15` 1 s | H `k=15` 1 s |
+| `hs_midsq32_n10` | a mid-square multiplier beside it | holds | H 1 s | H `k=15` 1 s | H `k=15` 1 s |
+| `hs_gated_midsq32_n10` | the request is taken only while `acc[0]` is set | holds | ⊥ 61 s | H `k=15` 2 s | **H `k=15` 2 s** |
 | `hs_midsq32_n200` | `n = 200` beside the multiplier | holds | ⊥ 60 s | ⊥ 61 s | ⊥ 121 s |
-| `hs_stall_n10` | the counter advances only on a free `go` | violated | V 0 s | ⊥ 57 s | V 0 s |
-| `hs_stall_midsq32_n10` | the same beside the multiplier | violated | V 0 s | ⊥ 64 s | V 0 s |
-| `hs_stall_fair_n10` | the same under `GF go == 1` | holds | H 1 s | H `k=15` 1 s | H 1 s |
-| `hs_stall_fair_midsq32_n10` | the same beside the multiplier | holds | H 1 s | H `k=15` 1 s | H 1 s |
+| `hs_stall_n10` | the counter advances only on a free `go` | violated | V 0 s | ⊥ 58 s | V 1 s |
+| `hs_stall_midsq32_n10` | the same beside the multiplier | violated | V 0 s | ⊥ 64 s | V 1 s |
+| `hs_stall_fair_n10` | the same under `GF go == 1` | holds | H 1 s | H `k=15` 1 s | H `k=15` 1 s |
+| `hs_stall_fair_midsq32_n10` | the same beside the multiplier | holds | H 1 s | H `k=15` 1 s | H `k=15` 1 s |
 
 How to read it:
 
@@ -143,18 +152,22 @@ How to read it:
   violated one was `unknown` on the verb, because the loop it accepted also had to repeat `acc`.
 - **The fallback proves one row l2s leaves undecided** (bold): on `hs_gated_midsq32_n10` the
   multiplier is in the cone, so that row is the fallback's own reach.
-- **A proof by the fallback costs l2s's budgets first**: about a minute before a proof that takes
-  one or two seconds (mununu#1211).
+- **That proof no longer waits for l2s** (mununu#1211): `k = 15` is one of the three bounds tried
+  first, so the row answers in 2 s where it took 61 s. With the bounds measured one by one
+  (`response_early_ladder_cost_1211`, the same file), the three early bounds take 0.6–0.7 s on a
+  violated row and 0.8 s on the row that stays undecided.
 - **One row stays undecided.** With `n = 200` the ladder shows `k=15` reachable and no member
   decides `k=255`, and l2s does not close its proof in its budgets.
-- **On a violated row the fallback only spends time**: it climbs every width. The shipped order
-  never runs it there when l2s finds the lasso.
+- **On a violated row the ladder only spends time**: run alone it climbs every width for about a
+  minute. The shipped order runs its first three bounds there (under a second) and then l2s, which
+  finds the lasso.
 
 engine: l2s monitor decided as `bad`-reachability by the full reach portfolio (exact ROBDD,
 native BMC / k-induction, interpolation, owned SAT BMC and IC3, btormc, Pono, rIC3; subprocess
 members at 60 s), role: complete decider. Fallback: the commit-and-count monitor decided by rIC3
 in its portfolio mode, Pono `ic3bits` or native k-induction, widths 1 to 16 bits, role: HOLDS-only
-decider. Every fallback proof in the table was rIC3's.
+decider; its first three widths run before l2s under 3 s. Every k-liveness proof in the table was
+rIC3's.
 
 ### `btor2 verify-recoverability` — recoverability `AG EF good`
 
