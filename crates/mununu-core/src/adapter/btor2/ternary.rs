@@ -356,8 +356,9 @@ impl<'a> Sim<'a> {
     /// The bits of every node in one cycle: `state` gives the registers, `held` the inputs
     /// that are tied (by node id); every other input, a register `state` does not list, a
     /// memory the simulation does not follow and what reads one are unknown. `held` may also name a constant (an input a
-    /// pin has already rewritten, read at its other level) or a register (one kept at a
-    /// value): the node has the given bits.
+    /// pin has already rewritten, read at its other level), a register (one kept at a
+    /// value) or an operator (a condition read at one value, mununu#1464): the node has the
+    /// given bits, and what reads it is evaluated from them.
     // SOUNDNESS: a bit is given a value only when it has that value whatever the unknown bits
     // are, operator by operator (the rules below; an operator with no rule is unknown unless
     // every operand bit is known, and is then evaluated by the explicit evaluator's
@@ -376,10 +377,11 @@ impl<'a> Sim<'a> {
                 continue;
             };
             let word = match &line.node {
-                Node::Const { .. } | Node::Input { .. } | Node::State { .. }
-                    if held
-                        .get(&line.nid)
-                        .is_some_and(|w| w.len() == width as usize) =>
+                // Any node: an operator held at a value is a condition asked "what if it
+                // were this" (mununu#1464, `held_in_reset::load_condition_sites`).
+                _ if held
+                    .get(&line.nid)
+                    .is_some_and(|w| w.len() == width as usize) =>
                 {
                     held[&line.nid].clone()
                 }

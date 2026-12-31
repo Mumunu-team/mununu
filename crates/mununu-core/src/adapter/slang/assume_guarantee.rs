@@ -205,6 +205,47 @@ pub fn guard_with_disable(body: &str, disable: &str, existential: bool) -> Resul
     })
 }
 
+/// mununu#1465 (round 6) — `body` with every boolean block replaced by `false`: what is left of
+/// a property body when nothing is known of what it says, only where it looks. Guarded by a
+/// kept `disable iff` ([`guard_with_disable`]) it reads "the disable is true at a cycle this
+/// attempt looks at, on every way the attempt can go", which is the question of whether an
+/// attempt can run to its end un-aborted. `Err` for a shape [`guard_with_disable`] refuses.
+// SOUNDNESS: a block stands in a positive position of the body (a negation is inside a block,
+// never around a modality), so the body is monotone in each block and `false` gives the
+// strongest body there is: when the guarded result holds, the guarded body holds whatever its
+// blocks say. Test: `x1465_the_body_with_every_block_false_is_the_strongest_body`.
+pub fn with_every_block_false(body: &str) -> Result<String, String> {
+    fn walk(f: &Formula, id: NodeId) -> Result<String, String> {
+        if is_boolean(f, id) {
+            return Ok("false".to_string());
+        }
+        Ok(match f.node(id) {
+            Node::Variable(v) => f.var(*v).name.clone(),
+            Node::Not(_) => return Err("a negated modality".to_string()),
+            Node::And(a, b) => format!("({} && {})", walk(f, *a)?, walk(f, *b)?),
+            Node::Or(a, b) => format!("({} || {})", walk(f, *a)?, walk(f, *b)?),
+            Node::Modal {
+                kind,
+                guard,
+                target,
+            } => {
+                if *guard != Guard::default() {
+                    return Err("a guarded modality".to_string());
+                }
+                let op = if *kind == ModalKind::Box { "[]" } else { "<>" };
+                format!("{op} {}", walk(f, *target)?)
+            }
+            Node::Mu { var, body } => format!("(mu {}. ({}))", f.var(*var).name, walk(f, *body)?),
+            Node::Nu { var, body } => format!("(nu {}. ({}))", f.var(*var).name, walk(f, *body)?),
+            // A boolean: taken by the test above.
+            Node::True | Node::False | Node::Predicate(_) => "false".to_string(),
+        })
+    }
+    let f = crate::mu_calculus::parser::parse(body)
+        .map_err(|e| format!("formula does not parse: {e}"))?;
+    walk(&f, f.root())
+}
+
 /// Whether guarding the boolean blocks of `id` already settles it at the attempt's start when the
 /// guard fires: a guarded block there is true (universal) or false (existential), so a disjunction
 /// needs one such side and a conjunction both — dually for the existential reading.
@@ -295,6 +336,47 @@ mod tests {
             let once = printed(s);
             assert_eq!(printed(&once), once, "{s}");
         }
+    }
+
+    /// mununu#1465 (round 6) — what varies is the shape of the body; the cases are the shapes
+    /// the translator writes for an `assert`.
+    #[test]
+    fn x1465_the_body_with_every_block_false_is_the_strongest_body() {
+        for (body, want) in [
+            // A boolean: `st != 3`.
+            ("(st != 3)", "false"),
+            // `a |-> c`, `a |=> c`.
+            ("((!(a)) || c)", "false"),
+            ("((!(a)) || [] c)", "(false || [] false)"),
+            // `a ##1 b |=> c`.
+            (
+                "((!(a)) || [] ((!(b)) || [] c))",
+                "(false || [] (false || [] false))",
+            ),
+            // `a |-> s_eventually c`.
+            (
+                "((!(a)) || (mu Y. (c || [] Y)))",
+                "(false || (mu Y. ((false || [] Y))))",
+            ),
+            // Two members.
+            ("((x == 1) && [] (y == 2))", "(false && [] false)"),
+        ] {
+            assert_eq!(
+                printed(&with_every_block_false(body).expect("a body")),
+                printed(want),
+                "{body}"
+            );
+        }
+        // Under the disable: `disable iff (tog) go |=> st != 3` asks "the disable is true at
+        // the first cycle or at the second, of every attempt".
+        let asked = with_every_block_false("((!(go)) || [] (st != 3))")
+            .and_then(|b| guard_with_disable(&b, "tog", false))
+            .expect("guarded");
+        assert_eq!(
+            printed(&asked),
+            printed("((tog || false) || [] (tog || false))")
+        );
+        assert!(with_every_block_false("(!([] (a)))").is_err());
     }
 
     #[test]
