@@ -1117,6 +1117,7 @@ The seams and controls:
 | the cone is over the bit cap | `skip-over-cap-reason` | already correct |
 | a latency bound, a deadline, a cancellation, a refused input atom, a declined reach restriction, any reason the classifier does not know (a cube skip) | no explaining note; it used to get `skip-diameter-bound` when the cone held a counter | mununu#1162 |
 | a skipped row the exact engine decides | `exact-skip-rescue` quotes the row's reason and carries the property; it used to say "(no atoms)" for every row | mununu#1333 |
+| the `held-in-reset` note of a register written under an enable, on a design with a wide divider somewhere | the divider is named as the driver of the enable only when it is in the cone of the register that waits on it; it was named whatever it drove, a blinker of another block included | mununu#1478, `x1478_the_divider_named_is_one_that_drives_the_enable` |
 
 **Enumerating test:** `x1162_a_skipped_row_is_explained_by_its_own_abstention` (exhaustive over `AbstentionKind`); `rescue_skipped_via_exact_decides_atomless_no_deadlock` for the rescue's note.
 

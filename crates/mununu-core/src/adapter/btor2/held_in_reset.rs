@@ -1604,11 +1604,7 @@ impl FrozenByTies {
             through: self.names(through),
             assumed_by: self.assumed_by(&tie.label),
             strength: self.strength(&tie.label),
-            unfollowed: if through.is_empty() {
-                Vec::new()
-            } else {
-                self.names(&self.not_followed)
-            },
+            unfollowed: self.unfollowed_behind(through),
             condition: self.condition(&tie.label),
         };
         // mununu#1486 — conditions 2 and 3 above. With registers that run on their own and are
@@ -1695,6 +1691,28 @@ impl FrozenByTies {
                         .then(|| held(tie, frozen.clone(), &frozen))
                 })
             })
+    }
+
+    /// The registers that run on their own and are not followed value by value, of those that
+    /// decide what `through` is written with or when: the ones in its cone of influence. A wide
+    /// divider elsewhere in the design makes the reading what it is, and drives no enable of
+    /// these registers: naming it sent the reader to a register that has nothing to do with
+    /// the reset. Empty: what gates the write is something else (an input), and the note says
+    /// "an enable". Naming only; the verdict does not depend on it. Test:
+    /// `x1478_the_divider_named_is_one_that_drives_the_enable`.
+    fn unfollowed_behind(&self, through: &[Nid]) -> Vec<String> {
+        if through.is_empty() || self.not_followed.is_empty() {
+            return Vec::new();
+        }
+        let cone =
+            crate::adapter::btor2::dep_graph::cone_leaf_nids(&self.file, &self.names(through));
+        let behind: Vec<Nid> = self
+            .not_followed
+            .iter()
+            .copied()
+            .filter(|n| cone.contains(n))
+            .collect();
+        self.names(&behind)
     }
 
     fn registers_in_cone(&self, atoms: &[String]) -> HashSet<Nid> {
@@ -2044,7 +2062,7 @@ pub fn held_in_reset_note(
             String::new()
         } else if held.unfollowed.is_empty() {
             format!(
-                " once {} has sampled it under an enable, which mununu does not show the run \
+                " once {} has been written under an enable, which mununu does not show the run \
                  reaches,",
                 list(&held.through)
             )
@@ -2085,6 +2103,17 @@ pub fn held_in_reset_note(
                  ({listed})"
             ),
             "With".to_string(),
+        )
+    } else if held.unfollowed.is_empty() && held.through == held.registers {
+        // The registers themselves, not a copy of the input, wait on the enable.
+        (
+            format!(
+                "once {} has been written with the input at that level (under an enable of the \
+                 design), registers the property depends on keep one constant value ({listed}); \
+                 mununu does not show that the run gets there, so the HOLDS is not kept",
+                list(&held.through)
+            ),
+            "Once that has happened, with".to_string(),
         )
     } else if held.unfollowed.is_empty() {
         (
@@ -3122,6 +3151,56 @@ mod tests {
                     assert!(note.summary.contains(part), "`{part}` in {}", note.summary);
                 }
             }
+        }
+    }
+
+    /// mununu#1478 — the note names a register as the driver of an enable only when it drives
+    /// it. What varies is what gates the counter (the wide divider, an input) and whether a
+    /// wide divider runs elsewhere in the design.
+    ///
+    /// | the enable | another wide divider | named |
+    /// |---|---|---|
+    /// | the divider | no | the divider |
+    /// | the divider | yes | the divider, not the other |
+    /// | an input | yes | none: "an enable of the design" |
+    #[test]
+    fn x1478_the_divider_named_is_one_that_drives_the_enable() {
+        let elsewhere = "80 sort bitvec 16\n81 state 80 blink\n82 one 80\n83 add 80 81 82\n\
+                         84 next 80 81 83\n";
+        // `cnt <= en ? (rst_n ? cnt + 1 : 0) : cnt`.
+        let by_input = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_n\n4 input 1 en\n\
+                        5 state 2 cnt\n6 zero 2\n7 one 2\n8 add 2 5 7\n9 ite 2 3 8 6\n\
+                        10 ite 2 4 9 5\n11 next 2 5 10\n";
+        for (case, model, named) in [
+            (
+                "gated by the divider",
+                behind_a_divider(16, false, false),
+                vec!["div"],
+            ),
+            (
+                "the same, another elsewhere",
+                behind_a_divider(16, false, false) + elsewhere,
+                vec!["div"],
+            ),
+            (
+                "gated by an input, a divider elsewhere",
+                format!("{by_input}{elsewhere}"),
+                vec![],
+            ),
+        ] {
+            let held = held_in_reset(&tied(&model, &[("rst_n", 0)], &[]), &atoms(&["cnt"]))
+                .unwrap_or_else(|| panic!("{case}: held"));
+            assert_eq!(held.registers, ["cnt"], "{case}");
+            assert_eq!(held.through, ["cnt"], "{case}");
+            assert_eq!(held.unfollowed, named, "{case}");
+            let note = held_in_reset_note(&held);
+            assert!(!note.summary.contains("blink"), "{case}: {}", note.summary);
+            assert_eq!(
+                note.summary.contains("an enable of the design"),
+                named.is_empty(),
+                "{case}: {}",
+                note.summary
+            );
         }
     }
 
