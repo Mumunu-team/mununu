@@ -4,16 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Verify AI-Generated RTL — the Embeddable Oracle | Mununu</title>
-<meta name="description" content="AI writes the RTL; Mununu checks the whole system for the deadlocks and races LLMs ship. Per-run API, embeddable.">
+<meta name="description" content="AI writes the RTL; Mununu checks the whole system for the deadlocks and races LLMs ship. Self-hosted CLI and HTTP API, embeddable.">
 <link rel="canonical" href="https://mununu.dev/ai-generated-rtl/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Mununu">
 <meta property="og:title" content="Verify AI-Generated RTL — the Embeddable Oracle | Mununu">
-<meta property="og:description" content="AI writes the RTL; Mununu verifies the whole system. Per-run API, embeddable.">
+<meta property="og:description" content="AI writes the RTL; Mununu verifies the whole system. Self-hosted CLI and HTTP API, embeddable.">
 <meta property="og:url" content="https://mununu.dev/ai-generated-rtl/">
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="Verify AI-Generated RTL — the Embeddable Oracle | Mununu">
-<meta name="twitter:description" content="AI writes the RTL; Mununu verifies the whole system. Per-run, embeddable.">
+<meta name="twitter:description" content="AI writes the RTL; Mununu verifies the whole system. Self-hosted, embeddable.">
 <meta property="og:image" content="https://mununu.dev/assets/og-image.png">
 <meta name="twitter:image" content="https://mununu.dev/assets/og-image.png">
 <meta name="theme-color" content="#F7F6F2" media="(prefers-color-scheme: light)">
@@ -61,9 +61,9 @@ window.MununuEs = {
   "s4.p1": "Fundamentado en tres demostraciones ejecutables: <code>agentic_rtl_loop</code> (síntesis GR(1) más verificación del sistema completo, demostrada por el oráculo, con un control negativo), <code>handshake_flow</code> (contrapresión) y <code>compute_engine_faulty</code> — el cuelgue que una batería de regresión pasa y Mununu no.",
   "s4.p2": '<span class="chip chip--demo">DEMO</span>&nbsp; Estas demostraciones del bucle son ejemplos construidos: la parte del LLM está simulada — tú traes el modelo — y algunos resultados de vivacidad en el bucle son <span class="chip chip--bounded">BOUNDED</span> en lugar de pruebas no acotadas.',
 
-  "s5.h": "Embebible — por ejecución, no por puesto",
+  "s5.h": "Embebible — un paso de tu bucle",
   "s5.p1": "Las herramientas formales comerciales suelen venderse por puesto, lo que dificulta embeberlas en un producto SaaS o de agentes: cada uno de tus clientes puede necesitar su propia licencia antes de que tu paso de verificación pueda ejecutarse.",
-  "s5.p2": "Mununu se cobra por ejecución y está hecho para embeberse: un binario en Rust, una CLI y una API HTTP servida que llamas como un paso de tu bucle, autoalojado o alojado. Es un complemento de las herramientas establecidas, no un reemplazo. Los motores industriales cubren la escala; Mununu cubre las propiedades de tiempo ramificado, la síntesis y la integración.",
+  "s5.p2": "Mununu está hecho para embeberse: un binario en Rust, una CLI y una API HTTP que ejecutas en tus propias máquinas y llamas como un paso de tu bucle. Es un complemento de las herramientas establecidas, no un reemplazo. Los motores industriales cubren la escala; Mununu cubre las propiedades de tiempo ramificado, la síntesis y la integración.",
 
   "s6.eye": "Evidencia · RTL real",
   "s6.h": "Medido sobre SystemVerilog real",
@@ -74,9 +74,9 @@ window.MununuEs = {
 
   "s7.h": "Preguntas frecuentes",
   "s7.q1": "¿Puedo embeberlo en mi producto?",
-  "s7.a1": "Sí. Mununu se cobra por ejecución, no por puesto, y es autoalojable: un binario en Rust con una CLI y una API HTTP servida que puedes invocar desde tu bucle de SaaS o de agente. Tus clientes no necesitan sus propias licencias para que tu paso de verificación se ejecute.",
+  "s7.a1": "Está hecho para eso. Lo alojas tú: un binario en Rust con una CLI y una API HTTP que puedes invocar desde tu bucle de SaaS o de agente.",
   "s7.q2": "¿Reemplaza a JasperGold o VC Formal?",
-  "s7.a2": "No. Es un complemento, y puede envolver motores de escala industrial en lugar de superarlos. Esas herramientas cubren la escala; Mununu cubre propiedades de tiempo ramificado como <code>AG EF good</code>, la síntesis reactiva de controladores y la integración tras una API por ejecución.",
+  "s7.a2": "No. Es un complemento, y puede envolver motores de escala industrial en lugar de superarlos. Esas herramientas cubren la escala; Mununu cubre propiedades de tiempo ramificado como <code>AG EF good</code>, la síntesis reactiva de controladores y la integración tras una API que ejecutas tú mismo.",
   "s7.q3": "¿Cómo maneja las alucinaciones del LLM en la lógica de control?",
   "s7.a3": "Manteniendo al LLM fuera de la ruta de control. Mununu puede sintetizar el núcleo de control a partir de una especificación, y luego verificas el sistema ensamblado contra las mismas propiedades, en lugar de pedirle a un modelo que repare su propia lógica de control.",
   "s7.q4": "¿Qué no puede hacer todavía?",
@@ -118,12 +118,12 @@ window.MununuEs = {
         {
           "@type": "Question",
           "name": "Can I embed Mununu in my product?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Mununu is priced per run, not per seat, and is self-hostable: a Rust binary with a CLI and a served HTTP API you can call from your SaaS or agent loop. Your customers do not need their own licenses." }
+          "acceptedAnswer": { "@type": "Answer", "text": "It is built for that. You host it yourself: a Rust binary with a CLI and an HTTP API you can call from your SaaS or agent loop." }
         },
         {
           "@type": "Question",
           "name": "Does Mununu replace JasperGold or VC Formal?",
-          "acceptedAnswer": { "@type": "Answer", "text": "No. It is a complement, and it can wrap industrial-scale engines rather than beat them. Those tools cover scale; Mununu covers branching-time properties like AG EF good, reactive controller synthesis, and embedding behind a per-run API." }
+          "acceptedAnswer": { "@type": "Answer", "text": "No. It is a complement, and it can wrap industrial-scale engines rather than beat them. Those tools cover scale; Mununu covers branching-time properties like AG EF good, reactive controller synthesis, and embedding behind an API you run yourself." }
         },
         {
           "@type": "Question",
@@ -317,12 +317,12 @@ window.MununuEs = {
     </div>
   </section>
 
-  <!-- 5 · Embeddable, per run -->
+  <!-- 5 · Embeddable -->
   <section>
     <div class="wrap">
-      <h2 data-i18n="s5.h">Embeddable — per run, not per seat</h2>
+      <h2 data-i18n="s5.h">Embeddable — one step in your loop</h2>
           <p data-i18n="s5.p1">Commercial formal tools are usually sold per seat, which makes them hard to embed in a SaaS or agent product: each of your customers may need their own licence before your verify step can run.</p>
-          <p data-i18n="s5.p2">Mununu is priced per run and made to embed: a Rust binary, a CLI, and a served HTTP API you call as one step in your loop, self-hosted or hosted. It is a complement to the incumbents, not a replacement. Industrial engines cover scale; Mununu covers branching-time properties, synthesis and embedding.</p>
+          <p data-i18n="s5.p2">Mununu is made to embed: a Rust binary, a CLI, and an HTTP API that you run on your own machines and call as one step in your loop. It is a complement to the incumbents, not a replacement. Industrial engines cover scale; Mununu covers branching-time properties, synthesis and embedding.</p>
       <p class="next-step"><a href="https://calendar.google.com/calendar/appointments/schedules/AcZssZ1mi_0Gh8QOcH9Z-ja12RX9qUt5NyHc1hn6N8Z48DqH8pxdOQd1YQqjPxXZBeU9NSGkljDNMhHY" target="_blank" rel="noopener noreferrer" data-i18n="inline.book.airtl">Want this inside your pipeline? Book an integration call</a></p>
     </div>
   </section>
@@ -361,11 +361,11 @@ window.MununuEs = {
       <h2 data-i18n="s7.h">FAQ</h2>
       <details>
         <summary data-i18n="s7.q1">Can I embed it in my product?</summary>
-        <div><p data-i18n="s7.a1">Yes. Mununu is priced per run, not per seat, and is self-hostable: a Rust binary with a CLI and a served HTTP API you can call from your SaaS or agent loop. Your customers don’t need their own licenses for your verify step to run.</p></div>
+        <div><p data-i18n="s7.a1">It is built for that. You host it yourself: a Rust binary with a CLI and an HTTP API you can call from your SaaS or agent loop.</p></div>
       </details>
       <details>
         <summary data-i18n="s7.q2">Does it replace JasperGold or VC Formal?</summary>
-        <div><p data-i18n="s7.a2">No. It is a complement, and it can wrap industrial-scale engines rather than beat them. Those tools cover scale; Mununu covers branching-time properties like <code>AG EF good</code>, reactive controller synthesis, and embedding behind a per-run API.</p></div>
+        <div><p data-i18n="s7.a2">No. It is a complement, and it can wrap industrial-scale engines rather than beat them. Those tools cover scale; Mununu covers branching-time properties like <code>AG EF good</code>, reactive controller synthesis, and embedding behind an API you run yourself.</p></div>
       </details>
       <details>
         <summary data-i18n="s7.q3">How does it handle LLM hallucinations in the control logic?</summary>
