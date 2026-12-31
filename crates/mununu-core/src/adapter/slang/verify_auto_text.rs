@@ -1502,12 +1502,16 @@ impl BottomReason {
             ),
             Self::VacuousAntecedent { detail }
             | Self::NeverCheckedDisableIff { detail }
-            | Self::HeldInReset { detail }
-            | Self::ContradictoryAssumptions { detail } => {
+            | Self::HeldInReset { detail } => {
                 format!(
                     "the engines answered HOLDS, and it is withheld: {detail} Re-running \
                      cannot change it."
                 )
+            }
+            // The detail says which answer: a VIOLATED that rests on the excluded part of
+            // the runs is withheld too (mununu#1449, the second ruling of 2026-12-30).
+            Self::ContradictoryAssumptions { detail } => {
+                format!("the engines' answer is withheld: {detail} Re-running cannot change it.")
             }
             Self::NotAttempted => {
                 "never attempted — filtered out before any engine ran".to_string()

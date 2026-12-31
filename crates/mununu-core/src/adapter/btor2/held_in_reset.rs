@@ -23,6 +23,11 @@
 //! mununu#1450 — a tie is an input held at one level for the whole run, however it was
 //! written: a declared reset at its inactive level, a `--pin`, or an `assume` of the source
 //! that fixes the input ([`FrozenByTies::assumed`]).
+//!
+//! mununu#1464 — which inputs the applied assumptions fix is decided on the model, from what
+//! the assumptions, the pins and the declared resets imply together ([`implied_tie`]), not
+//! from the way one assumption is written ([`assumed_ties`], kept as the reading of the bare
+//! forms, which needs no engine).
 
 use crate::adapter::btor2::ast::{Btor2File, Nid, Node};
 use crate::adapter::btor2::parser;
@@ -46,6 +51,32 @@ pub struct HeldInReset {
     /// The `assume` of the source that ties the input, when that is where the tie comes from
     /// (mununu#1450).
     pub assumed_by: Option<String>,
+    /// How sure the tie is, when the assumptions wrote it (mununu#1464); [`TieStrength::Always`]
+    /// for a declaration and a pin.
+    pub strength: TieStrength,
+}
+
+/// mununu#1464 — what was shown of an input the applied assumptions hold at one level.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TieStrength {
+    /// At every cycle of every run that keeps the assumptions.
+    #[default]
+    Always,
+    /// From some cycle on, on every run that keeps the assumptions (`started |-> !rst_n`).
+    FromSomeCycleOn,
+    /// Not decided: the question could not be answered (the reason), and with the input at
+    /// that level the reading applies. The verdict is withheld on the possibility.
+    Undecided(String),
+}
+
+/// mununu#1464 — one input the applied assumptions hold at one level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImpliedTie {
+    pub signal: String,
+    pub value: u64,
+    /// The assumptions, as a note names them.
+    pub by: String,
+    pub strength: TieStrength,
 }
 
 /// mununu#1431 — a tie that is no declared reset and that keeps the run from ever passing
@@ -62,6 +93,10 @@ pub struct TiedNotDeclared {
     /// The `assume` of the source that ties the input, when that is where the tie comes from
     /// (mununu#1450).
     pub assumed_by: Option<String>,
+    /// [`TieStrength::Always`], or [`TieStrength::Undecided`] when the assumptions may hold
+    /// the input there and the question was not answered (mununu#1464). A tie that starts
+    /// late is not reported: the run can pass through the reset before it.
+    pub strength: TieStrength,
 }
 
 /// What one tie does to the registers of the model.
@@ -95,6 +130,8 @@ pub struct FrozenByTies {
     memories: HashSet<Nid>,
     /// The ties an `assume` of the source wrote, by signal, with the assumption's name.
     assumed: HashMap<String, String>,
+    /// The strength of each such tie, by signal; a signal not listed is [`TieStrength::Always`].
+    strengths: HashMap<String, TieStrength>,
 }
 
 /// Whether a tie of `tied_btor2` holds the design in reset, as far as the property over `atoms`
@@ -321,9 +358,20 @@ pub fn assumed_ties(
 /// one-bit primary input of `tied_btor2` (an internal net, a wider signal, an input a
 /// declaration already tied) is not a tie and is left out.
 pub fn frozen_under(tied_btor2: &str, assumed: &[(String, u64, String)]) -> Option<FrozenByTies> {
-    if assumed.is_empty() {
-        return frozen_by_ties(tied_btor2);
-    }
+    let ties: Vec<ImpliedTie> = assumed
+        .iter()
+        .map(|(signal, value, by)| ImpliedTie {
+            signal: signal.clone(),
+            value: *value,
+            by: by.clone(),
+            strength: TieStrength::Always,
+        })
+        .collect();
+    frozen_under_ties(tied_btor2, &ties)
+}
+
+/// The named one-bit primary inputs of a model that are still free (a tied one is a constant).
+fn free_one_bit_inputs(tied_btor2: &str) -> HashSet<String> {
     let one_bit_sorts: HashSet<&str> = tied_btor2
         .lines()
         .filter_map(|l| {
@@ -331,24 +379,163 @@ pub fn frozen_under(tied_btor2: &str, assumed: &[(String, u64, String)]) -> Opti
             (t.len() >= 4 && t[1] == "sort" && t[2] == "bitvec" && t[3] == "1").then(|| t[0])
         })
         .collect();
-    let inputs: HashSet<&str> = tied_btor2
+    tied_btor2
         .lines()
         .filter_map(|l| {
             let t: Vec<&str> = l.split_whitespace().collect();
-            (t.len() >= 4 && t[1] == "input" && one_bit_sorts.contains(t[2])).then(|| t[3])
+            (t.len() >= 4 && t[1] == "input" && one_bit_sorts.contains(t[2]) && t[3] != ";")
+                .then(|| t[3].to_string())
         })
-        .collect();
-    let applies: Vec<&(String, u64, String)> = assumed
+        .collect()
+}
+
+/// mununu#1464 — [`frozen_under`] for ties of any [`TieStrength`].
+pub fn frozen_under_ties(tied_btor2: &str, assumed: &[ImpliedTie]) -> Option<FrozenByTies> {
+    if assumed.is_empty() {
+        return frozen_by_ties(tied_btor2);
+    }
+    let inputs = free_one_bit_inputs(tied_btor2);
+    let applies: Vec<&ImpliedTie> = assumed
         .iter()
-        .filter(|(signal, value, _)| inputs.contains(signal.as_str()) && *value <= 1)
+        .filter(|t| inputs.contains(t.signal.as_str()) && t.value <= 1)
         .collect();
-    let pins: Vec<(String, u64)> = applies.iter().map(|(n, v, _)| (n.clone(), *v)).collect();
+    let pins: Vec<(String, u64)> = applies
+        .iter()
+        .map(|t| (t.signal.clone(), t.value))
+        .collect();
     let (pinned, _) = crate::adapter::btor2::pin::pin_inputs_to_constants(tied_btor2, &pins);
     let named: Vec<(String, String)> = applies
         .iter()
-        .map(|(n, _, by)| (n.clone(), by.clone()))
+        .map(|t| (t.signal.clone(), t.by.clone()))
         .collect();
-    Some(frozen_by_ties(&pinned)?.assumed(&named))
+    let mut frozen = frozen_by_ties(&pinned)?.assumed(&named);
+    frozen.strengths = applies
+        .iter()
+        .map(|t| (t.signal.clone(), t.strength.clone()))
+        .collect();
+    Some(frozen)
+}
+
+/// mununu#1464 — the free one-bit inputs of `model_btor2` the applied assumptions read: the
+/// named one-bit primary inputs in the cone of influence of the assumption monitor
+/// ([`crate::adapter::btor2::assume_monitor::ASSUME_OK_SYMBOL`]), through registers too.
+/// Sorted. Empty for a model with no monitor. Only these can be fixed by the assumptions.
+pub fn inputs_the_assumptions_read(model_btor2: &str) -> Vec<String> {
+    use crate::adapter::btor2::assume_monitor::ASSUME_OK_SYMBOL;
+    let Ok(file) = parser::parse(model_btor2) else {
+        return Vec::new();
+    };
+    let monitored = file
+        .lines
+        .iter()
+        .any(|l| matches!(&l.node, Node::Op { symbol: Some(s), .. } if s == ASSUME_OK_SYMBOL));
+    if !monitored {
+        return Vec::new();
+    }
+    let cone =
+        crate::adapter::btor2::dep_graph::cone_leaf_nids(&file, &[ASSUME_OK_SYMBOL.to_string()]);
+    let free = free_one_bit_inputs(model_btor2);
+    let mut out: Vec<String> = file
+        .lines
+        .iter()
+        .filter(|l| cone.contains(&l.nid))
+        .filter_map(|l| match &l.node {
+            Node::Input {
+                symbol: Some(name), ..
+            } if free.contains(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What [`implied_tie`] found for one input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Implied {
+    /// The assumptions hold it at this value, at every cycle or from some cycle on.
+    Tied(u64, TieStrength),
+    /// Some run that keeps the assumptions has it at 0 infinitely often, and some run at 1.
+    Free,
+    /// No run keeps the assumptions for ever, so they fix nothing: the contradiction is
+    /// reported where the consistency of the assumptions is (mununu#1449).
+    NoRun,
+    /// A question was not answered; the reason.
+    Undecided(String),
+}
+
+/// mununu#1464 — the questions [`implied_tie`] asks about the input `signal`, in the syntax
+/// of [`crate::mu_calculus::parser`], with `ok` the assumption monitor's signal:
+/// `[some run that keeps the assumptions for ever has signal == 0 at some cycle, the same
+/// with 1, some such run has signal == 0 infinitely often, the same with 1]`.
+pub fn implied_tie_questions(signal: &str) -> [String; 4] {
+    let ok = crate::adapter::btor2::assume_monitor::ASSUME_OK_SYMBOL;
+    // `EF (ok ∧ signal = v ∧ EG ok)`.
+    let once =
+        |v: u8| format!("mu Y. (({ok} && (({signal} == {v}) && (nu Z. ({ok} && <> Z)))) || <> Y)");
+    // `E (G ok ∧ GF signal = v)`.
+    let again = |v: u8| format!("nu Z. (mu Y. ({ok} && ((({signal} == {v}) && <> Z) || <> Y)))");
+    [once(0), once(1), again(0), again(1)]
+}
+
+/// mununu#1464 — what the applied assumptions, the pins and the declared resets of a run
+/// imply together for the one-bit input `signal`: whether every run that keeps the
+/// assumptions for ever has it at one value, at every cycle or from some cycle on.
+///
+/// `holds` decides one formula of [`implied_tie_questions`] on the model the verdicts are
+/// computed on (the monitor in, the pins and the declared resets tied): `Ok(true)` when the
+/// formula holds at the start states, `Ok(false)` when it does not, `Err` with the reason when
+/// it gives no answer. The questions are asked in order and only as far as needed.
+///
+/// | some run has `signal == 0` | some run has `signal == 1` | read as |
+/// |---|---|---|
+/// | no | no | no run keeps the assumptions: [`Implied::NoRun`] |
+/// | no | yes | tied to 1 at every cycle |
+/// | yes | no | tied to 0 at every cycle |
+/// | yes | yes | asked again with "infinitely often": one "no" is a tie from some cycle on, two "yes" is [`Implied::Free`] |
+/// | not answered | | [`Implied::Undecided`] |
+///
+/// It covers every way of writing the tie, because the way is not read: `rst_n |-> 1'b0`,
+/// `!(rst_n && 1'b1)`, a wire or an `always_comb` of the input, two assumptions that fix it
+/// between them (`rst_n == en` and `!en`), an assumption and a pin (`rst_n || go` with
+/// `--pin go=0`), a register copy (`r1 <= rst_n` and `!r1`), and `started |-> !rst_n`, which
+/// leaves the input free at the first cycle only.
+///
+/// engine: `exact-symbolic` (full-state ROBDD, bit-blast μ-fixpoint, the inputs the
+/// questions read sampled into the state), on the cone of the assumption monitor and the
+/// input; role: decider of the tie, which guards a `holds` and never makes one. The caller
+/// asks only about an input whose tie would change what a row reports.
+// SOUNDNESS: a tie is reported only when the engine shows that no run keeping the
+// assumptions for ever has the input at the other value (at any cycle, or infinitely often),
+// so tying it in a copy of the model removes no such run from some cycle on; the readers
+// ([`FrozenByTies::read_by`], [`FrozenByTies::tied_not_declared`]) only turn a `holds` into
+// `unknown`, and the second is not asked of a tie that starts late. An undecided input is
+// read at both levels and withholds on the possibility, never keeps a `holds`. Cases: the
+// ways of writing a tie of the issue, the controls that must not be read as one, and an
+// engine that gives no answer, in `x1464_a_reset_the_assumptions_tie_is_read_whatever_the_way_it_is_written`.
+pub fn implied_tie(signal: &str, holds: &mut dyn FnMut(&str) -> Result<bool, String>) -> Implied {
+    let [once0, once1, again0, again1] = implied_tie_questions(signal);
+    let (some0, some1) = match (holds(&once0), holds(&once1)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(why), _) | (_, Err(why)) => return Implied::Undecided(why),
+    };
+    match (some0, some1) {
+        (false, false) => Implied::NoRun,
+        (false, true) => Implied::Tied(1, TieStrength::Always),
+        (true, false) => Implied::Tied(0, TieStrength::Always),
+        (true, true) => match (holds(&again0), holds(&again1)) {
+            (Ok(true), Ok(true)) => Implied::Free,
+            (Ok(false), Ok(true)) => Implied::Tied(1, TieStrength::FromSomeCycleOn),
+            (Ok(true), Ok(false)) => Implied::Tied(0, TieStrength::FromSomeCycleOn),
+            // Each value recurs on no run, and each occurs on some run that keeps the
+            // assumptions for ever: the two answers disagree.
+            (Ok(false), Ok(false)) => Implied::Undecided(
+                "the answers of the engine to the four questions contradict each other".to_string(),
+            ),
+            (Err(why), _) | (_, Err(why)) => Implied::Undecided(why),
+        },
+    }
 }
 
 /// The atoms of a property that read the design: the assumption monitor
@@ -528,6 +715,7 @@ pub fn frozen_by_ties(tied_btor2: &str) -> Option<FrozenByTies> {
         ties,
         memories,
         assumed: HashMap::new(),
+        strengths: HashMap::new(),
     })
 }
 
@@ -543,6 +731,21 @@ impl FrozenByTies {
         self.assumed
             .get(label.split('=').next().unwrap_or(label))
             .cloned()
+    }
+
+    fn strength(&self, label: &str) -> TieStrength {
+        self.strengths
+            .get(label.split('=').next().unwrap_or(label))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The signals of the ties this model has, `NAME` of each `NAME=VALUE`.
+    pub fn tied_signals(&self) -> Vec<&str> {
+        self.ties
+            .iter()
+            .map(|t| t.label.split('=').next().unwrap_or(&t.label))
+            .collect()
     }
 
     /// The name a note gives a register: the design's, or the signals that read it.
@@ -597,6 +800,7 @@ impl FrozenByTies {
             registers: self.names(&frozen),
             through: self.names(through),
             assumed_by: self.assumed_by(&tie.label),
+            strength: self.strength(&tie.label),
         };
         self.ties
             .iter()
@@ -684,6 +888,8 @@ impl FrozenByTies {
                 let signal = tie.label.split('=').next().unwrap_or(&tie.label);
                 !declared.iter().any(|d| d == signal)
             })
+            // mununu#1464 — a tie that starts late leaves the first cycles to the reset.
+            .filter(|tie| self.strength(&tie.label) != TieStrength::FromSomeCycleOn)
             .find_map(|tie| {
                 let mut stale: Vec<(Nid, String, String)> = cone
                     .iter()
@@ -718,6 +924,7 @@ impl FrozenByTies {
                     tie: tie.label.clone(),
                     registers,
                     assumed_by: self.assumed_by(&tie.label),
+                    strength: self.strength(&tie.label),
                 })
             })
     }
@@ -760,17 +967,30 @@ pub fn tied_not_declared_note(
             ),
         ),
     };
+    // mununu#1464 — the tie was not decided: the note says so, and the strict reading is
+    // withheld on the possibility.
+    let (is_tied, detail) = match &tied.strength {
+        TieStrength::Undecided(why) => (
+            format!("may be tied ({}; not decided)", tied.tie),
+            format!(
+                "mununu could not decide whether the applied assumptions, with the pins and \
+                 the declared resets of this run, hold `{signal}` at that level at every \
+                 cycle ({why}): a mununu limitation, nothing to change in the design. If they \
+                 do: {detail}"
+            ),
+        ),
+        _ => (format!("is tied ({})", tied.tie), detail),
+    };
     crate::adapter::slang::verify_auto::VerificationNote {
         kind: RESET_TIED_NOT_DECLARED.to_string(),
         level: crate::adapter::slang::verify_auto::NoteLevel::ScopeCaveat,
         summary: format!(
-            "`{signal}` is tied ({}){by} and is not declared as a reset, and at its other level \
+            "`{signal}` {is_tied}{by} and is not declared as a reset, and at its other level \
              it loads registers with values that are not the ones this run starts them at \
              ({listed}): the run never passes through that reset, so a HOLDS is about the \
              design from its initial values with `{signal}` tied, not about the design after \
              reset. If `{signal}` is the design's reset, {remedy}: the run then starts from the \
-             state the reset leaves",
-            tied.tie
+             state the reset leaves"
         ),
         detail: format!(
             "{detail} A declared reset is applied before the run starts, until the design \
@@ -846,14 +1066,38 @@ pub fn held_in_reset_note(
              `pins`) would.",
         ),
     };
+    // mununu#1464 — how the assumptions tie it, when it is not at every cycle.
+    let (holds_it, is_tied, how_sure) = match &held.strength {
+        TieStrength::Always => (
+            "the run holds the design in reset",
+            format!("is tied ({})", held.tie),
+            String::new(),
+        ),
+        TieStrength::FromSomeCycleOn => (
+            "the run holds the design in reset from some cycle on",
+            format!("is tied ({}) from some cycle of the run on", held.tie),
+            " The applied assumptions leave the input free for a bounded number of cycles at \
+             the start of the run and hold it at that level ever after."
+                .to_string(),
+        ),
+        TieStrength::Undecided(why) => (
+            "the run may hold the design in reset",
+            format!("may be tied ({}; not decided)", held.tie),
+            format!(
+                " mununu could not decide whether the applied assumptions, with the pins and \
+                 the declared resets of this run, hold `{signal}` at that level ({why}): a \
+                 mununu limitation, nothing to change in the design. The HOLDS is withheld on \
+                 the possibility."
+            ),
+        ),
+    };
     crate::adapter::slang::verify_auto::VerificationNote {
         kind: HELD_IN_RESET.to_string(),
         level: crate::adapter::slang::verify_auto::NoteLevel::SoundnessCaveat,
         summary: format!(
-            "the run holds the design in reset: `{signal}` is tied ({}){by} and {shown_how}, so \
+            "{holds_it}: `{signal}` {is_tied}{by} and {shown_how}, so \
              a HOLDS says nothing about the design out of reset and is reported `unknown`. \
-             {remedy}",
-            held.tie
+             {remedy}"
         ),
         detail: format!(
             "{other_level} `{signal}` at the other level at least one of these registers \
@@ -863,7 +1107,7 @@ pub fn held_in_reset_note(
              design's reset branch (`if (!{signal})` is active low, `if ({signal})` active \
              high), not from the signal's name. {pin_too} A VIOLATED is never withheld. If \
              holding `{signal}` there is what you intend, no flag keeps the verdict: a mununu \
-             limitation."
+             limitation.{how_sure}"
         ),
         items: held.registers.iter().take(8).cloned().collect(),
         property: None,

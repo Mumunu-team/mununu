@@ -102,6 +102,12 @@ pub struct RunVerdict {
     /// When `violated`: the key path, in this document, of the first counterexample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterexample: Option<String>,
+    /// When `violated` on a model whose clocks are not the design's (`--merge-clock-domains`,
+    /// mununu#1467): `"merged-clock-model"`. The counterexample is a run of the model in which
+    /// every clock ticks on every step; whether the design has that run is what the report's
+    /// `clock-domains-merged` caveat says. Absent on every other run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterexample_model: Option<String>,
     /// What the outcome is read with, one line each: every note of the report at level
     /// `soundness-caveat` or `scope-caveat` (`kind: summary`), and every entry of a note list of
     /// plain strings. Never an `info` note. A line here never changes `outcome`.
@@ -302,6 +308,11 @@ pub struct VerdictVerb {
     pub declares_reset: bool,
     /// What kind of property the verb decides, for the strict reading.
     pub property: PropertyClass,
+    /// Whether a `holds` of the verb is a statement about every run of the model (an
+    /// assertion, a response property), so that it transfers from a model with more runs than
+    /// the design (mununu#1467). False for a verb whose `holds` needs some run to exist
+    /// (`AG EF` recoverability, a game), and for one read row by row.
+    pub pass_speaks_of_every_run: bool,
 }
 
 /// What a verb's properties are, for the strict reading of a run with no reset declared
@@ -327,6 +338,7 @@ pub const UNLISTED_RTL_VERB: VerdictVerb = VerdictVerb {
     rtl: true,
     declares_reset: false,
     property: PropertyClass::NotUniversalSafety,
+    pass_speaks_of_every_run: false,
 };
 
 /// Every verdict verb. The advisory verbs (`sv lint`, `sv cdc-lint`, `sv|btor2 check-fsm`,
@@ -339,6 +351,7 @@ pub const VERDICT_VERBS: &[VerdictVerb] = &[
         rtl: true,
         declares_reset: true,
         property: PropertyClass::ByFormula,
+        pass_speaks_of_every_run: false,
     },
     VerdictVerb {
         cli: "sv verify-liveness",
@@ -346,6 +359,7 @@ pub const VERDICT_VERBS: &[VerdictVerb] = &[
         rtl: true,
         declares_reset: false,
         property: PropertyClass::NotUniversalSafety,
+        pass_speaks_of_every_run: true,
     },
     VerdictVerb {
         cli: "sv verify-recoverability",
@@ -353,6 +367,7 @@ pub const VERDICT_VERBS: &[VerdictVerb] = &[
         rtl: true,
         declares_reset: true,
         property: PropertyClass::NotUniversalSafety,
+        pass_speaks_of_every_run: false,
     },
     VerdictVerb {
         cli: "btor2 verify",
@@ -360,6 +375,7 @@ pub const VERDICT_VERBS: &[VerdictVerb] = &[
         rtl: true,
         declares_reset: false,
         property: PropertyClass::UniversalSafety,
+        pass_speaks_of_every_run: true,
     },
     VerdictVerb {
         cli: "btor2 verify-liveness",
@@ -367,6 +383,7 @@ pub const VERDICT_VERBS: &[VerdictVerb] = &[
         rtl: true,
         declares_reset: false,
         property: PropertyClass::NotUniversalSafety,
+        pass_speaks_of_every_run: true,
     },
     VerdictVerb {
         cli: "btor2 verify-recoverability",
@@ -374,6 +391,7 @@ pub const VERDICT_VERBS: &[VerdictVerb] = &[
         rtl: true,
         declares_reset: true,
         property: PropertyClass::NotUniversalSafety,
+        pass_speaks_of_every_run: false,
     },
     VerdictVerb {
         cli: "btor2 verify-liveness --justice",
@@ -381,6 +399,7 @@ pub const VERDICT_VERBS: &[VerdictVerb] = &[
         rtl: true,
         declares_reset: false,
         property: PropertyClass::NotUniversalSafety,
+        pass_speaks_of_every_run: true,
     },
     VerdictVerb {
         cli: "btor2 game",
@@ -388,6 +407,7 @@ pub const VERDICT_VERBS: &[VerdictVerb] = &[
         rtl: true,
         declares_reset: true,
         property: PropertyClass::NotUniversalSafety,
+        pass_speaks_of_every_run: false,
     },
     VerdictVerb {
         cli: "verify",
@@ -395,6 +415,7 @@ pub const VERDICT_VERBS: &[VerdictVerb] = &[
         rtl: false,
         declares_reset: false,
         property: PropertyClass::NotRtl,
+        pass_speaks_of_every_run: false,
     },
     VerdictVerb {
         cli: "context eval",
@@ -402,6 +423,7 @@ pub const VERDICT_VERBS: &[VerdictVerb] = &[
         rtl: false,
         declares_reset: false,
         property: PropertyClass::NotRtl,
+        pass_speaks_of_every_run: false,
     },
     VerdictVerb {
         cli: "context synth",
@@ -409,6 +431,7 @@ pub const VERDICT_VERBS: &[VerdictVerb] = &[
         rtl: false,
         declares_reset: false,
         property: PropertyClass::NotRtl,
+        pass_speaks_of_every_run: false,
     },
 ];
 
@@ -635,6 +658,7 @@ impl RunVerdict {
                     report,
                     &[crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE],
                 ),
+                caveats: &soundness_caveats(report),
             },
         );
         RunVerdict {
@@ -661,6 +685,11 @@ impl RunVerdict {
             counterexample: (outcome == PropertyVerdict::Violated)
                 .then_some(counterexample)
                 .flatten(),
+            counterexample_model: (outcome == PropertyVerdict::Violated
+                && soundness_caveats(report)
+                    .iter()
+                    .any(|(kind, _)| MERGED_CLOCK_NOTE_KINDS.contains(&kind.as_str())))
+            .then(|| MERGED_CLOCK_MODEL.to_string()),
             notes: caveat_notes(report),
             tool: Some(ToolIdentity::current()),
         }
@@ -681,8 +710,16 @@ impl RunVerdict {
     }
 
     /// The line a text surface leads with: the outcome, then the reason when there is one. An
-    /// `unknown` or `skipped` run is never presented as a success.
+    /// `unknown` or `skipped` run is never presented as a success. A `violated` whose
+    /// counterexample is a run of the merged-clock model says so (mununu#1467).
     pub fn headline(&self) -> String {
+        if self.counterexample_model.as_deref() == Some(MERGED_CLOCK_MODEL) {
+            return format!(
+                "{}: the counterexample is a run of the model in which every clock ticks \
+                 together, not shown to be a run of the design",
+                self.outcome.as_str()
+            );
+        }
         match (&self.reason, self.realizable) {
             (Some(reason), _) => format!("{}: {reason}", self.outcome.as_str()),
             (None, Some(realizable)) => format!(
@@ -845,6 +882,24 @@ fn typed_notes(report: &Value) -> impl Iterator<Item = &serde_json::Map<String, 
         .filter_map(Value::as_object)
 }
 
+/// The notes of `report` at level `soundness-caveat`, as `(kind, summary)`, in the report's
+/// order, each kind once.
+fn soundness_caveats(report: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for o in typed_notes(report) {
+        if o.get("level").and_then(Value::as_str) != Some(SOUNDNESS_CAVEAT) {
+            continue;
+        }
+        let kind = o.get("kind").and_then(Value::as_str).unwrap_or("note");
+        if out.iter().any(|(k, _)| k == kind) {
+            continue;
+        }
+        let summary = o.get("summary").and_then(Value::as_str).unwrap_or("");
+        out.push((kind.to_string(), summary.to_string()));
+    }
+    out
+}
+
 fn withheld_note(report: &Value) -> Option<String> {
     note_summary(report, WITHHELD_NOTE_KINDS)
 }
@@ -959,6 +1014,125 @@ struct StrictRows<'a> {
     /// The summary of the report's `controller-does-not-enforce` note, when it has one
     /// (mununu#1433).
     controller_does_not_enforce: Option<String>,
+    /// [`soundness_caveats`]: the report's notes at level `soundness-caveat`, `(kind, summary)`.
+    caveats: &'a [(String, String)],
+}
+
+/// The value of [`RunVerdict::counterexample_model`] under merged clock domains.
+pub const MERGED_CLOCK_MODEL: &str = "merged-clock-model";
+
+/// The kinds of the notes a lift under `--merge-clock-domains` carries when the clocks of the
+/// model are not the design's: the merge itself, and each kind of clock the model cannot
+/// follow (`CLOCK_ROOT_NOTE_KINDS` of `sv verify-auto`).
+pub const MERGED_CLOCK_NOTE_KINDS: &[&str] = &[
+    "clock-domains-merged",
+    "clock-rooted-at-black-box",
+    "clock-undriven",
+    "clock-constant",
+    "clock-multi-driven",
+];
+
+/// mununu#1467 — what a note at level `soundness-caveat` means for the strict reading of a
+/// `holds` beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaveatReading {
+    /// The model lacks runs the design has (clocks that only tick together, storage past the
+    /// end of a memory): no `holds` is a result about the design.
+    NoPassTransfers,
+    /// The model has every run of the design and more (a net or a module cut to free values,
+    /// an assumption that was not applied): a `holds` that speaks of every run transfers, one
+    /// that needs some run to exist does not.
+    OnlyAPassAboutEveryRunTransfers,
+    /// The rows the note is about are `unknown` where the verdict is computed: no `holds` is
+    /// left for the strict reading to withdraw.
+    WithheldWhereComputed,
+    /// The note has a row of its own in [`strict_reading`]'s table.
+    OwnRule,
+}
+
+/// mununu#1467 — every note kind a report can carry at level `soundness-caveat`, with its
+/// reading. The one table: a kind that is not here is read as
+/// [`CaveatReading::NoPassTransfers`], so a new caveat withdraws the strict `holds` until it
+/// says here what it is.
+///
+/// | kind | what its text says of a pass | reading |
+/// |---|---|---|
+/// | `clock-domains-merged` | "a HOLDS does not transfer" / "neither verdict transfers" | no pass transfers |
+/// | `clock-rooted-at-black-box`, `clock-undriven`, `clock-constant`, `clock-multi-driven` | the model ticks a clock the design does not drive that way | no pass transfers |
+/// | `memory-past-the-end` (at this level) | "can make a property hold that the design need not satisfy" | no pass transfers |
+/// | `control-slice`, `blackbox-cut` | an over-approximation: a result about every run transfers, one that needs a run to exist may rest on a free value | only a pass about every run |
+/// | `dropped-immediate-assume` | "an existential or branching HOLDS does not transfer" | only a pass about every run |
+/// | `disable-iff-never-enabled`, `held-in-reset`, `portfolio-soundness-alarm`, `portfolio-rescue-contradiction` | the row is `unknown` already | withheld where computed |
+/// | `assumptions-not-applied` (mununu#1468) | the verb reports `unknown`, both directions: "no verdict is given" | withheld where computed |
+/// | `controller-does-not-enforce` | mununu#1433 | its own row |
+pub const SOUNDNESS_CAVEAT_READINGS: &[(&str, CaveatReading)] = &[
+    ("clock-domains-merged", CaveatReading::NoPassTransfers),
+    ("clock-rooted-at-black-box", CaveatReading::NoPassTransfers),
+    ("clock-undriven", CaveatReading::NoPassTransfers),
+    ("clock-constant", CaveatReading::NoPassTransfers),
+    ("clock-multi-driven", CaveatReading::NoPassTransfers),
+    ("memory-past-the-end", CaveatReading::NoPassTransfers),
+    (
+        "control-slice",
+        CaveatReading::OnlyAPassAboutEveryRunTransfers,
+    ),
+    (
+        "blackbox-cut",
+        CaveatReading::OnlyAPassAboutEveryRunTransfers,
+    ),
+    (
+        "dropped-immediate-assume",
+        CaveatReading::OnlyAPassAboutEveryRunTransfers,
+    ),
+    (
+        "disable-iff-never-enabled",
+        CaveatReading::WithheldWhereComputed,
+    ),
+    ("held-in-reset", CaveatReading::WithheldWhereComputed),
+    (
+        "portfolio-soundness-alarm",
+        CaveatReading::WithheldWhereComputed,
+    ),
+    (
+        "portfolio-rescue-contradiction",
+        CaveatReading::WithheldWhereComputed,
+    ),
+    // mununu#1468 — the recoverability verbs give no verdict beside an `assume` of the source
+    // they did not apply ([`WITHHELD_NOTE_KINDS`]).
+    (
+        crate::adapter::sv_verify::ASSUMPTIONS_NOT_APPLIED,
+        CaveatReading::WithheldWhereComputed,
+    ),
+    ("controller-does-not-enforce", CaveatReading::OwnRule),
+];
+
+/// The reading of a soundness caveat of kind `kind` ([`SOUNDNESS_CAVEAT_READINGS`]).
+pub fn caveat_reading(kind: &str) -> CaveatReading {
+    SOUNDNESS_CAVEAT_READINGS
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map_or(CaveatReading::NoPassTransfers, |(_, reading)| *reading)
+}
+
+/// Whether a `holds` of `formula` is a statement about every run of the model: no `<>`
+/// modality, and negation on the atoms only (a negated `[]` is a `<>`). Such a pass transfers
+/// from a model that has every run of the design and more.
+pub fn speaks_of_every_run(formula: &str) -> bool {
+    use crate::mu_calculus::{ModalKind, Node, NodeId};
+    fn every_run(f: &crate::mu_calculus::Formula, id: NodeId, negated: bool) -> bool {
+        match f.node(id) {
+            Node::True | Node::False | Node::Predicate(_) | Node::Variable(_) => true,
+            Node::Not(inner) => every_run(f, *inner, !negated),
+            Node::And(a, b) | Node::Or(a, b) => {
+                every_run(f, *a, negated) && every_run(f, *b, negated)
+            }
+            Node::Modal { kind, target, .. } => {
+                (*kind == ModalKind::Box) != negated && every_run(f, *target, negated)
+            }
+            Node::Mu { body, .. } | Node::Nu { body, .. } => !negated && every_run(f, *body, false),
+        }
+    }
+    crate::mu_calculus::parser::parse(formula).is_ok_and(|f| every_run(&f, f.root(), false))
 }
 
 /// mununu#1410 — the strict reading of a run's outcome, and the reason when it differs. The one
@@ -976,6 +1150,9 @@ struct StrictRows<'a> {
 /// | RTL, no reset declared | `unknown`, `skipped` | the same |
 /// | any, with a `reset-tied-not-declared` note (mununu#1431) | `holds` | `unknown` |
 /// | synthesis, with a `controller-does-not-enforce` note (mununu#1433) | `holds` | `unknown` |
+/// | any, with a soundness caveat under which no pass transfers (mununu#1467, [`CaveatReading::NoPassTransfers`]: `--merge-clock-domains`) | `holds` | `unknown` |
+/// | RTL, with a soundness caveat under which only a pass about every run transfers ([`CaveatReading::OnlyAPassAboutEveryRunTransfers`]: a cut) | `holds`, some property that holds needs a run to exist | `unknown` |
+/// | any of the two rows above | `violated` | `violated`; under merged clocks the object says the trace is one of the merged model ([`RunVerdict::counterexample_model`]) |
 ///
 /// A reset tied with a pin is not a declaration: `resets` is what counts. A pin that holds the
 /// design in reset is caught where the verdict is computed, on every surface. A pin that holds
@@ -998,7 +1175,9 @@ struct StrictRows<'a> {
 // row in `x1448_a_violated_from_a_register_the_declared_reset_leaves_open_is_a_strict_unknown`;
 // the last row in `x1431_a_holds_beside_a_reset_tied_and_not_declared_is_a_strict_unknown`, the
 // synthesis row in
-// `x1433_a_realizable_beside_a_controller_that_does_not_enforce_is_a_strict_unknown`.
+// `x1433_a_realizable_beside_a_controller_that_does_not_enforce_is_a_strict_unknown`; the
+// caveat rows (every kind of [`SOUNDNESS_CAVEAT_READINGS`] and an unlisted one x every verb x
+// every outcome) in `x1467_a_holds_under_a_caveat_that_says_it_does_not_transfer_is_a_strict_unknown`.
 fn strict_reading(
     outcome: PropertyVerdict,
     declared: &DeclaredInputs,
@@ -1022,12 +1201,6 @@ fn strict_reading(
     {
         return (PropertyVerdict::Unknown, Some(reason.clone()));
     }
-    let (Some(verb), Some(resets)) = (declared.verb, declared.resets.as_ref()) else {
-        return same;
-    };
-    if verb.property == PropertyClass::NotRtl {
-        return same;
-    }
     let listed = |names: &[&str]| {
         let shown = names.iter().take(5).copied().collect::<Vec<_>>().join(", ");
         match names.len().saturating_sub(5) {
@@ -1035,6 +1208,81 @@ fn strict_reading(
             more => format!("{shown} and {more} more"),
         }
     };
+    // mununu#1467 (the ruling of 2026-12-30) — a `holds` computed on a model that lacks runs
+    // the design has is not a result about the design, whatever the verb and whatever is
+    // declared: the caveat is the reason.
+    if outcome == PropertyVerdict::Holds
+        && let Some((kind, summary)) = rows
+            .caveats
+            .iter()
+            .find(|(kind, _)| caveat_reading(kind) == CaveatReading::NoPassTransfers)
+    {
+        return (
+            PropertyVerdict::Unknown,
+            Some(format!(
+                "the `holds` was computed under the `{kind}` caveat of this report ({}): under \
+                 it a `holds` of the model is not a result about the design, so the strict \
+                 reading is `unknown`. The note's `detail` says what the caveat rests on and \
+                 what in the request or the design changes it; a `violated` under the same \
+                 caveat keeps its trace.",
+                summary.trim_end_matches('.')
+            )),
+        );
+    }
+    let (Some(verb), Some(resets)) = (declared.verb, declared.resets.as_ref()) else {
+        return same;
+    };
+    if verb.property == PropertyClass::NotRtl {
+        return same;
+    }
+    // mununu#1467 — a model with every run of the design and more (a cut, an assumption that
+    // was not applied): a `holds` that needs some run to exist may rest on a value the design
+    // never produces.
+    if outcome == PropertyVerdict::Holds
+        && let Some((kind, summary)) = rows.caveats.iter().find(|(kind, _)| {
+            caveat_reading(kind) == CaveatReading::OnlyAPassAboutEveryRunTransfers
+        })
+    {
+        let needs_a_run: Option<String> = match verb.property {
+            PropertyClass::UniversalSafety | PropertyClass::NotRtl => None,
+            PropertyClass::NotUniversalSafety => {
+                (!verb.pass_speaks_of_every_run).then(|| "the property".to_string())
+            }
+            PropertyClass::ByFormula => {
+                let existential: Vec<&str> = rows
+                    .holding
+                    .iter()
+                    .filter(|(_, formula)| !formula.is_some_and(speaks_of_every_run))
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                if existential.is_empty() && rows.lists_properties {
+                    None
+                } else if existential.is_empty() {
+                    Some("the property".to_string())
+                } else {
+                    Some(format!(
+                        "{} of the {} that hold ({})",
+                        existential.len(),
+                        rows.holding.len(),
+                        listed(&existential)
+                    ))
+                }
+            }
+        };
+        if let Some(what) = needs_a_run {
+            return (
+                PropertyVerdict::Unknown,
+                Some(format!(
+                    "the `holds` was computed under the `{kind}` caveat of this report ({}), \
+                     and {what} needs some run to exist (a `cover`, an `EF`, an `AG EF`): \
+                     the model has runs the design may not have, and such a `holds` may rest \
+                     on one of them, so the strict reading is `unknown`. The note's `detail` \
+                     says what was left free and what in the request changes it.",
+                    summary.trim_end_matches('.')
+                )),
+            );
+        }
+    }
     // Whether every violation of the run is noted as reading a register that starts at any
     // value, and how the reason names them.
     let all_from_free_start = if rows.lists_properties {
@@ -2339,6 +2587,332 @@ mod tests {
             }
         }
         assert!(seen >= 12, "the table ran: {seen}");
+    }
+
+    /// mununu#1467 beside mununu#1466 / #1468 — the notes of the reset phase and of an unread
+    /// `assume` next to a soundness caveat: each is read by its own rule, and neither hides
+    /// the other. What varies is the pair of notes and the outcome, on the two recoverability
+    /// verbs under a declared reset:
+    ///
+    /// | the notes | `holds` strictly | `violated` strictly |
+    /// |---|---|---|
+    /// | `memory-outside-reset-phase` or `reset-not-settled` (scope caveats: a HOLDS is for every start value) | `holds` | `violated` |
+    /// | the same, with `property-reads-free-start` | `holds` | `unknown`, naming that note |
+    /// | `property-reads-free-start` and `clock-domains-merged` | `unknown`, naming the merge | `unknown`, naming the free start; the trace is marked as a run of the merged-clock model |
+    /// | `memory-outside-reset-phase` and `clock-domains-merged` | `unknown`, naming the merge | `violated`, the trace marked |
+    /// | `assumptions-not-applied` (the verb reports `unknown`) | n/a | n/a: `unknown`, the note's summary the reason, with or without a merge note |
+    ///
+    /// `assumptions-not-applied` is in [`SOUNDNESS_CAVEAT_READINGS`] as withheld where
+    /// computed, and in [`WITHHELD_NOTE_KINDS`]: the two lists agree on it.
+    #[test]
+    fn x1467_x1468_a_reset_phase_note_beside_a_caveat_is_read_by_its_own_rule() {
+        use crate::adapter::btor2::reset_init::{MEMORY_OUTSIDE_RESET_PHASE, RESET_NOT_SETTLED};
+        use crate::adapter::sv_verify::ASSUMPTIONS_NOT_APPLIED;
+        assert_eq!(
+            caveat_reading(ASSUMPTIONS_NOT_APPLIED),
+            CaveatReading::WithheldWhereComputed
+        );
+        assert!(WITHHELD_NOTE_KINDS.contains(&ASSUMPTIONS_NOT_APPLIED));
+        for kind in WITHHELD_NOTE_KINDS {
+            assert_eq!(
+                caveat_reading(kind),
+                CaveatReading::WithheldWhereComputed,
+                "{kind}"
+            );
+        }
+        let note = |kind: &str, level: &str| json!({"kind": kind, "level": level, "summary": format!("what `{kind}` says")});
+        let reads = note(PROPERTY_READS_FREE_START, "info");
+        let outside = note(MEMORY_OUTSIDE_RESET_PHASE, "scope-caveat");
+        let unsettled = note(RESET_NOT_SETTLED, "scope-caveat");
+        let merged = note("clock-domains-merged", SOUNDNESS_CAVEAT);
+        let unread = note(ASSUMPTIONS_NOT_APPLIED, SOUNDNESS_CAVEAT);
+        let resets = ["rst_n=low".to_string()];
+        let mut seen = 0;
+        for verb in VERDICT_VERBS
+            .iter()
+            .filter(|v| v.rtl && v.cli.ends_with("verify-recoverability"))
+        {
+            let declared = DeclaredInputs::rtl(verb, &resets, &[]);
+            let derive = |outcome: &str, notes: Vec<&Value>| {
+                RunVerdict::derive(
+                    &json!({"outcome": outcome, "trace": {"steps": [1]}, "lift_notes": notes}),
+                    &declared,
+                )
+            };
+            // (the notes, strict of a `holds`, what its reason names, strict of a
+            // `violated`, what its reason names, the trace is marked)
+            type Row<'a> = (Vec<&'a Value>, &'a str, &'a str, &'a str, &'a str, bool);
+            let rows: Vec<Row> = vec![
+                (vec![&outside], "holds", "", "violated", "", false),
+                (vec![&unsettled], "holds", "", "violated", "", false),
+                (
+                    vec![&outside, &reads],
+                    "holds",
+                    "",
+                    "unknown",
+                    "`property-reads-free-start`",
+                    false,
+                ),
+                (
+                    vec![&unsettled, &reads],
+                    "holds",
+                    "",
+                    "unknown",
+                    "`property-reads-free-start`",
+                    false,
+                ),
+                (
+                    vec![&reads, &merged],
+                    "unknown",
+                    "`clock-domains-merged`",
+                    "unknown",
+                    "`property-reads-free-start`",
+                    true,
+                ),
+                (
+                    vec![&outside, &merged],
+                    "unknown",
+                    "`clock-domains-merged`",
+                    "violated",
+                    "",
+                    true,
+                ),
+            ];
+            for (notes, holds, holds_names, violated, violated_names, marked) in rows {
+                let kinds: Vec<&str> = notes
+                    .iter()
+                    .filter_map(|n| n.get("kind").and_then(Value::as_str))
+                    .collect();
+                let at = format!("`{}`, {kinds:?}", verb.cli);
+                let h = derive("holds", notes.clone());
+                assert_eq!(h.outcome.as_str(), "holds", "{at}");
+                assert_eq!(h.strict_outcome.as_str(), holds, "{at}");
+                assert!(
+                    h.strict_reason
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains(holds_names),
+                    "{at}: {:?}",
+                    h.strict_reason
+                );
+                assert_eq!(h.counterexample_model, None, "{at}");
+                let v = derive("violated", notes);
+                assert_eq!(v.outcome.as_str(), "violated", "{at}");
+                assert_eq!(v.strict_outcome.as_str(), violated, "{at}");
+                assert!(
+                    v.strict_reason
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains(violated_names),
+                    "{at}: {:?}",
+                    v.strict_reason
+                );
+                assert_eq!(
+                    v.counterexample_model.as_deref(),
+                    marked.then_some(MERGED_CLOCK_MODEL),
+                    "{at}"
+                );
+                seen += 1;
+            }
+            // An `assume` the verb did not apply: no verdict, whatever stands beside it.
+            for notes in [vec![&unread], vec![&unread, &merged], vec![&unread, &reads]] {
+                let u = derive("unknown", notes);
+                assert_eq!(u.outcome.as_str(), "unknown", "`{}`", verb.cli);
+                assert_eq!(u.strict_outcome.as_str(), "unknown", "`{}`", verb.cli);
+                assert_eq!(
+                    u.reason.as_deref(),
+                    Some("what `assumptions-not-applied` says"),
+                    "`{}`",
+                    verb.cli
+                );
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2 * 9);
+    }
+
+    /// mununu#1467 (the ruling of 2026-12-30) — the strict reading of a run whose report
+    /// carries a soundness caveat. What varies is the caveat's kind; the cases are every kind
+    /// of [`SOUNDNESS_CAVEAT_READINGS`] and one that is not in the table, on every verdict
+    /// verb, for every outcome, with the note at the caveat level and at `info`:
+    ///
+    /// | reading of the kind | `holds` | `violated`, `unknown` |
+    /// |---|---|---|
+    /// | no pass transfers (`clock-domains-merged`, the clock-root kinds, `memory-past-the-end`, an unlisted kind) | strict `unknown`, the caveat named in the reason, on every verb | as without the note |
+    /// | only a pass about every run transfers (`control-slice`, `blackbox-cut`, `dropped-immediate-assume`) | strict `unknown` on an RTL verb whose pass needs a run to exist (recoverability, a game), and on `sv verify-auto` when a row that holds has a `<>`; as without the note otherwise | as without the note |
+    /// | withheld where computed, own rule | as without the note | as without the note |
+    /// | any kind, the note at `info` | as without the note | as without the note |
+    ///
+    /// `outcome` never moves. A `violated` under a merged-clock kind says its trace is one of
+    /// the merged model; no other run carries `counterexample_model`. On the parent commit a
+    /// `holds` under `--merge-clock-domains` was a strict `holds`.
+    #[test]
+    fn x1467_a_holds_under_a_caveat_that_says_it_does_not_transfer_is_a_strict_unknown() {
+        const SAFE: &str = "nu X. ((q != 3) && [] X)";
+        const COVER: &str = "mu X. ((q == 3) || <> X)";
+        let kinds: Vec<(&str, CaveatReading)> = SOUNDNESS_CAVEAT_READINGS
+            .iter()
+            .copied()
+            .chain([("a-caveat-added-later", CaveatReading::NoPassTransfers)])
+            .collect();
+        // The table names every reading, and the kinds of the merged-clock model are in it.
+        for reading in [
+            CaveatReading::NoPassTransfers,
+            CaveatReading::OnlyAPassAboutEveryRunTransfers,
+            CaveatReading::WithheldWhereComputed,
+            CaveatReading::OwnRule,
+        ] {
+            assert!(kinds.iter().any(|(_, r)| *r == reading), "{reading:?}");
+        }
+        for kind in MERGED_CLOCK_NOTE_KINDS {
+            assert_eq!(
+                caveat_reading(kind),
+                CaveatReading::NoPassTransfers,
+                "{kind}"
+            );
+        }
+        let mut seen = 0;
+        for verb in VERDICT_VERBS {
+            let declared = if verb.rtl {
+                DeclaredInputs::rtl(verb, &["rst_n=low".to_string()], &[])
+            } else {
+                DeclaredInputs::not_rtl()
+            };
+            for (kind, reading) in &kinds {
+                for outcome in ["holds", "violated", "unknown"] {
+                    for level in [SOUNDNESS_CAVEAT, "info"] {
+                        for formula in [SAFE, COVER] {
+                            let summary = format!("what `{kind}` says.");
+                            let report = |notes: Value| match verb.property {
+                                PropertyClass::ByFormula => json!({
+                                    "properties": [
+                                        {"name": "a", "formula": formula, "outcome": outcome,
+                                         "trace": {"steps": [1]}},
+                                    ],
+                                    "notes": notes,
+                                }),
+                                _ => json!({
+                                    "outcome": outcome, "trace": {"steps": [1]},
+                                    "lift_notes": notes,
+                                }),
+                            };
+                            let with = RunVerdict::derive(
+                                &report(json!([
+                                    {"kind": kind, "level": level, "summary": summary},
+                                ])),
+                                &declared,
+                            );
+                            let without = RunVerdict::derive(&report(json!([])), &declared);
+                            let at =
+                                format!("`{}`, {kind}, {outcome}, {level}, {formula}", verb.cli);
+                            assert_eq!(with.outcome, without.outcome, "{at}");
+                            let needs_a_run = match verb.property {
+                                PropertyClass::ByFormula => formula == COVER,
+                                PropertyClass::NotUniversalSafety => !verb.pass_speaks_of_every_run,
+                                PropertyClass::UniversalSafety | PropertyClass::NotRtl => false,
+                            };
+                            // mununu#1433's row reads its note by kind, at any level.
+                            let withdrawn = outcome == "holds"
+                                && (level == SOUNDNESS_CAVEAT
+                                    || *reading == CaveatReading::OwnRule)
+                                && without.strict_outcome == PropertyVerdict::Holds
+                                && match reading {
+                                    CaveatReading::NoPassTransfers => true,
+                                    CaveatReading::OnlyAPassAboutEveryRunTransfers => {
+                                        verb.rtl && needs_a_run
+                                    }
+                                    CaveatReading::WithheldWhereComputed => false,
+                                    // mununu#1433's own row, pinned by its own test.
+                                    CaveatReading::OwnRule => true,
+                                };
+                            if withdrawn {
+                                assert_eq!(with.strict_outcome, PropertyVerdict::Unknown, "{at}");
+                                let reason = with.strict_reason.as_deref().unwrap_or_default();
+                                assert!(
+                                    reason.contains(&summary[..summary.len() - 1]),
+                                    "{at}: {reason}"
+                                );
+                                if *reading != CaveatReading::OwnRule {
+                                    assert!(
+                                        reason.contains(&format!("`{kind}`")),
+                                        "{at}: {reason}"
+                                    );
+                                }
+                            } else {
+                                assert_eq!(with.strict_outcome, without.strict_outcome, "{at}");
+                                assert_eq!(with.strict_reason, without.strict_reason, "{at}");
+                            }
+                            // The trace of a violation on merged clocks is marked, and only it.
+                            let merged = MERGED_CLOCK_NOTE_KINDS.contains(kind)
+                                && level == SOUNDNESS_CAVEAT
+                                && outcome == "violated";
+                            assert_eq!(
+                                with.counterexample_model.as_deref(),
+                                merged.then_some(MERGED_CLOCK_MODEL),
+                                "{at}"
+                            );
+                            if merged {
+                                assert_eq!(with.strict_outcome, PropertyVerdict::Violated, "{at}");
+                                assert!(with.counterexample.is_some(), "{at}");
+                                assert!(
+                                    with.headline().starts_with(
+                                        "violated: the counterexample is a run of the model"
+                                    ),
+                                    "{at}"
+                                );
+                            }
+                            seen += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, VERDICT_VERBS.len() * kinds.len() * 3 * 2 * 2);
+
+        // The issue's rows: the caveat as `--merge-clock-domains` writes it, on the two verbs
+        // it was measured on. Strict `unknown`, the caveat in the reason; the default reading
+        // is what it was.
+        let merged = json!({
+            "kind": "clock-domains-merged", "level": SOUNDNESS_CAVEAT,
+            "summary": "lift: 2 clock domains merged onto one clock — the model ticks every \
+                        clock on every step: a HOLDS does not transfer; a VIOLATED is a run \
+                        where they tick together.",
+        });
+        let resets = ["rst_n=low".to_string()];
+        let auto = RunVerdict::derive(
+            &json!({
+                "properties": [{"name": "p_ne", "formula": SAFE, "outcome": "holds"}],
+                "unsupported": [], "notes": [merged],
+            }),
+            &DeclaredInputs::rtl(&VERDICT_VERBS[0], &resets, &[]),
+        );
+        let recoverability = RunVerdict::derive(
+            &json!({"outcome": "holds", "target": "idle == 1", "lift_notes": [merged]}),
+            &DeclaredInputs::rtl(&VERDICT_VERBS[2], &resets, &[]),
+        );
+        for v in [&auto, &recoverability] {
+            assert_eq!(
+                (v.outcome, v.strict_outcome),
+                (PropertyVerdict::Holds, PropertyVerdict::Unknown)
+            );
+            let reason = v.strict_reason.as_deref().unwrap_or_default();
+            assert!(reason.contains("a HOLDS does not transfer"), "{reason}");
+            assert!(reason.contains("`clock-domains-merged`"), "{reason}");
+        }
+
+        // Which formulas speak of every run.
+        for (formula, every_run) in [
+            (SAFE, true),
+            ("nu X. (((!(a)) || [] (b)) && [] X)", true),
+            ("mu X. ((p) || [] X)", true),
+            (COVER, false),
+            ("nu X. ((mu Y. ((p) || <> Y)) && [] X)", false),
+            ("!([] (p))", false),
+            ("!(<> (p))", true),
+            ("not a formula (", false),
+        ] {
+            assert_eq!(speaks_of_every_run(formula), every_run, "{formula}");
+        }
     }
 
     /// mununu#1433 — a synthesis that is realizable and whose report carries

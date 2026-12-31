@@ -1207,10 +1207,19 @@ see which assumption fails and at which cycle, `--assumes ignore` to judge the p
 them, or correct the `--reset` / `--pin` an assumption contradicts. Each such row also gets an
 `assumptions-contradictory` note and the `vacuous-guarantee` note every withheld pass gets.
 
-What is left as answered: a `violated` (an assumption that can be kept for some cycles leaves real
-prefixes on which an assertion can fail; a `cover` or an `EF` row is refuted when nothing is
-reachable under the assumptions, which says nothing about the design either: read it with the
-`assumptions` note beside it); a row that was not judged under the assumptions (`assumes=ignore`,
+What the other answers report (the rulings of 2026-12-30, mununu#1455). The runs a row was judged
+on all end where an assumption breaks, so what decides is whether the answer needs anything past
+that end:
+
+| the row | the engines' answer | reported |
+|---|---|---|
+| a universal safety assertion | VIOLATED | `violated`: the counterexample is a run prefix on which every applied assumption holds |
+| a `cover`, an `EF` | HOLDS (reached) | `holds`, with an `assumptions-contradictory` note that says the answer stands: it was reached before any assumption breaks |
+| a `cover`, an `EF` | VIOLATED (not reached) | `unknown`, `contradictory-assumptions`: it may be reached past the end |
+| any other shape (recoverability, a response) | HOLDS or VIOLATED | `unknown`, `contradictory-assumptions` |
+| any | undecided, skipped | as answered |
+
+Also left as answered: a row that was not judged under the assumptions (`assumes=ignore`,
 or listed in `assumptions.unguarded`); and every row when the check itself did not decide
 (`consistency: "unknown"`: the verdicts stand, and the `assumptions` note says the consistency is
 unknown). `sv mutate` and a `verify` project's `sv-yosys` sources run this verb and read the same
@@ -1343,7 +1352,9 @@ adapter/yosys: the design clocks storage cells on both edges of `clk_a` (clk_a (
 ```
 
 Under `--merge-clock-domains` such a design still lifts in lockstep, with the caveat that neither
-verdict transfers (the last row above); the caveat's detail says to leave the flag out when the
+verdict transfers (the last row above; a `holds` beside any merged-clock caveat is a strict
+`unknown`, and a `violated` carries `verdict.counterexample_model: "merged-clock-model"`,
+mununu#1467, [`docs/api-schemas/verdict.md`](api-schemas/verdict.md#a-holds-beside-a-caveat-that-says-it-does-not-transfer-mununu1467)); the caveat's detail says to leave the flag out when the
 two edges are the design's only clock domains.
 `sv cdc-lint` reads a copy the same way: a path
 from a flop on `posedge clk_a` to one on `posedge clk_an` is a same-clock path, not a crossing,
@@ -2723,9 +2734,36 @@ pin). A `violated` is never withheld, and a `cover` under such a disable is unre
 - engine: none. The fact is read off the run's set-up: the condition, with the held values in
   place, folds to true. No question is asked, and the antecedent check above is not run on a
   row that was never checked.
-- What is not covered: a condition that is true at every cycle for a reason the set-up does not
-  show (a signal the design itself never lowers). An implication under it is still caught by the
-  antecedent check; an assertion with no antecedent keeps its `holds`.
+
+**Decided by reachability for every other cause (mununu#1465).**
+
+> Source of truth: [`check_disables_by_reachability`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) — surface: (CLI+API)
+
+A condition can be true at every cycle for a reason the set-up does not show: a register the
+design never changes (`disable iff (!armed)`), a tautology (`go || !go`), an applied `assume`
+(`disable iff (!rst_n || mode)` beside `assume property (mode)`). And it can be true exactly where
+the assertion could fail (`disable iff (st == 3)` on `st != 3`). Each was `holds`. For every
+assertion under a `disable iff` that the engines answer HOLDS for, two questions are asked of the
+model the run decided on:
+
+| is the condition false at some cycle the design reaches? | can the assertion fail at all where it is enabled? | the row |
+|---|---|---|
+| no | not asked | `unknown`, `never-checked-disable-iff` ("NEVER CHECKED") |
+| yes | no: it holds whatever the registers of the design do | `unknown`, `never-checked-disable-iff` ("NEVER CHECKED WHERE IT COULD FAIL") |
+| yes | yes | `holds` |
+| not decided, either question | | `unknown`, `never-checked-disable-iff`: the reason says it was not decided and names `MUNUNU_PROPERTY_BUDGET_MS` |
+
+- engine: `exact-symbolic` (full-state ROBDD, bit-blast μ-fixpoint), under the per-property
+  budget; role: decider of the vacuity fact, never of a row. The first question is `AG condition`
+  (guarded by the assumption monitor when the row was judged under the assumptions); the second
+  is the row's own formula on the model with every register free.
+- The second question also withholds an assertion under a `disable iff` whose body is true at
+  every state by itself: its pass says nothing about the design either way.
+- What is not covered: a condition that is false at some reachable cycle and true from some
+  cycle on (`disable iff (seen_q)`, `seen_q` set one cycle after the start): the assertion is
+  checked at the first cycle only and keeps its `holds`. A `cover` that was reached is not asked.
+- A question the exact engine cannot answer (a cone past its width, a memory it does not take)
+  withholds the row. How often that happens on large designs is not measured yet.
 
 ### The reset is declared, never inferred; what a result without it means
 
@@ -2791,7 +2829,7 @@ go beyond documented practice, on the maintainer's ruling.
 
 ### A run held in reset
 
-> Source of truth: [`held_in_reset`](../crates/mununu-core/src/adapter/btor2/held_in_reset.rs) + [`verify_recoverability_explained`](../crates/mununu-core/src/adapter/recoverability.rs) + [`flag_held_in_reset`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) — surface: (CLI+API)
+> Source of truth: [`held_in_reset`](../crates/mununu-core/src/adapter/btor2/held_in_reset.rs) + [`verify_recoverability_explained`](../crates/mununu-core/src/adapter/recoverability.rs) + [`flag_held_in_reset_deciding`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) — surface: (CLI+API)
 
 A declared reset is held at the level opposite to the one declared. Declare the wrong level
 (`--reset rst_n=high` on a reset that is active low) and the run holds the design IN reset for
@@ -2851,12 +2889,36 @@ one-bit input at one value at every cycle is read as the pin it amounts to: `ass
 and each side of a conjunction. Held active, a `holds` under it is `unknown` with
 `held-in-reset`, and the note names the assumption; held inactive with no `--reset` on that
 signal, the report carries `reset-tied-not-declared` and the strict reading of a `holds` is
-`unknown`. Not read as a tie: an assumption under a kept `disable iff`, a disjunction, an
-implication, a comparison with another signal, a signal wider than one bit, an internal net,
-and an assumption `--assumes ignore` or `assumes=ignore` leaves out. `sv verify-recoverability`
-applies an assumption that is nothing but such ties as the pins they are, and so reads it the
-same way (mununu#1468, [above](#sva-assume-statements-are-preconditions---assumes)); the
-other verbs do not apply source assumptions.
+`unknown`.
+
+**The tie is what the assumptions imply, not how one is written** (mununu#1464). `rst_n |-> 1'b0`,
+`1'b1 |-> !rst_n`, `!rst_n || !rst_n`, `!(rst_n && 1'b1)`, an assumption on a wire or a register
+that follows the input, `rst_n == en` beside `!en`, `!rst_n || go` beside `--pin go=0`: each ties
+`rst_n` as the bare form does, and each was `holds`. For every one-bit input the applied
+assumptions read, when a tie of it would change a row, the run asks of the model with the
+assumptions and the pins in place: is there a run that keeps the assumptions for ever and has the
+input at 1 at some cycle, and one that has it at 0?
+
+| what the assumptions and pins imply | read as |
+|---|---|
+| the input is at one value at every cycle of every run that keeps them | that tie |
+| the input is at one value from some cycle on (`started \|-> !rst_n`) | held active: `held-in-reset`, the note says "from some cycle of the run on". Held inactive: no `reset-tied-not-declared` note, the first cycles can reset |
+| both values recur (`rst_n \|\| go` alone, `rst_n == en` alone) | free: nothing changes |
+| no run keeps the assumptions | nothing here: the consistency check reports it |
+| not decided | the rows are read as if the input may be tied at either level: `unknown` with `held-in-reset` when one of them would hold the design in reset, and the notes say "may be tied (not decided)" |
+
+- engine: `exact-symbolic` (full-state ROBDD, bit-blast μ-fixpoint), under the per-property
+  budget, two questions per level (`EF (ok ∧ sig = v ∧ EG ok)` and `E (G ok ∧ GF sig = v)`);
+  role: decider of the tie, never of a row. The bare forms are still read by their shape, with
+  no question.
+
+Not a tie: a signal wider than one bit, an internal net that follows no input, and an assumption
+`--assumes ignore` or `assumes=ignore` leaves out. The reading by what the assumptions imply is
+`sv verify-auto`'s. `sv verify-recoverability` applies an assumption that is nothing but ties in
+the bare forms as the pins they are, and so reads those the same way; an assumption in any
+other form is not applied there and the verdict is withheld (`assumptions-not-applied`,
+mununu#1468, [above](#sva-assume-statements-are-preconditions---assumes)). The other verbs do
+not apply source assumptions.
 
 - engine: none. The three-valued simulation of the BTOR2 model (each bit 0, 1 or unknown), from
   every register unknown until the state repeats, at both levels of each tie that a register
