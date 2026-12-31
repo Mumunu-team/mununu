@@ -973,7 +973,9 @@ fn plan_concurrent_assumptions(
     exempt: &[String],
 ) -> (AssumptionReport, Vec<(String, String)>) {
     use crate::adapter::btor2::assume_monitor::{ASSUME_OK_SYMBOL, assume_shape};
-    use crate::adapter::slang::assume_guarantee::{relativize, root_is_existential};
+    use crate::adapter::slang::assume_guarantee::{
+        relativize, relativize_to_complete_runs, root_is_existential,
+    };
     let assumes: Vec<_> = ex
         .translated
         .iter()
@@ -1073,6 +1075,7 @@ fn plan_concurrent_assumptions(
         // state that already breaks the assumption, a vacuous HOLDS on the anti-vacuity row
         // (mununu#837).
         let existential = t.kind == SvaKind::Cover || root_is_existential(&t.formula);
+        let safety = crate::run_verdict::is_universal_safety(&t.formula);
         match relativize(&t.formula, ASSUME_OK_SYMBOL, existential) {
             Ok(f) => t.formula = f,
             Err(why) => rep.unguarded.push((display(t), why)),
@@ -1082,9 +1085,17 @@ fn plan_concurrent_assumptions(
         }
         // mununu#1411 — the vacuity question is asked on the runs the assertion is judged on:
         // "no match on any run that keeps the assumptions". One that cannot be guarded is not
-        // asked (the pass is then not checked for vacuity).
+        // asked (the pass is then not checked for vacuity). mununu#1498 — a safety assertion
+        // is judged on every prefix that keeps them, so a match on one is a match; a response
+        // or an `AG EF` is owed only where some run goes on keeping them, and a match no such
+        // run contains is none.
         if let Some(q) = &t.antecedent_never {
-            t.antecedent_never = relativize(q, ASSUME_OK_SYMBOL, false).ok();
+            t.antecedent_never = if safety {
+                relativize(q, ASSUME_OK_SYMBOL, false)
+            } else {
+                relativize_to_complete_runs(q, ASSUME_OK_SYMBOL, false)
+            }
+            .ok();
         }
     }
     ex.translated
@@ -26527,6 +26538,84 @@ endmodule
             "{}",
             f("recover")
         );
+    }
+
+    /// mununu#1498 — the vacuity question of a row is asked where the row's own answer comes
+    /// from: a safety assertion's on every prefix that keeps the assumptions, a response's and
+    /// an `AG EF`'s on the runs that keep them for ever. The antecedent `st == 3` is reached on
+    /// a doomed prefix only (`x_late` breaks the assumption two cycles after the choice).
+    #[test]
+    fn x1498_an_antecedent_matched_on_a_doomed_prefix_only_is_a_match_of_a_safety_row_alone() {
+        use crate::adapter::btor2::assume_monitor::{
+            AssumeSpec, assume_shape, emit_assume_ok_monitor,
+        };
+        use crate::adapter::slang::translate::{TranslatedAssertion, TranslationReport};
+        let t =
+            |name: &str, kind: SvaKind, formula: &str, never: Option<&str>| TranslatedAssertion {
+                name: name.to_string(),
+                label: None,
+                kind,
+                formula: formula.to_string(),
+                recoverability_companion: None,
+                antecedent_never: never.map(String::from),
+                written: None,
+            };
+        let never = Some("nu X. ((!(st == 3)) && [] X)");
+        let assume = "nu X. ((!(x_late)) && [] X)";
+        let mut ex = TranslationReport {
+            translated: vec![
+                t("m_inv", SvaKind::Assume, assume, None),
+                t(
+                    "safety",
+                    SvaKind::Assert,
+                    "nu X. (((!(st == 3)) || [] (st == 3)) && [] X)",
+                    never,
+                ),
+                t(
+                    "response",
+                    SvaKind::Assert,
+                    "nu X. (((!(st == 3)) || (mu Y. ((st == 0) || [] Y))) && [] X)",
+                    never,
+                ),
+                t(
+                    "recovers",
+                    SvaKind::Assert,
+                    "nu X. (((!(st == 3)) || (mu Y. ((st == 0) || <> Y))) && [] X)",
+                    never,
+                ),
+            ],
+            ..Default::default()
+        };
+        plan_assumptions(&mut ex, AssumeMode::Precondition, &[]);
+        let design = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 x\n4 zero 1\n5 zero 2\n\
+                      6 one 2\n7 constd 2 3\n10 state 2 st\n11 init 2 10 5\n12 eq 1 10 5\n\
+                      13 eq 1 10 7\n14 ite 2 12 6 5\n15 ite 2 13 7 14\n16 ite 2 3 7 15\n\
+                      18 next 2 10 16\n20 state 1 x_first\n21 init 1 20 4\n22 next 1 20 3\n\
+                      23 state 1 x_late\n24 init 1 23 4\n25 next 1 23 20\n";
+        let formula = mu_parser::parse(assume).unwrap();
+        let spec = AssumeSpec {
+            shape: assume_shape(&formula).unwrap(),
+            hold_after: 0,
+            arm_after: 0,
+        };
+        let (model, _) = emit_assume_ok_monitor(design, &[(&formula, spec)], false).unwrap();
+        for (name, vacuous) in [("safety", false), ("response", true), ("recovers", true)] {
+            let row = ex.translated.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(
+                decide_on_model(&model, &row.formula, &VerifyAutoOptions::default()),
+                Ok(true),
+                "{name}"
+            );
+            assert_eq!(
+                decide_on_model(
+                    &model,
+                    row.antecedent_never.as_deref().expect("asked"),
+                    &VerifyAutoOptions::default()
+                ),
+                Ok(vacuous),
+                "{name}"
+            );
+        }
     }
 
     #[test]

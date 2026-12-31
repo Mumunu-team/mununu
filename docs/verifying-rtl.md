@@ -1188,6 +1188,26 @@ input is the environment's choice: a property whose first temporal operator is e
 cannot make a reachable cover look unreachable (mununu#757); universal properties quantify that
 input universally.
 
+**A state that can no longer keep an assumption (mununu#1498).** An assumption may break some
+cycles after the choice that makes the break certain: `assume property (!x2)`, `x2` a copy of the
+input `x` two cycles late, still holds in the two cycles after `x` was high. Such a state is on no
+run that keeps the assumptions. What it counts for depends on what the answer rests on, and is the
+same whatever the distance:
+
+| the property | the answer | a prefix that keeps the assumptions so far and cannot go on keeping them |
+|---|---|---|
+| a safety assertion (`AG B`, `a \|-> b`, `a \|=> b`) | `violated` | counts: a failure reached before any assumption breaks is a failure |
+| the same | `holds` | counts: `B` was shown on it too, which is more than was asked |
+| a `cover`, an `EF` | `holds` (reached) | counts: the witness is a prefix on which every assumption holds |
+| the same | `violated` (not reached) | counts: not reached on it either |
+| a response (`a \|-> s_eventually b`) | `holds`, `violated` | does not count: the answer is about runs that keep the assumptions for ever |
+| recoverability (`AG EF t`, the request of `verify-recoverability`), `EF AG t`, an `EF` or `EG` inside an `AG` | `holds`, `violated` | does not count, as a state to recover from or as a way back: both are read on the states from which some run keeps the assumptions for ever, `nu K. (ok && <> K)` |
+
+The BTOR2 `constraint` lines of a model given to `btor2 verify-recoverability` restrict its runs in
+the same way and are read in the same way. The verb then has the exact engine alone: when it gives
+no verdict, or when no run keeps the constraints for ever, the answer is `unknown` and
+`ladder_stop` says which.
+
 **Applied:** `assume property (B)`, `A |=> B`, and the bounded sequence `A1 ##1 … ##1 An |=> B`
 (the form `A[*n] |=> B` translates to, as in a datasheet's "a heartbeat at least every 8 cycles":
 `(!hb)[*7] |=> hb`), all over booleans (expressions included), each with an optional `disable iff`.
@@ -1233,8 +1253,9 @@ unknown). `sv mutate` and a `verify` project's `sv-yosys` sources run this verb 
 rows.
 
 The check is this verb's, for SVA `assume` statements. No other restriction is checked for
-leaving a run: a BTOR2 `constraint` that is never true (`btor2 verify`,
-`btor2 verify-recoverability`, `btor2 verify-liveness`), a `--fairness` atom that never recurs
+leaving a run, but for the BTOR2 `constraint` lines of `btor2 verify-recoverability` (mununu#1498:
+`unknown` when no run keeps them): a `constraint` that is never true (`btor2 verify`,
+`btor2 verify-liveness`), a `--fairness` atom that never recurs
 (`btor2 verify-liveness`, `sv verify-liveness`) and a `@mununu_assume GF` atom on this verb still
 give `holds` with nothing said (a mununu limitation); `btor2 verify-liveness --justice` is `holds`
 when no fair path exists, which is the HWMCC reading.

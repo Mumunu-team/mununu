@@ -4330,4 +4330,242 @@ endmodule
             assert_eq!(about, kind.into_iter().collect::<Vec<_>>(), "{assumption}");
         }
     }
+
+    /// mununu#1498 — two designs of which the input `x` decides the next state, and `late`
+    /// copies of `x`, each a cycle behind the one before. `x_seen` is the last copy (`x`
+    /// itself with none). Returns the BTOR2 and the number of the first free line.
+    ///
+    /// - `trap`: `st` goes 0, 1, 0, 1 while `x` is low and to 3 for ever once `x` is high;
+    /// - otherwise `st` is the inverse of the last `x`: 1 for ever while `x` is low.
+    fn x1498_model(trap: bool, late: usize) -> (String, u32, u32) {
+        let mut m = String::from(
+            "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 x\n4 zero 1\n5 zero 2\n6 one 2\n\
+             7 constd 2 3\n10 state 2 st\n11 init 2 10 5\n12 eq 1 10 5\n13 eq 1 10 7\n\
+             14 ite 2 12 6 5\n15 ite 2 13 7 14\n16 ite 2 3 7 15\n17 ite 2 3 5 6\n",
+        );
+        m += &format!("18 next 2 10 {}\n", if trap { 16 } else { 17 });
+        let (mut seen, mut n) = (3, 20);
+        for i in 0..late {
+            m += &format!(
+                "{n} state 1 x{i}\n{} init 1 {n} 4\n{} next 1 {n} {seen}\n",
+                n + 1,
+                n + 2
+            );
+            seen = n;
+            n += 3;
+        }
+        (m, seen, n)
+    }
+
+    /// mununu#1498 — the class: a state every continuation of which breaks an assumption later
+    /// counted as one on which the assumptions hold. What varies: how many cycles pass between
+    /// the choice that dooms the run and the break (none, 1, 2, 3, 5), which way the answer
+    /// moves, the shape of the property, and who restricts the runs (the signal of the
+    /// source's `assume` statements; `constraint` lines).
+    ///
+    /// `!x_seen` at every cycle says `x` is low at every cycle, whatever the distance. So the
+    /// oracle of an answer about whole runs is the property on the same design with `x` tied
+    /// low; an answer about prefixes (the documented reading of a safety VIOLATED and of a
+    /// reached cover) depends on the distance and is written in the table.
+    #[test]
+    fn x1498_a_state_that_can_no_longer_keep_an_assumption_is_on_no_run() {
+        use crate::adapter::btor2::assume_monitor::ASSUME_OK_SYMBOL;
+        use crate::adapter::btor2::symbolic_bitblast::{ExactVerdict, exact_symbolic_verdict};
+        use crate::adapter::recoverability::{
+            verify_recoverability_explained, verify_recoverability_under_assumptions,
+        };
+        use crate::adapter::slang::assume_guarantee::{relativize, root_is_existential};
+        let exact = crate::adapter::btor2::symbolic_bitblast::ExactSymbolicOptions::default();
+        let decide = |model: &str, formula: &str| {
+            let formula = crate::mu_calculus::parser::parse(formula).expect("parses");
+            exact_symbolic_verdict(model, &formula).expect("decides")
+        };
+        for trap in [true, false] {
+            for late in [0usize, 1, 2, 3, 5] {
+                let row = format!("trap {trap}, {late} cycles late");
+                let (design, seen, free) = x1498_model(trap, late);
+                let (tied, _) = crate::adapter::btor2::pin::pin_inputs_to_constants(
+                    &design,
+                    &[("x".into(), 0)],
+                );
+                let last = match late {
+                    0 => "x".to_string(),
+                    n => format!("x{}", n - 1),
+                };
+                let mut assumed = ReadAssumptions {
+                    pending: vec![("a_x".into(), format!("nu X. ((!({last})) && [] X)"))],
+                    ..Default::default()
+                };
+                let monitored = assumed.monitor_on(&design, false);
+                assert_eq!(assumed.monitored, ["a_x"], "{row}");
+                let constrained = format!(
+                    "{design}{free} not 1 {seen}\n{} constraint {free}\n",
+                    free + 1
+                );
+
+                // The recoverability verbs, on both ways to restrict the runs.
+                let want = if trap {
+                    PropertyVerdict::Holds
+                } else {
+                    PropertyVerdict::Violated
+                };
+                let (by_signal, _) =
+                    verify_recoverability_under_assumptions(&monitored, "st == 0", &[], &exact)
+                        .expect("decides");
+                assert_eq!(by_signal, want, "the signal, {row}");
+                let (by_constraint, _) =
+                    verify_recoverability_explained(&constrained, "st == 0", &[], &exact)
+                        .expect("decides");
+                assert_eq!(by_constraint, want, "`constraint` lines, {row}");
+
+                // Every shape a row of `sv verify-auto` has, guarded as it guards it.
+                for whole_runs in [
+                    "nu Y. ((mu X. ((st == 0) || <> X)) && [] Y)",
+                    "nu Y. ((mu X. ((st == 1) || <> X)) && [] Y)",
+                    "nu Y. ((mu X. ((st != 3) || <> X)) && [] Y)",
+                    "nu Y. (((!(st == 1)) || (mu X. ((st == 0) || <> X))) && [] Y)",
+                    "mu Y. ((nu X. ((st == 1) && [] X)) || <> Y)",
+                    "mu Y. ((nu X. ((st == 3) && [] X)) || <> Y)",
+                    "mu Y. ((nu X. ((st != 0) && [] X)) || <> Y)",
+                    "nu Y. ((mu X. ((st == 0) || [] X)) && [] Y)",
+                    "nu Y. (((!(st == 3)) || (mu X. ((st == 0) || [] X))) && [] Y)",
+                    "nu Y. (((!(st == 1)) || (mu X. ((st == 0) || [] X))) && [] Y)",
+                    "nu Y. ((st != 3) && <> Y)",
+                ] {
+                    let guarded = relativize(
+                        whole_runs,
+                        ASSUME_OK_SYMBOL,
+                        root_is_existential(whole_runs),
+                    )
+                    .expect("relativizes");
+                    assert_eq!(
+                        decide(&monitored, &guarded),
+                        decide(&tied, whole_runs),
+                        "{whole_runs}, {row}"
+                    );
+                }
+                // The documented prefix reading: `st == 3` is seen the cycle after the choice,
+                // and that cycle keeps the assumption when the copy it reads is 2 cycles late.
+                let seen_first = trap && late >= 2;
+                for (prefix, want) in [
+                    ("nu X. ((!(st == 3)) && [] X)", !seen_first),
+                    ("mu X. ((st == 3) || <> X)", seen_first),
+                ] {
+                    let guarded = relativize(prefix, ASSUME_OK_SYMBOL, root_is_existential(prefix))
+                        .expect("relativizes");
+                    assert_eq!(
+                        decide(&monitored, &guarded) == ExactVerdict::Holds,
+                        want,
+                        "{prefix}, {row}"
+                    );
+                }
+
+                // `sv verify-liveness`: the guarded response on the l2s reduction.
+                for (request, grant) in [("st == 1", "st == 0"), ("st == 0", "st == 1")] {
+                    let (ante, cons): (Atom, Atom) = (
+                        parse_response_atom(request).expect("an atom"),
+                        parse_response_atom(grant).expect("an atom"),
+                    );
+                    let (verdict, _) = assumed
+                        .clone()
+                        .decide_response(&monitored, &ante, &cons, &[], |_| {
+                            panic!("decided under the assumptions")
+                        })
+                        .expect("builds");
+                    let want = decide(&tied, &response_formula(&ante, &cons));
+                    assert_eq!(
+                        verdict == LivenessVerdict::Holds,
+                        want == ExactVerdict::Holds,
+                        "{request} -> {grant}, {row}: {verdict:?}"
+                    );
+                    assert_ne!(verdict, LivenessVerdict::Inconclusive, "{row}");
+                }
+
+                // `sv check-fsm --liveness` on a model with the restriction in it.
+                if trap {
+                    let inventory =
+                        crate::adapter::fsm_scan::fsm_liveness_scan(&constrained, 8, &[], &[])
+                            .expect("scans");
+                    assert_eq!(inventory.len(), 1, "{row}: {inventory:?}");
+                    assert!(inventory[0].absorbing.is_empty(), "{row}: {inventory:?}");
+                    assert_eq!(
+                        inventory[0].returns_to_reset,
+                        PropertyVerdict::Holds,
+                        "{row}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// mununu#1498 — no run keeps the restriction for ever: no verdict, and the reason. The
+    /// cases are how long a run goes on before it ends.
+    #[test]
+    fn x1498_constraints_no_run_keeps_give_no_verdict() {
+        use crate::adapter::recoverability::{LadderStop, verify_recoverability_explained};
+        let exact = crate::adapter::btor2::symbolic_bitblast::ExactSymbolicOptions::default();
+        for (last_value, late) in [(0u32, 0usize), (1, 1), (2, 2)] {
+            // A counter that stops at 3, and a constraint that it is at most `last_value`.
+            let model = format!(
+                "1 sort bitvec 1\n2 sort bitvec 2\n3 zero 2\n4 one 2\n5 constd 2 3\n\
+                 6 constd 2 {last_value}\n10 state 2 cnt\n11 init 2 10 3\n12 add 2 10 4\n\
+                 13 eq 1 10 5\n14 ite 2 13 5 12\n15 next 2 10 14\n16 ulte 1 10 6\n\
+                 17 constraint 16\n"
+            );
+            let (verdict, attribution) =
+                verify_recoverability_explained(&model, "cnt == 0", &[], &exact).expect("answers");
+            assert_eq!(verdict, PropertyVerdict::Unknown, "{late}");
+            assert_eq!(
+                attribution.ladder_stop,
+                Some(LadderStop::ConstraintsNeverHold),
+                "{late}"
+            );
+        }
+    }
+
+    /// mununu#1498 through the verb, on real lifts: an assumption on a copy of the input `n`
+    /// cycles late. `stay`: `st` is 0 only the cycle after `x` was high, which the assumption
+    /// excludes, so 0 is never reached again; `trap`: `st` is stuck at 3 once `x` was high, so
+    /// on the runs left it always comes back to 0. Run in the image.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1498_recoverability_ignores_a_state_that_can_no_longer_keep_an_assumption() {
+        for late in 1..=4usize {
+            for (name, next, want) in [
+                ("stay", "x ? 2'd0 : 2'd1", PropertyVerdict::Violated),
+                (
+                    "trap",
+                    "(x || st == 2'd3) ? 2'd3 : (st == 2'd0 ? 2'd1 : 2'd0)",
+                    PropertyVerdict::Holds,
+                ),
+            ] {
+                let source = format!(
+                    "module {name} (input logic clk, input logic rst_n, input logic x, \
+                     output logic [1:0] q);\n\
+                     \x20   logic [1:0] st; logic [{late}:0] seen;\n\
+                     \x20   always_ff @(posedge clk or negedge rst_n)\n\
+                     \x20       if (!rst_n) begin st <= 2'd0; seen <= '0; end\n\
+                     \x20       else begin st <= {next}; seen <= {{seen[{}:0], x}}; end\n\
+                     \x20   assign q = st;\n\
+                     \x20   a_x: assume property (@(posedge clk) !seen[{}]);\n\
+                     endmodule\n",
+                    late - 1,
+                    late - 1
+                );
+                let lifted = sv_verify_recoverability_explained(
+                    &lift_of(&source),
+                    "st == 0",
+                    &[],
+                    &[],
+                    &[("rst_n".to_string(), 1)],
+                )
+                .expect("lifts and answers");
+                assert_eq!(
+                    lifted.result.0, want,
+                    "{name}, {late} cycles late: {:?}",
+                    lifted.result.1
+                );
+            }
+        }
+    }
 }

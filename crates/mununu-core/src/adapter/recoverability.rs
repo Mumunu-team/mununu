@@ -1160,6 +1160,12 @@ pub enum LadderStop {
     /// mununu#1476 — the source's `assume` statements cannot all hold on any run of the
     /// design: every run breaks one, so there is no run to give a verdict for.
     AssumptionsNeverHold,
+    /// mununu#1498 — the ladder was not run: the model has `constraint` lines, which its
+    /// cubes do not carry, and the exact engine gave no verdict.
+    NotRunUnderConstraints,
+    /// mununu#1498 — the model's `constraint` lines cannot hold for ever on any run: every
+    /// run comes to a state with no step they allow.
+    ConstraintsNeverHold,
 }
 
 impl LadderStop {
@@ -1201,6 +1207,13 @@ impl LadderStop {
                 .to_string(),
             Self::AssumptionsNeverHold => "every run of the design breaks an `assume` \
                  statement of the source, so there is no run to give a verdict for"
+                .to_string(),
+            Self::NotRunUnderConstraints => "the predicate-cube ladder was not run: the model \
+                 has `constraint` lines, which only the exact engine reads for this property, \
+                 and the exact engine returned no verdict"
+                .to_string(),
+            Self::ConstraintsNeverHold => "every run of the model comes to a state from which \
+                 no step keeps its `constraint` lines, so there is no run to give a verdict for"
                 .to_string(),
         }
     }
@@ -1258,6 +1271,15 @@ impl LadderStop {
             Self::AssumptionsNeverHold => {
                 "Correct the `assume` statements, or the reset and pins declared: together \
                  they leave the design no run. This is not a mununu limitation."
+            }
+            Self::NotRunUnderConstraints => {
+                "A mununu limitation: nothing in the model changes it. A copy of the model \
+                 without the `constraint` lines the question does not need is decided without \
+                 them."
+            }
+            Self::ConstraintsNeverHold => {
+                "Correct the `constraint` lines, or the reset and pins declared: together \
+                 they leave the model no run. This is not a mununu limitation."
             }
         };
         format!("{}. {remedy}", self.what())
@@ -1331,7 +1353,9 @@ pub fn verify_recoverability_explained(
 ///
 /// The property is the one `sv verify-auto` decides for an `AG EF` row of the same source
 /// ([`crate::adapter::slang::assume_guarantee::relativize`]): from every state reached with
-/// every assumption kept, some run keeps them and reaches `good`. Before it, the check
+/// every assumption kept and from which some run keeps them for ever, one of those runs reaches
+/// `good` (mununu#1498: a state whose every continuation breaks an assumption later is on no
+/// run the verdict is about, however late the break comes). Before it, the check
 /// `sv verify-auto` makes of the assumptions themselves: when every run breaks one, there is
 /// no verdict to give.
 ///
@@ -1343,7 +1367,9 @@ pub fn verify_recoverability_explained(
 // SOUNDNESS: definite verdicts come from the exact engine alone, on the guarded formula; the
 // held-in-reset guard withholds a `holds` as on the plain verb. Cases (an assumption that
 // removes the run a VIOLATED rests on, one that removes the way back a HOLDS rests on, one
-// no run keeps, a tie beside it): `x1476_recoverability_is_decided_on_the_runs_the_assumptions_keep`.
+// no run keeps, a tie beside it): `x1476_recoverability_is_decided_on_the_runs_the_assumptions_keep`;
+// the distance between the choice that dooms a run and the break:
+// `x1498_a_state_that_can_no_longer_keep_an_assumption_is_on_no_run`.
 pub fn verify_recoverability_under_assumptions(
     btor2_content: &str,
     good: &str,
@@ -1451,8 +1477,34 @@ pub(crate) fn some_run_keeps_the_assumptions(
     exact_opts: &ExactSymbolicOptions,
 ) -> Result<bool, String> {
     use crate::adapter::btor2::assume_monitor::ASSUME_OK_SYMBOL;
-    let never = mu_parser::parse(&format!("mu Y. ((!({ASSUME_OK_SYMBOL})) || [] Y)"))
-        .map_err(|e| format!("building the check of the source's assumptions: {e}"))?;
+    some_run_goes_on(btor2_content, Some(ASSUME_OK_SYMBOL), exact_opts)
+}
+
+/// Whether the model has `constraint` lines.
+pub(crate) fn has_constraint_lines(btor2_content: &str) -> bool {
+    btor2_content
+        .lines()
+        .any(|l| l.split_whitespace().nth(1) == Some("constraint"))
+}
+
+/// [`some_run_keeps_the_assumptions`] for the model's own `constraint` lines (mununu#1498):
+/// whether some run goes on for ever with every one of them kept.
+pub(crate) fn some_run_keeps_the_constraints(
+    btor2_content: &str,
+    exact_opts: &ExactSymbolicOptions,
+) -> Result<bool, String> {
+    some_run_goes_on(btor2_content, None, exact_opts)
+}
+
+/// Whether some run of the model never ends and keeps `signal` (when there is one) for ever.
+fn some_run_goes_on(
+    btor2_content: &str,
+    signal: Option<&str>,
+    exact_opts: &ExactSymbolicOptions,
+) -> Result<bool, String> {
+    let never =
+        mu_parser::parse(&crate::adapter::slang::assume_guarantee::broken_on_every_run(signal))
+            .map_err(|e| format!("building the check of what every run must keep: {e}"))?;
     let rescue_opts = ExactSymbolicOptions {
         cap_ladder: true,
         ..*exact_opts
@@ -1511,7 +1563,43 @@ pub(crate) fn recoverability_engines(
 
     // AG EF good = nu Y. ((mu X. (good || <> X)) && [] Y). The exact engine reads the
     // raw `REG == VALUE` atom directly.
-    let formula_str = format!("nu Y. ((mu X. (({good}) || <> X)) && [] Y)");
+    let mut formula_str = format!("nu Y. ((mu X. (({good}) || <> X)) && [] Y)");
+    // mununu#1498 — `constraint` lines restrict the runs as the source's assumptions do, one
+    // step at a time: a state from which every run ends (the choice that dooms it came some
+    // cycles before) is on no run of the model, and neither it nor what its prefixes reach is
+    // evidence. The question is asked over the states some run goes on from for ever.
+    // SOUNDNESS: definite verdicts come from the exact engine alone here: the cube ladder
+    // declines a model with constraints (`verify_recoverability_scalable_explained`). Cases:
+    // `x1498_a_state_that_can_no_longer_keep_an_assumption_is_on_no_run`.
+    if has_constraint_lines(btor2_content) {
+        let unknown = |stop: LadderStop, reason: Option<String>| {
+            (
+                PropertyVerdict::Unknown,
+                RecoverabilityAttribution {
+                    engine: RecoverabilityEngine::Exact,
+                    exact_abstention: reason.as_deref().map(abstention_kind),
+                    exact_abstention_reason: reason,
+                    ladder_stop: Some(stop),
+                    trace: None,
+                },
+            )
+        };
+        match some_run_keeps_the_constraints(btor2_content, exact_opts) {
+            Ok(true) => {}
+            Ok(false) => return Ok(unknown(LadderStop::ConstraintsNeverHold, None)),
+            Err(why) => return Ok(unknown(LadderStop::NotRunUnderConstraints, Some(why))),
+        }
+        formula_str = crate::adapter::slang::assume_guarantee::relativize_to_unending_runs(
+            &formula_str,
+            false,
+        )
+        .map_err(|e| {
+            format!(
+                "`AG EF {good}` could not be read under the model's constraints ({e}): a \
+                 mununu defect, please report it"
+            )
+        })?;
+    }
     let formula = mu_parser::parse(&formula_str)
         .map_err(|e| format!("building the AG EF formula for `{good}`: {e}"))?;
 
@@ -3307,6 +3395,16 @@ pub fn verify_recoverability_scalable_explained(
     // values below.
     let file0 = crate::adapter::btor2::parser::parse(btor2_content)
         .map_err(|e| format!("recoverability cube path: parsing BTOR2: {}", e.message))?;
+
+    // SOUNDNESS: mununu#1498 — the cubes do not carry `constraint` lines, and `AG EF` is
+    // neither kept nor refuted by removing runs, so neither answer of theirs would be one of
+    // the model. Test: `x1498_the_cube_ladder_declines_a_model_with_constraints`.
+    if has_constraint_lines(btor2_content) {
+        return Ok((
+            PropertyVerdict::Unknown,
+            Some(LadderStop::NotRunUnderConstraints),
+        ));
+    }
 
     // SPCR (shot ①b) — Selective Prophecy-Cell Registerization. If every in-cone array matches the
     // sound P-A1 shape (single unconditional full-width write, read at stable/move-to-write indices),
@@ -5270,6 +5368,26 @@ mod tests {
         assert!(detail.contains("cube cap reached") && detail.contains("--engine portfolio"));
     }
 
+    /// mununu#1498 — the cube ladder, which does not carry `constraint` lines, gives no
+    /// `AG EF` answer on a model that has one, and says so; without the line it answers.
+    #[test]
+    fn x1498_the_cube_ladder_declines_a_model_with_constraints() {
+        let free = "1 sort bitvec 1\n2 input 1 en\n3 state 1 st\n4 zero 1\n5 init 1 3 4\n\
+                    6 or 1 3 2\n7 next 1 3 6\n";
+        let ladder = |model: &str| {
+            verify_recoverability_scalable_explained(model, "st == 0", &[], default_craig_source())
+                .expect("runs")
+        };
+        assert_eq!(ladder(free), (PropertyVerdict::Violated, None));
+        assert_eq!(
+            ladder(&format!("{free}8 not 1 2\n9 constraint 8\n")),
+            (
+                PropertyVerdict::Unknown,
+                Some(LadderStop::NotRunUnderConstraints)
+            )
+        );
+    }
+
     /// mununu#1225 — end to end through the cube: a design whose only violation breaks a
     /// `constraint` line is `unknown`, and the report says a violation was withheld.
     #[test]
@@ -5389,6 +5507,8 @@ mod tests {
             LadderStop::UndecidedAtStart,
             LadderStop::NotRunUnderAssumptions,
             LadderStop::AssumptionsNeverHold,
+            LadderStop::NotRunUnderConstraints,
+            LadderStop::ConstraintsNeverHold,
         ];
         for stop in &stops {
             // Exhaustive: a new stop does not compile until it has a row above.
@@ -5400,7 +5520,9 @@ mod tests {
                 | LadderStop::TooManyFreeStartPredicates { .. }
                 | LadderStop::UndecidedAtStart
                 | LadderStop::NotRunUnderAssumptions
-                | LadderStop::AssumptionsNeverHold => {}
+                | LadderStop::AssumptionsNeverHold
+                | LadderStop::NotRunUnderConstraints
+                | LadderStop::ConstraintsNeverHold => {}
             }
             let line = stop.one_line();
             assert!(line.starts_with(&stop.what()), "{line}");

@@ -1504,3 +1504,25 @@ mununu#1485 was filed as an iteration-order defect of the label-based game. It i
 **Enumerating tests:** `x1485_a_fixpoint_variable_never_captures_an_atom` (translation × shape × atom name, at the translator), `x1485_a_template_variable_is_renamed_away_from_an_argument` (every built-in template × variable name), `x1485_an_answer_does_not_depend_on_the_names_of_the_states` (plant × objective × state name × declaration order, through `context eval`'s evaluation and synthesis in every mode).
 
 **Why no gate saw it:** every test named its states `Idle`, `Work`, `S0`, `Bad`. No test asked whether an answer survives a renaming.
+
+### `doomed-prefix-read-as-a-run`
+
+**What varies:** the reader of a restriction on the runs (the signal `mununu_assume_ok`, BTOR2 `constraint` lines) × the shape of the property (which quantifier each block has against the one it stands under) × how many cycles pass between the choice after which the restriction cannot be kept and the cycle in which it breaks. The restriction is checked one cycle at a time, so in between it still reads as kept, on a state that is on no run which keeps it.
+
+**The rule:** an answer whose evidence is a finite prefix is read on the prefixes that keep the restriction (a safety `violated`, a reached cover; the stronger statement for the other answer of each). An answer that asks whether some continuation of a reached state exists is read on the states from which some run keeps the restriction for ever, `nu K. (ok && <> K)` ([`kept_for_ever`](../crates/mununu-core/src/adapter/slang/assume_guarantee.rs)). The guard is written in one place, the rewrite every verb passes its formula through.
+
+| Case (the reader, the shape) | Behaviour | Landed |
+|---|---|---|
+| a safety assertion, a `cover`, an `EF`, on `sv verify-auto` | the prefix reading, both answers | already correct (the ruling of 2026-12-30) |
+| a response, on `sv verify-auto` and `sv verify-liveness` | already correct: a counterexample is an infinite run that keeps `ok` for ever | already correct |
+| `AG EF t` through the signal: the rows and the recoverability companions of `sv verify-auto`, `sv verify-recoverability` | the target and the states to recover from are the ones on a run that keeps the assumptions for ever. Was `holds` through a way back that dooms the run, and `violated` at a state already doomed, when the break came two cycles after the choice or later | mununu#1498 |
+| `EF AG t`, `AG EG t`, `AG (a -> EF t)` rows of `sv verify-auto` | the same | mununu#1498 |
+| the vacuity question of a response or an `AG EF` row (is the antecedent reached) | asked on the runs that keep the assumptions for ever; a match on a doomed prefix only is a vacuous pass. A safety row's is asked on the prefixes, where the row is judged | mununu#1498 |
+| `AG EF t` on a model with `constraint` lines: `btor2 verify-recoverability`, `returns_to_reset` and the absorbing encodings of the FSM inventory | the same reading with no signal, `nu K. <> K` over the steps the constraints allow; `unknown` when no run keeps them. The predicate-cube ladder, which does not carry constraints, declines such a model; it answered as if there were none | mununu#1498 |
+| `sv check-fsm` and `sv verify-liveness --response` under an assumption that is more than a tie | not applied, and the note says so | already correct (mununu#1476) |
+| `btor2 verify` on a model with `constraint` lines | a safety `bad` reached before a constraint breaks, the HWMCC reading | already correct |
+| `btor2 game` on a model with `constraint` lines | not examined | open |
+
+**Enumerating tests:** `x1498_a_state_that_can_no_longer_keep_an_assumption_is_on_no_run` (two designs that move the answer either way × 0, 1, 2, 3 and 5 cycles × the signal and `constraint` lines × thirteen property shapes and the liveness reduction, against the same design with the doomed runs removed by a pin), `x1498_every_shape_is_guarded_by_what_its_answer_rests_on` (the rewrite), `x1498_an_antecedent_matched_on_a_doomed_prefix_only_is_a_match_of_a_safety_row_alone`, `x1498_constraints_no_run_keeps_give_no_verdict`, `x1498_the_cube_ladder_declines_a_model_with_constraints`; through the lift, `e2e_x1498_recoverability_ignores_a_state_that_can_no_longer_keep_an_assumption`.
+
+**Why no gate saw it:** every assumption of the recoverability tests broke in the cycle of the choice or the next one.
