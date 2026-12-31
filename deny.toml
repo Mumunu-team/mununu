@@ -3,8 +3,8 @@
 # mununu is under the Apache License 2.0. This gate keeps copyleft out of the
 # LINKED Cargo crate graph, so that the binaries can be distributed under
 # Apache-2.0 with nothing added to its terms. (The
-# external CLI tools mununu invokes — yosys / sv2v / cvc5 / Verilator / slang /
-# circt-verilog — are SUBPROCESSES = "mere aggregation", so they do not
+# external CLI tools mununu invokes — yosys / sv2v / cvc5 / Verilator / slang
+# — are SUBPROCESSES = "mere aggregation", so they do not
 # contaminate mununu's license regardless of their own license; see
 # docs/external-tools.md. The only linked native dep, Z3, is MIT.)
 #
