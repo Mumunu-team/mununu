@@ -175,7 +175,9 @@ fn verify_auto_with(
     opts: &VerifyAutoOptions,
 ) -> Result<AutoVerifyReport, AdapterError> {
     let Some(text) = opts.resume_from.as_deref() else {
-        return verify_auto_dispatch(sources, yosys_opts, opts);
+        let mut report = verify_auto_dispatch(sources, yosys_opts, opts)?;
+        finish_assumptions(&mut report);
+        return Ok(report);
     };
     let current = crate::build_info::current().map(crate::build_info::build_tag);
     let plan = crate::adapter::resume::parse_breadcrumb(
@@ -193,6 +195,12 @@ fn verify_auto_with(
     let mut report = verify_auto_dispatch(sources, yosys_opts, &resumed_opts)?;
     apply_resume(&mut report, &plan);
     record_resumed_breadcrumb(&report, opts.run_fingerprint.as_deref());
+    // mununu#1449 — the assumption summary is read off the report as it ships: the consistency
+    // row a breadcrumb decided is overlaid by `apply_resume`, so it is folded only here. Folded
+    // before the overlay, a resumed run read the row as not attempted, reported the
+    // consistency `unknown`, and kept every HOLDS under assumptions the killed run had found
+    // contradictory.
+    finish_assumptions(&mut report);
     Ok(report)
 }
 
@@ -310,6 +318,8 @@ pub fn plan_auto(
 }
 
 /// The dispatch as it was before J3: portfolio through the planner, else the single engine.
+/// The report still lists the assumption-consistency row: [`verify_auto_with`], the one caller,
+/// folds it with `finish_assumptions` once the report's verdicts are final.
 fn verify_auto_dispatch(
     sources: &[(String, String)],
     yosys_opts: &YosysOptions,
@@ -328,7 +338,6 @@ fn verify_auto_dispatch(
                 let mut report = *report;
                 report.lift_ms =
                     Some(u64::try_from(lift_t0.elapsed().as_millis()).unwrap_or(u64::MAX));
-                finish_assumptions(&mut report);
                 Ok(report)
             }
             Prepared::Model(m) => {
@@ -346,7 +355,6 @@ fn verify_auto_dispatch(
                 report.assumptions = m.report.assumptions.clone();
                 // …and so is the lift's wall (the members lifted nothing).
                 report.lift_ms = Some(lift_ms);
-                finish_assumptions(&mut report);
                 Ok(report)
             }
         };
@@ -355,9 +363,7 @@ fn verify_auto_dispatch(
     // Single-engine path (a user-picked `--engine`): the direct `verify_auto_impl(None)` form —
     // it builds the model inline and runs the one engine. No cost rationale — the predicted engine is
     // trivially the one the user selected. (Only the portfolio uses the plan/execute pipeline.)
-    let mut report = verify_auto_impl(sources, yosys_opts, opts, None)?;
-    finish_assumptions(&mut report);
-    Ok(report)
+    verify_auto_impl(sources, yosys_opts, opts, None)
 }
 
 #[cfg(test)]
