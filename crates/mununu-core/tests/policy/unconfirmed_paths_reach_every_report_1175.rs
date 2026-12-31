@@ -190,9 +190,11 @@ const READERS: &[Reader] = &[
     },
     Reader {
         file: "mununu-core/src/adapter/sv_verify.rs",
-        calls: 3,
+        calls: 4,
         carries: &[],
-        what: "the `sv` response verbs return the outcome to the CLI and the API (producers)",
+        what: "the `sv` response verbs return the outcome to the CLI and the API (producers); \
+               the fourth call decides the request on the runs the source's assumptions keep \
+               (mununu#1476) and its outcome is returned the same way",
     },
     Reader {
         file: "mununu-core/src/adapter/trap_certificate.rs",
