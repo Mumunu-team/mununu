@@ -22,6 +22,13 @@
 //! Reset signals are 1-bit → `zero`/`one`; a MULTI-BIT pin value (≥2, e.g. a `mode`
 //! select for the config-partition path) becomes a `constd <sid> <value>` at the
 //! input's sort. So the same helper concretizes a reset OR an arbitrary config input.
+//!
+//! mununu#1466 — on a design clocked on both edges of one clock the lift gives each input a
+//! falling-edge cell reads a second copy, `name$fall`: its value when the clock falls
+//! ([`crate::adapter::btor2::both_edges`]). A tied input is a constant net, so its value when
+//! the clock falls is the same constant: tying `name` ties `name$fall` too. Until this the
+//! copy stayed free, so a declared reset was held inactive for the rising-edge cells only
+//! and a falling-edge register could be reset at any cycle of the run.
 
 use std::collections::HashMap;
 
@@ -30,7 +37,16 @@ use std::collections::HashMap;
 /// inputs that were actually found and pinned (as `"<name>=<value>"`), so the
 /// caller can report only the resets it genuinely pinned (a recognized reset
 /// signal that does not appear as a BTOR2 input is silently not pinned — the
-/// honest signal that it was optimized/renamed away).
+/// honest signal that it was optimized/renamed away). The falling-edge copy of a pinned
+/// input (`name$fall`) is tied to the same value and is not listed apart: the pin is the
+/// one the caller wrote. A pin that names the copy itself ties the copy alone.
+// SOUNDNESS: exact. The tie is the constant the caller declared, at both edges of the clock:
+// a declared reset is held inactive for the whole run and a pinned input has one value, so
+// no run of the design as declared is removed, and the runs on which the copy differs from
+// the input (which the declaration excludes) are. Cases and the test:
+// `x1466_a_tie_holds_at_both_edges_of_the_clock` (a reset declared and a pin, on a
+// falling-edge register: the reset phase, the run, the held-in-reset reading; a design on
+// one edge: unchanged).
 pub fn pin_inputs_to_constants(content: &str, pins: &[(String, u64)]) -> (String, Vec<String>) {
     if pins.is_empty() {
         return (content.to_string(), Vec::new());
@@ -103,7 +119,9 @@ fn try_pin_line(line: &str, want: &HashMap<&str, u64>) -> Option<String> {
     if sym == ";" {
         return None;
     }
-    let value = *want.get(sym)?;
+    let value = *want
+        .get(sym)
+        .or_else(|| want.get(sym.strip_suffix(crate::adapter::btor2::both_edges::FALL_SUFFIX)?))?;
     // 0/1 keep the reset-gating `zero`/`one` spelling; a MULTI-BIT config value (≥2, e.g. a `mode`
     // select for the config-partition path) becomes a `constd` of that value at the input's sort.
     // `constd sid 0`/`constd sid 1` would be equivalent — the special cases just preserve the existing

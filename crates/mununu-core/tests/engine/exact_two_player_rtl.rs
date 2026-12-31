@@ -119,7 +119,8 @@ fn otbn_all_controllable_reduces_to_one_player() {
         &[("rst_ni".to_string(), 1)],
         &[],
     )
-    .expect("the declared reset is held");
+    .expect("the declared reset is held")
+    .btor2;
     let two_player =
         parser::parse("mu X. ((state_q == 119) || <(ctrl = controllable)> X)").unwrap();
     let one_player = parser::parse("mu X. ((state_q == 119) || <> X)").unwrap();

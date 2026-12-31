@@ -677,7 +677,12 @@ mod tests {
             register: "req".to_string(),
             value: 2,
         };
-        let notes = rec::request_notes(MODEL, &[], "st == 7", std::slice::from_ref(&predicate));
+        let notes = rec::request_notes(
+            &rec::TiedModel::untied(MODEL),
+            &[],
+            "st == 7",
+            std::slice::from_ref(&predicate),
+        );
         let ranged: Vec<&VerificationNote> = notes
             .iter()
             .filter(|n| n.kind == CONSTANT_OUT_OF_RANGE)
@@ -690,7 +695,7 @@ mod tests {
         );
         assert!(ranged[1].summary.starts_with("The predicate `req == 2`"));
         assert!(
-            rec::request_notes(MODEL, &[], "st == 3", &[])
+            rec::request_notes(&rec::TiedModel::untied(MODEL), &[], "st == 3", &[])
                 .iter()
                 .all(|n| n.kind != CONSTANT_OUT_OF_RANGE)
         );
