@@ -258,9 +258,9 @@ end
 
 ## Real-World Examples
 
-### AXI-Lite Overlapping Transactions (Xilinx Bug)
+### AXI-Lite Overlapping Transactions
 
-Based on Xilinx's Vivado AXI-lite slave template bug ([ZipCPU](https://zipcpu.com/formal/2019/04/16/axi-mistakes.html)). The slave accepts new write transactions while the previous response (`bvalid`) is still pending.
+A constructed example of a defect class that [ZipCPU](https://zipcpu.com/formal/2019/04/16/axi-mistakes.html) describes for AXI slaves. The slave accepts new write transactions while the previous response (`bvalid`) is still pending.
 
 - **Files:** `axilite_deadlock_bug.sv`, `axilite_deadlock_fixed.sv`
 - **Property:** `no_overlap` — never accept a transaction while bvalid is asserted
