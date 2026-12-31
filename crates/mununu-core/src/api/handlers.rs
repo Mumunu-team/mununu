@@ -342,8 +342,9 @@ fn context_synthesize_handler_impl(
         return Ok(Json(ContextSynthesizeResponse {
             success: true,
             outcome: g.outcome,
-            realizable: g.realizable,
+            realizable: Some(g.realizable),
             detail: None,
+            controller_withheld: false,
             controller: None,
             controller_native: g.controller_sv.map(|content| FileContent {
                 name: format!("{module}.sv"),
@@ -567,8 +568,9 @@ fn context_synthesize_handler_impl(
     Ok(Json(ContextSynthesizeResponse {
         success: true,
         outcome: synthesis.outcome().to_string(),
-        realizable: synthesis.realizable,
+        realizable: synthesis.realizable_stated(),
         detail: synthesis.not_decided.clone(),
+        controller_withheld: synthesis.withheld,
         controller: controller_content,
         controller_native,
         diagnostics,
@@ -3338,18 +3340,43 @@ fn context_graphs_handler_impl(
         source: None,
     })?;
 
-    // Synthesize declared controllers and add their graphs
+    // Synthesize declared controllers and add their graphs. Every declared controller gets a
+    // row in `controllers` saying what synthesis answered and what the closed-loop check of
+    // its controller found (mununu#1433 review, mununu#1471): a controller that is not drawn
+    // is never dropped in silence, and one that failed its check is not drawn at all.
+    let mut controllers = Vec::new();
     if request.include_controllers {
         let eval_options = EvaluationOptions::default();
         for rc in realized.controllers.values() {
-            let Some(rf) = realized.formulas.get(&rc.formula) else {
+            let controller_name = format!("{}_controller", rc.name);
+            let mut status = ControllerGraphStatus {
+                controller: rc.name.clone(),
+                source: rc.source.clone(),
+                formula: rc.formula.clone(),
+                outcome: "unknown".to_owned(),
+                detail: None,
+                drawn: false,
+                controller_withheld: false,
+                controller_mode: None,
+                controller_check: None,
+                controller_modes_failed: Vec::new(),
+                notes: Vec::new(),
+            };
+            let (Some(rf), Some(source_clts)) = (
+                realized.formulas.get(&rc.formula),
+                realized.context.clts(&rc.source),
+            ) else {
+                status.detail = Some(format!(
+                    "the controller names formula `{}` over automaton `{}`, and the realised \
+                     context does not have both",
+                    rc.formula, rc.source
+                ));
+                controllers.push(status);
                 continue;
             };
-            if realized.context.clts(&rc.source).is_none() {
-                continue;
-            }
             let env = realized.environment_for(&rc.source);
-            let Ok(syn) = realized.context.synthesise_controller_with_options(
+            let started = Instant::now();
+            let syn = match realized.context.synthesise_controller_with_options(
                 &rc.source,
                 rf.objective_for_synthesis(),
                 &env,
@@ -3366,30 +3393,60 @@ fn context_graphs_handler_impl(
                     may_disable_all: rc.options.may_disable_all().unwrap_or(false),
                     surface: crate::context::SynthesisSurface::Model,
                 },
-            ) else {
-                continue;
-            };
-            if !syn.realizable {
-                continue;
-            }
-            let controller_name = format!("{}_controller", rc.name);
-            let Some(source_clts) = realized.context.clts(&rc.source) else {
-                continue;
-            };
-            if let Ok(elements) = crate::api::graph::controller_to_graph_elements(
-                &syn.controller,
-                source_clts,
-                &controller_name,
             ) {
-                let metadata =
-                    crate::api::graph::calculate_graph_metadata_pub(&elements, &controller_name);
-                graphs.push(GraphData {
-                    automaton: controller_name,
-                    graph_type: GraphTypeResponse::Controller,
-                    elements,
-                    metadata,
-                });
+                Ok(syn) => syn,
+                Err(e) => {
+                    status.detail = Some(format!("controller synthesis failed: {e}"));
+                    controllers.push(status);
+                    continue;
+                }
+            };
+            info!(
+                controller = %rc.name,
+                synth_ms = started.elapsed().as_millis() as u64,
+                "graphs: controller synthesis + closed-loop check"
+            );
+            status.outcome = syn.outcome().to_owned();
+            status.detail = syn.not_decided.clone();
+            status.controller_withheld = syn.withheld;
+            status.controller_mode = syn.diagnostics.controller_mode.map(str::to_owned);
+            status.controller_check = syn
+                .diagnostics
+                .controller_check
+                .as_ref()
+                .map(|check| check.name().to_owned());
+            status.controller_modes_failed = syn
+                .diagnostics
+                .controller_modes_failed
+                .iter()
+                .map(|mode| (*mode).to_owned())
+                .collect();
+            status.notes = syn.diagnostics.notes.clone();
+            if syn.realizable {
+                match crate::api::graph::controller_to_graph_elements(
+                    &syn.controller,
+                    source_clts,
+                    &controller_name,
+                ) {
+                    Ok(elements) => {
+                        let metadata = crate::api::graph::calculate_graph_metadata_pub(
+                            &elements,
+                            &controller_name,
+                        );
+                        graphs.push(GraphData {
+                            automaton: controller_name,
+                            graph_type: GraphTypeResponse::Controller,
+                            elements,
+                            metadata,
+                        });
+                        status.drawn = true;
+                    }
+                    Err(e) => {
+                        status.detail = Some(format!("the controller could not be drawn: {e}"));
+                    }
+                }
             }
+            controllers.push(status);
         }
     }
 
@@ -3397,6 +3454,7 @@ fn context_graphs_handler_impl(
         success: true,
         context: context_summary,
         graphs,
+        controllers,
     }))
 }
 
@@ -3462,6 +3520,11 @@ fn convert_diagnostics(
             .controller_check
             .as_ref()
             .map(|check| check.name().to_owned()),
+        controller_modes_failed: diagnostics
+            .controller_modes_failed
+            .iter()
+            .map(|mode| (*mode).to_owned())
+            .collect(),
     }
 }
 
@@ -3569,6 +3632,19 @@ fn serialize_controller_to_ctxdsl(
     let context_ident = sanitize_identifier(&format!("{}_{}_controller", automaton, formula));
     let automaton_ident = format!("{context_ident}_automaton");
 
+    // mununu#1470 — the labels the controller holds and never enables. Each is written on a
+    // state no move reaches, which keeps it in the automaton's alphabet: composed with the
+    // plant as written, the controller then stops the label, as the check assumed.
+    let withheld: Vec<String> = controller
+        .symbols_on_no_transition()
+        .into_iter()
+        .map(|symbol| sanitize_identifier(&symbol))
+        .collect();
+    let mut withheld_state = "withheld_labels".to_owned();
+    while seen_state_idents.contains(&withheld_state) {
+        withheld_state.push('_');
+    }
+
     // Write header comment
     writeln!(
         output,
@@ -3581,7 +3657,7 @@ fn serialize_controller_to_ctxdsl(
     writeln!(output, "context {context_ident} {{").map_err(dsl_write_failed)?;
 
     // Write alphabet
-    if !label_entries.is_empty() {
+    if !label_entries.is_empty() || !withheld.is_empty() {
         writeln!(output, "    alphabet {{").map_err(dsl_write_failed)?;
         for (_, ident, payload) in &label_entries {
             if payload.is_empty() {
@@ -3594,6 +3670,13 @@ fn serialize_controller_to_ctxdsl(
                 )
                 .map_err(dsl_write_failed)?;
             }
+        }
+        for symbol in &withheld {
+            writeln!(
+                output,
+                "        label {symbol}; // never enabled by the controller"
+            )
+            .map_err(dsl_write_failed)?;
         }
         writeln!(output, "    }}").map_err(dsl_write_failed)?;
     }
@@ -3618,6 +3701,13 @@ fn serialize_controller_to_ctxdsl(
             line.push_str(raw);
         }
         writeln!(output, "{line}").map_err(dsl_write_failed)?;
+    }
+    if !withheld.is_empty() {
+        writeln!(
+            output,
+            "                state {withheld_state}; // never reached: it holds the labels the controller never enables"
+        )
+        .map_err(dsl_write_failed)?;
     }
     writeln!(output, "            }}").map_err(dsl_write_failed)?;
 
@@ -3651,6 +3741,13 @@ fn serialize_controller_to_ctxdsl(
             }
             writeln!(output, "{line}").map_err(dsl_write_failed)?;
         }
+    }
+    for symbol in &withheld {
+        writeln!(
+            output,
+            "                transition {withheld_state} -> {withheld_state} on label {symbol};"
+        )
+        .map_err(dsl_write_failed)?;
     }
     writeln!(output, "            }}").map_err(dsl_write_failed)?;
     writeln!(output, "        }}").map_err(dsl_write_failed)?;
@@ -4940,7 +5037,11 @@ mod contract_handler_tests {
         }))
         .expect("request deserializes without an automaton");
         let Json(resp) = context_synthesize_handler(Json(req)).await.unwrap();
-        assert!(resp.realizable, "request_grant realizable via the API");
+        assert_eq!(
+            resp.realizable,
+            Some(true),
+            "request_grant realizable via the API"
+        );
         assert_eq!(resp.outcome, "holds");
         assert!(
             resp.diagnostics
@@ -4997,14 +5098,19 @@ context interlock {
         let Json(game) = context_synthesize_handler(Json(synth("never_fires")))
             .await
             .unwrap();
-        assert!(game.realizable, "{:?}", game.diagnostics.messages);
+        assert_eq!(
+            game.realizable,
+            Some(true),
+            "{:?}",
+            game.diagnostics.messages
+        );
 
         // The negative control: the same property with the plain box withholds nothing, and the
         // answer says so in the words a user can act on.
         let Json(plain) = context_synthesize_handler(Json(synth("never_fires_as_written")))
             .await
             .unwrap();
-        assert!(!plain.realizable);
+        assert_eq!(plain.realizable, Some(false));
         assert!(
             plain
                 .diagnostics
@@ -5046,7 +5152,7 @@ context interlock {
         let mut idle = synth("never_fires");
         idle.options.may_disable_all = true;
         let Json(idle) = context_synthesize_handler(Json(idle)).await.unwrap();
-        assert!(idle.realizable);
+        assert_eq!(idle.realizable, Some(true));
         let lines = carried(&idle);
         assert!(
             lines.iter().any(|l| l.starts_with("may-disable-all: ")),
@@ -5081,14 +5187,15 @@ context interlock {
     }
 
     /// mununu#1433 — the synth route: with no `controller_mode` the mode follows the
-    /// objective and the controller enforces it; `"projection"` by name returns the winning
-    /// region with the typed note, whose remedy is the request option; the controller graph of
+    /// objective and the controller enforces it; `"projection"` by name builds the winning
+    /// region, which fails the check and is withheld with the typed note, whose remedy is the
+    /// request option; the controller graph of
     /// a `controller` declaration is the default mode's.
     #[tokio::test]
     async fn x1433_the_synth_route_defaults_to_a_controller_that_enforces() {
         const MODEL: &str = r#"
 context cyc {
-    alphabet { label start; label finish; label stall; }
+    alphabet { label start; label finish; label stall; label fa; label fx; label fy; label tick; }
     automata {
         automaton Ctl {
             controllable { label finish; label stall; }
@@ -5100,12 +5207,30 @@ context cyc {
                 transition Stuck -> Stuck on label stall;
             }
         }
+        automaton Blind {
+            controllable { label fa; label fx; label fy; }
+            states { state LA initial; state LL; state LR; state LG; state LB; }
+            transitions {
+                transition LA -> LL on label fa;
+                transition LA -> LR on label fa;
+                transition LL -> LG on label fx;
+                transition LL -> LB on label fy;
+                transition LR -> LB on label fx;
+                transition LR -> LG on label fy;
+                transition LG -> LG on label tick;
+                transition LB -> LB on label tick;
+            }
+        }
     }
     mu_formulas {
         formula resp { over Ctl; body = ltl G (Work -> F Idle); }
         formula safe { over Ctl; body = ltl G (!Stuck); }
+        formula blind { over Blind; body = ltl G (!LB); }
     }
-    controllers { controller c_resp { source Ctl; satisfying resp; } }
+    controllers {
+        controller c_resp { source Ctl; satisfying resp; }
+        controller c_blind { source Blind; satisfying blind; }
+    }
 }
 "#;
         let run = |formula: &'static str, options: serde_json::Value| {
@@ -5128,7 +5253,8 @@ context cyc {
         };
 
         let Json(default) = run("resp", serde_json::json!({})).await.expect("runs");
-        assert!(default.realizable);
+        assert_eq!(default.realizable, Some(true));
+        assert!(!default.controller_withheld);
         assert_eq!(
             default.diagnostics.controller_mode.as_deref(),
             Some("functional")
@@ -5145,6 +5271,7 @@ context cyc {
         );
         let json = serde_json::to_value(&default).expect("serialises");
         assert!(json.get("notes").is_none(), "{json}");
+        assert!(json.get("controller_withheld").is_none(), "{json}");
 
         let Json(named) = run(
             "resp",
@@ -5152,8 +5279,15 @@ context cyc {
         )
         .await
         .expect("runs");
-        assert!(named.realizable);
-        assert!(dsl(&named).contains("Work -> Stuck"), "{}", dsl(&named));
+        // mununu#1471 — the winning region fails the check and is withheld: not decided, no
+        // `realizable`, no controller.
+        assert_eq!(named.realizable, None);
+        assert!(named.controller_withheld);
+        assert_eq!(named.outcome, "unknown");
+        assert!(named.controller.is_none() && named.controller_native.is_none());
+        let json = serde_json::to_value(&named).expect("serialises");
+        assert!(json.get("realizable").is_none(), "{json}");
+        assert_eq!(json["controller_withheld"], true, "{json}");
         assert_eq!(
             named.diagnostics.controller_check.as_deref(),
             Some("violates")
@@ -5171,12 +5305,12 @@ context cyc {
         );
         let detail = &named.notes[0].detail;
         assert!(
-            detail.contains(
-                "set `options.controller_mode` to `\"functional\"` in the request, or leave it out"
-            ),
+            detail.contains("leave `options.controller_mode` out of the request"),
             "{detail}"
         );
+        assert!(detail.starts_with("Not decided"), "{detail}");
         assert!(!detail.contains("--controller-mode"), "{detail}");
+        assert_eq!(named.detail.as_deref(), Some(detail.as_str()));
         assert!(named.diagnostics.messages.contains(detail));
 
         // The legacy flag still asks for `functional`; a safety objective keeps `projection`.
@@ -5221,6 +5355,64 @@ context cyc {
             })
             .count();
         assert_eq!(edges, 3, "{:?}", controller.elements);
+
+        // mununu#1471 — each declared controller has a row with its check; one that failed
+        // is withheld and not drawn (the route used to drop the check and draw it).
+        let row = |name: &str| {
+            graphs
+                .controllers
+                .iter()
+                .find(|c| c.controller == name)
+                .unwrap_or_else(|| panic!("a row for `{name}`: {:?}", graphs.controllers))
+        };
+        let resp = row("c_resp");
+        assert_eq!(
+            (
+                resp.outcome.as_str(),
+                resp.drawn,
+                resp.controller_withheld,
+                resp.controller_mode.as_deref(),
+                resp.controller_check.as_deref()
+            ),
+            ("holds", true, false, Some("functional"), Some("enforces"))
+        );
+        let blind = row("c_blind");
+        assert_eq!(
+            (
+                blind.outcome.as_str(),
+                blind.drawn,
+                blind.controller_withheld,
+                blind.controller_check.as_deref()
+            ),
+            ("unknown", false, true, Some("violates"))
+        );
+        assert_eq!(
+            blind.controller_modes_failed.first().map(String::as_str),
+            Some("projection")
+        );
+        assert!(
+            blind
+                .notes
+                .iter()
+                .any(|n| n.kind == crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE),
+            "{:?}",
+            blind.notes
+        );
+        assert!(
+            blind
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("No mode builds")),
+            "{:?}",
+            blind.detail
+        );
+        assert!(
+            !graphs
+                .graphs
+                .iter()
+                .any(|g| g.automaton.contains("c_blind")),
+            "a withheld controller is not drawn"
+        );
     }
 
     /// mununu#1427 — the synth route: recurrence and response are games; an `ltl` shape with
@@ -5278,7 +5470,7 @@ context mixed {
             let Json(won) = run(formula, serde_json::json!({})).await.unwrap();
             assert_eq!(
                 (won.outcome.as_str(), won.realizable, &won.detail),
-                ("holds", true, &None),
+                ("holds", Some(true), &None),
                 "{formula}: {:?}",
                 won.diagnostics.messages
             );
@@ -5294,7 +5486,7 @@ context mixed {
             let Json(open) = run("two", options.clone()).await.unwrap();
             assert_eq!(
                 (open.outcome.as_str(), open.realizable),
-                ("unknown", false),
+                ("unknown", None),
                 "{options}"
             );
             let detail = open.detail.as_deref().expect("the reason");
@@ -5338,7 +5530,7 @@ context mixed {
         let Json(lost) = run("safe", serde_json::json!({})).await.unwrap();
         assert_eq!(
             (lost.outcome.as_str(), lost.realizable),
-            ("violated", false)
+            ("violated", Some(false))
         );
         let hint = lost
             .diagnostics
@@ -5439,7 +5631,7 @@ context mixed {
         };
 
         let Json(default) = run("safe", serde_json::json!({})).await.unwrap();
-        assert!(!default.realizable);
+        assert_eq!(default.realizable, Some(false));
         let json = serde_json::to_value(&default.diagnostics).unwrap();
         assert!(json.get("may_disable_all").is_none(), "{json}");
         assert!(json.get("all_controllable_disabled").is_none(), "{json}");
@@ -5447,14 +5639,19 @@ context mixed {
         let Json(opt_in) = run("safe", serde_json::json!({ "may_disable_all": true }))
             .await
             .unwrap();
-        assert!(opt_in.realizable, "{:?}", opt_in.diagnostics.messages);
+        assert_eq!(
+            opt_in.realizable,
+            Some(true),
+            "{:?}",
+            opt_in.diagnostics.messages
+        );
         assert!(opt_in.diagnostics.may_disable_all);
         assert_eq!(opt_in.diagnostics.all_controllable_disabled, vec!["Ok"]);
         assert!(opt_in.diagnostics.closed_loop_deadlocks.is_empty());
 
         // The model's clause, with no option in the request.
         let Json(declared) = run("declared", serde_json::json!({})).await.unwrap();
-        assert!(declared.realizable && declared.diagnostics.may_disable_all);
+        assert!(declared.realizable == Some(true) && declared.diagnostics.may_disable_all);
 
         // The model says `false`; the request may not override it.
         let Err(conflict) = run("strict", serde_json::json!({ "may_disable_all": true })).await
@@ -5490,7 +5687,7 @@ context mixed {
         let Json(lost) = run("never", serde_json::json!({ "may_disable_all": true }))
             .await
             .unwrap();
-        assert!(!lost.realizable && lost.counterstrategy.is_none());
+        assert!(lost.realizable == Some(false) && lost.counterstrategy.is_none());
         assert!(
             lost.diagnostics
                 .messages

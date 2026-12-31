@@ -194,15 +194,27 @@ impl Default for DiagnosticsOptions {
 pub struct ContextSynthesizeResponse {
     /// The request ran. It says nothing about the verdict: read `verdict.outcome`.
     pub success: bool,
-    /// The verdict envelope: `holds` iff a controller exists (`realizable`); `violated` when
-    /// none exists; `unknown` when synthesis gave no answer (mununu#1427: an `ltl` objective it
-    /// does not read as a game), with the reason in `detail`.
+    /// The verdict envelope: `holds` iff a controller exists (`realizable`) and the one in
+    /// `controller` passed its closed-loop check or was not checked (`parity-game`; the strict
+    /// reading is then `unknown`); `violated` when none exists; `unknown` when synthesis gave
+    /// no answer, with the reason in `detail`: an `ltl` objective it does not read as a game
+    /// (mununu#1427), or a controller that failed its closed-loop check and is withheld
+    /// (`controller_withheld`, mununu#1471).
     pub outcome: String,
-    /// Whether a controller exists. `false` under `outcome: "unknown"` is NOT "none exists".
-    pub realizable: bool,
+    /// Whether a controller exists. Absent under `outcome: "unknown"` (mununu#1471): the run
+    /// did not decide it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realizable: Option<bool>,
     /// Why the outcome is `unknown`. Present exactly then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// mununu#1471 — `true` when a controller was built, failed its closed-loop check on the
+    /// plant composed with it, and is therefore not returned: `controller` is `null`,
+    /// `outcome` is `unknown`, `diagnostics.controller_check` is `violates` and `detail` says
+    /// how it failed. With no mode named, every mode was tried first
+    /// (`diagnostics.controller_modes_failed`). Absent otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub controller_withheld: bool,
     pub controller: Option<FileContent>,
     /// Controller in the requested native format (xstate, systemverilog).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -218,11 +230,11 @@ pub struct ContextSynthesizeResponse {
     /// `options.may_disable_all`, `may-disable-all-would-change` when the answer is
     /// unrealizable and that option would make it realizable, `objective-not-read` when the
     /// outcome is `unknown` because the `ltl` objective is not read as a game,
-    /// `controller-does-not-enforce` (level `soundness-caveat`, mununu#1433) when a controller
-    /// exists and the one built in the mode that ran leaves a run that violates the objective
-    /// (`verdict.strict_outcome` is then `unknown`), `controller-not-checked` when the
-    /// controller was not checked against the objective, with the reason. Empty, and omitted,
-    /// otherwise. The same texts are in `diagnostics.messages`.
+    /// `controller-does-not-enforce` (level `soundness-caveat`, mununu#1433) when the
+    /// controller that was built failed its closed-loop check and is withheld (the outcome is
+    /// then `unknown`), `controller-not-checked` when the controller returned was not checked
+    /// against the objective, with the reason (`verdict.strict_outcome` is then `unknown`).
+    /// Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::context::SynthesisNote>,
 }
@@ -297,12 +309,20 @@ pub struct SynthesisDiagnostics {
     /// controller was built.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_mode: Option<String>,
-    /// mununu#1433 — what the closed-loop check of the controller found: `enforces` (every
-    /// run the controller leaves satisfies the objective), `violates` (some run does not; the
-    /// note `controller-does-not-enforce` says what to do) or `not-checked` (the note
-    /// `controller-not-checked` says why). Absent when no controller was built.
+    /// mununu#1433 — what the closed-loop check of the controller found, on the plant
+    /// composed with it: `enforces` (no uncontrollable move of the plant is blocked, the plant
+    /// is not stopped where it has a controllable move unless `may_disable_all`, and every
+    /// run satisfies the objective), `violates` (one of the three fails; the controller is
+    /// withheld and the note `controller-does-not-enforce` says how) or `not-checked` (the
+    /// note `controller-not-checked` says why). Absent when no controller was built.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_check: Option<String>,
+    /// With no mode named: the modes whose controller was built before the one returned and
+    /// failed the closed-loop check, in the order tried; when no controller is returned,
+    /// every mode tried. Empty, and omitted, when the first mode's controller passed and for
+    /// a named mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controller_modes_failed: Vec<String>,
 }
 
 /// Minimization report
@@ -476,6 +496,43 @@ pub struct ContextGraphsResponse {
     pub success: bool,
     pub context: ContextSummary,
     pub graphs: Vec<GraphData>,
+    /// With `include_controllers`: one row per `controller` declaration of the model, drawn
+    /// or not, with what synthesis answered and what the closed-loop check of its controller
+    /// found. Empty, and omitted, otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controllers: Vec<ControllerGraphStatus>,
+}
+
+/// What `POST /api/v1/context/graphs` says of one declared controller (mununu#1433,
+/// mununu#1471): the same answer `POST /api/v1/context/synth` gives for it, so a graph is
+/// never read without the check of the controller it draws.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ControllerGraphStatus {
+    /// The declaration's name; its graph, when drawn, is `<name>_controller`.
+    pub controller: String,
+    pub source: String,
+    pub formula: String,
+    /// `holds` (a controller exists; it is drawn), `violated` (none exists), `unknown`
+    /// (synthesis gave no answer; `detail` says why).
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Whether a graph of this controller is in `graphs`.
+    pub drawn: bool,
+    /// `true` when a controller was built, failed its closed-loop check and is not drawn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub controller_withheld: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller_mode: Option<String>,
+    /// `enforces`, `violates` or `not-checked`, as `diagnostics.controller_check` of the
+    /// synthesis route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller_check: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controller_modes_failed: Vec<String>,
+    /// The typed notes of the synthesis (`kind`, `level`, `summary`, `detail`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<crate::context::SynthesisNote>,
 }
 
 /// Graph data with metadata

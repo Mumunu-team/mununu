@@ -97,12 +97,16 @@ context integration_demo {
     let mut builder = Clts::builder();
     let step = builder.labels().intern(["step"])?;
     let wait = builder.labels().intern(["wait"])?;
+    // Two labels out of `init`: a controller is deterministic over labels, so two targets of
+    // one label would be one controller state from the start (mununu#1470) and leave
+    // minimisation nothing to merge.
+    let skip = builder.labels().intern(["skip"])?;
     builder.state("init");
     builder.initial("init");
     builder.state("idle_a");
     builder.state("idle_b");
     builder.transition("init", &[step], "idle_a");
-    builder.transition("init", &[step], "idle_b");
+    builder.transition("init", &[skip], "idle_b");
     builder.transition("idle_a", &[wait], "idle_a");
     builder.transition("idle_b", &[wait], "idle_b");
     let plant = builder.build()?;

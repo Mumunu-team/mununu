@@ -298,14 +298,21 @@ fn x1427_the_fixpoints_quoted_in_the_issue_count_a_deadlock_as_progress() {
     let r = realized(&modes(CONTROLLABLE));
     for mode in [ControllerMode::Projection, ControllerMode::Functional] {
         for (issue_form, ltl) in [("i_gf", "l_gf"), ("i_resp", "l_resp")] {
+            // The game is won. In `projection` the controller built for it fails its check
+            // and is withheld (mununu#1471), so the run is not decided there.
+            let issue = synth(&r, issue_form, mode, false);
             assert!(
-                synth(&r, issue_form, mode, false).realizable,
-                "{mode:?} {issue_form}: realizable by default, through the deadlock"
+                issue.realizable || issue.withheld,
+                "{mode:?} {issue_form}: won by default, through the deadlock"
             );
+            assert_ne!(issue.outcome(), "violated", "{mode:?} {issue_form}");
             assert!(!synth(&r, ltl, mode, false).realizable, "{mode:?} {ltl}");
-            // With the opt-in both are realizable, for different reasons.
-            assert!(synth(&r, issue_form, mode, true).realizable);
-            assert!(synth(&r, ltl, mode, true).realizable);
+            // With the opt-in both games are won, for different reasons (a controller that
+            // fails its check is withheld, as above).
+            for formula in [issue_form, ltl] {
+                let s = synth(&r, formula, mode, true);
+                assert!(s.realizable || s.withheld, "{mode:?} {formula}, idle");
+            }
         }
     }
 }
@@ -332,7 +339,12 @@ fn x1427_the_response_goal_must_stay_winnable() {
                 )
             };
             let at = format!("{mode:?}, may_disable_all {may_disable_all}");
-            assert!(run("bare").realizable, "{at}: the bare form is fooled");
+            // The bare form is fooled: its game is won state by state. No controller wins it,
+            // so the one that is built fails its check and is withheld, and the run is not
+            // decided (mununu#1471; it was `realizable` beside a controller that loses).
+            let bare = run("bare");
+            assert!(bare.withheld && !bare.realizable, "{at}: the bare form");
+            assert_eq!(bare.outcome(), "unknown", "{at}");
             let ltl = run("l_resp");
             assert_eq!(ltl.outcome(), "violated", "{at}");
             assert!(run("l_resp_ok").realizable, "{at}");

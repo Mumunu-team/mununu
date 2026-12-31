@@ -17,22 +17,22 @@ Pick a mode based on what you want from the controller: a maximally permissive s
 
 > Source of truth: [`ControllerMode::default_for`](../crates/mununu-core/src/context/mod.rs), [`Context::check_closed_loop`](../crates/mununu-core/src/context/enforcement.rs) — surface: CLI+API
 
-With no `--controller-mode`, the mode is chosen from the objective (mununu#1433): `projection` when it has no least fixpoint, `functional` when it has one, `product-game` when it has more (`functional` under `--may-disable-all`). If that mode's controller fails the check below, the other modes are tried and the first controller that passes is returned. The run prints the mode it used.
+With no `--controller-mode`, the first mode is chosen from the objective (mununu#1433): `projection` when it has no least fixpoint, `functional` otherwise. If that mode's controller fails the check below, the other modes are tried (`functional`, `product-game`, `permissive`, `projection`) and the first controller that passes is returned. The run prints the mode it used and the modes that failed before it.
 
-Whatever the mode, the controller is then model-checked against the objective, over every run it leaves, and the run prints the result:
+Whatever the mode, the controller is then checked on the plant composed with it — what you get by writing the controller out and composing it with the plant: no uncontrollable move of the plant may be blocked, the plant may not be stopped where it has a controllable move (unless `--may-disable-all`), and every run must satisfy the objective. The run prints the result:
 
 ```
   Controller mode: functional
-  Controller against the objective: enforces it (checked)
+  Controller against the objective: enforces it (checked on the plant composed with it)
 ```
 
-A controller that fails the check is still written out, with a note that names the mode and the flag that asks for the default (`notes` in `--dump-json` and in the API response, kind `controller-does-not-enforce`). Asking for `projection` by name on a liveness objective is the usual way to see it: the winning region contains the moves that stay in it for ever without making progress. The table of what was measured, shape by mode, is in [`docs/synthesis.md`](../docs/synthesis.md).
+A controller that fails the check is **withheld** (mununu#1471): none is written out, the run is not decided (`Realizable: not decided`, outcome `unknown`, no `realizable` in `--json`, `controller_withheld: true`), and a note says which mode built it and what failed (`notes` in `--dump-json` and in the API response, kind `controller-does-not-enforce`). Asking for `projection` by name on a liveness objective is the usual way to see it: the winning region contains the moves that stay in it for ever without making progress. A `parity-game` controller is not checked: it is returned, and the strict reading of the run is `unknown`. The rules are in [`docs/synthesis.md`](../docs/synthesis.md), with the rule that a controller enables labels and the plant chooses which transition of an enabled label fires (mununu#1469).
 
 ## Mode reference
 
 ### Projection (`--controller-mode projection`)
 
-Keeps every transition between winning states. The controller is **not a strategy** — it's the winning region as a sub-CLTS. It enforces a safety objective; for an objective with a least fixpoint it is a way to inspect the winning region, and the run says it does not enforce the objective.
+Keeps every transition between winning states. The controller is **not a strategy** — it's the winning region as a sub-CLTS. It enforces a safety objective; for an objective with a least fixpoint its controller usually fails the check and is withheld; the run then says so and is not decided.
 
 ```bash
 mununu context synth model.ctxdsl --formula safety --automaton M --controller-mode projection
@@ -114,7 +114,7 @@ The legacy `--extract-strategy` flag still works (equivalent to `--controller-mo
 }
 ```
 
-`controller_mode` accepts the same names as the CLI, case-insensitive (dashes/underscores interchangeable). When omitted and `extract_strategy=true`, it is `functional`. Otherwise the mode follows the objective (see above); the response names it in `diagnostics.controller_mode`, gives the check in `diagnostics.controller_check`, and carries the typed notes in `notes`. Unknown values return `400 Bad Request` with a list of valid names.
+`controller_mode` accepts the same names as the CLI, case-insensitive (dashes/underscores interchangeable). When omitted and `extract_strategy=true`, it is `functional`. Otherwise the mode follows the objective (see above); the response names it in `diagnostics.controller_mode`, the modes that failed before it in `diagnostics.controller_modes_failed`, gives the check in `diagnostics.controller_check`, says in `controller_withheld` whether a controller that failed was withheld (then `realizable` is absent and `outcome` is `unknown`), and carries the typed notes in `notes`. Unknown values return `400 Bad Request` with a list of valid names.
 
 ## UI usage
 
@@ -150,7 +150,7 @@ State counts across the modes (representative output):
 | product-game | 8 (= plant × 2 mu-obligations) |
 | parity-game | 78 (= plant × formula sub-nodes in winning region) |
 
-All modes happen to agree on realizability for this small system because it admits a positional strategy. Parity-game's larger state space reflects the explicit product game over `(plant_state, formula_subnode)` pairs — the canonical encoding for arbitrary alternation. Each controller but `parity-game`'s is checked against the objective after it is built, and on this model each passes (`Controller against the objective: enforces it (checked)`); with no mode named the run uses `product-game`, the mode for an objective with two least fixpoints.
+All modes happen to agree on realizability for this small system because it admits a positional strategy. Parity-game's larger state space reflects the explicit product game over `(plant_state, formula_subnode)` pairs — the canonical encoding for arbitrary alternation. Each controller but `parity-game`'s is checked on the plant composed with it after it is built, and on this model each passes (`Controller against the objective: enforces it (checked on the plant composed with it)`); with no mode named the run uses `functional`, the first mode for an objective with a least fixpoint, and keeps it because it passes. The `parity-game` controller is not checked, and the run says its strict reading is `unknown`.
 
 ## Example: dual-channel arbiter — memory + strategy selection
 

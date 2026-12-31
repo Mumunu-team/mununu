@@ -985,8 +985,12 @@ context test {
 // ---------------------------------------------------------------------------
 
 /// Signature-based strategy extraction produces a deterministic functional
-/// controller for GR(1) formulas. The controller picks one transition per
-/// state using signature ordering (lexicographically best target).
+/// controller: one controllable label per state, by signature ordering
+/// (lexicographically best target). On one recurrence that controller keeps
+/// the objective on the plant composed with it. On two (`gr1`) a controller
+/// that picks one label per plant state cannot: it is built, fails its check
+/// and is withheld (mununu#1471); `projection`, which keeps both labels, and
+/// `product-game` (`product_game_gr1_realizable`) serve it.
 #[test]
 fn signature_functional_strategy_gr1() {
     use mununu_core::context::{ControllerMode, ControllerSynthesisOptions, DiagnosticsOptions};
@@ -1014,6 +1018,10 @@ context test {
             over M;
             body = nu X. ((mu Y1. (A || <> Y1)) && (mu Y2. (B || <> Y2)) && [(ctrl=Controllable)] X);
         }
+        formula one {
+            over M;
+            body = nu X. ((mu Y1. (A || <> Y1)) && [(ctrl=Controllable)] X);
+        }
     }
     controllers {
         controller synth { source M; satisfying gr1; }
@@ -1024,8 +1032,36 @@ context test {
     let doc = context_dsl::parse(model).unwrap();
     let realized =
         context_dsl::realize_context(&doc, &[]).unwrap_or_else(|e| panic!("Realize failed: {e}"));
-    let formula = realized.formulas.get("gr1").unwrap();
     let env = realized.environment_for("M");
+
+    // Two recurrences: a mode that picks one label per plant state is withheld.
+    let two = realized.formulas.get("gr1").unwrap();
+    for mode in [ControllerMode::Functional, ControllerMode::SignatureMemory] {
+        let s = realized
+            .context
+            .synthesise_controller_with_options(
+                "M",
+                &two.formula,
+                &env,
+                ControllerSynthesisOptions {
+                    evaluation: None,
+                    diagnostics: None,
+                    minimize: false,
+                    extract_strategy: false,
+                    mode: Some(mode),
+                    may_disable_all: false,
+                    surface: Default::default(),
+                },
+            )
+            .unwrap();
+        assert!(
+            s.withheld && !s.realizable && s.realizable_stated().is_none(),
+            "{mode:?}: a controller for two recurrences with one label per plant state fails \
+             its check and is withheld"
+        );
+    }
+
+    let formula = realized.formulas.get("one").unwrap();
 
     // Functional mode: signature-based, one controllable per state
     let synth = realized
@@ -1051,7 +1087,7 @@ context test {
         )
         .unwrap();
 
-    assert!(synth.realizable, "GR(1) formula should be realizable");
+    assert!(synth.realizable, "one recurrence should be realizable");
     assert!(
         synth
             .diagnostics
@@ -1059,34 +1095,6 @@ context test {
             .iter()
             .any(|m| m.contains("Controller mode: `functional`")),
         "Diagnostics should report Functional mode"
-    );
-
-    // Functional mode should produce fewer transitions than Projection
-    // (at most one controllable per state)
-    let projection = realized
-        .context
-        .synthesise_controller_with_options(
-            "M",
-            &formula.formula,
-            &env,
-            ControllerSynthesisOptions {
-                evaluation: None,
-                diagnostics: None,
-                minimize: false,
-                extract_strategy: false,
-                mode: Some(ControllerMode::Projection),
-                may_disable_all: false,
-                surface: Default::default(),
-            },
-        )
-        .unwrap();
-
-    // The functional controller should have the same states but potentially
-    // fewer transitions (since it picks only the best controllable per state)
-    assert_eq!(
-        synth.controller.state_count(),
-        projection.controller.state_count(),
-        "Same winning region, same state count"
     );
 
     // SignatureMemory mode: same selection rule as Functional, but state names
@@ -1184,7 +1192,8 @@ context test {
     let formula = realized.formulas.get("gr1").unwrap();
     let env = realized.environment_for("M");
 
-    // Functional baseline (one product state per plant state)
+    // Functional (one label per plant state) cannot serve two recurrences:
+    // its controller fails the check on the composition and is withheld.
     let functional = realized
         .context
         .synthesise_controller_with_options(
@@ -1202,7 +1211,8 @@ context test {
             },
         )
         .unwrap();
-    assert!(functional.realizable);
+    assert!(functional.withheld && functional.realizable_stated().is_none());
+    let plant_states = 3;
 
     let pg = realized
         .context
@@ -1234,10 +1244,10 @@ context test {
     // Two mu-obligations → product space ≤ 2× plant states
     let n_obligs = 2;
     assert!(
-        pg.controller.state_count() <= functional.controller.state_count() * n_obligs,
-        "ProductGame state count ({}) should be ≤ Functional ({}) × {}",
+        pg.controller.state_count() <= plant_states * n_obligs,
+        "ProductGame state count ({}) should be ≤ plant states ({}) × {}",
         pg.controller.state_count(),
-        functional.controller.state_count(),
+        plant_states,
         n_obligs
     );
 
@@ -1438,9 +1448,12 @@ context test {
     );
 }
 
-/// Cross-mode agreement check: all four extracting modes (Functional,
-/// SignatureMemory, ProductGame, plus Projection) agree on realizability of
-/// the GR(1) formula. Ensures no mode silently disagrees with the others.
+/// Cross-mode agreement check on the GR(1) formula: no mode says the opposite of
+/// another. Projection (which keeps both labels) and the modes whose controller
+/// has the memory for two recurrences (ProductGame, ParityGame) return one; the
+/// modes that pick one label per plant state (Functional, SignatureMemory) build
+/// one that fails its check on the composition and withhold it, which is "not
+/// decided", never "unrealizable" (mununu#1471).
 #[test]
 fn product_game_agrees_with_other_modes_on_realizability() {
     use mununu_core::context::{ControllerMode, ControllerSynthesisOptions};
@@ -1508,10 +1521,15 @@ context test {
     let pg = mk(ControllerMode::ProductGame);
     let parity = mk(ControllerMode::ParityGame);
 
-    assert_eq!(projection.realizable, functional.realizable);
-    assert_eq!(functional.realizable, sigmem.realizable);
-    assert_eq!(sigmem.realizable, pg.realizable);
-    assert_eq!(pg.realizable, parity.realizable);
+    assert!(projection.realizable && !projection.withheld);
+    assert!(pg.realizable && !pg.withheld);
+    assert!(parity.realizable && !parity.withheld);
+    for (name, s) in [("functional", &functional), ("signature-memory", &sigmem)] {
+        assert!(
+            s.withheld && s.realizable_stated().is_none(),
+            "{name}: withheld, and realizability not stated"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

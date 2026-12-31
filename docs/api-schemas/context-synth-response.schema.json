@@ -901,7 +901,7 @@
           "type": "array"
         },
         "controller_check": {
-          "description": "mununu#1433 — what the closed-loop check of the controller found: `enforces` (every run the controller leaves satisfies the objective), `violates` (some run does not; the note `controller-does-not-enforce` says what to do) or `not-checked` (the note `controller-not-checked` says why). Absent when no controller was built.",
+          "description": "mununu#1433 — what the closed-loop check of the controller found, on the plant composed with it: `enforces` (no uncontrollable move of the plant is blocked, the plant is not stopped where it has a controllable move unless `may_disable_all`, and every run satisfies the objective), `violates` (one of the three fails; the controller is withheld and the note `controller-does-not-enforce` says how) or `not-checked` (the note `controller-not-checked` says why). Absent when no controller was built.",
           "type": [
             "string",
             "null"
@@ -913,6 +913,13 @@
             "string",
             "null"
           ]
+        },
+        "controller_modes_failed": {
+          "description": "With no mode named: the modes whose controller was built before the one returned and failed the closed-loop check, in the order tried; when no controller is returned, every mode tried. Empty, and omitted, when the first mode's controller passed and for a named mode.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "counterexample": {
           "anyOf": [
@@ -1414,6 +1421,10 @@
       ],
       "description": "Controller in the requested native format (xstate, systemverilog)."
     },
+    "controller_withheld": {
+      "description": "mununu#1471 — `true` when a controller was built, failed its closed-loop check on the plant composed with it, and is therefore not returned: `controller` is `null`, `outcome` is `unknown`, `diagnostics.controller_check` is `violates` and `detail` says how it failed. With no mode named, every mode was tried first (`diagnostics.controller_modes_failed`). Absent otherwise.",
+      "type": "boolean"
+    },
     "counterstrategy": {
       "anyOf": [
         {
@@ -1436,19 +1447,22 @@
       "$ref": "#/definitions/SynthesisDiagnostics"
     },
     "notes": {
-      "description": "What the answer is read with, typed (`kind`, `level`, `summary`, `detail`), and carried into `verdict.notes`: `no-controllable-step` when the answer is unrealizable and the formula restricts no controllable move (the answer is then about the plant as it stands, not about a controller), `may-disable-all` when the synthesis ran under `options.may_disable_all`, `may-disable-all-would-change` when the answer is unrealizable and that option would make it realizable, `objective-not-read` when the outcome is `unknown` because the `ltl` objective is not read as a game, `controller-does-not-enforce` (level `soundness-caveat`, mununu#1433) when a controller exists and the one built in the mode that ran leaves a run that violates the objective (`verdict.strict_outcome` is then `unknown`), `controller-not-checked` when the controller was not checked against the objective, with the reason. Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.",
+      "description": "What the answer is read with, typed (`kind`, `level`, `summary`, `detail`), and carried into `verdict.notes`: `no-controllable-step` when the answer is unrealizable and the formula restricts no controllable move (the answer is then about the plant as it stands, not about a controller), `may-disable-all` when the synthesis ran under `options.may_disable_all`, `may-disable-all-would-change` when the answer is unrealizable and that option would make it realizable, `objective-not-read` when the outcome is `unknown` because the `ltl` objective is not read as a game, `controller-does-not-enforce` (level `soundness-caveat`, mununu#1433) when the controller that was built failed its closed-loop check and is withheld (the outcome is then `unknown`), `controller-not-checked` when the controller returned was not checked against the objective, with the reason (`verdict.strict_outcome` is then `unknown`). Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.",
       "items": {
         "$ref": "#/definitions/SynthesisNote"
       },
       "type": "array"
     },
     "outcome": {
-      "description": "The verdict envelope: `holds` iff a controller exists (`realizable`); `violated` when none exists; `unknown` when synthesis gave no answer (mununu#1427: an `ltl` objective it does not read as a game), with the reason in `detail`.",
+      "description": "The verdict envelope: `holds` iff a controller exists (`realizable`) and the one in `controller` passed its closed-loop check or was not checked (`parity-game`; the strict reading is then `unknown`); `violated` when none exists; `unknown` when synthesis gave no answer, with the reason in `detail`: an `ltl` objective it does not read as a game (mununu#1427), or a controller that failed its closed-loop check and is withheld (`controller_withheld`, mununu#1471).",
       "type": "string"
     },
     "realizable": {
-      "description": "Whether a controller exists. `false` under `outcome: \"unknown\"` is NOT \"none exists\".",
-      "type": "boolean"
+      "description": "Whether a controller exists. Absent under `outcome: \"unknown\"` (mununu#1471): the run did not decide it.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "success": {
       "description": "The request ran. It says nothing about the verdict: read `verdict.outcome`.",
@@ -1466,7 +1480,6 @@
   "required": [
     "diagnostics",
     "outcome",
-    "realizable",
     "success"
   ],
   "title": "ContextSynthesizeResponse",

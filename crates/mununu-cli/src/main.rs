@@ -10261,13 +10261,22 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
     if let Some(mode) = synthesis.diagnostics.controller_mode {
         say!("  Controller mode: {mode}");
     }
+    if !synthesis.diagnostics.controller_modes_failed.is_empty() {
+        say!(
+            "  Modes whose controller failed the check: {}",
+            synthesis.diagnostics.controller_modes_failed.join(", ")
+        );
+    }
     if let Some(check) = &synthesis.diagnostics.controller_check {
         say!(
             "  Controller against the objective: {}",
             match check {
-                mununu_core::context::ControllerCheck::Enforces => "enforces it (checked)",
-                mununu_core::context::ControllerCheck::Violates => "DOES NOT enforce it",
-                mununu_core::context::ControllerCheck::NotChecked(_) => "not checked",
+                mununu_core::context::ControllerCheck::Enforces =>
+                    "enforces it (checked on the plant composed with it)",
+                mununu_core::context::ControllerCheck::Violates =>
+                    "FAILED its check on the plant composed with it; WITHHELD",
+                mununu_core::context::ControllerCheck::NotChecked(_) =>
+                    "not checked (the strict reading of this run is `unknown`)",
             }
         );
     }
@@ -10294,14 +10303,26 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
     }
 
     if let Some(path) = args.emit_dsl.as_ref() {
-        write_controller_ctxdsl(
-            path,
-            &args.automaton,
-            &formula_name,
-            realized_formula.raw.as_str(),
-            controller,
-        )?;
-        say!("  Controller DSL written to {}", path.display());
+        if synthesis.withheld {
+            // mununu#1471 — a controller that failed its check is not handed out, on any
+            // path. Said on stderr too, so a file left by an earlier run is not mistaken
+            // for this one's.
+            eprintln!(
+                "  Note: no controller DSL written to {} (the controller failed its \
+                 closed-loop check and is withheld; a file already at that path is from an \
+                 earlier run)",
+                path.display()
+            );
+        } else {
+            write_controller_ctxdsl(
+                path,
+                &args.automaton,
+                &formula_name,
+                realized_formula.raw.as_str(),
+                controller,
+            )?;
+            say!("  Controller DSL written to {}", path.display());
+        }
     }
 
     if let Some(path) = args.dump_diagnostics.as_ref() {
@@ -10355,6 +10376,11 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
                     say!("\n--- Controller ({format}) ---\n{native_content}");
                 }
             }
+        } else if synthesis.withheld {
+            eprintln!(
+                "  Note: --output-format ignored (the controller failed its closed-loop check \
+                 and is withheld)"
+            );
         } else if synthesis.not_decided.is_some() {
             eprintln!("  Note: --output-format ignored (synthesis gave no answer: not decided)");
         } else {
@@ -10584,12 +10610,19 @@ fn ensure_parent_dir(path: &Path) -> io::Result<()> {
 struct ControllerSynthesisJson {
     automaton: String,
     formula: String,
-    /// The verdict envelope: `holds` iff a controller exists, `violated` when none does,
-    /// `unknown` when synthesis gave no answer (the reason is `detail`).
+    /// The verdict envelope: `holds` iff a controller exists and the one in `controller`
+    /// passed its closed-loop check, `violated` when none exists, `unknown` when synthesis
+    /// gave no answer (the reason is `detail`).
     outcome: &'static str,
-    realizable: bool,
+    /// Absent under `outcome: "unknown"` (mununu#1471): the run did not decide it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    realizable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
+    /// mununu#1471 — `true` when a controller was built, failed its closed-loop check on the
+    /// plant composed with it, and is therefore not in `controller`. Absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    controller_withheld: bool,
     controller: ControllerJson,
     diagnostics: Value,
     /// What the answer is read with, typed (`kind`, `level`, `summary`, `detail`); the
@@ -10704,8 +10737,9 @@ fn controller_synthesis_json(
         automaton: automaton.to_owned(),
         formula: formula.to_owned(),
         outcome: synthesis.outcome(),
-        realizable: synthesis.realizable,
+        realizable: synthesis.realizable_stated(),
         detail: synthesis.not_decided.clone(),
+        controller_withheld: synthesis.withheld,
         controller: ControllerJson {
             state_count: controller.state_count(),
             initial_state_count: initial_states.len(),
@@ -10827,6 +10861,19 @@ fn controller_ctxdsl_string(
     let context_ident = sanitize_identifier_cli(&format!("{}_{}_controller", automaton, formula));
     let automaton_ident = format!("{context_ident}_automaton");
 
+    // mununu#1470 — the labels the controller holds and never enables. Each is written on a
+    // state no move reaches, which keeps it in the automaton's alphabet: composed with the
+    // plant as written, the controller then stops the label, as the check assumed.
+    let withheld: Vec<String> = controller
+        .symbols_on_no_transition()
+        .into_iter()
+        .map(|symbol| sanitize_identifier_cli(&symbol))
+        .collect();
+    let mut withheld_state = "withheld_labels".to_owned();
+    while seen_state_idents.contains(&withheld_state) {
+        withheld_state.push('_');
+    }
+
     writeln!(
         out,
         "// Synthesised controller derived from automaton '{}' and formula '{}'",
@@ -10836,7 +10883,7 @@ fn controller_ctxdsl_string(
     writeln!(out, "context {context_ident} {{")
         .map_err(|err| format!("failed to write controller DSL: {err}"))?;
 
-    if !label_entries.is_empty() {
+    if !label_entries.is_empty() || !withheld.is_empty() {
         writeln!(out, "    alphabet {{")
             .map_err(|err| format!("failed to write controller DSL: {err}"))?;
         for (_, ident, payload) in &label_entries {
@@ -10851,6 +10898,13 @@ fn controller_ctxdsl_string(
                 )
                 .map_err(|err| format!("failed to write controller DSL: {err}"))?;
             }
+        }
+        for symbol in &withheld {
+            writeln!(
+                out,
+                "        label {symbol}; // never enabled by the controller"
+            )
+            .map_err(|err| format!("failed to write controller DSL: {err}"))?;
         }
         writeln!(out, "    }}").map_err(|err| format!("failed to write controller DSL: {err}"))?;
     }
@@ -10875,6 +10929,13 @@ fn controller_ctxdsl_string(
             line.push_str(raw);
         }
         writeln!(out, "{line}").map_err(|err| format!("failed to write controller DSL: {err}"))?;
+    }
+    if !withheld.is_empty() {
+        writeln!(
+            out,
+            "                state {withheld_state}; // never reached: it holds the labels the controller never enables"
+        )
+        .map_err(|err| format!("failed to write controller DSL: {err}"))?;
     }
     writeln!(out, "            }}")
         .map_err(|err| format!("failed to write controller DSL: {err}"))?;
@@ -10909,6 +10970,13 @@ fn controller_ctxdsl_string(
             writeln!(out, "{line}")
                 .map_err(|err| format!("failed to write controller DSL: {err}"))?;
         }
+    }
+    for symbol in &withheld {
+        writeln!(
+            out,
+            "                transition {withheld_state} -> {withheld_state} on label {symbol};"
+        )
+        .map_err(|err| format!("failed to write controller DSL: {err}"))?;
     }
     writeln!(out, "            }}")
         .map_err(|err| format!("failed to write controller DSL: {err}"))?;
