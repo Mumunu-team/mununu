@@ -149,9 +149,11 @@ pub struct SynthesisOptions {
     pub controller_mode: Option<String>,
     /// Output format for the controller: "ctxdsl" (default), "xstate", "systemverilog".
     pub output_format: Option<String>,
-    /// mununu#1412 — opt in to the reading in which the controller may withhold every
-    /// controllable move of a state and idle there. Absent or `false`: the default reading
-    /// (one controllable move is left wherever the plant has one). It may only opt in: a
+    /// mununu#1412 — opt in to the reading in which the controller may stop the plant:
+    /// withhold every move of a state that has no move of the environment, and stay there.
+    /// Absent or `false`: the default reading (the controller may withhold every
+    /// controllable move of a state only where a move of the environment remains, so the
+    /// closed loop never stops where the plant has a move). It may only opt in: a
     /// `controller` declaration for the same automaton and formula that says
     /// `may_disable_all = false;` makes the request an error. Same name as the CTXDSL clause
     /// and as `--may-disable-all`.
@@ -233,8 +235,10 @@ pub struct ContextSynthesizeResponse {
     /// `controller-does-not-enforce` (level `soundness-caveat`, mununu#1433) when the
     /// controller that was built failed its closed-loop check and is withheld (the outcome is
     /// then `unknown`), `controller-not-checked` when the controller returned was not checked
-    /// against the objective, with the reason (`verdict.strict_outcome` is then `unknown`).
-    /// Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.
+    /// against the objective, with the reason (`verdict.strict_outcome` is then `unknown`),
+    /// `plain-diamond` when the objective has a plain diamond `<> φ`, which is solved and
+    /// checked as written and asks for a possible run, not for every run the controller
+    /// leaves. Empty, and omitted, otherwise. The same texts are in `diagnostics.messages`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::context::SynthesisNote>,
 }

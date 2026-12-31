@@ -877,9 +877,11 @@ pub fn compose_with_notes(
         let this_ctrl =
             ControllabilityChecker::collect_label_names(this, this.controllable_alphabet());
         let other_alphabet = collect_alphabet(other);
+        // A member that carries the label unclassified (`alphabet { label x; }`) takes part
+        // in its steps and does not demote it (the ruling of 2026-12-31).
         let mut demoted: Vec<&String> = this_ctrl
             .iter()
-            .filter(|l| other_alphabet.contains(*l))
+            .filter(|l| other_alphabet.contains(*l) && !other.unclassified_symbols().contains(*l))
             .collect();
         demoted.sort();
         for label in demoted {
@@ -1360,6 +1362,9 @@ pub fn compose_with_notes(
         builder.transition_ids_with_modality(key.source, &[label_id], key.target, key.modality);
     }
     declare_member_alphabet(&mut builder, left, right, &classes, &on_edges)?;
+    for symbol in &classes.unclassified {
+        builder.declare_unclassified(symbol.clone());
+    }
 
     Ok((builder.build()?, notes))
 }
@@ -1368,6 +1373,9 @@ pub fn compose_with_notes(
 struct MemberLabelClasses {
     internal: HashSet<String>,
     uncontrollable: HashSet<String>,
+    /// The symbols every member that carries them carries unclassified: the product carries
+    /// them unclassified too, so a member folded in later may still decide them.
+    unclassified: HashSet<String>,
 }
 
 impl MemberLabelClasses {
@@ -1377,19 +1385,36 @@ impl MemberLabelClasses {
     ) -> Self {
         let mut internal = HashSet::new();
         let mut uncontrollable = HashSet::new();
+        let mut unclassified: HashSet<String> = HashSet::new();
         for member in [left, right] {
             internal.extend(ControllabilityChecker::collect_label_names(
                 member,
                 member.internal_alphabet(),
             ));
-            uncontrollable.extend(ControllabilityChecker::collect_label_names(
-                member,
-                member.uncontrollable_alphabet(),
-            ));
+            // A symbol a member only carries is no uncontrollable reading of it.
+            uncontrollable.extend(
+                ControllabilityChecker::collect_label_names(
+                    member,
+                    member.uncontrollable_alphabet(),
+                )
+                .into_iter()
+                .filter(|symbol| !member.unclassified_symbols().contains(symbol)),
+            );
+            unclassified.extend(member.unclassified_symbols().iter().cloned());
         }
+        // Unclassified in the product: no member that carries the symbol classifies it. Then
+        // nobody decides it, and until a later member does it reads as uncontrollable.
+        unclassified.retain(|symbol| {
+            [left, right].iter().all(|member| {
+                member.unclassified_symbols().contains(symbol)
+                    || !collect_alphabet(member).contains(symbol)
+            })
+        });
+        uncontrollable.extend(unclassified.iter().cloned());
         Self {
             internal,
             uncontrollable,
+            unclassified,
         }
     }
 

@@ -1226,6 +1226,9 @@ pub struct Clts<S: IdStorage = DefaultStateIdx, L: IdStorage = DefaultLabelIdx> 
     /// Set of label IDs that are internal (derived from label_controllability).
     /// Internal actions are mutually exclusive between automata in composition.
     internal_alphabet: HashSet<LabelId<L>>,
+    /// The alphabet symbols this CLTS carries without classifying them (a CTXDSL automaton's
+    /// `alphabet { label x; }`): see [`CltsBuilder::declare_unclassified`].
+    unclassified_symbols: HashSet<String>,
     /// Pre-computed groups of transitions by uncontrollable labels, per state.
     ///
     /// For each state, this maps a canonical key (sorted vector of uncontrollable label IDs)
@@ -1388,6 +1391,27 @@ impl<S: IdStorage, L: IdStorage> Clts<S, L> {
             .collect();
         withheld.sort();
         withheld
+    }
+
+    /// The alphabet symbols this CLTS carries without classifying them
+    /// ([`CltsBuilder::declare_unclassified`]).
+    pub fn unclassified_symbols(&self) -> &HashSet<String> {
+        &self.unclassified_symbols
+    }
+
+    /// Whether every symbol of `transition` is one this CLTS carries without classifying it:
+    /// in a composition such a step says nothing about who decides the label.
+    pub fn carries_unclassified(&self, transition: &Transition<S, L>) -> bool {
+        let mut any = false;
+        let all = transition.labels().iter().all(|label_id| {
+            self.labels.get(*label_id).is_some_and(|payload| {
+                payload.iter().all(|symbol| {
+                    any = true;
+                    self.unclassified_symbols.contains(symbol)
+                })
+            })
+        });
+        any && all
     }
 
     /// Returns the controllability classification for a label.
@@ -1974,6 +1998,8 @@ pub struct CltsBuilder<S: IdStorage = DefaultStateIdx, L: IdStorage = DefaultLab
     /// (a CTXDSL `controllable { label x; }` with no `x` edge). See
     /// [`CltsBuilder::declare_in_alphabet`].
     declared_labels: HashSet<LabelId<L>>,
+    /// See [`CltsBuilder::declare_unclassified`].
+    unclassified_symbols: HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2376,6 +2402,18 @@ impl<S: IdStorage, L: IdStorage> CltsBuilder<S, L> {
         self
     }
 
+    /// Declares that this CLTS carries the alphabet symbol `symbol` WITHOUT classifying it (a
+    /// CTXDSL automaton's `alphabet { label x; }`, the maintainer's ruling of 2026-12-31): the
+    /// automaton takes part in every step on the label, so a partner's step on it needs this
+    /// automaton's, and it says nothing about who decides the label. On its own the label
+    /// reads as uncontrollable (set that class with [`Self::set_label_controllability`]); in a
+    /// composition its class is the one the other members give it, so a member that declares
+    /// it controllable keeps it controllable (no mununu#592 demotion).
+    pub fn declare_unclassified(&mut self, symbol: impl Into<String>) -> &mut Self {
+        self.unclassified_symbols.insert(symbol.into());
+        self
+    }
+
     /// mununu#1350 / mununu#1353 — declares every label of `source`'s alphabet in this one, with
     /// its class, a label no step carries included: what a builder that copies `source` (a
     /// quotient, a controller pruned from it) keeps, since copying states and steps does not
@@ -2399,6 +2437,8 @@ impl<S: IdStorage, L: IdStorage> CltsBuilder<S, L> {
                 self.declare_in_alphabet(label_id);
             }
         }
+        self.unclassified_symbols
+            .extend(source.unclassified_symbols().iter().cloned());
         self
     }
 
@@ -2583,6 +2623,7 @@ impl<S: IdStorage, L: IdStorage> CltsBuilder<S, L> {
             uncontrollable_alphabet,
             controllable_alphabet,
             internal_alphabet,
+            unclassified_symbols: self.unclassified_symbols,
             uncontrollable_groups,
         })
     }
@@ -2603,6 +2644,7 @@ impl<S: IdStorage, L: IdStorage> Default for CltsBuilder<S, L> {
             state_3valued_predicates: None,
             label_controllability: HashMap::new(),
             declared_labels: HashSet::new(),
+            unclassified_symbols: HashSet::new(),
         }
     }
 }

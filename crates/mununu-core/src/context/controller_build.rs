@@ -24,8 +24,10 @@
 
 use super::{ContextError, ControllerMode};
 use crate::clts::{Clts, CltsBuilder, CltsError, DefaultLabelIdx, DefaultStateIdx, StateId};
+use crate::mu_calculus::parity_game::{ParityGame, ParitySolution, Player, Position, WAIT};
 use crate::mu_calculus::{
     Control, Formula, FormulaVarId, Guard, ModalKind, Node, NodeId, WitnessMap,
+    guard_matches_labels_and_vars,
 };
 use bitvec::prelude::{BitVec, Lsb0};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -175,7 +177,14 @@ pub(super) struct Solved<'a> {
 ///   Under `may_disable_all` none when that is worse than the state's own (it idles).
 /// - `product-game`: as `functional`, by the rank of the obligation being served first.
 ///
-/// A state where the plant has controllable moves and the mode keeps none keeps them all,
+/// **Where the environment has a move** (the maintainer's ruling of 2026-12-31: a controller
+/// may withhold every controllable move as long as a move it cannot withhold remains) the
+/// state's rank is the rank waiting gives it, so a label is kept only when it does no worse
+/// than waiting: `functional`, `signature-memory` and `product-game` keep their label when its
+/// worst target is no worse than the worst target of the environment's moves, and none
+/// otherwise. A state where the mode keeps no label then keeps none.
+///
+/// A state with no move of the environment where the mode keeps no label keeps them all,
 /// unless `may_disable_all`: there the objective asks nothing of the next move (the goal of
 /// `F b` is reached), and a controller must not stop the plant.
 pub(super) fn build_core(
@@ -264,15 +273,28 @@ pub(super) fn build_core(
                 .unwrap_or_default()
         };
         let own = signature(*state);
+        // The moves the controller cannot withhold. Where there is one, withholding every
+        // controllable move does not stop the plant, and the state's rank counts on that.
+        let waits = outgoing.iter().any(|t| !t.is_controllable(plant));
+        let waiting: Vec<usize> = outgoing
+            .iter()
+            .filter(|t| !t.is_controllable(plant))
+            .map(|t| signature(t.target()))
+            .max()
+            .unwrap_or_default();
+        let waiting_served = outgoing
+            .iter()
+            .filter(|t| !t.is_controllable(plant))
+            .map(|t| rank(t.target(), next_slot))
+            .max()
+            .unwrap_or(0);
         let mut chosen: Vec<&Vec<usize>> = match mode {
             ControllerMode::Projection => all.iter().filter(|g| stays(g)).collect(),
             ControllerMode::Permissive => {
                 all.iter().filter(|g| stays(g) && worst(g) <= own).collect()
             }
-            ControllerMode::ProductGame => all
-                .iter()
-                .filter(|g| stays(g))
-                .min_by_key(|g| {
+            ControllerMode::ProductGame => {
+                let key = |g: &Vec<usize>| {
                     let served = g
                         .iter()
                         .filter_map(|i| outgoing.get(*i))
@@ -280,9 +302,14 @@ pub(super) fn build_core(
                         .max()
                         .unwrap_or(0);
                     (served, worst(g))
-                })
-                .into_iter()
-                .collect(),
+                };
+                all.iter()
+                    .filter(|g| stays(g))
+                    .min_by_key(|g| key(g))
+                    .filter(|g| !waits || key(g) <= (waiting_served, waiting.clone()))
+                    .into_iter()
+                    .collect()
+            }
             _ => all
                 .iter()
                 .filter(|g| stays(g))
@@ -292,10 +319,16 @@ pub(super) fn build_core(
                 // SOUNDNESS: pinned by `x1412_functional_idles_rather_than_leave`
                 // (tests/ctxdsl/synth_may_disable_all_1412.rs).
                 .filter(|g| !may_disable_all || worst(g) <= own)
+                // The ruling of 2026-12-31 — where the environment has a move, the label is
+                // kept only when it does no worse than waiting for that move.
+                // SOUNDNESS: a proposal; the check on the composition decides. Pinned by
+                // `x1485_a_controller_may_wait_where_the_environment_has_a_move`
+                // (`tests/ctxdsl`).
+                .filter(|g| !waits || worst(g) <= waiting)
                 .into_iter()
                 .collect(),
         };
-        if chosen.is_empty() && !may_disable_all {
+        if chosen.is_empty() && !waits && !may_disable_all {
             chosen = all.iter().collect();
         }
         kept.extend(chosen.into_iter().flatten().copied());
@@ -306,6 +339,411 @@ pub(super) fn build_core(
         states,
         entry,
         moves,
+    }
+}
+
+/// The core of a `parity-game` controller (mununu#1420): the strategy the solver found in its
+/// own game, as the plant moves a controller keeps.
+///
+/// A position of the game is a plant state and a sub-formula; an `∧` hands the environment the
+/// choice of the conjunct, so at one plant state the controller answers for a SET of positions.
+/// A core state is a plant state with the set of step positions (boxes and diamonds) the
+/// strategy has open there. Per core state:
+///
+/// - every uncontrollable move of the plant is kept;
+/// - a controllable label an open controllable box ranges over is kept when the strategy
+///   chose it at one of them; where every such box chose to wait, none of them is. A
+///   controllable label no open controllable box ranges over is kept. A plain diamond takes
+///   a move that is kept already and leads into its target; only when there is none does it
+///   add the label of the move its own strategy takes;
+/// - a kept move leads to the core state of the positions it opens: the target of each open
+///   step whose guard the move matches, followed through the formula by the strategy (its
+///   choice at `∨`, both sides of `∧`). Where it opens none, nothing more is asked and the
+///   controller follows the plant.
+///
+/// SOUNDNESS: a proposal, like every other mode's core. Two open boxes that chose different
+/// labels are both enabled, which neither strategy answered for; the automaton [`assemble`]
+/// builds from this is checked on the plant composed with it
+/// ([`super::Context::check_closed_loop`]) and withheld when it fails. Cases and the test:
+/// the `parity-game` column of `x1433_every_mode_enforces_the_objective_or_says_it_does_not`
+/// and of `x1485_a_controller_may_wait_where_the_environment_has_a_move` (`tests/ctxdsl`).
+pub(super) fn parity_core(
+    plant: &Plant,
+    game: &ParityGame,
+    solution: &ParitySolution,
+    initial: &[PlantState],
+) -> Core {
+    let formula = &game.formula;
+    let wins = |p: usize| solution.winner.get(p) == Some(&Player::Eve);
+    // The step positions the strategy has open once the positions `seeds` are entered.
+    let open = |seeds: Vec<usize>| -> Vec<usize> {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut steps: Vec<usize> = Vec::new();
+        let mut stack = seeds;
+        while let Some(p) = stack.pop() {
+            // A position the controller does not win has no strategy to follow: the
+            // obligation is dropped here, and the check on the composition decides.
+            if !wins(p) || !seen.insert(p) || game.terminals.contains(&p) {
+                continue;
+            }
+            let Some(position) = game.positions.get(p) else {
+                continue;
+            };
+            if matches!(formula.node(position.node), Node::Modal { .. }) {
+                steps.push(p);
+                continue;
+            }
+            let edges = game.edges.get(p).map(Vec::as_slice).unwrap_or_default();
+            match (
+                game.owners.get(p),
+                solution.eve_strategy.get(p).copied().flatten(),
+            ) {
+                (Some(Player::Eve), Some(chosen)) => stack.push(chosen),
+                // A position with one move (a fixpoint, a variable) has nothing to choose.
+                (Some(Player::Eve), None) => stack.extend(edges.first().copied()),
+                _ => stack.extend(edges.iter().copied()),
+            }
+        }
+        steps.sort_unstable();
+        steps
+    };
+    let position_of = |state: PlantState, node: NodeId| {
+        game.position_idx
+            .get(&Position {
+                state: state.index(),
+                node,
+                choice: 0,
+            })
+            .copied()
+    };
+
+    let mut ids: HashMap<(PlantState, Vec<usize>), usize> = HashMap::new();
+    let mut per_plant_state: HashMap<PlantState, usize> = HashMap::new();
+    let mut states: Vec<(PlantState, String)> = Vec::new();
+    let mut open_at: Vec<Vec<usize>> = Vec::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut state_of = |on: PlantState,
+                        steps: Vec<usize>,
+                        states: &mut Vec<(PlantState, String)>,
+                        open_at: &mut Vec<Vec<usize>>,
+                        queue: &mut VecDeque<usize>|
+     -> Option<usize> {
+        // Nothing open: nothing more is asked of the run.
+        if steps.is_empty() {
+            return None;
+        }
+        if let Some(id) = ids.get(&(on, steps.clone())) {
+            return Some(*id);
+        }
+        let id = states.len();
+        let base = plant.state_name(on).unwrap_or("state");
+        let nth = per_plant_state.entry(on).or_insert(0);
+        *nth += 1;
+        let name = if *nth == 1 {
+            base.to_owned()
+        } else {
+            format!("{base}__game_{nth}")
+        };
+        states.push((on, name));
+        open_at.push(steps.clone());
+        ids.insert((on, steps), id);
+        queue.push_back(id);
+        Some(id)
+    };
+
+    let mut entry: HashMap<PlantState, usize> = HashMap::new();
+    for state in initial {
+        let Some(root) = position_of(*state, formula.root()) else {
+            continue;
+        };
+        if let Some(id) = state_of(
+            *state,
+            open(vec![root]),
+            &mut states,
+            &mut open_at,
+            &mut queue,
+        ) {
+            entry.insert(*state, id);
+        }
+    }
+
+    let mut moves: Vec<Vec<(usize, Option<usize>)>> = Vec::new();
+    while let Some(id) = queue.pop_front() {
+        let (Some((on, _)), Some(steps)) = (states.get(id).cloned(), open_at.get(id).cloned())
+        else {
+            continue;
+        };
+        let outgoing = plant.outgoing(on);
+        // `ranged`: the controllable labels some open controllable box chose among. `wanted`:
+        // those a strategy asked for. `follows`: per open step, the moves of the plant (by
+        // index) that take it to its target sub-formula.
+        let mut ranged: HashSet<Vec<usize>> = HashSet::new();
+        let mut wanted: HashSet<Vec<usize>> = HashSet::new();
+        let mut follows: Vec<(usize, NodeId)> = Vec::new();
+        // Several controllable boxes can be open at once (`G (a -> F b)` has the one of `G`
+        // and the one of `F`), and each has its own move in the strategy. The controller
+        // enables one label for all of them where one serves them all: the label of the box
+        // whose target is furthest from being won by repetition (a least fixpoint before a
+        // greatest one, an inner one before an outer one), provided every other box still
+        // wins after it. Keeping one label per box would let the plant take the move that
+        // serves the invariant and abandons the goal.
+        // Per open controllable box with a label to choose: its rank, and the label of its
+        // strategy (`None` where it waits for the environment).
+        let boxes: Vec<(usize, Option<Vec<usize>>)> = steps
+            .iter()
+            .filter_map(|p| {
+                let position = game.positions.get(*p)?;
+                let Node::Modal { guard, target, .. } = formula.node(position.node) else {
+                    return None;
+                };
+                if guard.control != Control::Controllable {
+                    return None;
+                }
+                let mut labels: Vec<Vec<usize>> = Vec::new();
+                let mut lands: Vec<usize> = Vec::new();
+                for t in outgoing.iter().filter(|t| {
+                    t.is_controllable(plant) && guard_matches_labels_and_vars(on, t, guard, plant)
+                }) {
+                    let k = t.label_key();
+                    if !labels.contains(&k) {
+                        labels.push(k);
+                    }
+                    lands.extend(position_of(t.target(), *target));
+                }
+                let chosen = solution
+                    .eve_strategy
+                    .get(*p)
+                    .copied()
+                    .flatten()
+                    .and_then(|q| game.positions.get(q))?;
+                if labels.is_empty() {
+                    return None;
+                }
+                let label = usize::try_from(chosen.choice)
+                    .ok()
+                    .filter(|_| chosen.choice != 0 && chosen.choice != WAIT)
+                    .and_then(|k| labels.get(k.checked_sub(1)?).cloned());
+                // Odd (a least fixpoint) before even, then the smaller priority first.
+                let priority = lands
+                    .iter()
+                    .filter_map(|q| game.priorities.get(*q).copied())
+                    .max()
+                    .unwrap_or(0);
+                let rank = if priority % 2 == 1 {
+                    priority
+                } else {
+                    usize::MAX / 2 + priority
+                };
+                Some((rank, label))
+            })
+            .collect();
+        let serves_every_box = |label: &Vec<usize>| {
+            steps.iter().all(|p| {
+                let Some(position) = game.positions.get(*p) else {
+                    return true;
+                };
+                let Node::Modal { guard, target, .. } = formula.node(position.node) else {
+                    return true;
+                };
+                guard.control != Control::Controllable
+                    || outgoing
+                        .iter()
+                        .filter(|t| {
+                            &t.label_key() == label
+                                && guard_matches_labels_and_vars(on, t, guard, plant)
+                        })
+                        .all(|t| position_of(t.target(), *target).is_some_and(&wins))
+            })
+        };
+        let distinct: HashSet<&Option<Vec<usize>>> = boxes.iter().map(|(_, label)| label).collect();
+        // `Some(None)`: every box waits. A box that wins has every move of the environment
+        // inside its target, so waiting serves every box.
+        let common: Option<Option<Vec<usize>>> = if distinct.len() > 1 {
+            let mut by_rank: Vec<&(usize, Option<Vec<usize>>)> = boxes.iter().collect();
+            by_rank.sort_by_key(|(rank, _)| *rank);
+            by_rank
+                .into_iter()
+                .map(|(_, label)| label)
+                .find(|label| label.as_ref().is_none_or(&serves_every_box))
+                .cloned()
+        } else {
+            None
+        };
+        // The controllable boxes first: a plain diamond then takes a move they already keep.
+        for (pass, p) in [0, 1]
+            .into_iter()
+            .flat_map(|pass| steps.iter().map(move |p| (pass, p)))
+        {
+            let Some(position) = game.positions.get(*p) else {
+                continue;
+            };
+            let Node::Modal {
+                kind,
+                guard,
+                target,
+            } = formula.node(position.node)
+            else {
+                continue;
+            };
+            if (guard.control == Control::Controllable) != (pass == 0) {
+                continue;
+            }
+            let in_guard: Vec<usize> = outgoing
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| guard_matches_labels_and_vars(on, t, guard, plant))
+                .map(|(i, _)| i)
+                .collect();
+            let is_controllable =
+                |i: usize| outgoing.get(i).is_some_and(|t| t.is_controllable(plant));
+            let key = |i: usize| outgoing.get(i).map(|t| t.label_key());
+            let chosen = solution
+                .eve_strategy
+                .get(*p)
+                .copied()
+                .flatten()
+                .and_then(|q| game.positions.get(q));
+            match guard.control {
+                Control::Controllable => {
+                    // The labels the box ranges over, in the order the game numbered them.
+                    let mut labels: Vec<Vec<usize>> = Vec::new();
+                    for i in in_guard.iter().copied().filter(|i| is_controllable(*i)) {
+                        if let Some(k) = key(i)
+                            && !labels.contains(&k)
+                        {
+                            labels.push(k);
+                        }
+                    }
+                    // The strategy's label; none where it waits or the box has none.
+                    let label = chosen
+                        .filter(|c| c.choice != 0 && c.choice != WAIT)
+                        .and_then(|c| usize::try_from(c.choice).ok())
+                        .and_then(|k| labels.get(k.checked_sub(1)?).cloned());
+                    let label = match &common {
+                        Some(None) => None,
+                        Some(Some(one)) if labels.contains(one) => Some(one.clone()),
+                        _ => label,
+                    };
+                    ranged.extend(labels);
+                    if let Some(label) = &label {
+                        wanted.insert(label.clone());
+                    }
+                    for i in in_guard {
+                        if !is_controllable(i) || (label.is_some() && key(i) == label) {
+                            follows.push((i, *target));
+                        }
+                    }
+                }
+                // A plain diamond asks for one move into its target: one the controller
+                // already keeps, else the move the strategy takes, whose label is then kept.
+                Control::All | Control::Environment if matches!(kind, ModalKind::Diamond) => {
+                    let pick = {
+                        let leads = |i: usize| {
+                            (guard.control == Control::All || !is_controllable(i))
+                                && outgoing
+                                    .get(i)
+                                    .and_then(|t| position_of(t.target(), *target))
+                                    .is_some_and(&wins)
+                        };
+                        let kept_already = |i: usize| {
+                            !is_controllable(i)
+                                || key(i)
+                                    .is_some_and(|k| !ranged.contains(&k) || wanted.contains(&k))
+                        };
+                        let to = chosen.map(|c| c.state);
+                        let candidates: Vec<usize> =
+                            in_guard.iter().copied().filter(|i| leads(*i)).collect();
+                        // The move of the strategy, one the controller already keeps first.
+                        let strategys = || {
+                            let takes =
+                                |i: &usize| outgoing.get(*i).map(|t| t.target().index()) == to;
+                            candidates
+                                .iter()
+                                .copied()
+                                .find(|i| takes(i) && kept_already(*i))
+                                .or_else(|| candidates.iter().copied().find(takes))
+                        };
+                        let kept = || candidates.iter().copied().find(|i| kept_already(*i));
+                        // Another winning move than the strategy's is as good only where the
+                        // target is a closed formula (`<> true`): the play does not come back
+                        // to this step. Under an open one (`<> Y` inside `mu Y`) a move that
+                        // stays in the winning region can be taken for ever and never arrive.
+                        let first = if is_closed(formula, *target, &mut Vec::new()) {
+                            kept().or_else(strategys)
+                        } else {
+                            strategys().or_else(kept)
+                        };
+                        first.or_else(|| candidates.first().copied())
+                    };
+                    if let Some(i) = pick {
+                        if is_controllable(i)
+                            && let Some(k) = key(i)
+                        {
+                            wanted.insert(k);
+                        }
+                        follows.push((i, *target));
+                    }
+                }
+                // A plain box: every move it ranges over.
+                Control::All | Control::Environment => {
+                    for i in in_guard {
+                        if guard.control == Control::All || !is_controllable(i) {
+                            follows.push((i, *target));
+                        }
+                    }
+                }
+            }
+        }
+        let mut kept: Vec<(usize, Option<usize>)> = Vec::new();
+        for (i, t) in outgoing.iter().enumerate() {
+            let label = t.label_key();
+            if t.is_controllable(plant) && ranged.contains(&label) && !wanted.contains(&label) {
+                continue;
+            }
+            let seeds: Vec<usize> = follows
+                .iter()
+                .filter(|(j, _)| *j == i)
+                .filter_map(|(_, node)| position_of(t.target(), *node))
+                .collect();
+            let next = state_of(
+                t.target(),
+                open(seeds),
+                &mut states,
+                &mut open_at,
+                &mut queue,
+            );
+            kept.push((i, next));
+        }
+        if moves.len() <= id {
+            moves.resize(id + 1, Vec::new());
+        }
+        if let Some(slot) = moves.get_mut(id) {
+            *slot = kept;
+        }
+    }
+    moves.resize(states.len(), Vec::new());
+    Core {
+        states,
+        entry,
+        moves,
+    }
+}
+
+/// Whether the sub-formula at `node` has no free fixpoint variable.
+fn is_closed(formula: &Formula, node: NodeId, bound: &mut Vec<FormulaVarId>) -> bool {
+    match formula.node(node) {
+        Node::True | Node::False | Node::Predicate(_) => true,
+        Node::Variable(var) => bound.contains(var),
+        Node::Not(inner) | Node::Modal { target: inner, .. } => is_closed(formula, *inner, bound),
+        Node::And(left, right) | Node::Or(left, right) => {
+            is_closed(formula, *left, bound) && is_closed(formula, *right, bound)
+        }
+        Node::Mu { var, body } | Node::Nu { var, body } => {
+            bound.push(*var);
+            let closed = is_closed(formula, *body, bound);
+            bound.pop();
+            closed
+        }
     }
 }
 
@@ -516,7 +954,11 @@ pub(super) fn assemble(
                         ControllerMode::Projection | ControllerMode::Permissive => fine,
                         _ => fine.into_iter().take(1).collect(),
                     };
-                    let chosen = if chosen.is_empty() && !may_disable_all {
+                    // No label is good: where the environment has a move the controller
+                    // withholds them all and waits (the ruling of 2026-12-31); with none it
+                    // must not stop the plant, unless `may_disable_all`.
+                    let waits = outgoing.iter().any(|t| !t.is_controllable(plant));
+                    let chosen = if chosen.is_empty() && !waits && !may_disable_all {
                         all.iter().collect()
                     } else {
                         chosen

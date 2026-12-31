@@ -67,11 +67,11 @@ controllers {
 }
 ```
 
-### Letting the controller disable everything (`may_disable_all`)
+### Letting the controller stop the plant (`may_disable_all`)
 
 > Source of truth: [`ControllerSynthesisOptions::may_disable_all`](../crates/mununu-core/src/context/mod.rs) — surface: CLI+API
 
-By default the controller must leave one controllable move wherever the plant has one. At a state whose every controllable move is bad (an interlock whose only controllable move is the one to withhold) no controller exists under that reading. Opt in to let it withhold them all:
+By default the controller may withhold every controllable move of a state as long as a move of the environment remains there: it waits, and the environment moves. What it may not do is stop the plant, that is, leave a state with no move at all where the plant has one. At a state whose moves are all controllable and all bad no controller exists under that reading. Opt in to let it withhold them all and stop there:
 
 ```
 controllers {
@@ -85,7 +85,7 @@ controllers {
 
 The same option is `--may-disable-all` on `mununu context synth` and `"options": { "may_disable_all": true }` on `POST /api/v1/context/synth`. A request only opts in: it cannot override a controller that declares `may_disable_all = false;`.
 
-Under the opt-in the controller idles where it disables everything, and idling counts as staying in the state: a safety objective is kept, a goal is never reached by stopping. The result lists the states concerned in `diagnostics.all_controllable_disabled`, and in `diagnostics.closed_loop_deadlocks` those where the environment cannot move either (the closed loop stops there). It is not available in the modes `parity-game` and `gr1`, and in `product-game` only for a safety objective. Details: [`docs/synthesis.md`](../docs/synthesis.md).
+Under the opt-in a stop counts as staying in the state for ever: a safety objective is kept, a goal is never reached by stopping. The result lists in `diagnostics.all_controllable_disabled` the states where the controller withholds every controllable move (with or without the opt-in), and in `diagnostics.closed_loop_deadlocks` those where the closed loop stops. A controller that waits for the environment satisfies `F goal` or `G F goal` only when every move the environment has there leads on to the goal; an environment that may stay silent is written as an uncontrollable move that stays in the state. It is not available in the modes `parity-game` and `gr1`, and in `product-game` only for a safety objective. Details: [`docs/synthesis.md`](../docs/synthesis.md).
 
 ## Realizability
 
@@ -103,6 +103,36 @@ A controller exists when the initial state(s) of the automaton fall within the *
 ### When a Controller Does Not Exist
 
 Synthesis fails when the initial state lies outside the winning region. This means the environment can force a violation from the start. Mununu reports this as unrealizable and can optionally provide diagnostic information (counterexamples and deadlock traces) to help understand why.
+
+### A plain diamond asks for a possible run
+
+> Source of truth: [`NOTE_PLAIN_DIAMOND`](../crates/mununu-core/src/context/mod.rs) — surface: CLI+API
+
+A hand-written objective is solved as written. A plain diamond `<> X` holds where some move leads into `X`, the environment's included, so it asks whether a run that reaches the goal is possible, not whether the controller brings every run there:
+
+```
+context plain_diamond {
+    alphabet { label go; label slip; label stay; }
+    automata {
+        automaton P {
+            controllable { label go; }
+            states { state Start initial; state Goal; state Trap; }
+            transitions {
+                transition Start -> Goal on label go;
+                transition Start -> Trap on label slip;
+                transition Goal -> Goal on label stay;
+                transition Trap -> Trap on label stay;
+            }
+        }
+    }
+    mu_formulas {
+        formula may_reach { over P; body = mu X. (Goal || <> X); }
+        formula must_reach { over P; body = mu X. (Goal || ([(ctrl = controllable)] X && <> true)); }
+    }
+}
+```
+
+`mununu context synth --automaton P --formula may_reach plain_diamond.ctxdsl` answers `Realizable: yes` with the note `The objective has a plain diamond ...`: the run `go` reaches `Goal`, although the environment's `slip` can take the plant to `Trap` first. `--formula must_reach` answers `Realizable: no`: no controller keeps the environment from `slip`. The same note is the typed entry `plain-diamond` of `notes` in the JSON (`--json`, the API's response). See [`docs/synthesis.md`](../docs/synthesis.md), "What a formula means under synthesis".
 
 ## Example: Robot Arm (Tutorial 06)
 

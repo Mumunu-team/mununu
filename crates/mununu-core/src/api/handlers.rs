@@ -3629,18 +3629,16 @@ fn serialize_controller_to_ctxdsl(
     let context_ident = sanitize_identifier(&format!("{}_{}_controller", automaton, formula));
     let automaton_ident = format!("{context_ident}_automaton");
 
-    // mununu#1470 — the labels the controller holds and never enables. Each is written on a
-    // state no move reaches, which keeps it in the automaton's alphabet: composed with the
-    // plant as written, the controller then stops the label, as the check assumed.
+    // mununu#1470 — the labels the controller holds and never enables. They are listed in the
+    // automaton's own `alphabet { }` block with the labels of its moves (the ruling of
+    // 2026-12-31; before, on a state no move reaches): composed with the plant as written, the
+    // controller then stops them, as the check assumed, and it classifies none of its labels,
+    // so the plant's `controllable { }` block still says who decides each.
     let withheld: Vec<String> = controller
         .symbols_on_no_transition()
         .into_iter()
         .map(|symbol| sanitize_identifier(&symbol))
         .collect();
-    let mut withheld_state = "withheld_labels".to_owned();
-    while seen_state_idents.contains(&withheld_state) {
-        withheld_state.push('_');
-    }
 
     // Write header comment
     writeln!(
@@ -3681,6 +3679,27 @@ fn serialize_controller_to_ctxdsl(
     // Write automata section
     writeln!(output, "    automata {{").map_err(dsl_write_failed)?;
     writeln!(output, "        automaton {automaton_ident} {{").map_err(dsl_write_failed)?;
+    let carried: Vec<String> = label_entries
+        .iter()
+        .filter(|(_, _, payload)| !payload.is_empty())
+        .map(|(_, ident, _)| format!("label {ident};"))
+        .chain(
+            withheld
+                .iter()
+                .map(|symbol| format!("label {symbol}; // never enabled by the controller")),
+        )
+        .collect();
+    if !carried.is_empty() {
+        writeln!(
+            output,
+            "            alphabet {{ // the labels the controller takes part in; it classifies none"
+        )
+        .map_err(dsl_write_failed)?;
+        for line in &carried {
+            writeln!(output, "                {line}").map_err(dsl_write_failed)?;
+        }
+        writeln!(output, "            }}").map_err(dsl_write_failed)?;
+    }
 
     // Write states
     writeln!(output, "            states {{").map_err(dsl_write_failed)?;
@@ -3698,13 +3717,6 @@ fn serialize_controller_to_ctxdsl(
             line.push_str(raw);
         }
         writeln!(output, "{line}").map_err(dsl_write_failed)?;
-    }
-    if !withheld.is_empty() {
-        writeln!(
-            output,
-            "                state {withheld_state}; // never reached: it holds the labels the controller never enables"
-        )
-        .map_err(dsl_write_failed)?;
     }
     writeln!(output, "            }}").map_err(dsl_write_failed)?;
 
@@ -3738,13 +3750,6 @@ fn serialize_controller_to_ctxdsl(
             }
             writeln!(output, "{line}").map_err(dsl_write_failed)?;
         }
-    }
-    for symbol in &withheld {
-        writeln!(
-            output,
-            "                transition {withheld_state} -> {withheld_state} on label {symbol};"
-        )
-        .map_err(dsl_write_failed)?;
     }
     writeln!(output, "            }}").map_err(dsl_write_failed)?;
     writeln!(output, "        }}").map_err(dsl_write_failed)?;
@@ -5426,7 +5431,6 @@ context mixed {
             controllable { label bad; }
             states { state Ok initial; state Bad; }
             transitions {
-                transition Ok -> Ok on label tick;
                 transition Ok -> Bad on label bad;
                 transition Bad -> Ok on label back;
             }
@@ -5523,7 +5527,8 @@ context mixed {
             );
         }
 
-        // Unrealizable by default, realizable if the controller may idle: the API's own name.
+        // Unrealizable by default (`bad` is the only move of `Ok`, and withholding it would
+        // stop the plant), realizable if the controller may stop it: the API's own name.
         let Json(lost) = run("safe", serde_json::json!({})).await.unwrap();
         assert_eq!(
             (lost.outcome.as_str(), lost.realizable),
@@ -5533,7 +5538,7 @@ context mixed {
             .diagnostics
             .messages
             .iter()
-            .find(|m| m.contains("may disable every controllable move"))
+            .find(|m| m.contains("A controller exists if it may stop the plant"))
             .unwrap_or_else(|| panic!("{:?}", lost.diagnostics.messages));
         assert!(
             hint.contains("set `options.may_disable_all` to `true` in the request")
@@ -5581,6 +5586,162 @@ context mixed {
         );
     }
 
+    /// The maintainer's ruling of 2026-12-31 — the synth route solves an objective with a
+    /// plain diamond as written and says, in the typed note `plain-diamond` that the verdict
+    /// carries, that it asks for a possible run; the controllable-box form has no such note.
+    #[tokio::test]
+    async fn the_synth_route_says_that_a_plain_diamond_asks_for_a_possible_run() {
+        const MODEL: &str = r#"
+context plain_diamond {
+    alphabet { label go; label slip; label stay; }
+    automata {
+        automaton P {
+            controllable { label go; }
+            states { state Start initial; state Goal; state Trap; }
+            transitions {
+                transition Start -> Goal on label go;
+                transition Start -> Trap on label slip;
+                transition Goal -> Goal on label stay;
+                transition Trap -> Trap on label stay;
+            }
+        }
+    }
+    mu_formulas {
+        formula may_reach { over P; body = mu X. (Goal || <> X); }
+        formula must_reach { over P; body = mu X. (Goal || ([(ctrl = controllable)] X && <> true)); }
+    }
+}
+"#;
+        let run = |formula: &'static str| {
+            let request: ContextSynthesizeRequest = serde_json::from_value(serde_json::json!({
+                "context": { "name": "plain_diamond.ctxdsl", "content": MODEL },
+                "automaton": "P",
+                "formula": formula,
+            }))
+            .expect("the request deserializes");
+            context_synthesize_handler(Json(request))
+        };
+        let Json(may) = run("may_reach").await.unwrap();
+        assert_eq!(may.realizable, Some(true));
+        let kinds: Vec<&str> = may.notes.iter().map(|n| n.kind.as_str()).collect();
+        assert_eq!(kinds, vec![crate::context::NOTE_PLAIN_DIAMOND]);
+        assert!(may.diagnostics.messages.contains(&may.notes[0].detail));
+        let verdict = crate::run_verdict::RunVerdict::derive(
+            &serde_json::to_value(&may).expect("the response serialises"),
+            &crate::run_verdict::DeclaredInputs::not_rtl(),
+        );
+        assert_eq!(
+            (verdict.outcome.as_str(), verdict.strict_outcome.as_str()),
+            ("holds", "holds")
+        );
+        assert!(
+            verdict
+                .notes
+                .iter()
+                .any(|l| l.starts_with("plain-diamond: ") && l.contains("possible run")),
+            "{:?}",
+            verdict.notes
+        );
+        let Json(must) = run("must_reach").await.unwrap();
+        assert_eq!(must.realizable, Some(false));
+        assert!(must.notes.is_empty(), "{:?}", must.notes);
+    }
+
+    /// The maintainer's ruling of 2026-12-31 — the controller text of the synth route
+    /// (`controller.content`) lists the labels the controller takes part in in the
+    /// automaton's own `alphabet { }` block, the one it never enables included, and has no
+    /// made-up state. Pasted beside its plant as written and composed with it, the model
+    /// realizes with no mununu#592 note, the objective holds over every path, and the label
+    /// the plant declares controllable is controllable in the composition.
+    #[tokio::test]
+    async fn the_synth_route_writes_a_controller_that_composes_with_its_plant_as_written() {
+        const AUTOMATA: &str = r#"
+        automaton Gate {
+            controllable { label serve; label defer; }
+            states { state Idle initial; state Choose; state Served; state Lost; }
+            transitions {
+                transition Idle -> Choose on label req;
+                transition Choose -> Served on label serve;
+                transition Choose -> Lost on label defer;
+                transition Served -> Idle on label done;
+                transition Lost -> Lost on label done;
+            }
+        }
+"#;
+        const ALPHABET: &str = "alphabet { label req; label serve; label defer; label done; }";
+        let model = format!(
+            "context gate {{ {ALPHABET} automata {{ {AUTOMATA} }} mu_formulas {{ \
+             formula safe {{ over Gate; body = ltl G (!Lost); }} }} }}"
+        );
+        let request: ContextSynthesizeRequest = serde_json::from_value(serde_json::json!({
+            "context": { "name": "gate.ctxdsl", "content": model },
+            "automaton": "Gate",
+            "formula": "safe",
+        }))
+        .expect("the request deserializes");
+        let Json(response) = context_synthesize_handler(Json(request)).await.unwrap();
+        assert_eq!(response.realizable, Some(true));
+        let text = response.controller.expect("a controller").content;
+        assert!(!text.contains("withheld_labels"), "{text}");
+        assert!(
+            text.contains("label defer; // never enabled by the controller"),
+            "{text}"
+        );
+        // The automaton, verbatim.
+        let automata = text.find("automata {").expect("an automata block");
+        let start = automata + text[automata..].find("automaton ").expect("an automaton");
+        let rest = &text[start..];
+        let open = rest.find('{').expect("its block");
+        let name = rest["automaton ".len()..open].trim();
+        let mut depth = 0usize;
+        let mut end = rest.len();
+        for (at, c) in rest.char_indices().skip(open) {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = at + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let composed = format!(
+            "context gate {{ {ALPHABET} automata {{ {AUTOMATA} {} }} \
+             composition {{ asynchronous sys {{ members [Gate, {name}]; }} }} \
+             mu_formulas {{ \
+             formula every_path {{ over sys; body = ltl G (!Lost); }} \
+             formula serve_is_the_controllers {{ over sys; \
+             body = mu X. (<(labels = {{serve}}, ctrl = controllable)> true || <> X); }} }} }}",
+            &rest[..end]
+        );
+        let doc = crate::context_dsl::parse(&composed).unwrap_or_else(|e| panic!("{e:?}"));
+        let realized = crate::context_dsl::realize::realize(&doc, &[])
+            .unwrap_or_else(|e| panic!("{e:?}\n{composed}"));
+        assert!(
+            !realized.notes.iter().any(|n| n.contains("mununu#592")),
+            "{:?}",
+            realized.notes
+        );
+        let env = realized.environment_for("sys");
+        let sys = realized.context.clts("sys").expect("the composition");
+        for formula in ["every_path", "serve_is_the_controllers"] {
+            let f = &realized.formulas[formula];
+            let sat = realized
+                .context
+                .evaluate_mu("sys", &f.formula, &env, None)
+                .unwrap_or_else(|e| panic!("{formula}: {e}"));
+            assert!(
+                sys.initial_states()
+                    .iter()
+                    .all(|s| sat.get(s.index()).is_some_and(|bit| *bit)),
+                "{formula} over the plant composed with the written controller"
+            );
+        }
+    }
+
     /// mununu#1412 — `options.may_disable_all` on the synth route: absent, the default reading
     /// and none of the new fields; `true`, the controller that idles, with the states where it
     /// disables everything; a `controller` clause is honoured without the option and its
@@ -5596,7 +5757,6 @@ context mixed {
             controllable { label bad; }
             states { state Ok initial; state Bad; }
             transitions {
-                transition Ok -> Ok on label tick;
                 transition Ok -> Bad on label bad;
                 transition Bad -> Bad on label tick;
             }
@@ -5644,7 +5804,8 @@ context mixed {
         );
         assert!(opt_in.diagnostics.may_disable_all);
         assert_eq!(opt_in.diagnostics.all_controllable_disabled, vec!["Ok"]);
-        assert!(opt_in.diagnostics.closed_loop_deadlocks.is_empty());
+        // `Ok` has no environment move: withholding `bad` there is a full stop.
+        assert_eq!(opt_in.diagnostics.closed_loop_deadlocks, vec!["Ok"]);
 
         // The model's clause, with no option in the request.
         let Json(declared) = run("declared", serde_json::json!({})).await.unwrap();
