@@ -65,6 +65,7 @@ pub mod smt_must_edge;
 pub mod symbolic_bitblast;
 pub mod symbolic_engine;
 pub mod term_backend;
+pub(crate) mod ternary;
 pub mod witness;
 
 pub use cegar::{

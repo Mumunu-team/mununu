@@ -433,6 +433,22 @@ fn drain_cone(
     }
 }
 
+/// mununu#1448 — the registers `atoms` read directly: every `state` cell reached from an
+/// atom's binding node through operators only, a state's `next` not followed. The value of
+/// each atom at a cycle is a function of these registers and of the inputs at that cycle.
+pub fn frontier_state_nids(file: &Btor2File, atoms: &[String]) -> HashSet<Nid> {
+    let symbols = parser::collect_symbols(file);
+    let mut seeds: Vec<Nid> = Vec::new();
+    for atom in atoms {
+        seed_binding_nids(file, &symbols, atom, &mut seeds);
+    }
+    seeds
+        .into_iter()
+        .flat_map(|seed| cone_combinational_leaf_nids(file, seed))
+        .filter(|nid| matches!(file.lookup(*nid).map(|l| &l.node), Some(Node::State { .. })))
+        .collect()
+}
+
 /// The **combinational** fan-in leaves of `start`: follow `Op` args (and value /
 /// signal edges) but STOP at each `state`/`input` cell — do NOT follow a state's
 /// `next`. The NID counterpart of [`collect_operand_terminals`] that keeps

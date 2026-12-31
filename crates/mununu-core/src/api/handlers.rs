@@ -1689,7 +1689,7 @@ fn btor2_game_handler_impl(request: Btor2GameRequest) -> ApiResult<Json<Btor2Gam
     let content = if request.assume_clock_reset {
         game_sound_posture_model(&request.content, &resets).map_err(bad_request)?
     } else {
-        crate::adapter::btor2::reset_init::hold_declared_resets(&request.content, &resets)
+        crate::adapter::btor2::reset_init::hold_declared_resets(&request.content, &resets, &[])
             .map_err(bad_request)?
     };
     let posture_notes = crate::adapter::btor2::symbolic_bitblast::game_posture_notes(
@@ -6580,12 +6580,17 @@ members = ["x"]
     /// is held. The requests are built from JSON, so the test builds against the parent too.
     #[tokio::test]
     async fn x1342_an_input_named_like_a_reset_is_free_on_every_reader_until_it_is_declared() {
-        // `check-fsm`: `r2` steps 0 → 1 → 2 → 3 (illegal: `r2 | 1` from 2) whenever `rst_req` is
-        // low, and holds while it is high.
+        // `check-fsm`: once `busy` is set (by `go`, while `rst_req` is high), `r2` steps
+        // 0 → 1 → 2 → 3 (illegal: `r2 | 1` from 2) whenever `rst_req` is low; with `busy`
+        // clear it loads 0 there; it holds while `rst_req` is high. Declared, the reset phase
+        // leaves `busy` at its initializer and `r2` at 0, and the run holds `rst_req` high
+        // (mununu#1448: the declared reset is applied until the design settles, so a fixture
+        // whose "reset" level walks the register to 3 would start there).
         const FSM: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_req\n4 input 1 go\n\
-5 state 1 busy\n6 zero 1\n7 init 1 5 6\n8 ite 1 3 4 6\n9 next 1 5 8\n10 state 2 r2\n\
-11 zero 2\n12 init 2 10 11\n13 one 2\n14 constd 2 2\n15 eq 1 10 11\n16 eq 1 10 13\n\
-17 or 2 10 13\n18 ite 2 16 14 17\n19 ite 2 15 13 18\n20 ite 2 3 10 19\n21 next 2 10 20\n";
+5 state 1 busy\n6 zero 1\n7 init 1 5 6\n8 or 1 5 4\n9 ite 1 3 8 5\n10 next 1 5 9\n\
+11 state 2 r2\n12 zero 2\n13 init 2 11 12\n14 one 2\n15 constd 2 2\n16 eq 1 11 12\n\
+17 eq 1 11 14\n18 or 2 11 14\n19 ite 2 17 15 18\n20 ite 2 16 14 19\n21 ite 2 5 20 12\n\
+22 ite 2 3 11 21\n23 next 2 11 22\n";
         let fsm = |resets: &[&str]| {
             serde_json::from_value::<Btor2CheckFsmRequest>(serde_json::json!({
                 "content": FSM, "resets": resets,
@@ -6686,9 +6691,12 @@ members = ["x"]
 17 ite 5 3 16 10\n18 next 5 7 17\n";
 
         // The one place every reader holds a declared reset.
-        let held =
-            crate::adapter::btor2::reset_init::hold_declared_resets(U1, &[("rst_n".into(), 1)])
-                .expect("the declaration names an input");
+        let held = crate::adapter::btor2::reset_init::hold_declared_resets(
+            U1,
+            &[("rst_n".into(), 1)],
+            &[],
+        )
+        .expect("the declaration names an input");
         let file = crate::adapter::btor2::parser::parse(&held).expect("parses");
         let starts = crate::adapter::btor2::bit_blast::start_constants(&file);
         assert_eq!(
@@ -6754,6 +6762,128 @@ members = ["x"]
             .await
             .expect("runs");
         assert!(declared.realizable, "from the reset `q` is 3 and stays");
+    }
+
+    /// The fixtures of the two mununu#1448 tests. `q` has the initializer 0; the reset loads
+    /// 3; out of reset it counts up to 2 and stops, and it never leaves 3. In
+    /// `synchronised` the reset reaches `q` through two flops; in `scan_mux` through a mux
+    /// that `test_mode` selects.
+    fn x1448_fixtures() -> (String, String) {
+        const COUNTER: &str = "1 sort bitvec 1\n2 input 1 clk\n3 input 1 rst_n\n4 input 1 step\n\
+5 sort bitvec 2\n6 const 5 00\n7 state 5 q\n8 init 5 7 6\n10 const 5 11\n11 const 5 01\n\
+12 add 5 7 11\n13 const 5 10\n14 ult 1 7 13\n15 and 1 4 14\n16 ite 5 15 12 7\n";
+        let synchronised = format!(
+            "{COUNTER}20 state 1 s1\n21 state 1 s2\n22 one 1\n23 init 1 20 22\n\
+24 init 1 21 22\n25 next 1 20 3\n26 next 1 21 20\n27 ite 5 21 16 10\n28 next 5 7 27\n"
+        );
+        let scan_mux = format!(
+            "{COUNTER}20 input 1 test_mode\n21 input 1 scan_rst_n\n22 ite 1 20 21 3\n\
+23 ite 5 22 16 10\n24 next 5 7 23\n"
+        );
+        (synchronised, scan_mux)
+    }
+
+    /// mununu#1448, the reproducer — through the two `btor2` verdict routes that take a
+    /// declaration, with requests built from JSON so the test builds against the parent too.
+    /// `verify-recoverability`, `AG EF (q == 3)`, with `test_mode` pinned to 0: the run starts
+    /// at 3 and stays (it was `violated`: the start state was built before the pin was tied,
+    /// so `q` did not start at its reset value, and with the scan path pinned off nothing
+    /// brings it to 3). `game`, `good` = `q == 3`, behind the synchroniser: from the settled
+    /// reset the design is there and stays (it was unrealisable: the run started at the
+    /// initializer with the reset still in the synchroniser).
+    #[tokio::test]
+    async fn x1448_a_pin_is_tied_and_the_reset_goes_through_before_the_run_starts() {
+        let (synchronised, scan_mux) = x1448_fixtures();
+        let rec = serde_json::from_value::<Btor2VerifyRecoverabilityRequest>(serde_json::json!({
+            "content": scan_mux, "target": "q == 3", "pins": ["test_mode=0"],
+            "resets": ["rst_n=low"],
+        }))
+        .expect("a recoverability request");
+        let Json(pinned) = btor2_verify_recoverability_handler(Json(rec))
+            .await
+            .expect("runs");
+        assert_eq!(pinned.outcome, "holds", "{pinned:?}");
+
+        let game = serde_json::from_value::<Btor2GameRequest>(serde_json::json!({
+            "content": synchronised, "good": "q == 3", "controllable": ["step"],
+            "assume_clock_reset": true, "resets": ["rst_n=low"],
+        }))
+        .expect("a game request");
+        let Json(declared) = btor2_game_handler(Json(game)).await.expect("runs");
+        assert!(
+            declared.realizable,
+            "from the settled reset `q` is 3 and stays"
+        );
+    }
+
+    /// mununu#1448 — what the start state of a run under a declared reset means changed again:
+    /// it is the state the reset leaves once the design has settled, with the pins tied
+    /// first. Two fixtures through the place every reader holds a declared reset at
+    /// (`hold_declared_resets`: `check-fsm`, the CDC lint and the routes call it) and through
+    /// `verify-recoverability`; the two verdict routes are in the test above, and the `sv`
+    /// routes read the same model after the lift, in the image
+    /// (`e2e_x1448_the_reset_is_applied_until_the_design_settles`).
+    #[tokio::test]
+    async fn x1448_every_reader_of_the_start_state_starts_from_the_settled_reset() {
+        let (synchronised, scan_mux) = x1448_fixtures();
+        let start_of_q = |model: &str, pins: &[(String, u64)]| -> Option<String> {
+            let held = crate::adapter::btor2::reset_init::hold_declared_resets(
+                model,
+                &[("rst_n".into(), 1)],
+                pins,
+            )
+            .expect("the declaration names an input");
+            let file = crate::adapter::btor2::parser::parse(&held).expect("parses");
+            crate::adapter::btor2::bit_blast::start_constants(&file)
+                .get(&7)
+                .map(|v| v.to_biguint().to_string())
+        };
+        // The one place every reader holds a declared reset.
+        assert_eq!(
+            start_of_q(&synchronised, &[]).as_deref(),
+            Some("3"),
+            "the reset goes through the two flops before the run starts"
+        );
+        assert_eq!(
+            start_of_q(&scan_mux, &[("test_mode".into(), 0)]).as_deref(),
+            Some("3"),
+            "the pin is tied before the reset is applied"
+        );
+        assert_eq!(
+            start_of_q(&scan_mux, &[]),
+            None,
+            "with the select free the reset phase does not decide: any value"
+        );
+
+        // `verify-recoverability`, `AG EF (q == 3)`, with the select free: `q` starts at any
+        // value, and the report says which register the declared reset left open. (The
+        // verdict is `holds`: with `test_mode` free the run can assert the scan reset.)
+        let rec = |model: &str| {
+            serde_json::from_value::<Btor2VerifyRecoverabilityRequest>(serde_json::json!({
+                "content": model, "target": "q == 3", "resets": ["rst_n=low"],
+            }))
+            .expect("a recoverability request")
+        };
+        let Json(free) = btor2_verify_recoverability_handler(Json(rec(&scan_mux)))
+            .await
+            .expect("runs");
+        assert_eq!(free.outcome, "holds", "{free:?}");
+        let body = serde_json::to_value(&free).expect("serialises");
+        assert!(
+            body["lift_notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().any(|n| {
+                    n["kind"] == "free-start-values"
+                        && n["summary"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("the declared reset"))
+                })),
+            "{body}"
+        );
+        let Json(behind) = btor2_verify_recoverability_handler(Json(rec(&synchronised)))
+            .await
+            .expect("runs");
+        assert_eq!(behind.outcome, "holds", "{behind:?}");
     }
 
     /// A trap only the reset clears: with `rst_n` free every state recovers by pulsing it, so
