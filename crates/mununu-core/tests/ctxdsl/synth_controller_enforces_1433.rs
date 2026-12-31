@@ -19,7 +19,8 @@ use mununu_core::context_dsl::{self, RealizedContext, realize::realize};
 const ALPHABET: &str = "label start; label finish; label stall; label pause; label resume; \
      label wait; label go; label skip; label tick; label bad; label back; label tock; \
      label worse; label to_t; label to_u; label step; label lback; label la; label lc; label ld; \
-     label lf; label lg; label lh; label le; label lx;";
+     label lf; label lg; label lh; label le; label lx; label fa; label fb; label fu; label fx; \
+     label fy;";
 
 /// The plants. `Shop` is the automaton of the issue with a second way to stay away from
 /// `Idle` (`Hold`, where `wait` loops): `start` is the environment's, the rest the controller's.
@@ -27,7 +28,7 @@ const ALPHABET: &str = "label start; label finish; label stall; label pause; lab
 /// `Keep` and `Sink` need the idle step: every controllable move is bad. `Trap` is the plant of
 /// mununu#1427 on which the response fixpoint with a bare goal accepts the initial state and no
 /// strategy wins.
-const PLANTS: [Plant; 6] = [
+const PLANTS: [Plant; 12] = [
     Plant {
         name: "Shop",
         controllable: "label finish; label stall; label pause; label resume; label wait;",
@@ -103,6 +104,90 @@ const PLANTS: [Plant; 6] = [
                 transition U -> U on label step;
             }",
     },
+    // mununu#1469 — what varies is how the plant answers a label at the deciding state. Each
+    // plant has a start state, a good one and a bad one (`tick` loops on both).
+    // `Det`: each label has one target.
+    Plant {
+        name: "Det",
+        controllable: "label fa; label fb;",
+        body: "states { state DA initial; state DG; state DB; }
+            transitions {
+                transition DA -> DG on label fa;
+                transition DA -> DB on label fb;
+                transition DG -> DG on label tick;
+                transition DB -> DB on label tick;
+            }",
+    },
+    // `CtrlFork`: the one controllable label has a good and a bad target.
+    Plant {
+        name: "CtrlFork",
+        controllable: "label fa;",
+        body: "states { state CA initial; state CG; state CB; }
+            transitions {
+                transition CA -> CG on label fa;
+                transition CA -> CB on label fa;
+                transition CG -> CG on label tick;
+                transition CB -> CB on label tick;
+            }",
+    },
+    // `BothGood`: a controllable label with two targets, both good; another label is bad.
+    Plant {
+        name: "BothGood",
+        controllable: "label fa; label fb;",
+        body: "states { state BA initial; state BG; state BH; state BB; }
+            transitions {
+                transition BA -> BG on label fa;
+                transition BA -> BH on label fa;
+                transition BA -> BB on label fb;
+                transition BG -> BG on label tick;
+                transition BH -> BG on label tick;
+                transition BB -> BB on label tick;
+            }",
+    },
+    // `EnvFork`: the environment's label has a good and a bad target.
+    Plant {
+        name: "EnvFork",
+        controllable: "label fa;",
+        body: "states { state EA initial; state EG; state EB; }
+            transitions {
+                transition EA -> EG on label fa;
+                transition EA -> EG on label fu;
+                transition EA -> EB on label fu;
+                transition EG -> EG on label tick;
+                transition EB -> EB on label tick;
+            }",
+    },
+    // `Mixed`: one controllable label forks to the bad state, another has the good target only.
+    Plant {
+        name: "Mixed",
+        controllable: "label fa; label fb;",
+        body: "states { state MA initial; state MG; state MB; }
+            transitions {
+                transition MA -> MG on label fa;
+                transition MA -> MB on label fa;
+                transition MA -> MG on label fb;
+                transition MG -> MG on label tick;
+                transition MB -> MB on label tick;
+            }",
+    },
+    // `Blind`: both targets of the first label are winning states, by different labels. A
+    // controller sees the label, not the target taken, so no controller wins; the game, read
+    // state by state, says it is won.
+    Plant {
+        name: "Blind",
+        controllable: "label fa; label fx; label fy;",
+        body: "states { state LA initial; state LL; state LR; state LG; state LB; }
+            transitions {
+                transition LA -> LL on label fa;
+                transition LA -> LR on label fa;
+                transition LL -> LG on label fx;
+                transition LL -> LB on label fy;
+                transition LR -> LB on label fx;
+                transition LR -> LG on label fy;
+                transition LG -> LG on label tick;
+                transition LB -> LB on label tick;
+            }",
+    },
 ];
 
 struct Plant {
@@ -112,30 +197,18 @@ struct Plant {
     body: &'static str,
 }
 
-fn plant(name: &str) -> &'static Plant {
+/// The plant `only` as a CTXDSL automaton that claims the labels its controller decides: the
+/// plant as its author wrote it, which is what a controller is composed with. (One plant a
+/// document: a label is controllable in one automaton, and the plants share labels.)
+fn plants(only: &str) -> String {
     PLANTS
         .iter()
-        .find(|p| p.name == name)
-        .expect("a plant of the table")
-}
-
-/// The plants as CTXDSL automata. `closed_with` names the plant a controller automaton `K` is
-/// composed with: there the labels the controller decides are claimed by `K` (a label is
-/// controllable in one automaton), which is also what makes `K` block a move it does not take:
-/// a label an automaton claims and does not offer is blocked in the composition (mununu#592).
-fn plants(closed_with: Option<&str>) -> String {
-    PLANTS
-        .iter()
+        .filter(|p| p.name == only)
         .map(|p| {
-            let claims = if closed_with == Some(p.name) {
-                ""
-            } else {
-                p.controllable
-            };
             format!(
-                "        automaton {} {{\n            controllable {{ {claims} }}\n            \
+                "        automaton {} {{\n            controllable {{ {} }}\n            \
                  {}\n        }}\n",
-                p.name, p.body
+                p.name, p.controllable, p.body
             )
         })
         .collect()
@@ -261,13 +334,14 @@ fn ident(name: &str) -> String {
     format!("k_{clean}")
 }
 
-/// The controller as a CTXDSL automaton `K` that claims the labels the controller decides
-/// (`claims`), so a controllable move it does not take is blocked in the composition. A state
-/// the controller idles in (`idles`, by controller state name) takes `idle__`, a label of its
-/// own, so in the composition it is a step that stays in the state.
+/// The controller as a CTXDSL automaton `K`, the way `--emit-dsl` writes it: its states and
+/// moves, and one state no move reaches that carries the labels the controller holds and never
+/// enables (`Clts::symbols_on_no_transition`), which keeps them in `K`'s alphabet so the
+/// composition stops them. A state the controller idles in (`idles`, by controller state name)
+/// takes `idle__`, a label of its own, so in the composition it is a step that stays in the
+/// state.
 fn controller_automaton(
     controller: &Clts<DefaultStateIdx, DefaultLabelIdx>,
-    claims: &str,
     idles: &[String],
 ) -> String {
     let name = |s| ident(controller.state_name(s).expect("a named state"));
@@ -309,10 +383,16 @@ fn controller_automaton(
             ));
         }
     }
-    format!(
-        "automaton K {{\n controllable {{ {claims} }}\n states {{ {states} }}\n \
-         transitions {{\n{transitions} }}\n }}"
-    )
+    let withheld = controller.symbols_on_no_transition();
+    if !withheld.is_empty() {
+        states.push_str("state k_withheld_labels; ");
+    }
+    for symbol in withheld {
+        transitions.push_str(&format!(
+            "transition k_withheld_labels -> k_withheld_labels on label {symbol};\n"
+        ));
+    }
+    format!("automaton K {{\n states {{ {states} }}\n transitions {{\n{transitions} }}\n }}")
 }
 
 /// The oracle: plant and controller composed, the objective over every path of the result.
@@ -320,7 +400,7 @@ fn closed_loop_satisfies(shape: &Shape, synthesis: &ControllerSynthesis) -> bool
     let controller = &synthesis.controller;
     // The states the controller idles in, by the plant's own facts: the plant has a
     // controllable move there and the controller keeps none.
-    let plant_doc = realized(&document(&plants(None), "", ""));
+    let plant_doc = realized(&document(&plants(shape.plant), "", ""));
     let plant = plant_doc.context.clts(shape.plant).expect("the plant");
     let idles: Vec<String> = if synthesis.diagnostics.may_disable_all {
         controller
@@ -328,10 +408,12 @@ fn closed_loop_satisfies(shape: &Shape, synthesis: &ControllerSynthesis) -> bool
             .filter(|s| {
                 let name = controller.state_name(*s).expect("a named state");
                 let base = name.split("__").next().expect("a plant state name");
-                let plant_state = plant
-                    .states()
-                    .find(|p| plant.state_name(*p) == Some(base))
-                    .unwrap_or_else(|| panic!("`{name}` is no plant state"));
+                // A state that follows no plant state (`…__free` after the plant stopped)
+                // idles nowhere.
+                let Some(plant_state) = plant.states().find(|p| plant.state_name(*p) == Some(base))
+                else {
+                    return false;
+                };
                 plant
                     .outgoing(plant_state)
                     .iter()
@@ -348,8 +430,8 @@ fn closed_loop_satisfies(shape: &Shape, synthesis: &ControllerSynthesis) -> bool
     };
     let automata = format!(
         "{}\n{}",
-        plants(Some(shape.plant)),
-        controller_automaton(controller, self::plant(shape.plant).controllable, &idles)
+        plants(shape.plant),
+        controller_automaton(controller, &idles)
     );
     let composition = format!(
         "    composition {{ asynchronous closed {{ members [{}, K]; }} }}",
@@ -388,13 +470,21 @@ enum Cell {
     /// The mode refuses the request (the message).
     Refused(String),
     Unrealizable,
-    /// Realizable; whether the composition satisfies the objective, what synthesis's own check
-    /// said, the typed notes (kind, level, detail) and the mode that ran.
+    /// A controller was built, failed its check and is withheld: the typed notes (kind, level,
+    /// detail), the mode that ran and the modes that failed.
+    Withheld {
+        notes: Vec<(String, String, String)>,
+        mode: &'static str,
+        failed: Vec<&'static str>,
+    },
+    /// A controller is returned: what synthesis's own check said, the typed notes, the mode
+    /// that ran and the modes that failed before it. A checked controller has been composed
+    /// with the plant here and the objective holds over every path of the composition.
     Built {
-        enforces: bool,
         check: &'static str,
         notes: Vec<(String, String, String)>,
         mode: &'static str,
+        failed: Vec<&'static str>,
     },
 }
 
@@ -404,10 +494,9 @@ impl Cell {
         match self {
             Cell::Refused(_) => 'R',
             Cell::Unrealizable => 'U',
-            Cell::Built { enforces: true, .. } => 'E',
-            Cell::Built {
-                enforces: false, ..
-            } => 'V',
+            Cell::Withheld { .. } => 'W',
+            Cell::Built { check, .. } if *check == "enforces" => 'E',
+            Cell::Built { .. } => 'N',
         }
     }
 }
@@ -436,11 +525,56 @@ fn synthesise(
 }
 
 fn cell(r: &RealizedContext, shape: &Shape, mode: Option<ControllerMode>, idle: bool) -> Cell {
+    let at = format!(
+        "{} / {} / may_disable_all={idle}",
+        shape.name,
+        mode.map_or("(default)", ControllerMode::name)
+    );
     let synthesis = match synthesise(r, shape, mode, idle) {
         Err(e) => return Cell::Refused(e),
         Ok(s) => s,
     };
-    assert!(synthesis.not_decided.is_none(), "{}: not read", shape.name);
+    for note in &synthesis.diagnostics.notes {
+        assert!(
+            synthesis.diagnostics.messages.contains(&note.detail),
+            "{at}: a note's text is also a message a reader of the messages sees"
+        );
+    }
+    // The notes of this class; a run under `may_disable_all` also carries the note that says
+    // so.
+    let notes: Vec<(String, String, String)> = synthesis
+        .diagnostics
+        .notes
+        .iter()
+        .filter(|n| {
+            [
+                NOTE_CONTROLLER_DOES_NOT_ENFORCE,
+                NOTE_CONTROLLER_NOT_CHECKED,
+            ]
+            .contains(&n.kind.as_str())
+        })
+        .map(|n| (n.kind.clone(), n.level.clone(), n.detail.clone()))
+        .collect();
+    let ran = synthesis.diagnostics.controller_mode.unwrap_or("absent");
+    let failed = synthesis.diagnostics.controller_modes_failed.clone();
+    if synthesis.withheld {
+        // The new result state of mununu#1471: not decided, no controller, no `realizable`.
+        assert!(synthesis.not_decided.is_some(), "{at}");
+        assert_eq!(synthesis.realizable_stated(), None, "{at}");
+        assert_eq!(synthesis.outcome(), "unknown", "{at}");
+        assert_eq!(synthesis.controller.state_count(), 0, "{at}");
+        assert_eq!(
+            synthesis.diagnostics.controller_check,
+            Some(ControllerCheck::Violates),
+            "{at}"
+        );
+        return Cell::Withheld {
+            notes,
+            mode: ran,
+            failed,
+        };
+    }
+    assert!(synthesis.not_decided.is_none(), "{at}: not read");
     if !synthesis.realizable {
         return Cell::Unrealizable;
     }
@@ -449,41 +583,30 @@ fn cell(r: &RealizedContext, shape: &Shape, mode: Option<ControllerMode>, idle: 
         .controller_check
         .as_ref()
         .map_or("absent", ControllerCheck::name);
-    for note in &synthesis.diagnostics.notes {
+    // The oracle. The parity-game controller is a graph of game positions, not of plant
+    // states: it cannot be composed with the plant by name, and its check says `not-checked`.
+    if ran != ControllerMode::ParityGame.name() {
+        assert_eq!(
+            check, "enforces",
+            "{at}: a controller that is returned passed"
+        );
         assert!(
-            synthesis.diagnostics.messages.contains(&note.detail),
-            "{}: a note's text is also a message a reader of the messages sees",
-            shape.name
+            closed_loop_satisfies(shape, &synthesis),
+            "{at}: the controller returned, composed with the plant as `--emit-dsl` writes it, \
+             does not satisfy the objective over every path"
         );
     }
     Cell::Built {
-        // The parity-game controller is a graph of game positions, not of plant states: it
-        // cannot be composed with the plant by name.
-        enforces: mode != Some(ControllerMode::ParityGame)
-            && closed_loop_satisfies(shape, &synthesis),
         check,
-        notes: synthesis
-            .diagnostics
-            .notes
-            .iter()
-            // The notes of this class; a run under `may_disable_all` also carries the note
-            // that says so.
-            .filter(|n| {
-                [
-                    NOTE_CONTROLLER_DOES_NOT_ENFORCE,
-                    NOTE_CONTROLLER_NOT_CHECKED,
-                ]
-                .contains(&n.kind.as_str())
-            })
-            .map(|n| (n.kind.clone(), n.level.clone(), n.detail.clone()))
-            .collect(),
-        mode: synthesis.diagnostics.controller_mode.unwrap_or("absent"),
+        notes,
+        mode: ran,
+        failed,
     }
 }
 
 fn objective_document(shape: &Shape) -> RealizedContext {
     realized(&document(
-        &plants(None),
+        &plants(shape.plant),
         "",
         &format!(
             "formula objective {{ over {}; body = {}; }}",
@@ -493,66 +616,47 @@ fn objective_document(shape: &Shape) -> RealizedContext {
 }
 
 /// The recorded table: per shape, without and with `may_disable_all`, one letter for the
-/// default and one for each mode of `MODES` in order — `E` the closed loop satisfies the
-/// objective, `V` it does not (and the report says so), `R` the mode refuses the request,
-/// `U` the objective is unrealizable.
+/// default and one for each mode of `MODES` in order — `E` a controller is returned and the
+/// closed loop satisfies the objective, `W` a controller was built, failed its check and is
+/// withheld (the run is not decided), `N` a controller is returned unchecked (`parity-game`),
+/// `R` the mode refuses the request, `U` the objective is unrealizable.
 const TABLE: [(&str, &str, &str); 22] = [
-    ("propositional", "EEEEEE", "EEEEEE"),
-    ("ltl X b", "EVEVEE", "EVEVEE"),
-    ("ltl G b", "EEEEEE", "EEEEEE"),
-    ("ltl b W c", "EEEEEE", "EEEEEE"),
-    ("ltl b R c", "EEEEEE", "EEEEEE"),
-    ("nu, by hand", "EEEEEE", "EEEEEE"),
-    ("ltl G b, idle needed", "UUUUUU", "EEEEEE"),
-    ("ltl F b", "EVEEEE", "EVEEER"),
-    ("ltl b U c", "EVEEEE", "EVEEER"),
-    ("ltl X F b", "EVEEEE", "EVEEER"),
-    ("ltl a || F b", "EVEEEE", "EVEEER"),
-    ("mu, by hand", "EVEEEE", "EVEEER"),
-    ("nu && mu, by hand", "EVEEEE", "EVEEER"),
-    ("ltl G F b", "EVEEEE", "EVEEER"),
-    ("ltl G (a -> F b)", "EVEEEE", "EVEEER"),
-    ("ltl G F b, idle needed", "UUUUUU", "EEEEER"),
-    ("ltl G F b, goals that lose", "EVEEEE", "EVEEER"),
-    ("ltl G (a -> F b), goals that lose", "EVEVEE", "EVEVER"),
-    ("two recurrences, by hand", "EVVVVE", "VVVVVR"),
-    ("two reachabilities, by hand", "VVVVVV", "VVVVVR"),
-    ("GR(1), by hand", "EVEVEE", "EVEVER"),
-    ("response with a bare goal, by hand", "VVVVVV", "VVVVVR"),
+    ("propositional", "EEEEEEN", "EEEEEER"),
+    ("ltl X b", "EEEEEEN", "EEEEEER"),
+    ("ltl G b", "EEEEEEN", "EEEEEER"),
+    ("ltl b W c", "EEEEEEN", "EEEEEER"),
+    ("ltl b R c", "EEEEEEN", "EEEEEER"),
+    ("nu, by hand", "EEEEEEN", "EEEEEER"),
+    ("ltl G b, idle needed", "UUUUUUU", "EEEEEER"),
+    ("ltl F b", "EWEEEEN", "EWEEERR"),
+    ("ltl b U c", "EWEEEEN", "EWEEERR"),
+    ("ltl X F b", "EWEEEEN", "EWEEERR"),
+    ("ltl a || F b", "EWEEEEN", "EWEEERR"),
+    ("mu, by hand", "EWEEEEN", "EWEEERR"),
+    ("nu && mu, by hand", "EWEEEEN", "EWEEERR"),
+    ("ltl G F b", "EWEEEEN", "EWEEERR"),
+    ("ltl G (a -> F b)", "EWEEEEN", "EWEEERR"),
+    ("ltl G F b, idle needed", "UUUUUUU", "EEEEERR"),
+    ("ltl G F b, goals that lose", "EWEEEEN", "EWEEERR"),
+    ("ltl G (a -> F b), goals that lose", "EWEWEEN", "EWEWERR"),
+    ("two recurrences, by hand", "EWWWWEN", "WWWWWRR"),
+    ("two reachabilities, by hand", "WWWWWWN", "WWWWWRR"),
+    ("GR(1), by hand", "EWEWEEN", "EWEWERR"),
+    ("response with a bare goal, by hand", "WWWWWWN", "WWWWWRR"),
 ];
 
-/// The cells in which, with no mode named, no controller that enforces the objective is found:
-/// the mode chosen by the objective fails the check and so does every mode tried after it.
-/// Each is reported (`controller-does-not-enforce`, "no mode builds a controller …"), none is
-/// silent; they are the open part of the class, recorded in `docs/defect-classes.md`
-/// §`controller-does-not-enforce`:
-///
-/// - two least fixpoints under `may_disable_all`: the mode with one counter per goal
-///   (`product-game`) refuses the idle step, and one positional choice cannot serve two goals.
-/// - two reachabilities joined by `&&`: each is winnable alone, the conjunction of the two
-///   winning regions is not the winning region of the conjunction (the formula is read per
-///   state, a run cannot be asked to do both). No controller exists; the answer `realizable`
-///   is the branching-time reading of a hand-written formula.
-/// - the response with a bare goal of mununu#1427 (`Trap`): likewise no controller exists.
-const OPEN_DEFAULT: [(&str, bool); 5] = [
-    ("two recurrences, by hand", true),
-    ("two reachabilities, by hand", false),
-    ("two reachabilities, by hand", true),
-    ("response with a bare goal, by hand", false),
-    ("response with a bare goal, by hand", true),
-];
-
-/// mununu#1433 — the class. For every objective shape × controller mode × `may_disable_all`,
-/// the controller synthesis returns is composed with the plant and the objective is
-/// model-checked over every path of the composition. Every cell is one of: the closed loop
-/// satisfies the objective; or the report carries the typed note `controller-does-not-enforce`
-/// whose text names the mode and the flag that asks for the default; or the mode refuses the
-/// request; or the objective is unrealizable. No cell hands out a violating controller in
-/// silence, the check synthesis runs on its own output agrees with the composition in every
-/// cell, and with no mode named an objective with a least fixpoint never gets `projection`.
+/// mununu#1433, mununu#1470, mununu#1471 — the class. For every objective shape × controller
+/// mode × `may_disable_all`, a controller synthesis returns checked is composed with the plant
+/// (the plant as written, the controller as `--emit-dsl` writes it) and the objective is
+/// model-checked over every path of the composition: it holds, in every cell. Every other cell
+/// is one of: the controller failed synthesis's own check and is withheld, with the typed note
+/// `controller-does-not-enforce`, no `realizable` and the outcome `unknown`; the controller is
+/// returned unchecked with the typed note `controller-not-checked` (`parity-game`); the mode
+/// refuses the request; the objective is unrealizable. With no mode named the first mode is
+/// `projection` for an objective with no least fixpoint and `functional` otherwise, and a
+/// result built by another mode names the modes that failed before it.
 #[test]
 fn x1433_every_mode_enforces_the_objective_or_says_it_does_not() {
-    let mut open = Vec::new();
     let mut measured = Vec::new();
     for shape in shapes() {
         let r = objective_document(&shape);
@@ -564,12 +668,13 @@ fn x1433_every_mode_enforces_the_objective_or_says_it_does_not() {
         let least_fixpoints = formula.mu_obligations().len();
         let mut rows = Vec::new();
         for idle in [false, true] {
-            // The default by the objective: the rule of the issue.
+            // The first mode tried, by the objective (the ruling of 2026-12-30: with two or
+            // more least fixpoints `functional` first, `product-game` when it fails).
             let default = ControllerMode::default_for(&formula, idle);
-            let expected_default = match (least_fixpoints, idle) {
-                (0, _) => ControllerMode::Projection,
-                (1, _) | (_, true) => ControllerMode::Functional,
-                (_, false) => ControllerMode::ProductGame,
+            let expected_default = if least_fixpoints == 0 {
+                ControllerMode::Projection
+            } else {
+                ControllerMode::Functional
             };
             assert_eq!(default, expected_default, "{}", shape.name);
             let mut row = String::new();
@@ -580,96 +685,84 @@ fn x1433_every_mode_enforces_the_objective_or_says_it_does_not() {
                     mode.map_or("(default)", ControllerMode::name)
                 );
                 let c = cell(&r, &shape, mode, idle);
-                if mode == Some(ControllerMode::ParityGame) {
-                    // Not composable by name, so not checked, and the report says that too.
-                    match &c {
-                        Cell::Refused(why) => assert!(idle, "{at}: {why}"),
-                        Cell::Unrealizable => {}
-                        Cell::Built { check, notes, .. } => {
-                            assert_eq!(*check, "not-checked", "{at}");
-                            assert_eq!(notes.len(), 1, "{at}: {notes:?}");
-                            assert_eq!(notes[0].0, NOTE_CONTROLLER_NOT_CHECKED, "{at}");
-                            assert_eq!(notes[0].1, "scope-caveat", "{at}");
-                        }
-                    }
-                    continue;
-                }
                 row.push(c.letter());
                 match &c {
-                    Cell::Refused(why) => {
-                        // The one refusal: the mode with a counter has no idle step when the
-                        // objective has a least fixpoint. Never the default.
-                        assert!(
-                            mode == Some(ControllerMode::ProductGame)
-                                && idle
-                                && least_fixpoints > 0,
-                            "{at}: {why}"
-                        );
-                    }
+                    // The refusals: the two modes with no idle step.
+                    Cell::Refused(why) => assert!(
+                        idle && matches!(
+                            mode,
+                            Some(ControllerMode::ProductGame | ControllerMode::ParityGame)
+                        ),
+                        "{at}: {why}"
+                    ),
                     Cell::Unrealizable => {}
-                    Cell::Built {
-                        enforces,
-                        check,
+                    Cell::Withheld {
                         notes,
                         mode: ran,
+                        failed,
                     } => {
-                        match mode {
-                            Some(mode) => assert_eq!(*ran, mode.name(), "{at}"),
-                            // No mode named: the mode chosen by the objective, or, where
-                            // its controller fails the check, another whose controller
-                            // passes it (`ltl X b`: `projection` fails, `functional` passes).
-                            None if *ran != default.name() => {
-                                assert!(*enforces, "{at}: ran `{ran}`");
-                                let first = cell(&r, &shape, Some(default), idle);
-                                assert_eq!(first.letter(), 'V', "{at}: {first:?}");
-                            }
-                            None => {}
-                        }
-                        // The check of synthesis and the composition agree.
-                        assert_eq!(
-                            *check,
-                            if *enforces { "enforces" } else { "violates" },
-                            "{at}: the check on the controller against the composition"
-                        );
-                        if *enforces {
-                            assert!(notes.is_empty(), "{at}: {notes:?}");
-                            continue;
-                        }
                         assert_eq!(notes.len(), 1, "{at}: {notes:?}");
                         let (kind, level, detail) = &notes[0];
                         assert_eq!(kind, NOTE_CONTROLLER_DOES_NOT_ENFORCE, "{at}");
                         assert_eq!(level, "soundness-caveat", "{at}");
+                        assert!(detail.starts_with("Not decided"), "{at}: {detail}");
                         assert!(detail.contains(&format!("mode `{ran}`")), "{at}: {detail}");
-                        if mode.is_none() {
-                            // Every candidate was tried: nothing to pass, and the note says
-                            // whose limit it is.
-                            assert!(detail.contains("no mode builds"), "{at}: {detail}");
-                            assert!(detail.contains("A mununu limitation"), "{at}: {detail}");
-                            assert!(!detail.contains("--controller-mode"), "{at}: {detail}");
-                            open.push((shape.name, idle));
-                        } else if *ran == default.name() {
-                            // The mode chosen first, asked for by name: naming none tries
-                            // the others.
-                            assert!(
-                                detail.contains("leave `--controller-mode` out"),
-                                "{at}: {detail}"
-                            );
-                        } else {
-                            assert!(
-                                detail.contains(&format!(
-                                    "pass `--controller-mode {}`, or leave the flag out",
-                                    default.name()
-                                )),
-                                "{at}: {detail}"
-                            );
-                        }
+                        assert!(detail.contains("withheld"), "{at}: {detail}");
                         assert!(!detail.contains("ControllerMode"), "{at}: {detail}");
+                        match mode {
+                            // Every candidate was tried: nothing to pass, and the note says
+                            // whose limit it is and names the modes.
+                            None => {
+                                assert!(detail.contains("No mode builds"), "{at}: {detail}");
+                                assert!(detail.contains("A mununu limitation"), "{at}: {detail}");
+                                assert!(!detail.contains("--controller-mode"), "{at}: {detail}");
+                                assert_eq!(failed.first(), Some(&default.name()), "{at}");
+                                assert!(failed.len() > 1, "{at}: {failed:?}");
+                            }
+                            Some(mode) => {
+                                assert_eq!(*ran, mode.name(), "{at}");
+                                assert!(
+                                    detail.contains("leave `--controller-mode` out"),
+                                    "{at}: {detail}"
+                                );
+                                assert!(failed.is_empty(), "{at}: {failed:?}");
+                            }
+                        }
+                    }
+                    Cell::Built {
+                        check,
+                        notes,
+                        mode: ran,
+                        failed,
+                    } => {
+                        match mode {
+                            Some(mode) => {
+                                assert_eq!(*ran, mode.name(), "{at}");
+                                assert!(failed.is_empty(), "{at}: {failed:?}");
+                            }
+                            // No mode named: the first choice, or, where its controller
+                            // failed the check, another whose controller passes it, and the
+                            // result names the first choice as failed.
+                            None if *ran != default.name() => {
+                                assert_eq!(failed.first(), Some(&default.name()), "{at}");
+                                let first = cell(&r, &shape, Some(default), idle);
+                                assert_eq!(first.letter(), 'W', "{at}: {first:?}");
+                            }
+                            None => assert!(failed.is_empty(), "{at}: {failed:?}"),
+                        }
+                        if *check == "enforces" {
+                            assert!(notes.is_empty(), "{at}: {notes:?}");
+                            continue;
+                        }
+                        // Returned unchecked: `parity-game` only, and the report says so.
+                        assert_eq!(mode, Some(ControllerMode::ParityGame), "{at}");
+                        assert_eq!(*check, "not-checked", "{at}");
+                        assert_eq!(notes.len(), 1, "{at}: {notes:?}");
+                        assert_eq!(notes[0].0, NOTE_CONTROLLER_NOT_CHECKED, "{at}");
+                        assert_eq!(notes[0].1, "scope-caveat", "{at}");
+                        assert!(notes[0].2.contains("not checked"), "{at}");
                     }
                 }
-            }
-            // With no mode named, a least fixpoint never gets `projection`.
-            if least_fixpoints > 0 {
-                assert_ne!(default, ControllerMode::Projection, "{}", shape.name);
             }
             rows.push(row);
         }
@@ -680,7 +773,6 @@ fn x1433_every_mode_enforces_the_objective_or_says_it_does_not() {
         .map(|(name, off, on)| (*name, (*off).to_owned(), (*on).to_owned()))
         .collect();
     assert_eq!(measured, recorded, "the table (default, then each mode)");
-    assert_eq!(open, OPEN_DEFAULT, "the default cells that do not enforce");
 }
 
 /// mununu#1433 — the rank a strategy follows is the rank in the winning region. On `Lure`
@@ -735,5 +827,225 @@ fn x1433_the_rank_a_strategy_follows_is_the_rank_in_the_winning_region() {
             "{}",
             mode.name()
         );
+    }
+}
+
+/// The plants of mununu#1469 with their good and bad states, and the objectives asked of each:
+/// one per class (a step, a safety, a reachability, and the two fixpoints by hand).
+fn label_contract_shapes() -> Vec<Shape> {
+    let mut all = Vec::new();
+    for (plant, good, bad, steps) in [
+        ("Det", "DG", "DB", 1),
+        ("CtrlFork", "CG", "CB", 1),
+        ("BothGood", "(BG || BH)", "BB", 1),
+        ("EnvFork", "EG", "EB", 1),
+        ("Mixed", "MG", "MB", 1),
+        ("Blind", "LG", "LB", 2),
+    ] {
+        let next = if steps == 1 {
+            format!("X {good}")
+        } else {
+            format!("X (X {good})")
+        };
+        let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+        all.push(ltl(leak(format!("{plant}: ltl X b")), plant, &next));
+        all.push(ltl(
+            leak(format!("{plant}: ltl G b")),
+            plant,
+            &format!("G (!{bad})"),
+        ));
+        all.push(ltl(
+            leak(format!("{plant}: ltl F b")),
+            plant,
+            &format!("F {good}"),
+        ));
+        all.push(shape(
+            leak(format!("{plant}: nu, by hand")),
+            plant,
+            &format!("nu X. ((!{bad}) && C X)"),
+            &format!("nu X. ((!{bad}) && [] X)"),
+        ));
+        all.push(shape(
+            leak(format!("{plant}: mu, by hand")),
+            plant,
+            &format!("mu X. ({good} || (C X && <> true))"),
+            &format!("mu X. ({good} || ([] X && <> true))"),
+        ));
+    }
+    all
+}
+
+/// The recorded cells of mununu#1469, as `TABLE` records them.
+const LABEL_CONTRACT_TABLE: [(&str, &str, &str); 30] = [
+    ("Det: ltl X b", "EEEEEEN", "EEEEEER"),
+    ("Det: ltl G b", "EEEEEEN", "EEEEEER"),
+    ("Det: ltl F b", "EEEEEEN", "EEEEERR"),
+    ("Det: nu, by hand", "EEEEEEN", "EEEEEER"),
+    ("Det: mu, by hand", "EEEEEEN", "EEEEERR"),
+    ("CtrlFork: ltl X b", "UUUUUUU", "UUUUUUR"),
+    ("CtrlFork: ltl G b", "UUUUUUU", "EEEEEER"),
+    ("CtrlFork: ltl F b", "UUUUUUU", "UUUUURR"),
+    ("CtrlFork: nu, by hand", "UUUUUUU", "EEEEEER"),
+    ("CtrlFork: mu, by hand", "UUUUUUU", "UUUUURR"),
+    ("BothGood: ltl X b", "EEEEEEN", "EEEEEER"),
+    ("BothGood: ltl G b", "EEEEEEN", "EEEEEER"),
+    ("BothGood: ltl F b", "EEEEEEN", "EEEEERR"),
+    ("BothGood: nu, by hand", "EEEEEEN", "EEEEEER"),
+    ("BothGood: mu, by hand", "EEEEEEN", "EEEEERR"),
+    ("EnvFork: ltl X b", "UUUUUUU", "UUUUUUR"),
+    ("EnvFork: ltl G b", "UUUUUUU", "UUUUUUR"),
+    ("EnvFork: ltl F b", "UUUUUUU", "UUUUURR"),
+    ("EnvFork: nu, by hand", "UUUUUUU", "UUUUUUR"),
+    ("EnvFork: mu, by hand", "UUUUUUU", "UUUUURR"),
+    ("Mixed: ltl X b", "EEEEEEN", "EEEEEER"),
+    ("Mixed: ltl G b", "EEEEEEN", "EEEEEER"),
+    ("Mixed: ltl F b", "EEEEEEN", "EEEEERR"),
+    ("Mixed: nu, by hand", "EEEEEEN", "EEEEEER"),
+    ("Mixed: mu, by hand", "EEEEEEN", "EEEEERR"),
+    ("Blind: ltl X b", "WWWWWWN", "WWWWWWR"),
+    ("Blind: ltl G b", "WWWWWWN", "EEEEEER"),
+    ("Blind: ltl F b", "WWWWWWN", "WWWWWRR"),
+    ("Blind: nu, by hand", "WWWWWWN", "EEEEEER"),
+    ("Blind: mu, by hand", "WWWWWWN", "WWWWWRR"),
+];
+
+/// mununu#1469 — a controller enables or disables labels; which transition of an enabled label
+/// fires is the plant's choice (the maintainer's ruling of 2026-12-30). What varies: how the
+/// plant answers a label at the deciding state (one target; a good and a bad target of one
+/// controllable label; two good targets; a good and a bad target of the environment's label; a
+/// second label with the good target only; two winning targets that need different labels
+/// next) × the objective's shape × the controller mode × `may_disable_all`. In every cell a
+/// controller that is returned checked satisfies the objective composed with its plant; a
+/// label with a bad target is never counted in the controller's favour, in any mode (`U`
+/// where it is the only way); and where the game is won state by state and no controller
+/// wins (`Blind`), the controller is withheld and the run is not decided.
+#[test]
+fn x1469_a_controllable_label_with_two_targets_is_the_plants_choice() {
+    let mut measured = Vec::new();
+    for shape in label_contract_shapes() {
+        let r = objective_document(&shape);
+        let mut rows = Vec::new();
+        for idle in [false, true] {
+            let mut row = String::new();
+            for mode in std::iter::once(None).chain(MODES.into_iter().map(Some)) {
+                // `cell` composes every checked controller it is handed with the plant and
+                // holds the objective over every path.
+                row.push(cell(&r, &shape, mode, idle).letter());
+            }
+            // The verdict of the game does not depend on the mode: a mode answers
+            // `unrealizable` exactly when every other one does.
+            assert!(
+                !row.contains('U') || row.chars().all(|c| c == 'U' || c == 'R'),
+                "{}: may_disable_all={idle}: {row}",
+                shape.name
+            );
+            rows.push(row);
+        }
+        // The other reader of the controllable box: model checking (`context eval`, the
+        // evaluation a `verify` project runs) reads the same formula with the same rule, so
+        // it holds at the initial state exactly where synthesis does not say `unrealizable`.
+        let rf = &r.formulas["objective"];
+        let formula = rf
+            .objective_for_synthesis()
+            .formula()
+            .expect("an objective synthesis reads");
+        let env = r.environment_for(shape.plant);
+        let holds = r
+            .context
+            .evaluate_mu(shape.plant, formula, &env, None)
+            .expect("the plant evaluates");
+        let plant = r.context.clts(shape.plant).expect("the plant");
+        let at_initial = plant
+            .initial_states()
+            .iter()
+            .all(|s| holds.get(s.index()).is_some_and(|bit| *bit));
+        assert_eq!(
+            at_initial,
+            !rows[0].starts_with('U'),
+            "{}: the game formula, model-checked",
+            shape.name
+        );
+        measured.push((shape.name, rows[0].clone(), rows[1].clone()));
+    }
+    for (name, off, on) in &measured {
+        let plant = name.split(':').next().expect("a plant name");
+        let liveness = name.ends_with("F b") || name.ends_with("X b") || name.contains("mu,");
+        match plant {
+            // A label with a bad target, and no other way: unrealizable, in every mode. Under
+            // `may_disable_all` the safety objectives are met by enabling nothing.
+            "CtrlFork" => {
+                assert!(off.chars().all(|c| c == 'U'), "{name}: {off}");
+                assert_eq!(on.contains('U'), liveness, "{name}: {on}");
+            }
+            // The environment's label is never the controller's to resolve.
+            "EnvFork" => {
+                assert!(off.chars().all(|c| c == 'U'), "{name}: {off}");
+                assert!(on.chars().all(|c| c == 'U' || c == 'R'), "{name}: {on}");
+            }
+            // A controller exists: with no mode named it is found and passes the check.
+            "Det" | "BothGood" | "Mixed" => {
+                assert!(off.starts_with('E'), "{name}: {off}");
+                assert!(on.starts_with('E'), "{name}: {on}");
+            }
+            // No controller exists without the idle step: never `E`. With it, the two safety
+            // shapes are met by enabling nothing once the plant has split.
+            "Blind" => {
+                assert!(!off.contains('E'), "{name}: {off}");
+                assert_eq!(on.starts_with('E'), !liveness, "{name}: {on}");
+            }
+            other => panic!("no expectation for `{other}`"),
+        }
+    }
+    let recorded: Vec<(&str, String, String)> = LABEL_CONTRACT_TABLE
+        .iter()
+        .map(|(name, off, on)| (*name, (*off).to_owned(), (*on).to_owned()))
+        .collect();
+    assert_eq!(measured, recorded, "the table (default, then each mode)");
+}
+
+/// mununu#1469 — the step-bounded controllable box (`steps <= n`) follows the same rule: it
+/// holds where one controllable label has all its transitions inside the target, so the label
+/// that forks to the bad state does not count, a second label with the good target only does,
+/// and a label with one target is as before.
+#[test]
+fn x1469_the_step_bounded_controllable_box_reads_a_label_not_a_transition() {
+    for (plant, body, holds) in [
+        (
+            "Det",
+            "[(ctrl = controllable, steps <= 1)] (DA || DG)",
+            true,
+        ),
+        (
+            "CtrlFork",
+            "[(ctrl = controllable, steps <= 1)] (CA || CG)",
+            false,
+        ),
+        (
+            "BothGood",
+            "[(ctrl = controllable, steps <= 1)] (BA || BG || BH)",
+            true,
+        ),
+        (
+            "Mixed",
+            "[(ctrl = controllable, steps <= 1)] (MA || MG)",
+            true,
+        ),
+    ] {
+        let r = realized(&document(
+            &plants(plant),
+            "",
+            &format!("formula bounded {{ over {plant}; body = {body}; }}"),
+        ));
+        let env = r.environment_for(plant);
+        let sat = r
+            .context
+            .evaluate_mu(plant, &r.formulas["bounded"].formula, &env, None)
+            .expect("the plant evaluates");
+        let clts = r.context.clts(plant).expect("the plant");
+        let at_initial = clts
+            .initial_states()
+            .iter()
+            .all(|s| sat.get(s.index()).is_some_and(|bit| *bit));
+        assert_eq!(at_initial, holds, "{plant}: {body}");
     }
 }

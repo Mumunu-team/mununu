@@ -208,6 +208,7 @@ pub(crate) fn build_unrealizable_initials_synthesis(
     Ok(ControllerSynthesis {
         controller,
         not_decided: None,
+        withheld: false,
         realizable: false,
         diagnostics,
     })

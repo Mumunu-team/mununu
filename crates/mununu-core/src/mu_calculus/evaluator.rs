@@ -1095,6 +1095,34 @@ fn bit_is_set(bits: &BitVec<usize, Lsb0>, idx: usize) -> bool {
     bits.get(idx).map(|bit| *bit).unwrap_or(false)
 }
 
+/// The controllable moves of one state as the controller sees them (mununu#1469): one choice
+/// per label set, good when EVERY transition under that label set is good. A controller
+/// enables or disables labels; which transition of an enabled label fires is the plant's
+/// choice.
+#[derive(Default)]
+struct ControllableChoices {
+    /// Per label set ([`Transition::label_key`]): whether every transition seen under it was
+    /// good.
+    by_label: HashMap<Vec<usize>, bool>,
+}
+
+impl ControllableChoices {
+    fn record<S: IdStorage, L: IdStorage>(&mut self, transition: &Transition<S, L>, good: bool) {
+        let all_good = self.by_label.entry(transition.label_key()).or_insert(true);
+        *all_good &= good;
+    }
+
+    /// No controllable move was recorded.
+    fn is_empty(&self) -> bool {
+        self.by_label.is_empty()
+    }
+
+    /// Some label set has only good transitions.
+    fn some_label_is_good(&self) -> bool {
+        self.by_label.values().any(|all_good| *all_good)
+    }
+}
+
 /// Type alias for grouped transitions by uncontrollable labels.
 /// Phase 3 optimization: Maps from label ID set (SmallVec) to (transition, original_index) pairs.
 /// This eliminates string conversion overhead by using label IDs directly.
@@ -2494,9 +2522,17 @@ where
                     }
                 }
 
-                // For controllable transitions, at least one must satisfy
-                let mut ctrl_seen = false;
-                let mut ctrl_satisfied = false;
+                // The controller's part (mununu#1469, the maintainer's ruling of 2026-12-30): a
+                // controller enables or disables LABELS, and which transition of an enabled
+                // label fires is the plant's choice. So the step needs one controllable label
+                // set ALL of whose transitions from this state lead into the target; one good
+                // transition among several under the same label is not a move the controller
+                // can pick.
+                // SOUNDNESS: the cases (a controllable label with two targets × safety,
+                // reachability, recurrence, response × every mode × `may_disable_all`) are
+                // pinned by `x1469_a_controllable_label_with_two_targets_is_the_plants_choice`
+                // (`tests/ctxdsl`).
+                let mut choices = ControllableChoices::default();
                 for transition in outgoing {
                     // R.6.3 — apply the filter before any controllability /
                     // satisfaction check.
@@ -2514,14 +2550,11 @@ where
                         continue;
                     }
                     if transition.is_controllable(self.clts) {
-                        ctrl_seen = true;
-                        if target_ok {
-                            ctrl_satisfied = true;
-                        }
+                        choices.record(transition, target_ok);
                     }
                     // Uncontrollable transitions already handled in uncontrollable_groups above
                 }
-                if !ctrl_seen || ctrl_satisfied {
+                if choices.is_empty() || choices.some_label_is_good() {
                     return true;
                 }
                 // mununu#1412, the opt-in reading: every controllable move here is bad, and the
@@ -3000,9 +3033,9 @@ where
                 }
             }
 
-            // For controllable transitions, at least one must satisfy
-            let mut ctrl_seen = false;
-            let mut ctrl_satisfied = false;
+            // The controller's part: one controllable label set all of whose transitions
+            // satisfy (mununu#1469; see the unbounded box in `modal_forall`).
+            let mut choices = ControllableChoices::default();
             for transition in outgoing {
                 if !self.guard_matches(state, transition, guard) {
                     continue;
@@ -3022,14 +3055,11 @@ where
                             memo,
                             modality_filter,
                         );
-                    ctrl_seen = true;
-                    if next_ok {
-                        ctrl_satisfied = true;
-                    }
+                    choices.record(transition, next_ok);
                 }
                 // Uncontrollable transitions already handled in groups above
             }
-            if ctrl_seen { ctrl_satisfied } else { true }
+            choices.is_empty() || choices.some_label_is_good()
         };
 
         memo[idx][remaining as usize] = Some(result);

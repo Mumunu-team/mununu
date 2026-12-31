@@ -565,7 +565,9 @@ context mixed {
         .stdout(predicate::str::contains("[(ctrl = controllable)]"));
     let summary: serde_json::Value = serde_json::from_str(&fs::read_to_string(&json)?)?;
     assert_eq!(summary["outcome"], "unknown", "{summary}");
-    assert_eq!(summary["realizable"], false, "{summary}");
+    // mununu#1471 — a run that is not decided states no `realizable`: `false` there read as
+    // "no controller exists".
+    assert!(summary.get("realizable").is_none(), "{summary}");
     assert!(
         summary["detail"]
             .as_str()
@@ -585,7 +587,7 @@ context mixed {
         .clone();
     let doc: serde_json::Value = serde_json::from_slice(&out)?;
     let verdict = &doc["verdict"];
-    assert_eq!(doc["realizable"], false, "{doc}");
+    assert!(doc.get("realizable").is_none(), "{doc}");
     assert_eq!(verdict["outcome"], "unknown", "{verdict}");
     assert_eq!(verdict["strict_outcome"], "unknown", "{verdict}");
     assert!(verdict.get("realizable").is_none(), "{verdict}");
@@ -637,10 +639,10 @@ context mixed {
 
 /// mununu#1433 — the run-level verdict reads the closed-loop check. With no mode named the
 /// response objective of the issue is `holds`, strict `holds`, exit 0 under `--strict`. With
-/// `projection` named the controller does not enforce it: `outcome` stays `holds` (a
-/// controller exists), the typed note is in `verdict.notes`, the strict reading is `unknown`
-/// with the note as its reason, and `--strict` exits 3. Under `--json` stdout is the one
-/// document and the prose (the mode, the check) is on stderr.
+/// `projection` named the controller fails its check and is withheld (mununu#1471): the run
+/// is not decided, `outcome` and the strict reading are `unknown`, no `realizable` is stated,
+/// the typed note is in `verdict.notes`, and `--strict` exits 3. Under `--json` stdout is the
+/// one document and the prose (the mode, the check) is on stderr.
 #[test]
 fn x1433_the_run_verdict_is_strict_only_when_the_controller_enforces() -> Result<(), Box<dyn Error>>
 {
@@ -711,17 +713,30 @@ context cyc {
     assert!(none_about_the_controller(verdict), "{verdict}");
     // The prose of a `--json` run is on stderr.
     assert!(stderr.contains("Controller mode: functional"), "{stderr}");
-    assert!(stderr.contains("enforces it (checked)"), "{stderr}");
+    assert!(
+        stderr.contains("enforces it (checked on the plant composed with it)"),
+        "{stderr}"
+    );
 
-    // `projection` by name: realizable, the note, and no strict `holds`.
+    // `projection` by name: its controller fails the check and is withheld; not decided.
     synth(&["--controller-mode", "projection"]).assert().code(0);
     synth(&["--controller-mode", "projection"])
         .env("MUNUNU_STRICT", "1")
         .assert()
-        .code(3)
-        .stderr(predicate::str::contains(
-            "--strict: the controller of mode `projection` does not enforce the objective",
-        ));
+        .code(3);
+    let emitted = temp.path().join("k.ctxdsl");
+    synth(&[
+        "--controller-mode",
+        "projection",
+        "--emit-dsl",
+        emitted.to_str().unwrap(),
+    ])
+    .assert()
+    .code(0);
+    assert!(
+        !emitted.exists(),
+        "a withheld controller is not written out"
+    );
     let assert = synth(&["--controller-mode", "projection", "--json"])
         .env("MUNUNU_STRICT", "1")
         .assert()
@@ -730,13 +745,16 @@ context cyc {
     let doc: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     let stderr = String::from_utf8(output.stderr.clone())?;
     let verdict = &doc["verdict"];
-    assert_eq!(doc["realizable"], true, "{doc}");
-    assert_eq!(verdict["outcome"], "holds", "{verdict}");
-    assert_eq!(verdict["realizable"], true, "{verdict}");
+    assert!(doc.get("realizable").is_none(), "{doc}");
+    assert_eq!(doc["controller_withheld"], true, "{doc}");
+    assert_eq!(doc["controller"]["state_count"], 0, "{doc}");
+    assert_eq!(verdict["outcome"], "unknown", "{verdict}");
+    assert!(verdict.get("realizable").is_none(), "{verdict}");
     assert_eq!(verdict["strict_outcome"], "unknown", "{verdict}");
-    assert_eq!(
-        verdict["strict_reason"],
-        "the controller of mode `projection` does not enforce the objective",
+    assert!(
+        verdict["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("Not decided")),
         "{verdict}"
     );
     assert!(
@@ -754,7 +772,7 @@ context cyc {
     );
     assert_eq!(doc["notes"][0]["level"], "soundness-caveat", "{doc}");
     assert_eq!(doc["diagnostics"]["controller_check"], "violates", "{doc}");
-    assert!(stderr.contains("DOES NOT enforce it"), "{stderr}");
+    assert!(stderr.contains("WITHHELD"), "{stderr}");
     Ok(())
 }
 
@@ -762,9 +780,9 @@ context cyc {
 /// `ltl G (Work -> F Idle)`, no mode named: the controller keeps `finish` from `Work` and not
 /// `stall`, which leads to `Stuck` and never back. Before, the default mode (`projection`) kept
 /// every move between winning states, `Work -> Stuck` among them, and handed that out as the
-/// controller of an objective it reported realizable. `projection` by name still returns that
-/// controller, and the report says, typed, that it does not enforce the objective and which
-/// flag asks for one that does.
+/// controller of an objective it reported realizable. `projection` by name still builds that
+/// controller; it fails its check and is withheld (mununu#1471), and the report says, typed,
+/// which mode built it and how to ask for one that passes.
 #[test]
 fn x1433_context_synth_default_controller_enforces_the_response_of_the_issue()
 -> Result<(), Box<dyn Error>> {
@@ -863,15 +881,16 @@ context cyc {
     assert_eq!(summary["diagnostics"]["controller_check"], "enforces");
     assert!(kinds(&summary).is_empty(), "{summary}");
     assert!(stdout.contains("Controller mode: functional"), "{stdout}");
-    assert!(stdout.contains("enforces it (checked)"), "{stdout}");
-
-    // `projection` by name: the same answer, the winning region as before, and the typed note.
-    let (stdout, summary) = synth("resp", &["--controller-mode", "projection"])?;
-    assert_eq!(summary["realizable"], true, "{summary}");
     assert!(
-        moves(&summary).contains(&"Work -stall-> Stuck".to_owned()),
-        "{summary}"
+        stdout.contains("enforces it (checked on the plant composed with it)"),
+        "{stdout}"
     );
+
+    // `projection` by name: the winning region fails the check and is withheld.
+    let (stdout, summary) = synth("resp", &["--controller-mode", "projection"])?;
+    assert!(summary.get("realizable").is_none(), "{summary}");
+    assert_eq!(summary["outcome"], "unknown", "{summary}");
+    assert!(moves(&summary).is_empty(), "{summary}");
     assert_eq!(summary["diagnostics"]["controller_check"], "violates");
     assert_eq!(
         kinds(&summary),
@@ -881,9 +900,10 @@ context cyc {
     let note = &summary["notes"][0];
     assert_eq!(note["level"], "soundness-caveat", "{note}");
     for part in [
+        "Not decided",
         "mode `projection`",
-        "`functional`",
-        "pass `--controller-mode functional`, or leave the flag out",
+        "is withheld",
+        "leave `--controller-mode` out",
     ] {
         assert!(
             note["detail"].as_str().is_some_and(|d| d.contains(part)),
@@ -891,7 +911,8 @@ context cyc {
         );
         assert!(stdout.contains(part), "`{part}` in {stdout}");
     }
-    assert!(stdout.contains("DOES NOT enforce it"), "{stdout}");
+    assert!(stdout.contains("Realizable: not decided"), "{stdout}");
+    assert!(stdout.contains("WITHHELD"), "{stdout}");
     // The remedy is the CLI's own: no request option, no Rust name.
     assert!(!stdout.contains("options.controller_mode"), "{stdout}");
     assert!(!stdout.contains("ControllerMode"), "{stdout}");
@@ -3261,5 +3282,334 @@ fn an_old_licence_file_variable_and_licensing_table_are_ignored_and_the_status_s
     assert_eq!(clean["licence"], "Apache-2.0");
     assert_eq!(notes(&clean), Vec::<String>::new(), "{clean}");
     assert!(clean.as_object().is_some_and(|o| o.len() <= 3), "{clean}");
+    Ok(())
+}
+
+/// The plant of the three tests below. `req`, `done` and `tick` are the environment's; `serve`,
+/// `defer`, `left` and `right` the controller's. `Choose` decides (`serve` to `Serve`, `defer`
+/// to `Lost`); `fork` has a good and a bad target; after `split` both targets are winning and
+/// need different labels.
+const SYNTH_PLANTS: &str = r#"
+        automaton Gate {
+            controllable { label serve; label defer; }
+            states { state Idle initial; state Choose; state Serve; state Lost; }
+            transitions {
+                transition Idle -> Choose on label req;
+                transition Choose -> Serve on label serve;
+                transition Choose -> Lost on label defer;
+                transition Serve -> Idle on label done;
+                transition Lost -> Lost on label tick;
+            }
+        }
+        automaton Fork {
+            controllable { label fork; }
+            states { state FA initial; state FG; state FB; }
+            transitions {
+                transition FA -> FG on label fork;
+                transition FA -> FB on label fork;
+                transition FG -> FG on label tock;
+                transition FB -> FB on label tock;
+            }
+        }
+        automaton Blind {
+            controllable { label split; label left; label right; }
+            states { state LA initial; state LL; state LR; state LG; state LB; }
+            transitions {
+                transition LA -> LL on label split;
+                transition LA -> LR on label split;
+                transition LL -> LG on label left;
+                transition LL -> LB on label right;
+                transition LR -> LB on label left;
+                transition LR -> LG on label right;
+                transition LG -> LG on label tack;
+                transition LB -> LB on label tack;
+            }
+        }
+"#;
+
+const SYNTH_ALPHABET: &str = "label req; label serve; label defer; label done; label tick; \
+     label fork; label tock; label split; label left; label right; label tack;";
+
+/// Writes the plants with `formulas` (and `more` automata and blocks) and returns the path.
+fn write_synth_plants(
+    dir: &Path,
+    name: &str,
+    more_automata: &str,
+    rest: &str,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let path = dir.join(name);
+    fs::write(
+        &path,
+        format!(
+            "context plants {{\n    alphabet {{ {SYNTH_ALPHABET} }}\n    automata {{\n\
+             {SYNTH_PLANTS}\n{more_automata}\n    }}\n{rest}\n}}\n"
+        ),
+    )?;
+    Ok(path)
+}
+
+/// `context synth … --json` on `file`: the exit code and the document.
+fn synth_json(
+    file: &Path,
+    automaton: &str,
+    formula: &str,
+    extra: &[&str],
+) -> Result<(i32, serde_json::Value), Box<dyn Error>> {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+    cmd.args([
+        "--quiet",
+        "--strict",
+        "context",
+        "synth",
+        "--automaton",
+        automaton,
+        "--formula",
+        formula,
+        "--json",
+    ]);
+    cmd.args(extra);
+    cmd.arg(file);
+    let output = cmd.output()?;
+    let doc = serde_json::from_slice(&output.stdout)?;
+    Ok((output.status.code().unwrap_or(-1), doc))
+}
+
+/// mununu#1469 — the reproducer. A controller enables labels; which transition of an enabled
+/// label fires is the plant's choice. `fork` has a good and a bad target, so no controller
+/// keeps the plant out of `FB` or brings it to `FG`: unrealizable, in every mode and with the
+/// formula written by hand. Before, each was reported realizable and `enforces`. Under
+/// `--may-disable-all` the safety objective is met by enabling nothing; reachability is not.
+#[test]
+fn x1469_context_synth_does_not_resolve_a_forking_label_in_the_controllers_favour()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let file = write_synth_plants(
+        temp.path(),
+        "plants.ctxdsl",
+        "",
+        "    mu_formulas {
+        formula safe { over Fork; body = ltl G (!FB); }
+        formula reach { over Fork; body = ltl F FG; }
+        formula next { over Fork; body = ltl X FG; }
+        formula safe_by_hand { over Fork; body = nu X. ((!FB) && [(ctrl = controllable)] X); }
+        formula reach_by_hand { over Fork; body = mu X. (FG || ([(ctrl = controllable)] X && <> true)); }
+    }",
+    )?;
+    for formula in ["safe", "reach", "next", "safe_by_hand", "reach_by_hand"] {
+        for mode in [
+            None,
+            Some("projection"),
+            Some("functional"),
+            Some("permissive"),
+            Some("signature-memory"),
+            Some("product-game"),
+            Some("parity-game"),
+        ] {
+            let extra: Vec<&str> = mode
+                .map(|m| vec!["--controller-mode", m])
+                .unwrap_or_default();
+            let (code, doc) = synth_json(&file, "Fork", formula, &extra)?;
+            let at = format!("{formula} / {mode:?}: {doc}");
+            assert_eq!(doc["verdict"]["outcome"], "violated", "{at}");
+            assert_eq!(doc["realizable"], false, "{at}");
+            assert_eq!(doc["controller"]["state_count"], 0, "{at}");
+            assert_eq!(code, 2, "{at}");
+        }
+    }
+    let (code, doc) = synth_json(&file, "Fork", "safe", &["--may-disable-all"])?;
+    assert_eq!(
+        (code, &doc["verdict"]["outcome"]),
+        (0, &"holds".into()),
+        "{doc}"
+    );
+    assert_eq!(doc["diagnostics"]["controller_check"], "enforces", "{doc}");
+    let (code, doc) = synth_json(&file, "Fork", "reach", &["--may-disable-all"])?;
+    assert_eq!(
+        (code, &doc["verdict"]["outcome"]),
+        (2, &"violated".into()),
+        "{doc}"
+    );
+    Ok(())
+}
+
+/// The automaton of a controller written by `--emit-dsl`, as an automaton `K` whose states
+/// are renamed `K_<state>` (so a predicate of the objective names the plant's state only).
+fn emitted_controller_as_k(emitted: &str, keep_withheld_labels: bool) -> String {
+    let mut states = String::new();
+    let mut transitions = String::new();
+    for line in emitted.lines() {
+        let line = line.split("//").next().unwrap_or("").trim();
+        if !keep_withheld_labels && line.contains("withheld_labels") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("state ") {
+            states.push_str(&format!("state K_{rest} "));
+        } else if let Some(rest) = line.strip_prefix("transition ") {
+            let (from, rest) = rest.split_once(" -> ").expect("a transition");
+            let (to, labels) = rest.split_once(" on ").expect("a transition");
+            transitions.push_str(&format!("transition K_{from} -> K_{to} on {labels}\n"));
+        }
+    }
+    format!(
+        "        automaton K {{\n states {{ {states} }}\n transitions {{\n{transitions} }}\n }}"
+    )
+}
+
+/// mununu#1470 — the reproducer. The controller `context synth` writes out, composed with its
+/// plant as written, satisfies the objective over every path — which is what the check now
+/// runs on. `X (X Serve)` used to get a controller cut at the first step (one state, no move)
+/// that the check passed, because it read the objective on the controller alone; composed
+/// with the plant it lets `defer` through. A controller that withholds a label in every state
+/// (`G !Lost`: `defer`) keeps the label in the text, on a state no move reaches: without those
+/// lines the composition leaves `defer` to the plant (the negative control).
+#[test]
+fn x1470_context_synth_writes_a_controller_that_keeps_the_objective_composed_with_its_plant()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let formulas = [
+        ("next_next", "ltl X (X Serve)"),
+        ("next", "ltl X Choose"),
+        ("safe", "ltl G (!Lost)"),
+        ("respond", "ltl G (Choose -> F Serve)"),
+    ];
+    let declared: String = formulas
+        .iter()
+        .map(|(name, body)| format!("        formula {name} {{ over Gate; body = {body}; }}\n"))
+        .collect();
+    let file = write_synth_plants(
+        temp.path(),
+        "plants.ctxdsl",
+        "",
+        &format!("    mu_formulas {{\n{declared}    }}"),
+    )?;
+    let closed_loop = |name: &str, body: &str, keep: bool| -> Result<String, Box<dyn Error>> {
+        let emitted = temp.path().join(format!("{name}.k.ctxdsl"));
+        let (code, doc) = synth_json(
+            &file,
+            "Gate",
+            name,
+            &["--emit-dsl", emitted.to_str().unwrap()],
+        )?;
+        assert_eq!(code, 0, "{name}: {doc}");
+        assert_eq!(doc["verdict"]["strict_outcome"], "holds", "{name}: {doc}");
+        assert_eq!(doc["diagnostics"]["controller_check"], "enforces", "{name}");
+        let k = emitted_controller_as_k(&fs::read_to_string(&emitted)?, keep);
+        let composed = write_synth_plants(
+            temp.path(),
+            &format!("{name}.loop.ctxdsl"),
+            &k,
+            &format!(
+                "    composition {{ asynchronous sys {{ members [Gate, K]; }} }}\n    \
+                 mu_formulas {{ formula every_path {{ over sys; body = {body}; }} }}"
+            ),
+        )?;
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.args([
+            "--quiet",
+            "context",
+            "eval",
+            "--automaton",
+            "sys",
+            "--formula",
+            "every_path",
+            "--json",
+        ]);
+        cmd.arg(&composed);
+        let doc: serde_json::Value = serde_json::from_slice(&cmd.output()?.stdout)?;
+        Ok(doc["verdict"]["outcome"]
+            .as_str()
+            .unwrap_or("no outcome")
+            .to_owned())
+    };
+    for (name, body) in formulas {
+        assert_eq!(
+            closed_loop(name, body, true)?,
+            "holds",
+            "`{body}`: the controller as written, composed with its plant"
+        );
+    }
+    assert_eq!(
+        closed_loop("safe", "ltl G (!Lost)", false)?,
+        "violated",
+        "without the labels the controller never enables, the composition leaves `defer` free"
+    );
+    Ok(())
+}
+
+/// mununu#1471 — the reproducer. On `Blind` the game is won state by state (after `split` each
+/// target has a winning label) and no controller wins: it sees `split`, not the target taken.
+/// The controller that is built fails its check on the plant composed with it, in every mode,
+/// and is withheld: the outcome is `unknown`, `realizable` is not stated (it was `true`, with
+/// `enforces`), no controller is written, and the note says what failed and, with no mode
+/// named, which modes were tried. `parity-game` is not checked: `holds`, and a strict `unknown`.
+#[test]
+fn x1471_context_synth_withholds_a_controller_that_fails_its_check() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let file = write_synth_plants(
+        temp.path(),
+        "plants.ctxdsl",
+        "",
+        "    mu_formulas { formula safe { over Blind; body = ltl G (!LB); } }",
+    )?;
+    let emitted = temp.path().join("k.ctxdsl");
+    for mode in [
+        None,
+        Some("projection"),
+        Some("functional"),
+        Some("permissive"),
+        Some("signature-memory"),
+        Some("product-game"),
+    ] {
+        let mut extra = vec!["--emit-dsl", emitted.to_str().unwrap()];
+        if let Some(mode) = mode {
+            extra.extend(["--controller-mode", mode]);
+        }
+        let (code, doc) = synth_json(&file, "Blind", "safe", &extra)?;
+        let at = format!("{mode:?}: {doc}");
+        assert_eq!(code, 3, "{at}");
+        assert_eq!(doc["verdict"]["outcome"], "unknown", "{at}");
+        assert_eq!(doc["verdict"]["strict_outcome"], "unknown", "{at}");
+        assert!(doc.get("realizable").is_none(), "{at}");
+        assert!(doc["verdict"].get("realizable").is_none(), "{at}");
+        assert_eq!(doc["controller_withheld"], true, "{at}");
+        assert_eq!(doc["controller"]["state_count"], 0, "{at}");
+        assert_eq!(doc["diagnostics"]["controller_check"], "violates", "{at}");
+        assert!(
+            !emitted.exists(),
+            "{at}: a withheld controller is not written"
+        );
+        let note = &doc["notes"][0];
+        assert_eq!(note["kind"], "controller-does-not-enforce", "{at}");
+        let detail = note["detail"].as_str().unwrap_or_default();
+        assert!(detail.starts_with("Not decided"), "{at}");
+        let failed = &doc["diagnostics"]["controller_modes_failed"];
+        match mode {
+            None => {
+                assert!(detail.contains("No mode builds"), "{at}");
+                assert_eq!(
+                    failed,
+                    &serde_json::json!(["projection", "functional", "product-game", "permissive"]),
+                    "{at}"
+                );
+            }
+            Some(mode) => {
+                assert!(detail.contains(&format!("mode `{mode}`")), "{at}");
+                assert!(failed.is_null(), "{at}");
+            }
+        }
+    }
+    let (code, doc) = synth_json(
+        &file,
+        "Blind",
+        "safe",
+        &["--controller-mode", "parity-game"],
+    )?;
+    assert_eq!(code, 3, "{doc}");
+    assert_eq!(doc["verdict"]["outcome"], "holds", "{doc}");
+    assert_eq!(doc["verdict"]["strict_outcome"], "unknown", "{doc}");
+    assert_eq!(
+        doc["diagnostics"]["controller_check"], "not-checked",
+        "{doc}"
+    );
     Ok(())
 }

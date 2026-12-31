@@ -128,6 +128,7 @@ impl Drop for Context {
     }
 }
 
+mod controller_build;
 mod diagnostics;
 mod enforcement;
 pub use enforcement::ControllerCheck;
@@ -591,6 +592,7 @@ impl Context {
                     controller,
                     realizable: false,
                     not_decided: Some(reason.to_owned()),
+                    withheld: false,
                     diagnostics: ControllerDiagnostics {
                         messages: vec![reason.to_owned()],
                         // The same, typed, for the run-level verdict.
@@ -616,10 +618,11 @@ impl Context {
         if options.mode.is_none() && !options.extract_strategy {
             // The default is a mode whose controller enforces the objective. The mode chosen
             // by the objective is built and checked first; when its controller fails the
-            // check, the other checked modes are tried in turn and the first controller that
-            // passes is returned, with a message that says which mode built it and why. When
-            // none passes, the first one is returned with its typed note. The extra builds
-            // happen only after a failed check.
+            // check it is withheld, the other checked modes are tried in turn and the first
+            // controller that passes is returned, with the modes that failed named beside
+            // it. When none passes, no controller is returned and the run is not decided
+            // (the maintainer's rulings of 2026-12-30, mununu#1471). The extra builds happen
+            // only after a failed check.
             let first = ControllerMode::default_for(formula, may_disable_all);
             let named = |mode| ControllerSynthesisOptions {
                 mode: Some(mode),
@@ -627,34 +630,46 @@ impl Context {
             };
             let mut chosen =
                 self.synthesise_controller_with_options(source, formula, env, named(first))?;
-            let mut tried = vec![first.name()];
-            if chosen.diagnostics.controller_check != Some(ControllerCheck::Violates) {
+            if !chosen.withheld {
                 return Ok(chosen);
             }
+            let mut failed = vec![first.name()];
             for other in DEFAULT_FALLBACKS {
                 if other == first {
                     continue;
                 }
-                // A mode that refuses this request (`product-game` under `may_disable_all`)
-                // is no candidate; the refusal belongs to a request that names the mode.
-                let Ok(mut built) =
-                    self.synthesise_controller_with_options(source, formula, env, named(other))
-                else {
-                    continue;
+                let mut built = match self.synthesise_controller_with_options(
+                    source,
+                    formula,
+                    env,
+                    named(other),
+                ) {
+                    Ok(built) => built,
+                    // A mode that refuses this request (`product-game` under
+                    // `may_disable_all`) is no candidate; the refusal belongs to a request
+                    // that names the mode.
+                    Err(ContextError::Unsupported(_)) => continue,
+                    Err(e) => return Err(e),
                 };
-                tried.push(other.name());
                 if built.diagnostics.controller_check == Some(ControllerCheck::Enforces) {
                     built.diagnostics.messages.push(format!(
                         "The mode chosen first for this objective, `{}`, built a controller \
-                         that does not enforce it; this controller is built in mode `{}` and \
-                         enforces it (checked).",
+                         that failed its check (tried and failed: {}); this controller is \
+                         built in mode `{}` and passes it.",
                         first.name(),
+                        failed
+                            .iter()
+                            .map(|mode| format!("`{mode}`"))
+                            .collect::<Vec<_>>()
+                            .join(", "),
                         other.name()
                     ));
+                    built.diagnostics.controller_modes_failed = failed;
                     return Ok(built);
                 }
+                failed.push(other.name());
             }
-            no_mode_enforces(&mut chosen.diagnostics, first, &tried);
+            no_mode_enforces(&mut chosen, first, failed);
             return Ok(chosen);
         }
         let effective_mode = match options.mode {
@@ -749,102 +764,8 @@ impl Context {
             .diagnostics
             .is_none_or(|diag| diag.proof_obligations);
 
-        // Compute fixpoint nesting order for signature-based extraction.
-        // Used for both Functional/SignatureMemory/Permissive (rank-based
-        // selection) and ProductGame (mu-obligation rotation).
-        let nesting = formula.fixpoint_nesting_order();
-
-        // ProductGame builds its own (plant_state, oblig_idx) state space and
-        // returns directly to the common diagnostics/minimization tail.
-        if effective_mode == ControllerMode::ProductGame {
-            let mut diagnostics = ControllerDiagnostics {
-                alternation_depth: Some(ad),
-                property_class: Some(format!("{pc:?}")),
-                ..Default::default()
-            };
-            if may_disable_all {
-                note_may_disable_all(&mut diagnostics, formula);
-                // No least fixpoint here (refused above otherwise): the product controller
-                // keeps one controllable move into the winning region wherever there is one.
-                report_disabled_controllable_moves(&mut diagnostics, clts, &visited, |state| {
-                    clts.outgoing(state).iter().any(|t| {
-                        t.is_controllable(clts)
-                            && visited.get(t.target().index()).is_some_and(|bit| *bit)
-                    })
-                });
-            }
-            let wm = witness_map
-                .as_ref()
-                .expect("ProductGame mode requires witness map");
-            let (mut controller, origin) =
-                build_product_game_controller(clts, &visited, wm, formula, &nesting)?;
-            let kept_states = controller.state_count();
-            let check = self.check_closed_loop(
-                source,
-                clts,
-                formula,
-                env,
-                options.evaluation,
-                &controller,
-                &origin,
-                may_disable_all,
-            );
-            record_controller_check(&mut diagnostics, check, effective_mode, formula, &options);
-            diagnostics
-                .messages
-                .push(format!("Controller mode: `{}`.", effective_mode.name()));
-            diagnostics.messages.push(format!(
-                "Product-game controller: {} states across {} mu-obligation(s).",
-                kept_states,
-                formula.mu_obligations().len().max(1)
-            ));
-            if !violating_initials.is_empty() {
-                enrich_diagnostics_for_excluded_initials(
-                    &mut diagnostics,
-                    clts,
-                    &keep_bits,
-                    &violating_initials,
-                    &options,
-                    proof_obligations_enabled,
-                );
-            }
-            if options.diagnostics.is_some_and(|diag| diag.deadlock_traces) {
-                let deadlock_traces = collect_deadlock_traces(clts, &visited, &parent);
-                if !deadlock_traces.is_empty() {
-                    diagnostics.messages.push(format!(
-                        "Deadlock traces recorded: {}",
-                        deadlock_traces.len()
-                    ));
-                    diagnostics.deadlock_traces = deadlock_traces;
-                }
-            }
-            if options.minimize
-                && let Some((minimized, report)) = self.minimise_controller(&controller)?
-            {
-                if report.removed_states > 0 || report.removed_transitions > 0 {
-                    diagnostics.messages.push(format!(
-                        "Controller minimization removed {} state(s) and {} transition(s).",
-                        report.removed_states, report.removed_transitions
-                    ));
-                }
-                diagnostics.minimization = Some(report.clone());
-                controller = minimized;
-            }
-            return Ok(ControllerSynthesis {
-                controller,
-                not_decided: None,
-                realizable: true,
-                diagnostics,
-            });
-        }
-
         // ParityGame: full parity-game synthesis via Zielonka.
         if effective_mode == ControllerMode::ParityGame {
-            let mut diagnostics = ControllerDiagnostics {
-                alternation_depth: Some(ad),
-                property_class: Some(format!("{pc:?}")),
-                ..Default::default()
-            };
             let mut controller = build_parity_game_controller(self, clts, formula, env)?;
             let kept = controller.state_count();
             diagnostics
@@ -874,224 +795,191 @@ impl Context {
                 diagnostics.minimization = Some(report.clone());
                 controller = minimized;
             }
-            // The controller's states are positions of the solver's own game, not plant
-            // states with the plant's moves between them, so the closed-loop check does not
-            // read it; the report says so.
+            // The controller's states are positions of the solver's own game and its moves
+            // carry a label of its own, so it is not an automaton to compose with the plant
+            // and the closed-loop check does not read it; the report says so, and the strict
+            // reading of the run is `unknown` (mununu#1420).
             record_controller_check(
                 &mut diagnostics,
                 ControllerCheck::NotChecked(
-                    "the controller of mode `parity-game` is a graph of game positions, which \
-                     the check does not read"
+                    "the controller of mode `parity-game` is a graph of game positions, not \
+                     an automaton over the plant's labels, so it cannot be composed with the \
+                     plant"
                         .to_owned(),
                 ),
+                None,
                 effective_mode,
-                formula,
                 &options,
             );
             return Ok(ControllerSynthesis {
                 controller,
                 not_decided: None,
+                withheld: false,
                 realizable: true,
                 diagnostics,
             });
         }
 
-        let retained = visited.iter().filter(|bit| **bit).count();
-        // mununu#1353 — the controller copies the plant's steps by label id, so it is built over
-        // the plant's own labels. The context's shared store holds every automaton's labels
-        // re-interned in registration order, so a plant id read there named another automaton's
-        // label (a controller over `B` came out with `A`'s), or none.
-        let mut builder = CltsBuilder::with_label_store(
-            clts.label_store_builder()
-                .map_err(ContextError::Controller)?,
-        );
-        builder.reserve_states(retained);
-        let mut mapping = HashMap::new();
-
-        for state in clts.states() {
-            if !visited.get(state.index()).is_some_and(|bit| *bit) {
-                continue;
-            }
-
-            let base_name = clts.state_name(state).unwrap_or("state").to_owned();
-            let name = if effective_mode == ControllerMode::SignatureMemory {
-                if let Some(wm) = witness_map.as_ref() {
-                    let sig = wm.signature(state.index(), &nesting);
-                    format!("{base_name}__sig_{}", format_signature(&sig))
-                } else {
-                    base_name
-                }
-            } else {
-                base_name
+        // The controller as an automaton to compose with the plant: the objective's leading
+        // steps, the part the mode builds over the states its core is won from, and the
+        // states in which nothing more is asked (`controller_build`).
+        let (leads, core_node) = controller_build::peel(formula);
+        let mut after = Vec::with_capacity(leads.len());
+        for lead in &leads {
+            let (controller_build::Lead::Step { target: node, .. }
+            | controller_build::Lead::OrElse { rest: node }) = lead;
+            after.push(self.evaluate_mu(
+                source,
+                &controller_build::sub_formula(formula, *node),
+                env,
+                options.evaluation,
+            )?);
+        }
+        let leading = controller_build::Leading {
+            leads: &leads,
+            after: &after,
+        };
+        let initial: Vec<StateId<DefaultStateIdx>> = clts
+            .states()
+            .filter(|state| {
+                clts.initial_states().contains(state)
+                    && keep_bits.get(state.index()).is_some_and(|bit| *bit)
+            })
+            .collect();
+        let whole = core_node == formula.root();
+        let core_formula = controller_build::sub_formula(formula, core_node);
+        // The core is evaluated on its own when the objective has leading steps: the states
+        // the whole objective holds in are not the states its core is won from.
+        let core_is_condition = controller_build::is_state_condition(formula, core_node);
+        let own_evaluation = if whole || core_is_condition {
+            None
+        } else if effective_mode != ControllerMode::Projection {
+            let (bits, wm) =
+                self.evaluate_mu_with_witnesses(source, &core_formula, env, options.evaluation)?;
+            Some((bits, Some(wm)))
+        } else {
+            Some((
+                self.evaluate_mu(source, &core_formula, env, options.evaluation)?,
+                None,
+            ))
+        };
+        let core = if core_is_condition {
+            // A state condition: once it is checked nothing more is asked of the run.
+            None
+        } else {
+            let (winning, witnesses) = match &own_evaluation {
+                Some((bits, wm)) => (bits, wm.as_ref()),
+                None => (&keep_bits, witness_map.as_ref()),
             };
-            let new_state = builder
-                .state_with_name(name)
-                .ok_or(ContextError::Controller(CltsError::IdOverflow {
-                    kind: "state",
-                    value: usize::MAX,
-                }))?;
-
-            if clts.initial_states().contains(&state) {
-                builder.initial_state_id(new_state);
-            }
-
-            let vars = clts.state_variables(state);
-            builder.with_variables_for_state(new_state, vars.iter().map(|s| s.as_str()));
-
-            // Preserve structured signal valuations (e.g. `grant0 = 1`) onto the
-            // controller state — the RTL emitter derives Moore outputs from them, and
-            // counterexample/counterstrategy traces read them.
-            if let Some(valuation) = clts.state_valuation(state) {
-                builder.with_valuation_for_state(new_state, valuation.clone());
-            }
-
-            mapping.insert(state, new_state);
-        }
-
-        for (original, mapped) in &mapping {
-            match effective_mode {
-                ControllerMode::Functional | ControllerMode::SignatureMemory => {
-                    // Functional / SignatureMemory mode: for each state, pick
-                    // ONE controllable transition whose target has the best
-                    // (smallest) signature. All uncontrollable transitions
-                    // are always kept. SignatureMemory differs only in that
-                    // state names are annotated with the iteration-rank
-                    // signature (handled in the mapping construction above).
-                    //
-                    // SOUNDNESS: The signature ordering ensures liveness progress —
-                    // following signature-decreasing transitions guarantees all mu
-                    // obligations are eventually satisfied. This is the memoryless-
-                    // on-product strategy projected to the plant with signatures as
-                    // the memory component (Zielonka 1998; Bruse-Friedmann-Lange
-                    // SPIN 2016).
-                    let wm = witness_map.as_ref().unwrap();
-                    let mut best_sig: Option<crate::mu_calculus::Signature> = None;
-                    let mut best_trans_idx: Option<usize> = None;
-
-                    for (idx, transition) in clts.outgoing(*original).iter().enumerate() {
-                        if let Some(&target_mapped) = mapping.get(&transition.target()) {
-                            if transition.is_controllable(clts) {
-                                let target_sig =
-                                    wm.signature(transition.target().index(), &nesting);
-                                if best_sig.as_ref().is_none_or(|bs| target_sig < *bs) {
-                                    best_sig = Some(target_sig);
-                                    best_trans_idx = Some(idx);
-                                }
-                            } else {
-                                // Always keep uncontrollable transitions
-                                builder.transition_ids(*mapped, transition.labels(), target_mapped);
-                            }
-                        }
-                    }
-                    // mununu#1412 — under the opt-in reading the controller idles rather than
-                    // take a move that worsens its rank: a state the evaluation kept by idling
-                    // (it must STAY where it is) has no controllable move of rank at most its
-                    // own, and a state kept by a real move always has one.
-                    // SOUNDNESS: pinned by `x1412_functional_idles_rather_than_leave`
-                    // (tests/ctxdsl/synth_may_disable_all_1412.rs).
-                    if may_disable_all
-                        && best_sig
-                            .as_ref()
-                            .is_some_and(|best| *best > wm.signature(original.index(), &nesting))
-                    {
-                        best_trans_idx = None;
-                    }
-                    if let Some(idx) = best_trans_idx {
-                        let transition = &clts.outgoing(*original)[idx];
-                        let target_mapped = mapping[&transition.target()];
-                        builder.transition_ids(*mapped, transition.labels(), target_mapped);
-                    }
-                }
-                ControllerMode::Permissive => {
-                    // Permissive mode: keep ALL controllable transitions whose target
-                    // has a signature that is ≤ the source's signature. This is the
-                    // maximally permissive supervisor (Ramadge-Wonham canonical).
-                    // Nondeterministic but composable with other supervisors.
-                    let wm = witness_map.as_ref().unwrap();
-                    let source_sig = wm.signature(original.index(), &nesting);
-
-                    for transition in clts.outgoing(*original) {
-                        if let Some(&target_mapped) = mapping.get(&transition.target()) {
-                            if transition.is_controllable(clts) {
-                                let target_sig =
-                                    wm.signature(transition.target().index(), &nesting);
-                                if target_sig <= source_sig {
-                                    builder.transition_ids(
-                                        *mapped,
-                                        transition.labels(),
-                                        target_mapped,
-                                    );
-                                }
-                            } else {
-                                // Always keep uncontrollable transitions
-                                builder.transition_ids(*mapped, transition.labels(), target_mapped);
-                            }
-                        }
-                    }
-                }
-                ControllerMode::Projection => {
-                    // Projection mode: keep all transitions between winning states
-                    for transition in clts.outgoing(*original) {
-                        if let Some(&target_mapped) = mapping.get(&transition.target()) {
-                            builder.transition_ids(*mapped, transition.labels(), target_mapped);
-                        }
-                    }
-                }
-                ControllerMode::ProductGame | ControllerMode::ParityGame => {
-                    // Both modes are handled by their early-return branches above.
-                    unreachable!("ProductGame/ParityGame return before reaching this loop");
-                }
-                ControllerMode::Gr1 => {
-                    // Rejected at function entry (needs the structured LTL spec).
-                    unreachable!("Gr1 returns an error before reaching this loop");
-                }
-            }
-        }
-
-        // mununu#1353 — the plant's alphabet with its classes: a step the controller disables is
-        // still in its alphabet, so composed with the plant it blocks that step; with none, every
-        // label was unclassified and a disabled one interleaved freely.
-        builder.declare_alphabet_of(clts);
-        let mut controller = builder.build().map_err(ContextError::Controller)?;
-        let mut origin = vec![None; controller.state_count()];
-        for (plant_state, mapped) in &mapping {
-            if let Some(slot) = origin.get_mut(mapped.index()) {
-                *slot = Some(*plant_state);
-            }
-        }
-        // Every controller state was created from one plant state above; a gap would make
-        // the check refuse the controller rather than read a wrong state.
-        let origin: Vec<StateId<DefaultStateIdx>> = origin.into_iter().flatten().collect();
-        let check = self.check_closed_loop(
-            source,
+            let reached = if whole {
+                visited.clone()
+            } else {
+                controller_build::core_states(clts, &leading, winning, &initial)
+            };
+            // Fixpoint nesting order, for rank-based selection (`functional`,
+            // `signature-memory`, `permissive`) and the obligation memory of `product-game`.
+            let nesting = core_formula.fixpoint_nesting_order();
+            let obligations = core_formula.mu_obligations();
+            Some(controller_build::build_core(
+                clts,
+                effective_mode,
+                &controller_build::Solved {
+                    winning,
+                    reached: &reached,
+                    witnesses,
+                    nesting: &nesting,
+                    obligations: &obligations,
+                },
+                may_disable_all,
+            ))
+        };
+        let mut controller = controller_build::assemble(
             clts,
-            formula,
-            env,
-            options.evaluation,
-            &controller,
-            &origin,
+            effective_mode,
+            &leading,
+            core.as_ref(),
+            &initial,
             may_disable_all,
-        );
-        record_controller_check(&mut diagnostics, check, effective_mode, formula, &options);
-        if may_disable_all {
-            report_disabled_controllable_moves(&mut diagnostics, clts, &visited, |state| {
-                mapping.get(&state).is_some_and(|mapped| {
-                    controller
-                        .outgoing(*mapped)
-                        .iter()
-                        .any(|t| t.is_controllable(&controller))
-                })
-            });
-        }
+        )?;
+        let built_states = controller.state_count();
 
         diagnostics
             .messages
             .push(format!("Controller mode: `{}`.", effective_mode.name()));
-        diagnostics.messages.push(format!(
-            "Controller realizable: retained {} of {} states.",
-            mapping.len(),
-            clts.state_count()
-        ));
+        let mut minimization_messages = Vec::new();
+        if options.minimize
+            && let Some((minimized, report)) = self.minimise_controller(&controller)?
+        {
+            if report.removed_states > 0 || report.removed_transitions > 0 {
+                minimization_messages.push(format!(
+                    "Controller minimization removed {} state(s) and {} transition(s).",
+                    report.removed_states, report.removed_transitions
+                ));
+            }
+            if !report.merged_states.is_empty() {
+                minimization_messages.push(format!(
+                    "Merged states: {}.",
+                    report.merged_states.join(", ")
+                ));
+            }
+            diagnostics.minimization = Some(report.clone());
+            controller = minimized;
+        }
+
+        // The check reads the controller that is returned (after minimisation), composed
+        // with the plant.
+        let closed = self.check_closed_loop(
+            source,
+            formula,
+            env,
+            options.evaluation,
+            &controller,
+            may_disable_all,
+        );
+        record_controller_check(
+            &mut diagnostics,
+            closed.check.clone(),
+            closed.why.as_deref(),
+            effective_mode,
+            &options,
+        );
+        if closed.check == ControllerCheck::Violates {
+            // The maintainer's ruling of 2026-12-30 (mununu#1471): a controller that fails
+            // its check is withheld, and `realizable` is not stated on its own.
+            return self.withheld(diagnostics);
+        }
+        if may_disable_all {
+            diagnostics.all_controllable_disabled = closed.all_controllable_disabled;
+            diagnostics.closed_loop_deadlocks = closed.closed_loop_deadlocks;
+            if !diagnostics.all_controllable_disabled.is_empty() {
+                diagnostics.messages.push(format!(
+                    "The controller disables every controllable move in: {}.",
+                    diagnostics.all_controllable_disabled.join(", ")
+                ));
+            }
+            if !diagnostics.closed_loop_deadlocks.is_empty() {
+                diagnostics.messages.push(format!(
+                    "The closed loop can stop (no move at all) in: {}. may_disable_all accepts \
+                     this for a safety objective; to rule it out, ask for progress in the \
+                     formula.",
+                    diagnostics.closed_loop_deadlocks.join(", ")
+                ));
+            }
+        }
+
+        if effective_mode == ControllerMode::ProductGame {
+            diagnostics.messages.push(format!(
+                "Product-game controller: {} states across {} mu-obligation(s).",
+                built_states,
+                formula.mu_obligations().len().max(1)
+            ));
+        } else {
+            diagnostics.messages.push(format!(
+                "Controller realizable: {} states over the plant's {}.",
+                built_states,
+                clts.state_count()
+            ));
+        }
         if !violating_initials.is_empty() {
             enrich_diagnostics_for_excluded_initials(
                 &mut diagnostics,
@@ -1112,28 +1000,43 @@ impl Context {
                 diagnostics.deadlock_traces = deadlock_traces;
             }
         }
-        if options.minimize
-            && let Some((minimized, report)) = self.minimise_controller(&controller)?
-        {
-            if report.removed_states > 0 || report.removed_transitions > 0 {
-                diagnostics.messages.push(format!(
-                    "Controller minimization removed {} state(s) and {} transition(s).",
-                    report.removed_states, report.removed_transitions
-                ));
-            }
-            if !report.merged_states.is_empty() {
-                diagnostics.messages.push(format!(
-                    "Merged states: {}.",
-                    report.merged_states.join(", ")
-                ));
-            }
-            diagnostics.minimization = Some(report.clone());
-            controller = minimized;
-        }
+        diagnostics.messages.extend(minimization_messages);
         Ok(ControllerSynthesis {
             controller,
             not_decided: None,
+            withheld: false,
             realizable: true,
+            diagnostics,
+        })
+    }
+
+    /// The result of a synthesis whose controller failed its closed-loop check (the
+    /// maintainer's ruling of 2026-12-30, mununu#1471): the controller is not handed out, the
+    /// run is not decided, and the reason is the note [`record_controller_check`] wrote.
+    fn withheld(
+        &self,
+        mut diagnostics: ControllerDiagnostics,
+    ) -> Result<ControllerSynthesis, ContextError> {
+        let reason = diagnostics
+            .notes
+            .iter()
+            .find(|note| note.kind == NOTE_CONTROLLER_DOES_NOT_ENFORCE)
+            .map(|note| note.detail.clone())
+            .unwrap_or_else(|| {
+                "Not decided: the controller that was built failed its closed-loop check and \
+                 is withheld."
+                    .to_owned()
+            });
+        // What described the withheld controller is not reported as a result.
+        diagnostics.minimization = None;
+        let controller = CltsBuilder::with_label_store(self.label_store.clone())
+            .build()
+            .map_err(ContextError::Controller)?;
+        Ok(ControllerSynthesis {
+            controller,
+            realizable: false,
+            not_decided: Some(reason),
+            withheld: true,
             diagnostics,
         })
     }
@@ -1678,23 +1581,21 @@ impl ControllerMode {
     ///   progress rank. `projection` there keeps every move between winning states, among them
     ///   moves that never make progress (mununu#1433: `Work -> Stuck` under
     ///   `G (Work -> F Idle)`).
-    /// - Two or more least fixpoints (two recurrences in one `nu`): `product-game`, whose
-    ///   controller remembers which obligation it is serving; one move per plant state cannot
-    ///   serve two goals in turn. Under `may_disable_all` that mode refuses a least fixpoint,
-    ///   so the default there is `functional`, and the closed-loop check reports the
-    ///   controller when it does not enforce the objective.
+    /// - Two or more least fixpoints (two recurrences in one `nu`): `functional` first too
+    ///   (the maintainer's ruling of 2026-12-30), kept when its controller passes the
+    ///   closed-loop check; otherwise `product-game`, whose controller remembers which
+    ///   obligation it is serving, is the next mode tried (it refuses a least fixpoint under
+    ///   `may_disable_all`, and is skipped there).
     ///
     /// `parity-game` refuses `may_disable_all` and is held to no agreement with the other
     /// modes yet (mununu#1420), so it is never the default. Whatever mode runs, the controller
     /// is then checked in closed loop ([`Context::check_closed_loop`]); the rule is measured
     /// per objective shape by `x1433_every_mode_enforces_the_objective_or_says_it_does_not`
     /// (`tests/ctxdsl`).
-    pub fn default_for(formula: &Formula, may_disable_all: bool) -> Self {
+    pub fn default_for(formula: &Formula, _may_disable_all: bool) -> Self {
         match formula.mu_obligations().len() {
             0 => ControllerMode::Projection,
-            1 => ControllerMode::Functional,
-            _ if may_disable_all => ControllerMode::Functional,
-            _ => ControllerMode::ProductGame,
+            _ => ControllerMode::Functional,
         }
     }
 
@@ -1775,26 +1676,6 @@ pub enum SynthesisSurface {
 }
 
 impl SynthesisSurface {
-    /// How this surface asks for the controller mode `mode` (mununu#1433). A `controller`
-    /// declaration names no mode, so there the mode is always the default for its objective.
-    fn controller_mode_remedy(self, mode: ControllerMode) -> String {
-        match self {
-            SynthesisSurface::Model => format!(
-                "a `controller` declaration is always built in the default mode; a caller of \
-                 the library asks for `{}` by name",
-                mode.name()
-            ),
-            SynthesisSurface::Cli => format!(
-                "pass `--controller-mode {}`, or leave the flag out",
-                mode.name()
-            ),
-            SynthesisSurface::Api => format!(
-                "set `options.controller_mode` to `\"{}\"` in the request, or leave it out",
-                mode.name()
-            ),
-        }
-    }
-
     /// How this surface asks for no mode in particular (mununu#1433).
     fn no_mode_remedy(self) -> &'static str {
         match self {
@@ -1869,10 +1750,16 @@ pub struct ControllerSynthesis {
     pub controller: Clts<DefaultStateIdx, DefaultLabelIdx>,
     /// A controller exists. `false` with `not_decided` set is NOT "no controller exists".
     pub realizable: bool,
-    /// mununu#1427 — synthesis gave no answer, and why (an `ltl` objective it has no game
-    /// reading for). `realizable` is `false` and the controller is empty; a surface reports
-    /// the run as not decided (`unknown`), never as unrealizable.
+    /// Synthesis gave no answer, and why: an `ltl` objective it has no game reading for
+    /// (mununu#1427), or a controller that failed its closed-loop check ([`Self::withheld`],
+    /// mununu#1471). `realizable` is `false` and the controller is empty; a surface reports
+    /// the run as not decided (`unknown`), never as unrealizable, and states no `realizable`.
     pub not_decided: Option<String>,
+    /// mununu#1471 — a controller was built and failed its closed-loop check on the plant
+    /// composed with it, so it is not handed out: `controller` is empty, `not_decided` says
+    /// why, and `diagnostics.controller_check` is `violates`. With no mode named this is the
+    /// result only when every mode's controller failed.
+    pub withheld: bool,
     pub diagnostics: ControllerDiagnostics,
 }
 
@@ -1888,6 +1775,13 @@ impl ControllerSynthesis {
             (None, true) => "holds",
             (None, false) => "violated",
         }
+    }
+
+    /// `realizable` as a report states it: the answer where the run decided, nothing where it
+    /// did not (mununu#1471: a `realizable: false` beside an abstention reads as "no
+    /// controller exists").
+    pub fn realizable_stated(&self) -> Option<bool> {
+        self.not_decided.is_none().then_some(self.realizable)
     }
 }
 
@@ -1968,6 +1862,11 @@ pub struct ControllerDiagnostics {
         serialize_with = "serialize_controller_check"
     )]
     pub controller_check: Option<ControllerCheck>,
+    /// With no mode named: the modes whose controller was built before the one returned and
+    /// failed the closed-loop check, in the order tried; when no controller is returned,
+    /// every mode tried. Empty when the first mode's controller passed, and for a named mode.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub controller_modes_failed: Vec<&'static str>,
     /// What the answer is read with, typed ([`SynthesisNote`]): the reading the synthesis ran
     /// under and what the formula could not have asked. Filled where the fact is established;
     /// each surface prints the list as the report's top-level `notes`, which is where the
@@ -2742,56 +2641,43 @@ fn refuse_may_disable_all_where_unsupported(
 }
 
 /// mununu#1433 — records the mode that ran and what the closed-loop check of its controller
-/// found, on the diagnostics every surface reads. A controller that does not enforce the
-/// objective, and one the check did not read, each get a typed note and the same text among
-/// the messages; a remedy is named in the words of the surface that asked.
+/// found, on the diagnostics every surface reads. A controller that failed the check (`why`
+/// says how) and one the check did not read each get a typed note and the same text among the
+/// messages; a remedy is named in the words of the surface that asked.
 fn record_controller_check(
     diagnostics: &mut ControllerDiagnostics,
     check: ControllerCheck,
+    why: Option<&str>,
     mode: ControllerMode,
-    formula: &Formula,
     options: &ControllerSynthesisOptions<'_>,
 ) {
-    let default = ControllerMode::default_for(formula, options.may_disable_all);
     let note = match &check {
         ControllerCheck::Enforces => None,
-        ControllerCheck::Violates => {
-            let remedy = if mode == default {
-                format!(
-                    "`{}` is the mode chosen first for this objective. With no mode named, the \
-                     other modes are tried when its controller fails this check: {}.",
-                    mode.name(),
-                    options.surface.no_mode_remedy()
-                )
-            } else {
-                format!(
-                    "The default mode for this objective is `{}`, and its controller is checked \
-                     the same way: {}.",
-                    default.name(),
-                    options.surface.controller_mode_remedy(default)
-                )
-            };
-            Some(SynthesisNote {
-                kind: NOTE_CONTROLLER_DOES_NOT_ENFORCE.to_owned(),
-                level: crate::run_verdict::SOUNDNESS_CAVEAT.to_owned(),
-                summary: format!(
-                    "the controller of mode `{}` does not enforce the objective",
-                    mode.name()
-                ),
-                detail: format!(
-                    "A controller exists, but the one built in mode `{}` is not it: it leaves a \
-                     run that violates the objective (checked on the controller in closed \
-                     loop, the objective read over every run it leaves). {remedy}",
-                    mode.name()
-                ),
-            })
-        }
+        ControllerCheck::Violates => Some(SynthesisNote {
+            kind: NOTE_CONTROLLER_DOES_NOT_ENFORCE.to_owned(),
+            level: crate::run_verdict::SOUNDNESS_CAVEAT.to_owned(),
+            summary: format!(
+                "the controller built in mode `{}` failed its closed-loop check and is \
+                 withheld; realizability is not decided",
+                mode.name()
+            ),
+            detail: format!(
+                "Not decided. A controller was built in mode `{}` and failed its check on the \
+                 plant composed with it: {}. It is withheld, and realizability is not stated: \
+                 the game is won state by state, which does not show that one controller wins \
+                 it. With no mode named, every mode is tried and the first controller that \
+                 passes the check is returned: {}.",
+                mode.name(),
+                why.unwrap_or("a run of the closed loop violates the objective"),
+                options.surface.no_mode_remedy()
+            ),
+        }),
         ControllerCheck::NotChecked(why) => {
             let remedy = if mode == ControllerMode::ParityGame {
                 format!(
                     "The modes {} build a controller the check reads: {}.",
                     CHECKED_MODES,
-                    options.surface.controller_mode_remedy(default)
+                    options.surface.no_mode_remedy()
                 )
             } else {
                 "A mununu limitation; nothing is wrong with the model.".to_owned()
@@ -2800,12 +2686,15 @@ fn record_controller_check(
                 kind: NOTE_CONTROLLER_NOT_CHECKED.to_owned(),
                 level: crate::run_verdict::SCOPE_CAVEAT.to_owned(),
                 summary: format!(
-                    "the controller of mode `{}` was not checked against the objective",
+                    "the controller of mode `{}` was not checked against the objective, so \
+                     the strict reading of this run is `unknown`",
                     mode.name()
                 ),
                 detail: format!(
-                    "The controller was not checked against the objective in closed loop: \
-                     {why}. The realizability answer does not depend on the check. {remedy}"
+                    "The controller was not checked against the objective on the plant \
+                     composed with it: {why}. The answer `realizable` stands on the game \
+                     alone; the controller returned is not shown to enforce the objective. \
+                     {remedy}"
                 ),
             })
         }
@@ -2828,28 +2717,40 @@ const DEFAULT_FALLBACKS: [ControllerMode; 4] = [
     ControllerMode::Projection,
 ];
 
-/// mununu#1433 — with no mode named, every candidate mode built a controller that fails the
-/// check: the note of the first one says so, in place of a remedy that does not exist.
+/// mununu#1471 — with no mode named, every candidate mode built a controller that failed the
+/// check: the withheld result of the first one says so, in place of a remedy that does not
+/// exist, and names every mode tried.
 fn no_mode_enforces(
-    diagnostics: &mut ControllerDiagnostics,
+    synthesis: &mut ControllerSynthesis,
     first: ControllerMode,
-    tried: &[&str],
+    failed: Vec<&'static str>,
 ) {
-    let modes = tried
+    let modes = failed
         .iter()
         .map(|mode| format!("`{mode}`"))
         .collect::<Vec<_>>()
         .join(", ");
+    let first_reason = synthesis
+        .not_decided
+        .as_deref()
+        .and_then(|text| {
+            let from = text.find("composed with it: ")? + "composed with it: ".len();
+            let to = text.find(". It is withheld")?;
+            text.get(from..to)
+        })
+        .unwrap_or("a run of the closed loop violates the objective")
+        .to_owned();
     let detail = format!(
-        "The objective is reported realizable, but no mode builds a controller that enforces \
-         it: each of {modes} leaves a run that violates the objective (checked on each \
-         controller in closed loop, the objective read over every run it leaves). The \
-         controller returned is the one of mode `{}`. A mununu limitation: either the mode \
-         that would enforce this objective is missing, or the formula, which is evaluated \
-         state by state, accepts a plant on which no single controller wins; synthesis does \
-         not tell the two apart, and no option of this request changes it.",
+        "Not decided. No mode builds a controller that passes the closed-loop check: each of \
+         {modes} built one, and each failed the check on the plant composed with it (mode \
+         `{}`: {first_reason}). They are withheld, and realizability is not stated. Either no \
+         controller exists (the game is won state by state, which accepts some plants on \
+         which no single controller wins, and a controller sees the plant's labels, not \
+         which target of a label was taken), or these modes do not build it; synthesis does \
+         not tell the two apart. A mununu limitation: no option of this request changes it.",
         first.name()
     );
+    let diagnostics = &mut synthesis.diagnostics;
     for note in &mut diagnostics.notes {
         if note.kind != NOTE_CONTROLLER_DOES_NOT_ENFORCE {
             continue;
@@ -2859,9 +2760,13 @@ fn no_mode_enforces(
                 message.clone_from(&detail);
             }
         }
-        note.summary = "no mode builds a controller that enforces the objective".to_owned();
+        note.summary = "no mode builds a controller that passes the closed-loop check; \
+                        realizability is not decided"
+            .to_owned();
         note.detail.clone_from(&detail);
     }
+    diagnostics.controller_modes_failed = failed;
+    synthesis.not_decided = Some(detail);
 }
 
 /// The modes whose controller the closed-loop check reads, as a message lists them.
@@ -2921,175 +2826,6 @@ fn note_may_disable_all(diagnostics: &mut ControllerDiagnostics, formula: &Formu
             .collect::<Vec<_>>()
             .join(" "),
     ));
-}
-
-/// mununu#1412 — under the opt-in reading, the reachable winning plant states in which the
-/// plant has a controllable move and the controller keeps none (`keeps_controllable` says
-/// whether it keeps one), and those of them where the plant has no uncontrollable move either.
-fn report_disabled_controllable_moves(
-    diagnostics: &mut ControllerDiagnostics,
-    clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
-    visited: &BitVec<usize, Lsb0>,
-    keeps_controllable: impl Fn(StateId<DefaultStateIdx>) -> bool,
-) {
-    for state in clts.states() {
-        if !visited.get(state.index()).is_some_and(|bit| *bit) {
-            continue;
-        }
-        let outgoing = clts.outgoing(state);
-        if !outgoing.iter().any(|t| t.is_controllable(clts)) || keeps_controllable(state) {
-            continue;
-        }
-        let name = clts.state_name(state).unwrap_or("state").to_owned();
-        if outgoing.iter().all(|t| t.is_controllable(clts)) {
-            diagnostics.closed_loop_deadlocks.push(name.clone());
-        }
-        diagnostics.all_controllable_disabled.push(name);
-    }
-    if !diagnostics.all_controllable_disabled.is_empty() {
-        diagnostics.messages.push(format!(
-            "The controller disables every controllable move in: {}.",
-            diagnostics.all_controllable_disabled.join(", ")
-        ));
-    }
-    if !diagnostics.closed_loop_deadlocks.is_empty() {
-        diagnostics.messages.push(format!(
-            "The closed loop can stop (no move at all) in: {}. may_disable_all accepts this for \
-             a safety objective; to rule it out, ask for progress in the formula.",
-            diagnostics.closed_loop_deadlocks.join(", ")
-        ));
-    }
-}
-
-/// A controller and, per controller state, the plant state it stands on.
-type ControllerWithOrigin = (
-    Clts<DefaultStateIdx, DefaultLabelIdx>,
-    Vec<StateId<DefaultStateIdx>>,
-);
-
-fn build_product_game_controller(
-    clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
-    visited: &BitVec<usize, Lsb0>,
-    wm: &crate::mu_calculus::WitnessMap,
-    formula: &Formula,
-    nesting: &[(crate::mu_calculus::FormulaVarId, bool)],
-) -> Result<ControllerWithOrigin, ContextError> {
-    let obligations = formula.mu_obligations();
-    let n_obligs = obligations.len().max(1);
-
-    // mununu#1353 — the product controller copies the plant's steps by label id: over the
-    // plant's own labels, not the context's shared store (see `synthesise_controller_with_options`).
-    let mut builder = CltsBuilder::with_label_store(
-        clts.label_store_builder()
-            .map_err(ContextError::Controller)?,
-    );
-    let mut mapping: HashMap<(StateId<DefaultStateIdx>, usize), StateId<DefaultStateIdx>> =
-        HashMap::new();
-
-    // Allocate one product state per (winning_plant_state, oblig_idx)
-    let retained_plant = visited.iter().filter(|bit| **bit).count();
-    builder.reserve_states(retained_plant * n_obligs);
-
-    for state in clts.states() {
-        if !visited.get(state.index()).is_some_and(|bit| *bit) {
-            continue;
-        }
-        let base_name = clts.state_name(state).unwrap_or("state").to_owned();
-        for oblig_idx in 0..n_obligs {
-            let name = format!("{base_name}__pg_{oblig_idx}");
-            let new_state = builder
-                .state_with_name(name)
-                .ok_or(ContextError::Controller(CltsError::IdOverflow {
-                    kind: "state",
-                    value: usize::MAX,
-                }))?;
-            // Initial product state: every plant initial paired with oblig_idx = 0.
-            if oblig_idx == 0 && clts.initial_states().contains(&state) {
-                builder.initial_state_id(new_state);
-            }
-            let vars = clts.state_variables(state);
-            builder.with_variables_for_state(new_state, vars.iter().map(|s| s.as_str()));
-            mapping.insert((state, oblig_idx), new_state);
-        }
-    }
-
-    // Helper: rank for the given mu-obligation at a state (None = no obligations).
-    let rank_for_oblig = |state_idx: usize, oblig_idx: usize| -> usize {
-        if obligations.is_empty() {
-            0
-        } else {
-            let var = obligations[oblig_idx];
-            wm.iteration_ranks.get_rank(var, state_idx)
-        }
-    };
-
-    // For each product state, emit transitions according to the strategy
-    for ((original, oblig_idx), mapped) in &mapping {
-        let source_oblig_rank = rank_for_oblig(original.index(), *oblig_idx);
-        // Advance memory if the current obligation is already satisfied at the source: the
-        // state entered the obligation's fixpoint in its first iteration, which is rank 1
-        // (iterations count from 1). mununu#1433: the test was `== 0`, which no state meets, so
-        // the memory never advanced and the controller served its first obligation only.
-        // SOUNDNESS: pinned by the row "two recurrences" of
-        // `x1433_every_mode_enforces_the_objective_or_says_it_does_not` (`tests/ctxdsl`).
-        let next_oblig = if source_oblig_rank <= 1 {
-            (oblig_idx + 1) % n_obligs
-        } else {
-            *oblig_idx
-        };
-
-        // Track the best controllable transition for this product state
-        let mut best_score: Option<(usize, crate::mu_calculus::Signature)> = None;
-        let mut best_trans_idx: Option<usize> = None;
-
-        for (idx, transition) in clts.outgoing(*original).iter().enumerate() {
-            let target_plant = transition.target();
-            let target_in_winning = visited.get(target_plant.index()).is_some_and(|bit| *bit);
-            if !target_in_winning {
-                continue;
-            }
-            let target_mapped = match mapping.get(&(target_plant, next_oblig)) {
-                Some(id) => *id,
-                None => continue,
-            };
-
-            if transition.is_controllable(clts) {
-                // Score: prefer the smallest rank for the active obligation,
-                // tie-break on full signature lex order (preserves outer-mu
-                // non-increase). When source rank is 0 we've already advanced
-                // memory; score against `next_oblig`'s rank instead.
-                let target_oblig_rank = rank_for_oblig(target_plant.index(), next_oblig);
-                let target_full_sig = wm.signature(target_plant.index(), nesting);
-                let score = (target_oblig_rank, target_full_sig);
-                if best_score.as_ref().is_none_or(|s| score < *s) {
-                    best_score = Some(score);
-                    best_trans_idx = Some(idx);
-                }
-            } else {
-                // Uncontrollable transitions are always kept
-                builder.transition_ids(*mapped, transition.labels(), target_mapped);
-            }
-        }
-
-        if let Some(idx) = best_trans_idx {
-            let transition = &clts.outgoing(*original)[idx];
-            let target_plant = transition.target();
-            let target_mapped = mapping[&(target_plant, next_oblig)];
-            builder.transition_ids(*mapped, transition.labels(), target_mapped);
-        }
-    }
-
-    // mununu#1353 — the plant's alphabet with its classes (see `synthesise_controller_with_options`).
-    builder.declare_alphabet_of(clts);
-    let controller = builder.build().map_err(ContextError::Controller)?;
-    // mununu#1433 — the plant state each product state stands on, for the closed-loop check.
-    let mut origin = vec![None; controller.state_count()];
-    for ((plant_state, _), mapped) in &mapping {
-        if let Some(slot) = origin.get_mut(mapped.index()) {
-            *slot = Some(*plant_state);
-        }
-    }
-    Ok((controller, origin.into_iter().flatten().collect()))
 }
 
 /// Build a parity-game controller for `ControllerMode::ParityGame`.
@@ -3902,12 +3638,16 @@ context paths {{
         let mut builder = Clts::builder();
         let step = builder.labels().intern(["step"])?;
         let wait = builder.labels().intern(["wait"])?;
+        // Two labels out of `init`: a controller is deterministic over labels, so two targets of
+        // one label would be one controller state from the start (mununu#1470) and leave
+        // minimisation nothing to merge.
+        let skip = builder.labels().intern(["skip"])?;
         builder.state("init");
         builder.initial("init");
         builder.state("idle_a");
         builder.state("idle_b");
         builder.transition("init", &[step], "idle_a");
-        builder.transition("init", &[step], "idle_b");
+        builder.transition("init", &[skip], "idle_b");
         builder.transition("idle_a", &[wait], "idle_a");
         builder.transition("idle_b", &[wait], "idle_b");
         let plant = builder.build()?;
@@ -3970,6 +3710,7 @@ context paths {{
             counterexample_trace: Some(vec!["s2".into(), "s3".into()]),
             deadlock_traces: vec![vec!["s3".into()]],
             counterstrategy_traces: vec![vec!["s2".into(), "s3".into()]],
+            controller_modes_failed: Vec::new(),
             minimization: None,
             proof_obligations: vec![ProofObligation {
                 state: "s2".into(),

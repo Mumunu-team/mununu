@@ -86,8 +86,9 @@ mod api_unread_fields_865 {
         let on = context_synthesize_handler(Json(ask(true)))
             .await
             .expect("synthesis runs");
-        assert!(
-            !on.0.realizable,
+        assert_eq!(
+            on.0.realizable,
+            Some(false),
             "the model is unrealizable by construction"
         );
         assert!(on.0.counterstrategy.is_some(), "on: computed");

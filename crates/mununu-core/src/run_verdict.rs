@@ -631,9 +631,12 @@ impl RunVerdict {
                     report,
                     &[crate::adapter::btor2::held_in_reset::RESET_TIED_NOT_DECLARED],
                 ),
-                controller_does_not_enforce: note_summary(
+                controller_not_shown: note_summary(
                     report,
-                    &[crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE],
+                    &[
+                        crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE,
+                        crate::context::NOTE_CONTROLLER_NOT_CHECKED,
+                    ],
                 ),
             },
         );
@@ -929,9 +932,9 @@ struct StrictRows<'a> {
     /// The summary of the report's `reset-tied-not-declared` note, when it has one
     /// (mununu#1431).
     tied_not_declared: Option<String>,
-    /// The summary of the report's `controller-does-not-enforce` note, when it has one
-    /// (mununu#1433).
-    controller_does_not_enforce: Option<String>,
+    /// The summary of the report's `controller-does-not-enforce` or `controller-not-checked`
+    /// note, when it has one (mununu#1433, mununu#1420).
+    controller_not_shown: Option<String>,
 }
 
 /// mununu#1410 — the strict reading of a run's outcome, and the reason when it differs. The one
@@ -948,19 +951,22 @@ struct StrictRows<'a> {
 /// | RTL, no reset declared | `violated` otherwise | `violated` |
 /// | RTL, no reset declared | `unknown`, `skipped` | the same |
 /// | any, with a `reset-tied-not-declared` note (mununu#1431) | `holds` | `unknown` |
-/// | synthesis, with a `controller-does-not-enforce` note (mununu#1433) | `holds` | `unknown` |
+/// | synthesis, with a `controller-does-not-enforce` or `controller-not-checked` note (mununu#1433, mununu#1420) | `holds` | `unknown` |
 ///
 /// A reset tied with a pin is not a declaration: `resets` is what counts. A pin that holds the
 /// design in reset is caught where the verdict is computed, on every surface. A pin that holds
 /// a reset of the design at its running level, on a register whose start value that reset
 /// would replace, is the row before last: the report's note is the reason.
 ///
-/// The last row: a synthesis whose objective is realizable and whose returned controller
-/// leaves a run that violates it (the closed-loop check of
-/// [`crate::context::NOTE_CONTROLLER_DOES_NOT_ENFORCE`]). `outcome` stays `holds`, because it
-/// answers "does a controller exist"; a caller that asks for no caveat is asking for a
-/// controller it can use, and the run did not produce one. A `controller-not-checked` note is
-/// a scope caveat like any other: carried in `notes`, it changes neither reading.
+/// The last row: a synthesis that answers `holds` beside a controller that is not shown to
+/// enforce the objective. `controller-not-checked`: the controller returned was not checked
+/// on the plant composed with it (`parity-game`, whose controller is not an automaton over
+/// the plant's labels, mununu#1420; an objective the check does not read). `outcome` stays
+/// `holds`, because it answers "does a controller exist" by the game alone; a caller that asks
+/// for no caveat is asking for a controller it can use, and the run did not show one (the
+/// maintainer's ruling of 2026-12-30). `controller-does-not-enforce` beside `holds` is the
+/// shape of a report written before mununu#1471, where a controller that failed its check was
+/// still returned; a current run withholds it and its outcome is `unknown` already.
 // SOUNDNESS: the reading only ever turns `holds` or `violated` into `unknown`, so it cannot
 // report a property the design violates as holding. The one row it keeps as `holds` with no
 // reset declared is the universal safety assertion, by the argument at [`is_universal_safety`].
@@ -988,10 +994,11 @@ fn strict_reading(
     {
         return (PropertyVerdict::Unknown, Some(reason.clone()));
     }
-    // mununu#1433 — realizable, and the controller the run returned does not enforce the
-    // objective: the strict reading has no controller to stand on.
+    // mununu#1433, mununu#1420 — realizable, and the controller the run returned is not shown
+    // to enforce the objective (it failed the check, or was not checked): the strict reading
+    // has no controller to stand on.
     if outcome == PropertyVerdict::Holds
-        && let Some(reason) = &rows.controller_does_not_enforce
+        && let Some(reason) = &rows.controller_not_shown
     {
         return (PropertyVerdict::Unknown, Some(reason.clone()));
     }
@@ -2197,8 +2204,8 @@ mod tests {
     /// mununu#1433 — a synthesis that is realizable and whose report carries
     /// `controller-does-not-enforce` is a strict `unknown` with the note as the reason:
     /// `outcome` and `realizable` are unchanged, the note is in `notes`. A
-    /// `controller-not-checked` note is carried and changes neither reading, and neither note
-    /// changes an outcome that is not `holds`.
+    /// `controller-not-checked` note does the same (mununu#1420: an unchecked controller is
+    /// not a strict `holds`), and neither note changes an outcome that is not `holds`.
     #[test]
     fn x1433_a_realizable_beside_a_controller_that_does_not_enforce_is_a_strict_unknown() {
         let violates = "the controller of mode `projection` does not enforce the objective";
@@ -2247,10 +2254,17 @@ mod tests {
                 assert_eq!(v.strict_reason, plain.strict_reason, "{outcome}");
             }
 
+            // mununu#1420, the ruling of 2026-12-30: a controller nobody checked does not
+            // read as a strict `holds` either.
             let v = run(json!([not_checked]));
             assert_eq!(v.outcome.as_str(), outcome);
-            assert_eq!(v.strict_outcome, plain.strict_outcome, "{outcome}");
-            assert_eq!(v.strict_reason, plain.strict_reason, "{outcome}");
+            if outcome == "holds" {
+                assert_eq!(v.strict_outcome.as_str(), "unknown");
+                assert_eq!(v.strict_reason.as_deref(), Some(unchecked));
+            } else {
+                assert_eq!(v.strict_outcome, plain.strict_outcome, "{outcome}");
+                assert_eq!(v.strict_reason, plain.strict_reason, "{outcome}");
+            }
             assert!(
                 v.notes.iter().any(|n| n.contains(unchecked)),
                 "{:?}",

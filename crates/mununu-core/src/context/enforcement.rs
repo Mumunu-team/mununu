@@ -17,13 +17,13 @@
 //! evaluation per synthesis, on a system no larger than the controller.
 
 use super::{Context, ContextError};
-use crate::clts::{Clts, DefaultLabelIdx, DefaultStateIdx, StateId};
+use crate::clts::{Clts, CltsBuilder, DefaultLabelIdx, DefaultStateIdx, StateId, Transition};
 use crate::mu_calculus::{
     Control, Environment, EvaluationOptions, Formula, ModalKind, Node, NodeId, VariableGuard,
     evaluate_with_options_and_automaton,
 };
 use bitvec::prelude::{BitVec, Lsb0};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// What the closed-loop check of a controller found (mununu#1433).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,36 +186,291 @@ fn atoms(formula: &Formula) -> BTreeSet<&str> {
         .collect()
 }
 
+/// What the closed-loop check found, with what a report says about it.
+#[derive(Debug)]
+pub(crate) struct ClosedLoop {
+    pub check: ControllerCheck,
+    /// Why the check failed, in the user's words. Set exactly for [`ControllerCheck::Violates`].
+    pub why: Option<String>,
+    /// Under `may_disable_all`: the plant states in which the plant has a controllable move and
+    /// the closed loop leaves none.
+    pub all_controllable_disabled: Vec<String>,
+    /// The states of `all_controllable_disabled` in which the plant has no uncontrollable move
+    /// either, so the closed loop stops there.
+    pub closed_loop_deadlocks: Vec<String>,
+}
+
+impl ClosedLoop {
+    fn not_checked(why: impl Into<String>) -> Self {
+        ClosedLoop {
+            check: ControllerCheck::NotChecked(why.into()),
+            why: None,
+            all_controllable_disabled: Vec::new(),
+            closed_loop_deadlocks: Vec::new(),
+        }
+    }
+}
+
+/// The symbols a transition carries, sorted: the action a composition synchronises on.
+fn symbols(
+    clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+    transition: &Transition<DefaultStateIdx, DefaultLabelIdx>,
+) -> Vec<String> {
+    let mut out: Vec<String> = transition
+        .labels()
+        .iter()
+        .filter_map(|label| clts.label_payload(*label))
+        .flat_map(|payload| payload.iter().cloned())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// One state of the plant composed with the controller.
+type Pair = (StateId<DefaultStateIdx>, StateId<DefaultStateIdx>);
+
 impl Context {
     /// Checks a controller built for `formula` over the plant `source` against the objective,
-    /// in closed loop (mununu#1433).
+    /// on the plant composed with the controller (mununu#1433; the maintainer's ruling of
+    /// 2026-12-30 on mununu#1469 / mununu#1470: the check runs on what a user composes).
     ///
-    /// `origin[c]` is the plant state the controller state `c` stands on. The atoms are
-    /// evaluated on the plant, by the evaluator and the environment that solved the game, and
-    /// carried to the controller's states through `origin`; the steps are the controller's own.
+    /// The composition is the one `asynchronous sys { members [P, C]; }` builds: a move on
+    /// symbols both alphabets hold is taken jointly, by every pair of transitions that carry
+    /// the same shared symbols; a plant move on symbols the controller does not hold is the
+    /// plant's alone. On every reachable state of it the check asks, in this order:
+    ///
+    /// 1. **No uncontrollable move of the plant is blocked.** The controller has a move for
+    ///    every uncontrollable move the plant can make there. A controller that omits one,
+    ///    or has no state for where the plant can go, fails here.
+    /// 2. **The plant is not stopped** (not under `may_disable_all`): where the plant has a
+    ///    controllable move, the composition has one.
+    /// 3. **Every run satisfies the objective**: the objective read over every run
+    ///    ([`every_run_reading`]) holds at every initial state of the composition. The atoms
+    ///    keep the values they have on the plant.
     ///
     /// Never an error: a controller the check cannot read is [`ControllerCheck::NotChecked`]
     /// with the reason.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// SOUNDNESS: with 1 and 2 the composition is the plant with some controllable labels
+    /// withheld per state and nothing else, so a composition that satisfies the every-run
+    /// reading is a closed loop every run of which satisfies the objective. A controller whose
+    /// state does not follow the plant's (a label with two targets, mununu#1469) is read as
+    /// composed, pair by pair. Cases and the tests that pin them: objective shape × mode ×
+    /// `may_disable_all` against the composition `context eval` builds —
+    /// `x1433_every_mode_enforces_the_objective_or_says_it_does_not`; a controller that omits
+    /// an uncontrollable move, has no state for where the plant goes, or stops the plant —
+    /// `x1470_a_controller_that_omits_a_move_of_the_plant_fails_the_check`; a label with two
+    /// targets — `x1469_a_controllable_label_with_two_targets_is_the_plants_choice` (all in
+    /// `tests/ctxdsl`).
     pub(crate) fn check_closed_loop(
         &self,
         source: &str,
-        plant: &Clts<DefaultStateIdx, DefaultLabelIdx>,
         formula: &Formula,
         env: &Environment,
         evaluation: Option<&EvaluationOptions>,
         controller: &Clts<DefaultStateIdx, DefaultLabelIdx>,
-        origin: &[StateId<DefaultStateIdx>],
         may_disable_all: bool,
-    ) -> ControllerCheck {
-        if origin.len() != controller.state_count() {
-            return ControllerCheck::NotChecked(
-                "the controller's states are not states of the plant".to_owned(),
-            );
-        }
+    ) -> ClosedLoop {
+        let Some(plant) = self.clts(source) else {
+            return ClosedLoop::not_checked(format!("no automaton `{source}` to compose with"));
+        };
         let reading = match every_run_reading(formula, may_disable_all.then_some(IDLE_ATOM)) {
             Ok(reading) => reading,
-            Err(why) => return ControllerCheck::NotChecked(why),
+            Err(why) => return ClosedLoop::not_checked(why),
+        };
+        let plant_alphabet: BTreeSet<String> = plant.alphabet().into_iter().collect();
+        let shared: BTreeSet<String> = controller
+            .alphabet()
+            .into_iter()
+            .filter(|symbol| plant_alphabet.contains(symbol))
+            .collect();
+        let shared_of = |all: &[String]| -> Vec<String> {
+            all.iter()
+                .filter(|symbol| shared.contains(*symbol))
+                .cloned()
+                .collect()
+        };
+        // Per controller state: its moves by the shared symbols they carry.
+        let mut controller_moves: Vec<HashMap<Vec<String>, Vec<StateId<DefaultStateIdx>>>> =
+            vec![HashMap::new(); controller.state_count()];
+        for state in controller.states() {
+            for transition in controller.outgoing(state) {
+                let all = symbols(controller, transition);
+                let on_shared = shared_of(&all);
+                if on_shared.len() != all.len() || on_shared.is_empty() {
+                    return ClosedLoop::not_checked(format!(
+                        "the controller has a move on `{}`, which is not a label of the plant",
+                        all.join(", ")
+                    ));
+                }
+                if let Some(moves) = controller_moves.get_mut(state.index()) {
+                    moves
+                        .entry(on_shared)
+                        .or_default()
+                        .push(transition.target());
+                }
+            }
+        }
+
+        let label_store = match plant.label_store_builder() {
+            Ok(store) => store,
+            Err(e) => return ClosedLoop::not_checked(e.to_string()),
+        };
+        let mut builder = CltsBuilder::with_label_store(label_store);
+        let mut ids: HashMap<Pair, StateId<DefaultStateIdx>> = HashMap::new();
+        let mut pairs: Vec<Pair> = Vec::new();
+        let mut queue: VecDeque<Pair> = VecDeque::new();
+        let mut enter = |pair: Pair,
+                         builder: &mut CltsBuilder<DefaultStateIdx, DefaultLabelIdx>,
+                         pairs: &mut Vec<Pair>,
+                         queue: &mut VecDeque<Pair>|
+         -> Option<StateId<DefaultStateIdx>> {
+            if let Some(id) = ids.get(&pair) {
+                return Some(*id);
+            }
+            let id = builder.state_with_name(format!("{}", pairs.len()))?;
+            let variables = plant.state_variables(pair.0);
+            builder.with_variables_for_state(id, variables.iter().map(String::as_str));
+            if let Some(valuation) = plant.state_valuation(pair.0) {
+                builder.with_valuation_for_state(id, valuation.clone());
+            }
+            ids.insert(pair, id);
+            pairs.push(pair);
+            queue.push_back(pair);
+            Some(id)
+        };
+        const TOO_LARGE: &str = "the plant composed with the controller has too many states";
+        for plant_initial in plant.initial_states() {
+            for controller_initial in controller.initial_states() {
+                let Some(id) = enter(
+                    (*plant_initial, *controller_initial),
+                    &mut builder,
+                    &mut pairs,
+                    &mut queue,
+                ) else {
+                    return ClosedLoop::not_checked(TOO_LARGE);
+                };
+                builder.initial_state_id(id);
+            }
+        }
+        if pairs.is_empty() {
+            return ClosedLoop {
+                check: ControllerCheck::Violates,
+                why: Some("the controller has no initial state".to_owned()),
+                all_controllable_disabled: Vec::new(),
+                closed_loop_deadlocks: Vec::new(),
+            };
+        }
+
+        let name = |state: StateId<DefaultStateIdx>| plant.state_name(state).unwrap_or("state");
+        let mut blocked: Option<String> = None;
+        let mut stopped: Vec<StateId<DefaultStateIdx>> = Vec::new();
+        while let Some((plant_state, controller_state)) = queue.pop_front() {
+            let Some(from) = enter(
+                (plant_state, controller_state),
+                &mut builder,
+                &mut pairs,
+                &mut queue,
+            ) else {
+                continue;
+            };
+            let mut plant_has_controllable = false;
+            let mut loop_has_controllable = false;
+            for transition in plant.outgoing(plant_state) {
+                let controllable = transition.is_controllable(plant);
+                plant_has_controllable |= controllable;
+                let all = symbols(plant, transition);
+                let on_shared = shared_of(&all);
+                let partners: Vec<StateId<DefaultStateIdx>> = if on_shared.is_empty() {
+                    // The plant's own move: the controller stays where it is.
+                    vec![controller_state]
+                } else {
+                    controller_moves
+                        .get(controller_state.index())
+                        .and_then(|moves| moves.get(&on_shared))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                if partners.is_empty() && !controllable && blocked.is_none() {
+                    blocked = Some(format!(
+                        "in plant state `{}` the controller (in its state `{}`) has no move for \
+                         the plant's uncontrollable move on `{}` to `{}`, so composed with the \
+                         plant it would block a move it cannot withhold",
+                        name(plant_state),
+                        controller.state_name(controller_state).unwrap_or("state"),
+                        all.join(", "),
+                        name(transition.target()),
+                    ));
+                }
+                for partner in partners {
+                    let Some(to) = enter(
+                        (transition.target(), partner),
+                        &mut builder,
+                        &mut pairs,
+                        &mut queue,
+                    ) else {
+                        return ClosedLoop::not_checked(TOO_LARGE);
+                    };
+                    builder.transition_ids(from, transition.labels(), to);
+                    loop_has_controllable |= controllable;
+                }
+            }
+            if plant_has_controllable && !loop_has_controllable && !stopped.contains(&plant_state) {
+                stopped.push(plant_state);
+            }
+        }
+        stopped.sort_by_key(|state| state.index());
+        let names = |states: &[StateId<DefaultStateIdx>]| -> Vec<String> {
+            states.iter().map(|s| name(*s).to_owned()).collect()
+        };
+        let deadlocks: Vec<StateId<DefaultStateIdx>> = stopped
+            .iter()
+            .copied()
+            .filter(|state| {
+                plant
+                    .outgoing(*state)
+                    .iter()
+                    .all(|t| t.is_controllable(plant))
+            })
+            .collect();
+        let report = |check: ControllerCheck, why: Option<String>| ClosedLoop {
+            check,
+            why,
+            all_controllable_disabled: if may_disable_all {
+                names(&stopped)
+            } else {
+                Vec::new()
+            },
+            closed_loop_deadlocks: if may_disable_all {
+                names(&deadlocks)
+            } else {
+                Vec::new()
+            },
+        };
+        if let Some(why) = blocked {
+            return report(ControllerCheck::Violates, Some(why));
+        }
+        if !may_disable_all && !stopped.is_empty() {
+            return report(
+                ControllerCheck::Violates,
+                Some(format!(
+                    "the controller withholds every controllable move of the plant in {}, where \
+                     the plant has one: composed with the plant it stops it there, which only \
+                     `may_disable_all` allows",
+                    names(&stopped)
+                        .iter()
+                        .map(|n| format!("`{n}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            );
+        }
+
+        builder.declare_alphabet_of(plant);
+        let closed = match builder.build() {
+            Ok(closed) => closed,
+            Err(e) => return ClosedLoop::not_checked(e.to_string()),
         };
         // The same evaluation settings, without the idle step (the reading has no
         // controllable box left) and without the caller's fixpoint seeds and callbacks, which
@@ -225,7 +480,7 @@ impl Context {
             use_partitions: evaluation.is_none_or(|e| e.use_partitions),
             ..EvaluationOptions::default()
         };
-        let count = controller.state_count();
+        let count = closed.state_count();
         let mut closed_env = Environment::new(count);
         for atom in atoms(formula) {
             let one = Formula::new(
@@ -236,14 +491,14 @@ impl Context {
             let on_plant = match self.evaluate_mu(source, &one, env, Some(&options)) {
                 Ok(bits) => bits,
                 Err(ContextError::MuEvaluation(e)) => {
-                    return ControllerCheck::NotChecked(format!(
+                    return ClosedLoop::not_checked(format!(
                         "the atom `{atom}` could not be evaluated ({e})"
                     ));
                 }
-                Err(e) => return ControllerCheck::NotChecked(e.to_string()),
+                Err(e) => return ClosedLoop::not_checked(e.to_string()),
             };
             let mut bits: BitVec<usize, Lsb0> = BitVec::repeat(false, count);
-            for (state, plant_state) in origin.iter().enumerate() {
+            for (state, (plant_state, _)) in pairs.iter().enumerate() {
                 if on_plant.get(plant_state.index()).is_some_and(|bit| *bit) {
                     bits.set(state, true);
                 }
@@ -252,45 +507,51 @@ impl Context {
         }
         if may_disable_all {
             let mut idles: BitVec<usize, Lsb0> = BitVec::repeat(false, count);
-            for state in controller.states() {
-                let Some(plant_state) = origin.get(state.index()) else {
-                    continue;
-                };
+            for (state, (plant_state, _)) in pairs.iter().enumerate() {
                 let plant_has = plant
                     .outgoing(*plant_state)
                     .iter()
                     .any(|t| t.is_controllable(plant));
-                let keeps = controller
-                    .outgoing(state)
-                    .iter()
-                    .any(|t| t.is_controllable(controller));
+                let keeps = StateId::<DefaultStateIdx>::from_index(state).is_some_and(|id| {
+                    closed
+                        .outgoing(id)
+                        .iter()
+                        .any(|t| t.is_controllable(&closed))
+                });
                 if plant_has && !keeps {
-                    idles.set(state.index(), true);
+                    idles.set(state, true);
                 }
             }
             closed_env = closed_env.with_predicate(IDLE_ATOM, idles);
         }
-        let holds = match evaluate_with_options_and_automaton(
-            &reading,
-            controller,
-            &closed_env,
-            &options,
-        ) {
-            Ok(bits) => bits,
-            Err(e) => {
-                return ControllerCheck::NotChecked(format!(
-                    "the objective could not be evaluated on the controller ({e})"
-                ));
-            }
-        };
-        let every_initial_wins = controller
+        let holds =
+            match evaluate_with_options_and_automaton(&reading, &closed, &closed_env, &options) {
+                Ok(bits) => bits,
+                Err(e) => {
+                    return ClosedLoop::not_checked(format!(
+                        "the objective could not be evaluated on the plant composed with the \
+                         controller ({e})"
+                    ));
+                }
+            };
+        let losing = closed
             .initial_states()
             .iter()
-            .all(|state| holds.get(state.index()).is_some_and(|bit| *bit));
-        if every_initial_wins {
-            ControllerCheck::Enforces
-        } else {
-            ControllerCheck::Violates
+            .find(|state| !holds.get(state.index()).is_some_and(|bit| *bit));
+        match losing {
+            None => report(ControllerCheck::Enforces, None),
+            Some(state) => {
+                let start = pairs
+                    .get(state.index())
+                    .map_or("state", |(plant_state, _)| name(*plant_state));
+                report(
+                    ControllerCheck::Violates,
+                    Some(format!(
+                        "the plant composed with the controller has a run from `{start}` that \
+                         violates the objective"
+                    )),
+                )
+            }
         }
     }
 }
@@ -362,6 +623,178 @@ mod tests {
             let formula = parse(body).unwrap_or_else(|e| panic!("{body}: {e:?}"));
             let why = every_run_reading(&formula, None).expect_err(body);
             assert!(why.contains(names), "{body}: {why}");
+        }
+    }
+    /// The plant of the review of mununu#1440 (`go` and `ok` are the controller's, `u` the
+    /// environment's; only `ok` leads to `G2`), a controller automaton `K` written the way
+    /// `--emit-dsl` writes one, and an objective over the plant: what the check says of `K`.
+    fn check_of(controller: &str, objective: &str, may_disable_all: bool) -> ClosedLoop {
+        let src = format!(
+            "context c1470 {{
+                alphabet {{ label go; label ok; label u; }}
+                automata {{
+                    automaton P {{
+                        controllable {{ label go; label ok; }}
+                        states {{ state S0 initial; state S; state X1; state T; state G1; state G2; }}
+                        transitions {{
+                            transition S0 -> S on label go;
+                            transition S0 -> X1 on label ok;
+                            transition S -> T on label u;
+                            transition T -> G1 on label u;
+                            transition G1 -> T on label u;
+                            transition X1 -> G2 on label u;
+                            transition G2 -> G2 on label u;
+                        }}
+                    }}
+                    automaton K {{ {controller} }}
+                }}
+                mu_formulas {{ formula objective {{ over P; body = {objective}; }} }}
+            }}"
+        );
+        let doc = crate::context_dsl::parse(&src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let r = crate::context_dsl::realize::realize(&doc, &[])
+            .unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let formula = r.formulas["objective"]
+            .objective_for_synthesis()
+            .formula()
+            .expect("an objective synthesis reads")
+            .clone();
+        let env = r.environment_for("P");
+        let controller = r.context.clts("K").expect("the controller");
+        r.context
+            .check_closed_loop("P", &formula, &env, None, controller, may_disable_all)
+    }
+
+    /// mununu#1470 — the check runs on the plant composed with the controller, and fails a
+    /// controller that omits an uncontrollable move of the plant, has no state for where the
+    /// plant can go, or stops the plant where the plant has a controllable move (unless
+    /// `may_disable_all`). The controller of one state and no move, which the check used to
+    /// pass for `X b` and `X (X b)` (it read the objective on the controller alone, where a
+    /// state with no move satisfies every box), fails; so does a controller that does not hold
+    /// in its alphabet the label it withholds. The faithful controller passes.
+    #[test]
+    fn x1470_a_controller_that_omits_a_move_of_the_plant_fails_the_check() {
+        const WITHHELD: &str = "state Never; ";
+        let never = |labels: &[&str]| -> String {
+            labels
+                .iter()
+                .map(|l| format!("transition Never -> Never on label {l}; "))
+                .collect()
+        };
+        let controller = |states: &str, moves: &str, withheld: &[&str]| {
+            format!(
+                "states {{ {states} {} }} transitions {{ {moves} {} }}",
+                if withheld.is_empty() { "" } else { WITHHELD },
+                never(withheld)
+            )
+        };
+        let faithful = controller(
+            "state K0 initial; state K1; state K2;",
+            "transition K0 -> K1 on label ok; transition K1 -> K2 on label u; \
+             transition K2 -> K2 on label u;",
+            &["go"],
+        );
+        let one_state_no_move = controller("state K0 initial;", "", &["go", "ok", "u"]);
+        let omits_the_environments_move = controller(
+            "state K0 initial; state K1;",
+            "transition K0 -> K1 on label ok;",
+            &["go", "u"],
+        );
+        let no_state_for_where_the_plant_goes = controller(
+            "state K0 initial; state K1; state K2;",
+            "transition K0 -> K1 on label ok; transition K1 -> K2 on label u;",
+            &["go"],
+        );
+        // `go` is not in the alphabet: the plant takes it alone.
+        let does_not_hold_what_it_withholds = controller(
+            "state K0 initial; state K1; state K2;",
+            "transition K0 -> K1 on label ok; transition K1 -> K2 on label u; \
+             transition K2 -> K2 on label u;",
+            &[],
+        );
+        const NEXT_NEXT: &str = "ltl X (X G2)";
+        const NEXT: &str = "ltl X X1";
+        const SAFE: &str = "ltl G (!T)";
+        // (controller, objective, may_disable_all, the verdict, what the reason names)
+        let cases: [(&str, &String, &str, bool, bool, &str); 12] = [
+            ("faithful", &faithful, NEXT_NEXT, false, true, ""),
+            ("faithful", &faithful, NEXT, false, true, ""),
+            ("faithful", &faithful, SAFE, false, true, ""),
+            ("faithful", &faithful, SAFE, true, true, ""),
+            (
+                "one state",
+                &one_state_no_move,
+                NEXT,
+                false,
+                false,
+                "withholds every controllable move",
+            ),
+            (
+                "one state",
+                &one_state_no_move,
+                NEXT_NEXT,
+                false,
+                false,
+                "withholds every controllable move",
+            ),
+            (
+                "one state",
+                &one_state_no_move,
+                NEXT,
+                true,
+                false,
+                "violates the objective",
+            ),
+            (
+                "one state",
+                &one_state_no_move,
+                NEXT_NEXT,
+                true,
+                false,
+                "violates the objective",
+            ),
+            // Stopping the plant is what `may_disable_all` allows, and all a safety asks.
+            ("one state", &one_state_no_move, SAFE, true, true, ""),
+            (
+                "omits",
+                &omits_the_environments_move,
+                NEXT_NEXT,
+                false,
+                false,
+                "uncontrollable move on `u`",
+            ),
+            (
+                "no state",
+                &no_state_for_where_the_plant_goes,
+                NEXT_NEXT,
+                false,
+                false,
+                "uncontrollable move on `u`",
+            ),
+            (
+                "not held",
+                &does_not_hold_what_it_withholds,
+                NEXT_NEXT,
+                false,
+                false,
+                "uncontrollable move on `u`",
+            ),
+        ];
+        for (name, controller, objective, may_disable_all, enforces, reason) in cases {
+            let at = format!("{name} / {objective} / may_disable_all={may_disable_all}");
+            let result = check_of(controller, objective, may_disable_all);
+            if enforces {
+                assert_eq!(
+                    result.check,
+                    ControllerCheck::Enforces,
+                    "{at}: {:?}",
+                    result.why
+                );
+                continue;
+            }
+            assert_eq!(result.check, ControllerCheck::Violates, "{at}");
+            let why = result.why.expect("a failed check says why");
+            assert!(why.contains(reason), "{at}: {why}");
         }
     }
 }
