@@ -1535,3 +1535,21 @@ mununu#1485 was filed as an iteration-order defect of the label-based game. It i
 **Enumerating tests:** `x1498_a_state_that_can_no_longer_keep_an_assumption_is_on_no_run` (two designs that move the answer either way × 0, 1, 2, 3 and 5 cycles × the signal and `constraint` lines × thirteen property shapes and the liveness reduction, against the same design with the doomed runs removed by a pin), `x1498_every_shape_is_guarded_by_what_its_answer_rests_on` (the rewrite), `x1498_an_antecedent_matched_on_a_doomed_prefix_only_is_a_match_of_a_safety_row_alone`, `x1498_constraints_no_run_keeps_give_no_verdict`, `x1498_the_cube_ladder_declines_a_model_with_constraints`; through the lift, `e2e_x1498_recoverability_ignores_a_state_that_can_no_longer_keep_an_assumption`.
 
 **Why no gate saw it:** every assumption of the recoverability tests broke in the cycle of the choice or the next one.
+
+### `monitor-decides-another-question`
+
+**What varies:** the monitor a verb appends to a BTOR2 file (the safety `bad` of a property, the liveness-to-safety lasso with and without fairness, the k-liveness counter, a justice monitor) × what the file already asks (`bad`, `justice`, `fair`, `constraint` lines). The engines decide "is some `bad` reachable", so a line the file came with is decided together with the question of the verb.
+
+**The rule:** a monitor's model asks the monitor's question only. The file's own `bad`, `justice` and `fair` lines are left out; its `constraint` lines stay, because they say which runs exist. One assembler does it, [`monitored`](../crates/mununu-core/src/adapter/btor2/bad_monitor.rs), and every monitor goes through it. The next-state functions and the numbering of the file are kept, so the trace reads the same.
+
+| Case (the file has) | Behaviour | Landed |
+|---|---|---|
+| a `bad` line, on `btor2 verify-liveness` in the plain and `--fairness` forms, and on every member of its portfolio | was `violated` for a response that holds, when that `bad` is reachable, with a trace that ended in it; the response alone is decided | mununu#1513 |
+| `constraint` lines beside a `bad` line | the same defect: the reports on constraints were on files that also had a `bad`. A lasso of the monitor satisfies every constraint on every cycle of the loop, so a finite violation is a run that keeps them for ever | mununu#1511 |
+| `constraint` lines and no `bad` | already correct, pinned by the same test | mununu#1511 |
+| a `justice` or a `fair` line beside the request and the grant | left out: the fairness of this verb is what `--fairness` names | mununu#1513 |
+| the safety `bad` a property rewrite appends (`sv` and `btor2` safety rows) | through the same assembler | mununu#1513 |
+
+**Enumerating tests:** `x1513_the_question_of_a_monitor_is_the_only_one_of_its_model` (monitor × lines of the file, on the emitted text), `x1513_x1511_a_bad_line_of_the_file_changes_no_liveness_answer` (the verdict of the portfolio on a response that holds and one that does not × the lines of the file).
+
+**Why no gate saw it:** the files of the liveness tests were written for the test and had no `bad` line.
