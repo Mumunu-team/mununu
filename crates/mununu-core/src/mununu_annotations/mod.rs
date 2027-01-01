@@ -552,6 +552,9 @@ fn parse_attribute_body(body: &str) -> (Vec<MununuAnnotation>, Vec<String>) {
             };
             match MununuTag::from_name(tag_name) {
                 Some(tag) => out.push(MununuAnnotation::new(tag, value)),
+                // The mark of a stub for a module the sources do not have: an attribute that the
+                // lift reads in the netlist, and no annotation.
+                None if trimmed.starts_with(crate::adapter::yosys::MISSING_MODULE_ATTR) => {}
                 None => unknown.push(tag_name.to_string()),
             }
         }
@@ -941,6 +944,8 @@ module m(); endmodule";
         }
         for sv in [
             "(* keep = \"1\" *) module m();",
+            "(* mununu_missing_module *)",
+            "(* blackbox, mununu_missing_module = 1 *) module m();",
             "// the `@mununu_guarantee` below names the state",
             "/*\n * see `@mununu_guarantee`\n */",
             "// a path: /* not a comment\n// @mununu_guarantee p",
