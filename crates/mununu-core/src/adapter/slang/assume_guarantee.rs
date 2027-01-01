@@ -236,37 +236,110 @@ fn rel(f: &Formula, id: NodeId, g: &Guards, pol: Polarity) -> Result<String, Str
     })
 }
 
-/// A kept `disable iff (D)` applied to a property BODY (before its `nu X. (… && [] X)` wrapper):
-/// every boolean block is guarded by `D` at the cycle it is evaluated — `(D || B)` where the body
-/// quantifies universally, `(!D && B)` where existentially. SVA disables an attempt when `D` holds
-/// at ANY cycle of it; the former lowering `(D || body)` checked only the first, so an attempt
-/// disabled mid-way still had to complete (a spurious VIOLATED, mununu#705). Guarding the blocks
-/// is exact for one-step attempts (`a |=> c`) and never weaker than SVA for longer ones (a block
-/// at `t+k` sees only `D_t` and `D_{t+k}`, not the disables at `t+1 … t+k-1`).
+/// A kept `disable iff (D)` applied to a property BODY (before its `nu X. (… && [] X)` wrapper, or
+/// a cover's `mu X. (… || <> X)`): an attempt is aborted when `D` holds at ANY cycle from its
+/// start to its end (IEEE 1800-2023 16.12, mununu#1508). The body is the attempt as it stands at
+/// one cycle; what it still owes later is the target of a modality. So the guard is put
 ///
-/// The whole guarded body is ALSO guarded by `D` at the attempt's start: a body whose first
-/// evaluated block lies later (`##1 a |-> c`) would otherwise never look at `D_t`, and an attempt
-/// disabled where it starts still had to complete (a spurious VIOLATED, mununu#708 — OpenTitan
-/// `prim_esc_rxtx` `EscRespCheck_A`).
+/// - on what the attempt is at its start, and on the target of EVERY modality: `(D || …)` where
+///   the body quantifies universally, `(!D && …)` where existentially;
+/// - on the body of every fixpoint, so that a recursion through it (`[] Y`) meets it too;
+/// - on every boolean block, as before, which leaves a target that the blocks already settle
+///   (`[] c`, `[] (!b || [] c)`) with one guard.
+///
+/// | the body | under `D` |
+/// |---|---|
+/// | `[] [] c` (`##2 c`) | `(D \|\| [] (D \|\| [] (D \|\| c)))` |
+/// | `[] (b && [] c)` | `(D \|\| [] (D \|\| ((D \|\| b) && [] (D \|\| c))))` |
+/// | `a && <> <> c` (a cover) | `(!D && a) && <> (!D && <> (!D && c))` |
+///
+/// It guarded the blocks and the start alone (mununu#705, #708), so a cycle at which the attempt
+/// only waits did not look at `D`: a pipeline flushed in the middle of `vld |-> ##2 v2` was
+/// VIOLATED, and a cover with such a gap had to be refused.
+// SOUNDNESS: exact on a run. At a cycle where `D` holds the guarded body is true (false for a
+// cover) whatever it says, by the guard of its start; where `D` does not, each block reads as
+// written and each modality leads to the guarded rest, which is the attempt one cycle later. So
+// an `assert` fails iff the attempt fails in cycles before the first `D`, and a `cover` is hit
+// iff its match ends before it. Test, on every shape the translator writes and on random runs,
+// against a reader of the attempt cut at the first `D`:
+// `x1508_a_disable_at_any_cycle_of_an_attempt_aborts_it`.
 pub fn guard_with_disable(body: &str, disable: &str, existential: bool) -> Result<String, String> {
-    let guarded = guard_blocks(
-        body,
-        &Guards {
-            excused: disable.to_string(),
-            owed: format!("(!({disable}))"),
-            at_alternation: None,
-        },
-        existential,
-    )?;
     let f = crate::mu_calculus::parser::parse(body)
         .map_err(|e| format!("formula does not parse: {e}"))?;
-    if guards_the_start(&f, f.root(), existential) {
-        return Ok(guarded);
-    }
-    Ok(if existential {
-        format!("((!({disable})) && {guarded})")
+    let g = Guards {
+        excused: disable.to_string(),
+        owed: format!("(!({disable}))"),
+        at_alternation: None,
+    };
+    let pol = if existential {
+        Polarity::Existential
     } else {
-        format!("({disable} || {guarded})")
+        Polarity::Universal
+    };
+    let out = abort_from(&f, f.root(), &g, pol)?;
+    crate::mu_calculus::parser::parse(&out)
+        .map_err(|e| format!("the guarded body does not parse ({e}): {out}"))?;
+    Ok(out)
+}
+
+/// What the attempt still owes at one cycle, aborted when the guard fires at it: `id` with every
+/// later cycle guarded, and guarded itself unless its blocks already settle it.
+fn abort_from(f: &Formula, id: NodeId, g: &Guards, pol: Polarity) -> Result<String, String> {
+    let rest = abort_later(f, id, g, pol)?;
+    Ok(if guards_the_start(f, id, pol == Polarity::Existential) {
+        rest
+    } else {
+        guard(rest, g, pol)
+    })
+}
+
+fn abort_later(f: &Formula, id: NodeId, g: &Guards, pol: Polarity) -> Result<String, String> {
+    if is_boolean(f, id) {
+        return rel(f, id, g, pol);
+    }
+    Ok(match f.node(id) {
+        Node::Variable(v) => f.var(*v).name.clone(),
+        Node::And(a, b) => format!(
+            "({} && {})",
+            abort_later(f, *a, g, pol)?,
+            abort_later(f, *b, g, pol)?
+        ),
+        Node::Or(a, b) => format!(
+            "({} || {})",
+            abort_later(f, *a, g, pol)?,
+            abort_later(f, *b, g, pol)?
+        ),
+        Node::Modal {
+            kind,
+            guard: modal_guard,
+            target,
+        } => {
+            if *modal_guard != Guard::default() {
+                return Err("a guarded modality".to_string());
+            }
+            let op = match (kind, pol) {
+                (ModalKind::Box, Polarity::Universal) => "[]",
+                (ModalKind::Diamond, Polarity::Existential) => "<>",
+                _ => return Err("a modality of the opposite polarity".to_string()),
+            };
+            format!("{op} {}", abort_from(f, *target, g, pol)?)
+        }
+        Node::Mu { var, body } => {
+            format!(
+                "(mu {}. ({}))",
+                f.var(*var).name,
+                abort_from(f, *body, g, pol)?
+            )
+        }
+        Node::Nu { var, body } => {
+            format!(
+                "(nu {}. ({}))",
+                f.var(*var).name,
+                abort_from(f, *body, g, pol)?
+            )
+        }
+        Node::Not(_) => return Err("a negated modality".to_string()),
+        Node::True | Node::False | Node::Predicate(_) => unreachable!("boolean, handled above"),
     })
 }
 
@@ -311,9 +384,10 @@ pub fn with_every_block_false(body: &str) -> Result<String, String> {
     walk(&f, f.root())
 }
 
-/// Whether guarding the boolean blocks of `id` already settles it at the attempt's start when the
+/// Whether guarding the boolean blocks of `id` already settles it at the cycle it is read when the
 /// guard fires: a guarded block there is true (universal) or false (existential), so a disjunction
-/// needs one such side and a conjunction both — dually for the existential reading.
+/// needs one such side and a conjunction both — dually for the existential reading. A fixpoint
+/// and its variable are settled: [`abort_later`] guards the fixpoint's body.
 fn guards_the_start(f: &Formula, id: NodeId, existential: bool) -> bool {
     if is_boolean(f, id) {
         return true;
@@ -323,7 +397,7 @@ fn guards_the_start(f: &Formula, id: NodeId, existential: bool) -> bool {
         Node::Or(a, b) if !existential => side(a) || side(b),
         Node::And(a, b) if existential => side(a) || side(b),
         Node::Or(a, b) | Node::And(a, b) => side(a) && side(b),
-        Node::Mu { body, .. } | Node::Nu { body, .. } => side(body),
+        Node::Mu { .. } | Node::Nu { .. } | Node::Variable(_) => true,
         _ => false,
     }
 }
@@ -597,10 +671,12 @@ mod tests {
         );
         // A kept `disable iff` is not an assumption: its guard is the condition everywhere.
         assert!(
-            !guard_with_disable("(mu X. (p || <> X))", "d", false)
+            !guard_with_disable("(mu X. (p || [] X))", "d", false)
                 .expect("guards")
                 .contains(KEPT)
         );
+        // The body of a kept `disable iff` has one quantifier: no property translates to both.
+        assert!(guard_with_disable("(mu X. (p || <> X))", "d", false).is_err());
     }
 
     #[test]

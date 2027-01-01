@@ -1879,7 +1879,10 @@ pub fn request_notes(
         );
         if !idle.is_empty() {
             notes.push(
-                crate::adapter::btor2::held_in_reset::declared_reset_loads_nothing_note(&idle),
+                crate::adapter::btor2::held_in_reset::declared_reset_loads_nothing_note(
+                    &idle,
+                    crate::adapter::btor2::held_in_reset::design_has_registers(model),
+                ),
             );
         }
     }

@@ -63,7 +63,7 @@ use std::collections::HashSet;
 use crate::adapter::btor2::cex_value::CexValue;
 use crate::adapter::btor2::kmts_lift::{MayEdgeInference, MustEdgeInference, PredicateSpec};
 use crate::adapter::btor2::predicate_expr::{CmpOp, PredicateExpr, parse_predicate_expr};
-use crate::adapter::slang::translate::SvaKind;
+use crate::adapter::slang::translate::{AttemptQuestions, SvaKind};
 use crate::adapter::yosys::YosysOptions;
 use crate::adapter::{AdapterError, AdapterErrorKind};
 use crate::mu_calculus::{Formula, Node};
@@ -7849,8 +7849,9 @@ pub(crate) fn flag_held_in_reset_deciding(
 ) {
     use crate::adapter::btor2::held_in_reset::{
         FrozenByTies, Implied, ImpliedTie, LoadCondition, TieStrength,
-        declared_reset_loads_nothing_note, declared_resets_that_load_nothing, frozen_by_ties,
-        frozen_under_ties, implied_tie, inputs_the_assumptions_read, named_conditions,
+        declared_reset_loads_nothing_note, declared_resets_that_load_nothing, design_has_registers,
+        frozen_by_ties, frozen_under_ties, implied_tie, inputs_the_assumptions_read,
+        named_conditions,
     };
     let ties_began = std::time::Instant::now();
     let exempt: Vec<String> = report
@@ -7870,7 +7871,7 @@ pub(crate) fn flag_held_in_reset_deciding(
     // said once, whatever the rows are.
     let idle = declared_resets_that_load_nothing(model_btor2, &declared);
     if !idle.is_empty() {
-        let note = declared_reset_loads_nothing_note(&idle);
+        let note = declared_reset_loads_nothing_note(&idle, design_has_registers(model_btor2));
         if !report.notes.iter().any(|n| n.kind == note.kind) {
             report.notes.push(note);
         }
@@ -8297,11 +8298,18 @@ fn constant_condition(condition: &str) -> Option<bool> {
 /// Round 6 (the rulings of 2026-12-31) — the question is whether an ATTEMPT can complete
 /// un-aborted where it could fail, not whether some cycle is enabled. Between the two
 /// questions above a third is asked, of a property that has one (`attempt_questions`,
-/// [`crate::adapter::slang::translate::TranslationReport::attempt_never_completes`]: the
+/// [`crate::adapter::slang::translate::AttemptQuestions::never_completes`]: the
 /// assertion with every block of its body `false`): *is the condition true at a cycle each
 /// attempt looks at?* Holds: every attempt is aborted before its end (`disable iff (tog)
 /// go |=> st != 3` with `tog` toggling every clock: an enabled cycle is reachable, and no
 /// attempt has two in a row), so the row is `unknown`. No answer: `unknown`, not decided.
+///
+/// mununu#1508 — a fourth, when the third does not hold and the assertion is an implication
+/// over more than one cycle: *is each attempt that matches the antecedent aborted before its
+/// consequent is decided?* Holds, with a match in some reachable state: the consequent was
+/// never checked, so the row is `unknown`. With no match at all the row is left to
+/// [`check_assertion_antecedents`], which says that. No answer: the row stays as it is with a
+/// [`MATCH_ABORTED_NOT_DECIDED`] note, as that check does with a question of the same shape.
 ///
 /// And a row that keeps its HOLDS is asked a last question: *is the assertion enabled in a
 /// bounded number of cycles only?* (`AF AG condition`, on the runs the row is judged on).
@@ -8314,6 +8322,7 @@ fn constant_condition(condition: &str) -> Option<bool> {
 /// |---|---|---|
 /// | the condition is true at every reachable cycle | 1 | `unknown` |
 /// | each attempt meets the condition at one of its cycles | 3 | `unknown` |
+/// | each attempt that matches the antecedent meets it before the consequent is decided | 4 | `unknown` |
 /// | the body cannot fail in any state at which it is enabled | 2 | `unknown`, the reason says that |
 /// | the assertion is enabled in the first N cycles only | the last | `holds`, noted with N |
 /// | a register the condition reads is set in the cycle of the failure (`disable iff (lk_q)`, `lk_q` true exactly when `st == 3`) | the assertion without its disable (`without_disable`) | `holds`, strict `holds`, with an informational [`DISABLE_MASKS_FAILURES`] note (the ruling of 2026-12-31): the masked failure is what a reset or a flush under a `disable iff` also is |
@@ -8345,7 +8354,7 @@ fn check_disables_by_reachability(
     report: &mut AutoVerifyReport,
     model_btor2: &str,
     property_disables: &[(String, String)],
-    attempt_questions: &[(String, String)],
+    attempt_questions: &[AttemptQuestions],
     without_disable: &[(String, String)],
     config_values: &[(String, u64)],
     opts: &VerifyAutoOptions,
@@ -8431,26 +8440,64 @@ fn check_disables_by_reachability(
             Ok(false) => {
                 let under_assumptions = report.properties[idx].formula.contains(ASSUME_OK_SYMBOL);
                 // Question 3: can an attempt run to its end un-aborted?
-                let attempt = attempt_questions
-                    .iter()
-                    .find(|(name, _)| name == property)
-                    .and_then(|(_, question)| {
-                        let question = substitute_config_in_formula(question, &held);
-                        if under_assumptions {
-                            super::assume_guarantee::relativize(&question, ASSUME_OK_SYMBOL, false)
-                                .ok()
-                        } else {
-                            Some(question)
-                        }
-                    });
-                let third = match attempt {
+                let attempt = attempt_questions.iter().find(|q| q.property == *property);
+                let on_the_runs = |question: &str| {
+                    let question = substitute_config_in_formula(question, &held);
+                    if under_assumptions {
+                        super::assume_guarantee::relativize(&question, ASSUME_OK_SYMBOL, false).ok()
+                    } else {
+                        Some(question)
+                    }
+                };
+                let third = match attempt.and_then(|q| on_the_runs(&q.never_completes)) {
                     Some(question) => answers
                         .entry(question.clone())
                         .or_insert_with(|| decide_on_model(model_btor2, &question, opts))
                         .clone(),
                     None => Ok(false),
                 };
+                // Question 4: does an attempt that matches the antecedent get to its end?
+                let mut ask = |question: &str| -> Result<bool, String> {
+                    on_the_runs(question).map_or(Ok(false), |question| {
+                        answers
+                            .entry(question.clone())
+                            .or_insert_with(|| decide_on_model(model_btor2, &question, opts))
+                            .clone()
+                    })
+                };
+                let fourth = match attempt.and_then(|q| q.matched_never_completes.as_ref()) {
+                    Some((question, no_match)) if third == Ok(false) => {
+                        ask(question).and_then(|aborted| Ok(aborted && !ask(no_match)?))
+                    }
+                    _ => Ok(false),
+                };
+                if let Err(why) = &fourth
+                    && !report.notes.iter().any(|n| {
+                        n.kind == MATCH_ABORTED_NOT_DECIDED
+                            && n.property.as_deref() == Some(property.as_str())
+                    })
+                {
+                    report
+                        .notes
+                        .push(match_aborted_not_decided_note(property, condition, why));
+                }
                 match third {
+                    Ok(false) if fourth == Ok(true) => Some(format!(
+                        "NO MATCH IS CHECKED — this assertion stands under a `disable iff` whose \
+                         condition, `{condition}` as the property reads it, is true at some \
+                         cycle of every attempt that matches the antecedent (the condition left \
+                         of `|->` / `|=>`){}: the antecedent does match, and each time the \
+                         attempt is aborted before its consequent is decided. The consequent is \
+                         never checked, so the assertion holds whatever it says. To have it \
+                         checked, look at what makes the condition true between the match and \
+                         the consequent, or write the part of the condition that matters into \
+                         the property instead of the `disable iff`.",
+                        if under_assumptions {
+                            " on the runs that keep the applied assumptions"
+                        } else {
+                            ""
+                        }
+                    )),
                     Ok(true) => Some(format!(
                         "NO ATTEMPT COMPLETES — this assertion stands under a `disable iff` \
                          whose condition, `{condition}` as the property reads it, is true at \
@@ -8572,6 +8619,31 @@ fn check_disables_by_reachability(
         }
     }
     withhold_vacuous_passes(report);
+}
+
+/// The kind of [`match_aborted_not_decided_note`].
+pub const MATCH_ABORTED_NOT_DECIDED: &str = "disable-iff-match-not-decided";
+
+/// mununu#1508 — the note of an assertion that holds and for which it was not decided whether
+/// each attempt that matches its antecedent is aborted before the consequent is decided.
+fn match_aborted_not_decided_note(property: &str, condition: &str, why: &str) -> VerificationNote {
+    VerificationNote {
+        kind: MATCH_ABORTED_NOT_DECIDED.to_string(),
+        level: NoteLevel::Info,
+        summary: format!(
+            "`{property}`: it was not decided whether an attempt that matches the antecedent \
+             reaches its consequent with the `disable iff` condition (`{condition}` as the \
+             property reads it) false all the way."
+        ),
+        detail: format!(
+            "The HOLDS stands and is not shown to be checked by a completed attempt. The \
+             question was not answered ({why}). A larger per-property budget (`{}`) may let it \
+             be answered.",
+            crate::adapter::run_budget::PROPERTY_BUDGET_ENV
+        ),
+        items: Vec::new(),
+        property: Some(property.to_string()),
+    }
 }
 
 /// The kind of [`enabled_in_a_prefix_note`].
@@ -8835,7 +8907,7 @@ pub(crate) fn finish_fault_posture(
         report,
         &prepared.btor2,
         &prepared.extraction.property_disables,
-        &prepared.extraction.attempt_never_completes,
+        &prepared.extraction.attempt_questions,
         &prepared.extraction.without_disable,
         &prepared.applied_config_values,
         &planner_opts,
@@ -10648,7 +10720,7 @@ pub(crate) fn verify_auto_impl(
             &mut report,
             &btor2,
             &extraction.property_disables,
-            &extraction.attempt_never_completes,
+            &extraction.attempt_questions,
             &extraction.without_disable,
             &applied_config_values,
             opts,
@@ -22344,6 +22416,88 @@ module uart_tx(); endmodule"#;
         }
     }
 
+    /// mununu#1508 — the disable is true in a middle cycle of an attempt, through the verb on a
+    /// real lift: a two-stage pipeline that `flush` clears, one whose flush is broken, and a
+    /// machine every match of which meets the disable. `cnt` runs modulo 3.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1508_a_disable_in_a_middle_cycle_aborts_the_attempt() {
+        let source = "module mid (input logic clk, input logic rst_n, input logic vld, \
+                      input logic flush, output logic q);\n\
+                      \x20   logic v1, v2, b1, b2;\n\
+                      \x20   logic [1:0] st, cnt;\n\
+                      \x20   always_ff @(posedge clk)\n\
+                      \x20       if (!rst_n || flush) begin v1 <= 1'b0; v2 <= 1'b0; end\n\
+                      \x20       else begin v1 <= vld; v2 <= v1; end\n\
+                      \x20   always_ff @(posedge clk)\n\
+                      \x20       if (!rst_n) begin b1 <= 1'b0; b2 <= 1'b0; end\n\
+                      \x20       else begin b1 <= vld && !b2; b2 <= b1; end\n\
+                      \x20   always_ff @(posedge clk)\n\
+                      \x20       if (!rst_n) begin st <= 2'd0; cnt <= 2'd0; end\n\
+                      \x20       else begin\n\
+                      \x20           cnt <= (cnt == 2'd2) ? 2'd0 : cnt + 2'd1;\n\
+                      \x20           if (st == 2'd0) begin if (vld) st <= 2'd1; end\n\
+                      \x20           else if (st != 2'd3) st <= st + 2'd1;\n\
+                      \x20       end\n\
+                      \x20   assign q = v2 ^ b2 ^ st[0];\n\
+                      \x20   default clocking cb @(posedge clk); endclocking\n\
+                      \x20   p_pipe: assert property (disable iff (!rst_n || flush) vld |-> ##2 v2);\n\
+                      \x20   p_next: assert property (disable iff (!rst_n || flush) vld |=> ##1 v2);\n\
+                      \x20   p_bug: assert property (disable iff (!rst_n || flush) vld |-> ##2 b2);\n\
+                      \x20   p_all: assert property (disable iff (cnt == 2'd2) \
+                      vld |-> ##2 st == 2'd0);\n\
+                      \x20   p_match: assert property (disable iff (st == 2'd1) \
+                      st == 2'd0 && vld |-> ##3 st != 2'd3);\n\
+                      \x20   c_gap: cover property (disable iff (!rst_n || flush) v1 ##2 !v1);\n\
+                      \x20   c_none: cover property (disable iff (st == 2'd2) \
+                      st == 2'd1 ##2 st == 2'd3);\n\
+                      endmodule\n";
+        let sources = vec![("mid.sv".to_string(), source.to_string())];
+        let yopts = YosysOptions {
+            top: Some("mid".to_string()),
+            ..Default::default()
+        };
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                exact_symbolic: true,
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs");
+        for (label, want) in [
+            ("p_pipe", "holds"),
+            ("p_next", "holds"),
+            ("p_bug", "violated"),
+            ("p_all", "unknown"),
+            ("p_match", "unknown"),
+            ("c_gap", "holds"),
+            ("c_none", "violated"),
+        ] {
+            let row = report
+                .properties
+                .iter()
+                .find(|p| p.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("no `{label}`: {:?}", report.properties));
+            assert_eq!(
+                row.outcome.label(),
+                want,
+                "{label}: {} {:?}",
+                row.formula,
+                row.bottom_reason
+            );
+            if want == "unknown" {
+                assert_eq!(
+                    row.bottom_reason.as_ref().map(BottomReason::tag),
+                    Some("never-checked-disable-iff"),
+                    "{label}"
+                );
+            }
+        }
+    }
+
     /// mununu#1465 — a failure that the `disable iff` covers in every cycle it happens is a
     /// `holds` with an informational note, through the verb on a real lift. `st` counts to 3 and
     /// stays, `lk` is set in the cycle `st` becomes 3; `p_masked` is written under `lk`,
@@ -24198,6 +24352,140 @@ module uart_tx(); endmodule"#;
         }
     }
 
+    /// mununu#1508 — a HOLDS says nothing when each attempt that matches the antecedent is
+    /// aborted before its consequent is decided. The machine goes 0 → 1 (on `go`) → 2 → 3 and
+    /// stays; the row is `(ANTE) |-> ##3 (CONS)` under a `disable iff`. What varies is where the
+    /// disable falls between the match and the consequent, and whether there is a match.
+    #[test]
+    fn x1508_a_holds_whose_every_match_is_aborted_is_withheld() {
+        const MODEL: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 go\n4 input 1 fl\n\
+             5 state 2 st\n6 zero 2\n7 one 2\n8 constd 2 2\n9 constd 2 3\n10 init 2 5 6\n\
+             11 eq 1 5 6\n12 eq 1 5 7\n13 ite 2 3 7 6\n14 ite 2 12 8 9\n15 ite 2 11 13 14\n\
+             16 next 2 5 15\n17 state 1 dead\n18 zero 1\n19 init 1 17 18\n\
+             20 next 1 17 17\n";
+        let row = |d: &str, ante: &str, cons: &str| {
+            format!(
+                "nu X. (((({d}) || (!({ante}))) || [] (({d}) || [] (({d}) || [] (({d}) || \
+                 ({cons}))))) && [] X)"
+            )
+        };
+        let opts = VerifyAutoOptions::default();
+        let start = "((st == 0) && go)";
+        // (case, disable, antecedent, consequent, the question when not the row's own,
+        //  the row's reason, the note)
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            bool,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "a middle cycle of each match",
+                "(st == 1)",
+                start,
+                "(st != 3)",
+                None,
+                Some("NO MATCH IS CHECKED"),
+                false,
+            ),
+            (
+                "the last cycle of each match",
+                "(st == 3)",
+                start,
+                "(st != 3)",
+                None,
+                Some("NO MATCH IS CHECKED"),
+                false,
+            ),
+            (
+                "some matches only",
+                "fl",
+                start,
+                "(st == 3)",
+                None,
+                None,
+                false,
+            ),
+            (
+                "no match",
+                "(st == 1)",
+                "dead",
+                "(st != 3)",
+                None,
+                None,
+                false,
+            ),
+            (
+                "not answered",
+                "fl",
+                start,
+                "(st == 3)",
+                Some("nu X. ((no_such_signal) && [] X)"),
+                None,
+                true,
+            ),
+        ];
+        for (case, d, ante, cons, question, withheld, noted) in cases {
+            let formula = row(d, ante, cons);
+            // The row is what the engine says, not what the test says.
+            assert_eq!(decide_on_model(MODEL, &formula, &opts), Ok(true), "{case}");
+            let mut report = AutoVerifyReport {
+                properties: vec![x1449_row("p", &formula, VerifyOutcome::Holds)],
+                ..Default::default()
+            };
+            let attempts = vec![AttemptQuestions {
+                property: "p".to_string(),
+                never_completes: row(d, "true", "false"),
+                matched_never_completes: Some((
+                    question.map_or_else(|| row(d, ante, "false"), String::from),
+                    format!("nu X. ((({d}) || (!({ante}))) && [] X)"),
+                )),
+            }];
+            let disables = vec![("p".to_string(), d.to_string())];
+            for pass in 1..=2 {
+                check_disables_by_reachability(
+                    &mut report,
+                    MODEL,
+                    &disables,
+                    &attempts,
+                    &[],
+                    &[],
+                    &opts,
+                );
+                let p = &report.properties[0];
+                assert_eq!(
+                    p.outcome.label(),
+                    if withheld.is_some() {
+                        "unknown"
+                    } else {
+                        "holds"
+                    },
+                    "{case}: {:?}",
+                    p.bottom_reason
+                );
+                let reason = p
+                    .bottom_reason
+                    .as_ref()
+                    .map(BottomReason::one_line)
+                    .unwrap_or_default();
+                assert!(reason.contains(withheld.unwrap_or("")), "{case}: {reason}");
+                assert_eq!(
+                    report
+                        .notes
+                        .iter()
+                        .filter(|n| n.kind == MATCH_ABORTED_NOT_DECIDED)
+                        .count(),
+                    usize::from(noted),
+                    "{case}, pass {pass}"
+                );
+            }
+        }
+    }
+
     /// mununu#1465 — a HOLDS under a `disable iff` is withheld when no reachable cycle has
     /// the assertion enabled, or when the disable is true wherever it could fail, whatever
     /// makes the condition true: decided by reachability on the model, not by folding the
@@ -24392,14 +24680,15 @@ module uart_tx(); endmodule"#;
                 .map(|p| (p.to_string(), condition.to_string()))
                 .collect();
             // The translator's question for `p`: the row with every block `false`.
-            let attempts = vec![(
-                "p".to_string(),
-                if case.contains("|=>") {
+            let attempts = vec![AttemptQuestions {
+                property: "p".to_string(),
+                never_completes: if case.contains("|=>") {
                     attempt_of_two(condition)
                 } else {
                     attempt_of_one(condition)
                 },
-            )];
+                matched_never_completes: None,
+            }];
             // A portfolio member leaves it to the planner.
             let mut member = report.clone();
             check_disables_by_reachability(
@@ -24506,8 +24795,8 @@ module uart_tx(); endmodule"#;
             );
             assert_eq!(report.notes.len(), once.notes.len(), "{case}: said once");
         }
-        // With no question from the translator (a body the per-block guard does not take)
-        // the toggling case is as it was: the third question is the only one that sees it.
+        // With no question from the translator the toggling case is as it was: the third
+        // question is the only one that sees it.
         let mut report = AutoVerifyReport {
             properties: vec![x1449_row("p", &two_cycles("tog"), VerifyOutcome::Holds)],
             ..Default::default()
@@ -24517,10 +24806,11 @@ module uart_tx(); endmodule"#;
         assert_eq!(report.properties[0].outcome.label(), "holds");
         // The third question not answered (a formula the engine does not read): withheld,
         // and the reason says it was not decided.
-        let unread = vec![(
-            "p".to_string(),
-            "nu X. ((no_such_signal) && [] X)".to_string(),
-        )];
+        let unread = vec![AttemptQuestions {
+            property: "p".to_string(),
+            never_completes: "nu X. ((no_such_signal) && [] X)".to_string(),
+            matched_never_completes: None,
+        }];
         check_disables_by_reachability(&mut report, &plain, &disables, &unread, &[], &[], &opts);
         assert_eq!(report.properties[0].outcome.label(), "unknown");
         let reason = report.properties[0]

@@ -1411,6 +1411,100 @@ mod tests {
 
     // --- Multi-response conjunction (correct by composition) ---
 
+    /// mununu#1513, mununu#1511 — a `bad` line of the file is another question: the answer to a
+    /// response is the same with and without it, reachable or not. What varies: the file's
+    /// `bad`, how many cycles after the choice of `x` its `constraint` breaks (`x` delayed by
+    /// `d` registers, must stay low; none), what a high `x` does to the pending request, and
+    /// the form of the request.
+    ///
+    /// `st`: 0 → 1 on `go`; from 1, `x` leads to 3 for ever (`trap`) or back to 0 (`way`, and a
+    /// low `x` stays in 1).
+    ///
+    /// | | `trap` | `way` |
+    /// |---|---|---|
+    /// | a constraint at any distance | holds: a run that starves breaks it | violated: `x` stays low |
+    /// | none | violated | violated |
+    #[test]
+    fn x1513_x1511_a_bad_line_of_the_file_changes_no_liveness_answer() {
+        let model = |trap: bool, delay: Option<usize>, bad: &str| {
+            let mut t = String::from(
+                "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 go\n4 input 1 x\n5 zero 1\n\
+                 6 zero 2\n7 one 2\n8 ones 2\n9 state 2 st\n10 init 2 9 6\n11 eq 1 9 6\n\
+                 12 eq 1 9 7\n13 eq 1 9 8\n14 ite 2 3 7 6\n",
+            );
+            let (high, low) = if trap { (8, 6) } else { (6, 7) };
+            t.push_str(&format!(
+                "15 ite 2 4 {high} {low}\n16 ite 2 12 15 8\n17 ite 2 11 14 16\n18 next 2 9 17\n"
+            ));
+            let mut n = 19;
+            if let Some(delay) = delay {
+                let mut last = 4;
+                for _ in 0..delay {
+                    t.push_str(&format!(
+                        "{n} state 1\n{} init 1 {n} 5\n{} next 1 {n} {last}\n",
+                        n + 1,
+                        n + 2
+                    ));
+                    last = n;
+                    n += 3;
+                }
+                t.push_str(&format!("{n} not 1 {last}\n{} constraint {n}\n", n + 1));
+                n += 2;
+            }
+            match bad {
+                "" => {}
+                "reachable" => t.push_str(&format!("{n} bad 12\n")),
+                "the trap" => t.push_str(&format!("{n} bad 13\n")),
+                _ => t.push_str(&format!("{n} bad 5\n")),
+            }
+            t
+        };
+        let atom = |t: &str| parse_response_atom(t).expect("an atom");
+        let (request, grant) = (atom("st == 1"), atom("st == 0"));
+        for trap in [true, false] {
+            for delay in [None, Some(0), Some(1), Some(2), Some(3), Some(5)] {
+                let want = if trap && delay.is_some() {
+                    LivenessVerdict::Holds
+                } else {
+                    LivenessVerdict::Violated
+                };
+                for bad in ["", "reachable", "the trap", "never"] {
+                    let text = model(trap, delay, bad);
+                    let case = format!("trap {trap}, constraint {delay:?}, bad `{bad}`");
+                    let agreed = |outcome: &ReachOutcome| {
+                        let (yes, no) = (&outcome.reachable_by, &outcome.unreachable_by);
+                        assert!(
+                            yes.is_empty() != no.is_empty(),
+                            "{case}: {yes:?} against {no:?}"
+                        );
+                    };
+                    let (verdict, outcome) =
+                        response_liveness_rescue_atoms(&text, &request, &grant, false)
+                            .expect("the monitor");
+                    assert_eq!(verdict, want, "{case}, request and grant");
+                    agreed(&outcome);
+                    let pairs = vec![(request.clone(), grant.clone())];
+                    let (verdict, outcomes) =
+                        response_liveness_rescue_conjunction(&text, &pairs, false)
+                            .expect("the monitor");
+                    assert_eq!(verdict, want, "{case}, a response pair");
+                    agreed(&outcomes[0]);
+                    // A run of `trap` that starves has `x` high once: `GF !x` removes none.
+                    let (verdict, outcome) = response_liveness_rescue_under_fairness(
+                        &text,
+                        &request,
+                        &grant,
+                        &[atom("x == 0")],
+                        false,
+                    )
+                    .expect("the monitor");
+                    assert_eq!(verdict, want, "{case}, under fairness");
+                    agreed(&outcome);
+                }
+            }
+        }
+    }
+
     // Two responses on RESPONDER, each individually Holds — req→grant and grant→idle —
     // so the conjunction Holds, and the conjunction verdict matches the composition of
     // the individual single-response verdicts.

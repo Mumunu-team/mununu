@@ -140,7 +140,7 @@ states {
 }
 ```
 
-The block lives inside the optional outer state block; it can coexist with a `vars { … }` block in any order. Reserved-keyword names (e.g. `state`, `on`, `group`) are accepted as keys so the round-trip with adapter-emitted CTXDSL is safe. See [`examples/hw/traffic_light_valuations.ctxdsl`](https://github.com/Mumunu-team/mununu/blob/main/examples/hw/traffic_light_valuations.ctxdsl) for the canonical worked example.
+The block lives inside the optional outer state block; it can coexist with a `vars { … }` block in any order. Reserved-keyword names (e.g. `state`, `on`, `group`) are accepted as keys so the round-trip with adapter-emitted CTXDSL is safe. The five words a formula reads as a constant or an operator, `true`, `false`, `mu`, `nu` and `not`, are refused in any letter case, here and as the name of a state, label, variable, constant, enum variant or predicate: a formula could not spell the name. See [`examples/hw/traffic_light_valuations.ctxdsl`](https://github.com/Mumunu-team/mununu/blob/main/examples/hw/traffic_light_valuations.ctxdsl) for the canonical worked example.
 
 #### Per-state 3-valued (Kleene) predicates
 

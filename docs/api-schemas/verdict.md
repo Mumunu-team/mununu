@@ -86,6 +86,7 @@ A script that gates on mununu passes `--strict` and reads `verdict.strict_outcom
 | RTL, no reset declared | `unknown`, `skipped` | the same |
 | any RTL run whose report carries a `reset-tied-not-declared` note | `holds` | `unknown` |
 | any RTL run whose report carries a `declared-reset-loads-nothing` note (mununu#1486: no register is loaded at the declared active level, so the declaration only ties the input) | `holds` | `unknown` |
+| any RTL run whose report carries a `declared-reset-no-registers` note (the same declaration on a design with no registers: there is no state after reset to miss) | as without the note | as without the note |
 | a synthesis whose controller failed its check and is withheld (`controller-does-not-enforce`, mununu#1471) | `unknown` | `unknown` |
 | a synthesis whose report carries a `controller-not-checked` note (mununu#1420) | `holds` | `unknown` |
 | any run whose report carries a soundness caveat that says no pass transfers to the design (mununu#1467: the merged-clock notes, `memory-past-the-end`, a caveat of a kind not listed below) | `holds` | `unknown` |

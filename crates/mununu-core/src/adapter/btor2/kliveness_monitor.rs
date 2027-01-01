@@ -113,7 +113,9 @@ pub fn emit_kliveness_monitor(
     };
     let b = bool_sort(&file, &mut e);
     append_round_counter(&mut e, b, &lits, k_bits);
-    Ok(assemble(content, &file, e.lines))
+    Ok(crate::adapter::btor2::bad_monitor::monitored(
+        content, &file, &e.lines,
+    ))
 }
 
 /// Track V, V2 — the k-liveness monitor for `(⋀_j GF fair_j) → AG(ante → AF cons)` with a
@@ -169,7 +171,9 @@ pub fn emit_response_kliveness_monitor(
     let mut lits = vec![acc];
     lits.extend(fair);
     append_round_counter(&mut e, b, &lits, k_bits);
-    Ok(assemble(content, &file, e.lines))
+    Ok(crate::adapter::btor2::bad_monitor::monitored(
+        content, &file, &e.lines,
+    ))
 }
 
 fn check_width(k_bits: u32) -> Result<(), AdapterError> {
@@ -239,33 +243,6 @@ fn append_round_counter(e: &mut Emit, b: Nid, lits: &[i64], k_bits: u32) {
     e.push(format!("next {csort} {cnt} {nx}"));
     let bad = e.push(format!("eq {b} {cnt} {cones}"));
     e.push(format!("bad {bad}"));
-}
-
-/// Original text minus the `justice` / `fair` lines, then the monitor lines.
-fn assemble(content: &str, file: &Btor2File, monitor: Vec<String>) -> String {
-    let dropped: std::collections::HashSet<i64> = file
-        .lines
-        .iter()
-        .filter(|l| matches!(l.node, Node::Justice { .. } | Node::Fair { .. }))
-        .map(|l| l.nid)
-        .collect();
-    let mut text = String::with_capacity(content.len() + monitor.len() * 24);
-    for line in content.lines() {
-        let nid = line
-            .split_whitespace()
-            .next()
-            .and_then(|t| t.parse::<i64>().ok());
-        if nid.is_some_and(|n| dropped.contains(&n)) {
-            continue;
-        }
-        text.push_str(line);
-        text.push('\n');
-    }
-    for l in monitor {
-        text.push_str(&l);
-        text.push('\n');
-    }
-    text
 }
 
 /// The counter widths both k-liveness rungs try, in order, with their bound labels (k = 2^w − 1

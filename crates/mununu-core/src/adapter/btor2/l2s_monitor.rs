@@ -70,7 +70,7 @@
 
 use crate::adapter::btor2::ast::{Nid, Node};
 use crate::adapter::btor2::bad_monitor::{
-    BAD_COND_SYMBOL, btor2_cmp_keyword, find_or_make_bool_sort, input_nid_and_sort,
+    BAD_COND_SYMBOL, btor2_cmp_keyword, find_or_make_bool_sort, input_nid_and_sort, monitored,
     output_nid_and_sort, state_nid_and_sort,
 };
 use crate::adapter::btor2::parser;
@@ -493,33 +493,10 @@ fn emit_l2s_core(
     };
     e.push(format!("bad {bad_cond}"));
 
-    // mununu#980 — the original text minus its `justice` / `fair` lines, as the k-liveness
-    // monitor does: the monitor's question is its one `bad`, and the fairness it needs is already
-    // folded into `fairness_atoms`. A leftover `justice` line made rIC3 1.5.2's frontend panic
-    // ("unsupport justice op!", SIGABRT at 0 s) on every l2s query of a justice design, so the
-    // rIC3 member never contributed to one (31/31 l2s notes naming it in m3c). Dropping them
-    // changes no answer a safety member gives: none of them checks a justice section.
-    let dropped: std::collections::HashSet<Nid> = file
-        .lines
-        .iter()
-        .filter(|l| matches!(l.node, Node::Justice { .. } | Node::Fair { .. }))
-        .map(|l| l.nid)
-        .collect();
-    let mut text = String::with_capacity(content.len() + e.lines.len() * 24);
-    for line in content.trim_end().lines() {
-        let nid = line
-            .split_whitespace()
-            .next()
-            .and_then(|t| t.parse::<Nid>().ok());
-        if nid.is_some_and(|n| dropped.contains(&n)) {
-            continue;
-        }
-        text.push_str(line);
-        text.push('\n');
-    }
-    text.push_str(&e.lines.join("\n"));
-    text.push('\n');
-    Ok(text)
+    // mununu#980, mununu#1513 — the monitor's question is its one `bad`: the design's own
+    // `bad`, `justice` and `fair` lines are other questions. The fairness this one needs is
+    // already folded into `fairness_atoms`.
+    Ok(monitored(content, &file, &e.lines))
 }
 
 #[cfg(test)]
