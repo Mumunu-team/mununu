@@ -229,8 +229,8 @@ fn parse_error_exit_code(e: &clap::Error) -> i32 {
 }
 
 /// Map a single property verdict + the `--fail-on` policy to a process exit code.
-/// `0` = pass, `2` = violated, `3` = unknown. (`1` is a tool error, `4` unmet expectations and
-/// `64` a usage error, all via `main`.) `holds` / `skipped` / any definite-good verdict is always `0`.
+/// `0` = pass, `2` = violated, `3` = unknown. (`1` is a tool error, `4` unmet expectations,
+/// `64` a usage error and `141` a closed output, all via `main`.) `holds` / `skipped` / any definite-good verdict is always `0`.
 fn ci_exit_code(verdict: &str, fail_on: FailOn) -> i32 {
     match verdict {
         "violated" if matches!(fail_on, FailOn::Violated | FailOn::Unknown) => 2,
@@ -3132,6 +3132,12 @@ enum GraphOutputType {
 }
 
 fn main() {
+    mununu_core::closed_output::run(run_command);
+}
+
+/// Parses the command line and runs it. [`main`] wraps it, so that an output that cannot be
+/// written ends the run with a code no verdict has (mununu#1527).
+fn run_command() {
     // mununu#715 — every report this process produces (CLI `--json`, `mununu server`) carries the
     // identity of this binary.
     mununu_core::build_info::register(mununu_core::build_info::identity_from(
