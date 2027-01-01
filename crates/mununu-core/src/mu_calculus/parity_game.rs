@@ -161,6 +161,11 @@ pub fn build_parity_game(
     let mut var_body: HashMap<FormulaVarId, NodeId> = HashMap::new();
     collect_var_bodies(formula, formula.root(), &mut var_body);
 
+    // A position plays one step, so a step bound is written out first (mununu#1519: it was not
+    // read, and `steps <= 2` was played as one step). The binders keep their identifiers.
+    let nnf_formula = super::nnf::with_steps_written_out(formula, clts.state_count());
+    let formula = &nnf_formula;
+
     let mut game = ParityGame {
         positions: Vec::new(),
         position_idx: HashMap::new(),
@@ -350,6 +355,36 @@ fn expand_position(
         } => {
             let state_id = StateId::<DefaultStateIdx>::from_index(pos.state)
                 .expect("position state index fits storage");
+            if guard.max_steps == Some(0) {
+                // No step to take: φ here, under the guard's own state filters, as the
+                // evaluator reads it. A filter on a step is one that no step passes.
+                let vars = clts.state_variable_bitset(state_id);
+                let here = guard.labels.is_empty()
+                    && guard.next.required.is_empty()
+                    && guard.next.forbidden.is_empty()
+                    && guard
+                        .current
+                        .required
+                        .iter()
+                        .all(|v| vars.contains(v.as_str()))
+                    && !guard
+                        .current
+                        .forbidden
+                        .iter()
+                        .any(|v| vars.contains(v.as_str()));
+                if here {
+                    let next = Position {
+                        state: pos.state,
+                        node: *target,
+                        choice: 0,
+                    };
+                    game.owners[pos_idx] = Player::Eve; // free move
+                    add_edge(game, formula, var_priority, pos_idx, next, queue);
+                } else {
+                    set_terminal(game, pos_idx, false);
+                }
+                return;
+            }
             match guard.control {
                 Control::Controllable => {
                     // The controllable box, by the rule the fixpoint evaluator reads

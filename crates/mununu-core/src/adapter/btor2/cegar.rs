@@ -1261,8 +1261,7 @@ pub fn cegar_refine_loop(
         // PO-2 (cube-modal soundness audit, 2026-06-23) — surface a
         // soundness warning for any modality form OUTSIDE the audited-sound
         // cube fragment (controllability `ctrl=…` ⇒ unaudited per-player
-        // game semantics PO-3/R.6.8; bounded `steps=k` ⇒ may/must filter
-        // not applied PO-4/R.6.3.b; label-specific on a non-cube label ⇒
+        // game semantics PO-3/R.6.8; label-specific on a non-cube label ⇒
         // vacuous). Computed once (iteration 0) from the formula + the
         // cube's actual label symbols. Makes the out-of-fragment boundary
         // explicit on the `btor2 cegar` / `sv cegar` / `/cegar` surfaces

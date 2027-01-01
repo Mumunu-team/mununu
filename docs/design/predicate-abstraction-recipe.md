@@ -269,7 +269,7 @@ The architecture doc §6.9 catalogues these as part of the broader soundness sto
 A `KleeneT` / `KleeneF` verdict on the predicate cube is only *sound* — i.e.
 guaranteed to transfer to the concrete RTL by the §4.5 preservation theorem
 ([`kmts-theory.md`](kmts-theory.md#L216)) — for one fragment of the modal
-mu-calculus: **`Control::All`, bare (label-agnostic), unbounded** modalities.
+mu-calculus: **`Control::All`, bare (label-agnostic)** modalities; a step bound is the step repeated.
 This is the slice the `btor2 cegar` / verification path rides on (M.4's
 `<> (p5 || p6 || p7)` is exactly this shape). The fragment is not a limitation
 to apologise for: a synchronous design has *one clock = one step* with the input
@@ -305,7 +305,6 @@ on the `warnings` channel across all three surfaces) emits a soundness warning �
 | Modal form over a cube | Why warned | Obligation |
 |---|---|---|
 | `ctrl = controllable \| environment` | semantics is now **sound** (per-player de Alfaro–Godefroid–Jagadeesan LICS 2004 rule, **PO-3 / R.6.8 CLOSED 2026-06-23** — `evaluate_tri` routes the controllability arms through `modal_trit_from_target`); the advisory remains because over a *plain verification* cube the controllability partition is a build-time default (the lone `step` label is `Controllable`-by-default) and is meaningful only over a controllability-aware (R.6.6) cube | none (advisory only; sound) |
-| bounded `steps = k` | the may/must filter is not applied to bounded modal steps | PO-4 / R.6.3.b |
 | label-specific on a non-cube label | the cube collapses every concrete action onto its own label(s) ⇒ vacuous (`<step>` over a single-`step` cube `==` bare ⇒ no warning) | (expressiveness boundary; no proof possible) |
 
 **Honest verdict semantics (Claims Integrity).** Because `may` over-approximates,

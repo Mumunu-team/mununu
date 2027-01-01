@@ -137,7 +137,7 @@ Each cube gets one of three verdicts, and the CLI prints the tally as
 > **Source of truth:** [`mu_calculus::cube_modality_soundness_warnings`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/mu_calculus/mod.rs) — surface: CLI+API+UI (the cegar `warnings` channel). Full write-up: [`docs/design/predicate-abstraction-recipe.md`](https://github.com/Mumunu-team/mununu/blob/main/docs/design/predicate-abstraction-recipe.md) §4.9.
 
 A definite verdict transfers soundly for the fragment the cube path actually
-evaluates: **bare (label-agnostic), single-agent (`Control::All`), unbounded**
+evaluates: **bare (label-agnostic), single-agent (`Control::All`)**
 modalities — i.e. plain `<>` and `[]`. For a synchronous design this is the
 *complete* modal vocabulary (one clock = one step, with the input quantified
 inside the modality), so M.4-style properties like `<> (p5 || p6 || p7)` are
@@ -150,7 +150,6 @@ soundness warning in the `warnings` channel:
 | Out-of-fragment form | Warning |
 |---|---|
 | controllability `<(ctrl=controllable)>` / `[(ctrl=environment)]` | per-player game semantics is **unaudited** (awaits the R.6.8 per-player audit) — not a sound *definite* controllability verdict |
-| bounded `<(steps=k)>` | the may/must filter is not applied to bounded steps — 3-valued soundness not established |
 | label-specific `<a>` on a non-cube label | **vacuous** — the cube collapses every concrete action onto its own label |
 
 For example, running a `<(ctrl=controllable)>` property over a cube prints:

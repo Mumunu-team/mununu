@@ -392,6 +392,8 @@ The fix wires the per-player rule onto the production path. `KleeneDom::modal_im
 
 **Net (current).** A *definite* controllability verdict over a controllability-aware KMTS is now computed by the de Alfaro per-player rule and is sound (the single-target rule is **exhaustively** audited against the §7.2 definition; hyper-must uses the GKMTS forcing-set reading). The single-agent label-agnostic `Control::All` fragment (M.x, V.0–V.5) is unchanged — it bypasses the controllability arm and is sound per §4.5. Remaining out-of-fragment caveats are orthogonal: bounded modalities (PO-4) and label-specific modalities over a single-`step` cube (PO-2 guard).
 
+**Update (mununu#1519).** Two things changed. A step bound is the step repeated, for every `ctrl`, so PO-4 is closed and a bound adds no caveat of its own. And `[(ctrl = controllable)]` reads the controller's move as the maintainer's rulings define it (mununu#1469, mununu#1485): the move is a label set, good when **every** edge under it is good (`R_may` for the definite bound, `R_must` for the possible one), and a state with a move of the environment may be left to it. The rule above took one good edge, which over-claimed a definite `T` for a label with a good and a bad edge. `spec_oracle` carries the same rule, and `x1519_a_definite_controllable_step_is_the_step_of_every_completion` checks each definite answer on every model that the edges stand for.
+
 ### §7.6 Controllability-aware refinement (CEGAR)
 
 The refinement loop (R.5) consumes the failure subgame — the `MayOnly` edges reachable from `KleeneBot` positions — to choose predicates to split. Made controllability-aware, the `KleeneBot`s of §7.2 split into two refinement *directions* that pick different predicates:

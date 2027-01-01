@@ -59,6 +59,12 @@ The evaluator repeatedly applies the body `phi` until the result stabilizes:
 
 Internally, state sets are backed by bitvec for efficient iteration even on large composed systems.
 
+### The variable under a negation
+
+> Source of truth: [`ParseError::NegatedVariable`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/mu_calculus/parser.rs) — surface: CLI+API+UI.
+
+A fixpoint has a value only if its variable stands under an **even** number of `!` inside it. `mu X. (!X)` has none: the iteration goes from no state to every state and back for ever. Such a formula is refused wherever it is written, with the variable and the formula in the message. `mu X. (!(!X))` is accepted, and so is a whole fixpoint under a `!`: `!(mu X. (p || <> X))` says that no state with `p` can be reached.
+
 ## Modal Operators
 
 ### Box (universal): `[] phi`
@@ -104,6 +110,24 @@ There exists a successor reachable via a `req_assert` transition that satisfies 
 `labels = { a, c }` ranges over every transition that carries `a` **or** `c` — the textbook reading of a labelled modality `[K] phi`, and what the two examples above say. A transition carrying a synchronisation vector `{a, b}` matches `labels = { a }`, `labels = { b }` and `labels = { a, b }` alike, since it carries each. (Until mununu#590 the set was matched all-of — only an edge carrying *every* listed label, i.e. the vector itself — so `[ labels = { a, c } ] phi` was vacuously true wherever no single edge carried both; three properties in a real project passed that way.) There is no guard that means "exactly the vector `{a, b}` and nothing else"; that is a property of a transition, not of a modality, and the any-of reading is what "after an `a` or a `c` event" needs.
 
 A guard that names a label **no transition of the model carries** — a typo, or a label from another automaton — makes `[ labels = {…} ] phi` vacuously true and `< labels = {…} > phi` vacuously false. The evaluator warns once per such label (`[mununu#590] modality guard names label …`); the verdict stands, since the formula means what it says.
+
+## Step Bounds
+
+> Source of truth: [`eval_modal_generic`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/mu_calculus/evaluator.rs) — surface: CLI+API+UI.
+
+```
+< (steps <= 3) > phi
+[ (steps <= 3) ] phi
+```
+
+A bound repeats the step of the same modality without the bound:
+
+- `< (steps <= N) > phi`: `phi` after some number of steps from 1 to N. `< (steps <= 2) > phi` is `<> (phi || <> phi)`.
+- `[ (steps <= N) ] phi`: `phi` after every number of steps from 1 to N. `[ (steps <= 2) ] phi` is `[] (phi && [] phi)`.
+
+The state itself does not count: `phi` here and nowhere else does not satisfy `< (steps <= 1) > phi`. Write `phi || < (steps <= N) > phi` to count it. `steps <= 0` takes no step and is `phi` at the state itself. `steps = N` is another spelling of `steps <= N`, not "exactly N".
+
+The other fields of the guard (`labels`, `req_cur`, `forb_next`, `ctrl`, …) apply to every one of the steps.
 
 ## Controllability-Aware Modalities
 

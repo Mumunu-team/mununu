@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ops::{BitAndAssign, BitOrAssign, Not};
 use std::sync::Arc;
 
@@ -147,53 +147,6 @@ fn box_step_stays_in<S: IdStorage, L: IdStorage>(
         TransitionModalityFilter::All => transition_target_in_set_box(transition, targets),
         TransitionModalityFilter::MustOnly => transition_target_in_set_diamond(transition, targets),
     }
-}
-
-/// The successors a bounded `[]` walk follows along `transition`, for the bound being computed.
-///
-/// A hyper-must edge of several members promises a successor in one of them and names none.
-/// On the definite-true pass (`All`) the walk therefore follows EVERY member; on the not-false
-/// pass (`MustOnly`) it can refute nothing through the edge and follows none. Any other edge
-/// is its one target.
-///
-/// SOUNDNESS: both readings only move a verdict towards `unknown` (fewer definite `true` on
-/// the first pass, fewer definite `false` on the second), the same direction as
-/// [`box_step_stays_in`]; the walk used to follow the edge's first member on both passes, as
-/// if the edge promised it (mununu#1483). Pinned by
-/// `x1483_a_hyper_must_edge_decides_a_modality_only_when_every_member_agrees`.
-fn bounded_box_successors<S: IdStorage, L: IdStorage>(
-    transition: &Transition<S, L>,
-    modality_filter: TransitionModalityFilter,
-) -> smallvec::SmallVec<[StateId<S>; 4]> {
-    match transition.modality() {
-        TransitionModality::MustHyperOnly(members) if members.len() > 1 => match modality_filter {
-            TransitionModalityFilter::All => (**members).clone(),
-            TransitionModalityFilter::MustOnly => smallvec::SmallVec::new(),
-        },
-        _ => smallvec::smallvec![transition.target()],
-    }
-}
-
-/// A hyper-must edge of several members on the definite-true pass of a bounded `<>`: it
-/// promises a successor in one of its members and names none, so the bounded walk — which
-/// follows one recorded target per edge — can establish nothing through it and leaves it out.
-///
-/// SOUNDNESS: leaving a must edge out of the definite-true pass only loses definite `true`
-/// (mununu#1483; the walk used to follow the first member as if the edge promised it). The
-/// not-false pass still follows the first member only, which is exact where the model also
-/// carries a may edge to each member, as the predicate-cube lift's does
-/// (`kmts_lift`: the hyper edge is added beside the may edges). Pinned by
-/// `x1483_a_hyper_must_edge_decides_a_modality_only_when_every_member_agrees`.
-#[inline]
-fn promises_no_one_member<S: IdStorage, L: IdStorage>(
-    transition: &Transition<S, L>,
-    modality_filter: TransitionModalityFilter,
-) -> bool {
-    matches!(modality_filter, TransitionModalityFilter::MustOnly)
-        && matches!(
-            transition.modality(),
-            TransitionModality::MustHyperOnly(members) if members.len() > 1
-        )
 }
 
 // Type alias to reduce complexity in function signatures
@@ -1232,6 +1185,9 @@ struct EdgeFacts {
     /// Edge's label set is controllable (the system chooses it). `false` ⇒
     /// uncontrollable / environment.
     controllable: bool,
+    /// Which label set the edge carries, as an index among those of its source state. A
+    /// controller chooses a label set, and the plant picks the edge under it (mununu#1469).
+    label: usize,
     /// Edge is in `R_must` (`TransitionModality::Sharp` ∪ `MustHyperOnly`).
     /// Every edge is in `R_may`, so `!is_must` ⇒ `MayOnly`.
     is_must: bool,
@@ -1257,18 +1213,33 @@ struct EdgeFacts {
 ///
 /// - [`Control::All`] — single-agent Kleene modal (§4.3), relation-gated.
 /// - [`Control::Controllable`] — controller-predecessor: `∀` admitted
-///   environment moves good **and** `∃` confirmed controllable move good.
-/// - [`Control::Environment`] — the De Morgan dual (draft; less exercised).
+///   environment moves good **and** the controller has a good answer: no controllable move to
+///   make, one label set ALL of whose edges are good (mununu#1469: the controller enables a
+///   label, the plant picks the transition), or, for `[]`, a move it cannot withhold, beside
+///   which it may withhold every move of its own (`waits`; mununu#1485).
+/// - [`Control::Environment`] — `∃` environment edge good, or every controllable edge good.
 ///
-/// Edge classification is flat (per-edge), not the full label-set Skolem
-/// sub-grouping of [`EvalContext::group_transitions_by_uncontrollable_labels`]
-/// — exact for the guard-filtered single-action idiom that the controllability
-/// cube emits (R.6.6). Under `Control::{Controllable, Environment}` the
-/// `Box`/`Diamond` polarity flows in through the kind-aware `reaches_*` facts
-/// (the forcing-set reading differs by kind); the quantifier structure is the
-/// de Alfaro per-player one. Hyper-must forcing sets are handled by the caller
+/// Under `Control::{Controllable, Environment}` the quantifier structure is the de Alfaro
+/// per-player one for both kinds (§7.2); only the waiting above tells `[]` from `<>`, which
+/// asks for a move that is taken. Hyper-must forcing sets are handled by the caller
 /// via `transition_target_in_set_{diamond,box}`.
-fn modal_trit_core(kind: ModalKind, control: Control, edges: &[EdgeFacts]) -> super::trit::Trit {
+///
+/// `waits` = (surely, possibly): whether the state has a move the controller cannot withhold,
+/// inside the guard or not, by a must-edge and by any edge.
+///
+// SOUNDNESS: a definite verdict of `[(ctrl = controllable)]` is the verdict of every completion of
+// the edges (each may-only edge there or not, each undecided target good or bad) under the
+// 2-valued rule of `modal_forall`; `unknown` may be weaker than needed. Until mununu#1519 the
+// arm took one good edge for a good label and did not know the waiting, so a verify project
+// answered `holds` for a controller that the 2-valued reading, and the ruling, refuse.
+// Exhaustive over the completions of every state of up to three edges:
+// `x1519_a_definite_controllable_step_is_the_step_of_every_completion`.
+fn modal_trit_core(
+    kind: ModalKind,
+    control: Control,
+    edges: &[EdgeFacts],
+    waits: (bool, bool),
+) -> super::trit::Trit {
     use super::trit::Trit;
 
     // Quantifiers over edge subsets. `ctrl = Some(c)` restricts to edges whose
@@ -1320,17 +1291,38 @@ fn modal_trit_core(kind: ModalKind, control: Control, edges: &[EdgeFacts]) -> su
                 }
             }
         },
-        // System perspective (Skolem): ∀ uncontrollable, ∃ controllable. The
-        // controller forces φ. `kind` is subsumed by the controllability
-        // structure for the synthesis idiom (§7.2).
+        // System perspective: ∀ uncontrollable, ∃ a controllable label set. The
+        // controller forces φ.
         Control::Controllable => {
-            // Definite-T: every admitted (may) environment move is def-good AND
-            // the controller has a confirmed (must) move to a def-good state
-            // (or there is no controllable choice and the environment decides).
-            let must_good = forall(env, false, true) && (exists(ctrl, true, true) || !has_ctrl);
-            // Possible-T: no forced (must) environment move is def-bad AND
-            // optimistically a controllable move may be good (or no ctrl choice).
-            let may_good = forall(env, true, false) && (exists(ctrl, false, false) || !has_ctrl);
+            let (surely_waits, possibly_waits) = match kind {
+                ModalKind::Box => waits,
+                ModalKind::Diamond => (false, false),
+            };
+            // A label set the controller can enable: one of its edges is good (and, for the
+            // definite reading, surely there), and no edge the plant may (must) have under the
+            // same label is bad.
+            let some_label = |def: bool| {
+                edges.iter().any(|e| {
+                    in_subset(e, ctrl, def)
+                        && reaches(e, def)
+                        && edges
+                            .iter()
+                            .filter(|o| o.label == e.label && in_subset(o, ctrl, !def))
+                            .all(|o| reaches(o, def))
+                })
+            };
+            let no_ctrl_edge = |must: bool| !edges.iter().any(|e| in_subset(e, ctrl, must));
+            // Definite-T: every admitted (may) environment move is def-good AND the controller
+            // has a confirmed answer.
+            let must_good = forall(env, false, true)
+                && (some_label(true) || no_ctrl_edge(false) || surely_waits);
+            // Possible-T: no forced (must) environment move is def-bad AND optimistically the
+            // controller has an answer. In `[]` a state whose every controllable edge is
+            // may-only may have no controllable move at all, and then asks for none; `<>` asks
+            // for a move that is taken, and with no good edge there is none.
+            let may_have_no_move = no_ctrl_edge(kind == ModalKind::Box);
+            let may_good = forall(env, true, false)
+                && (some_label(false) || may_have_no_move || possibly_waits);
             if must_good {
                 Trit::True
             } else if may_good {
@@ -1469,9 +1461,14 @@ trait EvalDomain {
     /// Disjunction. Same clone discipline as `and`.
     fn or(a: Self::Valuation, b: &Self::Valuation) -> Self::Valuation;
 
+    /// `v` where `mask` is set, false elsewhere (`steps <= 0`, whose guard is a condition on
+    /// the state itself).
+    fn restrict(v: &Self::Valuation, mask: &EvalResult) -> Self::Valuation;
+
     // --- modal step (whole-valuation; impl owns filter dispatch + witnessing) ---
 
-    /// Modal pre-image over an already-evaluated `target`. The 2v impl makes a
+    /// ONE modal step over an already-evaluated `target`; `guard` carries no step bound
+    /// ([`EvalContext::eval_modal_generic`] takes it off). The 2v impl makes a
     /// single witness-recording pass (`All` filter); the 3v impl (P2.3) makes
     /// the two filtered passes (`must`/`may`) and recombines.
     fn modal_image<S: IdStorage, L: IdStorage>(
@@ -1598,6 +1595,13 @@ impl EvalDomain for BoolDom {
     fn or(mut a: Self::Valuation, b: &Self::Valuation) -> Self::Valuation {
         a.as_mut_bitslice().bitor_assign(b.as_bitslice());
         a
+    }
+
+    #[inline]
+    fn restrict(v: &Self::Valuation, mask: &EvalResult) -> Self::Valuation {
+        let mut out = v.clone();
+        out.bitand_assign(mask.as_bitslice());
+        out
     }
 
     #[inline]
@@ -1752,6 +1756,14 @@ impl EvalDomain for KleeneDom {
         a.or(b)
     }
 
+    #[inline]
+    fn restrict(v: &Self::Valuation, mask: &EvalResult) -> Self::Valuation {
+        let (mut must, mut may) = (v.must_true().clone(), v.may_true().clone());
+        must.bitand_assign(mask.as_bitslice());
+        may.bitand_assign(mask.as_bitslice());
+        super::trit::TritSet::from_parts(must, may)
+    }
+
     fn modal_image<S: IdStorage, L: IdStorage>(
         ctx: &mut EvalContext<'_, S, L>,
         kind: ModalKind,
@@ -1798,12 +1810,11 @@ impl EvalDomain for KleeneDom {
         // one pass), so a single filtered `modal_exists`/`modal_forall` drops
         // the controllable MayOnly witness and over-claims a definite verdict.
         // Route the controllability arms to the single-pass per-player evaluator
-        // (`modal_trit_from_target`); `Control::All` (and bounded modalities,
-        // tracked as PO-4) stay on the audited two-pass below. See
+        // (`modal_trit_from_target`); `Control::All` stays on the audited
+        // two-pass below. A step bound is taken off before this point
+        // (`eval_modal_generic`), so it reads the same two rules. See
         // `.claude/reviews/cube-modal-soundness/` + `kmts-theory.md` §7.5.
-        if guard.max_steps.is_none()
-            && matches!(guard.control, Control::Controllable | Control::Environment)
-        {
+        if matches!(guard.control, Control::Controllable | Control::Environment) {
             return ctx.modal_trit_from_target(kind, guard, target);
         }
         let (must_filter, may_filter) = match kind {
@@ -1914,7 +1925,7 @@ where
                 target,
             } => {
                 let target_val = self.eval_node_generic::<D>(*target, bindings)?;
-                D::modal_image(self, *kind, guard, &target_val, node_id)?
+                self.eval_modal_generic::<D>(*kind, guard, &target_val, node_id)?
             }
             Node::Mu { var, body } => {
                 self.eval_fixpoint_generic::<D>(*var, *body, FixpointKind::Least, bindings)?
@@ -1931,6 +1942,88 @@ where
         Ok(result)
     }
 
+    /// A modality as written, step bound included: the one place a bound is read, for both
+    /// domains.
+    ///
+    /// `<(steps <= N)> φ` says φ holds after SOME number of steps from 1 to N, and
+    /// `[(steps <= N)] φ` that it holds after EVERY number of steps from 1 to N, each step
+    /// being the step of the same modality without the bound. So both are an iteration of that
+    /// step: with `S(T)` the unbounded `<>` (`[]`) over `T`, `R_1 = S(φ)` and
+    /// `R_{k+1} = S(φ ∨ R_k)` (`S(φ ∧ R_k)`). The state itself is not one of the steps: φ here
+    /// and nowhere else does not satisfy `<(steps <= 1)> φ`. The bound 0 leaves no step to take,
+    /// and is the condition "φ holds here" under the guard's own state filters; with a label or
+    /// next-state filter, which no step can then pass, it is false.
+    ///
+    // SOUNDNESS: the bounded step adds no abstraction of its own: whatever the unbounded step
+    // establishes for its guard, kind, `ctrl` and edge modalities, the bounded one does, because
+    // it IS that step. Until mununu#1519 it was a second evaluator beside it and read six things
+    // otherwise (the plain diamond grouped by uncontrollable label, the hyper-must members, the
+    // `ctrl = environment` step, the per-player 3-valued rule, a guard filter on the last step
+    // of the controllable box, a box whose current-state filter does not match). The cases
+    // (kind × `ctrl` × filters × 2- and 3-valued × N) are pinned by
+    // `x1519_a_step_bound_is_the_step_repeated`.
+    fn eval_modal_generic<D: EvalDomain>(
+        &mut self,
+        kind: ModalKind,
+        guard: &Guard,
+        target: &D::Valuation,
+        modal_node_id: NodeId,
+    ) -> Result<D::Valuation, EvaluationError> {
+        let Some(bound) = guard.max_steps else {
+            return D::modal_image(self, kind, guard, target, modal_node_id);
+        };
+        if bound == 0 {
+            let mut here = self.alloc_bitvec(false)?;
+            if self.guard_zero_step_allowed(guard) {
+                let parts = self.guard_partitions(guard);
+                for state in self.clts.states() {
+                    here.set(state.index(), parts.matches_current(state.index()));
+                }
+            }
+            return Ok(D::restrict(target, &here));
+        }
+        // Two things belong to the unbounded step only and are set aside for the iteration:
+        // the opt-in idling of a controller (a bounded box keeps the default reading, as
+        // `note_may_disable_all` says) and the strategy witness of a diamond (one transition
+        // per state, which a step count would overwrite).
+        let idle = std::mem::replace(&mut self.options.controller_may_idle, false);
+        let witnesses = self.witness_map.take();
+        let result = self.repeat_step::<D>(kind, guard, target, bound, modal_node_id);
+        self.options.controller_may_idle = idle;
+        self.witness_map = witnesses;
+        result
+    }
+
+    /// `bound` ≥ 1 repetitions of the unbounded step ([`Self::eval_modal_generic`]).
+    fn repeat_step<D: EvalDomain>(
+        &mut self,
+        kind: ModalKind,
+        guard: &Guard,
+        target: &D::Valuation,
+        bound: u32,
+        modal_node_id: NodeId,
+    ) -> Result<D::Valuation, EvaluationError> {
+        let step = Guard {
+            max_steps: None,
+            ..guard.clone()
+        };
+        let mut reached = D::modal_image(self, kind, &step, target, modal_node_id)?;
+        for _ in 1..bound {
+            let next = match kind {
+                ModalKind::Diamond => D::or(target.clone(), &reached),
+                ModalKind::Box => D::and(target.clone(), &reached),
+            };
+            let next = D::modal_image(self, kind, &step, &next, modal_node_id)?;
+            // The step is a function of its target, so a repetition that changes nothing is the
+            // last one that can.
+            if D::fixpoint_eq(&next, &reached) {
+                break;
+            }
+            reached = next;
+        }
+        Ok(reached)
+    }
+
     /// Modal pre-image over an already-evaluated `target_set` (the BitVec hot
     /// path; called via [`BoolDom::modal_image`]). The target is evaluated by
     /// the generic body and passed in by reference. Single pass over states
@@ -1944,17 +2037,6 @@ where
         target_set: &BitVec<usize, Lsb0>,
         modal_node_id: NodeId,
     ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
-        if let Some(bound) = guard.max_steps {
-            // 2-valued path: no may/must split, so every edge is admitted (`All`).
-            return self.eval_modal_bounded(
-                kind,
-                guard,
-                target_set,
-                bound,
-                TransitionModalityFilter::All,
-            );
-        }
-
         let mut result = self.alloc_bitvec(false)?;
         let guard_parts = if self.options.use_partitions {
             Some(self.guard_partitions(guard))
@@ -2005,39 +2087,6 @@ where
             }
         }
 
-        Ok(result)
-    }
-
-    fn eval_modal_bounded(
-        &mut self,
-        kind: ModalKind,
-        guard: &Guard,
-        target_set: &BitVec<usize, Lsb0>,
-        bound: u32,
-        // PO-4 / R.6.3.b (A.1, 2026-07-05) — the transition-modality filter, threaded
-        // through the bounded family so a `steps=k` modality is 3-valued-aware. The
-        // 2-valued path passes `All` (unchanged); the 3-valued `modal_bits_from_target`
-        // passes `MustOnly` for the definite side, matching the unbounded case
-        // (Diamond: must=MustOnly/may=All; Box: must=All/may=MustOnly). On a Sharp-only
-        // KMTS every filter admits every edge, so Sharp fixtures are unaffected.
-        modality_filter: TransitionModalityFilter,
-    ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
-        // When scope is zero steps we still rely on the already-evaluated target set,
-        // so we do not need to re-evaluate the target node.
-        let mut result = self.alloc_bitvec(false)?;
-        for state in self.clts.states() {
-            let satisfies = match kind {
-                ModalKind::Diamond => {
-                    self.modal_exists_bounded(state, guard, target_set, bound, modality_filter)
-                }
-                ModalKind::Box => {
-                    self.modal_forall_bounded(state, guard, target_set, bound, modality_filter)
-                }
-            };
-            if satisfies {
-                result.set(state.index(), true);
-            }
-        }
         Ok(result)
     }
 
@@ -2656,7 +2705,6 @@ where
                 // `EvaluationOptions::controller_may_idle` for the two fixpoint polarities.
                 self.options.controller_may_idle
                     && guard.labels.is_empty()
-                    && guard.max_steps.is_none()
                     && guard_parts.is_none_or(|parts| parts.matches_next(state.index()))
                     && bit_is_set(targets, state.index())
             }
@@ -2692,375 +2740,6 @@ where
         }
     }
 
-    fn modal_exists_bounded(
-        &self,
-        state: StateId<S>,
-        guard: &Guard,
-        targets: &BitVec<usize, Lsb0>,
-        bound: u32,
-        // PO-4 / R.6.3.b (A.1) — the modality filter for each step of the bounded
-        // reachability. `MustOnly` ⇒ only `must`-edges (Sharp ∪ MustHyperOnly) are
-        // traversed (the definite `<>` lower bound); `All` ⇒ every edge (the possible
-        // upper bound).
-        modality_filter: TransitionModalityFilter,
-    ) -> bool {
-        if bound == 0 {
-            return self.guard_zero_step_allowed(guard)
-                && self.guard_current_matches(state, guard)
-                && bit_is_set(targets, state.index());
-        }
-
-        if !self.guard_current_matches(state, guard) {
-            return false;
-        }
-
-        let outgoing = self.clts.outgoing(state);
-
-        // Group uncontrollable transitions by their label sets (Skolem paradigm).
-        // A.1: thread the modality filter (was hardcoded `All`) so bounded steps are
-        // 3-valued-aware.
-        let uncontrollable_groups = self.group_transitions_by_uncontrollable_labels(
-            outgoing,
-            guard,
-            state,
-            None, // No guard_parts for bounded version
-            modality_filter,
-        );
-
-        // For each group of transitions sharing the same uncontrollable labels, check if at least one can satisfy
-        // The group may contain both uncontrollable and controllable transitions
-        // Within each group, sub-group by full label set and ensure all transitions with same label set satisfy
-        let mut any_group_has_satisfying_subgroup = false;
-        for group in uncontrollable_groups.values() {
-            // Sub-group by full label set (not just uncontrollable labels)
-            let mut label_set_groups: TransitionGroupMap<'_, S, L> = HashMap::new();
-            for (trans, idx) in group {
-                if promises_no_one_member(trans, modality_filter) {
-                    continue;
-                }
-                let full_label_set = self.transition_label_set(trans);
-                let key = full_label_set.join(",");
-                label_set_groups.entry(key).or_default().push((trans, *idx));
-            }
-
-            // For each sub-group (same full label set), check if it can satisfy
-            // For diamond: at least one sub-group must be able to satisfy
-            let mut group_has_satisfying_subgroup = false;
-            for sub_group in label_set_groups.values() {
-                // Check if there are any controllable transitions in this sub-group
-                let controllable_transitions: Vec<_> = sub_group
-                    .iter()
-                    .filter(|(trans, _idx)| trans.is_controllable(self.clts))
-                    .collect();
-                let uncontrollable_transitions: Vec<_> = sub_group
-                    .iter()
-                    .filter(|(trans, _idx)| trans.is_uncontrollable(self.clts))
-                    .collect();
-
-                if !controllable_transitions.is_empty() {
-                    // Sub-group has controllable transitions: check if ALL controllable transitions can satisfy
-                    let all_controllable_can_satisfy =
-                        controllable_transitions.iter().all(|(trans, _idx)| {
-                            if bit_is_set(targets, trans.target().index()) {
-                                return true;
-                            }
-                            if bound > 1 {
-                                self.modal_exists_bounded(
-                                    trans.target(),
-                                    guard,
-                                    targets,
-                                    bound - 1,
-                                    modality_filter,
-                                )
-                            } else {
-                                false
-                            }
-                        });
-                    if all_controllable_can_satisfy {
-                        group_has_satisfying_subgroup = true;
-                        break;
-                    }
-                } else {
-                    // Sub-group has only uncontrollable transitions: ALL must be able to satisfy
-                    let all_can_satisfy = uncontrollable_transitions.iter().all(|(trans, _idx)| {
-                        if bit_is_set(targets, trans.target().index()) {
-                            return true;
-                        }
-                        if bound > 1 {
-                            self.modal_exists_bounded(
-                                trans.target(),
-                                guard,
-                                targets,
-                                bound - 1,
-                                modality_filter,
-                            )
-                        } else {
-                            false
-                        }
-                    });
-                    if all_can_satisfy {
-                        group_has_satisfying_subgroup = true;
-                        break;
-                    }
-                }
-            }
-
-            if group_has_satisfying_subgroup {
-                any_group_has_satisfying_subgroup = true;
-                break;
-            }
-        }
-
-        if !any_group_has_satisfying_subgroup && !uncontrollable_groups.is_empty() {
-            // For Skolem paradigm: if no group has a satisfying sub-group,
-            // the formula is not satisfied
-            return false;
-        }
-
-        // For controllable transitions not in any uncontrollable group, check normally
-        // Phase 3 optimization: Use extract_uncontrollable_label_ids directly with label ID keys
-
-        for transition in outgoing {
-            if transition.is_controllable(self.clts) {
-                if !self.guard_matches(state, transition, guard) {
-                    continue;
-                }
-                // A.1 — the diamond ranges only over filter-admitted edges (must-edges
-                // when `MustOnly`) for the definite lower bound.
-                if !modality_filter.allows(transition)
-                    || promises_no_one_member(transition, modality_filter)
-                {
-                    continue;
-                }
-                // Check if this controllable transition is in an uncontrollable group
-                // Phase 3: Use label IDs directly as keys (no string conversion)
-                let uncontrollable_label_ids = self.extract_uncontrollable_label_ids(transition);
-                let in_uncontrollable_group = if !uncontrollable_label_ids.is_empty() {
-                    // Phase 3: Direct label ID key lookup (no string conversion)
-                    uncontrollable_groups.contains_key(&uncontrollable_label_ids)
-                } else {
-                    false
-                };
-
-                if !in_uncontrollable_group {
-                    if bit_is_set(targets, transition.target().index()) {
-                        return true;
-                    }
-                    if bound > 1
-                        && self.modal_exists_bounded(
-                            transition.target(),
-                            guard,
-                            targets,
-                            bound - 1,
-                            modality_filter,
-                        )
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        // If we have uncontrollable groups, we've already verified they're satisfied
-        if !uncontrollable_groups.is_empty() {
-            return true;
-        }
-
-        // Fallback: if no uncontrollable groups, use original BFS approach
-        let depth_limit = bound as usize;
-        let mut visited = vec![vec![false; depth_limit + 1]; self.clts.state_count()];
-        let mut queue = VecDeque::new();
-        queue.push_back((state, 0u32));
-        visited[state.index()][0] = true;
-
-        while let Some((current, depth)) = queue.pop_front() {
-            if depth > bound {
-                continue;
-            }
-            if depth > 0 && bit_is_set(targets, current.index()) {
-                return true;
-            }
-            if depth == bound {
-                continue;
-            }
-            for transition in self.clts.outgoing(current) {
-                if !self.guard_matches(current, transition, guard) {
-                    continue;
-                }
-                // A.1 — the diamond BFS ranges only over filter-admitted edges
-                // (must-edges under `MustOnly`) for the definite lower bound.
-                if !modality_filter.allows(transition)
-                    || promises_no_one_member(transition, modality_filter)
-                {
-                    continue;
-                }
-                let next = transition.target();
-                let next_depth = depth + 1;
-                if bit_is_set(targets, next.index()) {
-                    return true;
-                }
-                if next_depth <= bound && !visited[next.index()][next_depth as usize] {
-                    visited[next.index()][next_depth as usize] = true;
-                    if next_depth < bound {
-                        queue.push_back((next, next_depth));
-                    }
-                }
-            }
-        }
-
-        false
-    }
-
-    fn modal_forall_bounded(
-        &self,
-        state: StateId<S>,
-        guard: &Guard,
-        targets: &BitVec<usize, Lsb0>,
-        bound: u32,
-        // PO-4 / R.6.3.b (A.1) — the modality filter. For a box (`∀`) the filter
-        // restricts which edges the `∀` ranges over: `MustOnly` ignores `MayOnly`
-        // escaping edges (a `may`-side box holds iff every MUST-edge stays good);
-        // `All` requires every edge (the `must`-side box).
-        modality_filter: TransitionModalityFilter,
-    ) -> bool {
-        if bound == 0 {
-            return self.guard_zero_step_allowed(guard)
-                && self.guard_current_matches(state, guard)
-                && bit_is_set(targets, state.index());
-        }
-
-        if !self.guard_current_matches(state, guard) {
-            return false;
-        }
-
-        if matches!(guard.control, Control::Controllable) {
-            return self.modal_forall_bounded_controllable(
-                state,
-                guard,
-                targets,
-                bound,
-                modality_filter,
-            );
-        }
-
-        let outgoing = self.clts.outgoing(state);
-
-        // Group uncontrollable transitions by their label sets (Skolem paradigm).
-        // A.1: thread the modality filter (was hardcoded `All`).
-        let uncontrollable_groups = self.group_transitions_by_uncontrollable_labels(
-            outgoing,
-            guard,
-            state,
-            None, // No guard_parts for bounded version
-            modality_filter,
-        );
-
-        // For each group of uncontrollable transitions, ALL must satisfy
-        // Group now contains (transition, index) pairs, so guard predicates are already checked
-        for group in uncontrollable_groups.values() {
-            for (trans, _idx) in group {
-                for next in bounded_box_successors(trans, modality_filter) {
-                    if !bit_is_set(targets, next.index()) {
-                        return false;
-                    }
-                    if bound > 1
-                        && !self.modal_forall_bounded(
-                            next,
-                            guard,
-                            targets,
-                            bound - 1,
-                            modality_filter,
-                        )
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        // For controllable transitions not in any uncontrollable group, all must satisfy
-        // Phase 3 optimization: Use extract_uncontrollable_label_ids with label ID keys
-        for transition in outgoing {
-            if transition.is_controllable(self.clts) {
-                if !self.guard_matches(state, transition, guard) {
-                    continue;
-                }
-                // A.1 — a box `∀` does not range over a filter-excluded edge (a `MayOnly`
-                // edge under `MustOnly`), so it does not constrain the verdict.
-                if !modality_filter.allows(transition) {
-                    continue;
-                }
-                // Check if this controllable transition is in an uncontrollable group
-                // Phase 3: Use label IDs directly as keys (no string conversion)
-                let uncontrollable_label_ids = self.extract_uncontrollable_label_ids(transition);
-                let in_uncontrollable_group = if !uncontrollable_label_ids.is_empty() {
-                    // Phase 3: Direct label ID key lookup (no string conversion)
-                    uncontrollable_groups.contains_key(&uncontrollable_label_ids)
-                } else {
-                    false
-                };
-
-                if !in_uncontrollable_group {
-                    for next in bounded_box_successors(transition, modality_filter) {
-                        if !bit_is_set(targets, next.index()) {
-                            return false;
-                        }
-                        if bound > 1
-                            && !self.modal_forall_bounded(
-                                next,
-                                guard,
-                                targets,
-                                bound - 1,
-                                modality_filter,
-                            )
-                        {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-
-        // If no uncontrollable groups, use original BFS approach
-        if uncontrollable_groups.is_empty() {
-            let depth_limit = bound as usize;
-            let mut visited = vec![vec![false; depth_limit + 1]; self.clts.state_count()];
-            let mut queue = VecDeque::new();
-            queue.push_back((state, 0u32));
-            visited[state.index()][0] = true;
-
-            while let Some((current, depth)) = queue.pop_front() {
-                if depth == bound {
-                    continue;
-                }
-                for transition in self.clts.outgoing(current) {
-                    if !self.guard_matches(current, transition, guard) {
-                        continue;
-                    }
-                    // A.1 — same filter as the grouped path: a box `∀` skips
-                    // filter-excluded edges rather than requiring them to stay good.
-                    if !modality_filter.allows(transition) {
-                        continue;
-                    }
-                    for next in bounded_box_successors(transition, modality_filter) {
-                        if !bit_is_set(targets, next.index()) {
-                            return false;
-                        }
-                        let next_depth = depth + 1;
-                        if next_depth <= bound && !visited[next.index()][next_depth as usize] {
-                            visited[next.index()][next_depth as usize] = true;
-                            if next_depth < bound {
-                                queue.push_back((next, next_depth));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        true
-    }
-
     /// Whether `state` has a move a controller cannot withhold (one that is not controllable).
     /// Where it has, the controller may withhold every controllable move without stopping the
     /// plant (the maintainer's ruling of 2026-12-31: only a state with no move at all is a
@@ -3074,147 +2753,6 @@ where
             .outgoing(state)
             .iter()
             .any(|t| modality_filter.allows(t) && !t.is_controllable(self.clts))
-    }
-
-    fn modal_forall_bounded_controllable(
-        &self,
-        state: StateId<S>,
-        guard: &Guard,
-        targets: &BitVec<usize, Lsb0>,
-        bound: u32,
-        // A.1 — modality filter; fixed for the whole call, so the memo (keyed by
-        // state × remaining) stays valid.
-        modality_filter: TransitionModalityFilter,
-    ) -> bool {
-        let state_count = self.clts.state_count();
-        let mut memo = vec![vec![None; (bound + 1) as usize]; state_count];
-        self.modal_forall_bounded_controllable_rec(
-            state,
-            guard,
-            targets,
-            bound,
-            &mut memo,
-            modality_filter,
-        )
-    }
-
-    fn modal_forall_bounded_controllable_rec(
-        &self,
-        state: StateId<S>,
-        guard: &Guard,
-        targets: &BitVec<usize, Lsb0>,
-        remaining: u32,
-        memo: &mut Vec<Vec<Option<bool>>>,
-        modality_filter: TransitionModalityFilter,
-    ) -> bool {
-        let idx = state.index();
-        if let Some(value) = memo[idx][remaining as usize] {
-            return value;
-        }
-
-        if !self.guard_current_matches(state, guard) {
-            memo[idx][remaining as usize] = Some(false);
-            return false;
-        }
-
-        let result = if remaining == 0 {
-            self.guard_zero_step_allowed(guard) && bit_is_set(targets, idx)
-        } else {
-            let outgoing = self.clts.outgoing(state);
-
-            // Group uncontrollable transitions by their label sets (Skolem paradigm).
-            // A.1 — thread the modality filter (was hardcoded `All`).
-            let uncontrollable_groups = self.group_transitions_by_uncontrollable_labels(
-                outgoing,
-                guard,
-                state,
-                None, // No guard_parts for bounded version
-                modality_filter,
-            );
-
-            // For each group of uncontrollable transitions, ALL must satisfy
-            // Group now contains (transition, index) pairs, so guard predicates are already checked
-            for group in uncontrollable_groups.values() {
-                for (trans, _idx) in group {
-                    let next_ok = bit_is_set(targets, trans.target().index())
-                        && self.modal_forall_bounded_controllable_rec(
-                            trans.target(),
-                            guard,
-                            targets,
-                            remaining - 1,
-                            memo,
-                            modality_filter,
-                        );
-                    if !next_ok {
-                        memo[idx][remaining as usize] = Some(false);
-                        return false;
-                    }
-                }
-            }
-
-            // The controller's part: one controllable label set all of whose transitions
-            // satisfy (mununu#1469; see the unbounded box in `modal_forall`).
-            let mut choices = ControllableChoices::default();
-            for transition in outgoing {
-                if !self.guard_matches(state, transition, guard) {
-                    continue;
-                }
-                // A.1 — the controllable `∃` witness must be a filter-admitted edge.
-                if !modality_filter.allows(transition) {
-                    continue;
-                }
-                if transition.is_controllable(self.clts) {
-                    let next = transition.target();
-                    let next_ok = bit_is_set(targets, next.index())
-                        && self.modal_forall_bounded_controllable_rec(
-                            next,
-                            guard,
-                            targets,
-                            remaining - 1,
-                            memo,
-                            modality_filter,
-                        );
-                    choices.record(transition, next_ok);
-                }
-                // Uncontrollable transitions already handled in groups above
-            }
-            // As in the unbounded box: the controller may withhold every controllable move
-            // where a move it cannot withhold remains (the ruling of 2026-12-31).
-            choices.is_empty()
-                || choices.some_label_is_good()
-                || self.has_move_the_controller_cannot_withhold(state, modality_filter)
-        };
-
-        memo[idx][remaining as usize] = Some(result);
-        result
-    }
-
-    fn guard_current_matches(&self, state: StateId<S>, guard: &Guard) -> bool {
-        if !guard.current.required.is_empty() {
-            let vars = self.clts.state_variable_bitset(state);
-            if guard
-                .current
-                .required
-                .iter()
-                .any(|var| !vars.contains(var.as_str()))
-            {
-                return false;
-            }
-        }
-
-        if !guard.current.forbidden.is_empty() {
-            let vars = self.clts.state_variable_bitset(state);
-            if guard
-                .current
-                .forbidden
-                .iter()
-                .any(|var| vars.contains(var.as_str()))
-            {
-                return false;
-            }
-        }
-
-        true
     }
 
     fn guard_zero_step_allowed(&self, guard: &Guard) -> bool {
@@ -3583,16 +3121,6 @@ where
         target_set: &BitVec<usize, Lsb0>,
         modality_filter: TransitionModalityFilter,
     ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
-        if let Some(bound) = guard.max_steps {
-            // PO-4 / R.6.3.b (A.1, 2026-07-05) — the bounded family now threads the
-            // modality filter, so a bounded modality is 3-valued-aware: the must-side
-            // pass filters to `must`-edges (Diamond) / the may-side to `must`-edges
-            // (Box), exactly as the unbounded two-pass. On a Sharp-only KMTS this is a
-            // no-op (every filter admits every edge). Closes the pre-R.6.3 modality-blind
-            // gap (over-claimed must_bits for Diamond, under-claimed may_bits for Box).
-            return self.eval_modal_bounded(kind, guard, target_set, bound, modality_filter);
-        }
-
         let mut result = self.alloc_bitvec(false)?;
         let guard_parts = if self.options.use_partitions {
             Some(self.guard_partitions(guard))
@@ -3662,11 +3190,9 @@ where
     /// for `⟨⟩`, `..._box` for `[]`), so a `MustHyperOnly` edge of cardinality
     /// over 1 is read by any-/all-coverage rather than its single recorded target.
     /// The next-state guard partition (`req_next` / `forb_next`) is applied
-    /// exactly as in the two-pass path. `max_steps` bounds are not reached here
-    /// (bounded modalities stay on `modal_bits_from_target`; tracked as PO-4 /
-    /// R.6.3.b). Edge classification is flat (per-edge), not the label-set Skolem
-    /// sub-grouping used by the 2-valued synthesis path — exact for the
-    /// single-action controllability cube (R.6.6).
+    /// exactly as in the two-pass path. A step bound repeats this step
+    /// ([`Self::eval_modal_generic`]). A controller's choice is one label set
+    /// with all its transitions, as in the 2-valued step (mununu#1469).
     fn modal_trit_from_target(
         &mut self,
         kind: ModalKind,
@@ -3701,9 +3227,19 @@ where
         // could be another). Singleton edges (Sharp / MayOnly / card-1 hyper) read identically
         // under both helpers, so this changes only multi-target `MustHyperOnly` edges.
         let mut edges: Vec<EdgeFacts> = Vec::new();
+        let mut labels: Vec<Vec<usize>> = Vec::new();
         for state in self.clts.states() {
             edges.clear();
+            labels.clear();
+            let mut waits = (false, false);
             for transition in self.clts.outgoing(state) {
+                let controllable = transition.is_controllable(self.clts);
+                let is_must = !matches!(
+                    transition.modality(),
+                    crate::clts::TransitionModality::MayOnly
+                );
+                waits.0 |= !controllable && is_must;
+                waits.1 |= !controllable;
                 if !self.guard_matches(state, transition, guard) {
                     continue;
                 }
@@ -3712,17 +3248,20 @@ where
                 {
                     continue;
                 }
+                let key = transition.label_key();
+                let label = labels.iter().position(|k| *k == key).unwrap_or_else(|| {
+                    labels.push(key);
+                    labels.len() - 1
+                });
                 edges.push(EdgeFacts {
-                    controllable: transition.is_controllable(self.clts),
-                    is_must: !matches!(
-                        transition.modality(),
-                        crate::clts::TransitionModality::MayOnly
-                    ),
+                    controllable,
+                    label,
+                    is_must,
                     reaches_must: transition_target_in_set_box(transition, &must_set), // ALL
                     reaches_may: transition_target_in_set_diamond(transition, &may_set), // ANY
                 });
             }
-            match modal_trit_core(kind, guard.control, &edges) {
+            match modal_trit_core(kind, guard.control, &edges, waits) {
                 Trit::True => {
                     must.set(state.index(), true);
                     may.set(state.index(), true);
@@ -5247,10 +4786,22 @@ mod modal_trit_draft_tests {
     fn edge(controllable: bool, is_must: bool, target: Trit) -> EdgeFacts {
         EdgeFacts {
             controllable,
+            label: 0,
             is_must,
             reaches_must: matches!(target, Trit::True),
             reaches_may: !matches!(target, Trit::False),
         }
+    }
+
+    /// `modal_trit_core` with every edge inside the guard, so the edges themselves say whether
+    /// the controller may wait.
+    fn core(kind: ModalKind, control: Control, edges: &[EdgeFacts]) -> Trit {
+        let env = |must: bool| {
+            edges
+                .iter()
+                .any(|e| !e.controllable && (e.is_must || !must))
+        };
+        modal_trit_core(kind, control, edges, (env(true), env(false)))
     }
 
     fn bv(bits: &[bool]) -> BitVec<usize, Lsb0> {
@@ -5267,7 +4818,7 @@ mod modal_trit_draft_tests {
     fn all_diamond_relation_gated_kleene() {
         // ∃ must-edge into def-True ⇒ True.
         assert_eq!(
-            modal_trit_core(
+            core(
                 ModalKind::Diamond,
                 Control::All,
                 &[edge(false, true, Trit::True)]
@@ -5276,7 +4827,7 @@ mod modal_trit_draft_tests {
         );
         // Only a MayOnly edge into True ⇒ Unknown (no must-witness).
         assert_eq!(
-            modal_trit_core(
+            core(
                 ModalKind::Diamond,
                 Control::All,
                 &[edge(false, false, Trit::True)]
@@ -5285,7 +4836,7 @@ mod modal_trit_draft_tests {
         );
         // All may-edges into def-False ⇒ False.
         assert_eq!(
-            modal_trit_core(
+            core(
                 ModalKind::Diamond,
                 Control::All,
                 &[edge(false, true, Trit::False)]
@@ -5298,7 +4849,7 @@ mod modal_trit_draft_tests {
     fn all_box_relation_gated_kleene() {
         // All may-edges into def-True ⇒ True.
         assert_eq!(
-            modal_trit_core(
+            core(
                 ModalKind::Box,
                 Control::All,
                 &[edge(false, true, Trit::True)]
@@ -5307,7 +4858,7 @@ mod modal_trit_draft_tests {
         );
         // A must-edge into def-False ⇒ False.
         assert_eq!(
-            modal_trit_core(
+            core(
                 ModalKind::Box,
                 Control::All,
                 &[edge(false, true, Trit::False)]
@@ -5316,7 +4867,7 @@ mod modal_trit_draft_tests {
         );
         // A MayOnly edge into def-False cannot refute definitely ⇒ Unknown.
         assert_eq!(
-            modal_trit_core(
+            core(
                 ModalKind::Box,
                 Control::All,
                 &[edge(false, false, Trit::False)]
@@ -5324,10 +4875,7 @@ mod modal_trit_draft_tests {
             Trit::Unknown
         );
         // Vacuous box (no edges) ⇒ True.
-        assert_eq!(
-            modal_trit_core(ModalKind::Box, Control::All, &[]),
-            Trit::True
-        );
+        assert_eq!(core(ModalKind::Box, Control::All, &[]), Trit::True);
     }
 
     // ---- Pure-core tests: Control::Controllable (the Skolem product) ----
@@ -5340,7 +4888,7 @@ mod modal_trit_draft_tests {
         // production path returns today).
         let edges = [edge(true, false, Trit::True)];
         assert_eq!(
-            modal_trit_core(ModalKind::Diamond, Control::Controllable, &edges),
+            core(ModalKind::Diamond, Control::Controllable, &edges),
             Trit::Unknown
         );
     }
@@ -5351,7 +4899,7 @@ mod modal_trit_draft_tests {
         // no environment edges ⇒ definite True.
         let edges = [edge(true, true, Trit::True)];
         assert_eq!(
-            modal_trit_core(ModalKind::Diamond, Control::Controllable, &edges),
+            core(ModalKind::Diamond, Control::Controllable, &edges),
             Trit::True
         );
     }
@@ -5363,7 +4911,7 @@ mod modal_trit_draft_tests {
         // (the environment can force the violation).
         let edges = [edge(true, true, Trit::True), edge(false, true, Trit::False)];
         assert_eq!(
-            modal_trit_core(ModalKind::Diamond, Control::Controllable, &edges),
+            core(ModalKind::Diamond, Control::Controllable, &edges),
             Trit::False
         );
     }
@@ -5377,7 +4925,7 @@ mod modal_trit_draft_tests {
             edge(false, false, Trit::False),
         ];
         assert_eq!(
-            modal_trit_core(ModalKind::Diamond, Control::Controllable, &edges),
+            core(ModalKind::Diamond, Control::Controllable, &edges),
             Trit::Unknown
         );
     }
@@ -5387,7 +4935,7 @@ mod modal_trit_draft_tests {
         // No controllable edges: Control::Controllable degrades to a
         // universal over the (may) environment moves.
         assert_eq!(
-            modal_trit_core(
+            core(
                 ModalKind::Diamond,
                 Control::Controllable,
                 &[edge(false, true, Trit::True)]
@@ -5395,7 +4943,7 @@ mod modal_trit_draft_tests {
             Trit::True
         );
         assert_eq!(
-            modal_trit_core(
+            core(
                 ModalKind::Diamond,
                 Control::Controllable,
                 &[edge(false, true, Trit::Unknown)]
@@ -5415,7 +4963,7 @@ mod modal_trit_draft_tests {
             [edge(true, true, Trit::False), edge(false, true, Trit::True)],
         ];
         for edges in combos {
-            let v = modal_trit_core(ModalKind::Diamond, Control::Controllable, &edges);
+            let v = core(ModalKind::Diamond, Control::Controllable, &edges);
             assert_ne!(
                 v,
                 Trit::Unknown,
@@ -5469,22 +5017,33 @@ mod modal_trit_draft_tests {
             },
             // §7.2 controller-predecessor. Establisher = controller (controllable
             // edges); refuter = environment. Per-player: establisher on R_must,
-            // refuter on R_may. `kind` is subsumed (reaches_* are kind-aware upstream).
+            // refuter on R_may. The controller's move is a LABEL (mununu#1469), so the
+            // edges under it are judged together; in `[]` it may also make no move where
+            // the environment has one (mununu#1485).
             Control::Controllable => {
-                // Definite-T (must game): every environment MAY-move good, and the
-                // controller has a MUST-move good (or has no controllable choice).
+                let under = |l: usize| edges.iter().filter(move |e| e.controllable && e.label == l);
+                let labels = || edges.iter().filter(is_ctrl).map(|e| e.label);
+                let is_box = kind == ModalKind::Box;
+                // Definite-T (must game): every environment MAY-move good, and a label surely
+                // there with every MAY-edge good, or no controllable move at all, or a sure
+                // environment move to wait for.
                 let def_t = edges.iter().filter(is_env).all(def_true)
-                    && (edges
-                        .iter()
-                        .any(|e| e.controllable && e.is_must && def_true(e))
-                        || !has_ctrl);
-                // Possible-T (may game): no environment MUST-move definitely bad, and
-                // optimistically some controllable MAY-move good (or no ctrl choice).
-                let poss_t = edges
+                    && (labels().any(|l| under(l).any(|e| e.is_must) && under(l).all(def_true))
+                        || labels().next().is_none()
+                        || (is_box && edges.iter().any(|e| !e.controllable && e.is_must)));
+                // Possible-T (may game): no environment MUST-move definitely bad, and a label
+                // with a good MAY-edge and no definitely bad MUST-edge, or no controllable
+                // move (in `[]`: none that is surely there), or a possible environment move to
+                // wait for.
+                let poss_t = !edges
                     .iter()
-                    .filter(|e| !e.controllable && e.is_must)
-                    .all(not_false)
-                    && (edges.iter().any(|e| e.controllable && not_false(e)) || !has_ctrl);
+                    .any(|e| !e.controllable && e.is_must && !not_false(e))
+                    && (labels().any(|l| {
+                        under(l).any(not_false) && !under(l).any(|e| e.is_must && !not_false(e))
+                    }) || !edges
+                        .iter()
+                        .any(|e| e.controllable && (e.is_must || !is_box))
+                        || (is_box && edges.iter().any(|e| !e.controllable)));
                 trit_of(def_t, poss_t)
             }
             // §7.2 environment perspective — the De Morgan dual: ∃ uncontrollable OR
@@ -5553,28 +5112,113 @@ mod modal_trit_draft_tests {
         let controls = [Control::All, Control::Controllable, Control::Environment];
         let kinds = [ModalKind::Diamond, ModalKind::Box];
 
+        // Every controllable edge under one label, and each under its own.
+        let labelings: [fn(usize) -> usize; 2] = [|_| 0, |i| i];
+
         let mut checked = 0usize;
-        for mask in 0u32..(1 << 12) {
-            let edges: Vec<EdgeFacts> = (0..12)
-                .filter(|i| mask & (1 << i) != 0)
-                .map(|i| edge_types[i])
-                .collect();
-            for &control in &controls {
-                for &kind in &kinds {
-                    assert_eq!(
-                        modal_trit_core(kind, control, &edges),
-                        spec_oracle(kind, control, &edges),
-                        "per-player rule mismatch: kind={kind:?} control={control:?} edges={edges:?}"
-                    );
-                    checked += 1;
+        for label_of in labelings {
+            for mask in 0u32..(1 << 12) {
+                let edges: Vec<EdgeFacts> = (0..12)
+                    .filter(|i| mask & (1 << i) != 0)
+                    .map(|i| EdgeFacts {
+                        label: label_of(i),
+                        ..edge_types[i]
+                    })
+                    .collect();
+                for &control in &controls {
+                    for &kind in &kinds {
+                        assert_eq!(
+                            core(kind, control, &edges),
+                            spec_oracle(kind, control, &edges),
+                            "per-player rule mismatch: kind={kind:?} control={control:?} edges={edges:?}"
+                        );
+                        checked += 1;
+                    }
                 }
             }
         }
         assert_eq!(
             checked,
-            (1usize << 12) * 6,
-            "exhaustive over 2^12 subsets × 6 corners"
+            2 * (1usize << 12) * 6,
+            "exhaustive over 2 labelings × 2^12 subsets × 6 corners"
         );
+    }
+
+    /// mununu#1519: a definite answer of the 3-valued controllable step is the answer of the
+    /// 2-valued step (`modal_forall`) on every model the edges stand for: each
+    /// may-only edge there or not, each undecided target good or bad. Every state of up to
+    /// three edges over two controllable labels. With every edge a must-edge and every target
+    /// decided the two are equal, so nothing is withheld on a 2-valued model.
+    #[test]
+    fn x1519_a_definite_controllable_step_is_the_step_of_every_completion() {
+        // (controllable, label, target good) of the edges that are there.
+        fn sharp(edges: &[(bool, usize, bool)]) -> bool {
+            let ctrl = || edges.iter().filter(|e| e.0);
+            let waits = edges.iter().any(|e| !e.0);
+            edges.iter().filter(|e| !e.0).all(|e| e.2)
+                && (ctrl().next().is_none()
+                    || waits
+                    || ctrl().any(|e| ctrl().filter(|o| o.1 == e.1).all(|o| o.2)))
+        }
+        let mut types: Vec<EdgeFacts> = Vec::new();
+        for (controllable, label) in [(false, 0), (true, 0), (true, 1)] {
+            for is_must in [true, false] {
+                for target in [Trit::True, Trit::Unknown, Trit::False] {
+                    types.push(EdgeFacts {
+                        label,
+                        ..edge(controllable, is_must, target)
+                    });
+                }
+            }
+        }
+        let (mut definite, mut weaker) = (0, 0);
+        let n = types.len();
+        // `n` stands for "no edge" in a place.
+        for (a, b, c) in
+            (0..=n).flat_map(|a| (a..=n).flat_map(move |b| (b..=n).map(move |c| (a, b, c))))
+        {
+            let edges: Vec<EdgeFacts> = [a, b, c]
+                .into_iter()
+                .filter(|i| *i < n)
+                .map(|i| types[i])
+                .collect();
+            let mut models: Vec<Vec<(bool, usize, bool)>> = vec![Vec::new()];
+            for e in &edges {
+                let mut options: Vec<Option<bool>> = Vec::new();
+                if !e.is_must {
+                    options.push(None);
+                }
+                if e.reaches_may {
+                    options.push(Some(true));
+                }
+                if !e.reaches_must {
+                    options.push(Some(false));
+                }
+                models = models
+                    .into_iter()
+                    .flat_map(|m| {
+                        options.iter().map(move |o| {
+                            let mut m = m.clone();
+                            m.extend(o.map(|good| (e.controllable, e.label, good)));
+                            m
+                        })
+                    })
+                    .collect();
+            }
+            let answers: Vec<bool> = models.iter().map(|m| sharp(m)).collect();
+            let all = |v: bool| answers.iter().all(|a| *a == v);
+            match core(ModalKind::Box, Control::Controllable, &edges) {
+                Trit::True => assert!(all(true), "true: {edges:?}"),
+                Trit::False => assert!(all(false), "false: {edges:?}"),
+                Trit::Unknown => {
+                    assert!(answers.len() > 1, "withheld: {edges:?}");
+                    weaker += usize::from(all(true) || all(false));
+                    continue;
+                }
+            }
+            definite += 1;
+        }
+        assert!(definite > weaker, "{definite} decided, {weaker} withheld");
     }
 
     // ---- Integration tests: through a real KMTS Clts + EvalContext ----
@@ -6371,42 +6015,16 @@ mod modal_trit_draft_tests {
         let clts = builder.build().expect("build");
         let (s0, s1, s2) = (s0.index(), s1.index(), s2.index());
 
-        // (p at s1, p at s2) → the verdict at s0 of `[]p`, of `<>p`, and of their bounded
-        // forms. A bounded step follows one recorded target per edge, so it decides nothing
-        // through an edge that names no one successor: the bounded `<>` is not `true` and the
-        // bounded `[]` not `false` where the plain steps, which read every member, are. The
-        // may edges to both members still decide the other bound of each.
+        // (p at s1, p at s2) → the verdict at s0 of `[]p` and of `<>p`. A bounded step is the
+        // step (mununu#1519), so its columns are the same two. Until then it followed one
+        // recorded target per edge and answered `unknown` where both members agree.
         let table = [
-            (
-                (true, true),
-                Trit::True,
-                Trit::True,
-                Trit::True,
-                Trit::Unknown,
-            ),
-            (
-                (true, false),
-                Trit::Unknown,
-                Trit::Unknown,
-                Trit::Unknown,
-                Trit::Unknown,
-            ),
-            (
-                (false, true),
-                Trit::Unknown,
-                Trit::Unknown,
-                Trit::Unknown,
-                Trit::Unknown,
-            ),
-            (
-                (false, false),
-                Trit::False,
-                Trit::False,
-                Trit::Unknown,
-                Trit::False,
-            ),
+            ((true, true), Trit::True, Trit::True),
+            ((true, false), Trit::Unknown, Trit::Unknown),
+            ((false, true), Trit::Unknown, Trit::Unknown),
+            ((false, false), Trit::False, Trit::False),
         ];
-        for ((at_s1, at_s2), boxed, diamond, bounded_box, bounded_diamond) in table {
+        for ((at_s1, at_s2), boxed, diamond) in table {
             let mut p = bv(&[false, false, false]);
             p.set(s1, at_s1);
             p.set(s2, at_s2);
@@ -6414,8 +6032,10 @@ mod modal_trit_draft_tests {
             for (formula, expected) in [
                 ("[ labels = {act} ] p", boxed),
                 ("< labels = {act} > p", diamond),
-                ("[ ( steps <= 1 ) ] p", bounded_box),
-                ("< ( steps <= 1 ) > p", bounded_diamond),
+                ("[ ( steps <= 1 ) ] p", boxed),
+                ("< ( steps <= 1 ) > p", diamond),
+                ("[ ( steps <= 2 ) ] p", boxed),
+                ("< ( steps <= 2 ) > p", diamond),
             ] {
                 let parsed = parser::parse(formula).expect("parse");
                 let verdict =

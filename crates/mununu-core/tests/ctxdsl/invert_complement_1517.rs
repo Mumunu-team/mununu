@@ -157,6 +157,10 @@ const FORMULAS: &[&str] = &[
     "<(labels = {u}, forb_next = {w})> p",
     "[] false",
     "<> true",
+    "<(steps <= 2)> p",
+    "[(steps <= 2)] (! p)",
+    "<(labels = {u}, steps <= 3)> p",
+    "[(steps <= 0)] p",
     // reachability, invariance and their `!` twins
     "mu X. (p || <> X)",
     "mu X. (! p || <> X)",

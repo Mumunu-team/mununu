@@ -240,7 +240,7 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 | `<>φ`, definite-true bound, the plain step (`evaluator::modal_exists`, `Control::All`) | every member | 2026-07-11 (`hyper_must_diamond_is_universal_not_existential`) |
 | `[]φ`, not-false bound, the plain step (`evaluator::modal_forall`, every control arm and the uncontrollable groups) | refuted only when no member is not-false (`box_step_stays_in`). Before, one definitely-false member refuted `[]φ`: `AG EF target` was `violated` on a correct design whose one branch out of a cube reaches a trap, decided by the cube ladder after the exact engine stepped aside on a memory | mununu#1483 |
 | `[]φ`, definite-true bound, the plain step | every member (unchanged; the uncontrollable groups read the first member only and read every member now) | mununu#1483 |
-| `[]φ`, both bounds, the bounded step (`steps <= N`, `modal_forall_bounded`) | every member followed on the definite-true bound, none on the not-false bound (`bounded_box_successors`): the bounded `[]` is not refuted through such an edge, also where every member refutes it (weaker than the plain step, never wrong). Before, the first member on both | mununu#1483 |
+| `[]φ` and `<>φ`, both bounds, the bounded step (`steps <= N`) | the plain step, repeated ([`eval_modal_generic`](../crates/mununu-core/src/mu_calculus/evaluator.rs)). From mununu#1483 until mununu#1519 it decided nothing through such an edge (weaker than the plain step, never wrong); before, it followed the first member on both bounds | mununu#1483, mununu#1519 |
 | `<>φ`, definite-true bound, the bounded step (`modal_exists_bounded`) | the edge establishes nothing (`promises_no_one_member`). Before, the first member | mununu#1483 |
 | `<>φ`, not-false bound, the bounded step | the first member only: exact where the model carries a may edge to each member, as the predicate-cube lift's does; a model with a hyper-must edge and no may edges to its members (a composition's product) can lose a not-false state: open | — |
 | the controllable and environment steps on the three-valued path (`modal_trit_from_target`) | by the bound already: every member for definite-true, some member for not-false | already correct (`r6_8_modal_trit_core_matches_spec_oracle_exhaustively`) |
@@ -1549,9 +1549,38 @@ mununu#1517: `invert` did that. The reachability rescue decides `EF p` on `inver
 | `to_nnf` (the `parity-game` mode of `context synth`) | already correct on every formula that has a value | — |
 | `ltl` negated at the source ([`nnf`](../crates/mununu-core/src/ltl/universal.rs)), comparison operators (`Atom::negated`, `negate_cmp`, `negate_comparison_op`), guards ([`negate_guard`](../crates/mununu-core/src/abstraction/refinement.rs), `invert_guard`) | already correct, by reading | — |
 | `[ctrl = controllable]` and its dual `<ctrl = environment>` | the formula is the right one; the evaluator does not read the second guard as the complement of the first (30 of the 256 one-step models), so the environment's region of a game can be too large. No verdict rests on it | open |
-| `[steps <= N]` and `<steps <= N>` | the evaluator does not read them as complements in a state with an uncontrollable move: the bounded diamond is false there although a successor satisfies it | open |
-| `context eval` of a formula whose variable is under an odd number of `¬` (`mu X. (!X)`) | the evaluation does not end | open |
+| `[steps <= N]` and `<steps <= N>`, N ≥ 1 | complements of each other, with no `ctrl`: each is its step repeated. The bounded diamond was false in a state with an uncontrollable move although a successor satisfied it | mununu#1519, class `formula-operator-reading` |
+| a formula whose variable is under an odd number of `¬` (`mu X. (!X)`), evaluated | refused by the parser. The evaluation did not end | mununu#1520, class `formula-operator-reading` |
 
 **Enumerating tests:** `x1517_the_negation_is_the_complement_of_the_formula` (every kind of node, alone, under `!` and under `! !`, on 300 models; a new kind fails to compile), `x1517_the_negation_of_a_drawn_formula_is_its_complement` (1500 drawn formulas), `x1517_the_game_dual_is_the_environments_step_and_the_evaluator_reads_another` (the `ctrl` law on every one-step model), `x1517_the_bad_of_an_ef_dual_is_its_target` (the rescue), `r1517_the_environment_does_not_win_where_the_formula_holds` (the counterstrategy); through the lift, `e2e_x1517_a_cover_with_a_negated_literal_is_decided_on_its_own_dual`.
 
 **Why no gate saw it:** the one test with a `¬` inverted `¬¬p`, whose inverse is `¬p` under both readings. No test compared an inverse with the complement of its formula on a model.
+
+### `formula-operator-reading`
+
+**What varies:** the operator of a formula (a step by its kind, its `ctrl`, its filters and its bound; a fixpoint; a `!`) × the code that reads it: the 2-valued evaluator, the 3-valued one, the parity game, the symbolic engines, and the code that classifies a formula without evaluating it. An operator has one meaning. Each reader that spells it out again can drift from it.
+
+mununu#1519: the evaluator had a second copy of the step for `steps <= N`. The two had been repaired apart, and disagreed: in a state with a move of the environment, `<(steps <= 1)> p` asked every transition of a label to lead into `p`, where `<> p` asks for one.
+
+**The rule:** a step bound of 1 or more is the step of the same modality without the bound, repeated: `<(steps <= 2)> p` is `<> (p || <> p)`. One function reads the bound ([`eval_modal_generic`](../crates/mununu-core/src/mu_calculus/evaluator.rs)) for both evaluators, and has no step of its own. A fixpoint has a value only if its variable is under an even number of `!`. The parser refuses any other, and every surface that takes a formula parses it there. A `!` is pushed to the atoms before a formula is classified.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| `<(steps <= N)>` with no `ctrl`, in a state with an uncontrollable move | some path of 1 to N steps. Was false where `<>` is true: a false `violated`, and under a `!` a false `holds` | mununu#1519 |
+| `[(steps <= N)]` with no `ctrl` | every path of 1 to N steps | already correct on a 2-valued model, by `x1519_the_plain_bounded_operators_walk_one_to_n_edges` |
+| `[(ctrl = controllable, steps <= N)]` with a `labels`, `req_next` or `forb_next` filter | the step repeated. Was false: the last step asked for a filter that no step is left to pass | mununu#1519 |
+| `[(req_cur = {a}, steps <= N)]` where `a` does not hold | true, as without the bound: no step of the guard starts there. Was false | mununu#1519 |
+| `<(ctrl = environment, steps <= N)>`, `<(ctrl = controllable, steps <= N)>`, `[(ctrl = environment, steps <= N)]` | the step repeated, in each evaluator as that evaluator reads the step | mununu#1519 |
+| a bound over a hyper-must edge | as the plain step: decided where every member agrees | mununu#1519 |
+| `steps <= 0` | the state itself, under `req_cur` / `forb_cur`; false with a filter on a step | already so, by `x1519_a_bound_of_zero_reads_the_state_itself` |
+| the bound in the `parity-game` mode of `context synth` | written out as steps. Was not read: every bound was played as one step | mununu#1519 |
+| the bound in the symbolic engines over a predicate cube | refused, with the way to write it | already correct |
+| `[(ctrl = controllable)]` in the 3-valued evaluator (`btor2 cegar` and `sv cegar` with `--controllable`, and the `controllable` field of `POST /btor2/cegar`) | a label, with all its transitions, and the waiting, as the rulings of mununu#1469 and mununu#1485 define. Was one good transition, and no waiting: another answer on 14 of the 256 one-step models, 5 of them a false `holds` | mununu#1519 |
+| a fixpoint whose variable is under an odd number of `!` | refused, with the variable and the formula. The evaluation did not end, on any surface | mununu#1520 |
+| a formula built node by node (the `eltl` translation) | monotone, by `x1520_an_eltl_translation_is_monotone` | already correct |
+| the class, the alternation depth and the number of boxes of a formula with a `!` above a fixpoint or a step | those of the formula with the `!` at the atoms. `AG EF p` written `nu X. (!(nu Y. (!p && [] Y)) && [] X)` was a safety property of depth 1: `sv verify-auto --fault --engine exact-symbolic` answered `holds` where it refuses `AG EF p`, and a cut carried no caveat for it | mununu#1519 |
+| `<(ctrl = environment)>`, `[(ctrl = environment)]`, and `<(ctrl = controllable)>` in the 3-valued evaluator | the documents define them in different ways and the readers differ | open (mununu#1521) |
+
+**Enumerating tests:** `x1519_a_step_bound_is_the_step_repeated` (kind × `ctrl` × seven filters × five bounds × 2- and 3-valued, against the formula with the steps written out), `x1519_the_plain_bounded_operators_walk_one_to_n_edges` (against a walk of the edges), `x1519_a_bound_of_zero_reads_the_state_itself`, `x1519_the_two_evaluators_read_one_controllable_step`, `x1519_a_definite_controllable_step_is_the_step_of_every_completion`, `x1519_the_parity_game_reads_the_step_bound`, `x1519_a_negated_fixpoint_counts_as_its_dual`, `x1520_a_variable_under_an_odd_number_of_negations_is_refused`, `x1520_no_route_takes_a_fixpoint_that_is_not_monotone`.
+
+**Why no gate saw it:** the tests of the bounded step compared it with the plain one on one state with one edge. No test had an uncontrollable move beside the witness.

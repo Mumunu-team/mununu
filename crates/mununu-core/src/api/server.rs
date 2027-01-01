@@ -721,6 +721,60 @@ mod run_verdict_layer_tests {
         )
     }
 
+    /// mununu#1520: every route that takes a formula refuses one whose fixpoint is not monotone,
+    /// naming the variable and the formula, as a fault of the request. Evaluated, it did not
+    /// come back: `mu X. (!X)` held a request until its time ran out.
+    #[tokio::test]
+    async fn x1520_no_route_takes_a_fixpoint_that_is_not_monotone() {
+        const BAD: &str = "mu X. (! X)";
+        let project = tempfile::tempdir().expect("a directory");
+        std::fs::write(project.path().join("m.ctxdsl"), COUNTERS).expect("the source");
+        let sidecar = "context extra { mu_formulas { formula bad { over Counter; body = mu X. \
+                       (! X); } } }";
+        let cube = json!({
+            "content": MODEL,
+            "formula": BAD,
+            "predicates": [{"name": "p", "register": "st", "value": 1}],
+        });
+        let config = format!(
+            "[project]\nname = \"P\"\n\n[[sources]]\nid = \"m\"\nadapter = \"ctxdsl\"\nfiles = \
+             [\"m.ctxdsl\"]\n\n[composition]\nsemantics = \"asynchronous\"\nmembers = [\"m\"]\nname = \
+             \"Sys\"\n\n[[properties]]\nname = \"bad\"\nformula = \"{BAD}\"\nover = \"Sys\"\n"
+        );
+        let cases = [
+            (
+                "/api/v1/context/eval",
+                context_request(&[sidecar], json!({})),
+            ),
+            (
+                "/api/v1/context/synth",
+                context_request(
+                    &[sidecar],
+                    json!({"automaton": "Counter", "formula": "bad"}),
+                ),
+            ),
+            (
+                "/api/v1/context/summarize",
+                context_request(&[sidecar], json!({})),
+            ),
+            ("/api/v1/btor2/cegar", cube),
+            (
+                "/api/v1/verify",
+                json!({"config_toml": config, "base_dir": project.path().to_string_lossy()}),
+            ),
+        ];
+        for (route, request) in cases {
+            let (_, body) = post(route, &request).await;
+            let text = body.to_string();
+            assert!(
+                text.contains("the `mu X` that binds it") && text.contains(BAD),
+                "{route}: {text}"
+            );
+            assert_ne!(body[VERDICT_KEY]["outcome"], json!("holds"), "{route}");
+            assert_ne!(body[VERDICT_KEY]["outcome"], json!("violated"), "{route}");
+        }
+    }
+
     fn context_request(sidecars: &[&str], extra: Value) -> Value {
         let mut req = json!({
             "context": { "name": "counters.ctxdsl", "content": COUNTERS },
