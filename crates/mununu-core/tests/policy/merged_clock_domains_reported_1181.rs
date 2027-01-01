@@ -5,13 +5,13 @@
 //!
 //! The rule is structural, in three parts this test reads from the source:
 //! 1. **In the lift** (`adapter/yosys/mod.rs`): a function that runs the flattened lift either
-//!    returns the clock domains with the model (`sv_to_btor2_with_blackboxes`) or refuses the
+//!    returns the clock domains with the model ([`REPORTING_ENTRIES`]) or refuses the
 //!    opt-in before it lifts (`refuse_merge_without_domains`). A new entry that returns the model
 //!    alone and does not refuse fails here.
 //!    Each also tells the lift whether its caller can take the opt-in (`MergeOptIn`), which
 //!    decides how a default refusal words the flag: the reporting entry says it is offered,
 //!    the others that it is not. An entry that says the wrong one fails here.
-//! 2. **At the callers**: every file that calls `sv_to_btor2_with_blackboxes` is listed in
+//! 2. **At the callers**: every file that calls one of them is listed in
 //!    [`CALLERS`] with the calls that carry the domains into its report, and how many times its
 //!    product code makes each. A new caller fails here until it is listed with them; so does
 //!    one of two identical calls going away.
@@ -46,8 +46,13 @@ const LIFT_FNS: &[&str] = &[
     "run_sv_flatten_btor2_concrete",
 ];
 
-/// The one entry that returns the clock domains with the model.
-const REPORTING_ENTRY: &str = "sv_to_btor2_with_blackboxes";
+/// The entries that return the clock domains with the model, each with the opt-in it passes the
+/// lift. The second (mununu#1487) gives independent clocks a tick each and takes the merge flag
+/// as the first does.
+const REPORTING_ENTRIES: &[(&str, &str)] = &[
+    ("sv_to_btor2_with_blackboxes", "MergeOptIn::Offered"),
+    ("sv_to_btor2_per_clock", "MergeOptIn::OfferedPerClock"),
+];
 
 /// What every other entry calls before it lifts.
 const REFUSAL: &str = "refuse_merge_without_domains";
@@ -62,7 +67,8 @@ const SCANNED: &[&[&str]] = &[
 /// product code makes it)`.
 type ReportingCall = (&'static str, &'static str, usize);
 
-/// What an entry passes the lift when its caller can take the opt-in, and when it cannot.
+/// What an entry passes the lift when its caller can take the opt-in (the prefix of every such
+/// value), and when it cannot.
 const OPT_IN_OFFERED: &str = "MergeOptIn::Offered";
 const OPT_IN_NOT_OFFERED: &str = "MergeOptIn::NotOffered";
 
@@ -228,7 +234,7 @@ fn entries_that_drop_the_domains(code: &str) -> Vec<String> {
         .filter(|(name, body)| {
             LIFT_FNS.iter().any(|lift| calls(body, lift) > 0)
                 && !LIFT_FNS.contains(&name.as_str())
-                && name != REPORTING_ENTRY
+                && !REPORTING_ENTRIES.iter().any(|(entry, _)| name == entry)
                 && calls(body, REFUSAL) == 0
         })
         .map(|(name, _)| name)
@@ -240,7 +246,12 @@ fn entries_that_drop_the_domains(code: &str) -> Vec<String> {
 fn callers(sources: &[(String, String)]) -> Vec<String> {
     let mut found: Vec<String> = sources
         .iter()
-        .filter(|(_, src)| calls(&product_code(src), REPORTING_ENTRY) > 0)
+        .filter(|(_, src)| {
+            let code = product_code(src);
+            REPORTING_ENTRIES
+                .iter()
+                .any(|(entry, _)| calls(&code, entry) > 0)
+        })
         .map(|(file, _)| file.clone())
         .collect();
     found.sort();
@@ -257,11 +268,11 @@ fn entries_that_misstate_the_opt_in(code: &str) -> Vec<String> {
             LIFT_FNS.iter().any(|lift| calls(body, lift) > 0) && !LIFT_FNS.contains(&name.as_str())
         })
         .filter(|(name, body)| {
-            let (says, must_not_say) = if name == REPORTING_ENTRY {
-                (OPT_IN_OFFERED, OPT_IN_NOT_OFFERED)
-            } else {
-                (OPT_IN_NOT_OFFERED, OPT_IN_OFFERED)
-            };
+            let (says, must_not_say) =
+                match REPORTING_ENTRIES.iter().find(|(entry, _)| name == entry) {
+                    Some((_, opt_in)) => (*opt_in, OPT_IN_NOT_OFFERED),
+                    None => (OPT_IN_NOT_OFFERED, OPT_IN_OFFERED),
+                };
             !body.contains(says) || body.contains(must_not_say)
         })
         .map(|(name, _)| name)
@@ -294,13 +305,14 @@ fn every_lift_that_can_merge_clock_domains_reports_them() {
         Vec::<String>::new(),
         "an entry of the SystemVerilog lift returns the model without its clock domains and \
          does not call `{REFUSAL}`: under the merge opt-in its verdicts would say nothing about \
-         the merged clocks. Return the domains (as `{REPORTING_ENTRY}` does) or refuse the opt-in"
+         the merged clocks. Return the domains (as `{}` does) or refuse the opt-in",
+        REPORTING_ENTRIES[0].0
     );
     assert_eq!(
         entries_that_misstate_the_opt_in(&lift_code),
         Vec::<String>::new(),
         "an entry of the SystemVerilog lift tells the lift the wrong thing about the merge \
-         opt-in: `{REPORTING_ENTRY}` passes `{OPT_IN_OFFERED}` (its callers take the flag), \
+         opt-in: each of {REPORTING_ENTRIES:?} passes the value beside it (its callers take the flag), \
          every other entry `{OPT_IN_NOT_OFFERED}` (it refuses the flag, so a default refusal \
          that offered it would name a fix its caller does not have)"
     );
@@ -320,7 +332,7 @@ fn every_lift_that_can_merge_clock_domains_reports_them() {
     assert_eq!(
         callers(&sources),
         want,
-        "a file that calls `{REPORTING_ENTRY}` holds the clock domains of a lift that may have \
+        "a file that calls an entry of {REPORTING_ENTRIES:?} holds the clock domains of a lift that may have \
          merged them, and must put them in its report; list it in CALLERS with the calls that do"
     );
     for (caller, chain) in CALLERS {
@@ -330,7 +342,7 @@ fn every_lift_that_can_merge_clock_domains_reports_them() {
             assert_eq!(
                 times_called(&src, call),
                 *times,
-                "{caller} calls `{REPORTING_ENTRY}`, and {file} does not make the call `{call}` \
+                "{caller} calls a reporting entry, and {file} does not make the call `{call}` \
                  that carries the clock domains into its report the {times} time(s) listed: a \
                  lift stopped reporting, or a new one reports and is not counted"
             );

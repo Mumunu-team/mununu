@@ -2503,6 +2503,10 @@ fn attach_testbenches(
     use crate::trace::ReplayResultView;
     let clock = match &request.tb_clock {
         Some(c) => c.clone(),
+        // The bench raises the clocks the trace names.
+        None if !report.diagnostics.independent_clocks.is_empty() => {
+            report.diagnostics.independent_clocks[0].clone()
+        }
         None => ["clk", "clk_i", "clock", "i_clk", "aclk", "clk_sys"]
             .iter()
             .find(|c| {
@@ -2562,6 +2566,7 @@ fn attach_testbenches(
         sources: &units,
         include_dirs: &include_dirs,
         both_edges: report.one_step_per_clock_period(),
+        ticks: &report.diagnostics.trace_names.ticks,
     };
     // mununu#1176 — whether a bench can be generated at all is a property of the request's
     // names, asked once; a row with a path to replay then carries the reason where it would

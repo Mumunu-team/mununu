@@ -2535,7 +2535,8 @@ pub struct SvVerifyAutoRequest {
     /// The clock port the testbench toggles (default: the first of `clk`, `clk_i`, `clock`,
     /// `i_clk`, `aclk`, `clk_sys` the source declares). A port name is a letter or `_`, then
     /// letters, digits and `_`; with another value no testbench is generated and each row says
-    /// why (`trace.replay.not_generated`).
+    /// why (`trace.replay.not_generated`). On a design with independent clocks the testbench
+    /// drives every one of them and raises, at each step, those the trace says tick.
     #[serde(default)]
     pub tb_clock: Option<String>,
     /// Build and run each replay testbench under Verilator on the server (`make`, then `make
@@ -3056,6 +3057,7 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
                     }
                 }),
                 merged_clock_domains: report.diagnostics.merged_clock_domains.clone(),
+                independent_clocks: report.diagnostics.independent_clocks.clone(),
                 config_values: report.diagnostics.applied_config_values.clone(),
                 cutpoints: report.diagnostics.cutpoint_signals.clone(),
                 replaced_sources: report.diagnostics.replaced_sources.clone(),
@@ -3352,6 +3354,13 @@ pub struct ModelDiagnosticsView {
     /// or ", driven by more than one cell: `<cell>`, `<cell>`"; a derived one with
     /// ", derived: driven by `<cell>`".
     pub merged_clock_domains: Vec<String>,
+    /// mununu#1487 — the input clocks of a design whose storage is on several independent
+    /// ones, by name. At every model step any set of them may tick, and each property is
+    /// sampled on the ticks of the clock it is written on; the `clocks-tick-independently` note
+    /// says what a verdict is worth. In a trace a clock's value at a step says whether it ticks
+    /// there. Absent for a design on one clock and under `merge_clock_domains`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub independent_clocks: Vec<String>,
     /// mununu#536 — config inputs pinned for this run, each `"<signal>=<value>"`. A verdict
     /// under a pin is a claim about THAT configuration only, so the scope ships with it.
     #[serde(default)]

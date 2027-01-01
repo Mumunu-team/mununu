@@ -345,6 +345,7 @@ mod tests {
                     "clk_a (posedge, 3 cells)".into(),
                     "clk_b (posedge, 1 cell)".into(),
                 ],
+                independent_clocks: vec!["clk_a".into(), "clk_b".into()],
                 applied_config_values: vec!["cfg=7".into()],
                 cutpoint_signals: vec!["fits".into()],
                 replaced_sources: vec!["prim_assert.sv".into()],

@@ -283,6 +283,10 @@ pub struct TranslationReport {
     /// source of a pin (mununu#1339): `sv verify-auto` reads it to say when the pinned
     /// resets leave a condition true at every cycle.
     pub disable_conditions: Vec<String>,
+    /// mununu#1487 — each translated assertion that has a `disable iff`, as its formula without
+    /// it and the condition, or why the two cannot be told apart. A design with one tick per
+    /// clock reads the condition at every step and the formula only at its clock's ticks.
+    pub undisabled_forms: Vec<UndisabledForm>,
     /// mununu#897 — every instance occurrence in the elaborated design as `(module, prefix)`:
     /// the body's definition name and the hierarchical prefix its registers carry after the
     /// flatten (`""` for the top, `"u_rx."`, `"gen_cnts[1].u_ack_sm."`). What lets an annotation
@@ -333,6 +337,14 @@ pub struct TranslationReport {
     /// [`ImmediateAssertionSite`]); verify-auto turns them into `dropped-immediate-assertion`
     /// notes. Empty when the translation ran without a slang AST.
     pub immediate_assertions: Vec<ImmediateAssertionSite>,
+}
+
+/// An entry of [`TranslationReport::undisabled_forms`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndisabledForm {
+    pub assertion: String,
+    /// `(formula without the disable, the disable condition)`.
+    pub form: Result<(String, String), String>,
 }
 
 /// mununu#988 / mununu#1001 — an immediate `assert` / `assume` / `cover` (`ImmediateAssertion`
@@ -670,6 +682,13 @@ pub fn translate_ast_json_with_source(
         });
         match translate_one(spec, kind, &mut report.disable_conditions) {
             Ok(formula) => {
+                // (before the minted names are taken: it mints a subset of the same ones)
+                if let Some(form) = undisabled_form(spec, kind) {
+                    report.undisabled_forms.push(UndisabledForm {
+                        assertion: name.clone(),
+                        form,
+                    });
+                }
                 // Phase 2: the expressions (and their `$past` shadows) this formula reads.
                 let (exprs, shadows) = MINT.with(|m| {
                     let mut m = m.borrow_mut();
@@ -2259,6 +2278,51 @@ fn translate_one(
         ))
     })?;
     Ok(formula)
+}
+
+/// mununu#1487 — the formula of `spec` without its `disable iff`, and the condition; `None`
+/// when the property has no disable (one that is constantly false is none).
+///
+/// SOUNDNESS: the one `disable iff` a property can have is the outermost operator under its
+/// clocking event (IEEE 1800-2017 16.12), which is the shape read here. A disable found
+/// anywhere else is an `Err`, never a formula that dropped it.
+fn undisabled_form(spec: &Value, kind: SvaKind) -> Option<Result<(String, String), String>> {
+    let elsewhere = || {
+        crate::adapter::owner::mununu_limitation(
+            "the property has a `disable iff` that is not its outermost operator, which is not \
+             read on a design with several clocks",
+            Some("write one `disable iff` right after the clocking event"),
+        )
+    };
+    match spec.get("kind").and_then(Value::as_str) {
+        Some("Clocking") => undisabled_form(spec.get("expr")?, kind),
+        Some("DisableIff") => {
+            let (condition, body) = (spec.get("condition")?, spec.get("expr")?);
+            if constant_disable(condition) == Some(false) {
+                return undisabled_form(body, kind);
+            }
+            if has_live_disable(body) {
+                return Some(Err(elsewhere()));
+            }
+            Some(bool_expr(condition).and_then(|c| {
+                translate_one(body, kind, &mut Vec::new()).map(|formula| (formula, c))
+            }))
+        }
+        _ => has_live_disable(spec).then(|| Err(elsewhere())),
+    }
+}
+
+/// Whether a `disable iff` that is not constantly false is anywhere in `node`.
+fn has_live_disable(node: &Value) -> bool {
+    match node {
+        Value::Object(map) => {
+            (map.get("kind").and_then(Value::as_str) == Some("DisableIff")
+                && map.get("condition").and_then(constant_disable) != Some(false))
+                || map.values().any(has_live_disable)
+        }
+        Value::Array(items) => items.iter().any(has_live_disable),
+        _ => false,
+    }
 }
 
 /// mununu#1279 — the body of a `cover`, read over SOME run.
@@ -5799,6 +5863,32 @@ mod tests {
         let kept = property_body(&spec, &mut disables).expect("translates");
         assert_eq!(kept, body, "the disable stays a guard");
         assert_eq!(disables, vec!["(!(rst_n))".to_string()]);
+    }
+
+    /// mununu#1487 — the formula without its disable, over where the disable is: under the
+    /// clocking event, absent, constant, and not outermost (which is never dropped in silence).
+    #[test]
+    fn x1487_the_undisabled_form_covers_where_the_disable_is() {
+        let clocked = |expr: Value| {
+            serde_json::json!({"kind": "Clocking",
+                "clocking": {"kind": "SignalEvent", "edge": "PosEdge", "expr": named(1, "clk")},
+                "expr": expr})
+        };
+        let disabled = |condition: Value, expr: Value| serde_json::json!({"kind": "DisableIff", "condition": condition, "expr": expr});
+        let form = |spec: &Value| undisabled_form(spec, SvaKind::Assert);
+        assert_eq!(form(&clocked(not_q())), None);
+        let plain = translate_one(&clocked(not_q()), SvaKind::Assert, &mut Vec::new()).unwrap();
+        let (formula, condition) = form(&clocked(disabled(not_rst(), not_q())))
+            .expect("has a disable")
+            .expect("outermost");
+        assert_eq!((formula, condition.as_str()), (plain, "(!(rst_ni))"));
+        let never = serde_json::json!({"kind": "IntegerLiteral", "type": "bit[0:0]",
+                                       "value": "1'b0", "constant": "1'b0"});
+        assert_eq!(form(&clocked(disabled(never, not_q()))), None);
+        let inside = serde_json::json!({"kind": "Unary", "op": "Not",
+                                        "expr": disabled(not_rst(), not_q())});
+        let why = form(&clocked(inside)).expect("has a disable").unwrap_err();
+        assert!(why.contains("not its outermost operator"), "{why}");
     }
 
     /// A labelled concurrent assertion as slang serialises it: a procedural block whose `Block`

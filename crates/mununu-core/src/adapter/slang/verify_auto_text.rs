@@ -338,7 +338,8 @@ pub(crate) fn clock_root_notes(
             // One exhaustive match: a new root kind is a compile error here, not a note with
             // another kind's remedy. `(kind, what the clock is, why, items[1], remedy)`.
             let (kind, what, why, cell, remedy) = match &d.root {
-                ClockRoot::Input | ClockRoot::Derived(_) => return None,
+                // (`InputTicked`: one note per design, `tick_per_clock_note`)
+                ClockRoot::Input | ClockRoot::InputTicked | ClockRoot::Derived(_) => return None,
                 ClockRoot::InputBothEdges {
                     falling_cells,
                     fall_inputs,
@@ -430,6 +431,48 @@ pub(crate) fn clock_root_notes(
             })
         })
         .collect()
+}
+
+/// The `kind` of [`tick_per_clock_note`].
+pub(crate) const CLOCKS_TICK_INDEPENDENTLY: &str = "clocks-tick-independently";
+
+/// mununu#1487 — the note of a lift with one free tick per clock; `None` for every other one.
+/// What a step is, when a property samples, what each verdict means for clocks the design
+/// relates to each other, and what the model does not show. `items`: one line per clock. Not a
+/// caveat: nothing is merged, and a model in which any set of the clocks may tick at a step
+/// has every interleaving of them.
+pub(crate) fn tick_per_clock_note(
+    domains: &[crate::adapter::yosys::ClockDomain],
+) -> Option<VerificationNote> {
+    if domains.is_empty() || !domains.iter().all(|d| d.has_its_own_tick()) {
+        return None;
+    }
+    let names: Vec<String> = domains.iter().map(|d| d.net.clone()).collect();
+    Some(VerificationNote {
+        kind: CLOCKS_TICK_INDEPENDENTLY.into(),
+        level: NoteLevel::Info,
+        summary: format!(
+            "the design has {} independent clocks ({}); at every model step any set of them may \
+             tick",
+            domains.len(),
+            crate::adapter::yosys::quoted_list(&names)
+        ),
+        detail: "No frequency or phase relation between the clocks is assumed: a storage cell \
+                 steps only when its own clock ticks, and a property samples only when the \
+                 clock it is written on ticks, so its next cycle is that clock's next tick. A \
+                 HOLDS is therefore for every relation the clocks can have, and a VIOLATED is a \
+                 run of two clocks with no declared relation: if the real clocks are related \
+                 (one divided from the other, a fixed phase), check that the ticks of the \
+                 counterexample can happen: each of its steps names the clocks that tick there. \
+                 The model has no metastability: run `mununu sv cdc-lint` for crossings with no \
+                 synchronizer."
+            .into(),
+        items: domains
+            .iter()
+            .map(|d| crate::adapter::yosys::describe_clock_domains(std::slice::from_ref(d)))
+            .collect(),
+        property: None,
+    })
 }
 
 /// The `kind` of [`both_edges_note`].
@@ -1036,6 +1079,11 @@ pub(super) fn build_notes(
     }
 
     // Abstraction posture — A.3: honest about the may-relation actually used.
+    let by_the_portfolio = report
+        .properties
+        .iter()
+        .filter(|p| p.decided_by.as_deref() == Some("reach-rescue"))
+        .count();
     match posture {
         // mununu#1235 — no model, so no posture: say the design was not lifted, and what a
         // reader must not conclude from this report.
@@ -1048,6 +1096,27 @@ pub(super) fn build_notes(
                      domains, the modules with no body, the parameters and every refusal of \
                      the lift were not reached, and there is no register count. To see what \
                      the lift says about this design, run `sv lint` on it, or add an assertion."
+                .into(),
+            items: Vec::new(),
+            property: None,
+        }),
+        // mununu#1487 — a row the reachability portfolio decided before the exact engine ran is
+        // not that engine's: the posture is the same (the whole state, no abstraction), the
+        // engine is not.
+        NotePosture::Exact if by_the_portfolio > 0 => notes.push(VerificationNote {
+            kind: "abstraction-posture".into(),
+            level: NoteLevel::Info,
+            summary: format!(
+                "No abstraction: every verdict is over the whole state of the model. The \
+                 reachability portfolio decided {by_the_portfolio} of {} properties; the \
+                 exact-symbolic engine is asked for the rest.",
+                report.properties.len()
+            ),
+            detail: "The reachability portfolio (IC3, bounded model checking and the other \
+                     engines each row names) and the exact-symbolic engine both decide on the \
+                     bit-exact model, so a definite HOLDS or VIOLATED transfers to the concrete \
+                     RTL. A property left ⊥ is one that no engine decided within its budget, \
+                     never an effect of an abstraction."
                 .into(),
             items: Vec::new(),
             property: None,

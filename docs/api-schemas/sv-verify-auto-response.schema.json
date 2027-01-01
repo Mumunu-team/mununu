@@ -553,6 +553,13 @@
           },
           "type": "array"
         },
+        "independent_clocks": {
+          "description": "mununu#1487 — the input clocks of a design whose storage is on several independent ones, by name. At every model step any set of them may tick, and each property is sampled on the ticks of the clock it is written on; the `clocks-tick-independently` note says what a verdict is worth. In a trace a clock's value at a step says whether it ticks there. Absent for a design on one clock and under `merge_clock_domains`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "lift_retry": {
           "description": "The lift rerun its yosys script with `opt_clean` before `write_btor` after the BTOR backend reported a topological loop (yosys-slang `$buf` cells; the model is the same design) — the reason, else `None`. The `lift-retry` note carries the same text.",
           "type": [
@@ -1665,6 +1672,16 @@
           "description": "The CTXDSL state's name.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "ticks": {
+          "description": "mununu#1487 — on a design with several independent clocks, the clocks that tick at this step; the registers of every other clock keep their value. An empty list is a step at which none ticks. Absent when the model has one clock, and at a step whose inputs the engine did not record.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         }

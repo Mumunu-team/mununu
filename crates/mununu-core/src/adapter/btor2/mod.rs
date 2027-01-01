@@ -63,6 +63,7 @@ pub mod smt_must_edge;
 pub mod symbolic_bitblast;
 pub mod symbolic_engine;
 pub mod term_backend;
+pub mod tick_model;
 pub mod trace_signals;
 pub mod witness;
 

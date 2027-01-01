@@ -836,7 +836,9 @@ cycle from the trace, compares every design register the trace names against its
 a register under a generate loop or an instance of an instance array (`g$0.r`, `u$1.cnt` in the
 trace) through Verilator's name for that scope;
 synthetic cells (`__past` shadows, inputs-in-the-state cells, monitor latches) have no RTL
-counterpart and are listed as skipped. The clock is the first port named `clk`, `clk_i`, `clock`,
+counterpart and are listed as skipped. On a design with
+[several independent clocks](#several-independent-clocks-each-clock-ticks-on-its-own-mununu1487) the
+bench drives every one of them and raises those that tick. Otherwise the clock is the first port named `clk`, `clk_i`, `clock`,
 `i_clk`, `aclk` or `clk_sys`; `--tb-clock PORT` names another. The testbench writes names as they
 are, so each is held to what it can write: a clock (or pinned reset) that is not a port name — a
 letter or `_`, then letters, digits and `_` — means no testbench, and the row says why
@@ -1275,6 +1277,10 @@ with its assertion code compiled out, which is what the shim is for.
 
 > Source of truth: [`clock_domains_with_hierarchy`](../crates/mununu-core/src/adapter/yosys/mod.rs) — surface: (CLI+API) — every SV verb that lifts (`sv verify-auto`, `sv verify-liveness*`, `sv verify-recoverability`, `sv cegar`, `sv check-fsm`, `sv lint`, `sv cdc-lint`, `sv mutate`); API `merge_clock_domains`, reported in `notes` (`sv verify-auto`) or `lift_notes` (the other verbs)
 
+On `sv verify-auto` a design on several independent input clocks is not refused: each clock ticks on
+its own ([below](#several-independent-clocks-each-clock-ticks-on-its-own-mununu1487)). This section is
+what the other verbs do with it, and what every verb does with the other multi-clock shapes.
+
 The BTOR2 model has one implicit clock: every register steps on it. After `flatten` the lift writes
 a netlist snapshot and counts the clock domains — every distinct (clock net, edge) that a flop or
 a clocked memory port fires on. The snapshot holds every storage cell the model holds, also one
@@ -1515,6 +1521,82 @@ What a reader of the report needs to know:
 - **The lift runs yosys twice** for such a design, and the lift cache neither stores nor serves
   its model (`--merge-clock-domains` lifts the same sources to another one).
 
+### Several independent clocks: each clock ticks on its own (mununu#1487)
+
+> Source of truth: [`per_clock_lift`](../crates/mununu-core/src/adapter/yosys/mod.rs) — surface: (CLI+API) — `sv verify-auto`, `POST /api/v1/sv/verify-auto`
+
+`sv verify-auto` checks a design whose storage is on two or more independent input clocks, one edge
+of each, with no flag. At every step of the model any set of the clocks may tick, so a run of the
+model is a run of the design at some frequency ratio, phase and drift, and the reverse:
+
+- a **HOLDS** is for every relation the clocks can have;
+- a **VIOLATED** is a run of two clocks with no declared relation. If your clocks are related (one
+  divided from the other, a fixed phase), check that the ticks of the counterexample can happen.
+
+```systemverilog
+module pulse (input logic clk_a, input logic clk_b, input logic rst_n,
+              input logic send, output logic seen);
+  logic req, sent, s1, s2;
+  always_ff @(posedge clk_a or negedge rst_n)
+    if (!rst_n) begin req <= 1'b0; sent <= 1'b0; end
+    else begin req <= send; sent <= sent | send; end
+  always_ff @(posedge clk_b or negedge rst_n)
+    if (!rst_n) begin s1 <= 1'b0; s2 <= 1'b0; seen <= 1'b0; end
+    else begin s1 <= req; s2 <= s1; seen <= seen | s2; end
+  a_only_if_sent: assert property (@(posedge clk_b) disable iff (!rst_n) seen |-> sent);
+  a_pulse_arrives: assert property (@(posedge clk_a) disable iff (!rst_n) send |-> ##4 seen);
+endmodule
+```
+
+```text
+$ mununu sv verify-auto pulse.sv --reset rst_n=low
+  [assert] pulse_sva_0: HOLDS
+  [assert] pulse_sva_1: VIOLATED (cell count not computed)
+        counterexample (reset -> violation):
+          [0] req=0, s1=0, s2=0, seen=0, sent=0
+              ticks: clk_a
+              in: send=1
+          [1] req=1, s1=0, s2=0, seen=0, sent=1
+              ticks: clk_a, clk_b
+              in: send=0
+          …
+  ℹ [clocks-tick-independently] the design has 2 independent clocks (`clk_a`, `clk_b`); at every model step any set of them may tick
+```
+
+`clk_b` ticks once while `clk_a` ticks five times, so the pulse has not arrived. Under
+`--merge-clock-domains`, where both clocks tick on every step, both properties are HOLDS.
+
+What a reader of the report needs to know:
+
+- **A property samples on its own clock.** `$past`, `|=>`, `##N` and every bound count ticks of the
+  clock the property is written on. A `disable iff` ends an attempt at any step, as in SVA, not only
+  at a tick of that clock.
+- **The counterexample names the clocks that tick** at each step: `ticks:` in the text, `ticks` in
+  each entry of `trace.steps`. `diagnostics.independent_clocks` lists the clocks. The replay bench
+  (`--emit-testbench`) raises exactly those clocks at each step.
+- **No metastability.** A flop that samples a changing signal gets the old value or the new one, and
+  all bits of a bus are sampled at one instant. A binary counter sent across without Gray coding can
+  be HOLDS here and fail in silicon: run `sv cdc-lint` too.
+- **`--reset`** starts the run from the state the reset leaves after every clock has ticked under it.
+- **The reachability portfolio is asked first** (`reach-rescue` in `decided_by`), because its IC3
+  members decide these models where the exact engine often does not. `--no-rescue` turns it off and
+  leaves the rows to the selected engine.
+
+What is not checked, or refused, each with its reason in the report:
+
+| design or property | what happens |
+|---|---|
+| liveness, an unbounded `until`, `s_eventually` | not checked: a clock that never ticks again violates it |
+| an `assume property` | not applied, and listed as such: a violation may be a run the assumption excludes |
+| a property that reads a clock as data, or that names no clock | not checked |
+| a memory with a write port or a clocked read port; a latch | the design is refused |
+| a clock that a register reads as data | the design is refused |
+| both edges of one clock beside another clock; a derived clock; a clock with no driver | refused as [above](#one-clock-per-model-multi-clock-designs-are-refused---merge-clock-domains-mununu758) |
+| `--fault`, or `--pin` / `--reset` on a clock; `sv mutate` and every other verb | refused |
+
+The theory, the routing measurements and the tests are in
+[`design/one-tick-per-clock.md`](design/one-tick-per-clock.md).
+
 ### The clocking event of a property (mununu#1378)
 
 > Source of truth: [`sampling_of`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) — surface: (CLI+API)
@@ -1704,7 +1786,10 @@ yosys-slang plugin. The check runs outside mununu's engines, on abc `pdr` for `p
 `smtbmc` for `bmc` by default, and its verdicts carry SymbiYosys's guarantees, not mununu's.
 `clk2fflogic` does not model metastability (a flop sampling a changing input takes the old value),
 which is why incoherent multi-bit samples are the lint's gray-step question rather than this one.
-A native multi-clock lift (a per-domain enable rewrite with ratio constraints) is on the roadmap.
+For a design on several independent input clocks without a memory, `sv verify-auto` explores the same
+interleavings on mununu's own engines
+([above](#several-independent-clocks-each-clock-ticks-on-its-own-mununu1487)); it takes no constraint on
+their ratio.
 
 ### Shrinking a parameterised design: `--param`
 

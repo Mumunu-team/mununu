@@ -159,9 +159,12 @@ pub(crate) fn plan(prepared: Option<&PreparedModel>, opts: &VerifyAutoOptions) -
     // deciding engine + why for each property (the decision table). Empty when no model is supplied
     // (the plan unit-tests build the ladder alone). This is what `execute` attaches as telemetry —
     // and, since mununu#543 (W1), what ORDERS the ladder.
-    let (rationale, misses) = prepared
+    let (mut rationale, misses) = prepared
         .map(|m| annotate_routing_explained(&m.btor2, &m.properties()))
         .unwrap_or_default();
+    if opts.rescue_bottom_safety && prepared.is_some_and(PreparedModel::has_a_tick_per_clock) {
+        route_ticked_safety_to_the_portfolio(&mut rationale);
+    }
     let (ops, mode) = match opts.portfolio {
         Some(mode) => (ladder_ordered_by_prediction(&rationale), mode),
         None => (
@@ -178,6 +181,22 @@ pub(crate) fn plan(prepared: Option<&PreparedModel>, opts: &VerifyAutoOptions) -
         mode,
         rationale,
         misses,
+    }
+}
+
+/// mununu#1487 — with a free tick per clock a safety row goes to the reachability portfolio first
+/// (`verify_auto::safety_row_by_the_portfolio`), whatever its cone's width: the rationale says so.
+fn route_ticked_safety_to_the_portfolio(rationale: &mut [RoutingRationale]) {
+    for r in rationale
+        .iter_mut()
+        .filter(|r| r.class == crate::mu_calculus::PropertyClass::Safety)
+    {
+        r.predicted_engine = "reach-portfolio";
+        r.why = format!(
+            "safety/reachability, cone {}b, each clock ticks on its own → the reachability \
+             portfolio (native BMC / IC3 members) is asked before the selected engine",
+            r.cone_bits
+        );
     }
 }
 
@@ -870,6 +889,29 @@ mod tests {
             exact_symbolic: exact,
             ..Default::default()
         }
+    }
+
+    /// mununu#1487 — on a model with a tick per clock the rationale of a safety row names the
+    /// portfolio that is asked first; every other row keeps its own.
+    #[test]
+    fn x1487_a_ticked_safety_row_is_routed_to_the_portfolio() {
+        use crate::mu_calculus::PropertyClass;
+        let row = |class| RoutingRationale {
+            property: "p".into(),
+            class,
+            cone_bits: 8,
+            cap: 40,
+            diameter_log2: None,
+            predicted_engine: "exact-symbolic",
+            why: "as computed".into(),
+            shape: Default::default(),
+        };
+        let mut rows = [row(PropertyClass::Safety), row(PropertyClass::Liveness)];
+        route_ticked_safety_to_the_portfolio(&mut rows);
+        assert_eq!(rows[0].predicted_engine, "reach-portfolio");
+        assert!(rows[0].why.contains("each clock ticks on its own"));
+        assert_eq!(rows[1].predicted_engine, "exact-symbolic");
+        assert_eq!(rows[1].why, "as computed");
     }
 
     /// mununu#543 W1 — the ladder is ordered by the planner's own per-property prediction.

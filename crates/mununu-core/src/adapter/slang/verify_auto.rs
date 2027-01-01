@@ -362,7 +362,10 @@ impl PropertyVerdict {
             ));
             // mununu#1369 — the signals the property reads that are functions of the registers
             // and inputs, before the slice, which reads their values.
-            let seeds = slice_seeds(&self.formula);
+            let seeds = match names.reads.get(&self.name) {
+                Some(read) => read.clone(),
+                None => slice_seeds(&self.formula),
+            };
             let states: Vec<_> = c.prefix.iter().chain(&c.cycle).cloned().collect();
             names.attach_signals(&mut trace, &seeds, &states, &c.inputs);
             // 2026-10-30 — the lines that decided the values the property read, cycle by cycle.
@@ -635,6 +638,11 @@ pub struct ModelDiagnostics {
     /// then holds only for runs where all domains tick together (the `clock-domains-merged`
     /// soundness caveat).
     pub merged_clock_domains: Vec<String>,
+    /// mununu#1487 — the clocks of a design whose storage is on several independent ones, by
+    /// the name of their input: at every model step any set of them may tick, and a property is
+    /// sampled on the ticks of the clock it is written on (the `clocks-tick-independently`
+    /// note). Empty for every other design, and under `--merge-clock-domains`.
+    pub independent_clocks: Vec<String>,
     /// mununu#536 — config inputs pinned to constants for this run, each
     /// `"<signal>=<value>"` (the `--pin` / API `pins` operands that were
     /// actually APPLIED, not those merely requested).
@@ -3326,6 +3334,9 @@ pub(crate) const CLOCK_ROOT_NOTE_KINDS: &[&str] = &[
 pub(crate) fn merged_clock_domain_descriptions(
     domains: &[crate::adapter::yosys::ClockDomain],
 ) -> Vec<String> {
+    if domains.iter().any(|d| d.has_its_own_tick()) {
+        return Vec::new();
+    }
     if domains.len() > 1
         || domains
             .iter()
@@ -3356,6 +3367,8 @@ pub(crate) fn clock_notes_of_report(report: &AutoVerifyReport) -> Vec<Verificati
                 .filter(|n| {
                     CLOCK_ROOT_NOTE_KINDS.contains(&n.kind.as_str())
                         || n.kind == crate::adapter::slang::verify_auto_text::CLOCK_BOTH_EDGES
+                        || n.kind
+                            == crate::adapter::slang::verify_auto_text::CLOCKS_TICK_INDEPENDENTLY
                 })
                 .cloned(),
         )
@@ -5359,7 +5372,7 @@ pub fn merge_portfolio_reports(
             *merged.property_wall_ms.entry(name.clone()).or_insert(0) += ms;
         }
     }
-    let mut decided_by: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+    let mut decided_by: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
     let mut contradictions: Vec<String> = Vec::new();
 
     for prop in merged.properties.iter_mut() {
@@ -5455,12 +5468,14 @@ pub fn merge_portfolio_reports(
             // discarded one statement after being derived. Keep it.
             // mununu#722 — a member may have attributed the verdict itself (`constant`: an
             // atom-less formula decided before any engine ran); keep that over the engine label.
-            prop.decided_by = Some(
-                pv.decided_by
-                    .clone()
-                    .unwrap_or_else(|| (*label).to_string()),
-            );
-            *decided_by.entry(*label).or_default() += 1;
+            let decider = pv
+                .decided_by
+                .clone()
+                .unwrap_or_else(|| (*label).to_string());
+            // The count says what the rows say: a row the member attributed to another engine
+            // (`constant`, `reach-rescue`) is not the member's.
+            *decided_by.entry(decider.clone()).or_default() += 1;
+            prop.decided_by = Some(decider);
         } else {
             // All ⊥ — prefer an Unknown (abstraction attempted, undecided) over a Skipped
             // (atom not cube-bindable) so the merged ⊥ carries the most informative cause.
@@ -5872,6 +5887,62 @@ fn slice_seeds(formula: &str) -> Vec<String> {
     out
 }
 
+/// mununu#1487 — what a run asks of the model that the one with a tick per clock does not give:
+/// a fault posture (its budget and its warm-up count model steps, which are cycles of no clock
+/// here), a mutation (`sv mutate` compares verdicts on the one-clock model), and a clock held
+/// at a constant (`--pin`, `--reset`), which would stop it for the whole run.
+fn refuse_what_a_ticked_lift_does_not_carry(
+    domains: &[crate::adapter::yosys::ClockDomain],
+    opts: &VerifyAutoOptions,
+) -> Result<(), AdapterError> {
+    if !domains.iter().any(|d| d.has_its_own_tick()) {
+        return Ok(());
+    }
+    let refuse = |message: String| {
+        Err(AdapterError {
+            kind: AdapterErrorKind::UnsupportedConstruct,
+            location: None,
+            message,
+        })
+    };
+    let clocks = crate::adapter::yosys::quoted_list(
+        &domains.iter().map(|d| d.net.clone()).collect::<Vec<_>>(),
+    );
+    let asked = if opts.faults.is_some() {
+        Some("a fault posture (`--fault`, `--fault-model`)")
+    } else if opts.mutation.is_some() {
+        Some("`sv mutate`")
+    } else {
+        None
+    };
+    if let Some(asked) = asked {
+        return refuse(crate::adapter::owner::mununu_limitation(
+            &format!(
+                "the design has several independent clocks ({clocks}), and {asked} is read on a \
+                 model with one clock"
+            ),
+            Some(
+                "with `--merge-clock-domains` the clocks are taken to tick together, and every \
+                 verdict is for that case only",
+            ),
+        ));
+    }
+    let held = opts
+        .resets
+        .iter()
+        .map(|(n, _)| ("--reset", n))
+        .chain(opts.config_values.keys().map(|n| ("--pin", n)))
+        .find(|(_, n)| domains.iter().any(|d| d.net == **n));
+    if let Some((flag, name)) = held {
+        return refuse(format!(
+            "{flag} {name}: `{name}` is a clock of the design's storage, and holding it at one \
+             value would stop that clock for the whole run. Remove it from `{flag}`: each clock \
+             ticks freely."
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn lift_sv(
     sources: &[(String, String)],
     yosys_opts: &YosysOptions,
@@ -5879,7 +5950,7 @@ pub(crate) fn lift_sv(
 ) -> Result<PreLift, AdapterError> {
     // 2026-10-30 — the sources' text for the slice, taken before `sources` is re-bound below.
     let source_text = sources_text_by_file(sources);
-    use crate::adapter::yosys::sv_to_btor2_with_blackboxes;
+    use crate::adapter::yosys::sv_to_btor2_per_clock;
     let (primary_name, primary_content) = sources.first().ok_or_else(|| AdapterError {
         kind: AdapterErrorKind::ParseError,
         message: "adapter/slang/verify_auto: no SV sources provided".to_string(),
@@ -5920,7 +5991,7 @@ pub(crate) fn lift_sv(
             .collect()
     };
     let mut auto_provided_stubs = Vec::new();
-    let lift = match sv_to_btor2_with_blackboxes(primary_content, yosys_opts) {
+    let lift = match sv_to_btor2_per_clock(primary_content, yosys_opts) {
         Ok(lift) => lift,
         Err(e) => {
             let missing = crate::adapter::yosys::unknown_modules_in_error(&e.message);
@@ -5935,10 +6006,11 @@ pub(crate) fn lift_sv(
             let mut yopts2 = yosys_opts.clone();
             yopts2.additional_sources.extend(stubs.iter().cloned());
             auto_provided_stubs = stub_names(&stubs);
-            sv_to_btor2_with_blackboxes(primary_content, &yopts2)
+            sv_to_btor2_per_clock(primary_content, &yopts2)
                 .map_err(|e| lift_err(e, " (with flop stubs)"))?
         }
     };
+    refuse_what_a_ticked_lift_does_not_carry(&lift.clock_domains, opts)?;
     // A lift that succeeded has every module defined: a known primitive the design itself
     // declares `(* blackbox *)` or empty is the design's own cut and is left as declared (a
     // second definition would be a redefinition error under sv-elab, as it was under yosys).
@@ -5970,7 +6042,14 @@ pub(crate) fn lift_sv(
         replaced_sources: yosys_opts.replaced_sources.clone(),
         trace_names: crate::trace::TraceNames {
             aliases: crate::adapter::yosys::trace_aliases(&lift.flat_netlist_json),
-            clocks: lift.clock_domains.iter().map(|d| d.net.clone()).collect(),
+            // mununu#1487 — a clock with a tick of its own stays in the trace: which clocks tick
+            // at a step is part of the run.
+            clocks: lift
+                .clock_domains
+                .iter()
+                .filter(|d| !d.has_its_own_tick())
+                .map(|d| d.net.clone())
+                .collect(),
             sources,
             source_lines_rewritten: source_rewritten,
             // 2026-10-30 — the netlist as a circuit of values, for the trace-relative slice; the
@@ -6263,6 +6342,11 @@ impl PreparedModel {
     pub(crate) fn fairness_assumes(&self) -> &[crate::adapter::liveness_rescue::Atom] {
         &self.ann_scan.fairness_assumes
     }
+
+    /// mununu#1487 — whether the model has one free tick per clock.
+    pub(crate) fn has_a_tick_per_clock(&self) -> bool {
+        !self.report.diagnostics.independent_clocks.is_empty()
+    }
 }
 
 /// The result of `prepare_model`: either a design with NO translated properties (the empty report is
@@ -6276,6 +6360,60 @@ pub(crate) enum Prepared {
     /// The prepared model, ready for `plan` + `verify_from_prepared`. Boxed — it is much larger
     /// than the `Empty` report, and `Prepared` is returned by value.
     Model(Box<PreparedModel>),
+}
+
+/// mununu#717 — a property reading an expression that could not be minted is skipped with an
+/// unknown signal; this note says what disagreed.
+fn expression_leaf_note(
+    row: &str,
+    u: &crate::adapter::btor2::minted_expr::UnresolvedExpression,
+) -> VerificationNote {
+    VerificationNote {
+        kind: "expression-leaf-unresolved".into(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!("`{}`: {}", row, u.describe()),
+        detail: "The property reads an expression over a signal whose width (or \
+                         existence) differs between the SVA elaboration and the lifted model, so \
+                         the expression cannot be built and the property is skipped. A width \
+                         disagreement usually means a parameter elaborated differently on the \
+                         two sides (mununu#717)."
+            .into(),
+        items: vec![u.leaf.clone()],
+        property: Some(row.to_string()),
+    }
+}
+
+/// mununu#1487 — on a model with a tick per clock no `assume` is applied: the monitor that
+/// enforces one reads the model's step as its cycle. Every `assume` row leaves `ex` and is
+/// listed as not applied; the guarantees keep the formulas they had before they were made
+/// relative to the assumptions.
+///
+/// SOUNDNESS: a guarantee checked without an assumption is checked on more runs, so a HOLDS
+/// stays one; a VIOLATED may break an assumption, which the `assumptions` note says. Pinned by
+/// `x1487_no_assumption_is_applied_on_a_model_with_a_tick_per_clock`.
+fn leave_assumptions_unapplied(
+    ex: &mut crate::adapter::slang::translate::TranslationReport,
+    rep: &mut AssumptionReport,
+) {
+    let why = crate::adapter::owner::mununu_limitation(
+        "on a design with several independent clocks no assumption is applied",
+        None,
+    );
+    let (assumes, rows): (Vec<_>, Vec<_>) = std::mem::take(&mut ex.translated)
+        .into_iter()
+        .partition(|t| t.kind == SvaKind::Assume);
+    ex.translated = rows;
+    for a in assumes {
+        let name = a.label.unwrap_or(a.name);
+        // (one already listed has a reason of its own: its shape is not applied anywhere)
+        if !rep.unapplied.iter().any(|(n, _)| *n == name) {
+            rep.unapplied.push((name, why.clone()));
+        }
+    }
+    rep.unguarded.clear();
+    for (_, reason) in &mut rep.exempt {
+        *reason = "no assumption was applicable: the modifier changed nothing".to_string();
+    }
 }
 
 /// P-3b/P-4 — the operator-INDEPENDENT prep: extract the SVA (slang), lift to BTOR2 (yosys),
@@ -6299,7 +6437,13 @@ pub(crate) fn prepare_model(
     // Phase 4 — `assume` statements: split off, guarantees relativized (the monitor itself is
     // emitted below, once the expressions it reads are minted); a row whose annotation head says
     // `assumes=ignore` keeps its formula.
-    let (assumption_report, assume_candidates) =
+    let before_assumptions = (opts.assume_mode == AssumeMode::Precondition
+        && extraction
+            .translated
+            .iter()
+            .any(|t| t.kind == SvaKind::Assume))
+    .then(|| extraction.translated.clone());
+    let (assumption_report, mut assume_candidates) =
         plan_assumptions(&mut extraction, opts.assume_mode, &ann_scan.assume_exempt);
 
     // Validate `--param` override names against the design's declared parameters
@@ -6447,6 +6591,25 @@ pub(crate) fn prepare_model(
     // box, a cut net, no driver) is a note the reader sees; the rebuild below keeps it (a kind
     // it does not regenerate).
     report.notes.extend(clock_root_notes(&clock_domains));
+    // mununu#1487 — independent clocks: each has a tick of its own, and every row is sampled on
+    // the clock it is written on (below, once the start state is known).
+    let ticked = clock_domains.iter().any(|d| d.has_its_own_tick());
+    if ticked {
+        report.diagnostics.independent_clocks =
+            clock_domains.iter().map(|d| d.net.clone()).collect();
+        report.diagnostics.trace_names.ticks = clock_domains
+            .iter()
+            .map(crate::adapter::slang::tick_rows::tick_of)
+            .collect();
+        report
+            .notes
+            .extend(crate::adapter::slang::verify_auto_text::tick_per_clock_note(&clock_domains));
+        if let Some(rows) = before_assumptions {
+            extraction.translated = rows;
+            leave_assumptions_unapplied(&mut extraction, &mut report.assumptions);
+            assume_candidates.clear();
+        }
+    }
     withhold_rows_off_the_model_edge(&mut extraction, &mut report.unsupported, &clock_domains);
     report.diagnostics.blackboxed_modules = blackboxed_modules;
     report.diagnostics.auto_provided_stubs = auto_provided_stubs;
@@ -6501,6 +6664,13 @@ pub(crate) fn prepare_model(
             .iter()
             .map(|t| t.formula.as_str())
             .chain(extraction.disable_conditions.iter().map(String::as_str))
+            .chain(
+                extraction
+                    .undisabled_forms
+                    .iter()
+                    .filter_map(|u| u.form.as_ref().ok())
+                    .flat_map(|(f, d)| [f.as_str(), d.as_str()]),
+            )
             .collect();
         // mununu#709 — a name inside a sub-instance (`u_rx.rst_ni`) is an alias of the input
         // connected to it, and reads the same pinned value.
@@ -6510,12 +6680,48 @@ pub(crate) fn prepare_model(
         for t in &mut extraction.translated {
             t.formula = substitute_config_in_formula(&t.formula, &values);
         }
+        for (f, d) in extraction
+            .undisabled_forms
+            .iter_mut()
+            .filter_map(|u| u.form.as_mut().ok())
+        {
+            *f = substitute_config_in_formula(f, &values);
+            *d = substitute_config_in_formula(d, &values);
+        }
         held_reset_values = values;
     }
 
     // Inject `init` at the post-reset state (a reset-gated async-reset FSM starts in its real reset
     // state, not the init-less 0). Runs on the reset-FREE BTOR2 (before the pin below).
-    btor2 = crate::adapter::btor2::reset_init::inject_reset_init(&btor2, &reset_pins)?;
+    // On a model with a tick per clock every clock ticks while the reset is held: a synchronous
+    // reset reaches a register only then. A clock is given here as the level at which it does
+    // NOT tick, as a reset is given as the level at which it is inactive.
+    let mut held_for_the_start = reset_pins.clone();
+    if ticked && !reset_pins.is_empty() {
+        held_for_the_start.extend(
+            clock_domains
+                .iter()
+                .map(|d| (d.net.clone(), u64::from(!d.posedge))),
+        );
+    }
+    btor2 = crate::adapter::btor2::reset_init::inject_reset_init(&btor2, &held_for_the_start)?;
+    if ticked {
+        let annotated = |name: &str| ann_scan.guarantee_lines.iter().any(|(n, _)| n == name);
+        let sampled = crate::adapter::slang::tick_rows::sample_rows_on_their_clocks(
+            &btor2,
+            &mut extraction,
+            &clock_domains,
+            !reset_pins.is_empty(),
+            &annotated,
+        )?;
+        btor2 = sampled.btor2;
+        report.unsupported.extend(sampled.withheld);
+        report.diagnostics.trace_names.reads = sampled.reads;
+        for (row, u) in &sampled.unresolved {
+            report.notes.push(expression_leaf_note(row, u));
+        }
+        report.diagnostics.written_formulas = written_formulas_of(&extraction.translated);
+    }
 
     // A design with no reset gets no start value from this tool (mununu#1283): a register the
     // design does not initialise is free at cycle 0, every value a start state. It used to be
@@ -6578,19 +6784,7 @@ pub(crate) fn prepare_model(
             .iter()
             .filter(|t| t.formula.contains(u.name.as_str()))
         {
-            report.notes.push(VerificationNote {
-                kind: "expression-leaf-unresolved".into(),
-                level: NoteLevel::ScopeCaveat,
-                summary: format!("`{}`: {}", t.name, u.describe()),
-                detail: "The property reads an expression over a signal whose width (or \
-                         existence) differs between the SVA elaboration and the lifted model, so \
-                         the expression cannot be built and the property is skipped. A width \
-                         disagreement usually means a parameter elaborated differently on the \
-                         two sides (mununu#717)."
-                    .into(),
-                items: vec![u.leaf.clone()],
-                property: Some(t.name.clone()),
-            });
+            report.notes.push(expression_leaf_note(&t.name, u));
         }
     }
     // Phase 4 — the `mununu_assume_ok` monitor the relativized guarantees read. Warm-up: the
@@ -7902,6 +8096,8 @@ pub(crate) fn verify_auto_impl(
     // rows, the constant fold, the recoverability ladder, every refusal — so the first real run
     // charged 495 s of a 660 s run to nobody (the box's J2 data run on edn).
     let mut pending_wall: Option<(String, std::time::Instant)> = None;
+    let ticked_model = !report.diagnostics.independent_clocks.is_empty();
+    let mut first_lane_notes: Vec<VerificationNote> = Vec::new();
     for t in &extraction.translated {
         // Flush whatever the PREVIOUS iteration decided, before this one starts its (possibly
         // very long, possibly fatal) work. One call here covers all nine `properties.push` sites
@@ -8158,6 +8354,23 @@ pub(crate) fn verify_auto_impl(
                 vacuity: None,
                 portfolio: None,
             });
+            continue;
+        }
+
+        // mununu#1487 — a tick per clock: the reachability portfolio is asked before the engine,
+        // once per run (`breadcrumb_append` is set on every portfolio member but the first).
+        if ticked_model
+            && !opts.breadcrumb_append
+            && let Some((row, notes)) = safety_row_by_the_portfolio(
+                abstained(t, BottomReason::NotAttempted),
+                &formula,
+                &btor2,
+                reset_pinned,
+                opts,
+            )
+        {
+            first_lane_notes.extend(notes);
+            report.properties.push(row);
             continue;
         }
 
@@ -8986,6 +9199,7 @@ pub(crate) fn verify_auto_impl(
             property: None,
         });
     }
+    report.notes.extend(first_lane_notes);
     report.notes.extend(rescue_notes);
     report.notes.extend(exact_skip_notes);
     // mununu#1332 — last: `exact-skip-rescue` and `dropped-immediate-assume` joined after
@@ -9055,6 +9269,56 @@ pub(crate) fn reopen_violations_decided_without_fairness(
         prop.decided_by = None;
         prop.counterexample = None;
     }
+}
+
+/// mununu#1487 — a safety row of a model with one free tick per clock, decided by the
+/// reachability portfolio BEFORE the selected engine; `None` when the portfolio does not decide
+/// it, and the engine then runs as on any other model.
+///
+/// The ticks make the exact engine's case the hard one (a FIFO of depth 8 between two clocks ran
+/// past 300 s there and takes an IC3 member under a second), so asking it first spends the
+/// row's budget before the engine that decides is reached. The verdict is the one the ⊥ rescue
+/// gives: this IS the safety arm of [`escalate_bottom`], on a report of one row, so its witness,
+/// its budget slice and its contradiction alarm are the same code. An alarmed row is kept: the
+/// next engine would pick a side.
+fn safety_row_by_the_portfolio(
+    undecided: PropertyVerdict,
+    formula: &crate::mu_calculus::Formula,
+    btor2: &str,
+    reset_pinned: bool,
+    opts: &VerifyAutoOptions,
+) -> Option<(PropertyVerdict, Vec<VerificationNote>)> {
+    if !opts.rescue_bottom_safety
+        || formula.property_class() != crate::mu_calculus::PropertyClass::Safety
+    {
+        return None;
+    }
+    let mut one = AutoVerifyReport {
+        properties: vec![PropertyVerdict {
+            // `NotAttempted` is the one reason the escalation leaves alone.
+            bottom_reason: None,
+            ..undecided
+        }],
+        ..Default::default()
+    };
+    let mut notes = escalate_bottom(&mut one, btor2, reset_pinned, opts, &[]);
+    let row = one.properties.pop()?;
+    if outcome_definite(&row.outcome).is_none() && !row.is_alarmed() {
+        return None;
+    }
+    for n in &mut notes {
+        if n.kind == "portfolio-rescue" {
+            n.summary = n.summary.replace(
+                "the cube abstraction left ⊥; the reachability portfolio decided it",
+                "the reachability portfolio, asked first because each clock ticks on its own, \
+                 decided it",
+            );
+            n.detail = n
+                .detail
+                .replacen("The safety ⊥ was reduced", "The property was reduced", 1);
+        }
+    }
+    Some((row, notes))
 }
 
 /// Unified ⊥-escalation router (P3): for each property the cube portfolio left `⊥`,
@@ -28932,6 +29196,8 @@ mod clock_root_note_tests {
                 // mununu#1256 — not a caveat and never under the opt-in: its own test,
                 // `x1256_a_lift_with_one_step_per_period_says_so_in_a_note`.
                 ClockRoot::InputBothEdges { .. } => Some("clock-both-edges"),
+                // mununu#1487 — no root note: the run's one note is about the set of clocks.
+                ClockRoot::InputTicked => None,
                 ClockRoot::BlackBox(_) | ClockRoot::BlackBoxPort(_) | ClockRoot::Cut => {
                     Some("clock-rooted-at-black-box")
                 }
@@ -29403,5 +29669,299 @@ mod clock_root_note_tests {
             "{:?}",
             rebuilt.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>()
         );
+    }
+
+    /// mununu#1487 — a safety row goes to the portfolio first: what it proves or refutes is the
+    /// row (with its path), the note does not speak of an abstraction that never ran, and a row
+    /// of another class, or a run with the rescues off, is left to the engine.
+    #[test]
+    fn x1487_a_safety_row_is_asked_of_the_portfolio_first() {
+        // `a` counts to 2 and stays, and steps only when `tick` is 1.
+        let model = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 tick\n4 zero 2\n\
+                     5 state 2 a\n6 init 2 5 4\n7 constd 2 2\n8 one 2\n9 add 2 5 8\n\
+                     10 ult 1 5 7\n11 ite 2 10 9 5\n12 ite 2 3 11 5\n13 next 2 5 12\n";
+        let ask = |formula: &str, opts: &VerifyAutoOptions| {
+            let t = crate::adapter::slang::translate::TranslatedAssertion {
+                name: "p".into(),
+                label: None,
+                kind: SvaKind::Assert,
+                formula: formula.into(),
+                recoverability_companion: None,
+                written: None,
+            };
+            let f = crate::mu_calculus::parser::parse(formula).expect("parses");
+            let row = abstained(&t, BottomReason::NotAttempted);
+            safety_row_by_the_portfolio(row, &f, model, false, opts)
+        };
+        let on = VerifyAutoOptions::default();
+        let (held, notes) = ask("nu X. ((a <= 2) && [] X)", &on).expect("decided");
+        assert!(matches!(held.outcome, VerifyOutcome::Holds));
+        assert!(held.bottom_reason.is_none());
+        assert!(
+            notes.iter().any(|n| n.kind == "portfolio-rescue"
+                && n.summary
+                    .contains("asked first because each clock ticks on its own")
+                && !n.summary.contains('⊥')
+                && !n.detail.contains('⊥')),
+            "{notes:?}"
+        );
+        let (failed, _) = ask("nu X. ((a <= 1) && [] X)", &on).expect("decided");
+        assert!(matches!(failed.outcome, VerifyOutcome::Violated { .. }));
+        assert!(failed.counterexample.is_some());
+
+        assert!(ask("nu X. ((mu Y. ((a == 0) || <> Y)) && [] X)", &on).is_none());
+        let off = VerifyAutoOptions {
+            rescue_bottom_safety: false,
+            ..Default::default()
+        };
+        assert!(ask("nu X. ((a <= 2) && [] X)", &off).is_none());
+    }
+
+    /// mununu#1487 — a design on two independent clocks, from the SystemVerilog to the verdict,
+    /// with the portfolio asked first and with the exact engine alone. Each domain has a
+    /// synchronous and an asynchronous reset with a value that is not 0 (a start state that
+    /// misses one is VIOLATED at the first sample), chains and `$past` over its own samples; the two
+    /// counters are equal at every step only if the clocks step together. Every
+    /// VIOLATED path names the clocks that tick at its steps.
+    #[test]
+    #[ignore = "requires slang + Yosys (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1487_a_design_on_two_clocks_is_verified() {
+        const DESIGN: &str = "module two(input logic clk_a, input logic clk_b, input logic rst_n,
+           input logic d, output logic [1:0] a, output logic [1:0] b,
+           output logic s1, output logic s2, output logic src,
+           output logic [1:0] ka, output logic [1:0] kb);
+  always_ff @(posedge clk_a) if (!rst_n) a <= 0; else a <= (a == 2) ? 0 : a + 1;
+  always_ff @(negedge clk_b or negedge rst_n) if (!rst_n) b <= 0; else b <= (b == 2) ? 0 : b + 1;
+  always_ff @(posedge clk_a or negedge rst_n) if (!rst_n) src <= 0; else src <= d;
+  always_ff @(negedge clk_b or negedge rst_n) if (!rst_n) {s2,s1} <= 0; else {s2,s1} <= {s1,src};
+  always_ff @(posedge clk_a or negedge rst_n) if (!rst_n) ka <= 2; else ka <= ka;
+  always_ff @(negedge clk_b) if (!rst_n) kb <= 1; else kb <= kb;
+  h_start_a: assert property (@(posedge clk_a) disable iff (!rst_n) ka == 2 && kb == 1);
+  h_start_b: assert property (@(negedge clk_b) disable iff (!rst_n) ka == 2 && kb == 1);
+  h_range_a: assert property (@(posedge clk_a) disable iff (!rst_n) a != 3);
+  h_range_b: assert property (@(negedge clk_b) disable iff (!rst_n) b != 3);
+  h_step_a:  assert property (@(posedge clk_a) disable iff (!rst_n) a == 1 |=> a == 2 ##1 a == 0);
+  h_step_b:  assert property (@(negedge clk_b) disable iff (!rst_n) b == 1 |=> b == 2);
+  h_sync:    assert property (@(negedge clk_b) disable iff (!rst_n) s1 |=> s2);
+  h_past:    assert property (@(negedge clk_b) disable iff (!rst_n) s2 |-> $past(s1));
+  v_equal:   assert property (@(posedge clk_a) disable iff (!rst_n) a == b);
+  v_other:   assert property (@(posedge clk_a) disable iff (!rst_n) s1 |=> s2);
+  h_cover:   cover property (@(posedge clk_a) a == 2 && b == 0);
+  v_cover:   cover property (@(posedge clk_a) a == 3);
+endmodule
+";
+        let sources = vec![("two.sv".to_string(), DESIGN.to_string())];
+        let yopts = YosysOptions {
+            top: Some("two".into()),
+            ..Default::default()
+        };
+        for rescue in [true, false] {
+            let opts = VerifyAutoOptions {
+                exact_symbolic: true,
+                rescue_bottom_safety: rescue,
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            };
+            let report = crate::planner::verify_auto(&sources, &yopts, &opts)
+                .unwrap_or_else(|e| panic!("{rescue}: {e}"));
+            assert_eq!(report.properties.len(), 12, "{:?}", report.unsupported);
+            assert_eq!(report.diagnostics.independent_clocks.len(), 2);
+            assert!(report.diagnostics.merged_clock_domains.is_empty());
+            for p in &report.properties {
+                let label = p.label.as_deref().expect("a label");
+                let want = label.starts_with("h_");
+                let at = format!("{label}, rescue = {rescue}");
+                match p.outcome {
+                    VerifyOutcome::Holds => assert!(want, "{at}: HOLDS"),
+                    VerifyOutcome::Violated { .. } => assert!(!want, "{at}: VIOLATED"),
+                    ref other => panic!("{at}: {other:?} ({:?})", p.bottom_reason),
+                }
+                if label == "v_equal" || label == "v_other" {
+                    let trace = p
+                        .trace(&report.diagnostics.trace_names)
+                        .unwrap_or_else(|| panic!("{at}: no path"));
+                    let ticks: Vec<&Vec<String>> = trace
+                        .steps
+                        .iter()
+                        .filter_map(|s| s.ticks.as_ref())
+                        .collect();
+                    assert!(ticks.len() + 1 >= trace.steps.len(), "{at}: {trace:?}");
+                    assert!(
+                        ticks.iter().any(|t| t.len() == 1),
+                        "{at}: the clocks step apart: {ticks:?}"
+                    );
+                    assert!(
+                        ticks
+                            .iter()
+                            .flat_map(|t| *t)
+                            .all(|c| c == "clk_a" || c == "clk_b"),
+                        "{at}: {ticks:?}"
+                    );
+                }
+            }
+            assert!(
+                report
+                    .notes
+                    .iter()
+                    .any(|n| n.kind == "clocks-tick-independently"),
+                "{:?}",
+                report.notes
+            );
+        }
+    }
+
+    /// mununu#1487 — the rows the portfolio decided before the engine ran are not credited to the
+    /// engine: not in the merge's `decided-by:` counts, and not in the posture.
+    #[test]
+    fn x1487_the_counts_and_the_posture_name_who_decided() {
+        let row = |name: &str, by: Option<&str>| PropertyVerdict {
+            name: name.into(),
+            label: None,
+            kind: SvaKind::Assert,
+            formula: "nu X. ((q == 0) && [] X)".into(),
+            outcome: VerifyOutcome::Holds,
+            seeded_predicates: Vec::new(),
+            counterexample: None,
+            bottom_reason: None,
+            decided_by: by.map(String::from),
+            vacuity: None,
+            portfolio: None,
+        };
+        let report = |first: Option<&str>| AutoVerifyReport {
+            properties: vec![row("p", first), row("r", first), row("q", None)],
+            ..Default::default()
+        };
+        let counts = |first: Option<&str>| {
+            merge_portfolio_reports(
+                &[("exact-symbolic", Ok(report(first)))],
+                PortfolioMode::Sequential,
+            )
+            .expect("merges")
+            .notes
+            .iter()
+            .find(|n| n.kind == "portfolio")
+            .expect("portfolio note")
+            .items
+            .iter()
+            .filter(|i| i.starts_with("decided-by:"))
+            .cloned()
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            counts(Some("reach-rescue")),
+            ["decided-by:exact-symbolic=1", "decided-by:reach-rescue=2"]
+        );
+        assert_eq!(counts(None), ["decided-by:exact-symbolic=3"]);
+
+        let posture = |first: Option<&str>| {
+            build_notes(&report(first), "", &[], &[], &[], &[], &NotePosture::Exact)
+                .into_iter()
+                .find(|n| n.kind == "abstraction-posture")
+                .expect("a posture")
+                .summary
+        };
+        assert!(
+            posture(Some("reach-rescue")).contains("decided 2 of 3 properties"),
+            "{}",
+            posture(Some("reach-rescue"))
+        );
+        assert!(!posture(None).contains("portfolio"), "{}", posture(None));
+    }
+
+    /// mununu#1487 — one clock with a tick of its own, as the lift returns it.
+    fn x1487_ticked(net: &str, posedge: bool) -> crate::adapter::yosys::ClockDomain {
+        crate::adapter::yosys::ClockDomain {
+            net: net.into(),
+            posedge,
+            cells: 1,
+            root: crate::adapter::yosys::ClockRoot::InputTicked,
+            through: Vec::new(),
+            passes: Vec::new(),
+            names: Vec::new(),
+        }
+    }
+
+    /// mununu#1487 — what a run may not ask of a model with a tick per clock, each by name: a
+    /// fault posture, a mutation, and a clock held at a value by either flag. The same options
+    /// on a one-clock design, and a reset or a pin of another input, are untouched.
+    #[test]
+    fn x1487_a_ticked_lift_refuses_what_counts_steps_or_stops_a_clock() {
+        let two = [x1487_ticked("clk_a", true), x1487_ticked("clk_b", false)];
+        let one = [crate::adapter::yosys::ClockDomain {
+            root: crate::adapter::yosys::ClockRoot::Input,
+            ..x1487_ticked("clk_a", true)
+        }];
+        let base = VerifyAutoOptions::default;
+        let fine = VerifyAutoOptions {
+            resets: vec![("rst_n".into(), 1)],
+            config_values: [("mode".to_string(), 2)].into(),
+            ..base()
+        };
+        assert!(refuse_what_a_ticked_lift_does_not_carry(&two, &fine).is_ok());
+        let fault = VerifyAutoOptions {
+            faults: crate::adapter::btor2::fault::FaultPosture::parse(&[], Some("sec-cm"), 10)
+                .expect("a fault model"),
+            ..base()
+        };
+        let reset = VerifyAutoOptions {
+            resets: vec![("clk_b".into(), 1)],
+            ..base()
+        };
+        let pin = VerifyAutoOptions {
+            config_values: [("clk_a".to_string(), 0)].into(),
+            ..base()
+        };
+        for (opts, needles) in [
+            (&fault, ["`--fault`", "--merge-clock-domains"]),
+            (&reset, ["--reset clk_b", "stop that clock"]),
+            (&pin, ["--pin clk_a", "stop that clock"]),
+        ] {
+            let why = refuse_what_a_ticked_lift_does_not_carry(&two, opts)
+                .expect_err("refused")
+                .message;
+            for n in needles {
+                assert!(why.contains(n), "{n}: {why}");
+            }
+            assert!(refuse_what_a_ticked_lift_does_not_carry(&one, opts).is_ok());
+        }
+    }
+
+    /// mununu#1487 — with a tick per clock every `assume` leaves the run and is listed once as
+    /// not applied; one that already had a reason keeps it, and the guarantees stay.
+    #[test]
+    fn x1487_no_assumption_is_applied_on_a_model_with_a_tick_per_clock() {
+        use crate::adapter::slang::translate::{TranslatedAssertion, TranslationReport};
+        let row = |name: &str, kind| TranslatedAssertion {
+            name: name.into(),
+            label: None,
+            kind,
+            formula: "nu X. ((a) && [] X)".into(),
+            recoverability_companion: None,
+            written: None,
+        };
+        let mut ex = TranslationReport {
+            translated: vec![
+                row("g", SvaKind::Assert),
+                row("m1", SvaKind::Assume),
+                row("m2", SvaKind::Assume),
+                row("c", SvaKind::Cover),
+            ],
+            ..Default::default()
+        };
+        let mut rep = AssumptionReport {
+            applied: vec![],
+            unapplied: vec![("m2".into(), "its own reason".into())],
+            unguarded: vec![("g".into(), "x".into())],
+            ..Default::default()
+        };
+        leave_assumptions_unapplied(&mut ex, &mut rep);
+        let left: Vec<&str> = ex.translated.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(left, ["g", "c"]);
+        assert_eq!(rep.unapplied.len(), 2, "{:?}", rep.unapplied);
+        assert_eq!(rep.unapplied[0].1, "its own reason");
+        assert!(
+            rep.unapplied[1].0 == "m1" && rep.unapplied[1].1.contains("no assumption is applied")
+        );
+        assert!(rep.unguarded.is_empty() && rep.applied.is_empty());
     }
 }

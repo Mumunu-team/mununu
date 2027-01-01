@@ -2457,7 +2457,8 @@ struct SvVerifyAutoArgs {
     /// The clock port the replay testbench toggles (default: the first of `clk`, `clk_i`,
     /// `clock`, `i_clk`, `aclk`, `clk_sys` the primary source declares). A port name is a
     /// letter or `_`, then letters, digits and `_`; with another value no testbench is written
-    /// and each row says why.
+    /// and each row says why. On a design with independent clocks the testbench drives every
+    /// one of them and raises, at each step, those the trace says tick.
     #[arg(long = "tb-clock", value_name = "PORT", requires = "emit_testbench")]
     tb_clock: Option<String>,
     /// With `--emit-testbench`: build and run each testbench under Verilator (`make`, then
@@ -5358,6 +5359,18 @@ fn verify_outcome_str(outcome: &mununu_core::adapter::slang::verify_auto::Verify
     }
 }
 
+/// The clocks that tick at a step of a design with several independent ones (mununu#1487).
+fn print_ticks(step: &mununu_core::trace::TraceStep) {
+    if let Some(ticks) = &step.ticks {
+        let which = if ticks.is_empty() {
+            "none".to_string()
+        } else {
+            ticks.join(", ")
+        };
+        println!("              ticks: {which}");
+    }
+}
+
 /// `register=value` cells, comma-separated (`value` in decimal when it fits 64 bits, else hex).
 fn render_cells(cells: &[mununu_core::trace::CexCellView]) -> String {
     cells
@@ -5553,6 +5566,7 @@ fn render_verify_auto_text(
                     }
                     for step in &trace.steps {
                         println!("          [{}] {}", step.cycle, render_cells(&step.state));
+                        print_ticks(step);
                         if !step.inputs.is_empty() {
                             println!("              in: {}", render_cells(&step.inputs));
                         }
@@ -10498,6 +10512,10 @@ fn emit_replay_testbenches(
     let mut emitted = std::collections::BTreeMap::new();
     let clock = match &args.tb_clock {
         Some(c) => c.clone(),
+        // The bench raises the clocks the trace names.
+        None if !report.diagnostics.independent_clocks.is_empty() => {
+            report.diagnostics.independent_clocks[0].clone()
+        }
         None => ["clk", "clk_i", "clock", "i_clk", "aclk", "clk_sys"]
             .iter()
             .find(|c| {
@@ -10564,6 +10582,7 @@ fn emit_replay_testbenches(
         sources: &units,
         include_dirs: &include_dirs,
         both_edges: report.one_step_per_clock_period(),
+        ticks: &report.diagnostics.trace_names.ticks,
     };
     // mununu#1176 — whether a bench can be generated at all depends on the design's names, not
     // on a trace: asked once, and told on every row that has a path to replay. The lift stages

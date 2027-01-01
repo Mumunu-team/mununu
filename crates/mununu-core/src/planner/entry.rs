@@ -86,13 +86,15 @@ pub fn mutate_and_compare(
     base_opts: &VerifyAutoOptions,
     mutation: crate::adapter::btor2::mutate::Mutation,
 ) -> Result<MutateReport, AdapterError> {
-    let mut baseline_opts = base_opts.clone();
-    baseline_opts.mutation = None;
-    let baseline = verify_auto(sources, yosys_opts, &baseline_opts)?;
-
+    // The mutant first: a mutation that does not apply, or a design `sv mutate` does not take
+    // (mununu#1487), is refused before the baseline run is paid for.
     let mut mutant_opts = base_opts.clone();
     mutant_opts.mutation = Some(mutation.clone());
     let mutant = verify_auto(sources, yosys_opts, &mutant_opts)?;
+
+    let mut baseline_opts = base_opts.clone();
+    baseline_opts.mutation = None;
+    let baseline = verify_auto(sources, yosys_opts, &baseline_opts)?;
 
     let mutant_by_name: std::collections::HashMap<&str, &VerifyOutcome> = mutant
         .properties
