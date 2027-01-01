@@ -845,6 +845,23 @@ End to end: `x1350_context_eval_blocks_a_label_the_intermediate_product_never_re
 
 **Enumerating test:** `every_shipped_example_model_loads` (`mununu-cli/tests/cli_session.rs`) over every model file; `x1408_the_codesign_uart_transcripts_record_what_the_tool_gives` and `x1408_the_bare_diamond_asks_for_a_path_and_the_scoped_one_for_a_strategy` (same file) for the transcripts and the diamonds; the seams are `x1307_a_property_with_no_target_is_over_the_whole_system` (`adapter/emit.rs`, every shape of source), `x1362_a_region_ignores_a_shared_event_it_has_no_transition_on` and `x1362_a_context_variable_is_free_and_not_the_controllers` (`adapter/xstate/mod.rs`, the cases of an event in a state), `x1362_xstate_parallel_regions_interleave_and_ignore_an_event_they_do_not_take` (`cli_session.rs`, the steps of the realised model), `x1307_a_parallel_machine_translates_the_same_way_every_time_over_its_composition` (`adapter/xstate/mod.rs`, 24 translations of the shipped machine) and `x1307_an_unknown_predicate_lists_the_states_named_like_it` (`context_dsl/realize.rs`).
 
+### `refusal-wider-than-its-cause`
+
+**What varies:** what is wrong with one formula of a CTXDSL document, and who reads the document. A refusal that belongs to one formula ended the run for every other formula of the file.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| an `ltl` formula outside the translated fragment, over every path or over the fair ones | refused alone (`RealizedContext::refused_formulas`); the document's other formulas are usable | mununu#1437 |
+| a formula over a `fairness weak;` composition together with other automata | the same | mununu#1437 |
+| `eltl` | every `eltl` formula translates | already correct |
+| a mistake: a syntax error, an unknown predicate, an unknown template or a bad argument, a name used twice | refuses the document: the file has to be corrected, and reading on would answer about a file its author did not mean | as intended (`x1437_a_mistake_in_a_formula_still_refuses_the_file`) |
+| a reader that names the formula (`context eval` / `synth` / `graph --counterstrategy`, `codesign verify`, their routes) | goes through `RealizedContext::formula`: the reason, never "unknown formula" | mununu#1437 |
+| a reader that asks for every formula (`POST /context/eval` without `formula`, the MCP tool) | a `400` naming each refused one and the names that can be asked for | mununu#1437 |
+| a reader that lists (`context summarize`, `merge`, the summary and graph routes) | lists the refused ones with the reason; a declared controller over one has no graph | mununu#1437 |
+| a property of a `verify` project outside the fragment | ends the run, as every property that cannot be evaluated does; the error names the property | open |
+
+**Enumerating test:** `x1437_a_formula_outside_the_fragment_is_refused_alone` (`context_dsl/realize.rs`) for the causes, `x1437_every_context_route_answers_beside_a_refused_formula` (`api/handlers.rs`) and `x1437_every_context_verb_answers_beside_a_refused_formula` (`mununu-cli/tests/cli_session.rs`) for the readers.
+
 ### `alarm-is-final`
 
 **What varies:** what runs on a row after an engine-contradiction alarm was raised on it. The alarm says two engines gave opposite definite verdicts, so one of them is unsound on the design; anything that runs the row again and adopts the answer picks a side. The cases were enumerated from the code that reads an undecided row of an `sv verify-auto` report: `merge_portfolio_reports`, `planner::decided_rows`, the rescue loop every re-plan reaches (`escalate_bottom_with_slice`) and `adapter/resume.rs`.

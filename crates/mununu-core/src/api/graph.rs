@@ -182,6 +182,7 @@ fn calculate_context_summary(
         context_name: context_doc.name.name.clone(),
         automata,
         formulas_count: realized.formulas.len(),
+        refused_formulas: realized.refused_formulas.clone(),
         controllers_count: realized.controllers.len(),
         controllers: Vec::new(),
     }

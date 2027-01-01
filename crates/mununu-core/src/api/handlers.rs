@@ -13,7 +13,8 @@ use crate::api::error::{ApiError, ApiResult};
 use crate::api::graph::generate_graphs;
 use crate::api::models::*;
 use crate::api::ops::{
-    compute_counterstrategy_result, known_automata, known_formulas, resolve_template_ref_for_cache,
+    compute_counterstrategy_result, known_automata, known_formulas, refused_formula,
+    resolve_template_ref_for_cache,
 };
 use crate::clts::{Clts, DefaultLabelIdx, DefaultStateIdx, LabelId};
 use crate::context::{ControllerSynthesisOptions, DiagnosticsOptions as ContextDiagnosticsOptions};
@@ -251,6 +252,7 @@ fn context_summarize_handler_impl(
         context_name: context_doc.name.name.clone(),
         automata,
         formulas_count: realized.formulas.len(),
+        refused_formulas: realized.refused_formulas.clone(),
         controllers_count: realized.controllers.len(),
         controllers,
     };
@@ -386,14 +388,13 @@ fn context_synthesize_handler_impl(
     );
 
     // Get formula
-    let realized_formula =
-        realized
-            .formulas
-            .get(&formula_name)
-            .ok_or_else(|| ApiError::BadRequest {
-                message: format!("Unknown formula '{}'", formula_name),
-                details: Some(known_formulas(realized, &formula_name)),
-            })?;
+    let realized_formula = realized
+        .formula(&formula_name)
+        .map_err(refused_formula)?
+        .ok_or_else(|| ApiError::BadRequest {
+            message: format!("Unknown formula '{}'", formula_name),
+            details: Some(known_formulas(realized, &formula_name)),
+        })?;
 
     // Verify automaton exists
     if realized.context.clts(&request.automaton).is_none() {
@@ -3272,6 +3273,8 @@ fn context_graphs_handler_impl(
     if request.include_controllers {
         let eval_options = EvaluationOptions::default();
         for rc in realized.controllers.values() {
+            // A controller over a refused formula has no graph; the response's `context` carries the
+            // formula and the reason (`refused_formulas`).
             let Some(rf) = realized.formulas.get(&rc.formula) else {
                 continue;
             };
@@ -4229,8 +4232,8 @@ fn codesign_verify_handler_impl(
     })?;
 
     let formula = realized
-        .formulas
-        .get(&request.formula)
+        .formula(&request.formula)
+        .map_err(refused_formula)?
         .ok_or_else(|| ApiError::BadRequest {
             message: format!("unknown formula '{}' in composed context", request.formula),
             details: Some(known_formulas(&realized, &request.formula)),
@@ -6914,6 +6917,68 @@ mod context_sanity_tests {
         assert_eq!(rep.automaton, "A");
         assert_eq!(rep.deadlocks.len(), 1, "{rep}");
         assert_eq!(rep.labels_never_fired, vec!["unused".to_string()]);
+    }
+
+    /// mununu#1437 — a file with one formula outside the `ltl` fragment (`refused`) and one
+    /// inside it, on every route that reads a formula of a context: the supported one is
+    /// answered, the refused one gives its reason, and a summary lists it.
+    #[test]
+    fn x1437_every_context_route_answers_beside_a_refused_formula() {
+        fn request<T: serde::de::DeserializeOwned>(extra: serde_json::Value) -> T {
+            let content = "context m { alphabet { label go; } automata { automaton A { controllable { label go; } states { state Init initial; state Done; } transitions { transition Init -> Done on label go; transition Done -> Init on label go; } } } mu_formulas { formula good { over A; body = ltl G F Done; } formula refused { over A; body = ltl F G Done; } } controllers { controller c { source A; satisfying refused; } } }";
+            let mut body = serde_json::json!({
+                "context": { "name": "m.ctxdsl", "content": content }
+            });
+            for (key, value) in extra.as_object().expect("an object") {
+                body[key] = value.clone();
+            }
+            serde_json::from_value(body).expect("request")
+        }
+        let refusal = |err: ApiError| match err {
+            ApiError::BadRequest { message, details } => {
+                assert!(
+                    message.starts_with("formula 'refused' cannot be evaluated: LTL"),
+                    "{message}"
+                );
+                details
+            }
+            other => panic!("a 400: {other:?}"),
+        };
+        use crate::api::ops::context_verify;
+
+        let eval = context_verify(request(serde_json::json!({ "formula": "good" })))
+            .expect("the supported formula is evaluated");
+        assert_eq!(eval.results.len(), 1);
+        let asked = context_verify(request(serde_json::json!({ "formula": "refused" })));
+        refusal(asked.expect_err("the refused formula is asked for"));
+        // "Every formula" is not answered with some of them; the details say what to do.
+        let all = context_verify(request(serde_json::json!({})));
+        let details = refusal(all.expect_err("every formula is asked for"));
+        assert!(details.is_some_and(|d| d.contains("name one in `formula` (good)")));
+
+        let synth = |formula: &str| {
+            super::context_synthesize_handler_impl(request(
+                serde_json::json!({ "automaton": "A", "formula": formula }),
+            ))
+        };
+        let _ = synth("good").expect("the supported formula is synthesised");
+        refusal(synth("refused").expect_err("the refused formula is asked for"));
+
+        let summary = super::context_summarize_handler_impl(request(serde_json::json!({})))
+            .expect("summarized")
+            .0
+            .summary;
+        let graphs = super::context_graphs_handler_impl(request(
+            serde_json::json!({ "include_controllers": true }),
+        ))
+        .expect("drawn")
+        .0;
+        for listed in [&summary, &graphs.context] {
+            assert_eq!(
+                listed.refused_formulas.keys().collect::<Vec<_>>(),
+                ["refused"]
+            );
+        }
     }
 
     /// mununu#994 — under a `file_root`, an inline source's `` `include `` may name only a file
