@@ -1154,6 +1154,26 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 
 **Fixes:** mununu#1458.
 
+### `value-past-the-width`
+
+**What varies:** where a number the user wrote meets a signal too narrow to hold it. The model reads such a constant truncated; the report repeats the number as written.
+
+| Case | Behaviour |
+|---|---|
+| a comparison in a property (`k < 8` on a 3-bit `k`), every monitor and the exact engine | decided at its fixed answer, never truncated (mununu#1012) |
+| `btor2` / `sv verify-recoverability --pin` and `sv verify-liveness --pin` (API `pins`) | refused, naming the value, the bits it needs and the largest value the input holds. The design was decided at the truncated value and the report named the one asked for: `en_i=2` on a 1-bit `en_i` ran at 0 (mununu#966) |
+| `--partition` (API `partitions`) | the same refusal; two values of an axis that truncate to one were two cells of one model (mununu#966) |
+| `sv verify-auto --pin` | the same refusal; the model held the truncated value while the property's formula was given the whole one (mununu#966) |
+| a pin on a name that is no input | not this class: refused as an unknown name, with the inputs listed |
+| `--reset name=high\|low` | takes a level, not a number |
+| an integer literal of a Promela source past 64 bits | refused, naming the literal; it was read as 0 (mununu#966) |
+| a SystemVerilog `typedef enum` a sidecar's `type_name` names: a range past 32-bit numbers (read as `[0:0]`), a value that is a parameter (read as the next index) | the signal keeps what the sidecar gives and the summary says why (mununu#966) |
+| the same typedef with no width, or wider than 16 bits | the same; it listed every encoding, 2^32 of them for an `int` (mununu#966) |
+
+**Enumerating tests:** `x966_a_value_is_judged_against_the_width_of_its_input` (`adapter/btor2/pin.rs`: the exact fit, one past it, an input wider than 64 bits, an unknown name) and `x966_a_value_the_input_cannot_hold_is_refused` (`adapter/recoverability.rs`: both flags); `x966_an_integer_that_does_not_fit_is_refused_not_read_as_zero` (the Promela lexer).
+
+**Fixes:** mununu#1012, mununu#966.
+
 ### `dependency-the-cone-leaves-out`
 
 **What varies:** the operator between a leaf bit and the property, and how its second operand is written. The bit-level cone of influence (`bit_cone`, `adapter/btor2/dep_graph.rs`) says which leaf bits a verdict can depend on, and every other bit is pinned to 0. A dependency it leaves out is a wrong verdict in either direction; one it adds costs bits.

@@ -153,7 +153,7 @@ impl PartitionSummary {
             match cls {
                 PartitionClass::Kept => {
                     kept += 1;
-                    if tracking_widths && let Some(w) = widths.unwrap().get(name) {
+                    if tracking_widths && let Some(w) = widths.and_then(|m| m.get(name)) {
                         sb_before += w;
                         sb_after += w;
                     } else if tracking_widths {
@@ -165,7 +165,7 @@ impl PartitionSummary {
                 }
                 PartitionClass::Dropped { .. } => {
                     dropped_coi += 1;
-                    if tracking_widths && let Some(w) = widths.unwrap().get(name) {
+                    if tracking_widths && let Some(w) = widths.and_then(|m| m.get(name)) {
                         sb_before += w;
                         // Dropped → not counted in `state_bits_after`.
                     } else if tracking_widths {
@@ -174,7 +174,7 @@ impl PartitionSummary {
                 }
                 PartitionClass::Datapath { .. } => {
                     datapath_uf += 1;
-                    if tracking_widths && let Some(w) = widths.unwrap().get(name) {
+                    if tracking_widths && let Some(w) = widths.and_then(|m| m.get(name)) {
                         sb_before += w;
                         // UF replaces wide arithmetic; the abstracted
                         // output's width remains in `_after` because

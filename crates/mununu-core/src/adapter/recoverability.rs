@@ -1539,6 +1539,31 @@ pub fn apply_pins(
             ));
         }
     }
+    // mununu#966 — a value the input cannot hold would be read truncated and reported whole.
+    if let Ok(file) = crate::adapter::btor2::parser::parse(btor2) {
+        let axis_values = partition
+            .iter()
+            .flat_map(|(name, values)| values.iter().map(move |v| (name.as_str(), *v)));
+        let pin_values = pins.iter().map(|(name, v)| (name.as_str(), *v));
+        use crate::adapter::btor2::pin::values_wider_than_their_input;
+        for (flag, wide) in [
+            (
+                "--pin (API `pins`)",
+                values_wider_than_their_input(&file, pin_values),
+            ),
+            (
+                "--partition (API `partitions`)",
+                values_wider_than_their_input(&file, axis_values),
+            ),
+        ] {
+            if !wide.is_empty() {
+                return Err(format!(
+                    "{flag}: a value does not fit the input it is for: {}",
+                    wide.join("; ")
+                ));
+            }
+        }
+    }
     let both: Vec<&str> = pins
         .iter()
         .map(|(name, _)| name.as_str())
@@ -7053,6 +7078,30 @@ mod tests {
             "{err}"
         );
         apply_pins(ONE_UNRESET, &[], &[], &axis("rst_ni")).expect("a free input is an axis");
+    }
+
+    /// mununu#966 — a pinned or partitioned value wider than its input was read truncated: `en_i=2`
+    /// decided the design at 0 and the report said 2.
+    #[test]
+    fn x966_a_value_the_input_cannot_hold_is_refused() {
+        for (pins, partition, flag) in [
+            (vec![("en_i".to_string(), 2)], vec![], "--pin"),
+            (
+                vec![],
+                vec![("en_i".to_string(), vec![0, 2])],
+                "--partition",
+            ),
+        ] {
+            let err = apply_pins(ONE_UNRESET, &[], &pins, &partition).expect_err("does not fit");
+            assert!(
+                err.starts_with(flag)
+                    && err.contains(
+                        "`en_i=2` needs 2 bits and `en_i` has 1 (its largest value is 1)"
+                    ),
+                "{err}"
+            );
+        }
+        apply_pins(ONE_UNRESET, &[], &[("en_i".to_string(), 1)], &[]).expect("fits");
     }
 
     /// mununu#1342 — with no reset declared the report says that every input is free, whether or

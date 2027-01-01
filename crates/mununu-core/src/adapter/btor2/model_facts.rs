@@ -605,6 +605,25 @@ mod tests {
 16 init 2 12 15
 ";
 
+    /// mununu#966 — the narrowest counter reported is [`DIAMETER_BOUND_MIN_WIDTH`] bits.
+    #[test]
+    fn cone_counter_diameter_log2_starts_at_the_minimum_width() {
+        for (width, want) in [
+            (DIAMETER_BOUND_MIN_WIDTH - 1, None),
+            (DIAMETER_BOUND_MIN_WIDTH, Some(DIAMETER_BOUND_MIN_WIDTH)),
+        ] {
+            let text = COUNTER_FIXTURE.replace("bitvec 16", &format!("bitvec {width}"));
+            let file = parser::parse(&text).expect("parse");
+            let facts = ModelFacts::new(&file);
+            assert_eq!(
+                facts.stride_counters().len(),
+                1,
+                "{width} bits: still a counter"
+            );
+            assert_eq!(facts.cone_counter_diameter_log2(&[]), want, "{width} bits");
+        }
+    }
+
     #[test]
     fn cone_counter_diameter_log2_flags_in_cone_counter() {
         let file = parser::parse(COUNTER_FIXTURE).expect("parse");

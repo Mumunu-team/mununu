@@ -450,30 +450,37 @@ fn build_variable_automata(
                 warnings.push(shared_variable_warning(var_name, &names));
             }
             Some(assign::Mode::Free(why)) => {
-                automata.push(match value {
-                    ContextValue::Bool(initial) => {
-                        create_bool_variable_automaton(var_name, *initial)
-                    }
-                    _ => free_int_variable_automaton(var_name, domain),
-                });
+                automata.push(free_variable_automaton(var_name, value, domain));
                 warnings.push(free_variable_warning(var_name, why));
             }
             // `modes` has every key of `domains`; a variable with a range and no mode would be
             // a defect of `assign::modes`, and free is the sound reading of it.
             None => {
-                automata.push(free_int_variable_automaton(var_name, domain));
+                automata.push(free_variable_automaton(var_name, value, domain));
                 warnings.push(free_variable_warning(var_name, "its writes were not read"));
             }
         }
     }
 }
 
-/// The free automaton of a variable with the values of `domain` (an integer's bounds).
-fn free_int_variable_automaton(name: &str, domain: &assign::Domain) -> AutomatonSpec {
-    let as_int = |s: &String| s.parse::<i64>().unwrap_or(0);
-    let lo = domain.values.first().map(as_int).unwrap_or(0);
-    let hi = domain.values.last().map(as_int).unwrap_or(0);
-    create_int_variable_automaton(name, lo, hi, as_int(&domain.initial))
+/// The free automaton of a variable with the values of `domain`.
+fn free_variable_automaton(
+    name: &str,
+    value: &ContextValue,
+    domain: &assign::Domain,
+) -> AutomatonSpec {
+    if let ContextValue::Bool(initial) = value {
+        return create_bool_variable_automaton(name, *initial);
+    }
+    // `assign::domains` writes every value of a number's domain from an `i64`.
+    let as_int = |s: &String| {
+        s.parse::<i64>()
+            .expect("a number's domain holds the text of integers")
+    };
+    let initial = as_int(&domain.initial);
+    let lo = domain.values.first().map_or(initial, as_int);
+    let hi = domain.values.last().map_or(initial, as_int);
+    create_int_variable_automaton(name, lo, hi, initial)
 }
 
 /// How one region transition uses a shared variable: the value its guard tests, if its guard

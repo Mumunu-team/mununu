@@ -1160,8 +1160,7 @@ struct Btor2VerifyArgs {
     /// not replay is in `trace_replay_failed`. This is the actionable payload for an LLM
     /// RTL-refinement loop — verdict + the exact stimulus that trips the assertion.
     ///
-    /// surface: CLI-only — a diagnostic augmentation of the CLI-only `btor2 verify`;
-    /// the default portfolio verdict remains the CLI+API+UI path.
+    /// surface: CLI + API (`witness`, `witness_max_k`).
     #[arg(long)]
     witness: bool,
     /// Cycle bound for `--witness` counterexample re-derivation (default 200).
@@ -1189,7 +1188,7 @@ struct Btor2VerifyArgs {
     /// (native's since mununu#1039), and a stopped search says where and why.
     ///
     /// surface: CLI-only — an engine-evaluation switch of the CLI-only `--bmc-only`; the
-    /// owned SAT engine reaches the API through the portfolio once it joins it (N5.4).
+    /// owned SAT engine reaches the API as a member of the portfolio.
     #[arg(long, value_enum, default_value_t = BmcEngineArg::Native)]
     bmc_engine: BmcEngineArg,
     /// With `--bmc-engine sat|sat-dyn`: on a `violated`, write the counterexample as a BTOR2
