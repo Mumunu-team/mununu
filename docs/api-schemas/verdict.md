@@ -87,6 +87,8 @@ A script that gates on mununu passes `--strict` and reads `verdict.strict_outcom
 | any RTL run whose report carries a `reset-tied-not-declared` note | `holds` | `unknown` |
 | any RTL run whose report carries a `declared-reset-loads-nothing` note (mununu#1486: no register is loaded at the declared active level, so the declaration only ties the input) | `holds` | `unknown` |
 | any RTL run whose report carries a `declared-reset-no-registers` note (the same declaration on a design with no registers: there is no state after reset to miss) | as without the note | as without the note |
+| any RTL run whose report carries a `stopped-by-ties` note (mununu#1510: a register the property depends on stops moving because of a `--pin` or an applied assumption, and moves without it), and the request does not accept every register the note names (`--accept-stopped`, API `accept_stopped`); or a `stopped-by-ties-not-decided` note (whether an applied assumption holds an input was not answered), which no flag accepts | `holds` | `unknown` |
+| the same, every register accepted | as without the note; `assumptions.accepted_stopped` lists them | as without the note |
 | a synthesis whose controller failed its check and is withheld (`controller-does-not-enforce`, mununu#1471) | `unknown` | `unknown` |
 | a synthesis whose report carries a `controller-not-checked` note (mununu#1420) | `holds` | `unknown` |
 | any run whose report carries a soundness caveat that says no pass transfers to the design (mununu#1467: the merged-clock notes, `memory-past-the-end`, a caveat of a kind not listed below) | `holds` | `unknown` |

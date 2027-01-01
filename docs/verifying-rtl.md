@@ -2983,6 +2983,11 @@ this reading at any width. To get a verdict on a design whose divider is wider t
 declare the reset at the level of the RTL's reset branch; nothing else in the request changes
 the bound (a mununu limitation).
 
+**An enable that an input drives is read in the same way** (mununu#1510, the ruling of
+2026-12-31): under `if (go) st <= rst_n ? st + 1 : 0` with `--pin rst_n=0` the only value `st`
+can load is its reset value, so a `holds` is `unknown` with `held-in-reset`, whatever drives the
+enable and whatever else runs in the design. It was a `holds` unless a wide divider ran somewhere.
+
 **A tie an `assume` writes is the same tie** (mununu#1450). An applied assumption that holds a
 one-bit input at one value at every cycle is read as the pin it amounts to: `assume property
 (@(posedge clk) !rst_n);`, the same without a clocking event, `rst_n == 1'b0`, `rst_n != 1'b1`,
@@ -3062,6 +3067,77 @@ ruling of 2026-12-31): the runs the declaration removed were not examined. On a 
 registers at all the note has the kind `declared-reset-no-registers` and withholds nothing: a
 `holds` is a strict `holds`, because there is no state after reset for the run to have missed.
 
+### A register that the ties stop
+
+> Source of truth: [`StoppedByTies`](../crates/mununu-core/src/adapter/btor2/stopped_by_ties.rs) + [`strict_reading`](../crates/mununu-core/src/run_verdict.rs) — surface: CLI+API (`sv verify-auto`, `sv verify-recoverability`, `btor2 verify-recoverability`: `--accept-stopped`, API `accept_stopped`)
+
+A `--pin`, or an `assume` that holds an input, removes behaviour. When a register the property
+depends on **stops moving because of it, and moves without it**, a `holds` is a result about a
+design with that register switched off (mununu#1510, the ruling of 2026-12-31). The row keeps its
+`holds`, the report carries a `stopped-by-ties` note (a scope caveat) that names each register, the
+value it stays at and the tie, and the strict reading is `unknown`.
+
+```bash
+# the boot counter never counts, so `st` never leaves reset: holds, strict unknown (exit 3)
+mununu --strict sv verify-auto dut.sv --reset rst_n=low --pin boot_en=0
+# the counter is meant to stand still in this run: holds, strict holds
+mununu --strict sv verify-auto dut.sv --reset rst_n=low --pin boot_en=0 \
+    --accept-stopped boot_cnt --accept-stopped st
+```
+
+The register is judged by what the ties do to it, not by the shape of the logic in between:
+
+| the register, over every run | with the ties | without them | read as |
+|---|---|---|---|
+| a boot counter, a sticky ready flag, a filter whose enable or set input is tied | one value from the first cycle on | moves | stopped |
+| a mode register that settles and then holds the design in reset | one value from some cycle on | moves | stopped |
+| a register whose only loadable value is its reset value, whatever drives its enable | one value | moves | stopped |
+| `cfg_q <= cfg` with `cfg` tied | the tied value | moves | not counted: it is the tie itself |
+| a reset-done flag, a counter that saturates | one value from some cycle on | the same | not stopped by the tie |
+| a scan register behind `test_mode ? scan_q : d` with `test_mode=0` | | | not counted: the property no longer depends on it |
+| an error flag that `assume (a \|=> b)` keeps still, every input free to take both values | one value | moves | not a tie: noted, not withheld |
+
+**Only an input held at one value is a tie** (the ruling of 2026-12-31): by a `--pin`, or by the
+applied assumptions together, whatever the way they are written.
+
+| the applied assumptions | the input | strict reading of the `holds` |
+|---|---|---|
+| `!en`, `en \|-> 1'b0`, or `en \|-> x` beside `en \|-> !x` (neither holds `en`, both do) | `en=0` at every cycle | `unknown`, `stopped-by-ties` |
+| `started \|-> !en` | `en=0` from some cycle on | `unknown`, `stopped-by-ties`; the register "may stop", because what it does before is not followed |
+| `a \|=> b`, `!(a && c)` | every input takes both values | `holds`, with a `stopped-by-assumption` note |
+
+The `stopped-by-assumption` note names the register, the load condition that is never true and the
+assumption. It withholds nothing: an assumption that relates signals over time is there to remove
+runs, and the `holds` is for the runs that keep it. `--accept-stopped` has nothing to accept there.
+When the question about a load condition is not answered, the same note says so. This is the
+reading of a run whose reset is declared; with no reset declared, a load condition that never
+comes true is still read as a reset that the run may have skipped (`reset-tied-not-declared`,
+strict `unknown`).
+
+A declared reset is not a tie here: it is held inactive on both sides of the comparison.
+`--accept-stopped REGISTER` (repeatable, a name of the note) accepts one register; the run lists
+the accepted ones in `verdict.assumptions.accepted_stopped`, and a name that no tie stops is said
+in `verdict.notes` and accepts nothing. A `violated` and a `cover` that is hit are not changed:
+the run they show keeps the ties and is a run of the design. `btor2 verify-recoverability` reads
+the same. `sv mutate` puts the note in its baseline notes and has no strict reading.
+
+- engine: none. The three-valued simulation of the BTOR2 model, from the start state, with the
+  ties and without them, and once per tie to name the one that stops the register; role: a guard
+  on the strict reading of a `holds`, never a decider. It has no budget and gives the same answer
+  on every host.
+- **Not found:** a register that stops for a reason the simulation cannot fold (a relation between
+  two registers; a counter that moves first and then stops at a value it is compared with). An
+  assumption that is not a tie by its form is asked of the exact engine whether it holds an input;
+  when that question is not answered, the report says so (`stopped-by-ties-not-decided`, a
+  scope caveat) and the strict reading of a `holds` is `unknown`. Measured on 1,867 runs, the
+  question stayed open on 6, all of them `violated`.
+
+**An assumption that makes an undeclared reset impossible** (the ruling of 2026-12-31): when the
+condition of a `disable iff` can never be true under the applied assumptions, or is never false
+again once it is true, and that is not so without them, the report carries a `disable-iff-removed-by-assumptions`
+note that names the condition and suggests to declare the reset. `outcome` and the strict reading
+are unchanged. A reset branch in the design with no `disable iff` on the property is not noted.
+
 Not a tie: an internal net that follows no input, and an assumption
 `--assumes ignore` or `assumes=ignore` leaves out. The reading by what the assumptions imply is
 `sv verify-auto`'s. `sv verify-recoverability`, `sv verify-liveness` and `sv check-fsm` apply an
@@ -3077,8 +3153,7 @@ the same way; what they do with every other form is in the table
   at both levels; a tie that freezes a block the property does not read. These are rows of
   `x1410_held_in_reset_cases`.
 - **Open, reported as before (`holds`):** a design held in reset through logic the simulation
-  cannot fold (a comparison of two unknown words that are always equal), or through an enable
-  that a divider wider than 6 bits drives; the wrong level on `sv
+  cannot fold (a comparison of two unknown words that are always equal); the wrong level on `sv
   verify-liveness` and the `btor2` liveness verbs, which take no reset declaration and no pin;
   `btor2 game`.
 - **Withheld with no way to keep it:** a deliberate pin of a sub-block's reset at its active

@@ -55,6 +55,10 @@ const NO_SEARCH_PATHS: &[&str] = &[
     // (`ternary::SETTLE_CYCLES`, `ternary::WIDEN_PASSES`) passes over the lines; no engine.
     "btor2::held_in_reset::",
     "btor2::model_facts::",
+    // mununu#1510 — the same simulation from the start state, with the ties, without them and
+    // once per tie when something stops; each pass loses a bit, so the passes are at most the
+    // register bits; no engine.
+    "btor2::stopped_by_ties::",
     "btor2::parser::",
     // mununu#1466 — the names and the count of the storage a note lists: the cells' symbols
     // (`FreeStart`), and one lookup of a cell's sort (`is_memory`).

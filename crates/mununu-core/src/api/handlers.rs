@@ -7203,6 +7203,7 @@ members = ["x"]
                                 9 next 3 4 4\n10 input 3 seed\n11 init 3 4 10\n\
                                 12 input 2 a\n13 read 1 4 12\n14 next 1 6 13\n";
         let request = |target: &str, refine: bool| Btor2VerifyRecoverabilityRequest {
+            accept_stopped: Vec::new(),
             resets: Vec::new(),
             content: MEM_READ.to_string(),
             target: target.to_string(),
@@ -7243,6 +7244,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_verify_recoverability_handler_detects_absorbing_trap() {
         let request = Btor2VerifyRecoverabilityRequest {
+            accept_stopped: Vec::new(),
             resets: Vec::new(),
             content: LIVENESS_STALLER.to_string(),
             target: "st == 0".to_string(),
@@ -7277,6 +7279,7 @@ members = ["x"]
         const TRAP_ONLY_AT_POWER_UP: &str = "1 sort bitvec 1\n2 input 1 rst_n\n3 sort bitvec 2\n\
 4 state 3 st\n5 zero 3\n6 const 3 11\n7 eq 1 4 6\n8 ite 3 7 6 5\n9 ite 3 2 8 5\n10 next 3 4 9\n";
         let request = Btor2VerifyRecoverabilityRequest {
+            accept_stopped: Vec::new(),
             resets: vec!["rst_n=low".to_string()],
             content: TRAP_ONLY_AT_POWER_UP.to_string(),
             target: "st == 0".to_string(),
@@ -7295,6 +7298,7 @@ members = ["x"]
         );
         assert!(out.pins.is_empty(), "a declared reset is no pin: {out:?}");
         let pinned = Btor2VerifyRecoverabilityRequest {
+            accept_stopped: Vec::new(),
             resets: Vec::new(),
             content: TRAP_ONLY_AT_POWER_UP.to_string(),
             target: "st == 0".to_string(),
@@ -7753,6 +7757,7 @@ members = ["x"]
         const RESET_ONLY_ESCAPE: &str = "1 sort bitvec 1\n2 input 1 rst_n\n3 input 1 go\n\
 4 state 1 trapped\n5 zero 1\n6 init 1 4 5\n7 or 1 4 3\n8 ite 1 2 7 5\n9 next 1 4 8\n";
         let request = |pins: &[&str]| Btor2VerifyRecoverabilityRequest {
+            accept_stopped: Vec::new(),
             resets: Vec::new(),
             content: RESET_ONLY_ESCAPE.to_string(),
             target: "trapped == 0".to_string(),
@@ -7810,6 +7815,7 @@ members = ["x"]
         const STUCK: &str =
             "1 sort bitvec 1\n2 state 1 flag\n3 zero 1\n4 init 1 2 3\n5 next 1 2 3\n";
         let request = Btor2VerifyRecoverabilityRequest {
+            accept_stopped: Vec::new(),
             resets: Vec::new(),
             content: STUCK.to_string(),
             target: "flag == 1".to_string(),
@@ -7836,6 +7842,7 @@ members = ["x"]
 5 state 1 busy\n6 zero 1\n7 init 1 5 6\n8 const 2 11\n9 eq 1 4 8\n10 not 1 5\n11 and 1 3 10\n\
 12 and 1 5 9\n13 or 1 11 12\n14 next 1 5 13\n";
         let request = Btor2VerifyRecoverabilityRequest {
+            accept_stopped: Vec::new(),
             resets: Vec::new(),
             content: MODE_DEP.to_string(),
             target: "busy == 0".to_string(),
@@ -7864,6 +7871,7 @@ members = ["x"]
 5 state 1 st\n6 zero 1\n7 init 1 5 6\n8 one 1\n9 constd 1 2\n10 eq 2 5 6\n11 eq 2 5 8\n\
 13 ite 1 4 8 6\n14 ite 1 3 6 9\n15 ite 1 11 14 9\n16 ite 1 10 13 15\n17 next 1 5 16\n";
         let request = Btor2VerifyRecoverabilityRequest {
+            accept_stopped: Vec::new(),
             resets: Vec::new(),
             content: EN_TRAP.to_string(),
             target: "st == 0".to_string(),
@@ -7892,6 +7900,7 @@ members = ["x"]
     #[tokio::test]
     async fn btor2_verify_recoverability_handler_rejects_malformed_target() {
         let request = Btor2VerifyRecoverabilityRequest {
+            accept_stopped: Vec::new(),
             resets: Vec::new(),
             content: LIVENESS_STALLER.to_string(),
             target: "definitely not an atom".to_string(),
@@ -8245,6 +8254,7 @@ members = ["x"]
     #[tokio::test]
     async fn sv_verify_recoverability_handler_rejects_malformed_target_before_lift() {
         let request = SvVerifyRecoverabilityRequest {
+            accept_stopped: Vec::new(),
             resets: Vec::new(),
             lift: SvLiftRequest {
                 source: "module m; endmodule".to_string(),

@@ -129,6 +129,16 @@ const REACH: &[(&str, &[&str])] = &[
         "src/adapter/slang/verify_auto.rs",
         &["sv verify-auto", "sv mutate"],
     ),
+    // mununu#1510 — the note of the registers the ties stop, on every verb that takes a `--pin`.
+    (
+        "src/adapter/btor2/stopped_by_ties.rs",
+        &[
+            "sv verify-auto",
+            "sv mutate",
+            "sv verify-recoverability",
+            "btor2 verify-recoverability",
+        ],
+    ),
     // The report text `verify_auto.rs` produces, moved out of it: the callers of its report.
     (
         "src/adapter/slang/verify_auto_text.rs",

@@ -167,6 +167,11 @@ struct TieFacts {
     /// ([`Sim::closed_from_nothing`]) with those registers at any value, at the tie and at
     /// the other level.
     closed: Option<(State, State)>,
+    /// mununu#1510 (the ruling of 2026-12-31) — `Some` when a register can only load its
+    /// reset value under an enable the simulation does not show to rise ([`only_loads`]): the
+    /// registers from some cycle on once each of those has been written, at the tie and at the
+    /// other level.
+    written: Option<(State, State)>,
 }
 
 /// What the ties of a model do to its registers, found once per model ([`frozen_by_ties`]);
@@ -450,14 +455,15 @@ fn free_one_bit_inputs(tied_btor2: &str) -> HashSet<String> {
         .collect()
 }
 
-/// mununu#1464 — [`frozen_under`] for ties of any [`TieStrength`], on one-bit inputs and on
-/// load conditions ([`ImpliedTie::condition`]).
-pub fn frozen_under_ties(tied_btor2: &str, assumed: &[ImpliedTie]) -> Option<FrozenByTies> {
-    if assumed.is_empty() {
-        return frozen_by_ties(tied_btor2);
-    }
+/// `tied_btor2` with the ties of `assumed` written in as the pins are, and the ones that apply:
+/// a free one-bit input of the model, or a load condition ([`ImpliedTie::condition`]). The one
+/// place an assumption becomes a tie of the model.
+pub(crate) fn with_assumed_ties<'t>(
+    tied_btor2: &str,
+    assumed: &'t [ImpliedTie],
+) -> (String, Vec<&'t ImpliedTie>) {
     let inputs = free_one_bit_inputs(tied_btor2);
-    let applies: Vec<&ImpliedTie> = assumed
+    let applies: Vec<&'t ImpliedTie> = assumed
         .iter()
         .filter(|t| t.value <= 1 && (t.condition.is_some() || inputs.contains(t.signal.as_str())))
         .collect();
@@ -472,6 +478,16 @@ pub fn frozen_under_ties(tied_btor2: &str, assumed: &[ImpliedTie]) -> Option<Fro
             pinned = tie_condition(&pinned, *nid, t.value == 1, &t.signal);
         }
     }
+    (pinned, applies)
+}
+
+/// mununu#1464 — [`frozen_under`] for ties of any [`TieStrength`], on one-bit inputs and on
+/// load conditions ([`ImpliedTie::condition`]).
+pub fn frozen_under_ties(tied_btor2: &str, assumed: &[ImpliedTie]) -> Option<FrozenByTies> {
+    if assumed.is_empty() {
+        return frozen_by_ties(tied_btor2);
+    }
+    let (pinned, applies) = with_assumed_ties(tied_btor2, assumed);
     let named: Vec<(String, String)> = applies
         .iter()
         .map(|t| (t.signal.clone(), t.by.clone()))
@@ -491,7 +507,7 @@ pub fn frozen_under_ties(tied_btor2: &str, assumed: &[ImpliedTie]) -> Option<Fro
 
 /// The constants of a model that kept a name, by node, with their width: what a pin or a
 /// declared reset leaves of an input ([`crate::adapter::btor2::pin::pin_inputs_to_constants`]).
-fn named_constant_lines(btor2: &str) -> HashMap<Nid, (String, u32)> {
+pub(crate) fn named_constant_lines(btor2: &str) -> HashMap<Nid, (String, u32)> {
     let widths: HashMap<&str, u32> = btor2
         .lines()
         .filter_map(|l| {
@@ -1004,7 +1020,7 @@ pub fn declared_resets_that_load_nothing(
 /// Whether the register `name` is one mununu added to the model for its properties: the
 /// monitor of the assumptions (`mununu_…`, [`crate::adapter::btor2::assume_monitor`]) and the
 /// `$past` copies (`x__past`, `x__past3`, [`crate::adapter::btor2::shadow`]).
-fn added_for_the_properties(name: &str) -> bool {
+pub(crate) fn added_for_the_properties(name: &str) -> bool {
     name.starts_with("mununu_")
         || name
             .trim_end_matches(|c: char| c.is_ascii_digit())
@@ -1314,6 +1330,81 @@ fn shown(word: &[u8]) -> String {
     }
 }
 
+/// The registers that `state` leaves unknown and whose only loadable value is one constant that
+/// the tie makes them load, with that constant: `if (EN) st <= rst_n ? st + 1 : 0` at
+/// `rst_n = 0`, whatever `EN` is. `held` are the nodes held at a level, `released` every node's
+/// value at the tie's other level.
+///
+/// The values a register can load are the data leaves of the multiplexers of its `next`, a
+/// select with a known value taking one side; its own value is a hold, no load. All of them
+/// have to be one constant, and the tie has to be what steers to it: it picks the side of a
+/// multiplexer the leaf is on, or gives the leaf its value. So a pin that turns an enable off
+/// (`--pin en=0` beside a free reset) is no reset: the tie steers to the hold, and the constant
+/// is loaded by something else.
+fn only_loads(
+    file: &Btor2File,
+    sim: &Sim,
+    state: &State,
+    held: &HashMap<Nid, Word>,
+    released: &HashMap<Nid, Word>,
+) -> Vec<(Nid, Word)> {
+    let values = sim.eval(state, held);
+    let value = |of: &HashMap<Nid, Word>, nid: Nid, negated: bool| -> Option<Word> {
+        let word = of.get(&nid).filter(|w| known(w).is_some())?;
+        Some(
+            word.iter()
+                .map(|b| if negated { u8::from(*b == B0) } else { *b })
+                .collect(),
+        )
+    };
+    let mut out = Vec::new();
+    for cell in &sim.cells {
+        let Some(next) = cell.next else { continue };
+        if cell.memory.is_some() || held.contains_key(&cell.nid) || settles(state, cell.nid) {
+            continue;
+        }
+        let (mut loaded, mut steered): (Option<Word>, bool) = (None, false);
+        let mut one_constant = true;
+        let mut seen = HashSet::new();
+        let mut work = vec![(next.nid(), next.is_negated(), false)];
+        while let Some((nid, negated, by_the_tie)) = work.pop() {
+            if (nid, negated) == (cell.nid, false) || !seen.insert((nid, negated, by_the_tie)) {
+                continue;
+            }
+            if let Some(Node::Op {
+                op: Op::Ite, args, ..
+            }) = file.lookup(nid).map(|l| &l.node)
+                && args.len() == 3
+            {
+                let side = |a: usize, by: bool| (args[a].nid(), args[a].is_negated() ^ negated, by);
+                let select = value(&values, args[0].nid(), args[0].is_negated());
+                match select {
+                    Some(bit) => {
+                        let other = value(released, args[0].nid(), args[0].is_negated());
+                        let picks = other.is_some_and(|o| o != bit);
+                        work.push(side(if bit == [B1] { 1 } else { 2 }, by_the_tie || picks));
+                    }
+                    None => work.extend([side(1, by_the_tie), side(2, by_the_tie)]),
+                }
+                continue;
+            }
+            let Some(word) = value(&values, nid, negated) else {
+                one_constant = false;
+                break;
+            };
+            steered |= by_the_tie || value(released, nid, negated).as_ref() != Some(&word);
+            if loaded.get_or_insert_with(|| word.clone()) != &word {
+                one_constant = false;
+                break;
+            }
+        }
+        if let Some(word) = loaded.filter(|_| one_constant && steered) {
+            out.push((cell.nid, word));
+        }
+    }
+    out
+}
+
 /// What each tie of the model does to its registers. `None` when the model has no tie that a
 /// register reads (the usual case with nothing declared and nothing pinned).
 ///
@@ -1461,6 +1552,32 @@ fn frozen_by_ties_as_written(tied_btor2: &str) -> Option<FrozenByTies> {
                 }
                 let closed = (!not_followed_at_tie.is_empty() || !not_followed_at_other.is_empty())
                     .then(|| (closed_at_tie.clone(), closed_at_other.clone()));
+                let written_at = |from: &State,
+                                  held: &HashMap<Nid, Word>,
+                                  opposite: &State,
+                                  opposite_held: &HashMap<Nid, Word>|
+                 -> Option<State> {
+                    let released = sim.eval(opposite, opposite_held);
+                    let (mut state, mut fixed) = (from.clone(), held.clone());
+                    loop {
+                        let found = only_loads(&file, &sim, &state, &fixed, &released);
+                        if found.is_empty() {
+                            return (fixed.len() > held.len()).then_some(state);
+                        }
+                        fixed.extend(found);
+                        state = sim.settle_from_any(&fixed, &tie_nodes);
+                    }
+                };
+                let written = match (
+                    written_at(&at_tie, &none, &at_other, &other),
+                    written_at(&at_other, &other, &at_tie, &none),
+                ) {
+                    (None, None) => None,
+                    (with_tie, with_other) => Some((
+                        with_tie.unwrap_or_else(|| at_tie.clone()),
+                        with_other.unwrap_or_else(|| at_other.clone()),
+                    )),
+                };
                 // The copies of the tie under an enable.
                 let copies: Vec<Nid> = sim
                     .cells
@@ -1492,6 +1609,7 @@ fn frozen_by_ties_as_written(tied_btor2: &str) -> Option<FrozenByTies> {
                     at_other,
                     copies,
                     closed,
+                    written,
                 }
             })
             .collect();
@@ -1611,9 +1729,9 @@ impl FrozenByTies {
     /// 3. that register has a reset of its own that the run holds inactive: at the other
     ///    level of ANOTHER tie of the run it settles.
     ///
-    /// A register behind a divider past the bound of mununu#1478 is not shown to move by not
-    /// settling: condition 2 is then also asked of the closed reading, so the exemption does
-    /// not undo the withholding past the bound.
+    /// A register under an enable (a divider past the bound of mununu#1478, an input) is not
+    /// shown to move by not settling: condition 2 is also asked of the closed reading, so the
+    /// exemption does not undo the withholding.
     ///
     /// So the registers are out of a reset they have, and they move: the frozen register is a
     /// mode the pin selects. With one tie only (a reset declared at the wrong level, a reset
@@ -1639,18 +1757,25 @@ impl FrozenByTies {
             unfollowed: self.unfollowed_behind(through),
             condition: self.condition(&tie.label),
         };
-        // mununu#1486 — conditions 2 and 3 above. With registers that run on their own and are
-        // not followed value by value (mununu#1478), a register written under an enable they
-        // drive does not settle because it is not followed, which is no evidence that it
-        // moves: it must then also move in the closed reading, which takes those registers at
-        // any value.
+        // mununu#1486 — conditions 2 and 3 above. A register written under an enable (an
+        // input, or a divider that is not followed value by value, mununu#1478) does not
+        // settle because it may keep its value, which is no evidence that it moves: it must
+        // also move in the closed reading, which takes the enable at any value.
+        // The closed reading answers for a register not followed value by value that the
+        // property depends on. One that runs elsewhere in the design is no reason to take it:
+        // the answer must not depend on logic the property does not read (mununu#1510).
+        let not_followed_here = self.not_followed.iter().any(|n| cone.contains(n));
+        let closed = |tie: &'_ TieFacts| -> Option<(State, State)> {
+            tie.closed.clone().filter(|_| not_followed_here)
+        };
         let runs_out_of_a_reset = |tie: &TieFacts| {
             cone.iter().any(|c| {
                 !settles(&self.at_tie, *c)
+                    && closed(tie).is_none_or(|(at_tie, _)| !settles(&at_tie, *c))
                     && tie
-                        .closed
+                        .written
                         .as_ref()
-                        .is_none_or(|(closed_at_tie, _)| !settles(closed_at_tie, *c))
+                        .is_none_or(|(written, _)| !settles(written, *c))
                     && self
                         .ties
                         .iter()
@@ -1708,13 +1833,25 @@ impl FrozenByTies {
                 })
             })
             .or_else(|| {
+                // mununu#1510 (the ruling of 2026-12-31) — a register whose only loadable
+                // value is its reset value is held in reset whatever drives its enable. Each
+                // is its own `through`: frozen once it has been written, which the run is not
+                // shown to reach.
+                self.ties.iter().find_map(|tie| {
+                    let (with_tie, with_other) = tie.written.as_ref()?;
+                    let (frozen, read_directly) =
+                        Self::frozen(&cone, &frontier, with_tie, with_other)?;
+                    (read_directly || !runs_out_of_a_reset(tie))
+                        .then(|| held(tie, frozen.clone(), &frozen))
+                })
+            })
+            .or_else(|| {
                 // mununu#1478 — registers written under an enable a divider drives, the
                 // divider past what the simulation follows value by value: unknown at both
                 // levels above, and frozen at the tie's level in the set the design does
-                // not leave once it is in it. Each is its own `through`: frozen once it
-                // has been written, which the run is not shown to reach.
+                // not leave once it is in it. Each is its own `through`, as above.
                 self.ties.iter().find_map(|tie| {
-                    let (closed_at_tie, closed_at_other) = tie.closed.as_ref()?;
+                    let (closed_at_tie, closed_at_other) = &closed(tie)?;
                     let (frozen, read_directly) =
                         Self::frozen(&cone, &frontier, closed_at_tie, closed_at_other)?;
                     // mununu#1486 — a mode pin is not a reset here either: a wide divider
@@ -1849,7 +1986,7 @@ impl FrozenByTies {
 }
 
 /// How a note names a load condition: what it loads and what it reads.
-fn condition_in_words(what: &LoadCondition) -> String {
+pub(crate) fn condition_in_words(what: &LoadCondition) -> String {
     let list = |names: &[String]| {
         let shown = names
             .iter()
@@ -3194,7 +3331,7 @@ mod tests {
     /// |---|---|---|
     /// | the divider | no | the divider |
     /// | the divider | yes | the divider, not the other |
-    /// | an input | yes | none: "an enable of the design" |
+    /// | an input | yes, no | none: "an enable of the design" |
     #[test]
     fn x1478_the_divider_named_is_one_that_drives_the_enable() {
         let elsewhere = "80 sort bitvec 16\n81 state 80 blink\n82 one 80\n83 add 80 81 82\n\
@@ -3219,6 +3356,11 @@ mod tests {
                 format!("{by_input}{elsewhere}"),
                 vec![],
             ),
+            (
+                "gated by an input, no divider",
+                by_input.to_string(),
+                vec![],
+            ),
         ] {
             let held = held_in_reset(&tied(&model, &[("rst_n", 0)], &[]), &atoms(&["cnt"]))
                 .unwrap_or_else(|| panic!("{case}: held"));
@@ -3233,6 +3375,89 @@ mod tests {
                 "{case}: {}",
                 note.summary
             );
+        }
+    }
+
+    /// The ruling of 2026-12-31 (mununu#1510) — a register whose only loadable value is its
+    /// reset value is held in reset whatever drives its enable, and the answer does not depend
+    /// on logic the property does not read. What varies: what drives the enable, what else
+    /// runs in the design, what the register loads, and the level of the tie.
+    ///
+    /// | the register, `rst_n` tied at 0 | read as |
+    /// |---|---|
+    /// | `if (EN) st <= rst_n ? st + 1 : 0`, `EN` an input, a function of two, a register that samples one, a divider of 4 or 16 bits | held in reset |
+    /// | the same at `rst_n = 1` | not held |
+    /// | `if (EN) st <= rst_n ? 0 : d` (`d` an input): the tie loads any value | not held |
+    #[test]
+    fn x1510_an_enable_does_not_change_whether_a_register_is_held_in_reset() {
+        let enables = [
+            ("an input", "20 input 1 en\n29 and 1 20 20\n"),
+            (
+                "two inputs",
+                "20 input 1 en\n21 input 1 vld\n29 and 1 20 21\n",
+            ),
+            (
+                "a wide input",
+                "20 sort bitvec 4\n21 input 20 sel\n22 constd 20 9\n29 eq 1 21 22\n",
+            ),
+            (
+                "a sampled input",
+                "20 input 1 en\n21 state 1 en_q\n22 next 1 21 20\n29 and 1 21 21\n",
+            ),
+            (
+                "a divider of 4 bits",
+                "20 sort bitvec 4\n21 state 20 div\n22 one 20\n23 add 20 21 22\n\
+                 24 next 20 21 23\n25 zero 20\n29 eq 1 21 25\n",
+            ),
+            (
+                "a divider of 16 bits",
+                "20 sort bitvec 16\n21 state 20 div\n22 one 20\n23 add 20 21 22\n\
+                 24 next 20 21 23\n25 zero 20\n29 eq 1 21 25\n",
+            ),
+        ];
+        // The controls of `x1410_held_in_reset_cases` beside a blinker: a pin that turns the
+        // enable off is no reset there either.
+        let blinker = "80 sort bitvec 16\n81 state 80 blink\n82 one 80\n83 add 80 81 82\n\
+                       84 next 80 81 83\n";
+        for runs in ["", blinker] {
+            let model = format!("{COUNTER}{runs}");
+            let run = tied(&model, &[], &[("en", 0)]);
+            assert_eq!(held_in_reset(&run, &atoms(&["cnt"])), None, "{runs}");
+        }
+        let beside = [
+            ("nothing", ""),
+            (
+                "a blinker of 16 bits",
+                "80 sort bitvec 16\n81 state 80 blink\n82 one 80\n83 add 80 81 82\n\
+                 84 next 80 81 83\n",
+            ),
+        ];
+        for (enable, gate) in enables {
+            for (other, runs) in beside {
+                for (loads, level, held) in [(false, 0, true), (false, 1, false), (true, 0, false)]
+                {
+                    let data = if loads {
+                        "13 ite 2 3 6 12"
+                    } else {
+                        "13 ite 2 3 8 6"
+                    };
+                    let model = format!(
+                        "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_n\n5 state 2 st\n\
+                         6 zero 2\n7 one 2\n8 add 2 5 7\n10 init 2 5 6\n12 input 2 d\n\
+                         {data}\n{gate}30 ite 2 29 13 5\n31 next 2 5 30\n{runs}"
+                    );
+                    let run = tied(&model, &[], &[("rst_n", level)]);
+                    let case = format!(
+                        "enable {enable}, beside {other}, loads an input: {loads}, rst_n={level}"
+                    );
+                    let found = held_in_reset(&run, &atoms(&["st"]));
+                    assert_eq!(found.is_some(), held, "{case}: {found:?}");
+                    if let Some(found) = found {
+                        assert_eq!(found.tie, "rst_n=0", "{case}");
+                        assert_eq!(found.registers, ["st"], "{case}");
+                    }
+                }
+            }
         }
     }
 

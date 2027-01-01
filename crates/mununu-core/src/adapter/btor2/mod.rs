@@ -62,6 +62,7 @@ pub mod reset_init;
 pub mod sat_bmc;
 pub mod shadow;
 pub mod smt_must_edge;
+pub mod stopped_by_ties;
 pub mod symbolic_bitblast;
 pub mod symbolic_engine;
 pub mod term_backend;
