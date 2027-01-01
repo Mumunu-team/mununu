@@ -1,6 +1,8 @@
 use thiserror::Error;
 
-use super::{Control, Formula, FormulaBuilder, FormulaVarId, Guard, ModalKind, Node, NodeId};
+use super::{
+    Control, Formula, FormulaBuilder, FormulaVarId, Guard, ModalKind, Node, NodeId, ReservedWord,
+};
 
 /// Parses a textual μ-calculus formula into the structured [`Formula`] arena.
 ///
@@ -146,7 +148,7 @@ impl<'a> Parser<'a> {
 
     fn try_consume_fixpoint(&mut self) -> Result<Option<NodeId>, ParseError> {
         self.skip_whitespace();
-        if self.consume_keyword("mu") || self.try_consume_char('μ') {
+        if self.consume_word(ReservedWord::Mu) || self.try_consume_char('μ') {
             self.skip_whitespace();
             let name = self
                 .parse_identifier()
@@ -166,7 +168,7 @@ impl<'a> Parser<'a> {
             let node = self.builder.push_node(Node::Mu { var: var_id, body });
             return Ok(Some(node));
         }
-        if self.consume_keyword("nu") || self.try_consume_char('ν') {
+        if self.consume_word(ReservedWord::Nu) || self.try_consume_char('ν') {
             self.skip_whitespace();
             let name = self
                 .parse_identifier()
@@ -227,10 +229,10 @@ impl<'a> Parser<'a> {
             return Ok(node);
         }
 
-        if self.consume_keyword("true") {
+        if self.consume_word(ReservedWord::True) {
             return Ok(self.builder.push_node(Node::True));
         }
-        if self.consume_keyword("false") {
+        if self.consume_word(ReservedWord::False) {
             return Ok(self.builder.push_node(Node::False));
         }
 
@@ -334,10 +336,10 @@ impl<'a> Parser<'a> {
         }
         // Reset (no number consumed) and try identifier or boolean literal.
         self.pos = start;
-        if self.consume_keyword("true") {
+        if self.consume_word(ReservedWord::True) {
             return Some("true".to_string());
         }
-        if self.consume_keyword("false") {
+        if self.consume_word(ReservedWord::False) {
             return Some("false".to_string());
         }
         self.parse_identifier()
@@ -693,6 +695,11 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// One of the words that are never a name ([`ReservedWord`]).
+    fn consume_word(&mut self, word: ReservedWord) -> bool {
+        self.consume_keyword(word.as_str())
+    }
+
     fn consume_keyword(&mut self, kw: &str) -> bool {
         if self.input[self.pos..].to_ascii_lowercase().starts_with(kw) {
             let next = self.pos + kw.len();
@@ -716,22 +723,7 @@ impl<'a> Parser<'a> {
         if self.try_consume_char('!') {
             return true;
         }
-        if self.input[self.pos..]
-            .to_ascii_lowercase()
-            .starts_with("not")
-        {
-            let next = self.pos + 3;
-            if next >= self.input.len()
-                || self.input[next..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !is_ident_continue(c))
-            {
-                self.pos += 3;
-                return true;
-            }
-        }
-        false
+        self.consume_word(ReservedWord::Not)
     }
 
     fn try_consume_and(&mut self) -> bool {

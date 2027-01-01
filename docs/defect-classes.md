@@ -1554,3 +1554,21 @@ mununu#1485 was filed as an iteration-order defect of the label-based game. It i
 **Enumerating tests:** `x1513_the_question_of_a_monitor_is_the_only_one_of_its_model` (monitor × lines of the file, on the emitted text), `x1513_x1511_a_bad_line_of_the_file_changes_no_liveness_answer` (the verdict of the portfolio on a response that holds and one that does not × the lines of the file).
 
 **Why no gate saw it:** the files of the liveness tests were written for the test and had no `bad` line.
+
+### `name-read-as-a-word`
+
+**What varies:** the word a formula reads as an operator or a constant ([`ReservedWord`](../crates/mununu-core/src/mu_calculus/mod.rs)) × its letter case × the kind of declaration that gives the name to something. The formula parser takes the words in any letter case, so a state `TRUE` was the constant `true` in every formula body and nothing said so.
+
+**The rule:** the name is refused where it is declared, in any letter case. The document parser already refused the lower-case `true`, `false` and `mu`, so the other spellings follow it. The parser and the declarations read one table.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| `true`, `false`, `mu`, `nu`, `not` in any letter case, as a label, a constant, an enum variant, a variable, a state, a valuation, a predicate or a 3-valued predicate of a CTXDSL document or a sidecar | refused; the message has the kind, the name, the automaton, the line and the word it is read as. Was `holds` for `ltl G (S -> F (TRUE))` on a plant that never reaches `TRUE` | mununu#1509 |
+| a name that only starts like one (`TRUEST`, `not_ready`, `mu1`) | a name, as before | — |
+| `and`, `or`, and the LTL letters `G F X U W R` | not reserved: they are operators only where an operator is expected, so a misuse is a parse error and not another reading | — |
+| a fixpoint variable a translation writes | the class `fixpoint-variable-captures-atom` | mununu#1485 |
+| a SystemVerilog signal with such a name, in a translated property | not changed here and not measured | open, mununu#1488 |
+
+**Enumerating test:** `x1509_a_name_the_formula_parser_reads_as_a_word_is_refused_where_it_is_declared` (word × letter case × kind of declaration).
+
+**Why no gate saw it:** no example uses such a name, and the parser's test of its words had no state beside them.
