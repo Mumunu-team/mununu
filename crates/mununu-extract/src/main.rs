@@ -61,6 +61,11 @@ enum Command {
 }
 
 fn main() {
+    mununu_core::closed_output::run(run_command);
+}
+
+/// Parses the command line and runs it; [`main`] handles an output that cannot be written.
+fn run_command() {
     let cli = Cli::parse();
 
     let result = match cli.command {

@@ -1223,3 +1223,22 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 **Enumerating test:** `x1499_a_bit_outside_the_cone_never_changes_the_result_for_every_operator` (`adapter/btor2/dep_graph.rs`): every operator (a match with no wildcard), at widths 3 and 4, with two inputs and with every constant second operand in binary, hexadecimal and negative decimal, each operand plain and negated, against the evaluator. `x1499_a_shift_amount_is_read_whole_at_every_width_of_the_amount` (`adapter/btor2/bv.rs`) has the amounts wider than 32 and 128 bits, and `x1499_a_shift_by_a_constant_past_the_width_gives_the_verdict_of_the_whole_register` compares the verdicts with the signal-level cone's.
 
 **Fixes:** mununu#602, mununu#1499.
+
+### `output-that-cannot-be-written`
+
+**What varies:** who writes, and why the write fails. `println!` panics on a failed write, so a run could end with a panic message and exit 101 because of what its reader did.
+
+| Case | Behaviour |
+|---|---|
+| a report or a verdict on stdout, the pipe closed (`\| head`) | no message, exit 141; a verdict that holds does not exit 0 (mununu#1527) |
+| the JSON document that stands for an error | the same (mununu#1527) |
+| a whole text printed at once (`--print-structure`, `--print-ctxdsl`) | the same. These two wrote through a writer of their own and returned an ordinary error, exit 1 (mununu#1527) |
+| a message on stderr, the pipe closed | the same (mununu#1527) |
+| either output, any other failure (a full disk) | one line on stderr with the system's words, exit 1 (mununu#1527) |
+| a request of `mununu server` whose log line cannot be written | the request ends; the server goes on |
+| the stdin of a solver that ended early | an error of that solver's run, never of mununu's: `SIGPIPE` stays ignored |
+| a file named by `--output` | an error that names the file, exit 1 |
+
+**Enumerating test:** `x1527_a_closed_output_ends_the_run_quietly_and_never_as_a_pass` (`mununu-cli/tests/cli_session.rs`) runs the first four cases; `x1527_a_panic_is_read_as_a_failed_write_only_when_it_is_one` (`closed_output.rs`) has the classification, with the full disk; `policy::x1527_every_shipped_main_runs_under_the_closed_output_wrapper` holds `mununu-extract` and any later command to the same wrapper. The server, solver and `--output` rows have no test of their own.
+
+**Fixes:** mununu#1527.
