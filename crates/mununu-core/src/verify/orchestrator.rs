@@ -504,7 +504,7 @@ fn sv_safety_cube_results(
     base_dir: &Path,
     out: &mut SafetyCubePass,
 ) {
-    use crate::adapter::slang::verify_auto::{VerifyAutoOptions, VerifyOutcome};
+    use crate::adapter::slang::verify_auto::VerifyAutoOptions;
     use crate::planner::verify_auto;
 
     let Some(primary) = src.files.first() else {
@@ -576,27 +576,14 @@ fn sv_safety_cube_results(
             return;
         }
     };
-    if report.properties.is_empty() {
+    if report.properties.is_empty() && report.unsupported.is_empty() {
         out.results.push(skipped_cube_source(
             &src.id,
             primary,
             "the source has no assertion the run could check".to_string(),
         ));
     }
-    out.results
-        .extend(report.properties.iter().map(|p| SafetyCubeResult {
-            source_id: src.id.clone(),
-            file: primary.display().to_string(),
-            property: Some(p.name.clone()),
-            verdict: p.outcome.label().to_string(),
-            reason: match &p.outcome {
-                VerifyOutcome::Skipped { reason } => Some(reason.clone()),
-                VerifyOutcome::Unknown { .. } => {
-                    p.bottom_reason.as_ref().map(|r| r.tag().to_string())
-                }
-                VerifyOutcome::Holds | VerifyOutcome::Violated { .. } => None,
-            },
-        }));
+    out.results.extend(cube_rows(&src.id, primary, &report));
     out.notes
         .extend(report.notes.iter().map(|n| SafetyCubeNote {
             source_id: src.id.clone(),
@@ -606,6 +593,44 @@ fn sv_safety_cube_results(
             detail: n.detail.clone(),
             property: n.property.clone(),
         }));
+}
+
+/// The rows of one `sv-yosys` source in the project report: every property of its
+/// `sv verify-auto` run, and every assertion that run could not translate, which is a property of
+/// the source that was not checked (mununu#1525; until then it was in neither list).
+fn cube_rows(
+    source_id: &str,
+    file: &Path,
+    report: &crate::adapter::slang::verify_auto::AutoVerifyReport,
+) -> Vec<SafetyCubeResult> {
+    use crate::adapter::slang::verify_auto::VerifyOutcome;
+    let row = |name: &str, verdict: &str, reason: Option<String>| SafetyCubeResult {
+        source_id: source_id.to_string(),
+        file: file.display().to_string(),
+        property: Some(name.to_string()),
+        verdict: verdict.to_string(),
+        reason,
+    };
+    report
+        .properties
+        .iter()
+        .map(|p| {
+            let reason = match &p.outcome {
+                VerifyOutcome::Skipped { reason } => Some(reason.clone()),
+                VerifyOutcome::Unknown { .. } => {
+                    p.bottom_reason.as_ref().map(|r| r.tag().to_string())
+                }
+                VerifyOutcome::Holds | VerifyOutcome::Violated { .. } => None,
+            };
+            row(&p.name, p.outcome.label(), reason)
+        })
+        .chain(
+            report
+                .unsupported
+                .iter()
+                .map(|(name, why)| row(name, "skipped", Some(format!("not translated: {why}")))),
+        )
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2438,6 +2463,25 @@ fn snippet_around_error(text: &str, _err: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mununu#1525 — an `sv-yosys` source lists every property its run saw: an assertion that run
+    /// could not translate is a `skipped` row with the reason. It was in neither list, so a
+    /// project with one could say that all its properties hold.
+    #[test]
+    fn x1525_a_source_lists_the_assertions_its_run_could_not_translate() {
+        let report = crate::adapter::slang::verify_auto::AutoVerifyReport {
+            unsupported: vec![("m_sva_1".to_string(), "no such form".to_string())],
+            ..Default::default()
+        };
+        let rows = cube_rows("rtl", Path::new("m.sv"), &report);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].property.as_deref(), Some("m_sva_1"));
+        assert_eq!(rows[0].verdict, "skipped");
+        assert_eq!(
+            rows[0].reason.as_deref(),
+            Some("not translated: no such form")
+        );
+    }
     use std::fs;
     use tempfile::tempdir;
 

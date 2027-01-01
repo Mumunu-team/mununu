@@ -27,9 +27,8 @@
 //! 3. A projection helper to convert the game-level strategy into a
 //!    plant-level Mealy controller (state space = `(plant_state, formula_node)`).
 //!
-//! Modal guards are filtered exactly per the mu-calculus semantics:
-//! controllability flag (`Control::All` / `Controllable` / `Environment`),
-//! label-name set (`Guard::labels`), and current/next state-variable filters
+//! Which player moves at a step with a `ctrl` guard is `mu_calculus::ctrl_step`'s. The rest of a
+//! modal guard filters the transitions exactly per the mu-calculus semantics: label-name set (`Guard::labels`), and current/next state-variable filters
 //! (`Guard::current` / `Guard::next`). The matching mirrors
 //! `mu_calculus::evaluator::guard_matches`.
 
@@ -40,7 +39,7 @@ use bitvec::prelude::{BitVec, Lsb0};
 use crate::clts::{Clts, DefaultLabelIdx, DefaultStateIdx, StateId};
 
 use super::{
-    Control, Environment, Formula, FormulaVarId, Guard, ModalKind, Node, NodeId,
+    Control, Environment, Formula, FormulaVarId, ModalKind, Node, NodeId,
     guard_matches_labels_and_vars,
 };
 
@@ -49,15 +48,18 @@ use super::{
 pub struct Position {
     pub state: usize,
     pub node: NodeId,
-    /// `0` for a position of the formula. At a controllable box whose state has controllable
-    /// moves the controller first chooses ([`WAIT`], or `k` for the `k`-th controllable label
-    /// of the state, from 1), and the position that follows carries the choice: there the
-    /// environment answers with one of its own moves or with a transition under that label.
+    /// `0` for a position of the formula. At a step with a `ctrl` guard whose state has
+    /// controllable moves a label is chosen first ([`WAIT`], or `k` for the `k`-th controllable
+    /// label of the state, from 1), and the position that follows carries the choice: there the
+    /// other player answers with one of the environment's moves or with a transition under that
+    /// label. The controller chooses and the environment answers at `ctrl = controllable`; at
+    /// `ctrl = environment`, the negation, the two are exchanged.
     pub choice: u32,
 }
 
-/// The choice "withhold every controllable move and wait for the environment" at a
-/// controllable box ([`Position::choice`]).
+/// The choice "withhold every controllable move and wait for the environment" at a step with a
+/// `ctrl` guard ([`Position::choice`]). [`super::ctrl_step::may_leave_it_to_the_environment`]
+/// says where it is one.
 pub const WAIT: u32 = u32::MAX;
 
 /// Game-graph player.
@@ -160,6 +162,11 @@ pub fn build_parity_game(
     // `Variable(X)` to "edge to body of binder for X".
     let mut var_body: HashMap<FormulaVarId, NodeId> = HashMap::new();
     collect_var_bodies(formula, formula.root(), &mut var_body);
+
+    // A position plays one step, so a step bound is written out first (mununu#1519: it was not
+    // read, and `steps <= 2` was played as one step). The binders keep their identifiers.
+    let nnf_formula = super::nnf::with_steps_written_out(formula, clts.state_count());
+    let formula = &nnf_formula;
 
     let mut game = ParityGame {
         positions: Vec::new(),
@@ -350,27 +357,61 @@ fn expand_position(
         } => {
             let state_id = StateId::<DefaultStateIdx>::from_index(pos.state)
                 .expect("position state index fits storage");
+            if guard.max_steps == Some(0) {
+                // No step to take: φ here, under the guard's own state filters, as the
+                // evaluator reads it. A filter on a step is one that no step passes.
+                let vars = clts.state_variable_bitset(state_id);
+                let here = guard.labels.is_empty()
+                    && guard.next.required.is_empty()
+                    && guard.next.forbidden.is_empty()
+                    && guard
+                        .current
+                        .required
+                        .iter()
+                        .all(|v| vars.contains(v.as_str()))
+                    && !guard
+                        .current
+                        .forbidden
+                        .iter()
+                        .any(|v| vars.contains(v.as_str()));
+                if here {
+                    let next = Position {
+                        state: pos.state,
+                        node: *target,
+                        choice: 0,
+                    };
+                    game.owners[pos_idx] = Player::Eve; // free move
+                    add_edge(game, formula, var_priority, pos_idx, next, queue);
+                } else {
+                    set_terminal(game, pos_idx, false);
+                }
+                return;
+            }
             match guard.control {
-                Control::Controllable => {
-                    // The controllable box, by the rule the fixpoint evaluator reads
-                    // (`modal_forall`): every uncontrollable move leads into φ, and one of —
-                    // the state has no controllable move; one controllable LABEL has all its
-                    // transitions leading into φ (mununu#1469: the controller enables a label,
-                    // the plant picks the transition); the state has a move the controller
-                    // cannot withhold, and it withholds every controllable one and waits (the
-                    // maintainer's ruling of 2026-12-31). As a game: the controller chooses a
-                    // label or to wait (Eve), then the environment answers with one of its own
-                    // moves or with a transition under the chosen label (Adam, at the position
-                    // that carries the choice). `kind` (Box/Diamond) is subsumed by the
-                    // controllability structure, exactly as in the evaluator; the guard's
-                    // label and variable filters select the moves the box constrains.
+                Control::Controllable | Control::Environment => {
+                    // The step of a player, by the definition the fixpoint evaluators read
+                    // (`ctrl_step`), played move by move. At `ctrl = controllable` the
+                    // controller (Eve) chooses a LABEL, or to leave the step to the
+                    // environment where the definition lets it, and the environment (Adam)
+                    // answers with one of its own moves or with a transition under that label
+                    // (mununu#1469). A controller with nothing to choose has lost the step; an
+                    // environment with nothing to answer has. `ctrl = environment` is the
+                    // negation of the other kind, so the same game with the players exchanged.
                     //
-                    // SOUNDNESS: exact for the rule above, which is the evaluator's; the two
-                    // are held to the same winner at the initial states by
-                    // `x1485_a_controller_may_wait_where_the_environment_has_a_move` and
-                    // `x1469_a_controllable_label_with_two_targets_is_the_plants_choice`
-                    // (`tests/ctxdsl`: a row has `U` in the parity-game column exactly when
-                    // it has it in every other).
+                    // SOUNDNESS: the choice wins exactly where `controller_takes_the_step` holds:
+                    // every answer into φ is every environment move and every outcome of the
+                    // chosen label into φ. The winner at the initial state is held to the
+                    // evaluator's answer on every one-step model and the four operators by
+                    // `x1521_every_reader_gives_the_four_operators_one_meaning` (`tests/ctxdsl`).
+                    let (chooser, answerer, of_the_chooser) = match (guard.control, kind) {
+                        (Control::Environment, ModalKind::Diamond) => {
+                            (Player::Adam, Player::Eve, ModalKind::Box)
+                        }
+                        (Control::Environment, ModalKind::Box) => {
+                            (Player::Adam, Player::Eve, ModalKind::Diamond)
+                        }
+                        (_, kind) => (Player::Eve, Player::Adam, *kind),
+                    };
                     let step = |transition: &crate::clts::Transition<
                         DefaultStateIdx,
                         DefaultLabelIdx,
@@ -380,7 +421,7 @@ fn expand_position(
                         choice: 0,
                     };
                     let mut env_targets: Vec<Position> = Vec::new();
-                    // The controllable labels of the state the box constrains, in the plant's
+                    // The controllable labels of the state inside the guard, in the plant's
                     // order, each with the targets of its transitions.
                     let mut labels: Vec<(Vec<usize>, Vec<Position>)> = Vec::new();
                     let mut waits = false;
@@ -400,9 +441,15 @@ fn expand_position(
                             None => labels.push((key, vec![step(transition)])),
                         }
                     }
+                    let may_wait = super::ctrl_step::may_leave_it_to_the_environment(
+                        of_the_chooser,
+                        !labels.is_empty(),
+                        !env_targets.is_empty(),
+                        waits,
+                    );
                     let answers: Option<Vec<Position>> = match pos.choice {
-                        // The controller has not chosen yet.
-                        0 if labels.is_empty() => Some(env_targets),
+                        // Nothing to choose between: the step is the environment's.
+                        0 if labels.is_empty() && may_wait => Some(env_targets),
                         0 => None,
                         WAIT => Some(env_targets),
                         k => {
@@ -414,44 +461,33 @@ fn expand_position(
                             Some(env_targets.into_iter().chain(chosen).collect())
                         }
                     };
-                    match answers {
-                        // The environment answers. With no move to answer with, the box holds
-                        // (the empty-box convention, as in the evaluator).
-                        Some(answers) if answers.is_empty() => {
-                            set_terminal(game, pos_idx, true);
-                        }
-                        Some(answers) => {
-                            game.owners[pos_idx] = Player::Adam;
-                            for next in answers {
-                                add_edge(game, formula, var_priority, pos_idx, next, queue);
-                            }
-                        }
-                        // The controller chooses: a label, or to wait where a move it cannot
-                        // withhold remains.
-                        None => {
-                            game.owners[pos_idx] = Player::Eve;
-                            let mut options: Vec<u32> = (1..=labels.len())
+                    let (owner, next) = match answers {
+                        Some(answers) => (answerer, answers),
+                        None => (
+                            chooser,
+                            (1..=labels.len())
                                 .filter_map(|k| u32::try_from(k).ok())
-                                .collect();
-                            if waits {
-                                options.push(WAIT);
-                            }
-                            for choice in options {
-                                let next = Position { choice, ..pos };
-                                add_edge(game, formula, var_priority, pos_idx, next, queue);
-                            }
+                                .chain(may_wait.then_some(WAIT))
+                                .map(|choice| Position { choice, ..pos })
+                                .collect(),
+                        ),
+                    };
+                    if next.is_empty() {
+                        // The player to move has no move, and loses the step.
+                        set_terminal(game, pos_idx, owner == Player::Adam);
+                    } else {
+                        game.owners[pos_idx] = owner;
+                        for next in next {
+                            add_edge(game, formula, var_priority, pos_idx, next, queue);
                         }
                     }
                 }
-                Control::All | Control::Environment => {
-                    // Model-checking modality (verifier/refuter by modal kind).
-                    // Unchanged: `Control::All` is the single-agent Kleene modal;
-                    // `Control::Environment` (rare; from inverted formulas) keeps
-                    // the existing behavior pending a dual synthesis treatment.
+                Control::All => {
+                    // Some transition (Eve's choice) or every transition (Adam's).
                     let owner = modal_owner(*kind);
                     game.owners[pos_idx] = owner;
                     for transition in clts.outgoing(state_id) {
-                        if !transition_matches_guard(transition, guard, clts, state_id) {
+                        if !guard_matches_labels_and_vars(state_id, transition, guard, clts) {
                             continue;
                         }
                         let next = Position {
@@ -587,32 +623,6 @@ fn modal_owner(kind: ModalKind) -> Player {
         ModalKind::Diamond => Player::Eve,
         ModalKind::Box => Player::Adam,
     }
-}
-
-/// Match a transition against a modal guard. Respects:
-/// - The controllability flag (`Control::All|Controllable|Environment`).
-/// - Label-name filter, current-state variable filter, and next-state variable
-///   filter — all delegated to the shared
-///   [`super::guard_matches_labels_and_vars`] helper so that parity-game and
-///   evaluator semantics stay in sync.
-fn transition_matches_guard(
-    transition: &crate::clts::Transition<DefaultStateIdx, DefaultLabelIdx>,
-    guard: &Guard,
-    clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
-    source: StateId<DefaultStateIdx>,
-) -> bool {
-    // 1. Controllability flag.
-    let control_ok = match guard.control {
-        Control::All => true,
-        Control::Controllable => transition.is_controllable(clts),
-        Control::Environment => !transition.is_controllable(clts),
-    };
-    if !control_ok {
-        return false;
-    }
-
-    // 2–4. Label and variable filters — shared with the evaluator.
-    guard_matches_labels_and_vars(source, transition, guard, clts)
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,11 +1177,11 @@ context test {
         let mut matching_tick = 0usize;
         let mut matching_other = 0usize;
 
-        let guard_tick = super::Guard {
+        let guard_tick = crate::mu_calculus::Guard {
             labels: vec!["tick".to_string()],
             ..Default::default()
         };
-        let guard_other = super::Guard {
+        let guard_other = crate::mu_calculus::Guard {
             labels: vec!["other".to_string()],
             ..Default::default()
         };

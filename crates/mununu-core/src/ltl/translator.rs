@@ -294,6 +294,33 @@ mod tests {
         translate_existential(&ltl).expect("Translation should succeed")
     }
 
+    /// mununu#1520: this translation builds its formula node by node and does not pass the
+    /// parser, which refuses a fixpoint that is not monotone. Nothing it builds is one, whatever
+    /// the `!` stands above: `invert` asks the same question of a built formula.
+    #[test]
+    fn x1520_an_eltl_translation_is_monotone() {
+        for inner in [
+            "p", "! p", "X p", "F p", "G p", "p U q", "p R q", "p W q", "p -> F q",
+        ] {
+            for text in [
+                inner.to_string(),
+                format!("! ({inner})"),
+                format!("G (! ({inner}))"),
+                format!("F (! (G ({inner})))"),
+                format!("(! ({inner})) U ({inner})"),
+                format!("! ((! ({inner})) R (X ({inner})))"),
+            ] {
+                let Ok(ltl) = parse_ltl(&text) else {
+                    panic!("{text} does not parse")
+                };
+                let formula = translate_existential(&ltl).unwrap_or_else(|e| panic!("{text}: {e}"));
+                if let Err(why) = crate::mu_calculus::invert::invert(&formula) {
+                    panic!("{text}: {why}");
+                }
+            }
+        }
+    }
+
     fn parse_mu_str(mu_str: &str) -> Formula {
         parse_mu(mu_str).expect("μ-calculus should parse")
     }

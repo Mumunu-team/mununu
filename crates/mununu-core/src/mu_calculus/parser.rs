@@ -29,6 +29,9 @@ use super::{Control, Formula, FormulaBuilder, FormulaVarId, Guard, ModalKind, No
 /// - Unexpected tokens where a subformula or identifier is required.
 /// - Malformed or duplicate guard fields inside modal guards.
 /// - Trailing characters after an otherwise valid formula.
+/// - A fixpoint that is not monotone: its variable under an odd number of `!`
+///   ([`ParseError::NegatedVariable`]). Every surface that takes a formula as text parses it
+///   here, so it is refused here once.
 pub fn parse(input: &str) -> Result<Formula, ParseError> {
     let mut parser = Parser::new(input);
     let root = parser.parse_formula()?;
@@ -39,7 +42,36 @@ pub fn parse(input: &str) -> Result<Formula, ParseError> {
 
     let Parser { builder, .. } = parser;
 
-    Ok(Formula::new(root, builder.nodes, builder.vars))
+    let formula = Formula::new(root, builder.nodes, builder.vars);
+    // SOUNDNESS: the evaluators iterate a fixpoint until it stops changing, which only a
+    // monotone body is sure to do: `mu X. (!X)` has no value and was iterated for ever
+    // (mununu#1520). The accepted and the refused shapes:
+    // `x1520_a_variable_under_an_odd_number_of_negations_is_refused`.
+    match super::invert::check_variables(&formula) {
+        Ok(()) => Ok(formula),
+        Err(super::invert::InvertError::NegatedVariable { binder, name }) => {
+            Err(ParseError::NegatedVariable {
+                binder,
+                name,
+                formula: shown(input),
+            })
+        }
+        // The parser reads a name no fixpoint binds as a predicate, so it writes none of these.
+        Err(super::invert::InvertError::UnboundVariable(name)) => Err(ParseError::Unexpected {
+            pos: 0,
+            message: format!("no fixpoint binds the variable `{name}`"),
+        }),
+    }
+}
+
+/// The formula as a message shows it: on one line, cut when it is very long.
+fn shown(input: &str) -> String {
+    const LONGEST: usize = 400;
+    let line = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(LONGEST) {
+        Some((cut, _)) => format!("{} …", &line[..cut]),
+        None => line,
+    }
 }
 
 /// Errors that can occur while parsing μ-calculus source.
@@ -51,6 +83,17 @@ pub enum ParseError {
     Unexpected { pos: usize, message: String },
     #[error("guard field `{field}` specified multiple times (byte {pos})")]
     DuplicateGuardField { field: String, pos: usize },
+    /// A fixpoint that is not monotone. `binder` is `mu` or `nu`.
+    #[error(
+        "`{name}` stands under an odd number of `!` inside the `{binder} {name}` that binds it, so \
+         that fixpoint has no value, in the formula `{formula}`. Write the formula with every \
+         `{name}` under an even number of `!`"
+    )]
+    NegatedVariable {
+        binder: &'static str,
+        name: String,
+        formula: String,
+    },
 }
 
 /// Maximum nesting depth to prevent stack overflow on adversarial input.
@@ -1450,5 +1493,55 @@ mod tests {
             }
             other => panic!("expected Modal node, got {other:?}"),
         }
+    }
+
+    /// mununu#1520: a variable under an odd number of `!` from the fixpoint that binds it is
+    /// refused, whatever stands in between; an even number, and a `!` above the whole fixpoint,
+    /// are not. The message names the fixpoint and the formula, on one line.
+    #[test]
+    fn x1520_a_variable_under_an_odd_number_of_negations_is_refused() {
+        for (text, refused) in [
+            ("mu X. (! X)", Some("mu X")),
+            ("nu X. ¬X", Some("nu X")),
+            ("nu Y. (p && not ([] Y))", Some("nu Y")),
+            ("mu X. (p || <> (! (! (! X))))", Some("mu X")),
+            ("mu X. (p || ! (nu Y. (X && [] Y)))", Some("mu X")),
+            ("nu Y. (mu X. ((! Y) || <> X))", Some("nu Y")),
+            ("! (mu X. (! X))", Some("mu X")),
+            (
+                "q && (mu X. (p || [(ctrl = controllable)] (! X)))",
+                Some("mu X"),
+            ),
+            // the inner `X` is another variable
+            ("mu X. (! (nu X. (p && [] X)) || <> X)", None),
+            ("mu X. ((nu X. (p && [] (! X))) || <> X)", Some("nu X")),
+            ("mu X. (! (! X))", None),
+            ("! (mu X. (p || <> X))", None),
+            ("mu X. (! (nu Y. ((! X) && [] Y)))", None),
+            ("mu X. (! p || <> X)", None),
+            // not a variable: no fixpoint binds it, so it is a predicate
+            ("! X", None),
+        ] {
+            match (parse(text), refused) {
+                (Ok(_), None) => {}
+                (Err(error), Some(fixpoint)) => {
+                    let message = error.to_string();
+                    assert!(
+                        message.contains(&format!("the `{fixpoint}` that binds it"))
+                            && message.contains(&format!("the formula `{text}`")),
+                        "{text}: {message}"
+                    );
+                }
+                (Ok(_), Some(_)) => panic!("{text} was accepted"),
+                (Err(error), None) => panic!("{text}: {error}"),
+            }
+        }
+        let long = format!("nu X.\n  (p && {} ! X)", "p && ".repeat(200));
+        let message = parse(&long).expect_err("refused").to_string();
+        assert!(
+            message.contains("`nu X. (p && p") && message.contains(" …`"),
+            "{message}"
+        );
+        assert!(message.len() < 700 && !message.contains('\n'), "{message}");
     }
 }

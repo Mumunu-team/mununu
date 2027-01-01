@@ -263,8 +263,8 @@ This is the domain that motivates the controllability-aware KMTS work (R.6): the
 
 ### Template properties
 
-- **GR(1) response (request → eventual grant)**: `νY. μZ. ((¬request ∨ granted) ∧ [(ctrl = environment)] ⟨(ctrl = controllable)⟩ (Y ∧ Z-progress))` — the box ranges over environment may-edges, the diamond over controllable must-edges.
-- **Safety under adversarial environment**: `νX. (safe ∧ [(ctrl = environment)] ⟨(ctrl = controllable)⟩ X)` — controller maintains an invariant against all admitted environment moves.
+- **GR(1) response (request → eventual grant)**: `νY. μZ. (((¬request ∨ granted) ∧ ⟨(ctrl = controllable)⟩ Y) ∨ ⟨(ctrl = controllable)⟩ Z)` — at each step every move of the environment makes progress, and where the controller has a label to enable it enables one whose every outcome does ([`ctrl_step`](../../crates/mununu-core/src/mu_calculus/ctrl_step.rs)).
+- **Safety under adversarial environment**: `νX. (safe ∧ [(ctrl = controllable)] X)` — the controller keeps the invariant against every move of the environment, and may wait for one.
 
 ### Validation phase
 

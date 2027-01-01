@@ -42,7 +42,9 @@ fn bit(bits: &BitVec<usize, Lsb0>, state: PlantState) -> bool {
 /// One leading step of an objective, taken before the part a mode builds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Lead {
-    /// `[(ctrl = controllable)] ψ` (`controllable`) or `[] ψ`: one move, into `ψ`.
+    /// `[(ctrl = controllable)] ψ` or `<(ctrl = controllable)> ψ` (`controllable`), or `[] ψ`:
+    /// one move, into `ψ`. The two controllable ones ask for the same choice, because a label
+    /// whose outcomes are all in `ψ` is enabled wherever there is one.
     Step { target: NodeId, controllable: bool },
     /// `b || ψ` with `b` a state condition: where `ψ` does not hold, `b` does, and nothing
     /// more is asked.
@@ -61,24 +63,34 @@ pub(super) fn is_state_condition(formula: &Formula, id: NodeId) -> bool {
     }
 }
 
-/// A box that takes one unrestricted step: no label, bound or state condition in its guard.
-fn is_plain_step(guard: &Guard) -> Option<bool> {
+/// A step every run of the closed loop takes into its target, with no label, bound or state
+/// condition in its guard: whether the controller has a part in it. A plain or an environment
+/// diamond is none.
+fn is_plain_step(kind: ModalKind, guard: &Guard) -> Option<bool> {
     let unrestricted = guard.labels.is_empty()
         && guard.max_steps.is_none()
         && guard.current == Default::default()
         && guard.next == Default::default();
     match guard.control {
         Control::Controllable if unrestricted => Some(true),
-        Control::All if unrestricted => Some(false),
+        Control::All if unrestricted && kind == ModalKind::Box => Some(false),
         _ => None,
     }
+}
+
+/// Whether `formula` has a `<(ctrl = controllable)>` step ([`Solved::must_enable`]).
+pub(super) fn asks_to_enable(formula: &Formula) -> bool {
+    formula.nodes().iter().any(|node| {
+        matches!(node, Node::Modal { kind: ModalKind::Diamond, guard, .. }
+            if guard.control == Control::Controllable)
+    })
 }
 
 /// Splits an objective into its leading steps and the node the rest starts at (the core).
 ///
 /// A leading conjunct that is a state condition is dropped (the initial state satisfies the
 /// whole objective, so it satisfies the conjunct); a leading disjunct that is one becomes
-/// [`Lead::OrElse`]; an unrestricted box becomes [`Lead::Step`]. The first node that is none
+/// [`Lead::OrElse`]; an unrestricted box or controllable diamond becomes [`Lead::Step`]. The first node that is none
 /// of these is the core: a fixpoint, a conjunction of two temporal parts, a state condition.
 /// Every node on the way is outside any fixpoint, so the core is a closed formula.
 pub(super) fn peel(formula: &Formula) -> (Vec<Lead>, NodeId) {
@@ -97,10 +109,10 @@ pub(super) fn peel(formula: &Formula) -> (Vec<Lead>, NodeId) {
                 at = *l;
             }
             Node::Modal {
-                kind: ModalKind::Box,
+                kind,
                 guard,
                 target,
-            } => match is_plain_step(guard) {
+            } => match is_plain_step(*kind, guard) {
                 Some(controllable) => {
                     leads.push(Lead::Step {
                         target: *target,
@@ -162,6 +174,9 @@ pub(super) struct Solved<'a> {
     pub witnesses: Option<&'a WitnessMap>,
     pub nesting: &'a [(FormulaVarId, bool)],
     pub obligations: &'a [FormulaVarId],
+    /// The core has a `<(ctrl = controllable)>` step: a label that serves it has to be enabled
+    /// where there is one, also where the environment has a move to wait for.
+    pub must_enable: bool,
 }
 
 /// Builds the core of a controller in `mode` (every mode but `parity-game` and `gr1`, which
@@ -183,6 +198,9 @@ pub(super) struct Solved<'a> {
 /// than waiting: `functional`, `signature-memory` and `product-game` keep their label when its
 /// worst target is no worse than the worst target of the environment's moves, and none
 /// otherwise. A state where the mode keeps no label then keeps none.
+///
+/// Where the objective has a controllable diamond (`must_enable`) waiting is not an answer to it,
+/// so a state whose mode keeps no label keeps the one that stays with the least rank.
 ///
 /// A state with no move of the environment where the mode keeps no label keeps them all,
 /// unless `may_disable_all`: there the objective asks nothing of the next move (the goal of
@@ -328,6 +346,9 @@ pub(super) fn build_core(
                 .into_iter()
                 .collect(),
         };
+        if chosen.is_empty() && solved.must_enable {
+            chosen.extend(all.iter().filter(|g| stays(g)).min_by_key(|g| worst(g)));
+        }
         if chosen.is_empty() && !waits && !may_disable_all {
             chosen = all.iter().collect();
         }
@@ -351,10 +372,11 @@ pub(super) fn build_core(
 /// strategy has open there. Per core state:
 ///
 /// - every uncontrollable move of the plant is kept;
-/// - a controllable label an open controllable box ranges over is kept when the strategy
-///   chose it at one of them; where every such box chose to wait, none of them is. A
-///   controllable label no open controllable box ranges over is kept. A plain diamond takes
-///   a move that is kept already and leads into its target; only when there is none does it
+/// - a controllable label an open controllable step (`[(ctrl = controllable)]` or
+///   `<(ctrl = controllable)>`) ranges over is kept when the strategy chose it at one of them;
+///   where every such step chose to wait, which only a box can, none of them is. A
+///   controllable label no open controllable step ranges over is kept. A plain diamond takes a
+///   move that is kept already and leads into its target; only when there is none does it
 ///   add the label of the move its own strategy takes;
 /// - a kept move leads to the core state of the positions it opens: the target of each open
 ///   step whose guard the move matches, followed through the formula by the strategy (its
@@ -537,34 +559,51 @@ pub(super) fn parity_core(
                 Some((rank, label))
             })
             .collect();
-        let serves_every_box = |label: &Vec<usize>| {
+        // `None` is waiting for the environment: every box that wins has the environment's moves
+        // inside its target, and a diamond with a label to enable asks for one to be enabled.
+        let serves_every_step = |label: Option<&Vec<usize>>| {
             steps.iter().all(|p| {
                 let Some(position) = game.positions.get(*p) else {
                     return true;
                 };
-                let Node::Modal { guard, target, .. } = formula.node(position.node) else {
+                let Node::Modal {
+                    kind,
+                    guard,
+                    target,
+                } = formula.node(position.node)
+                else {
                     return true;
                 };
-                guard.control != Control::Controllable
-                    || outgoing
-                        .iter()
-                        .filter(|t| {
-                            &t.label_key() == label
-                                && guard_matches_labels_and_vars(on, t, guard, plant)
-                        })
+                if guard.control != Control::Controllable {
+                    return true;
+                }
+                let ranges_over = || {
+                    outgoing.iter().filter(|t| {
+                        t.is_controllable(plant)
+                            && guard_matches_labels_and_vars(on, t, guard, plant)
+                    })
+                };
+                let enables = |t: &&crate::clts::Transition<DefaultStateIdx, DefaultLabelIdx>| {
+                    label.is_some_and(|label| t.label_key() == *label)
+                };
+                let answered = *kind == ModalKind::Box
+                    || ranges_over().next().is_none()
+                    || ranges_over().any(|t| enables(&t));
+                answered
+                    && ranges_over()
+                        .filter(enables)
                         .all(|t| position_of(t.target(), *target).is_some_and(&wins))
             })
         };
         let distinct: HashSet<&Option<Vec<usize>>> = boxes.iter().map(|(_, label)| label).collect();
-        // `Some(None)`: every box waits. A box that wins has every move of the environment
-        // inside its target, so waiting serves every box.
+        // `Some(None)`: every step waits.
         let common: Option<Option<Vec<usize>>> = if distinct.len() > 1 {
             let mut by_rank: Vec<&(usize, Option<Vec<usize>>)> = boxes.iter().collect();
             by_rank.sort_by_key(|(rank, _)| *rank);
             by_rank
                 .into_iter()
                 .map(|(_, label)| label)
-                .find(|label| label.as_ref().is_none_or(&serves_every_box))
+                .find(|label| serves_every_step(label.as_ref()))
                 .cloned()
         } else {
             None
@@ -636,14 +675,13 @@ pub(super) fn parity_core(
                 }
                 // A plain diamond asks for one move into its target: one the controller
                 // already keeps, else the move the strategy takes, whose label is then kept.
-                Control::All | Control::Environment if matches!(kind, ModalKind::Diamond) => {
+                Control::All if matches!(kind, ModalKind::Diamond) => {
                     let pick = {
                         let leads = |i: usize| {
-                            (guard.control == Control::All || !is_controllable(i))
-                                && outgoing
-                                    .get(i)
-                                    .and_then(|t| position_of(t.target(), *target))
-                                    .is_some_and(&wins)
+                            outgoing
+                                .get(i)
+                                .and_then(|t| position_of(t.target(), *target))
+                                .is_some_and(&wins)
                         };
                         let kept_already = |i: usize| {
                             !is_controllable(i)
@@ -684,13 +722,12 @@ pub(super) fn parity_core(
                         follows.push((i, *target));
                     }
                 }
-                // A plain box: every move it ranges over.
+                // A plain box: every move it ranges over. A step of the environment asks nothing of
+                // the labels the controller keeps; where a move of it lands in its won target,
+                // what the target asks is followed. The closed-loop check does not read such an
+                // objective and says so.
                 Control::All | Control::Environment => {
-                    for i in in_guard {
-                        if guard.control == Control::All || !is_controllable(i) {
-                            follows.push((i, *target));
-                        }
-                    }
+                    follows.extend(in_guard.into_iter().map(|i| (i, *target)));
                 }
             }
         }

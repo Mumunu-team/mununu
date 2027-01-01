@@ -52,6 +52,11 @@ impl ControllerCheck {
 /// formula syntax, so no atom of a model can spell it.
 const IDLE_ATOM: &str = "#controller-idles";
 
+/// The atom the check binds the states to in which the closed loop takes a step: it has a move,
+/// and where the plant has controllable moves the controller keeps one of them. Spelled so that
+/// no atom of a model can be it.
+const STEP_ATOM: &str = "#controller-takes-a-step";
+
 /// The objective read over every run a controller leaves: each controllable box
 /// `[(ctrl = controllable)] φ` ("every environment move leads into φ and the controller has a
 /// move into φ") becomes the plain box `[] φ` ("every move that is left leads into φ").
@@ -63,12 +68,19 @@ const IDLE_ATOM: &str = "#controller-idles";
 /// takes it. A state where the controller withholds every controllable move and a move of the
 /// environment remains is not one: every run takes a move there.
 ///
+/// A controllable diamond `<(ctrl = controllable)> φ` becomes the plain box and [`STEP_ATOM`]:
+/// every move that is left leads into φ, and the step is taken, by a label of the controller
+/// where the plant has one and by the environment where it has none (mununu#1521). Waiting for
+/// the environment does not answer a diamond, and stopping the plant does not either.
+///
 /// `Err` names, in the user's words, a shape this reading is not defined for.
 ///
-/// SOUNDNESS: for a formula in which every controllable step is a box under no negation, the
-/// controllable box is monotone in the set of moves the controller keeps, so a controller
-/// whose closed loop satisfies this reading at its initial states wins the game from them, and
-/// every run it leaves satisfies the objective. Cases and the test that pins them: safety,
+/// SOUNDNESS: for a formula in which no controllable step is under a negation, a state of the
+/// closed loop where this reading of a step holds is one where the step holds on the plant: the
+/// moves left are all the environment's and the labels kept, all into φ. So a controller whose
+/// closed loop satisfies the reading at its initial states wins the game from them, and every
+/// run it leaves satisfies the objective. The diamond is pinned on every one-step model and mode
+/// by `x1521_a_controller_for_a_diamond_takes_the_step` (`tests/ctxdsl`). Cases and the test that pins them: safety,
 /// reachability, until, weak until, next, recurrence, response, two recurrences, the
 /// two-conjunct response of mununu#1427, each in every mode with and without
 /// `may_disable_all`, against the composition of plant and controller —
@@ -99,19 +111,29 @@ pub(crate) fn every_run_reading(
             } => {
                 match (guard.control, kind) {
                     (Control::All, _) => {}
-                    (Control::Controllable, ModalKind::Box) if !negated => {}
-                    (Control::Controllable, ModalKind::Box) => {
+                    (Control::Controllable, ModalKind::Box) if negated => {
                         return Err(
                             "the objective negates a controllable box `[(ctrl = controllable)]`"
                                 .to_owned(),
                         );
                     }
-                    (Control::Controllable, ModalKind::Diamond) => {
-                        return Err(
-                            "the objective has a controllable diamond `<(ctrl = controllable)>`"
-                                .to_owned(),
-                        );
+                    (Control::Controllable, ModalKind::Diamond) if negated => {
+                        return Err("the objective negates a controllable diamond \
+                             `<(ctrl = controllable)>`"
+                            .to_owned());
                     }
+                    (Control::Controllable, ModalKind::Diamond)
+                        if !guard.labels.is_empty()
+                            || guard.max_steps.is_some()
+                            || guard.current != VariableGuard::default()
+                            || guard.next != VariableGuard::default() =>
+                    {
+                        return Err("the objective has a controllable diamond \
+                             `<(ctrl = controllable)>` that also names labels, a state \
+                             condition or a step bound"
+                            .to_owned());
+                    }
+                    (Control::Controllable, _) => {}
                     (Control::Environment, _) => {
                         return Err(
                             "the objective has an environment step `(ctrl = environment)`"
@@ -130,7 +152,7 @@ pub(crate) fn every_run_reading(
     let mut nodes: Vec<Node> = formula.nodes().to_vec();
     for index in 0..formula.nodes().len() {
         let Node::Modal {
-            kind: ModalKind::Box,
+            kind,
             guard,
             target,
         } = formula.node(NodeId(index))
@@ -147,6 +169,12 @@ pub(crate) fn every_run_reading(
             guard: plain,
             target: *target,
         };
+        if *kind == ModalKind::Diamond {
+            nodes.push(every_move);
+            nodes.push(Node::Predicate(STEP_ATOM.to_owned()));
+            nodes[index] = Node::And(NodeId(nodes.len() - 2), NodeId(nodes.len() - 1));
+            continue;
+        }
         // The idle step exists for the unrestricted box only (see the evaluator).
         let idles = idle_atom.filter(|_| guard.labels.is_empty() && guard.max_steps.is_none());
         nodes[index] = match idles {
@@ -378,6 +406,7 @@ impl Context {
         let mut waiting: Vec<StateId<DefaultStateIdx>> = Vec::new();
         let mut stopped: Vec<StateId<DefaultStateIdx>> = Vec::new();
         let mut stopped_pairs: Vec<StateId<DefaultStateIdx>> = Vec::new();
+        let mut stepping_pairs: Vec<StateId<DefaultStateIdx>> = Vec::new();
         while let Some((plant_state, controller_state)) = queue.pop_front() {
             let Some(from) = enter(
                 (plant_state, controller_state),
@@ -429,6 +458,9 @@ impl Context {
                     loop_has_controllable |= controllable;
                     loop_has_move = true;
                 }
+            }
+            if loop_has_move && (loop_has_controllable || !plant_has_controllable) {
+                stepping_pairs.push(from);
             }
             if plant_has_controllable && !loop_has_controllable && !waiting.contains(&plant_state) {
                 waiting.push(plant_state);
@@ -512,13 +544,17 @@ impl Context {
             }
             closed_env = closed_env.with_predicate(atom, bits);
         }
+        let at = |states: &[StateId<DefaultStateIdx>]| {
+            let mut bits: BitVec<usize, Lsb0> = BitVec::repeat(false, count);
+            for state in states {
+                bits.set(state.index(), true);
+            }
+            bits
+        };
+        closed_env = closed_env.with_predicate(STEP_ATOM, at(&stepping_pairs));
         if may_disable_all {
             // The full stops: the composition has no move where the plant has one.
-            let mut idles: BitVec<usize, Lsb0> = BitVec::repeat(false, count);
-            for state in &stopped_pairs {
-                idles.set(state.index(), true);
-            }
-            closed_env = closed_env.with_predicate(IDLE_ATOM, idles);
+            closed_env = closed_env.with_predicate(IDLE_ATOM, at(&stopped_pairs));
         }
         let holds =
             match evaluate_with_options_and_automaton(&reading, &closed, &closed_env, &options) {
@@ -611,8 +647,12 @@ mod tests {
         for (body, names) in [
             ("!([(ctrl = controllable)] p)", "negates a controllable box"),
             (
-                "mu X. (p || <(ctrl = controllable)> X)",
-                "controllable diamond",
+                "!(<(ctrl = controllable)> p)",
+                "negates a controllable diamond",
+            ),
+            (
+                "<(labels = {go}, ctrl = controllable)> p",
+                "also names labels",
             ),
             ("nu X. (p && [(ctrl = environment)] X)", "environment step"),
         ] {

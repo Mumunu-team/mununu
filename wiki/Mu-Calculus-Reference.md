@@ -59,6 +59,12 @@ The evaluator repeatedly applies the body `phi` until the result stabilizes:
 
 Internally, state sets are backed by bitvec for efficient iteration even on large composed systems.
 
+### The variable under a negation
+
+> Source of truth: [`ParseError::NegatedVariable`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/mu_calculus/parser.rs) — surface: CLI+API+UI.
+
+A fixpoint has a value only if its variable stands under an **even** number of `!` inside it. `mu X. (!X)` has none: the iteration goes from no state to every state and back for ever. Such a formula is refused wherever it is written, with the variable and the formula in the message. `mu X. (!(!X))` is accepted, and so is a whole fixpoint under a `!`: `!(mu X. (p || <> X))` says that no state with `p` can be reached.
+
 ## Modal Operators
 
 ### Box (universal): `[] phi`
@@ -105,39 +111,60 @@ There exists a successor reachable via a `req_assert` transition that satisfies 
 
 A guard that names a label **no transition of the model carries** — a typo, or a label from another automaton — makes `[ labels = {…} ] phi` vacuously true and `< labels = {…} > phi` vacuously false. The evaluator warns once per such label (`[mununu#590] modality guard names label …`); the verdict stands, since the formula means what it says.
 
+## Step Bounds
+
+> Source of truth: [`eval_modal_generic`](https://github.com/Mumunu-team/mununu/blob/main/crates/mununu-core/src/mu_calculus/evaluator.rs) — surface: CLI+API+UI.
+
+```
+< (steps <= 3) > phi
+[ (steps <= 3) ] phi
+```
+
+A bound repeats the step of the same modality without the bound:
+
+- `< (steps <= N) > phi`: `phi` after some number of steps from 1 to N. `< (steps <= 2) > phi` is `<> (phi || <> phi)`.
+- `[ (steps <= N) ] phi`: `phi` after every number of steps from 1 to N. `[ (steps <= 2) ] phi` is `[] (phi && [] phi)`.
+
+The state itself does not count: `phi` here and nowhere else does not satisfy `< (steps <= 1) > phi`. Write `phi || < (steps <= N) > phi` to count it. `steps <= 0` takes no step and is `phi` at the state itself. `steps = N` is another spelling of `steps <= N`, not "exactly N".
+
+The other fields of the guard (`labels`, `req_cur`, `forb_next`, `ctrl`, …) apply to every one of the steps.
+
 ## Controllability-Aware Modalities
+
+> Source of truth: [`ctrl_step`](../crates/mununu-core/src/mu_calculus/ctrl_step.rs) — surface: CLI+API
 
 These operators encode a two-player game between the controller and the environment. They are the key ingredient for controller synthesis.
 
-### System box: `[ (ctrl = controllable) ] phi`
+The controller enables or withholds **labels**. Which transition of an enabled label is taken is the plant's choice. Every other transition is the environment's, and the controller cannot withhold it. The four operators:
 
-```
-[ (ctrl = controllable) ] phi
-```
+| Operator | True at a state where |
+|---|---|
+| `[ (ctrl = controllable) ] p` | every environment move leads to `p`, **and** one of: the state has no controllable move; one controllable label has all its outcomes in `p`; the state has an environment move to wait for |
+| `< (ctrl = controllable) > p` | every environment move leads to `p`, **and** a step is taken: one controllable label has all its outcomes in `p`, or the state has only environment moves, at least one |
+| `< (ctrl = environment) > p` | some environment move leads to `p`, **or** the controller has to move and every one of its labels has an outcome in `p`: the state has a controllable move and no environment move |
+| `[ (ctrl = environment) ] p` | some environment move leads to `p`, **or** every controllable label has an outcome in `p` and the environment has no move. A state with no move at all is one |
 
-This is the game-theoretic "can the controller ensure `phi`?" operator. It requires:
+The two environment operators are the exact negations of the controller's: `< (ctrl = environment) > p` is `! [ (ctrl = controllable) ] !p`, and `[ (ctrl = environment) ] p` is `! < (ctrl = controllable) > !p`.
 
-- **All uncontrollable transitions** lead to states satisfying `phi` (the environment cannot escape).
-- **At least one controllable transition** leads to a state satisfying `phi` (the controller has a move).
+**Which one to use.**
 
-If there are no controllable transitions, the operator degenerates to requiring all (uncontrollable) successors to satisfy `phi`.
+- `[ (ctrl = controllable) ]` asks "can the controller keep the next state in `p`?". It may do so by waiting: where the environment has a move, the controller can enable nothing. Use it for objectives: `nu X. (safe && [ (ctrl = controllable) ] X)`.
+- `< (ctrl = controllable) >` asks "can the controller force a step into `p`?". Waiting is no answer where the controller has a label to enable, and a state with no move has no step. Use it for "the controller can force progress".
+- The environment's two say where the controller cannot. They appear in the formula of a counterstrategy.
+- `[ (ctrl = environment) ] p` is **not** "every environment move leads to `p`". For that, name the environment's labels: `[ (labels = {…}) ] p`.
 
-### Environment diamond: `< (ctrl = environment) > phi`
+**A state where the two controllable operators differ.** The environment's moves all lead to `p`, and every controllable label leads out of it. The box is true: the controller waits. The diamond is false: no label of the controller is good, and the environment's moves are not the only ones.
 
-```
-< (ctrl = environment) > phi
-```
-
-There exists an uncontrollable transition leading to a state satisfying `phi`. This models the environment's ability to force a particular outcome.
+**With other filters in the guard** (`labels`, `req_cur`, `forb_next`, …), the step is about the transitions that pass them, and the others are not there. The environment move that the box may wait for is the exception: it can be any move of the state that the controller cannot withhold.
 
 ## Nondeterminism and Controllability (Skolem Paradigm)
 
 There are two diamonds, and they read nondeterminism differently:
 
 - **The bare diamond `<> φ`** is the standard existential one: *some* successor satisfies `φ`. It asks whether a path exists, and says nothing about who chooses it.
-- **A controllability-scoped diamond**, `<(ctrl = controllable)> φ` (or `<(ctrl = environment)> φ`), uses the **Skolem paradigm** described below: the player picks a label, and every outcome of that label must satisfy `φ`.
+- **The controllable diamond** `<(ctrl = controllable)> φ` uses the **Skolem paradigm** described below: the controller picks a label, and every outcome of that label must satisfy `φ`. Every move of the environment must, too: see the table above.
 
-Use the bare diamond for "can this be reached at all"; use the scoped one for "can the controller force it". The rest of this section is about the scoped diamond and the scoped box.
+Use the bare diamond for "can this be reached at all"; use the scoped one for "can the controller force it". The rest of this section is about the controllable diamond and the controllable box.
 
 The Skolem paradigm, for nondeterministic transitions under a scoped modality:
 

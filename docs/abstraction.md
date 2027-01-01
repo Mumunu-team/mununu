@@ -34,7 +34,7 @@ The canonical recipe has four moving parts: a **predicate set** that partitions 
 
 KMTS abstraction is **uniformly sound for the full mu-calculus including liveness** (Bruns–Godefroid CONCUR 2000): a `KleeneT` verdict on the abstract transfers to `true` on the concrete; a `KleeneF` verdict transfers to `false`; only `KleeneBot` requires refinement. The asymmetry between `may` (over-approximation, used for `KleeneT` claims on `[a]φ` and `KleeneF` claims on `⟨a⟩φ`) and `must` (under-approximation, used for `KleeneF` claims on `[a]φ` and `KleeneT` claims on `⟨a⟩φ`) is what makes safety, reachability, and liveness all soundly decidable under a single abstract model. The pre-KMTS 2-valued abstraction (the "legacy primitives" section below) is sound only for safety / pure greatest fixpoints under over-approximation, not for the full mu-calculus.
 
-**For the BTOR2 predicate cube specifically**, the transfer above holds for the fragment the cube path actually evaluates — `Control::All`, bare (label-agnostic), unbounded modalities — and rests on two premises now mechanised in CI: the lift is a sound may/must KMTS (`may ⊇ concrete`, `must ⊆ concrete`) and the evaluator computes the §4.3 modal semantics. Out-of-fragment modalities (bounded `steps=k`, label-specific on a non-cube label) are **flagged with a soundness warning, not silently decided**. Controllability (`ctrl=…`) left that set on 2026-06-23 (PO-3 / R.6.8 closed): a *definite* controllability verdict is now computed by the de Alfaro–Godefroid–Jagadeesan per-player rule and is sound (`evaluate_tri` routes `Control::{Controllable, Environment}` through `modal_trit_from_target`). Full write-up: [`predicate-abstraction-recipe.md`](design/predicate-abstraction-recipe.md) §4.9.
+**For the BTOR2 predicate cube specifically**, the transfer above holds for the fragment the cube path actually evaluates — `Control::All`, bare (label-agnostic) modalities, a step bound being the step repeated (mununu#1519) — and rests on two premises now mechanised in CI: the lift is a sound may/must KMTS (`may ⊇ concrete`, `must ⊆ concrete`) and the evaluator computes the §4.3 modal semantics. Out-of-fragment modalities (label-specific on a non-cube label) are **flagged with a soundness warning, not silently decided**. Controllability (`ctrl=…`) left that set on 2026-06-23 (PO-3 / R.6.8 closed): a *definite* controllability verdict is now computed by the de Alfaro–Godefroid–Jagadeesan per-player rule and is sound (`evaluate_tri` routes `Control::{Controllable, Environment}` through `modal_trit_from_target`). The `step` of a cube stands for the inputs of both players, so over a cube that verdict is definite only where every split of the inputs gives the same one (mununu#1519). Full write-up: [`predicate-abstraction-recipe.md`](design/predicate-abstraction-recipe.md) §4.9.
 
 ### When the canonical recipe applies
 
@@ -91,8 +91,9 @@ sub-behaviour with every enable low, so the posture is a plain over-approximatio
 corners apply: a **safety / response HOLDS transfers** to the RTL ("the countermeasure responds for every
 corruption at these sites within the budget"); a **VIOLATED is a real escape** of the declared adversary
 (the fault inputs are named, so it is not withheld as an undriven-net artifact); an **alternating** (νμ)
-property over a corrupted register is **skipped**, not decided — the fault player can restore any state,
-and a recoverability HOLDS there would be the collapse the soundness table warns of. The budget is
+property that asks for some step (`AG EF p`) over a corrupted register is **skipped** under every engine
+choice, not decided — the fault player can restore any state, and a recoverability HOLDS there would be
+the collapse the soundness table warns of (mununu#1526). The budget is
 structural (a counter and a warm-up clock in the model, no BTOR2 `constraint`) so every engine — cube,
 exact, native BMC / k-induction, the subprocess members, the game — reads the same total relation. The
 posture is declared on the report (`diagnostics.fault_model`, `fault_sites`, the per-row note) and in the

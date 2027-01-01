@@ -1523,6 +1523,10 @@ struct Btor2CegarArgs {
     /// single-`step` label shape (pre-R.6.6 behaviour, no
     /// controllability axis on labels).
     ///
+    /// Only the sampled lift (`--may-edge-inference off`) names the inputs on its labels. With the
+    /// default, one step stands for every value of every input, and a `ctrl` guard is decided only
+    /// where the answer is the same for every split of the inputs.
+    ///
     /// Example: `--controllable ctrl_g0 --controllable ctrl_g1`.
     #[arg(long = "controllable", value_name = "INPUT")]
     controllable_inputs: Vec<String>,
@@ -2769,7 +2773,9 @@ struct SvCegarArgs {
     #[arg(long)]
     json: bool,
     /// R.6.6 controllability split — controller-driven input symbol,
-    /// repeatable.
+    /// repeatable. Only the sampled lift (`--may-edge-inference off`) names the inputs on its
+    /// labels: with the default, a `ctrl` guard is decided only where the answer is the same for
+    /// every split of the inputs.
     #[arg(long = "controllable", value_name = "INPUT")]
     controllable_inputs: Vec<String>,
     /// Sidecar `.mununu.json` path (abstractions / simulate_reset /
@@ -2890,8 +2896,9 @@ struct SvVerifyAutoArgs {
     /// structurally (no `constraint`), so every engine sees the same total model. A safety
     /// HOLDS transfers ("the countermeasure responds for every corruption at these sites
     /// within the budget"); a VIOLATED is a real escape under the declared sites and budget;
-    /// an alternating (νμ) property over a corrupted register is skipped (the fault player
-    /// could restore any state). Mirrored on the API as `faults`.
+    /// a property such as `AG EF idle` (alternating, and it asks for some step) over a corrupted
+    /// register is skipped by every engine: the fault could restore any state. Mirrored on the API
+    /// as `faults`.
     #[arg(long = "fault", value_name = "REG[:k]")]
     fault: Vec<String>,
     /// Fault-injection posture from the design's own countermeasures: `sec-cm[:k]` selects,
@@ -3322,8 +3329,9 @@ struct SvMutateArgs {
     /// structurally (no `constraint`), so every engine sees the same total model. A safety
     /// HOLDS transfers ("the countermeasure responds for every corruption at these sites
     /// within the budget"); a VIOLATED is a real escape under the declared sites and budget;
-    /// an alternating (νμ) property over a corrupted register is skipped (the fault player
-    /// could restore any state). Mirrored on the API as `faults`.
+    /// a property such as `AG EF idle` (alternating, and it asks for some step) over a corrupted
+    /// register is skipped by every engine: the fault could restore any state. Mirrored on the API
+    /// as `faults`.
     #[arg(long = "fault", value_name = "REG[:k]")]
     fault: Vec<String>,
     /// Fault-injection posture from the design's own countermeasures: `sec-cm[:k]` selects,

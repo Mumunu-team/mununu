@@ -69,17 +69,17 @@ Now the interesting one. Run `sending_reachable`, which asks: "can the firmware 
 ```text
 $ mununu codesign verify register_map.json firmware.ctxdsl --formula sending_reachable
   formula `sending_reachable` over `UART_LITESystem`
-    states satisfying: 8/16
+    states satisfying: 4/16
     initial states satisfying: 0/1
       initials: Idle|Init
     verdict: VIOLATED at initial state(s)
 ```
 
-**VIOLATED.** From half the composed states the firmware can force its way to Sending. From the initial state it cannot.
+**VIOLATED.** In four of the sixteen composed states the firmware is already in Sending. From the other twelve, the initial state among them, it cannot force its way there.
 
 ## What the verdict is actually saying
 
-Half the states reach Sending. The other half are wedged. The initial state is in the wedged half.
+Only the four states in which the firmware is already in Sending satisfy the formula. From every other state the peripheral has a move that keeps the firmware away from it, for as long as it likes.
 
 To see why, think about what the chaotic peripheral stub admits. Every register access is a rendezvous between firmware and peripheral. When firmware fires `rd_status_tx_busy`, the peripheral can transition `Idle → Idle` (status read returned, peripheral does nothing) or `Idle → Busy_status` (status read returned, peripheral now in a transient state). The peripheral chose. Mununu does not assume which.
 

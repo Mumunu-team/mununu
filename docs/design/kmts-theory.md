@@ -337,20 +337,26 @@ The load-bearing rule — the one sentence that makes the two asymmetries compos
 
 > **The player *establishing* a modality may rely only on `must`-edges; the player *refuting* it ranges over `may`-edges.**
 
-Spelled out for the canonical synthesis idiom `[(ctrl = environment)] ⟨(ctrl = controllable)⟩ φ`:
+What is established and what is refuted, in the two-valued law ([`ctrl_step`](../../crates/mununu-core/src/mu_calculus/ctrl_step.rs)). `E` are the uncontrollable edges of the state, `C` its controllable labels, each with all its edges; a label is *good* when all its edges lead into `φ`, because the plant picks the edge:
 
-- **`⟨(ctrl = controllable)⟩ φ`** (the ∃-controller step):
-  - `KleeneT` iff ∃ a **must** controllable edge into a `must_true(φ)` state — the controller's move *really exists* and *really lands good*.
-  - `KleeneF` iff ∀ **may** controllable edges land in `must_false(φ)` — even the optimistic edge set cannot help.
-  - `KleeneBot` otherwise — **including the corner this section exists for**: the controller has only a `MayOnly` edge into a good state. The move *might not exist* in the concrete, so the verdict must be indefinite, not `T`.
-- **`[(ctrl = environment)] φ`** (the ∀-environment step):
-  - `KleeneT` iff ∀ **may** environment edges land in `must_true(φ)` — every move the abstraction admits is good.
-  - `KleeneF` iff ∃ a **must** environment edge into `must_false(φ)` — a move that definitely exists escapes the obligation.
-  - `KleeneBot` otherwise — including: a `MayOnly` environment edge into a bad state, which *cannot* refute definitely (it might not exist).
+| | true at a state where |
+|---|---|
+| **`[(ctrl = controllable)] φ`** | all of `E` leads into `φ`, and: `C` is empty, or a label is good, or `E` is not empty (the controller waits) |
+| **`⟨(ctrl = controllable)⟩ φ`** | all of `E` leads into `φ`, and a step is taken: a label is good, or `C` is empty and `E` is not |
+| **`⟨(ctrl = environment)⟩ φ`** | `[(ctrl = controllable)] ¬φ` is false |
+| **`[(ctrl = environment)] φ`** | `⟨(ctrl = controllable)⟩ ¬φ` is false |
 
-For `Control::Controllable` the controller-predecessor (`CPre`) form folds both players into one step: definite-`T` requires *every admitted (`may`) environment move* to be good **and** *a confirmed (`must`) controllable move* to a good state; the `may`-bound dualises (no forced (`must`) environment move definitely bad, and optimistically some (`may`) controllable move possibly good). `Control::Environment` is the De Morgan dual.
+These are the maintainer's rulings of mununu#1469, mununu#1485 and mununu#1521. The labels, state and next-state filters of a guard are applied to the edges first; the `E` the controller waits for is read before them. `[(ctrl = environment)]` is therefore not "every environment edge", and `[(ctrl = environment)] ⟨(ctrl = controllable)⟩ φ` is not "for every move of the environment, an answer of the controller". In a turn-based model, where a state has the moves of one player only, that is `⟨(ctrl = controllable)⟩ ⟨(ctrl = controllable)⟩ φ`.
 
-A standard, controllability-free KMTS (`Control::All`) collapses the table to the §4.3 single-agent rules; a `Sharp`-everywhere controllability-aware model collapses the modality column and recovers the existing 2-valued Skolem semantics of `modal_exists` / `modal_forall`. The 2×2 rule is therefore a conservative extension of both shipped behaviours.
+Over may and must edges the law is read twice. It grows with "all of `E` is good", "`E` is not empty" and "a label is good", and falls with "`C` is not empty". So:
+
+- the **definite-`T`** bound reads each of them at its worst over the concretisations: every `may` edge of `E` into `must_true(φ)`; a `must` edge in `E`; a label with a `must` edge and every `may` edge into `must_true(φ)`; any `may` edge in `C`;
+- the **not-`F`** bound reads each at its best: no `must` edge of `E` into `must_false(φ)`; a `may` edge in `E` (for the diamond, one not into `must_false(φ)`); a label with a `may` edge that is not bad and no `must` edge that is; a `must` edge in `C`;
+- `KleeneBot` between the two, **including the corner this section exists for**: the controller has only a `MayOnly` edge into a good state. The move *might not exist* in the concrete, so the verdict must be indefinite, not `T`.
+
+The environment's operators are the negations, so their bounds are these two exchanged, asked about `¬φ`.
+
+A standard, controllability-free KMTS (`Control::All`) collapses the table to the §4.3 single-agent rules; a `Sharp`-everywhere controllability-aware model collapses the modality column and is the two-valued law, because the 2-valued evaluator calls the same function.
 
 ### §7.3 The governing theory — three-valued abstraction of *games*
 
@@ -365,7 +371,7 @@ The practical consequence for mununu: the controllability axis moves the soundne
 
 A controller guarantee is "I can force the play into *this set* of successors," not "into this single successor." Under nondeterminism a single `must`-edge is too weak: the controller may be able to force the *set* `{s1, s2}` without being able to force either one individually. The sound under-approximation of a forcing move is therefore a **must-hypertransition** (the GKMTS generalisation of Shoham–Grumberg LMCS 2007; de Alfaro et al. for the game setting), whose target is a *set* of abstract states.
 
-mununu already anticipates this: [`EdgeModality::MustHyperOnly`](../../crates/mununu-core/src/mu_calculus/parity_game_3v_build.rs) is a stubbed variant (currently treated as `Sharp` because the K.2 encoding has hyper-target cardinality 1). A complete controllability-aware evaluator must read the hyper-target *set*, not collapse it to a single state. Notably, the existing label-set Skolem grouping in `modal_exists` ([`evaluator.rs`](../../crates/mununu-core/src/mu_calculus/evaluator.rs)) *already* implements set-forcing on the controllable side (a controllable action requires *all* its nondeterministic targets to satisfy) — so the hyper-must machinery on the controllable side is half-present; what is missing is the may/must *edge gate* layered on top of it.
+mununu already anticipates this: [`EdgeModality::MustHyperOnly`](../../crates/mununu-core/src/mu_calculus/parity_game_3v_build.rs) is a stubbed variant (currently treated as `Sharp` because the K.2 encoding has hyper-target cardinality 1). A complete controllability-aware evaluator must read the hyper-target *set*, not collapse it to a single state. Notably, the grouping of edges by label set ([`ctrl_step.rs`](../../crates/mununu-core/src/mu_calculus/ctrl_step.rs)) *already* implements set-forcing on the controllable side (a controllable action requires *all* its nondeterministic targets to satisfy) — so the hyper-must machinery on the controllable side is half-present; what is missing is the may/must *edge gate* layered on top of it.
 
 ### §7.5 Implementation status — the soundness boundary
 
@@ -388,9 +394,15 @@ As of 2026-06-08 the two axes live on **disjoint, non-composing code paths**:
 
 The fix wires the per-player rule onto the production path. `KleeneDom::modal_image` now **dispatches** `Control::{Controllable, Environment}` (unbounded) to `modal_trit_from_target` (the de Alfaro–Godefroid–Jagadeesan §7.2 single-pass evaluator), keeping `Control::All` — and bounded modalities (PO-4 / R.6.3.b) — on the audited two-pass. `modal_trit_from_target` is no longer dead code: it applies the next-state guard partition and computes each edge's `reaches_must`/`reaches_may` via the kind-aware forcing-set readers (`transition_target_in_set_{diamond,box}`), so §7.4 hyper-must (cardinality > 1) is handled too. Because `evaluate_3v_game` (the CEGAR / V.6 path) delegates its verdict to `evaluate_tri`, the fix covers **both** production verdict paths (verify orchestrator + CEGAR). Pinned by `po3_controllable_diamond_mixed_corner_is_unknown_on_production_path` (the corner now returns `Unknown` on the production path) plus the `integration_controllable_*` reference tests.
 
-**Exhaustive validation (2026-07-04).** The per-player rule is now discharged **exhaustively**, not merely spot-checked: `r6_8_modal_trit_core_matches_spec_oracle_exhaustively` (`mu_calculus/evaluator.rs`) checks that the production `modal_trit_core` agrees with an *independent* from-the-definition transcription (`spec_oracle`, using the de Alfaro two-concretisation framing — establisher on `R_must`, refuter on `R_may` for the definite game; swapped for the possible game) over **every achievable edge configuration**: all `2^12` subsets of the 12 realisable edge types (`controllable × is_must × φ-target`, where `reaches_must ⟹ reaches_may` since `must_set ⊆ may_set`) × {Box, Diamond} × {All, Controllable, Environment} = 24 576 cases. Because `modal_trit_core`'s quantifiers are set-valued (multiplicity-blind) and those 12 types are the only `(reaches_must, reaches_may)` combinations any lifter can emit — hyper-must edges included, via the kind-aware forcing-set readers — this is a *complete* check, i.e. the mechanised §7.3 per-player preservation argument, not a sample.
+**Exhaustive validation (2026-07-04).** The per-player rule is now discharged **exhaustively**, not merely spot-checked: `r6_8_the_step_matches_the_spec_oracle_exhaustively` (`mu_calculus/evaluator.rs`) checks that the production `modal_trit_core` agrees with an *independent* from-the-definition transcription (`spec_oracle`, using the de Alfaro two-concretisation framing — establisher on `R_must`, refuter on `R_may` for the definite game; swapped for the possible game) over **every achievable edge configuration**: all `2^12` subsets of the 12 realisable edge types (`controllable × is_must × φ-target`, where `reaches_must ⟹ reaches_may` since `must_set ⊆ may_set`) × {Box, Diamond} × {All, Controllable, Environment} = 24 576 cases. Because `modal_trit_core`'s quantifiers are set-valued (multiplicity-blind) and those 12 types are the only `(reaches_must, reaches_may)` combinations any lifter can emit — hyper-must edges included, via the kind-aware forcing-set readers — this is a *complete* check, i.e. the mechanised §7.3 per-player preservation argument, not a sample.
 
 **Net (current).** A *definite* controllability verdict over a controllability-aware KMTS is now computed by the de Alfaro per-player rule and is sound (the single-target rule is **exhaustively** audited against the §7.2 definition; hyper-must uses the GKMTS forcing-set reading). The single-agent label-agnostic `Control::All` fragment (M.x, V.0–V.5) is unchanged — it bypasses the controllability arm and is sound per §4.5. Remaining out-of-fragment caveats are orthogonal: bounded modalities (PO-4) and label-specific modalities over a single-`step` cube (PO-2 guard).
+
+**Update (mununu#1519).** Two things changed. A step bound is the step repeated, for every `ctrl`, so PO-4 is closed and a bound adds no caveat of its own. And `[(ctrl = controllable)]` reads the controller's move as the maintainer's rulings define it (mununu#1469, mununu#1485): the move is a label set, good when **every** edge under it is good (`R_may` for the definite bound, `R_must` for the possible one), and a state with a move of the environment may be left to it. The rule above took one good edge, which over-claimed a definite `T` for a label with a good and a bad edge. `spec_oracle` carries the same rule.
+
+**Update (mununu#1521).** The four operators have one definition, [`ctrl_step`](../../crates/mununu-core/src/mu_calculus/ctrl_step.rs), which replaces `modal_trit_core` and the Skolem grouping of `modal_exists` / `modal_forall` named above, and which the 2-valued evaluator, the 3-valued one and the parity game read. Before it, the three gave `⟨(ctrl = environment)⟩` three readings. `r6_8_the_step_matches_the_spec_oracle_exhaustively` is the comparison with the transcription, and `x1521_a_definite_ctrl_step_is_the_step_of_every_completion` the one with every model that the edges stand for, for the four operators.
+
+The per-player rule needs labels that say who moves. The `step` of a predicate cube does not: one step of the cube stands for every value of every input, the controller's and the environment's, also with `--controllable`. It was read as one move of the controller, so one good successor was a definite `T`. The lift now marks the label (`CltsBuilder::set_label_of_both_players`), and a `ctrl` guard over it is definite only where every split of the inputs gives the same answer.
 
 ### §7.6 Controllability-aware refinement (CEGAR)
 

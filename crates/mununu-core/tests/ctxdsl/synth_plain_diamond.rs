@@ -54,7 +54,8 @@ fn shapes() -> Vec<(String, bool, bool)> {
         (format!("mu X. (Goal || ({C} X && <> true))"), false, false),
         (format!("nu X. ((!Trap) && {C} X)"), false, false),
         ("nu X. ((!Trap) && [] X)".to_owned(), false, false),
-        ("<(ctrl = controllable)> Goal".to_owned(), false, true),
+        // `slip` leads to the trap, so no controller forces the step (mununu#1490, mununu#1521).
+        ("<(ctrl = controllable)> Goal".to_owned(), false, false),
         ("ltl F Goal".to_owned(), false, false),
         ("ltl G (F Goal)".to_owned(), false, false),
         ("ltl G (!Trap)".to_owned(), false, false),
@@ -120,13 +121,7 @@ fn a_plain_diamond_is_solved_as_written_and_the_result_says_it_asks_for_a_possib
                 .collect();
             assert_eq!(notes.len(), usize::from(noted), "{at}: {notes:?}");
             // The answer is the formula's as written: never `violated` where it holds on the
-            // plant, never `holds` where it does not. One cell is left out: `parity-game`
-            // reads a controllable diamond as the controllable box and answers `violated`
-            // where the fixpoint holds (mununu#1490, open; measured the same on the parent).
-            if mode == Some(ControllerMode::ParityGame) && body.starts_with("<(ctrl") {
-                assert_eq!(synthesis.outcome(), "violated", "{at}: mununu#1490 moved");
-                continue;
-            }
+            // plant, never `holds` where it does not.
             match synthesis.outcome() {
                 "holds" => assert!(holds_as_written, "{at}"),
                 "violated" => assert!(!holds_as_written, "{at}"),

@@ -4608,10 +4608,22 @@ impl ExactModel {
     /// still uses `diamond_pre`; with no controllable inputs (`ctrl_cube = tt`) this degenerates to
     /// `box_pre` (the environment owns everything), the correct "controller cannot influence" reading.
     ///
-    /// The controller responds AFTER seeing the environment move (`∃ctrl` inner, `∀env` outer). Under
-    /// `Control::Controllable` the box/diamond kind is subsumed by the controllability structure — the
-    /// same operator as the explicit reference (`evaluator.rs::modal_trit_core`), which the two-player
-    /// exact engine is differentially validated against.
+    /// The controller responds AFTER seeing the environment move (`∃ctrl` inner, `∀env` outer).
+    ///
+    /// **Against `mu_calculus::ctrl_step`, the meaning of a `ctrl` guard on labelled transitions.**
+    /// There the two players own different transitions of a state and one of them is taken; here
+    /// both have a part in every step: an input of the environment, then one of the controller.
+    /// Where every pair of inputs is a legal step the two ask the same question, "does the
+    /// controller bring the next state into `φ`": a state always has a step, and nobody can
+    /// decline it, so what tells `[(ctrl = controllable)]` from `<(ctrl = controllable)>` there
+    /// (waiting for the environment, a state with no move) does not occur. Both kinds are then
+    /// this operator, and both kinds of `ctrl = environment` are [`Self::cpre_environment`], its
+    /// negation dual, as the rulings on mununu#1521 ask.
+    ///
+    /// Under a `constraint` a state can have an environment input with no legal answer. The step
+    /// is then not forced and this operator is false, for either kind: the reading of the diamond.
+    /// The box of `ctrl_step` is true in a state with no move at all. Pinned by
+    /// `x1521_a_step_of_a_design_is_the_environments_move_then_the_controllers` (`tests/engine`).
     pub fn cpre_controllable(&self, phi: &BDDFunction) -> Result<BDDFunction, String> {
         use oxidd::BooleanFunctionQuant;
         self.tick(3);
@@ -5187,7 +5199,7 @@ impl ExactModel {
                         ModalKind::Diamond => self.diamond_pre(&phi)?,
                     },
                     // Two-player: the controllability structure subsumes the box/diamond kind (matching
-                    // the explicit reference `evaluator.rs::modal_trit_core`).
+                    // the explicit reference `mu_calculus::ctrl_step`).
                     Control::Controllable => self.cpre_controllable(&phi)?,
                     Control::Environment => self.cpre_environment(&phi)?,
                 };

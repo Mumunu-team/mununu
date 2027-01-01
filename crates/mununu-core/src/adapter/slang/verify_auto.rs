@@ -947,27 +947,13 @@ fn plan_assumptions(
     let (mut rep, candidates) = plan_concurrent_assumptions(ex, mode, exempt);
     // mununu#1001 — an immediate `assume (…)` in procedural code is never extracted, so it is
     // never applied: it is listed as unapplied with the reason, whatever the mode.
-    let immediates: Vec<String> = ex
+    let immediates: Vec<(String, String)> = ex
         .immediate_assertions
         .iter()
         .filter(|s| s.kind == SvaKind::Assume)
-        .map(|s| s.describe())
+        .map(|s| (s.describe(), IMMEDIATE_ASSUME_REASON.to_string()))
         .collect();
-    if !immediates.is_empty() {
-        if rep.mode.is_empty() {
-            // The concurrent planner saw no `assume` and said so on each exempt row; there is
-            // one, it is just not applied.
-            rep.mode = mode.label().to_string();
-            for (_, why) in &mut rep.exempt {
-                *why = "no assumption was applicable: the modifier changed nothing".to_string();
-            }
-        }
-        rep.unapplied.extend(
-            immediates
-                .into_iter()
-                .map(|n| (n, IMMEDIATE_ASSUME_REASON.to_string())),
-        );
-    }
+    list_never_applied(&mut rep, mode, immediates);
     (rep, candidates)
 }
 
@@ -991,6 +977,27 @@ fn with_untranslated_assumes(
         }
     }
     plan
+}
+
+/// List assumptions that no mode applies, `(name, reason)`: an immediate `assume`, and
+/// (mununu#1525) an `@mununu_assume` that the run does not apply.
+fn list_never_applied(
+    rep: &mut AssumptionReport,
+    mode: AssumeMode,
+    never_applied: Vec<(String, String)>,
+) {
+    if never_applied.is_empty() {
+        return;
+    }
+    if rep.mode.is_empty() {
+        // The concurrent planner saw no `assume` and said so on each exempt row; there is
+        // one, it is just not applied.
+        rep.mode = mode.label().to_string();
+        for (_, why) in &mut rep.exempt {
+            *why = "no assumption was applicable: the modifier changed nothing".to_string();
+        }
+    }
+    rep.unapplied.extend(never_applied);
 }
 
 /// [`plan_assumptions`] over the concurrent `assume property` statements alone.
@@ -1265,6 +1272,7 @@ pub(crate) fn finish_assumptions(report: &mut AutoVerifyReport) {
 /// | its form is not one the monitor applies (only `assume property (B)`, `A \|=> B`, a chain) | yes |
 /// | the monitor could not read it (a signal that is no signal of the model) | yes |
 /// | it is clocked on an edge the model has no state at, or under a condition mununu does not carry (mununu#1512) | yes |
+/// | an `@mununu_assume` that the run does not apply ([`annotation_assumes_not_applied`], a line or an atom it cannot read) | yes (mununu#1525) |
 /// | `--assumes ignore` | no: the caller asked for the rows to be judged without it |
 /// | a `restrict property` under `--assumes check` | no: the same |
 /// | an immediate `assume` in procedural code | no: it has its own caveat, `dropped-immediate-assume`, with the same reading |
@@ -1564,6 +1572,12 @@ pub struct AutoVerifyReport {
     pub properties: Vec<PropertyVerdict>,
     /// Assertions that did not translate (name, reason), carried from extraction.
     pub unsupported: Vec<(String, String)>,
+    /// The rows that no engine is asked about, each `skipped` with its reason: an annotation that
+    /// could not be read (mununu#1525), a property that a fault posture does not ask
+    /// (mununu#1526). `prepare_model` fills it and takes the rows away from the engines;
+    /// [`finish_unasked_rows`] moves them into [`Self::properties`] when every engine is done. A
+    /// report that the run returns has none here.
+    pub unasked: Vec<PropertyVerdict>,
     /// Model-level diagnostics — state-register count + black-boxed (cut)
     /// modules. Lets a SKIPPED / vacuous outcome point at its root cause.
     pub diagnostics: ModelDiagnostics,
@@ -4757,9 +4771,15 @@ pub(super) struct AnnotationScan {
     /// that name `GF` but whose atom fails to parse are surfaced in
     /// [`Self::skipped`], never silently dropped.
     pub(super) fairness_assumes: Vec<crate::adapter::liveness_rescue::Atom>,
-    /// `@mununu_guarantee` bodies that did NOT parse — surfaced, never silently
-    /// dropped.
+    /// What was not read, one line of text each, for the `annotation-properties` note.
     pub(super) skipped: Vec<String>,
+    /// mununu#1525 — the lines of [`Self::skipped`] that are a property the author wrote: each
+    /// is a `skipped` row of the report.
+    pub(super) unread: Vec<UnreadAnnotation>,
+    /// mununu#1525 — the `@mununu_assume` lines that the run does not apply, with the reason.
+    /// They reach [`AssumptionReport::unapplied`], as an `assume property` that the run does not
+    /// apply does.
+    pub(super) unapplied_assumes: Vec<(String, String)>,
     /// `@mununu_predicate <expr>` auxiliary abstraction-predicate hints (verbatim
     /// expr strings, validated as parseable). Seeded into every property's cube via
     /// `seed_from_formula`'s `extra_atoms`. Sound by monotonicity — a hint only
@@ -4777,6 +4797,123 @@ pub(super) struct AnnotationScan {
     /// row outside any module or a template instance): the key [`expand_annotation_instances`]
     /// follows into the lift's instance paths.
     guarantee_modules: Vec<(String, Option<String>)>,
+}
+
+/// A property annotation that the run could not read (mununu#1525).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UnreadAnnotation {
+    /// The author's name for it, when the head could be read and no other row has it.
+    pub(super) label: Option<String>,
+    /// The body as written, or the whole line when the head could not be read.
+    pub(super) written: String,
+    pub(super) reason: String,
+    source: Option<crate::trace::SourceLoc>,
+}
+
+impl AnnotationScan {
+    /// Record a property annotation the run cannot read: the note names it, and the report lists
+    /// it. The one place for every reason (the head, the modifiers, the body, the name, the
+    /// template), so that none of them is only a note.
+    fn refuse_property(
+        &mut self,
+        label: Option<&str>,
+        written: &str,
+        source: Option<crate::trace::SourceLoc>,
+        reason: String,
+    ) {
+        self.skipped.push(reason.clone());
+        self.unread.push(UnreadAnnotation {
+            label: label.map(str::to_string),
+            written: written.to_string(),
+            reason,
+            source,
+        });
+    }
+
+    /// Record an `@mununu_assume` the run does not apply.
+    fn refuse_assume(&mut self, body: &str, reason: String) {
+        self.unapplied_assumes
+            .push((format!("@mununu_assume {body}"), reason));
+    }
+
+    /// The rows of [`Self::unread`], as the report lists them.
+    fn unread_rows(&self) -> Vec<PropertyVerdict> {
+        self.unread
+            .iter()
+            .enumerate()
+            .map(|(i, u)| {
+                unasked_row(
+                    unread_row_name(i),
+                    u.label.clone(),
+                    SvaKind::Assert,
+                    u.written.clone(),
+                    u.reason.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Where each of [`Self::unread_rows`] is written.
+    fn unread_sources(&self) -> Vec<(String, crate::trace::SourceLoc)> {
+        self.unread
+            .iter()
+            .enumerate()
+            .filter_map(|(i, u)| Some((unread_row_name(i), u.source.clone()?)))
+            .collect()
+    }
+}
+
+/// The row name of the `i`-th annotation that could not be read. It has its own numbering: the
+/// `ann_guarantee_<n>` of the others is a pin, and does not move when one does not parse.
+fn unread_row_name(i: usize) -> String {
+    format!("ann_unread_{i}")
+}
+
+/// A row that no engine is asked about ([`AutoVerifyReport::unasked`]).
+fn unasked_row(
+    name: String,
+    label: Option<String>,
+    kind: SvaKind,
+    formula: String,
+    reason: String,
+) -> PropertyVerdict {
+    PropertyVerdict {
+        name,
+        label,
+        kind,
+        formula,
+        outcome: VerifyOutcome::Skipped { reason },
+        seeded_predicates: Vec::new(),
+        counterexample: None,
+        bottom_reason: None,
+        decided_by: None,
+        vacuity: None,
+        portfolio: None,
+    }
+}
+
+/// List the rows no engine was asked about ([`AutoVerifyReport::unasked`]), once every engine,
+/// the merge, the re-plan and a resume are done. Until then no pass sees them, so none can
+/// answer them: a skip that is a row of the report before that is one the exact rescue of
+/// skipped rows decides (mununu#1526).
+pub(crate) fn finish_unasked_rows(report: &mut AutoVerifyReport, run: Option<&str>) {
+    let rows = std::mem::take(&mut report.unasked);
+    if rows.is_empty() {
+        return;
+    }
+    let mut crumb =
+        crate::adapter::partial_json::Breadcrumb::from_env_with_append(true).with_run(run);
+    for row in rows {
+        crumb.record(
+            report.properties.len(),
+            &row.name,
+            row.outcome.label(),
+            "main",
+            None,
+        );
+        report.properties.push(row);
+    }
+    refresh_coverage_summary(report);
 }
 
 /// mununu#897 — an annotation written inside a module applies to EVERY instance of that module
@@ -4962,6 +5099,88 @@ pub(crate) fn qualify_formula_atoms(formula: &str, prefix: &str) -> String {
     out
 }
 
+/// What a `mununu_` line that the extractor refused would have said.
+enum RejectedLine {
+    /// A property: a guarantee, a template, or a tag this version does not know (a typo of
+    /// `guarantee` is one, and nothing tells it from another).
+    Property,
+    /// An assumption.
+    Assume,
+    /// Nothing that a verdict rests on: a predicate hint, the tags of other verbs.
+    NoClaim,
+}
+
+fn rejected_line_is(text: &str) -> RejectedLine {
+    use crate::mununu_annotations::MununuTag;
+    let tag: String = text
+        .trim_start_matches(['(', '*', ' ', '@'])
+        .trim_start_matches("mununu_")
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    match MununuTag::from_name(&tag) {
+        Some(MununuTag::Guarantee | MununuTag::Template) | None => RejectedLine::Property,
+        Some(MununuTag::Assume) => RejectedLine::Assume,
+        Some(
+            MununuTag::Predicate
+            | MununuTag::Blackbox
+            | MununuTag::Interface
+            | MununuTag::Controllable
+            | MununuTag::Uncontrollable
+            | MununuTag::Isr,
+        ) => RejectedLine::NoClaim,
+    }
+}
+
+/// mununu#1525 — the `@mununu_assume` bodies of no `GF` form, with why each is not applied.
+/// `SIGNAL = VALUE` is applied when the run ties that signal to that value, and only then: the
+/// annotation itself ties nothing.
+///
+/// | body | the run | applied? |
+/// |---|---|---|
+/// | `GF REG op VALUE` | | yes, to the rows `AG (a -> AF b)` ([`AnnotationScan::fairness_assumes`]) |
+/// | `SIGNAL = VALUE` | ties it (`--pin SIGNAL=VALUE`) | yes |
+/// | `SIGNAL = VALUE` | does not, or to another value | no |
+/// | any other text | | no |
+fn annotation_assumes_not_applied(
+    scan: &AnnotationScan,
+    opts: &VerifyAutoOptions,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = scan
+        .assumes
+        .iter()
+        .filter_map(|body| {
+            let tie = body.split_once('=').and_then(|(signal, value)| {
+                let (signal, value) = (signal.trim(), value.trim_start_matches('=').trim());
+                let named = !signal.is_empty()
+                    && signal
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'));
+                Some((signal, value.parse::<u64>().ok()?)).filter(|_| named)
+            });
+            let why = match tie {
+                Some((signal, value)) if opts.config_values.get(signal) == Some(&value) => {
+                    return None;
+                }
+                Some((signal, value)) => format!(
+                    "the annotation ties nothing: give `--pin {signal}={value}` to `sv verify-auto`"
+                ),
+                None => "`sv verify-auto` applies an `@mununu_assume` only when it is `GF REG op \
+                         VALUE`"
+                    .to_string(),
+            };
+            Some((format!("@mununu_assume {body}"), why))
+        })
+        .collect();
+    out.extend(scan.unapplied_assumes.iter().cloned());
+    if opts.assume_mode == AssumeMode::Ignore {
+        for (_, why) in &mut out {
+            *why = IGNORED_ASSUME_REASON.to_string();
+        }
+    }
+    out
+}
+
 /// The modifiers a `guarantee` / `template` row's head may carry (2026-10-30).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct RowModifiers {
@@ -5142,27 +5361,49 @@ fn scan_annotation_properties_with(
         let extracted = extract_from_sv_source_checked(content);
         // 2026-10-30 — a `@mununu_` line the extractor could not read (a tag typo, a malformed
         // head) used to vanish: an obligation the author wrote was silently not checked.
+        let at = |line: Option<u32>| {
+            line.filter(|_| written_by_user)
+                .map(|line| crate::trace::SourceLoc {
+                    file: file.clone(),
+                    line,
+                })
+        };
         for r in &extracted.rejected {
-            scan.skipped.push(format!(
+            let why = format!(
                 "{file}:{}: `{}` — {}",
                 r.line,
                 r.text.split_whitespace().next().unwrap_or(&r.text),
                 r.reason
-            ));
+            );
+            match rejected_line_is(&r.text) {
+                RejectedLine::Property => {
+                    scan.refuse_property(None, &r.text, at(Some(r.line)), why)
+                }
+                RejectedLine::Assume => {
+                    scan.skipped.push(why.clone());
+                    scan.unapplied_assumes.push((r.text.clone(), why));
+                }
+                RejectedLine::NoClaim => scan.skipped.push(why),
+            }
         }
         for ann in extracted.annotations {
             match ann.tag {
                 MununuTag::Guarantee => {
                     let body = ann.value.trim();
+                    let name = ann.name.as_deref();
                     if body.is_empty() {
-                        scan.skipped
-                            .push("@mununu_guarantee with an empty body".to_string());
+                        scan.refuse_property(
+                            name,
+                            body,
+                            at(ann.source_line),
+                            "@mununu_guarantee with an empty body".to_string(),
+                        );
                         continue;
                     }
                     let mods = match row_modifiers(&ann, "guarantee") {
                         Ok(m) => m,
                         Err(why) => {
-                            scan.skipped.push(why);
+                            scan.refuse_property(name, body, at(ann.source_line), why);
                             continue;
                         }
                     };
@@ -5183,11 +5424,12 @@ fn scan_annotation_properties_with(
                     let ltl_body = keyword_body("ltl");
                     let eltl_body = keyword_body("eltl");
                     if let Some(rest) = eltl_body {
-                        scan.skipped.push(format!(
+                        let why = format!(
                             "@mununu_guarantee `eltl {rest}`: the some-path reading is not an \
                              annotation keyword — write it in mu-calculus (`F p` is \
                              `mu X. (p || <> X)`), or use `ltl` for the every-path reading"
-                        ));
+                        );
+                        scan.refuse_property(name, body, at(ann.source_line), why);
                         continue;
                     }
                     // The row carries the mu-calculus for the engine AND the LTL as written: the
@@ -5243,13 +5485,15 @@ fn scan_annotation_properties_with(
                                     .iter()
                                     .find(|g| g.label.as_deref() == Some(n))
                             {
-                                scan.skipped.push(format!(
+                                let why = format!(
                                     "@mununu_guarantee({n}) \u{2014} duplicate name, already used \
                                      by `{}`. A name is a PIN: two properties answering to one \
                                      would make `--expect {n}` on `sv verify-auto` silently match \
                                      only the first. Rename one of them.",
                                     prev.name
-                                ));
+                                );
+                                // No label: the name is the other row's.
+                                scan.refuse_property(None, body, at(ann.source_line), why);
                                 continue;
                             }
                             if written_by_user && let Some(line) = ann.source_line {
@@ -5279,7 +5523,7 @@ fn scan_annotation_properties_with(
                             }
                             idx += 1;
                         }
-                        Err(why) => scan.skipped.push(why),
+                        Err(why) => scan.refuse_property(name, body, at(ann.source_line), why),
                     }
                 }
                 MununuTag::Template => {
@@ -5288,36 +5532,32 @@ fn scan_annotation_properties_with(
                     // same naming, duplicate and source-line rules; the instance as written
                     // rides beside it as the row's `template:`.
                     let body = ann.value.trim();
-                    let mods = match row_modifiers(&ann, "template") {
-                        Ok(m) => m,
+                    let read = row_modifiers(&ann, "template").and_then(|mods| {
+                        let refused = |why: String| format!("@mununu_template `{body}`: {why}");
+                        let tref = parse_template_body(body).map_err(refused)?;
+                        let inst = registry
+                            .instantiate(&tref)
+                            .map_err(|e| refused(e.to_string()))?;
+                        crate::mu_calculus::parser::parse(&inst.formula).map_err(|e| {
+                            refused(format!(
+                                "the instance `{}` did not parse as a mu-calculus formula: {e}",
+                                inst.formula
+                            ))
+                        })?;
+                        Ok((mods, inst))
+                    });
+                    let (mods, inst) = match read {
+                        Ok(read) => read,
                         Err(why) => {
-                            scan.skipped.push(why);
+                            scan.refuse_property(
+                                ann.name.as_deref(),
+                                body,
+                                at(ann.source_line),
+                                why,
+                            );
                             continue;
                         }
                     };
-                    let tref = match parse_template_body(body) {
-                        Ok(t) => t,
-                        Err(why) => {
-                            scan.skipped
-                                .push(format!("@mununu_template `{body}`: {why}"));
-                            continue;
-                        }
-                    };
-                    let inst = match registry.instantiate(&tref) {
-                        Ok(i) => i,
-                        Err(e) => {
-                            scan.skipped.push(format!("@mununu_template `{body}`: {e}"));
-                            continue;
-                        }
-                    };
-                    if let Err(e) = crate::mu_calculus::parser::parse(&inst.formula) {
-                        scan.skipped.push(format!(
-                            "@mununu_template `{body}`: the instance `{}` did not parse as a \
-                             mu-calculus formula: {e}",
-                            inst.formula
-                        ));
-                        continue;
-                    }
                     let label = ann
                         .name
                         .clone()
@@ -5327,13 +5567,14 @@ fn scan_annotation_properties_with(
                         .iter()
                         .find(|g| g.label.as_deref() == Some(label.as_str()))
                     {
-                        scan.skipped.push(format!(
+                        let why = format!(
                             "@mununu_template({label}) \u{2014} duplicate name, already used by \
                              `{}`. A name is a PIN: two properties answering to one would make \
                              `--expect {label}` on `sv verify-auto` silently match only the \
                              first. Rename one of them.",
                             prev.name
-                        ));
+                        );
+                        scan.refuse_property(None, body, at(ann.source_line), why);
                         continue;
                     }
                     let row = format!("ann_guarantee_{idx}");
@@ -5375,10 +5616,14 @@ fn scan_annotation_properties_with(
                         let atom_str = atom_str.trim();
                         match crate::adapter::liveness_rescue::parse_response_atom(atom_str) {
                             Ok(atom) => scan.fairness_assumes.push(atom),
-                            Err(e) => scan.skipped.push(format!(
-                                "@mununu_assume GF `{atom_str}` did not parse as a \
-                                 register-comparison atom: {e}"
-                            )),
+                            Err(e) => {
+                                let why = format!(
+                                    "@mununu_assume GF `{atom_str}` did not parse as a \
+                                     register-comparison atom: {e}"
+                                );
+                                scan.skipped.push(why.clone());
+                                scan.refuse_assume(body, why);
+                            }
                         }
                     } else {
                         scan.assumes.push(body.to_string());
@@ -6979,8 +7224,13 @@ pub(crate) fn prepare_model(
     // mununu#1512 — the edge an assumption is on is compared with the model's once there is a
     // model: the plan is made again, from the extraction as it was, if one is off it.
     let mut unplanned = extraction.clone();
-    let (assumption_report, mut assume_candidates) =
+    let (mut assumption_report, mut assume_candidates) =
         plan_assumptions(&mut extraction, opts.assume_mode, &ann_scan.assume_exempt);
+    list_never_applied(
+        &mut assumption_report,
+        opts.assume_mode,
+        annotation_assumes_not_applied(&ann_scan, opts),
+    );
 
     // Validate `--param` override names against the design's declared parameters
     // (from the slang AST). The read_verilog lift's `chparam` errors on an unknown
@@ -7047,6 +7297,7 @@ pub(crate) fn prepare_model(
             })
             .map(|u| (u.name.clone(), u.reason.clone()))
             .collect(),
+        unasked: ann_scan.unread_rows(),
         assumptions: with_untranslated_assumes(assumption_report, &extraction, opts.assume_mode),
         diagnostics: ModelDiagnostics {
             written_formulas: written_formulas_of(&extraction.translated),
@@ -7055,7 +7306,10 @@ pub(crate) fn prepare_model(
                 &extraction.translated,
                 &declarations,
                 &ann_scan.guarantee_lines,
-            ),
+            )
+            .into_iter()
+            .chain(ann_scan.unread_sources())
+            .collect(),
             ..Default::default()
         },
         ..Default::default()
@@ -7118,8 +7372,13 @@ pub(crate) fn prepare_model(
         && assumptions_off_the_model_edge(&mut unplanned, &clock_domains)
     {
         extraction = unplanned;
-        let (plan, candidates) =
+        let (mut plan, candidates) =
             plan_assumptions(&mut extraction, opts.assume_mode, &ann_scan.assume_exempt);
+        list_never_applied(
+            &mut plan,
+            opts.assume_mode,
+            annotation_assumes_not_applied(&ann_scan, opts),
+        );
         assume_candidates = candidates;
         report.assumptions = with_untranslated_assumes(plan, &extraction, opts.assume_mode);
         report.diagnostics.written_formulas = written_formulas_of(&extraction.translated);
@@ -7518,12 +7777,26 @@ pub(crate) fn prepare_model(
     // mutation (so `sv mutate` and `--fault` compose) and before the dump. SOUNDNESS: the
     // injected model over-approximates the un-faulted one (`en ≡ 0` is one input sequence) — a
     // safety HOLDS transfers, a VIOLATED is a real escape under the declared sites and budget,
-    // an alternating row whose cone holds a site is skipped in the per-row loop.
+    // a row the fault could make true is taken from the engines
+    // ([`withhold_rows_the_fault_could_restore`]).
     let (btor2, fault) = match &opts.faults {
         Some(posture) => {
             let (b, applied) = apply_fault_posture(&btor2, &extraction, posture)?;
+            withhold_rows_the_fault_could_restore(
+                &mut extraction,
+                &mut report,
+                &b,
+                &applied,
+                &applied_config_values,
+            )?;
             report.diagnostics.fault_model = Some(applied.label.clone());
             report.diagnostics.fault_sites = applied.sites.clone();
+            if !applied.rows_without_site.is_empty() {
+                report.notes.push(row_without_fault_site_note(
+                    &applied.rows_without_site,
+                    &applied.label,
+                ));
+            }
             let names = &mut report.diagnostics.trace_names;
             names.fault_inputs = applied
                 .injected
@@ -7575,39 +7848,128 @@ pub(crate) fn prepare_model(
     })))
 }
 
-/// The signals a formula's atoms read: the leading identifier of every predicate
-/// (`u_x.state_q == 3` → `u_x.state_q`, `err_o__past` → `err_o__past`).
+/// The signals a formula's atoms read, on both sides of a comparison (`u_x.state_q == 3` →
+/// `u_x.state_q`, `a == b` → `a`, `b`). An atom that no expression parser takes gives the
+/// identifiers in its text.
 fn formula_atom_registers(formula: &crate::mu_calculus::Formula) -> Vec<String> {
-    use crate::mu_calculus::Node as MuNode;
-    fn collect(
-        f: &crate::mu_calculus::Formula,
-        id: crate::mu_calculus::NodeId,
-        out: &mut std::collections::BTreeSet<String>,
-    ) {
-        match f.node(id) {
-            MuNode::Predicate(a) => {
-                let lead: String = a
-                    .trim_start_matches(['(', '!', ' '])
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '$'))
-                    .collect();
-                if !lead.is_empty() && !lead.chars().all(|c| c.is_ascii_digit()) {
-                    out.insert(lead);
-                }
-            }
-            MuNode::Not(a) => collect(f, *a, out),
-            MuNode::And(a, b) | MuNode::Or(a, b) => {
-                collect(f, *a, out);
-                collect(f, *b, out);
-            }
-            MuNode::Modal { target, .. } => collect(f, *target, out),
-            MuNode::Nu { body, .. } | MuNode::Mu { body, .. } => collect(f, *body, out),
-            _ => {}
-        }
-    }
+    use crate::adapter::btor2::predicate_expr::{parse_predicate_atom_bool, parse_predicate_expr};
     let mut out = std::collections::BTreeSet::new();
-    collect(formula, formula.root(), &mut out);
+    for node in formula.nodes() {
+        let Node::Predicate(atom) = node else {
+            continue;
+        };
+        let expr = parse_predicate_expr(atom).or_else(|_| parse_predicate_atom_bool(atom));
+        let mut names = Vec::new();
+        match expr {
+            Ok(expr) => atom_register_names(&expr, &mut names),
+            Err(_) => names.extend(
+                atom.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '$')))
+                    .filter(|t| t.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+                    .map(str::to_string),
+            ),
+        }
+        out.extend(names);
+    }
     out.into_iter().collect()
+}
+
+/// The note of the countermeasure rows for which `--fault-model sec-cm` found no register to
+/// corrupt. Their verdicts are for a design whose fault flag nothing in the posture raises; until
+/// mununu#1526 the run knew these rows and did not say it.
+fn row_without_fault_site_note(rows: &[String], label: &str) -> VerificationNote {
+    VerificationNote {
+        kind: "fault-row-without-site".to_string(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "{} countermeasure row(s) have no register the fault model can corrupt: {}",
+            rows.len(),
+            rows.join(", ")
+        ),
+        detail: format!(
+            "Under `{label}` a fault is injected into the registers that a row's fault flag \
+             compares. The flag of these rows compares none, so no fault is injected for them, and \
+             a `holds` does not say that the countermeasure answers one. Name the register with \
+             `--fault REG` on `sv verify-auto`."
+        ),
+        items: rows.to_vec(),
+        property: None,
+    }
+}
+
+/// mununu#1526 — take from the engines the rows that the faults of the posture could make true:
+/// an alternating property with a `<>` whose cone holds a corrupted register (`AG EF idle`). The
+/// fault may write any value, so "some run gets there" can hold by the fault alone. Each is a
+/// `skipped` row with the reason.
+///
+/// Here, on the prepared model, and not in an engine: every engine choice, the portfolio's
+/// members, the re-plan and the rescue of skipped rows read the rows that this leaves.
+///
+/// | property, its cone holding a corrupted register | asked? |
+/// |---|---|
+/// | safety, bounded response (`nu`, no `mu`) | yes |
+/// | response (`AG (a -> AF b)`: `mu` under `nu`, every step a `[]`) | yes: a fault can only break it |
+/// | `AG EF p`, `AG (a -> EF b)`, and the same written with `!` | no |
+/// | a reachability question (`EF p`, a `cover`) | yes: the answer is for the design with the faults |
+/// | any, with no corrupted register in the cone, or with a budget of 0 | yes |
+// SOUNDNESS: the injected design has every run of the design and more, so a `holds` of a formula
+// that asks for some step does not carry over to the design; a `holds` of one that speaks of
+// every step does. Cases: `x1526_a_row_the_fault_could_restore_reaches_no_engine`.
+fn withhold_rows_the_fault_could_restore(
+    extraction: &mut crate::adapter::slang::translate::TranslationReport,
+    report: &mut AutoVerifyReport,
+    model_btor2: &str,
+    applied: &crate::adapter::btor2::fault::FaultApplied,
+    config: &[(String, u64)],
+) -> Result<(), AdapterError> {
+    if applied.injected.is_empty() {
+        return Ok(());
+    }
+    let file = crate::adapter::btor2::parser::parse(model_btor2).map_err(|mut e| {
+        e.message = format!(
+            "fault posture: re-parse of the injected model: {}",
+            e.message
+        );
+        e
+    })?;
+    extraction.translated.retain(|t| {
+        let written = substitute_config_in_formula(&t.formula, config);
+        // One that does not parse is reported by the run's own loop.
+        let Ok(formula) = crate::mu_calculus::parser::parse(&written) else {
+            return true;
+        };
+        if formula.alternation_depth() < 2 || !formula.asks_for_some_step() {
+            return true;
+        }
+        let cone =
+            crate::adapter::btor2::fault::coi_states(&file, &formula_atom_registers(&formula));
+        let hit: Vec<&str> = applied
+            .injected
+            .iter()
+            .map(|i| i.register.as_str())
+            .filter(|r| cone.contains(*r))
+            .collect();
+        if hit.is_empty() {
+            return true;
+        }
+        report.unasked.push(unasked_row(
+            t.name.clone(),
+            t.label.clone(),
+            t.kind,
+            written,
+            format!(
+                "not asked under the fault posture: the property asks that some run gets \
+                 somewhere from every state, and the fault may write any value to {}, so it could \
+                 hold because of the fault. Decide it in a run without `--fault` / \
+                 `--fault-model` on `sv verify-auto`",
+                hit.iter()
+                    .map(|r| format!("`{r}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+        false
+    });
+    Ok(())
 }
 
 /// PR A1 — the antecedent-vacuity check of the fault posture: for every security-countermeasure
@@ -9889,11 +10251,6 @@ pub(crate) fn verify_auto_impl(
     let mut breadcrumb =
         crate::adapter::partial_json::Breadcrumb::from_env_with_append(opts.breadcrumb_append)
             .with_run(opts.run_fingerprint.as_deref());
-    // PR A1 — the injected model, parsed once, for the per-row cone test below.
-    let fault_file = fault
-        .as_ref()
-        .filter(|f| !f.injected.is_empty())
-        .and_then(|_| crate::adapter::btor2::parser::parse(&btor2).ok());
     // J4c (2026-11-08) — the row whose wall is still being counted: charged at the top of the
     // NEXT iteration (and once after the loop), whatever path this body leaves by. The single
     // accumulation at the bottom of the body sat after thirteen `continue`s — the exact member's
@@ -10009,47 +10366,6 @@ pub(crate) fn verify_auto_impl(
                 continue;
             }
         };
-        // PR A1 — under the fault posture an ALTERNATING property (νμ: `AG EF good`) whose cone
-        // holds a corrupted register is not asked: the fault player can restore any state, so it
-        // would hold trivially (and the trap certificate would stop refuting). Decided without
-        // the posture only; the row says so.
-        if let (Some(applied), Some(file)) = (fault.as_ref(), fault_file.as_ref())
-            && !applied.injected.is_empty()
-            && formula.alternation_depth() >= 2
-        {
-            let atoms = formula_atom_registers(&formula);
-            let coi = crate::adapter::btor2::fault::coi_states(file, &atoms);
-            let hit: Vec<&str> = applied
-                .injected
-                .iter()
-                .filter(|i| coi.contains(&i.register))
-                .map(|i| i.register.as_str())
-                .collect();
-            if !hit.is_empty() {
-                report.properties.push(PropertyVerdict {
-                    name: t.name.clone(),
-                    label: t.label.clone(),
-                    kind: t.kind,
-                    formula: formula_str.clone(),
-                    outcome: VerifyOutcome::Skipped {
-                        reason: format!(
-                            "fault posture: an alternating (νμ) property over a corrupted register \
-                             ({}) would hold trivially — the fault player can restore any state; \
-                             decide it without `--fault`",
-                            hit.join(", ")
-                        ),
-                    },
-                    seeded_predicates: Vec::new(),
-                    counterexample: None,
-                    bottom_reason: None,
-                    decided_by: None,
-                    vacuity: None,
-                    portfolio: None,
-                });
-                continue;
-            }
-        }
-
         // mununu#722 — an atom-less formula (`AG true`: an `ASSERT_KNOWN` once `$isunknown` folds)
         // is decided here. It has no atom to restrict its cone, so the engines saw the WHOLE design
         // as its cone and skipped it over the bit cap on any real IP; its value is the same on
@@ -20086,6 +20402,183 @@ module uart_tx(); endmodule"#;
         assert!(matches!(note.level, NoteLevel::ScopeCaveat));
     }
 
+    /// mununu#1525 — a property annotation that the run cannot read is a row of the report,
+    /// `skipped` with the reason, for every way it can be unreadable. What does not count as one:
+    /// a predicate hint and the tags of other verbs (a note), an assumption (the unapplied ones).
+    #[test]
+    fn x1525_a_property_annotation_that_is_not_read_is_a_skipped_row() {
+        const GOOD: &str = "// @mununu_guarantee(a) nu X. ((q != 3) && [] X)\n";
+        // (the line, the label of its row, a word of the reason)
+        let unread = [
+            (
+                "// @mununu_guarantee nu X. ((q != 3 && [] X)",
+                None,
+                "did not parse",
+            ),
+            (
+                "// @mununu_guarantee(b) mu X. (!X)",
+                Some("b"),
+                "did not parse",
+            ),
+            ("// @mununu_guarantee", None, "empty body"),
+            (
+                "// @mununu_guarantee(b) ltl G (p",
+                Some("b"),
+                "did not parse as LTL",
+            ),
+            (
+                "// @mununu_guarantee(b) ltl F G p",
+                Some("b"),
+                "outside the LTL fragment",
+            ),
+            ("// @mununu_guarantee(b) eltl F p", Some("b"), "eltl"),
+            (
+                "// @mununu_guarantee(b, foo=1) p",
+                Some("b"),
+                "unknown modifier",
+            ),
+            // The name is the other row's: a pin on it must not match two rows.
+            ("// @mununu_guarantee(a) p", None, "duplicate name"),
+            ("// @mununu_guarantee(b c) p", None, "not a name"),
+            ("// @mununu_gurantee p", None, "not a tag"),
+            ("(* mununu_gurantee = \"p\" *)", None, "not a tag"),
+            ("/* @mununu_guarantee p &&\n q */", None, "one line"),
+            (
+                "// @mununu_template(b) no_such_template",
+                Some("b"),
+                "no_such_template",
+            ),
+            ("// @mununu_template(b) rtl_never", Some("b"), "BAD"),
+            (
+                "// @mununu_template(b) rtl_never BAD=\"(q\"",
+                Some("b"),
+                "expected a boolean RTL condition",
+            ),
+        ];
+        for (line, label, why) in unread {
+            let scan = scan_annotation_properties(&src(&format!("{GOOD}{line}\n")));
+            assert_eq!(scan.guarantees.len(), 1, "{line}");
+            let rows = scan.unread_rows();
+            assert_eq!(rows.len(), 1, "{line}: {:?}", scan.skipped);
+            assert_eq!(rows[0].name, "ann_unread_0", "{line}");
+            assert_eq!(rows[0].label.as_deref(), label, "{line}");
+            let VerifyOutcome::Skipped { reason } = &rows[0].outcome else {
+                panic!("{line}: {:?}", rows[0].outcome);
+            };
+            assert!(reason.contains(why), "{line}: {reason}");
+            assert_eq!(scan.skipped, vec![reason.clone()], "{line}");
+            assert_eq!(scan.unread_sources()[0].1.line, 2, "{line}");
+        }
+        for line in [
+            "// @mununu_predicate q ==",
+            "// @mununu_predicate() q == 1",
+            "// @mununu_blackbox(a b)",
+        ] {
+            let scan = scan_annotation_properties(&src(&format!("{GOOD}{line}\n")));
+            assert!(scan.unread.is_empty(), "{line}");
+            assert!(scan.unapplied_assumes.is_empty(), "{line}");
+            assert_eq!(scan.skipped.len(), 1, "{line}");
+        }
+    }
+
+    /// mununu#1525 — an `@mununu_assume` is applied, or it is in `assumptions.unapplied`. A
+    /// VIOLATED found without an assumption the author wrote may rest on a run it excludes: it is
+    /// a strict `unknown`, as for an `assume property` the run does not apply (mununu#1484).
+    #[test]
+    fn x1525_an_assume_annotation_is_applied_or_listed_as_not_applied() {
+        let pinned = [("go", 1u64)];
+        // (the line, the pins of the run, a word of the reason or `None` when it is applied)
+        for (line, pins, why) in [
+            ("// @mununu_assume GF go == 1", &[][..], None),
+            ("// @mununu_assume go = 1", &pinned[..], None),
+            ("// @mununu_assume go == 1", &pinned[..], None),
+            ("// @mununu_assume go = 1", &[][..], Some("--pin go=1")),
+            ("// @mununu_assume go = 0", &pinned[..], Some("--pin go=0")),
+            (
+                "// @mununu_assume GF go !! 1",
+                &[][..],
+                Some("did not parse"),
+            ),
+            (
+                "// @mununu_assume nu A. ((go == 1) && [] A)",
+                &[][..],
+                Some("GF REG op VALUE"),
+            ),
+            ("// @mununu_assume(a b) go = 1", &[][..], Some("not a name")),
+        ] {
+            let scan = scan_annotation_properties(&src(line));
+            assert!(scan.unread.is_empty(), "{line}: an assumption is no row");
+            for mode in [
+                AssumeMode::Precondition,
+                AssumeMode::Check,
+                AssumeMode::Ignore,
+            ] {
+                let opts = VerifyAutoOptions {
+                    assume_mode: mode,
+                    config_values: pins.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+                    ..Default::default()
+                };
+                let mut report = AutoVerifyReport::default();
+                list_never_applied(
+                    &mut report.assumptions,
+                    mode,
+                    annotation_assumes_not_applied(&scan, &opts),
+                );
+                finish_assumptions(&mut report);
+                let caveat = report.notes.iter().find(|n| n.kind == DROPPED_ASSUME);
+                match why.filter(|_| mode != AssumeMode::Ignore) {
+                    Some(why) => {
+                        let caveat = caveat.unwrap_or_else(|| panic!("{line}, {mode:?}"));
+                        assert!(caveat.detail.contains(why), "{line}: {}", caveat.detail);
+                        assert_eq!(caveat.level, NoteLevel::SoundnessCaveat);
+                    }
+                    None => assert!(caveat.is_none(), "{line}, {mode:?}: {caveat:?}"),
+                }
+            }
+        }
+    }
+
+    /// The rows no engine is asked about are listed, counted and read by the run verdict: with
+    /// every other property holding, the run is `unknown`.
+    #[test]
+    fn x1525_a_row_that_was_not_asked_makes_the_run_unknown() {
+        use crate::run_verdict::{DeclaredInputs, RunVerdict, verb_for_cli};
+        let mut report = AutoVerifyReport {
+            properties: vec![x1449_row(
+                "a_ok",
+                "nu X. ((cnt != 5) && [] X)",
+                VerifyOutcome::Holds,
+            )],
+            unasked: scan_annotation_properties(&src("// @mununu_guarantee(b) nu X. ((q"))
+                .unread_rows(),
+            ..Default::default()
+        };
+        finish_unasked_rows(&mut report, None);
+        assert!(report.unasked.is_empty());
+        assert_eq!(report.properties.len(), 2);
+        let doc = serde_json::json!({
+            "properties": report.properties.iter().map(|p| serde_json::json!({
+                "name": p.name, "label": p.label, "formula": p.formula,
+                "outcome": p.outcome.label(),
+            })).collect::<Vec<_>>(),
+        });
+        let verb = verb_for_cli("sv verify-auto").expect("a verdict verb");
+        let run = RunVerdict::derive(
+            &doc,
+            &DeclaredInputs::rtl(verb, &["rst_n=low".to_string()], &[]),
+        );
+        assert_eq!(run.counts.found, 2);
+        assert_eq!(run.counts.skipped, 1);
+        assert_eq!(run.outcome.as_str(), "unknown");
+        assert_eq!(run.strict_outcome.as_str(), "unknown");
+        let coverage = report
+            .notes
+            .iter()
+            .find(|n| n.kind == "coverage-summary")
+            .expect("the summary counts the row");
+        assert!(coverage.summary.contains('2'), "{}", coverage.summary);
+    }
+
     #[test]
     fn h5_gr1_assume_recorded_and_empty_source_has_no_note() {
         let sv = "// @mununu_assume tick_baud_x16 = 1\nmodule m(); endmodule";
@@ -20995,6 +21488,7 @@ module uart_tx(); endmodule"#;
         // posture, and each model-level decision (reset-gating, flop stubs, cut
         // modules), plus a config-concretization ScopeCaveat when pins are given.
         let report = AutoVerifyReport {
+            unasked: Vec::new(),
             routing_misses: Vec::new(),
             assumptions: Default::default(),
             properties: vec![
@@ -21143,6 +21637,157 @@ module uart_tx(); endmodule"#;
         );
     }
 
+    /// mununu#1526 — which rows the fault posture takes from the engines, before any engine is
+    /// chosen: those that ask for some step under an alternation, with a corrupted register in
+    /// the cone. `st` and `seen` are registers, `seen` reads `st`, `other` reads neither.
+    #[test]
+    fn x1526_a_row_the_fault_could_restore_reaches_no_engine() {
+        use crate::adapter::btor2::fault::{FaultBound, FaultPosture, FaultSelection, FaultSpec};
+        const MODEL: &str = "1 sort bitvec 1\n2 zero 1\n3 input 1 go\n4 state 1 st\n\
+                             5 init 1 4 2\n6 next 1 4 3\n7 state 1 seen\n8 init 1 7 2\n\
+                             9 next 1 7 4\n10 state 1 other\n11 init 1 10 2\n12 next 1 10 3\n";
+        // (the property, whether it is asked while `st` can be corrupted)
+        let rows = [
+            ("nu X. ((st != 1) && [] X)", true),
+            (
+                "nu X. (((!(st == 1)) || (mu Y. ((st == 0) || [] Y))) && [] X)",
+                true,
+            ),
+            ("mu Y. ((st == 1) || <> Y)", true),
+            ("nu X. ((mu Y. ((other == 0) || <> Y)) && [] X)", true),
+            ("nu X. ((mu Y. ((st == 0) || <> Y)) && [] X)", false),
+            ("nu X. ((mu Y. ((seen == 0) || <> Y)) && [] X)", false),
+            ("nu X. ((mu Y. ((other == st) || <> Y)) && [] X)", false),
+            ("nu X. ((!(nu Y. ((!(st == 0)) && [] Y))) && [] X)", false),
+            (
+                "nu X. (((!(other == 1)) || (mu Y. ((st == 0) || <> Y))) && [] X)",
+                false,
+            ),
+            ("!(mu X. ((nu Y. ((st == 1) && [] Y)) || <> X))", false),
+        ];
+        let extraction = || crate::adapter::slang::translate::TranslationReport {
+            translated: rows
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, (f, _))| crate::adapter::slang::translate::TranslatedAssertion {
+                        name: format!("r{i}"),
+                        label: None,
+                        kind: SvaKind::Assert,
+                        formula: f.to_string(),
+                        recoverability_companion: None,
+                        antecedent_never: None,
+                        written: None,
+                    },
+                )
+                .collect(),
+            ..Default::default()
+        };
+        for (bound, injects) in [
+            (FaultBound::Unbounded, true),
+            (FaultBound::AtMost(1), true),
+            (FaultBound::AtMost(0), false),
+        ] {
+            let mut ex = extraction();
+            let mut report = AutoVerifyReport::default();
+            let spec = FaultSpec::parse_many(
+                &[match bound {
+                    FaultBound::Unbounded => "st:unbounded".to_string(),
+                    FaultBound::AtMost(k) => format!("st:{k}"),
+                }],
+                0,
+            )
+            .expect("parses");
+            let posture = FaultPosture {
+                selection: FaultSelection::Explicit(spec),
+                warmup: 0,
+            };
+            let (model, applied) = apply_fault_posture(MODEL, &ex, &posture).expect("applies");
+            withhold_rows_the_fault_could_restore(&mut ex, &mut report, &model, &applied, &[])
+                .expect("the injected model parses");
+            for (i, (formula, asked)) in rows.iter().enumerate() {
+                let name = format!("r{i}");
+                let asked = *asked || !injects;
+                let left = ex.translated.iter().any(|t| t.name == name);
+                let listed = report.unasked.iter().find(|p| p.name == name);
+                assert_eq!(left, asked, "{formula}, {bound:?}");
+                assert_eq!(listed.is_none(), asked, "{formula}, {bound:?}");
+                if let Some(row) = listed {
+                    assert!(
+                        matches!(&row.outcome, VerifyOutcome::Skipped { reason }
+                            if reason.contains("`st`") && reason.contains("without `--fault`")),
+                        "{:?}",
+                        row.outcome
+                    );
+                }
+            }
+        }
+    }
+
+    /// mununu#1525, mununu#1526 — the two reports on the real lift, for every engine choice: no
+    /// engine answers a row the run does not ask, and the run is a strict `unknown`. Until this
+    /// the first run was a strict `holds` with every engine, and the second with every engine but
+    /// `exact-symbolic`.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1526_no_engine_choice_answers_a_row_the_run_does_not_ask() {
+        use crate::adapter::btor2::fault::FaultPosture;
+        const UNREAD: &str = "\
+// @mununu_guarantee nu X. ((cnt != 3 && [] X)
+module ann(input logic clk, input logic rst_n, output logic [1:0] cnt);
+  always_ff @(posedge clk) if (!rst_n) cnt <= 2'd0; else cnt <= cnt + 2'd1;
+  a_ok: assert property (@(posedge clk) disable iff (!rst_n) cnt <= 2'd3);
+endmodule
+";
+        const FAULT: &str = "\
+module flt(input logic clk, input logic rst_n, input logic go, output logic st);
+  always_ff @(posedge clk) if (!rst_n) st <= 1'b0; else if (go) st <= ~st;
+  // @mununu_guarantee nu Y. ((mu X. ((st == 0) || <> X)) && [] Y)
+endmodule
+";
+        let engines = [
+            (Some(PortfolioMode::Sequential), false, false),
+            (Some(PortfolioMode::Parallel), false, false),
+            (None, true, false),
+            (None, false, true),
+            (None, false, false),
+        ];
+        for (portfolio, exact_symbolic, symbolic_engine) in engines {
+            let run = |top: &str, text: &str, faults: Option<FaultPosture>| {
+                let opts = VerifyAutoOptions {
+                    portfolio,
+                    exact_symbolic,
+                    symbolic_engine,
+                    faults,
+                    resets: vec![("rst_n".to_string(), 1)],
+                    ..Default::default()
+                };
+                verify_auto(
+                    &[(format!("{top}.sv"), text.to_string())],
+                    &YosysOptions {
+                        top: Some(top.to_string()),
+                        ..Default::default()
+                    },
+                    &opts,
+                )
+                .expect("verify_auto runs")
+            };
+            let at = format!("{portfolio:?} exact {exact_symbolic} symbolic {symbolic_engine}");
+            let unread = run("ann", UNREAD, None);
+            let outcomes: Vec<&str> = unread
+                .properties
+                .iter()
+                .map(|p| p.outcome.label())
+                .collect();
+            assert_eq!(outcomes, ["holds", "skipped"], "{at}");
+            let posture =
+                FaultPosture::parse(&["st:unbounded".to_string()], None, 10).expect("parses");
+            let faulted = run("flt", FAULT, posture);
+            assert_eq!(faulted.properties.len(), 1, "{at}");
+            assert_eq!(faulted.properties[0].outcome.label(), "skipped", "{at}");
+        }
+    }
+
     /// PR A1 — `--fault-model sec-cm` on an inline model: the chain row's flag `err_q` compares
     /// the two counter copies, so both become sites (`cone-fallback`: the flag has no instance
     /// prefix); a zero budget selects without rewriting; a budget of one rewrites both `next`s
@@ -21244,6 +21889,7 @@ module uart_tx(); endmodule"#;
         // the vacuity post-pass: a HOLDS row on each model
         let row_within = |model: &str, slice: Option<u64>| {
             AutoVerifyReport {
+                unasked: Vec::new(),
                 routing_misses: Vec::new(),
                 assumptions: Default::default(),
                 properties: vec![PropertyVerdict {
@@ -26017,6 +26663,7 @@ endmodule
     #[test]
     fn lift_retry_note_is_info_and_names_the_backend_loop() {
         let with = AutoVerifyReport {
+            unasked: Vec::new(),
             routing_misses: Vec::new(),
             assumptions: Default::default(),
             properties: Vec::new(),
@@ -26124,6 +26771,7 @@ endmodule
         // the cut list and the over-approximation posture. It documents that a HOLDS
         // is sound but a VIOLATED is sound only when guard-independent (orphan case).
         let report = AutoVerifyReport {
+            unasked: Vec::new(),
             routing_misses: Vec::new(),
             assumptions: Default::default(),
             properties: vec![PropertyVerdict {
@@ -26189,6 +26837,7 @@ endmodule
         // A.3 — the abstraction-posture note is honest about the may-relation the
         // run actually used, rather than hardcoding "may-over-approximation".
         let report = AutoVerifyReport {
+            unasked: Vec::new(),
             routing_misses: Vec::new(),
             assumptions: Default::default(),
             properties: vec![PropertyVerdict {

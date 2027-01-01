@@ -106,7 +106,7 @@ codesign verify — peripheral `UART_LITE` (base 0x40010000), composition `UART_
   composed with firmware member(s): UartDriver
 
   formula `sending_reachable` over `UART_LITESystem`
-    states satisfying: 8/16
+    states satisfying: 4/16
     initial states satisfying: 0/1
       initials: Idle|Init
     verdict: VIOLATED at initial state(s)

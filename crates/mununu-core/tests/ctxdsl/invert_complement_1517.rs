@@ -157,6 +157,10 @@ const FORMULAS: &[&str] = &[
     "<(labels = {u}, forb_next = {w})> p",
     "[] false",
     "<> true",
+    "<(steps <= 2)> p",
+    "[(steps <= 2)] (! p)",
+    "<(labels = {u}, steps <= 3)> p",
+    "[(steps <= 0)] p",
     // reachability, invariance and their `!` twins
     "mu X. (p || <> X)",
     "mu X. (! p || <> X)",
@@ -302,17 +306,14 @@ fn one_step(bits: u32) -> (Model, Environment) {
 /// On every one-step model:
 /// - the box is the complement of that law;
 /// - a `!` above a guarded box is removed, not pushed through it (the case of mununu#1517);
-/// - OPEN: the evaluator's reading of `<(ctrl = environment)>`, the formula the negation is
-///   written with, is another one in 30 of the 256. It counts one controllable label that leads
-///   out of `p` as a win for the environment, and a state with no controllable move as won. The
-///   environment's region of a game formula is then too large. The number is here so that the
-///   change which repairs the reading has to come to this test and make it 0.
+/// - `<(ctrl = environment)>`, the formula the negation is written with, is that law. Until
+///   mununu#1521 the evaluator read it otherwise on 30 of the 256, and the environment's region
+///   of a game formula was too large.
 #[test]
-fn x1517_the_game_dual_is_the_environments_step_and_the_evaluator_reads_another() {
+fn x1517_the_game_dual_is_the_environments_step() {
     let step = parser::parse("[(ctrl = controllable)] p").unwrap();
     let to_not_p = parser::parse("[(ctrl = controllable)] (! p)").unwrap();
     let negated = parser::parse("! ([(ctrl = controllable)] p)").unwrap();
-    let mut read_otherwise = 0;
     for bits in 0..256u32 {
         let (clts, env) = one_step(bits);
         let edge = |label: usize, target: usize| bits >> (2 * label + target) & 1 == 1;
@@ -332,7 +333,10 @@ fn x1517_the_game_dual_is_the_environments_step_and_the_evaluator_reads_another(
             at_s0(&invert(&negated).unwrap()) == at_s0(&step),
             "{bits:08b}"
         );
-        read_otherwise += usize::from(at_s0(&invert(&step).unwrap()) != environment_step(1));
+        assert_eq!(
+            at_s0(&invert(&step).unwrap()),
+            environment_step(1),
+            "{bits:08b}"
+        );
     }
-    assert_eq!(read_otherwise, 30);
 }
