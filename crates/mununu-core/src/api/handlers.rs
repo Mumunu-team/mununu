@@ -1704,7 +1704,7 @@ fn btor2_game_handler_impl(request: Btor2GameRequest) -> ApiResult<Json<Btor2Gam
             .map_err(bad_request)?
             .btor2
     };
-    let posture_notes = crate::adapter::btor2::symbolic_bitblast::game_posture_notes(
+    let mut notes = crate::adapter::btor2::symbolic_bitblast::game_posture_notes(
         &resets,
         request.assume_clock_reset,
     );
@@ -1749,6 +1749,17 @@ fn btor2_game_handler_impl(request: Btor2GameRequest) -> ApiResult<Json<Btor2Gam
         message,
         details: None,
     })?;
+    // mununu#1537 — a win that needs a state where every input breaks a `constraint`.
+    notes.extend(
+        crate::adapter::btor2::symbolic_bitblast::game_stuck_environment_note(
+            &content,
+            &request.good,
+            recurrence,
+            &controllable,
+            realizable,
+            fault_label.is_some(),
+        ),
+    );
     // STRATEGY extraction — the WINNER's strategy, best-effort (needs a STATE-register target, so it is
     // `null` for a combinational-output / relational `good` like a FIFO's `full_o`). `reach` = the
     // reachability attractor strategy (controller Mealy, or the env positional counterstrategy when
@@ -1810,7 +1821,7 @@ fn btor2_game_handler_impl(request: Btor2GameRequest) -> ApiResult<Json<Btor2Gam
         strategy_error,
         attack_exists: fault_label.as_ref().map(|_| realizable),
         fault: fault_label,
-        notes: posture_notes,
+        notes,
     }))
 }
 

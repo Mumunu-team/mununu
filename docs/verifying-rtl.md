@@ -2007,8 +2007,8 @@ warm-up clock (`mununu_fault_warm`, true from `--fault-warmup` cycles on) and a 
 (`mununu_fault_cnt`) gate the firing **structurally**: `fire_i = en_i ∧ warm ∧ (cnt + popcount(en) ≤ k)`,
 `cnt' = cnt + popcount(fire)` — the comparison one bit wider than the counter so it cannot wrap for any
 counter value an inductive engine considers. No BTOR2 `constraint` is used: the cube engines never read
-one, and in a game a constraint over an environment input would sit inside the controller's `∃`; the
-gating keeps the transition relation total and every engine sees the same model. The budget is global
+one, and in a game who breaks a constraint loses, so an injection outside the budget would lose the
+game instead of doing nothing; the gating keeps the transition relation total and every engine sees the same model. The budget is global
 (two sites fired in one cycle cost two); `REG:unbounded` lifts it; `:0` injects nothing.
 
 **Site selection.** `--fault REG[:k]` names them (`gen[1].q` is read as `gen$1.q`; a cut register, one
@@ -2087,6 +2087,20 @@ reports an extraction that failed instead of dropping it. The exact engine's cap
 bit cap. The two-player strategy and verdict now agree on what "the controller wins" means — every
 initial state is winning (a free initial value used to yield a controller strategy for an unrealizable
 game, PR C).
+
+**A `constraint` in a game: whoever breaks it loses** (mununu#1537). In a step the environment picks its
+inputs, then the controller picks its own. An input of the environment is legal when the controller has
+some answer that keeps every `constraint` of the file. The environment has to play a legal one, and the
+controller has to answer within the constraints. The verdict, the strategy, the counterstrategy, the
+starvation trace and `--discover-assumptions` all follow this, and so does `--fault`, where the attacker
+is the controller. Until this, the environment could win by breaking a constraint: `st' = c & !e` under
+`constraint !e` was `unrealizable`.
+
+In a state where **every** input breaks a constraint, the environment cannot move and the controller
+wins. Such a win says little about the design, so the report has a note, `the controller wins only
+because the environment is left with no legal input`, when the verdict depends on it. Check then that
+the constraints can be met in every state. An assumption shown by `--discover-assumptions` never rests
+on such a state.
 
 `btor2 verify --fault … --target` reports whether the attack it shows is the shallowest one
 (mununu#1257): `trace_shortest` is `true` when the member established it or native BMC re-derived

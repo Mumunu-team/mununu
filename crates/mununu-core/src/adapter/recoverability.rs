@@ -2304,6 +2304,18 @@ fn synthesize_env_strategy_assumption(
     })
 }
 
+/// mununu#1537 — the reach game on a model with an assumption applied is won, and not because the
+/// assumption leaves the environment no legal input in some state: an input held at a value that a
+/// `constraint` forbids would win every game.
+fn reach_is_won_within_the_constraints(model: &str, good: &str, controllable: &[&str]) -> bool {
+    use crate::adapter::btor2::symbolic_bitblast::{
+        exact_two_player_reach_realizable, exact_two_player_win_needs_a_stuck_environment,
+    };
+    exact_two_player_reach_realizable(model, good, controllable) == Ok(true)
+        && exact_two_player_win_needs_a_stuck_environment(model, good, false, controllable)
+            == Ok(false)
+}
+
 /// Capability B, Phase 2c (TWO-PLAYER) — discover an ENVIRONMENT ASSUMPTION under which the
 /// controllable-reachability GAME to `good` becomes REALIZABLE. When the controller cannot force `good`
 /// against a free adversary (`exact_two_player_strategy` returns an `EnvironmentCounterstrategy`), search
@@ -2408,8 +2420,7 @@ pub fn discover_game_env_assumption(
             // is exact/2-valued sound; the non-vacuity gate rejects a realizable-but-vacuous hold (good
             // unreachable or stuck-true under the assumption). The report stays CONDITIONAL — the caller
             // never lifts it to an unconditional realizable.
-            let realizable =
-                exact_two_player_reach_realizable(&pinned, good, controllable) == Ok(true);
+            let realizable = reach_is_won_within_the_constraints(&pinned, good, controllable);
             if realizable && let Some(notes) = good_nonvacuous_under(&pinned, &register, value) {
                 found.push(DiscoveredAssumption {
                     phi: format!("{name} == {c}"),
@@ -2456,7 +2467,8 @@ pub fn discover_game_fairness_assumption(
     use crate::adapter::btor2::ast::Node;
     use crate::adapter::btor2::concrete_oracle::OracleAtom;
     use crate::adapter::btor2::symbolic_bitblast::{
-        exact_two_player_buchi_realizable, exact_two_player_gr1_realizable,
+        exact_two_player_buchi_realizable,
+        exact_two_player_fairness_is_kept_within_the_constraints, exact_two_player_gr1_realizable,
     };
     const MAX_INPUT_BITS: u32 = 3; // ≤ 8 values — a narrow ack/enable, not a datapath
     const MAX_CANDIDATE_PINS: usize = 48;
@@ -2518,7 +2530,13 @@ pub fn discover_game_fairness_assumption(
             // CONDITIONAL — the caller never lifts it to an unconditional realizable.
             let realizable =
                 exact_two_player_gr1_realizable(btor2_content, good, &atom, controllable)
-                    == Ok(true);
+                    == Ok(true)
+                    && exact_two_player_fairness_is_kept_within_the_constraints(
+                        btor2_content,
+                        good,
+                        std::slice::from_ref(&atom),
+                        controllable,
+                    ) == Ok(true);
             if realizable
                 && let Some(notes) = good_nonvacuous_under(btor2_content, &register, value)
             {
@@ -2568,7 +2586,9 @@ fn discover_game_fairness_conjunction(
     use crate::adapter::btor2::concrete_oracle::OracleAtom;
     use crate::adapter::btor2::dep_graph::cone_leaf_nids;
     use crate::adapter::btor2::symbolic_bitblast::{
-        exact_two_player_buchi_realizable, exact_two_player_gr1_conjunction_realizable,
+        exact_two_player_buchi_realizable,
+        exact_two_player_fairness_is_kept_within_the_constraints,
+        exact_two_player_gr1_conjunction_realizable,
     };
     const MAX_INPUT_BITS: u32 = 3;
     const MAX_CONJ_BITS: u32 = 6; // ≤ 64 value-combinations; the νμ over k latches is pricier than a pin
@@ -2639,6 +2659,12 @@ fn discover_game_fairness_conjunction(
             .collect();
         exact_two_player_gr1_conjunction_realizable(btor2_content, good, &assumes, controllable)
             == Ok(true)
+            && exact_two_player_fairness_is_kept_within_the_constraints(
+                btor2_content,
+                good,
+                &assumes,
+                controllable,
+            ) == Ok(true)
     };
 
     // Search the product of the axes' value ranges for a WINNING full assumption set (all axes assumed).
@@ -2770,7 +2796,7 @@ fn discover_game_env_conjunction(
     // `Some(notes)` on a win: the gate's unconfirmed-path lines for THAT pin set (mununu#1175).
     let wins = |pins: &[(String, u64)]| -> Option<Vec<String>> {
         let (pinned, _) = pin_inputs_to_constants(btor2_content, pins);
-        (exact_two_player_reach_realizable(&pinned, good, controllable) == Ok(true))
+        reach_is_won_within_the_constraints(&pinned, good, controllable)
             .then(|| good_nonvacuous_under(&pinned, &register, value))
             .flatten()
     };
