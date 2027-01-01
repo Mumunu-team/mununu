@@ -55,7 +55,7 @@ mununu --strict sv verify-auto dut.sv --reset rst_n=low --pin en=0 --accept-stop
 - **Class:** `vacuous-pass` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Engines:** none for the stopped registers (the three-valued simulation of the BTOR2 model, a guard on the strict reading); `exact-symbolic` answers whether an assumption holds an input and whether a `disable iff` condition can be true.
 - **Tests:** `x1510_a_register_the_ties_stop_is_found_by_its_effect`, `x1510_a_holds_with_a_register_the_ties_stop_is_a_strict_unknown_until_accepted`, `x1510_a_register_an_assumption_over_time_stops_is_noted_and_not_withheld`, `x1510_a_reset_the_assumptions_remove_is_noted`, `x1510_the_reached_states_are_covered`.
-- **Measured:** with a linux binary of this change on SystemVerilog lifts. 997 RTL and BTOR2 runs: 59 moved from the build before, 49 of them from a strict `holds` to a strict `unknown` and 10 to `unknown` in both outcomes; no `unknown` became definite. 641 `sv verify-auto` runs with a pin or an assumption: 212 have a definite verdict as the right answer, and 10 of those, all `holds`, are now a strict `unknown`. None changes `outcome`.
+- **Measured:** with a linux binary of this change on SystemVerilog lifts. 997 RTL and BTOR2 runs: 57 moved from the build before, 47 of them from a strict `holds` to a strict `unknown` and 10 to `unknown` in both outcomes; no `unknown` became definite. 641 `sv verify-auto` runs with a pin or an assumption: 212 have a definite verdict as the right answer, and 8 of those, all `holds`, are now a strict `unknown`. None changes `outcome`.
 - **Image-sweep:** owed on the pull request's head.
 
 ## Not covered here

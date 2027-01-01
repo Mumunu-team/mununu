@@ -450,8 +450,8 @@ pub fn stopped_by_assumption_note(
     let mut said: Vec<String> = Vec::new();
     if !registers.is_empty() {
         said.push(format!(
-            "the applied assumptions keep registers that {} depends on still, with no input held \
-             at one value: {}",
+            "registers that {} depends on stay at one value under the applied assumptions, with \
+             no input held at one value: {}",
             shortened(names_of(rows), 5, ", "),
             shortened(registers.iter().map(|r| in_a_note(r)).collect(), 6, "; "),
         ));
