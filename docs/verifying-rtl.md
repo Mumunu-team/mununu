@@ -2097,9 +2097,12 @@ is the controller. Until this, the environment could win by breaking a constrain
 `constraint !e` was `unrealizable`.
 
 In a state where **every** input breaks a constraint, the environment cannot move and the controller
-wins. Such a win says little about the design, so the report has a note, `the controller wins only
-because the environment is left with no legal input`, when the verdict depends on it. Check then that
-the constraints can be met in every state. An assumption shown by `--discover-assumptions` never rests
+wins. Such a win says little about the design. When the verdict depends on it, `outcome` stays `holds`
+and `realizable` stays `true`, but `verdict.strict_outcome` is `unknown` and `--strict` exits `3`. The
+reason is in `no_legal_input`, in `notes` and in `strict_reason`: `the controller wins only because the
+environment is left with no legal input`. Check then that the constraints can be met in every state. A
+game that can also be won without such a state is a strict `holds`. Under `--fault` the same goes for an
+attack: `violated`, and strict `unknown` when it works only through such a state. An assumption shown by `--discover-assumptions` never rests
 on such a state.
 
 `btor2 verify --fault … --target` reports whether the attack it shows is the shallowest one

@@ -721,6 +721,46 @@ mod run_verdict_layer_tests {
         )
     }
 
+    /// mununu#1537 — the table of the CLI's `x1537_a_game_won_only_with_no_legal_input_is_a_strict_unknown`
+    /// over HTTP.
+    #[tokio::test]
+    async fn x1537_a_game_won_only_with_no_legal_input_is_a_strict_unknown_over_http() {
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/game_no_legal_input.json"
+        ))
+        .expect("the table");
+        for row in &rows {
+            let case = &row["case"];
+            let lines: Vec<&str> = row["btor2"]
+                .as_array()
+                .expect("lines")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            let (status, body) = post(
+                "/api/v1/btor2/game",
+                &json!({
+                    "content": lines.join("\n") + "\n", "good": row["good"],
+                    "objective": row["objective"], "controllable": row["controllable"],
+                    "faults": row["faults"], "fault_warmup": 0, "resets": ["rst=high"],
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            let verdict = &body[VERDICT_KEY];
+            assert_eq!(verdict["outcome"], row["outcome"], "{case}: {body}");
+            assert_eq!(
+                verdict["strict_outcome"], row["strict_outcome"],
+                "{case}: {body}"
+            );
+            let moved = row["outcome"] != row["strict_outcome"];
+            assert_eq!(body.get("no_legal_input").is_some(), moved, "{case}");
+            if moved {
+                assert_eq!(verdict["strict_reason"], body["no_legal_input"], "{case}");
+            }
+        }
+    }
+
     /// mununu#1520: every route that takes a formula refuses one whose fixpoint is not monotone,
     /// naming the variable and the formula, as a fault of the request. Evaluated, it did not
     /// come back: `mu X. (!X)` held a request until its time ran out.

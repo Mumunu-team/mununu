@@ -6288,7 +6288,8 @@ fn game_won_past_a_stuck_environment(
 
 /// The note a game report owes when the controller's win needs a state where the environment has no
 /// legal input ([`exact_two_player_win_needs_a_stuck_environment`]), one wording for the CLI and
-/// the API. `None` when the controller does not win or wins without one.
+/// the API: an entry of `notes`, and the report's `no_legal_input`, which the strict reading takes
+/// its reason from. `None` when the controller does not win or wins without one.
 pub fn game_stuck_environment_note(
     btor2_content: &str,
     good: &str,

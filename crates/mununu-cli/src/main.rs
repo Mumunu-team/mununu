@@ -4437,7 +4437,7 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
         exact_two_player_reach_realizable(&content, &args.good, &controllable)?
     };
     // mununu#1537 — a win that needs a state where every input breaks a `constraint`.
-    notes.extend(
+    let no_legal_input =
         mununu_core::adapter::btor2::symbolic_bitblast::game_stuck_environment_note(
             &content,
             &args.good,
@@ -4445,8 +4445,8 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
             &controllable,
             realizable,
             fault_label.is_some(),
-        ),
-    );
+        );
+    notes.extend(no_legal_input.clone());
     // STRATEGY extraction — the WINNER's strategy, best-effort (needs a STATE-register target, so it is
     // omitted for a combinational-output / relational `good`). `reach` = the reachability attractor
     // strategy (controller Mealy, or the env positional counterstrategy when unrealizable); `recurrence`
@@ -4487,6 +4487,10 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
     // mununu#1342 — what the posture held, and the note above (the same `notes` the API carries).
     if !notes.is_empty() {
         summary["notes"] = serde_json::json!(notes);
+    }
+    // The strict reading takes its reason from this member.
+    if let Some(why) = no_legal_input {
+        summary[mununu_core::run_verdict::NO_LEGAL_INPUT] = serde_json::Value::String(why);
     }
     if let Some(s) = &strategy {
         summary["strategy"] =
