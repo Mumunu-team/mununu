@@ -32,7 +32,7 @@
 - **Class:** `async-control-at-the-holding-edge` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1256_the_second_run_enables_every_flop_before_async2sync`, and in the image `e2e_x1530_an_asynchronous_control_acts_at_the_edge_where_the_register_holds`.
 - **Measured:** six designs (a reset, a reset with an enable, a load; each on both edges), two properties each. The previous binary had 11 of the 12 verdicts wrong; this one has none wrong. The expected verdicts were checked in simulation (iverilog, 200,000 random half periods per design).
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 158 passed, 0 failed, 0 CRASHED, on d33f9e2c9633c186f99f6f70c545d9a3aa7e1e42. The commits after it change documentation only.
 
 ## Not covered here
 
