@@ -301,10 +301,9 @@ pub struct TranslationReport {
     /// is true at every cycle leaves unchecked.
     pub property_disables: Vec<(String, String)>,
     /// mununu#1465 (round 6) — for a translated `assert` under a kept `disable iff`, the
-    /// question of whether one of its attempts can run to its end un-aborted, as
-    /// `(property name, formula)`: [`attempt_never_completes_formula`]. `sv verify-auto` asks
-    /// it of a row that holds; a property with no such question is not listed.
-    pub attempt_never_completes: Vec<(String, String)>,
+    /// questions of whether one of its attempts can run to its end un-aborted. `sv verify-auto`
+    /// asks them of a row that holds; a property with no such question is not listed.
+    pub attempt_questions: Vec<AttemptQuestions>,
     /// mununu#1465 (the ruling of 2026-12-31 on a masked failure) — for the same properties,
     /// the assertion with its `disable iff` taken away, as `(property name, formula)`:
     /// [`without_its_disable_formula`]. `sv verify-auto` asks it of a row that holds, to say
@@ -758,9 +757,12 @@ pub fn translate_ast_json_with_source(
                     .extend(own_disables.into_iter().map(|c| (name.clone(), c)));
                 // mununu#1465 — as the next: it reads the atoms the formula reads.
                 if let Some(question) = attempt_never_completes_formula(spec, kind) {
-                    report
-                        .attempt_never_completes
-                        .push((name.clone(), question));
+                    let matched = matched_attempt_never_completes_formula(spec);
+                    report.attempt_questions.push(AttemptQuestions {
+                        property: name.clone(),
+                        never_completes: question,
+                        matched_never_completes: matched,
+                    });
                 }
                 if let Some(question) = without_its_disable_formula(spec, kind) {
                     report.without_disable.push((name.clone(), question));
@@ -2417,10 +2419,9 @@ fn antecedent_never_formula(spec: &Value, kind: SvaKind) -> Option<String> {
 /// is whether an attempt can complete un-aborted, not whether some cycle is enabled) — the
 /// assertion with every boolean block of its body replaced by `false`, under its kept
 /// `disable iff` as the assertion itself carries it and the same `nu X. (… && [] X)` wrapper:
-/// "at every reachable cycle, the disable is true at a cycle the attempt that starts there
-/// looks at". `None` for a property with no kept `disable iff` at its top, for a `cover` or an
-/// `assume`, and for a body the per-block guard does not take (the assertion then keeps the
-/// first-cycle form, whose question is the one already asked: is the condition ever false).
+/// "at every reachable cycle, the disable is true at a cycle of the attempt that starts there"
+/// (any of its cycles, the ones at which it only waits included, mununu#1508). `None` for a
+/// property with no kept `disable iff` at its top, and for a `cover` or an `assume`.
 ///
 /// SOUNDNESS: it is the lowering the assertion is decided by, with the strongest body
 /// ([`super::assume_guarantee::with_every_block_false`]): when it holds on a model, the
@@ -2453,6 +2454,65 @@ fn attempt_never_completes_formula(spec: &Value, kind: SvaKind) -> Option<String
     let formula = format!("nu X. (({}) && [] X)", body(spec)?);
     crate::mu_calculus::parser::parse(&formula).ok()?;
     Some(formula)
+}
+
+/// mununu#1465, mununu#1508 — what is asked of an `assert` that holds under a kept
+/// `disable iff`, each answered on the model the row was decided on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptQuestions {
+    pub property: String,
+    /// Is every attempt aborted before its end ([`attempt_never_completes_formula`])?
+    pub never_completes: String,
+    /// `(question, no match)` for an implication that takes more than one cycle
+    /// ([`matched_attempt_never_completes_formula`]): is every attempt that matches the
+    /// antecedent aborted before its consequent is decided, and does none match at all
+    /// ([`antecedent_never_formula`], which has a finding of its own)?
+    pub matched_never_completes: Option<(String, String)>,
+}
+
+/// mununu#1508 — the assertion with its antecedent as written and `false` for every block of its
+/// consequent, under its kept `disable iff`: "each attempt that matches the antecedent is
+/// aborted before its consequent is decided" (`disable iff (st == 1) (st == 0 && go) |-> ##3 …`
+/// on a machine that goes from 0 to 1). With it the question that says there is no match.
+/// `None` for a property with no implication, and for one whose match and consequent are in one
+/// cycle (the two questions are then the same).
+///
+/// SOUNDNESS: it is the lowering the assertion is decided by, with the strongest consequent
+/// ([`super::assume_guarantee::with_every_block_false`]), so when it holds the assertion holds
+/// whatever its consequent says. The reader only withholds a HOLDS. Tests:
+/// `x1508_the_matched_attempt_question_keeps_the_antecedent`, and the rows in
+/// `x1508_a_holds_whose_every_match_is_aborted_is_withheld`.
+fn matched_attempt_never_completes_formula(spec: &Value) -> Option<(String, String)> {
+    fn strongest(spec: &Value) -> Option<String> {
+        if spec.get("kind").and_then(Value::as_str)? != "Binary" {
+            return None;
+        }
+        let (left, right) = (child(spec, "left").ok()?, child(spec, "right").ok()?);
+        let delay = match spec.get("op").and_then(Value::as_str)? {
+            "And" => return Some(format!("({} && {})", strongest(left)?, strongest(right)?)),
+            "OverlappedImplication" => "",
+            "NonOverlappedImplication" => "[] ",
+            _ => return None,
+        };
+        let consequent = consequent_expr(right).ok()?;
+        let consequent = super::assume_guarantee::with_every_block_false(&consequent).ok()?;
+        antecedent_implies_any(left, &format!("{delay}{consequent}")).ok()
+    }
+    fn body(spec: &Value) -> Option<String> {
+        match spec.get("kind").and_then(Value::as_str)? {
+            "Clocking" => body(child(spec, "expr").ok()?),
+            "DisableIff" => {
+                let cond = bool_expr(child(spec, "condition").ok()?).ok()?;
+                let strongest = strongest(child(spec, "expr").ok()?)?;
+                super::assume_guarantee::guard_with_disable(&strongest, &cond, false).ok()
+            }
+            _ => None,
+        }
+    }
+    let formula = format!("nu X. (({}) && [] X)", body(spec)?);
+    crate::mu_calculus::parser::parse(&formula).ok()?;
+    let no_match = antecedent_never_formula(spec, SvaKind::Assert)?;
+    (formula != no_match).then_some((formula, no_match))
 }
 
 /// mununu#1465 (the ruling of 2026-12-31 on a masked failure) — the assertion as if it had no
@@ -2497,10 +2557,7 @@ fn antecedent_never_body(spec: &Value) -> Option<String> {
                 None => {
                     let inner = antecedent_never_body(child(spec, "expr").ok()?)?;
                     let cond = bool_expr(cond_node).ok()?;
-                    Some(
-                        super::assume_guarantee::guard_with_disable(&inner, &cond, false)
-                            .unwrap_or_else(|_| format!("({cond} || {inner})")),
-                    )
+                    super::assume_guarantee::guard_with_disable(&inner, &cond, false).ok()
                 }
             }
         }
@@ -2661,18 +2718,15 @@ fn property_body_as(
                 disables.push(cond.clone());
             }
             // mununu#1281 — a disabled attempt of a `cover` is no hit: the cover asks for a
-            // run on which the body is seen and the disable is false at each cycle the body
-            // looks at — `(!D && B)` on the body as the cover reads it (`<>` steps), where an
+            // run on which the body is seen and the disable is false at each cycle of the match
+            // — `(!D && B)` on the body as the cover reads it (`<>` steps), where an
             // `assert` gets `(D || B)`. The universal guard on a cover (`EF (D || B)`) was
-            // reached wherever the disable was. A body that cannot be guarded so is refused:
-            // a first-cycle guard alone would count a hit disabled mid-way.
-            // SOUNDNESS: the guard sits on the boolean blocks, so it is exact when every cycle
-            // of the sequence has one (`a`, `a ##1 b ##1 c`). A cycle with no block (the gap of
-            // `b ##2 c`) would go unguarded, and a hit the standard disables there would count:
-            // a `reached` that is not one, the unsound direction for a cover (for an assert the
-            // same gap only makes the check stronger, mununu#705). Such a cover is refused.
-            // Tests: `x1281_a_kept_disable_excuses_an_assert_and_withholds_a_cover`,
-            // `x1281_a_cover_of_a_sequence_under_a_kept_disable_guards_every_cycle`.
+            // reached wherever the disable was. A body that cannot be guarded so is refused.
+            // SOUNDNESS: exact at every cycle of the match, a cycle with no block of its own
+            // included (the gap of `b ##2 c`, mununu#1508: a hit the disable aborts in the gap
+            // is no hit). Tests: `x1281_a_kept_disable_excuses_an_assert_and_withholds_a_cover`,
+            // `x1281_a_cover_of_a_sequence_under_a_kept_disable_guards_every_cycle`,
+            // `x1508_a_disable_at_any_cycle_of_an_attempt_aborts_it`.
             if cover {
                 // The reasons speak of the SystemVerilog, not of the formula.
                 let refused = || {
@@ -2684,19 +2738,18 @@ fn property_body_as(
                         .to_string()
                 };
                 let reached = cover_body(&inner)?;
-                if reached.contains("<> <>") {
-                    return Err(refused());
-                }
                 return super::assume_guarantee::guard_with_disable(&reached, &cond, true)
                     .map_err(|_| refused());
             }
-            // mununu#705 — the disable guards every boolean block at the cycle it is evaluated,
-            // not only the attempt's first (`assume_guarantee::guard_with_disable`). A body this
-            // cannot guard keeps the first-cycle form: stronger than SVA, never weaker.
-            Ok(
-                super::assume_guarantee::guard_with_disable(&inner, &cond, false)
-                    .unwrap_or_else(|_| format!("({cond} || {inner})")),
-            )
+            // mununu#1508 — the disable aborts the attempt at any of its cycles
+            // (`assume_guarantee::guard_with_disable`). No body this function writes is refused
+            // there; one that were would be a defect, and the assertion is then not translated
+            // rather than guarded at its first cycle alone.
+            super::assume_guarantee::guard_with_disable(&inner, &cond, false).map_err(|e| {
+                crate::adapter::owner::mununu_defect(&format!(
+                    "the `disable iff` could not be applied to every cycle of the property ({e})"
+                ))
+            })
         }
         // `a |-> <conseq>` / `a |=> <conseq>` — the antecedent is a boolean, a fixed-delay
         // `##` chain of booleans or a fixed `[*n]` repetition (XL.5, `antecedent_implies`);
@@ -5435,6 +5488,64 @@ mod tests {
         }
     }
 
+    /// mununu#1508 — the question of a matched attempt keeps the antecedent and has `false` for
+    /// each block of the consequent; a property with no antecedent, or one whose match and
+    /// consequent are in one cycle, has none.
+    #[test]
+    fn x1508_the_matched_attempt_question_keeps_the_antecedent() {
+        let nv = |n: &str| serde_json::json!({"kind": "NamedValue", "symbol": format!("1 {n}")});
+        let simple = |n: &str| serde_json::json!({"kind": "Simple", "expr": nv(n)});
+        let later = |n: &str, by: u64| serde_json::json!({"kind": "SequenceConcat", "elements": [ante_el(n, by, by, None)]});
+        let imp = |op: &str, r: Value| serde_json::json!({"kind": "Binary", "op": op, "left": simple("a"), "right": r});
+        let and = |l: Value, r: Value| serde_json::json!({"kind": "Binary", "op": "And", "left": l, "right": r});
+        let two = || imp("OverlappedImplication", later("c", 2));
+        let next = || imp("NonOverlappedImplication", simple("c"));
+        let q_two = "(((!(((!(d)) && a))) || [] (d || [] (d || false))))";
+        let cases: Vec<(&str, Value, Option<&str>)> = vec![
+            ("a |-> ##2 c", two(), Some(q_two)),
+            (
+                "a |=> c",
+                next(),
+                Some("((!(((!(d)) && a))) || [] (d || false))"),
+            ),
+            (
+                "(a |-> ##2 c) and (a |=> c)",
+                and(two(), next()),
+                Some(
+                    "(((!(((!(d)) && a))) || [] (d || [] (d || false))) \
+                     && ((!(((!(d)) && a))) || [] (d || false)))",
+                ),
+            ),
+            ("a |-> c", imp("OverlappedImplication", simple("c")), None),
+            ("##2 c", later("c", 2), None),
+            ("(a |=> c) and c", and(next(), simple("c")), None),
+        ];
+        let normal = |t: &str| crate::mu_calculus::parser::parse(t).expect("parses");
+        for (what, body, question) in cases {
+            let spec = serde_json::json!({"kind": "Clocking", "expr":
+                {"kind": "DisableIff", "condition": nv("d"), "expr": body}});
+            let got = matched_attempt_never_completes_formula(&spec);
+            assert_eq!(
+                got.as_ref().map(|(q, _)| normal(q)),
+                question.map(|q| normal(&format!("nu X. (({q}) && [] X)"))),
+                "{what}"
+            );
+            if let Some((_, no_match)) = got {
+                assert_eq!(
+                    Some(no_match),
+                    antecedent_never_formula(&spec, SvaKind::Assert),
+                    "{what}"
+                );
+            }
+            // No `disable iff`: no question.
+            assert_eq!(
+                matched_attempt_never_completes_formula(&body),
+                None,
+                "{what}"
+            );
+        }
+    }
+
     /// mununu#1465 — the assertion without its `disable iff` is what the same body translates to
     /// with none written. What varies is the shape of the body.
     #[test]
@@ -5964,9 +6075,318 @@ mod tests {
         );
     }
 
-    /// A 3-bit counter `cnt` (init 0, +1 mod 8) and registers `a`, `b`, `c` with
-    /// `x(t) = mask_x bit (t mod 8)`: init = bit 0, next = bit `(cnt + 1) mod 8`.
-    fn periodic_design(masks: &[u8; 3]) -> String {
+    /// mununu#1508 — the class: an attempt under a `disable iff` is aborted by a disable at any
+    /// of its cycles, its first and the ones at which it only waits included. What varies is
+    /// where the property spends its cycles: the shape of the body, over every form the
+    /// translator emits (`##N`, `##[m:n]`, `|=>` with a delayed consequent, a sequence on
+    /// either side, a repetition, a ranged antecedent, `throughout`, the `until` family,
+    /// `always`, `nexttime`, `s_eventually`, `and`), and the kind (`assert`, `assume`, `cover`).
+    /// The disable falls anywhere: random 8-periodic runs of `a`, `b`, `c`, `d`.
+    ///
+    /// | the kind | an attempt that meets `d` |
+    /// |---|---|
+    /// | `assert` | cannot fail from there on; a failure in an earlier cycle stands |
+    /// | `assume` | restricts nothing from there on |
+    /// | `cover` | is no hit, unless its match ended before |
+    ///
+    /// The expected answer is read off the body WITHOUT the disable, which the other
+    /// differentials check, on the run cut at the first `d`: an attempt fails when what is seen
+    /// before the cut already refutes it, and is a hit when it already completes it.
+    #[test]
+    fn x1508_a_disable_at_any_cycle_of_an_attempt_aborts_it() {
+        use crate::adapter::btor2::assume_monitor::{
+            ASSUME_OK_SYMBOL, AssumeSpec, assume_shape, emit_assume_ok_monitor,
+        };
+        use crate::adapter::btor2::symbolic_bitblast::{ExactVerdict, exact_symbolic_verdict};
+        use crate::mu_calculus::{Formula, Node, NodeId};
+        let nv = |n: &str| serde_json::json!({"kind": "NamedValue", "symbol": format!("{} {n}", n.as_bytes()[0]), "type": "logic"});
+        let simple = |n: &str| serde_json::json!({"kind": "Simple", "expr": nv(n)});
+        let seq = |els: &[(&str, u64, u64)]| {
+            let elements: Vec<Value> = els
+                .iter()
+                .map(|(n, lo, hi)| ante_el(n, *lo, *hi, None))
+                .collect();
+            serde_json::json!({"kind": "SequenceConcat", "elements": elements})
+        };
+        let rep = |n: &str, lo: u64, hi: u64| ante_el(n, 0, 0, Some((lo, hi)))["sequence"].clone();
+        let bin = |op: &str, l: Value, r: Value| serde_json::json!({"kind": "Binary", "op": op, "left": l, "right": r});
+        let now = |l: Value, r: Value| bin("OverlappedImplication", l, r);
+        let next = |l: Value, r: Value| bin("NonOverlappedImplication", l, r);
+        let un = |op: &str, e: Value| serde_json::json!({"kind": "Unary", "op": op, "expr": e});
+        let from = |lo: u64| {
+            serde_json::json!({"kind": "SequenceConcat", "elements": [
+                {"sequence": simple("b"), "min": lo, "max": "$"}]})
+        };
+        let bodies: Vec<(&str, Value)> = vec![
+            ("b", simple("b")),
+            ("a |-> b", now(simple("a"), simple("b"))),
+            ("a |=> b", next(simple("a"), simple("b"))),
+            ("a |-> ##2 b", now(simple("a"), seq(&[("b", 2, 2)]))),
+            ("a |-> ##3 b", now(simple("a"), seq(&[("b", 3, 3)]))),
+            ("a |=> ##1 b", next(simple("a"), seq(&[("b", 1, 1)]))),
+            ("a |=> ##2 b", next(simple("a"), seq(&[("b", 2, 2)]))),
+            ("a |-> ##[1:3] b", now(simple("a"), seq(&[("b", 1, 3)]))),
+            ("a |-> ##[2:3] b", now(simple("a"), seq(&[("b", 2, 3)]))),
+            (
+                "a |=> b ##1 c",
+                next(simple("a"), seq(&[("b", 0, 0), ("c", 1, 1)])),
+            ),
+            (
+                "a |-> b ##2 c",
+                now(simple("a"), seq(&[("b", 0, 0), ("c", 2, 2)])),
+            ),
+            (
+                "a |-> ##1 b ##[1:2] c",
+                now(simple("a"), seq(&[("b", 1, 1), ("c", 1, 2)])),
+            ),
+            (
+                "a ##2 b |-> c",
+                now(seq(&[("a", 0, 0), ("b", 2, 2)]), simple("c")),
+            ),
+            (
+                "a ##2 b |-> ##2 c",
+                now(seq(&[("a", 0, 0), ("b", 2, 2)]), seq(&[("c", 2, 2)])),
+            ),
+            ("##1 a |=> c", next(seq(&[("a", 1, 1)]), simple("c"))),
+            (
+                "a ##[1:2] b |=> c",
+                next(seq(&[("a", 0, 0), ("b", 1, 2)]), simple("c")),
+            ),
+            ("a[*3] |=> ##1 c", next(rep("a", 3, 3), seq(&[("c", 1, 1)]))),
+            ("a |=> b[*3]", next(simple("a"), rep("b", 3, 3))),
+            (
+                "(a or c) |=> ##1 b",
+                next(bin("Or", simple("a"), simple("c")), seq(&[("b", 1, 1)])),
+            ),
+            ("##2 b", seq(&[("b", 2, 2)])),
+            ("a ##2 b", seq(&[("a", 0, 0), ("b", 2, 2)])),
+            (
+                "a ##1 b ##2 c",
+                seq(&[("a", 0, 0), ("b", 1, 1), ("c", 2, 2)]),
+            ),
+            (
+                "(a |-> ##2 b) and (c |=> b)",
+                bin(
+                    "And",
+                    now(simple("a"), seq(&[("b", 2, 2)])),
+                    next(simple("c"), simple("b")),
+                ),
+            ),
+            (
+                "a |-> c throughout ##2 b",
+                now(
+                    simple("a"),
+                    bin("Throughout", simple("c"), seq(&[("b", 2, 2)])),
+                ),
+            ),
+            (
+                "a |=> b until c",
+                next(simple("a"), bin("Until", simple("b"), simple("c"))),
+            ),
+            (
+                "a |-> ##1 (b s_until c)",
+                next(simple("a"), bin("SUntil", simple("b"), simple("c"))),
+            ),
+            (
+                "a |-> b until_with c",
+                now(simple("a"), bin("UntilWith", simple("b"), simple("c"))),
+            ),
+            (
+                "a |=> nexttime b",
+                next(simple("a"), un("NextTime", simple("b"))),
+            ),
+            (
+                "a |-> always ##2 b",
+                now(simple("a"), un("Always", seq(&[("b", 2, 2)]))),
+            ),
+            (
+                "a |-> s_eventually b",
+                now(simple("a"), un("SEventually", simple("b"))),
+            ),
+            ("a |-> ##[2:$] b", now(simple("a"), from(2))),
+        ];
+
+        /// The body at cycle `t`, on what is seen before `cut`: `None` when that does not say.
+        struct Seen<'a> {
+            f: &'a Formula,
+            sig: &'a dyn Fn(&str, usize) -> bool,
+            cut: usize,
+        }
+        impl Seen<'_> {
+            fn at(
+                &self,
+                id: NodeId,
+                t: usize,
+                fuel: usize,
+                bound: &mut Vec<(String, NodeId, bool)>,
+            ) -> Option<bool> {
+                if t >= self.cut {
+                    return None;
+                }
+                match self.f.node(id) {
+                    Node::True => Some(true),
+                    Node::False => Some(false),
+                    Node::Predicate(p) => Some((self.sig)(p, t)),
+                    Node::Not(a) => self.at(*a, t, fuel, bound).map(|v| !v),
+                    Node::And(a, b) => {
+                        match (self.at(*a, t, fuel, bound), self.at(*b, t, fuel, bound)) {
+                            (Some(false), _) | (_, Some(false)) => Some(false),
+                            (Some(true), Some(true)) => Some(true),
+                            _ => None,
+                        }
+                    }
+                    Node::Or(a, b) => {
+                        match (self.at(*a, t, fuel, bound), self.at(*b, t, fuel, bound)) {
+                            (Some(true), _) | (_, Some(true)) => Some(true),
+                            (Some(false), Some(false)) => Some(false),
+                            _ => None,
+                        }
+                    }
+                    Node::Modal { target, .. } => self.at(*target, t + 1, fuel, bound),
+                    Node::Mu { var, body } | Node::Nu { var, body } => {
+                        let greatest = matches!(self.f.node(id), Node::Nu { .. });
+                        bound.push((self.f.var(*var).name.clone(), *body, greatest));
+                        let v = self.at(*body, t, fuel, bound);
+                        bound.pop();
+                        v
+                    }
+                    // A run of period 8 has said everything of a recursion after two periods.
+                    Node::Variable(v) => {
+                        let name = &self.f.var(*v).name;
+                        let (_, body, greatest) = bound
+                            .iter()
+                            .rev()
+                            .find(|(n, _, _)| n == name)
+                            .expect("bound")
+                            .clone();
+                        if fuel == 0 {
+                            Some(greatest)
+                        } else {
+                            self.at(body, t, fuel - 1, bound)
+                        }
+                    }
+                }
+            }
+        }
+        let at = |f: &Formula, t: usize, cut: usize, sig: &dyn Fn(&str, usize) -> bool| {
+            Seen { f, sig, cut }.at(f.root(), t, 16, &mut Vec::new())
+        };
+
+        let mut seed: u32 = 0x1231_2026;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as u8
+        };
+        let (mut covers, mut assumes) = (0, 0);
+        let mut one_sided = Vec::new();
+        for (what, body) in &bodies {
+            let spec =
+                serde_json::json!({"kind": "DisableIff", "condition": nv("d"), "expr": body});
+            for kind in [SvaKind::Assert, SvaKind::Assume, SvaKind::Cover] {
+                let cover = kind == SvaKind::Cover;
+                let plain = match property_body_as(body, &mut Vec::new(), cover) {
+                    Ok(b) if cover => cover_body(&b),
+                    other => other,
+                };
+                let whole = translate_one(&spec, kind, &mut Vec::new());
+                // What is translated without the disable is translated with it.
+                let (Ok(plain), Ok(whole)) = (&plain, &whole) else {
+                    assert!(cover, "{what}: {plain:?} {whole:?}");
+                    continue;
+                };
+                let guarded = property_body_as(&spec, &mut Vec::new(), cover).expect(what);
+                let parse = |t: &str| crate::mu_calculus::parser::parse(t).expect("parses");
+                let (plain, guarded, whole) = (parse(plain), parse(&guarded), parse(whole));
+                let shape = (kind == SvaKind::Assume)
+                    .then(|| assume_shape(&whole))
+                    .flatten();
+                covers += usize::from(cover);
+                assumes += usize::from(shape.is_some());
+                let (mut yes, mut no) = (0, 0);
+                for round in 0..400 {
+                    // One run in five never has `b`, and one in three never the disable: an
+                    // eventuality fails on no other. One in seven has `a`, `b` and `c` at
+                    // every cycle: a sequence asserted with no antecedent fails on the rest.
+                    let (some_b, some_d) = (round % 5 != 0, round % 3 != 0);
+                    let all = if round % 7 == 3 { 0xff } else { 0 };
+                    let masks = [
+                        rnd() | rnd() | all,
+                        ((rnd() | rnd()) * u8::from(some_b)) | all,
+                        rnd() | rnd() | all,
+                        (rnd() & rnd() & rnd()) * u8::from(some_d),
+                    ];
+                    let sig = |n: &str, t: usize| {
+                        masks[(n.as_bytes()[0] - b'a') as usize] >> (t % 8) & 1 == 1
+                    };
+                    // `true`: the attempt fails (an assert, an assume), is a hit (a cover).
+                    let decided = |t: usize| {
+                        let cut = (t..t + 8).find(|&k| sig("d", k)).unwrap_or(usize::MAX);
+                        at(&plain, t, cut, &sig) == Some(cover)
+                    };
+                    for t in 0..8 {
+                        assert_eq!(
+                            at(&guarded, t, usize::MAX, &sig) == Some(cover),
+                            decided(t),
+                            "{kind:?} {what}, attempt at {t}, a b c d = {masks:?}"
+                        );
+                    }
+                    let some = (0..8).any(decided);
+                    if some {
+                        yes += 1
+                    } else {
+                        no += 1
+                    }
+                    if round >= 6 {
+                        continue;
+                    }
+                    let model = periodic_design(&masks);
+                    let verdict = |m: &str, f: &Formula| {
+                        exact_symbolic_verdict(m, f).expect("the exact engine decides")
+                            == ExactVerdict::Holds
+                    };
+                    assert_eq!(verdict(&model, &whole), some == cover, "{kind:?} {what}");
+                    // The assumption as it is applied: broken at some cycle iff an attempt fails.
+                    if let Some(shape) = shape {
+                        let (monitored, applied) = emit_assume_ok_monitor(
+                            &model,
+                            &[(
+                                &whole,
+                                AssumeSpec {
+                                    shape,
+                                    hold_after: 0,
+                                    arm_after: 0,
+                                },
+                            )],
+                            false,
+                        )
+                        .expect("the monitor");
+                        assert_eq!(applied, vec![None], "{what}");
+                        assert_eq!(
+                            verdict(
+                                &monitored,
+                                &parse(&format!("nu X. (({ASSUME_OK_SYMBOL}) && [] X)"))
+                            ),
+                            !some,
+                            "assume {what}, a b c d = {masks:?}"
+                        );
+                    }
+                }
+                // A `cover` of an implication is hit by any cycle with no antecedent.
+                if yes == 0 || (!cover && no == 0) {
+                    one_sided.push(format!("{kind:?} {what}: {yes} / {no}"));
+                }
+            }
+        }
+        assert!(
+            one_sided.is_empty(),
+            "the runs show one answer: {one_sided:?}"
+        );
+        assert!(covers >= 5 && assumes >= 5, "{covers} / {assumes}");
+    }
+
+    /// A 3-bit counter `cnt` (init 0, +1 mod 8) and registers `a`, `b`, `c` (`d`, as many as there
+    /// are masks) with `x(t) = mask_x bit (t mod 8)`: init = bit 0, next = bit `(cnt + 1) mod 8`.
+    fn periodic_design(masks: &[u8]) -> String {
         let mut l = vec![
             "1 sort bitvec 1".to_string(),
             "2 sort bitvec 3".to_string(),
@@ -5988,7 +6408,7 @@ mod tests {
             eq.push(nid + 1);
             nid += 2;
         }
-        for (i, name) in ["a", "b", "c"].iter().enumerate() {
+        for (i, name) in ["a", "b", "c", "d"].iter().take(masks.len()).enumerate() {
             let bit = |t: usize| if masks[i] >> t & 1 == 1 { 10 } else { 9 };
             let st = nid;
             l.push(format!("{st} state 1 {name}"));
@@ -6581,14 +7001,14 @@ mod tests {
         assert_eq!(cover_body(&guarded).expect("already a cover body"), guarded);
         crate::mu_calculus::parser::parse(&format!("mu X. (({guarded}) || <> X)")).expect("parses");
 
-        let refused = property_body_as(&chain(2), &mut Vec::new(), true)
-            .expect_err("the gap cycle cannot be guarded");
-        assert!(
-            refused.contains("a mununu limitation") && refused.contains("drop the `disable iff`"),
-            "{refused}"
+        // A cycle with nothing to look at (the gap of `##2`) is guarded as the others are
+        // (mununu#1508); it was refused.
+        let gap = property_body_as(&chain(2), &mut Vec::new(), true).expect("guarded in the gap");
+        assert_eq!(
+            gap,
+            "(((!(d)) && a) && <> (((!(d)) && b) && <> ((!(d)) && <> ((!(d)) && c))))"
         );
-        // The same sequence as an assert is kept: there the gap only makes the check stronger.
-        property_body_as(&chain(2), &mut Vec::new(), false).expect("an assert takes the guard");
+        crate::mu_calculus::parser::parse(&format!("mu X. (({gap}) || <> X)")).expect("parses");
     }
 
     /// mununu#1281 — a `disable iff` anywhere in the property is the property's own: the one a
