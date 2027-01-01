@@ -1229,6 +1229,9 @@ pub struct Clts<S: IdStorage = DefaultStateIdx, L: IdStorage = DefaultLabelIdx> 
     /// The alphabet symbols this CLTS carries without classifying them (a CTXDSL automaton's
     /// `alphabet { label x; }`): see [`CltsBuilder::declare_unclassified`].
     unclassified_symbols: HashSet<String>,
+    /// The labels that stand for the moves of both players together: see
+    /// [`CltsBuilder::set_label_of_both_players`].
+    labels_of_both_players: HashSet<LabelId<L>>,
     /// Pre-computed groups of transitions by uncontrollable labels, per state.
     ///
     /// For each state, this maps a canonical key (sorted vector of uncontrollable label IDs)
@@ -1417,6 +1420,12 @@ impl<S: IdStorage, L: IdStorage> Clts<S, L> {
     /// Returns the controllability classification for a label.
     pub fn label_controllability(&self, label: LabelId<L>) -> Option<LabelControllability> {
         self.label_controllability.get(&label).copied()
+    }
+
+    /// Whether `label` stands for the moves of both players together: see
+    /// [`CltsBuilder::set_label_of_both_players`].
+    pub fn is_label_of_both_players(&self, label: LabelId<L>) -> bool {
+        self.labels_of_both_players.contains(&label)
     }
 
     /// Returns the set of uncontrollable label IDs.
@@ -1935,6 +1944,9 @@ impl Clts<DefaultStateIdx, DefaultLabelIdx> {
                     if let Some(ctrl) = self.label_controllability(label_id) {
                         builder.set_label_controllability(new_label_id, ctrl);
                     }
+                    if self.is_label_of_both_players(label_id) {
+                        builder.set_label_of_both_players(new_label_id);
+                    }
                     new_labels.push(new_label_id);
                 }
                 builder.transition_ids_with_modality(
@@ -2000,6 +2012,8 @@ pub struct CltsBuilder<S: IdStorage = DefaultStateIdx, L: IdStorage = DefaultLab
     declared_labels: HashSet<LabelId<L>>,
     /// See [`CltsBuilder::declare_unclassified`].
     unclassified_symbols: HashSet<String>,
+    /// See [`CltsBuilder::set_label_of_both_players`].
+    labels_of_both_players: HashSet<LabelId<L>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2390,6 +2404,15 @@ impl<S: IdStorage, L: IdStorage> CltsBuilder<S, L> {
         self
     }
 
+    /// Say that `label` stands for the moves of both players together, so that the model does not
+    /// tell which of its transitions the controller can choose (mununu#1519). The `step` of a
+    /// predicate cube is one: it is every valuation of every input. A `ctrl` guard over such a
+    /// label has a definite answer only where every split of the moves gives the same one.
+    pub fn set_label_of_both_players(&mut self, label: LabelId<L>) -> &mut Self {
+        self.labels_of_both_players.insert(label);
+        self
+    }
+
     /// mununu#592 — declare `label` part of this CLTS's alphabet whether or not a transition
     /// uses it. The alphabet sets are otherwise built from the transitions, so a label an
     /// automaton DECLARES (a CTXDSL `controllable { label x; }`) but never offers would vanish —
@@ -2439,6 +2462,8 @@ impl<S: IdStorage, L: IdStorage> CltsBuilder<S, L> {
         }
         self.unclassified_symbols
             .extend(source.unclassified_symbols().iter().cloned());
+        self.labels_of_both_players
+            .extend(source.labels_of_both_players.iter().copied());
         self
     }
 
@@ -2624,6 +2649,7 @@ impl<S: IdStorage, L: IdStorage> CltsBuilder<S, L> {
             controllable_alphabet,
             internal_alphabet,
             unclassified_symbols: self.unclassified_symbols,
+            labels_of_both_players: self.labels_of_both_players,
             uncontrollable_groups,
         })
     }
@@ -2645,6 +2671,7 @@ impl<S: IdStorage, L: IdStorage> Default for CltsBuilder<S, L> {
             label_controllability: HashMap::new(),
             declared_labels: HashSet::new(),
             unclassified_symbols: HashSet::new(),
+            labels_of_both_players: HashSet::new(),
         }
     }
 }

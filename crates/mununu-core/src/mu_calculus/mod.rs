@@ -459,18 +459,28 @@ pub fn cube_modality_soundness_warnings(
             ModalKind::Diamond => "<>",
         };
         if guard.control != Control::All {
-            out.push(format!(
-                "{op} modality with ctrl={} over a predicate cube: the per-player \
-                 (controller × environment) 3-valued game semantics is SOUND \
-                 (de Alfaro–Godefroid–Jagadeesan LICS 2004; the controllability arms are \
-                 evaluated by the per-player rule). BUT over a \
-                 plain *verification* cube the controllability partition is a build-time \
-                 default (the lone `step` label is Controllable-by-default), so a \
-                 controllability verdict is only MEANINGFUL over a controllability-aware \
-                 cube with declared controllable inputs. Use a bare {op} for plain \
-                 verification.",
-                guard.control.as_str()
-            ));
+            let split = cube_labels
+                .iter()
+                .any(|l| l.starts_with("env_c") || l.starts_with("ctrl_c"));
+            out.push(if split {
+                format!(
+                    "{op} modality with ctrl={} over a predicate cube whose steps name the \
+                     controller's inputs: the cube has no transition that is surely there, so the \
+                     answer is often undecided. This is a mununu limitation; nothing in the \
+                     design changes it.",
+                    guard.control.as_str()
+                )
+            } else {
+                format!(
+                    "{op} modality with ctrl={} over a predicate cube: one step of the cube \
+                     stands for every value of every input, the controller's and the \
+                     environment's, also when controllable inputs are declared. The answer is \
+                     definite only where it is the same for every split of the inputs, and \
+                     undecided otherwise. This is a mununu limitation; nothing in the design \
+                     changes it. Use a bare {op} to ask about every step or some step.",
+                    guard.control.as_str()
+                )
+            });
         }
         for lbl in &guard.labels {
             if !cube_labels.contains(lbl.as_str()) {
@@ -779,13 +789,19 @@ mod tests {
             "alternation-free bare safety is in-fragment"
         );
 
-        // Controllability ⇒ semantics SOUND (PO-3 / R.6.8 closed), but the
-        // partition is meaningful only over a controllability-aware cube — still
-        // one advisory warning.
+        // Controllability ⇒ one advisory warning, which says what the cube's step stands for.
         let w = warn("[ (ctrl = controllable) ] p");
         assert_eq!(w.len(), 1, "one ctrl warning: {w:?}");
         assert!(
-            w[0].contains("SOUND") && w[0].contains("per-player") && w[0].contains("MEANINGFUL")
+            w[0].contains("the same for every split of the inputs"),
+            "{w:?}"
+        );
+        let split: std::collections::HashSet<&str> = ["env_c0", "ctrl_c0"].into_iter().collect();
+        let f = parser::parse("[ (ctrl = controllable) ] p").expect("parse");
+        let w = cube_modality_soundness_warnings(&f, &split);
+        assert!(
+            w.len() == 1 && w[0].contains("no transition that is surely there"),
+            "{w:?}"
         );
 
         // A step bound is the step repeated (mununu#1519): in the fragment as the step is.

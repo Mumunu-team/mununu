@@ -149,17 +149,17 @@ soundness warning in the `warnings` channel:
 
 | Out-of-fragment form | Warning |
 |---|---|
-| controllability `<(ctrl=controllable)>` / `[(ctrl=environment)]` | per-player game semantics is **unaudited** (awaits the R.6.8 per-player audit) — not a sound *definite* controllability verdict |
+| controllability (`ctrl = controllable`, `ctrl = environment`) | one step of the cube stands for every value of every input, the controller's and the environment's, also with `--controllable`. The answer is definite only where it is the same for every split of the inputs, and undecided otherwise |
 | label-specific `<a>` on a non-cube label | **vacuous** — the cube collapses every concrete action onto its own label |
 
 For example, running a `<(ctrl=controllable)>` property over a cube prints:
 
 ```
 warnings:
-  - adapter/btor2/cegar (PO-2 cube-modal soundness): <> modality with
-    ctrl=Controllable over a predicate cube: the per-player (controller ×
-    environment) game semantics is UNAUDITED (PO-3 / R.6.8; …) — this is NOT a
-    sound definite controllability verdict. …
+  - adapter/btor2/cegar (cube-modal soundness): <> modality with
+    ctrl=controllable over a predicate cube: one step of the cube stands for
+    every value of every input, the controller's and the environment's, also
+    when controllable inputs are declared. …
 ```
 
 ## Worked example — Caliptra boot-FSM (CWE-1245)

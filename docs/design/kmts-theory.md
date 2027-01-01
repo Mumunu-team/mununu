@@ -394,6 +394,8 @@ The fix wires the per-player rule onto the production path. `KleeneDom::modal_im
 
 **Update (mununu#1519).** Two things changed. A step bound is the step repeated, for every `ctrl`, so PO-4 is closed and a bound adds no caveat of its own. And `[(ctrl = controllable)]` reads the controller's move as the maintainer's rulings define it (mununu#1469, mununu#1485): the move is a label set, good when **every** edge under it is good (`R_may` for the definite bound, `R_must` for the possible one), and a state with a move of the environment may be left to it. The rule above took one good edge, which over-claimed a definite `T` for a label with a good and a bad edge. `spec_oracle` carries the same rule, and `x1519_a_definite_controllable_step_is_the_step_of_every_completion` checks each definite answer on every model that the edges stand for.
 
+The per-player rule needs labels that say who moves. The `step` of a predicate cube does not: one step of the cube stands for every value of every input, the controller's and the environment's, also with `--controllable`. It was read as one move of the controller, so one good successor was a definite `T`. The lift now marks the label (`CltsBuilder::set_label_of_both_players`), and a `ctrl` guard over it is definite only where every split of the inputs gives the same answer.
+
 ### §7.6 Controllability-aware refinement (CEGAR)
 
 The refinement loop (R.5) consumes the failure subgame — the `MayOnly` edges reachable from `KleeneBot` positions — to choose predicates to split. Made controllability-aware, the `KleeneBot`s of §7.2 split into two refinement *directions* that pick different predicates:

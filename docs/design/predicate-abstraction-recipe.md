@@ -304,7 +304,7 @@ on the `warnings` channel across all three surfaces) emits a soundness warning �
 
 | Modal form over a cube | Why warned | Obligation |
 |---|---|---|
-| `ctrl = controllable \| environment` | semantics is now **sound** (per-player de Alfaro–Godefroid–Jagadeesan LICS 2004 rule, **PO-3 / R.6.8 CLOSED 2026-06-23** — `evaluate_tri` routes the controllability arms through `modal_trit_from_target`); the advisory remains because over a *plain verification* cube the controllability partition is a build-time default (the lone `step` label is `Controllable`-by-default) and is meaningful only over a controllability-aware (R.6.6) cube | none (advisory only; sound) |
+| `ctrl = controllable \| environment` | one step of the cube stands for every value of every input, the controller's and the environment's, also with `--controllable`, so the cube does not say who chooses. The answer is definite only where it is the same for every split of the inputs, and `⊥` otherwise (mununu#1519, `x1519_a_ctrl_step_over_a_cube_is_right_for_every_design`) | none (sound, and often `⊥`) |
 | label-specific on a non-cube label | the cube collapses every concrete action onto its own label(s) ⇒ vacuous (`<step>` over a single-`step` cube `==` bare ⇒ no warning) | (expressiveness boundary; no proof possible) |
 
 **Honest verdict semantics (Claims Integrity).** Because `may` over-approximates,

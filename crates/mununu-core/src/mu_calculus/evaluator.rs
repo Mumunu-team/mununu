@@ -1347,6 +1347,40 @@ fn modal_trit_core(
     }
 }
 
+/// What [`modal_trit_core`] answers for a `ctrl` guard, whichever player owns which move, in a
+/// state where a label stands for the moves of both
+/// ([`crate::clts::CltsBuilder::set_label_of_both_players`]). `edges` are the transitions inside
+/// the guard; `all_inside` says that they are all the transitions of the state.
+///
+/// True where every transition is inside the guard and good, and there is one (the controllable
+/// box asks for nothing where there is none); false where no transition can be good and there is
+/// one. Between the two the answer depends on the split.
+///
+// SOUNDNESS: under every split of the moves, a step that only meets good transitions is won by
+// the player that wants it, and one that meets none is lost. The split may also be inside one
+// step (the environment picks its inputs, then the controller its own). Measured on every 1-bit
+// design with one input of each player: `x1519_a_ctrl_step_over_a_cube_is_right_for_every_design`.
+fn modal_trit_of_both_players(
+    kind: ModalKind,
+    control: Control,
+    edges: &[EdgeFacts],
+    all_inside: bool,
+) -> super::trit::Trit {
+    use super::trit::Trit;
+    let surely_moves = edges.iter().any(|e| e.is_must);
+    let asks_for_no_move = (kind, control) == (ModalKind::Box, Control::Controllable);
+    if all_inside && (surely_moves || asks_for_no_move) && edges.iter().all(|e| e.reaches_must) {
+        Trit::True
+    } else if surely_moves
+        && (all_inside || kind == ModalKind::Diamond)
+        && !edges.iter().any(|e| e.reaches_may)
+    {
+        Trit::False
+    } else {
+        Trit::Unknown
+    }
+}
+
 struct EvalContext<'a, S, L>
 where
     S: IdStorage,
@@ -3232,7 +3266,13 @@ where
             edges.clear();
             labels.clear();
             let mut waits = (false, false);
+            let (mut of_both, mut transitions) = (false, 0);
             for transition in self.clts.outgoing(state) {
+                transitions += 1;
+                of_both |= transition
+                    .labels()
+                    .iter()
+                    .any(|&l| self.clts.is_label_of_both_players(l));
                 let controllable = transition.is_controllable(self.clts);
                 let is_must = !matches!(
                     transition.modality(),
@@ -3261,7 +3301,12 @@ where
                     reaches_may: transition_target_in_set_diamond(transition, &may_set), // ANY
                 });
             }
-            match modal_trit_core(kind, guard.control, &edges, waits) {
+            let verdict = if of_both {
+                modal_trit_of_both_players(kind, guard.control, &edges, edges.len() == transitions)
+            } else {
+                modal_trit_core(kind, guard.control, &edges, waits)
+            };
+            match verdict {
                 Trit::True => {
                     must.set(state.index(), true);
                     may.set(state.index(), true);
