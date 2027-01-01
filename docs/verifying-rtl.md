@@ -2032,8 +2032,11 @@ whatever `--engine` is: the fault player can restore any state, so `AG EF Idle`
 would hold trivially (decide it without `--fault`). Until mununu#1526 only `--engine exact-symbolic`
 skipped it, and the other choices could answer `holds`. An alternating row that asks for every step, such
 as the response `AG (a -> AF b)`, is decided: a fault can only make it fail. A row with no
-alternation that asks for some step (`EF t`, a `cover`) is decided too, and its `holds` may be reached
-only through a fault. A non-countermeasure row whose cone holds a site may
+alternation that asks for some step (`EF t`, a `cover`) is decided too, and its `holds` stands, also the
+strict one (mununu#1539). When a corrupted register is in its cone, the row gets a
+`holds-with-injected-faults` note, in `notes` and in `verdict.notes`: reaching the state may need a
+fault. Run the property without `--fault` to know whether the design gets there by itself. A
+non-countermeasure row whose cone holds a site may
 flip to VIOLATED (a corrupted ack FSM against a bus-stability row): sound, labelled per row by the
 posture note.
 

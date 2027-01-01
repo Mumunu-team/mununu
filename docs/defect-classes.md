@@ -1435,13 +1435,13 @@ The sources, by `vacuity.kind`: `antecedent-unreachable` → `unknown`, `vacuous
 | `AG EF p` and the like over a register that `--fault` corrupts | `skipped` whatever the engine is. Only `exact-symbolic` skipped it, and the rescue pass of the other choices could answer `holds` | mununu#1526 |
 | the same with the corrupted register on the right of a comparison (`x == st`) | the same. Only the name on the left was read | mununu#1526 |
 | a response `AG (a -> AF b)` over such a register | decided, by every engine: a fault can only make it fail. `exact-symbolic` skipped it | mununu#1526 |
-| `EF p` or a `cover` over such a register | decided: `holds` may be reached only through a fault | open for a ruling |
+| `EF p` or a `cover` over such a register | decided. Its `holds` stands, also the strict one, with a `holds-with-injected-faults` note: reaching the state may need a fault. Was `holds` with nothing said | mununu#1539 |
 | a row of `--fault-model sec-cm` for which no register was found | a `fault-row-without-site` note. Was known and not said | mununu#1526 |
 | `btor2 verify --fault` | decides `bad` lines only, which are safety | already correct |
 | `btor2 game --fault` | the attacker is the controller: the property is the attack | out of the class |
 | a file written by `btor2 inject-fault` and given to any verb | an ordinary model: nothing says that an input is a fault | open |
 
-**Enumerating tests:** `x1525_a_property_annotation_that_is_not_read_is_a_skipped_row`, `x1525_an_assume_annotation_is_applied_or_listed_as_not_applied`, `x1525_a_row_that_was_not_asked_makes_the_run_unknown`, `x1525_every_form_the_extractor_cannot_read_is_reported`, `x1525_a_source_lists_the_assertions_its_run_could_not_translate`, `x1526_a_row_the_fault_could_restore_reaches_no_engine`; end to end `e2e_x1526_no_engine_choice_answers_a_row_the_run_does_not_ask` (image only).
+**Enumerating tests:** `x1525_a_property_annotation_that_is_not_read_is_a_skipped_row`, `x1525_an_assume_annotation_is_applied_or_listed_as_not_applied`, `x1525_a_row_that_was_not_asked_makes_the_run_unknown`, `x1525_every_form_the_extractor_cannot_read_is_reported`, `x1525_a_source_lists_the_assertions_its_run_could_not_translate`, `x1526_a_row_the_fault_could_restore_reaches_no_engine`, `x1539_a_state_reached_under_faults_is_noted`; end to end `e2e_x1526_no_engine_choice_answers_a_row_the_run_does_not_ask` and `e2e_x1539_a_cover_reached_by_a_fault_holds_with_a_note` (image only).
 
 **Why no gate saw it:** the tests read the note, or asked the one engine that skipped. None read the run's outcome, or asked the same row under each engine choice.
 

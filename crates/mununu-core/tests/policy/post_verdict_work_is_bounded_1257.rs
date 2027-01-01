@@ -123,6 +123,8 @@ const PASSES: &[(&str, Time)] = &[
     ),
     ("apply_resume", Time::NoSearch),
     ("fill_pinned", Time::NoSearch),
+    // mununu#1539 — one walk over the lines of the model per row that holds.
+    ("note_reached_under_faults", Time::NoSearch),
     (
         "check_antecedent_vacuity",
         Time::Through(&["check_antecedent_vacuity_within"]),

@@ -10,6 +10,7 @@
 - **A misspelt tag counts as a property that was not read**, as a comment (`@mununu_gurantee`) or as an attribute (`(* mununu_gurantee = "…" *)`). So does an annotation written over several lines of a block comment. The last two said nothing at all.
 - **An `@mununu_assume` that the run does not apply is listed with the assumptions that were not applied.** A `violated` in such a run is `unknown` under `--strict`, because the counterexample may break the assumption. A `holds` stays. `@mununu_assume SIGNAL = VALUE` counts as applied only with `--pin SIGNAL=VALUE`: the annotation alone never tied the signal, although the note said that it did.
 - **Under `--fault`, `AG EF idle` over a corrupted register is `skipped` with every `--engine`.** With the default engine it could be `holds`, reached only because the fault can restore any state.
+- **Under `--fault`, a `cover` or an `EF` that holds and reads a corrupted register gets a note**, `holds-with-injected-faults`, in `notes` and in `verdict.notes`: reaching the state may need a fault (#1539). The verdict does not change, also under `--strict`.
 - **Under `--fault` with `--engine exact-symbolic`, a response `AG (a -> AF b)` is now decided.** It was skipped for no reason: a fault can only make it fail.
 
 ## Per consumer
@@ -32,13 +33,13 @@ A `verify` project lists the same rows for its `sv-yosys` sources, and also the 
 
 ## Provenance
 
-- **Issues:** #1525 and #1526. Release 0.5.12 has both defects.
+- **Issues:** #1525, #1526 and #1539. Release 0.5.12 has the three defects.
 - **Class:** `row-not-asked` in [`docs/defect-classes.md`](../defect-classes.md).
-- **Tests:** `x1525_a_property_annotation_that_is_not_read_is_a_skipped_row`, `x1525_a_row_that_was_not_asked_makes_the_run_unknown`, `x1526_a_row_the_fault_could_restore_reaches_no_engine`.
+- **Tests:** `x1525_a_property_annotation_that_is_not_read_is_a_skipped_row`, `x1525_a_row_that_was_not_asked_makes_the_run_unknown`, `x1526_a_row_the_fault_could_restore_reaches_no_engine`, `x1539_a_state_reached_under_faults_is_noted`.
 
 ## Not covered here
 
-- Under `--fault`, a `cover` or an `EF` over a corrupted register is still decided. Its `holds` may need the fault.
+- The `holds-with-injected-faults` note does not say whether the state is reached without a fault. A run without `--fault` does.
 - A `violated` of `AG EF idle` under a bounded fault is withheld with the `holds`: the row is skipped before an engine runs.
 - A file written by `btor2 inject-fault` is an ordinary model. A verb that reads it does not know that an input is a fault.
 - A `@mununu_predicate` that cannot be read stays a note. It is a hint and changes no answer.
