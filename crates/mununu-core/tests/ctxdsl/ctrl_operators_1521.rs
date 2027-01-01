@@ -62,7 +62,7 @@ fn one_step(bits: u32) -> (Model, Environment) {
     let mut b = Model::builder();
     let ids: Vec<StateId<DefaultStateIdx>> = ["s0", "good", "bad"]
         .into_iter()
-        .map(|s| b.state_id_or_insert(s.to_string()).expect("a state"))
+        .map(|s| b.state_id_or_insert(s).expect("a state"))
         .collect();
     b.initial("s0");
     for (label, name) in LABELS.into_iter().enumerate() {

@@ -322,7 +322,7 @@ fn x1521_a_step_of_a_design_is_the_environments_move_then_the_controllers() {
     let labelled = |f: u32| {
         let mut b = Clts::<DefaultStateIdx, DefaultLabelIdx>::builder();
         b.initial("s");
-        let mut id = |name: &str| b.state_id_or_insert(name.to_string()).expect("a state");
+        let mut id = |name: &str| b.state_id_or_insert(name).expect("a state");
         let (s, asked, zero, one) = (id("s"), [id("e0"), id("e1")], id("zero"), id("one"));
         for (v, e) in [("e=0", 0), ("e=1", 1)] {
             let l = b.labels().intern([v]).expect("a label");
