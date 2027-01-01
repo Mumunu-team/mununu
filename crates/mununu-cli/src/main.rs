@@ -2896,8 +2896,9 @@ struct SvVerifyAutoArgs {
     /// structurally (no `constraint`), so every engine sees the same total model. A safety
     /// HOLDS transfers ("the countermeasure responds for every corruption at these sites
     /// within the budget"); a VIOLATED is a real escape under the declared sites and budget;
-    /// an alternating (νμ) property over a corrupted register is skipped (the fault player
-    /// could restore any state). Mirrored on the API as `faults`.
+    /// a property such as `AG EF idle` (alternating, and it asks for some step) over a corrupted
+    /// register is skipped by every engine: the fault could restore any state. Mirrored on the API
+    /// as `faults`.
     #[arg(long = "fault", value_name = "REG[:k]")]
     fault: Vec<String>,
     /// Fault-injection posture from the design's own countermeasures: `sec-cm[:k]` selects,
@@ -3328,8 +3329,9 @@ struct SvMutateArgs {
     /// structurally (no `constraint`), so every engine sees the same total model. A safety
     /// HOLDS transfers ("the countermeasure responds for every corruption at these sites
     /// within the budget"); a VIOLATED is a real escape under the declared sites and budget;
-    /// an alternating (νμ) property over a corrupted register is skipped (the fault player
-    /// could restore any state). Mirrored on the API as `faults`.
+    /// a property such as `AG EF idle` (alternating, and it asks for some step) over a corrupted
+    /// register is skipped by every engine: the fault could restore any state. Mirrored on the API
+    /// as `faults`.
     #[arg(long = "fault", value_name = "REG[:k]")]
     fault: Vec<String>,
     /// Fault-injection posture from the design's own countermeasures: `sec-cm[:k]` selects,

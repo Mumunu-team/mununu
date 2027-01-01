@@ -1174,12 +1174,14 @@ pub(super) fn build_notes(
 
 /// H.5-GR1 — the provenance note for an [`AnnotationScan`]: how many
 /// `@mununu_guarantee` properties were merged, which `@mununu_assume` bodies were
-/// seen, and any guarantee bodies that failed to parse (surfaced, never dropped).
+/// seen, and the lines that were not read. Each property among them is also a `skipped` row of
+/// the report, and each assumption is in `assumptions.unapplied` (mununu#1525).
 /// `None` when the source carried no `@mununu` property annotations.
 pub(super) fn annotation_note(scan: &AnnotationScan) -> Option<VerificationNote> {
     if scan.guarantees.is_empty()
         && scan.assumes.is_empty()
         && scan.fairness_assumes.is_empty()
+        && scan.unapplied_assumes.is_empty()
         && scan.skipped.is_empty()
     {
         return None;
@@ -1233,8 +1235,8 @@ pub(super) fn annotation_note(scan: &AnnotationScan) -> Option<VerificationNote>
                  mununu-exclusive properties an author adds beyond the design's own SVA (e.g. \
                  assume-guarantee liveness the SVA fragment cannot express). Guarantee bodies \
                  are mu-calculus formulas parsed by the same parser as the translated SVA and \
-                 verified through the same pipeline. `@mununu_assume` of the form \
-                 `<signal> = <value>` is applied by this path via config concretization. A \
+                 verified through the same pipeline. `@mununu_assume <signal> = <value>` \
+                 ties nothing by itself: `--pin <signal>=<value>` on `sv verify-auto` does. A \
                  temporal `GF <REG op VALUE>` fairness assume is auto-applied for \
                  response-shape guarantees (`AG(a → AF b)`) via the Emerson–Lei fair-cycle l2s \
                  (mununu#477 Option B) — each `GF` assume adds a `fair_seen` monitor latch, \
@@ -1242,7 +1244,7 @@ pub(super) fn annotation_note(scan: &AnnotationScan) -> Option<VerificationNote>
                  environment schedule satisfying the assumption infinitely often. For \
                  assumptions that do not fit `GF <REG op VALUE>` — a state predicate, a \
                  non-response guarantee shape, or a multi-guarantee-coupled fairness — the \
-                 assume is recorded here; use `--fairness` on `btor2 verify-liveness` over \
+                 assume is not applied and is listed in the run's assumptions; use `--fairness` on `btor2 verify-liveness` over \
                  the emitted BTOR2, or model in CTXDSL where the GR(1) game engine \
                  `(⋀ GF envᵢ) → (⋀ GF sysⱼ)` discharges multi-pair assume-guarantee liveness \
                  directly."

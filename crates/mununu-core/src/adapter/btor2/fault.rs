@@ -18,8 +18,9 @@
 //! responds for every corruption at these sites within the budget"; a VIOLATED is a real escape
 //! under the declared sites, budget and warm-up — the fault inputs are NAMED, so mununu#751's
 //! withholding of a VIOLATED over anonymous undriven nets does not apply. An ALTERNATING (νμ)
-//! row whose cone holds a site is skipped by the caller: the fault player can restore any
-//! state, so `AG EF Idle` would hold trivially.
+//! row that asks for some step and whose cone holds a site is skipped by the caller before any
+//! engine is chosen (mununu#1526): the fault player can restore any state, so `AG EF Idle` would
+//! hold trivially. Pinned by `x1526_a_row_the_fault_could_restore_reaches_no_engine`.
 
 #![deny(clippy::unwrap_used)] // docs/policies/failure-paths.md Rule 2: abstain, never panic
 use std::collections::{BTreeSet, HashMap};

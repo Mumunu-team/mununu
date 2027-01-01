@@ -56,6 +56,8 @@ const NO_SEARCH_PATHS: &[&str] = &[
     "btor2::held_in_reset::",
     "btor2::model_facts::",
     "btor2::parser::",
+    // The breadcrumb of a run: one line per row, appended to a file.
+    "partial_json::Breadcrumb::",
     // mununu#1466 — the names and the count of the storage a note lists: the cells' symbols
     // (`FreeStart`), and one lookup of a cell's sort (`is_memory`).
     "btor2::reset_init::FreeStart",
@@ -84,6 +86,7 @@ enum Time {
 
 /// Every pass of the file, in the file's order.
 const PASSES: &[(&str, Time)] = &[
+    ("finish_unasked_rows", Time::NoSearch),
     ("finish_assumptions", Time::NoSearch),
     ("flag_contradictory_assumptions", Time::NoSearch),
     ("refresh_coverage_summary", Time::NoSearch),

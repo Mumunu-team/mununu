@@ -377,10 +377,9 @@ fn strip_attribute_instances(text: &str) -> &str {
 ///     line only; multi-line block comments are tolerated but only
 ///     the first line's content is captured.
 ///
-/// Both forms can coexist in the same file. An unknown `(* … *)` attribute is silently skipped
-/// (it may belong to another tool's `(* synthesis_attribute *)` namespace); an unknown or
-/// malformed `@mununu_…` comment is reported by [`extract_from_sv_source_checked`] and dropped
-/// here.
+/// Both forms can coexist in the same file. An attribute without the `mununu_` prefix is another
+/// tool's and is skipped; a `mununu_` attribute or `@mununu_…` comment that cannot be read is
+/// reported by [`extract_from_sv_source_checked`] and dropped here.
 pub fn extract_from_sv_source(text: &str) -> Vec<MununuAnnotation> {
     extract_from_sv_source_checked(text).annotations
 }
@@ -388,11 +387,16 @@ pub fn extract_from_sv_source(text: &str) -> Vec<MununuAnnotation> {
 /// [`extract_from_sv_source`] plus the `@mununu_…` comment lines it refused (2026-10-30): a tag
 /// `from_name` does not know (`@mununu_gurantee`), or a parenthesised head that is malformed
 /// (`guarantee()`, `guarantee(a b)`, `guarantee(oops`). A consumer that reports what it did with
-/// a source (`sv verify-auto`) surfaces these; before, the line vanished with no message.
+/// a source (`sv verify-auto`) surfaces these; before, the line vanished with no message. The same
+/// for an unknown `(* mununu_… *)` attribute, and for an annotation inside a block comment of
+/// several lines, which this line scan does not read (mununu#1525).
 pub fn extract_from_sv_source_checked(text: &str) -> SvAnnotationScan {
     let mut out = Vec::new();
     let mut rejected = Vec::new();
-    let mut comment = |body: &str, line_no: u32, out: &mut Vec<MununuAnnotation>| {
+    let comment = |body: &str,
+                   line_no: u32,
+                   out: &mut Vec<MununuAnnotation>,
+                   rejected: &mut Vec<RejectedAnnotation>| {
         match parse_line_comment_body_checked(body) {
             Ok(Some(annot)) => out.push(annot.with_line(line_no)),
             Ok(None) => {}
@@ -407,9 +411,38 @@ pub fn extract_from_sv_source_checked(text: &str) -> SvAnnotationScan {
     // of a line (a line-level scan like the rest of this extractor; a `module` inside a comment
     // starts with `//` and is not matched).
     let mut current_module: Option<String> = None;
+    // Inside a `/* …` whose `*/` is on a later line.
+    let mut in_block_comment = false;
     for (idx, line) in text.lines().enumerate() {
         let line_no = (idx + 1) as u32;
         let trimmed = line.trim_start();
+        let opens_here = !in_block_comment && opens_a_block_comment(line);
+        if in_block_comment || opens_here {
+            let commented = if in_block_comment {
+                trimmed.trim_start_matches(['*', ' ', '\t'])
+            } else {
+                line.rsplit("/*")
+                    .next()
+                    .unwrap_or(line)
+                    .trim_start_matches(['*', ' ', '\t'])
+            };
+            if commented.starts_with("@mununu_") {
+                rejected.push(RejectedAnnotation {
+                    line: line_no,
+                    text: commented.trim().to_string(),
+                    reason: "an annotation is read from one line: a `//` comment, or a `/* … */` \
+                             that closes on the same line"
+                        .to_string(),
+                });
+            }
+        }
+        // The line is still scanned below: a `/*` in a string opens nothing, and a `//`
+        // annotation after one is read as before.
+        in_block_comment = if in_block_comment {
+            !line.contains("*/")
+        } else {
+            opens_here
+        };
         // mununu#965 — a header may carry attribute instances first (`(* keep *) module m`) and
         // a lifetime after the keyword (`module automatic m`); without stripping them the line
         // was not a header, the annotations inside fell back to the enclosing (top) scope, and
@@ -442,8 +475,16 @@ pub fn extract_from_sv_source_checked(text: &str) -> SvAnnotationScan {
                 break;
             };
             let body = &line[abs_start..abs_start + end_rel];
-            for ann in parse_attribute_body(body) {
+            let (found, unknown) = parse_attribute_body(body);
+            for ann in found {
                 out.push(ann.with_line(line_no));
+            }
+            for name in unknown {
+                rejected.push(RejectedAnnotation {
+                    line: line_no,
+                    text: format!("(* mununu_{name} *)"),
+                    reason: format!("`mununu_{name}` is not a tag this version knows"),
+                });
             }
             cursor = abs_start + end_rel + 2;
         }
@@ -452,7 +493,7 @@ pub fn extract_from_sv_source_checked(text: &str) -> SvAnnotationScan {
         // processed — we approximate by requiring the `//` to start
         // before the first `(*`.
         if let Some(comment_start) = line.find("//") {
-            comment(&line[comment_start + 2..], line_no, &mut out);
+            comment(&line[comment_start + 2..], line_no, &mut out, &mut rejected);
         }
         // Block comments: `/* @mununu_xxx ... */` on a single line.
         if let Some(b_start) = line.find("/*")
@@ -462,6 +503,7 @@ pub fn extract_from_sv_source_checked(text: &str) -> SvAnnotationScan {
                 &line[b_start + 2..b_start + 2 + b_end_rel],
                 line_no,
                 &mut out,
+                &mut rejected,
             );
         }
         // mununu#897 — every annotation this line produced sits in the current module.
@@ -475,12 +517,27 @@ pub fn extract_from_sv_source_checked(text: &str) -> SvAnnotationScan {
     }
 }
 
+/// Whether `line` opens a `/*` that it does not close: the last `/*` has no `*/` after it and
+/// does not stand in a `//` comment.
+fn opens_a_block_comment(line: &str) -> bool {
+    let Some(open) = line.rfind("/*") else {
+        return false;
+    };
+    !line[open + 2..].contains("*/") && line.find("//").is_none_or(|slashes| slashes > open)
+}
+
 /// Parse the body of a `(* ... *)` attribute block. The body may
 /// contain comma-separated attributes (e.g.
-/// `(* mununu_blackbox, mununu_assume = "G(req → ack)" *)`).
-fn parse_attribute_body(body: &str) -> Vec<MununuAnnotation> {
+/// `(* mununu_blackbox, mununu_assume = "G(req → ack)" *)`); a comma inside a quoted value is
+/// part of the value. Returns the annotations and the `mununu_` names that are no tag.
+fn parse_attribute_body(body: &str) -> (Vec<MununuAnnotation>, Vec<String>) {
     let mut out = Vec::new();
-    for raw in body.split(',') {
+    let mut unknown = Vec::new();
+    let mut quoted = false;
+    for raw in body.split(|c: char| {
+        quoted ^= c == '"';
+        c == ',' && !quoted
+    }) {
         let trimmed = raw.trim();
         if let Some(rest) = trimmed.strip_prefix("mununu_") {
             // Two shapes: `mununu_<tag>` or `mununu_<tag> = "value"`.
@@ -493,12 +550,16 @@ fn parse_attribute_body(body: &str) -> Vec<MununuAnnotation> {
                     (tag_name, v)
                 }
             };
-            if let Some(tag) = MununuTag::from_name(tag_name) {
-                out.push(MununuAnnotation::new(tag, value));
+            match MununuTag::from_name(tag_name) {
+                Some(tag) => out.push(MununuAnnotation::new(tag, value)),
+                // The mark of a stub for a module the sources do not have: an attribute that the
+                // lift reads in the netlist, and no annotation.
+                None if trimmed.starts_with(crate::adapter::yosys::MISSING_MODULE_ATTR) => {}
+                None => unknown.push(tag_name.to_string()),
             }
         }
     }
-    out
+    (out, unknown)
 }
 
 /// Parse the body of a `// @mununu_xxx ...` line comment. Returns
@@ -865,13 +926,42 @@ module m(); endmodule";
         assert_eq!(extract_from_sv_source(sv), scan.annotations);
     }
 
-    /// The `(* mununu_… *)` attribute path is unchanged: an unknown attribute is another tool's,
-    /// not a refusal, so it is neither an annotation nor a rejected line.
+    /// mununu#1525 — what the line scan cannot read is reported in every form an annotation can
+    /// be written in, and what is no annotation is not. Until this the last three forms vanished.
     #[test]
-    fn an_unknown_attribute_stays_silently_skipped() {
-        let scan = extract_from_sv_source_checked("(* mununu_frobnicate = \"x\" *) module m();");
-        assert!(scan.annotations.is_empty());
-        assert!(scan.rejected.is_empty());
+    fn x1525_every_form_the_extractor_cannot_read_is_reported() {
+        for (sv, line) in [
+            ("// @mununu_gurantee p", 1),
+            ("/* @mununu_guarantee(a b) p */", 1),
+            ("(* mununu_gurantee = \"p\" *) module m();", 1),
+            ("/* @mununu_guarantee nu X. (p &&\n [] X) */", 1),
+            ("/*\n * @mununu_guarantee p\n */", 2),
+        ] {
+            let scan = extract_from_sv_source_checked(sv);
+            assert!(scan.annotations.is_empty(), "{sv}");
+            let lines: Vec<u32> = scan.rejected.iter().map(|r| r.line).collect();
+            assert_eq!(lines, vec![line], "{sv}: {:?}", scan.rejected);
+        }
+        for sv in [
+            "(* keep = \"1\" *) module m();",
+            "(* mununu_missing_module *)",
+            "(* blackbox, mununu_missing_module = 1 *) module m();",
+            "// the `@mununu_guarantee` below names the state",
+            "/*\n * see `@mununu_guarantee`\n */",
+            "// a path: /* not a comment\n// @mununu_guarantee p",
+        ] {
+            let scan = extract_from_sv_source_checked(sv);
+            assert!(scan.rejected.is_empty(), "{sv}: {:?}", scan.rejected);
+        }
+    }
+
+    /// mununu#1525 — a comma inside the quoted value belongs to the value; it cut the formula.
+    #[test]
+    fn x1525_a_comma_in_a_quoted_attribute_value_is_part_of_it() {
+        let sv = r#"(* mununu_blackbox, mununu_guarantee = "nu X. ([(labels = {a, b})] X)" *)"#;
+        let anns = extract_from_sv_source(sv);
+        assert_eq!(anns.len(), 2);
+        assert_eq!(anns[1].value, "nu X. ([(labels = {a, b})] X)");
     }
 
     #[test]
@@ -960,7 +1050,7 @@ module m(); endmodule";
     #[test]
     fn extract_handles_unknown_tag_gracefully() {
         let sv = "(* mununu_unknownthing = \"x\" *) module foo();";
-        // Unknown tag is silently skipped.
+        // No annotation; the checked extractor reports it.
         assert!(extract_from_sv_source(sv).is_empty());
     }
 
