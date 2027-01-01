@@ -1241,3 +1241,22 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 **Enumerating tests:** `e2e_x1530_an_asynchronous_control_acts_at_the_edge_where_the_register_holds` (image: three controls × both edges, one property the design meets and one it violates each); `x1256_the_second_run_enables_every_flop_before_async2sync` (one rule for every flop type `dffunmap` leaves, each holding the visible value).
 
 **Fixes:** mununu#1530.
+
+### `output-that-cannot-be-written`
+
+**What varies:** who writes, and why the write fails. `println!` panics on a failed write, so a run could end with a panic message and exit 101 because of what its reader did.
+
+| Case | Behaviour |
+|---|---|
+| a report or a verdict on stdout, the pipe closed (`\| head`) | no message, exit 141; a verdict that holds does not exit 0 (mununu#1527) |
+| the JSON document that stands for an error | the same (mununu#1527) |
+| a whole text printed at once (`--print-structure`, `--print-ctxdsl`) | the same. These two wrote through a writer of their own and returned an ordinary error, exit 1 (mununu#1527) |
+| a message on stderr, the pipe closed | the same (mununu#1527) |
+| either output, any other failure (a full disk) | one line on stderr with the system's words, exit 1 (mununu#1527) |
+| a request of `mununu server` whose log line cannot be written | the request ends; the server goes on |
+| the stdin of a solver that ended early | an error of that solver's run, never of mununu's: `SIGPIPE` stays ignored |
+| a file named by `--output` | an error that names the file, exit 1 |
+
+**Enumerating test:** `x1527_a_closed_output_ends_the_run_quietly_and_never_as_a_pass` (`mununu-cli/tests/cli_session.rs`) runs the first four cases; `x1527_a_panic_is_read_as_a_failed_write_only_when_it_is_one` (`closed_output.rs`) has the classification, with the full disk; `policy::x1527_every_shipped_main_runs_under_the_closed_output_wrapper` holds `mununu-extract` and any later command to the same wrapper. The server, solver and `--output` rows have no test of their own.
+
+**Fixes:** mununu#1527.

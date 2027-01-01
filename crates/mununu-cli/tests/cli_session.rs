@@ -2136,3 +2136,74 @@ fn an_old_licence_file_variable_and_licensing_table_are_ignored_and_the_status_s
     assert!(clean.as_object().is_some_and(|o| o.len() <= 3), "{clean}");
     Ok(())
 }
+
+/// Runs `mununu` with stdout (`stderr: false`) or stderr a pipe that nothing reads any more.
+fn run_with_a_closed_pipe(
+    dir: &Path,
+    args: &[&str],
+    stderr: bool,
+) -> Result<std::process::Output, Box<dyn Error>> {
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin!("mununu"));
+    command.current_dir(dir).args(args);
+    command.stdin(std::process::Stdio::null());
+    if stderr {
+        command.stdout(std::process::Stdio::piped()).stderr(writer);
+    } else {
+        command.stdout(writer).stderr(std::process::Stdio::piped());
+    }
+    Ok(command.spawn()?.wait_with_output()?)
+}
+
+/// mununu#1527 — a reader that closed the pipe (`| head`) ends the run with no panic message and
+/// with a code no verdict has. What varies is who writes: a report, a verdict that `holds`, the
+/// document that stands for an error, a whole text printed at once, and stderr.
+#[test]
+fn x1527_a_closed_output_ends_the_run_quietly_and_never_as_a_pass() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let (context, sidecar) = write_simple_context(temp.path())?;
+    let (context, sidecar) = (context.to_str().unwrap(), sidecar.to_str().unwrap());
+    let eval = [
+        "--quiet",
+        "context",
+        "eval",
+        context,
+        "--sidecar",
+        sidecar,
+        "--formula",
+        "reachability",
+        "--automaton",
+        "Simple",
+    ];
+    // With a reader the evaluation passes: 0 is the code a cut report must not have.
+    let read = std::process::Command::new(assert_cmd::cargo::cargo_bin!("mununu"))
+        .current_dir(temp.path())
+        .args(eval)
+        .output()?;
+    assert_eq!(read.status.code(), Some(0), "{read:?}");
+
+    for args in [
+        &["--quiet", "context", "summarize", context][..],
+        &eval[..],
+        &[&eval[..], &["--print-structure"]].concat()[..],
+        &[&eval[..], &["--print-ctxdsl"]].concat()[..],
+        &["--quiet", "sv", "cdc-lint", "absent.sv", "--json"][..],
+    ] {
+        let out = run_with_a_closed_pipe(temp.path(), args, false)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(141), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("panicked") && !stderr.contains("failed printing"),
+            "{args:?}: {stderr}"
+        );
+    }
+
+    let out = run_with_a_closed_pipe(
+        temp.path(),
+        &["context", "summarize", "absent.ctxdsl"],
+        true,
+    )?;
+    assert_eq!(out.status.code(), Some(141), "stderr closed: {out:?}");
+    Ok(())
+}

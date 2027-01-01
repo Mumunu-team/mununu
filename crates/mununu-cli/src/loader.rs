@@ -8,8 +8,6 @@ use mununu_core::context_dsl::{
     ContextDoc, RealizedContext, parse as parse_context_doc, realize_context,
 };
 use std::fs;
-use std::fs::File;
-use std::io::{self, Write as IoWrite};
 use std::path::{Path, PathBuf};
 
 /// Side-channel state-valuation map produced by adapters that enumerate a
@@ -389,22 +387,19 @@ pub(crate) fn print_context_structure(
     context: &mununu_core::context::Context,
     output_path: Option<PathBuf>,
 ) -> Result<(), String> {
-    let path_ref = output_path.as_ref();
-    let mut writer: Box<dyn IoWrite> =
-        if let Some(path) = path_ref {
-            Box::new(File::create(path).map_err(|err| {
-                format!("failed to create output file '{}': {err}", path.display())
-            })?)
-        } else {
-            Box::new(io::stdout())
-        };
-
+    let mut text = Vec::new();
     context
-        .print_structure(&mut writer)
+        .print_structure(&mut text)
         .map_err(|err| format!("failed to write context structure: {err}"))?;
 
-    if let Some(path) = path_ref {
-        println!("Context structure written to {}", path.display());
+    match output_path {
+        Some(path) => {
+            std::fs::write(&path, text)
+                .map_err(|err| format!("failed to write '{}': {err}", path.display()))?;
+            println!("Context structure written to {}", path.display());
+        }
+        // `print!`, so that a closed pipe is read by `closed_output` as everywhere else.
+        None => print!("{}", String::from_utf8_lossy(&text)),
     }
 
     Ok(())
@@ -415,21 +410,13 @@ pub(crate) fn print_ctxdsl_output(
     ctxdsl: &str,
     output_path: Option<&PathBuf>,
 ) -> Result<(), String> {
-    let mut writer: Box<dyn IoWrite> =
-        if let Some(path) = output_path {
-            Box::new(File::create(path).map_err(|err| {
-                format!("failed to create output file '{}': {err}", path.display())
-            })?)
-        } else {
-            Box::new(io::stdout())
-        };
-
-    writer
-        .write_all(ctxdsl.as_bytes())
-        .map_err(|err| format!("failed to write CTXDSL: {err}"))?;
-
-    if let Some(path) = output_path {
-        eprintln!("CTXDSL written to {}", path.display());
+    match output_path {
+        Some(path) => {
+            std::fs::write(path, ctxdsl)
+                .map_err(|err| format!("failed to write '{}': {err}", path.display()))?;
+            eprintln!("CTXDSL written to {}", path.display());
+        }
+        None => print!("{ctxdsl}"),
     }
 
     Ok(())
