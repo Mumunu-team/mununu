@@ -20,6 +20,10 @@
 //!
 //! See `.claude/plans/verification-execution-planner.md` + `.claude/plans/cost-annotated-plan-telemetry.md`.
 
+// A crash is a defect of the class (docs/policies/failure-paths.md): no module under here unwraps
+// outside its tests. An `expect` names the invariant the code itself set up.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use crate::adapter::slang::verify_auto::{
     AutoVerifyReport, BottomReason, NoteLevel, PortfolioMode, PreparedModel, VerificationNote,
     VerifyAutoOptions, VerifyOutcome, merge_portfolio_reports, outcome_definite, replan_merged,
@@ -1692,6 +1696,21 @@ mod tests {
             "and must NOT claim the engine decides definitely — the comparison it rests on is \
              `127 <= 127`, true by construction: {why}"
         );
+    }
+
+    /// mununu#966 — a cone exactly as wide as the cap is in the cap, for the routing and for the
+    /// estimate; one bit more is over it.
+    #[test]
+    fn a_cone_as_wide_as_the_cap_is_in_the_cap() {
+        use crate::mu_calculus::PropertyClass as C;
+        for class in [C::Safety, C::Reachability, C::Liveness, C::Mixed] {
+            assert_eq!(predict_engine(class, 192, 192, None).0, "exact-symbolic");
+            // A mixed property is routed to the exact engine whatever its width.
+            let over = predict_engine(class, 193, 192, None).0;
+            assert_eq!(over == "exact-symbolic", class == C::Mixed, "{class:?}");
+            let estimate = j2_row(class, 192, None, super::ShapeFacts::default()).estimate();
+            assert_eq!(estimate.time_band, super::TimeBand::Seconds, "{class:?}");
+        }
     }
 
     /// mununu#941 — each of the three causes of a missing estimate is named.

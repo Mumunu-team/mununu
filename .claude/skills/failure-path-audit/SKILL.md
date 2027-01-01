@@ -59,6 +59,8 @@ Also flag a new budget, cap, ceiling, skip or fallback (`if … > MAX_`, `return
 
 ## Class C — a remedy the user cannot take
 
+> Source of truth: [`owner.rs`](../../../crates/mununu-core/src/adapter/owner.rs) (the three owners a message without a remedy names) — surface: CLI+API
+
 Rule 5 of the policy (2026-11-19, mununu#1106). In the same scope plus `crates/mununu-core/src/verify/`, `composition/`, `api/` and `crates/mununu-cli/src/`, read every string that reaches a user and tells them what to do: the message of an `AdapterError` / `AdapterWarning`, a `BottomReason` or `VerificationNote` text, an API error body, a CLI diagnostic. Search:
 
 ```

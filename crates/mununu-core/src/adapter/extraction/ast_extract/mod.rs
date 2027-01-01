@@ -70,11 +70,9 @@ pub fn extract_from_source(
     let instance_driven = config
         .composition
         .as_ref()
-        .map(|c| !c.instances.is_empty())
-        .unwrap_or(false);
+        .filter(|c| !c.instances.is_empty());
 
-    if instance_driven {
-        let comp = config.composition.as_ref().unwrap();
+    if let Some(comp) = instance_driven {
         let shared: std::collections::HashSet<&str> =
             comp.shared.iter().map(String::as_str).collect();
         for instance in &comp.instances {

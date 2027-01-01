@@ -843,10 +843,9 @@ enum MayEdgeInferenceArg {
 ///
 /// surface: CLI-only — the `ic3` engine (IC3ia predicate abstraction,
 /// [`mununu_core::adapter::btor2::abs_safety::verify_safety_ic3`]) is an experimental,
-/// guarded foundation: on real designs its backward refinement stalls and it abstains
-/// (the P2.3b make-or-break finding). It is surfaced for evaluation, NOT production
-/// routing — the production safety path is `cube`. No API/UI surface until it decides
-/// real cases competitively with the cube + `native_interp`.
+/// guarded foundation: on real designs its refinement stalls and it abstains. It is surfaced
+/// for evaluation, NOT production routing — the production safety path is the `portfolio`. No
+/// API surface until it decides cases the portfolio does not.
 #[derive(Clone, Debug, Copy, clap::ValueEnum, Default)]
 enum SafetyEngineArg {
     /// The bit-level reachability portfolio (default): exact ⊕ native BMC / k-induction ⊕
@@ -1161,8 +1160,7 @@ struct Btor2VerifyArgs {
     /// not replay is in `trace_replay_failed`. This is the actionable payload for an LLM
     /// RTL-refinement loop — verdict + the exact stimulus that trips the assertion.
     ///
-    /// surface: CLI-only — a diagnostic augmentation of the CLI-only `btor2 verify`;
-    /// the default portfolio verdict remains the CLI+API+UI path.
+    /// surface: CLI + API (`witness`, `witness_max_k`).
     #[arg(long)]
     witness: bool,
     /// Cycle bound for `--witness` counterexample re-derivation (default 200).
@@ -1190,7 +1188,7 @@ struct Btor2VerifyArgs {
     /// (native's since mununu#1039), and a stopped search says where and why.
     ///
     /// surface: CLI-only — an engine-evaluation switch of the CLI-only `--bmc-only`; the
-    /// owned SAT engine reaches the API through the portfolio once it joins it (N5.4).
+    /// owned SAT engine reaches the API as a member of the portfolio.
     #[arg(long, value_enum, default_value_t = BmcEngineArg::Native)]
     bmc_engine: BmcEngineArg,
     /// With `--bmc-engine sat|sat-dyn`: on a `violated`, write the counterexample as a BTOR2

@@ -937,7 +937,11 @@ fn topo_sort_lines(lines: Vec<Line>) -> Vec<Line> {
     let mut slots: Vec<Option<Line>> = lines.into_iter().map(Some).collect();
     order
         .into_iter()
-        .map(|i| slots[i].take().unwrap())
+        .map(|i| {
+            slots[i]
+                .take()
+                .expect("the topological order visits each line once")
+        })
         .collect()
 }
 

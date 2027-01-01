@@ -7006,20 +7006,8 @@ fn eval_op(
     // shift, and for a non-power-of-two width it dropped bits of an in-range amount (`3 & 4 == 0`
     // on a 5-bit operand) — the simulator disagreed with the exact engine's `barrel_shift`.
     // Rol/Ror take the amount `% width`.
-    let shl_amount = |a: &Bv, b: &Bv| -> u32 {
-        let w = a.width();
-        if b.width() <= 128 {
-            b.low128().min(u128::from(w)) as u32
-        } else if b
-            .ugte(&Bv::from_u128_width(u128::from(w), b.width()))
-            .is_zero()
-        {
-            b.low128() as u32
-        } else {
-            w
-        }
-    };
-    let rot_amount = |a: &Bv, b: &Bv| (b.low128() as u32) % a.width().max(1);
+    let shl_amount = |a: &Bv, b: &Bv| b.saturate_to(a.width());
+    let rot_amount = |a: &Bv, b: &Bv| b.rem_width(a.width());
 
     match op {
         Op::Not => Ok(read(0)?.not()),

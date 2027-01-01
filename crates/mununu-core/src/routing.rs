@@ -4,6 +4,10 @@
 //! plan-only report carry them. Kept in a leaf module so the report types need nothing from the
 //! planner — the planner depends on the engines, never the other way round.
 
+// A crash is a defect of the class (docs/policies/failure-paths.md): no module under here unwraps
+// outside its tests. An `expect` names the invariant the code itself set up.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 /// One property's predicted routing + rationale (P2.2d). A prediction, not a verdict.
 #[derive(Debug, Clone)]
 pub struct RoutingRationale {
