@@ -23,7 +23,9 @@ out=$("$M" --quiet licence status)
 echo "$out"
 grep -q '^licence: Apache-2.0 ' <<<"$out"
 echo "== CTXDSL: context summarize examples/counters/counters.ctxdsl"
-"$M" --quiet context summarize examples/counters/counters.ctxdsl | head -5
+# Read whole before it is cut: `head` closing the pipe early fails the writer, and so the script.
+out=$("$M" --quiet context summarize examples/counters/counters.ctxdsl)
+head -5 <<<"$out"
 echo "== BTOR2: btor2 verify examples/btor2/btor2tools_suite/twocount2c.btor2 (JSON summary)"
 # The verb is a CI gate: exit 0 = holds / unknown, exit 2 = violated (twocount2c reaches `bad`,
 # so 2 is the expected code here); anything else is the binary failing, not a verdict.
@@ -31,14 +33,20 @@ set +e
 out=$("$M" --quiet btor2 verify examples/btor2/btor2tools_suite/twocount2c.btor2)
 rc=$?
 set -e
-echo "$out" | head -c 400; echo
+echo "${out:0:400}"
 case "$rc" in 0|2) ;; *) echo "release-smoke: btor2 verify exited $rc (not a verdict code)" >&2; exit 1 ;; esac
 grep -qE '"outcome"[[:space:]]*:[[:space:]]*"(violated|holds|unknown|bottom|unreachable|reachable)' <<<"$out" \
   || { echo "release-smoke: the BTOR2 verb printed no verdict" >&2; exit 1; }
-# `native` is the in-process BMC / k-induction engine over Z3: its appearing among the deciders
-# proves libz3 was not only loaded at start but ran a query on this OS.
-grep -q '"native"' <<<"$out" \
-  || { echo "release-smoke: the native (Z3) engine reported no conclusion — libz3 did not run" >&2; exit 1; }
+# The native BMC (over Z3) alone, on the same design: its `violated` proves libz3 was not only
+# loaded at start but ran a query on this OS. The portfolio above does not prove it: another
+# member may answer first, and the native one then reports nothing.
+echo "== BTOR2: the native (Z3) engine alone"
+set +e
+out=$("$M" --quiet btor2 verify examples/btor2/btor2tools_suite/twocount2c.btor2 --bmc-only --bmc-engine native)
+rc=$?
+set -e
+[ "$rc" = 2 ] && grep -qE '"outcome"[[:space:]]*:[[:space:]]*"violated"' <<<"$out" \
+  || { echo "release-smoke: the native (Z3) engine exited $rc without the expected violated — libz3 did not run" >&2; echo "$out" >&2; exit 1; }
 # The first run of docs/install.md, word for word: from the folder that holds the binary,
 #   ./mununu --quiet btor2 verify examples/first-run/safety_demo.btor   →  "outcome": "violated", exit 2
 # The command and the verdict line are kept here once and looked up in the document, so the two
@@ -70,6 +78,7 @@ grep -F -- "$FIRST_RUN_VERDICT" <<<"$out" \
 if [ -n "$X" ]; then
   # mununu-extract has subcommands and no `--version`; `--help` is its "I start" line.
   echo "== mununu-extract --help (first line)"
-  "$X" --help | head -1
+  out=$("$X" --help)
+  head -1 <<<"$out"
 fi
 echo "release-smoke: ok"
