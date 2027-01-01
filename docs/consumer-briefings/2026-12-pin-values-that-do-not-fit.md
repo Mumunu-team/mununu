@@ -34,7 +34,7 @@
 - **Origin:** the standing review list, #966 (which stays open for its remaining items).
 - **Class:** `value-past-the-width` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x966_a_value_the_input_cannot_hold_is_refused`, `x966_a_value_is_judged_against_the_width_of_its_input`, `x966_a_verdict_the_transfer_check_cannot_read_is_withheld`, `x966_an_integer_that_does_not_fit_is_refused_not_read_as_zero`, `x966_a_typedef_that_cannot_be_listed_says_why`, `x966_a_typedef_that_is_not_usable_is_in_the_summary`.
-- **Measured:** the end-to-end sweep in the `mununu-sva` image: <sweep>.
+- **Measured:** the end-to-end sweep in the `mununu-sva` image: 157 passed, 0 failed, 0 crashed, on d9e02dc7.
 
 ## Not covered here
 
