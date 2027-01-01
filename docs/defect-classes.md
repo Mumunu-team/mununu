@@ -1532,3 +1532,26 @@ mununu#1485 was filed as an iteration-order defect of the label-based game. It i
 **Enumerating tests:** `x1498_a_state_that_can_no_longer_keep_an_assumption_is_on_no_run` (two designs that move the answer either way × 0, 1, 2, 3 and 5 cycles × the signal and `constraint` lines × thirteen property shapes and the liveness reduction, against the same design with the doomed runs removed by a pin), `x1498_every_shape_is_guarded_by_what_its_answer_rests_on` (the rewrite), `x1498_an_antecedent_matched_on_a_doomed_prefix_only_is_a_match_of_a_safety_row_alone`, `x1498_constraints_no_run_keeps_give_no_verdict`, `x1498_the_cube_ladder_declines_a_model_with_constraints`; through the lift, `e2e_x1498_recoverability_ignores_a_state_that_can_no_longer_keep_an_assumption`.
 
 **Why no gate saw it:** every assumption of the recoverability tests broke in the cycle of the choice or the next one.
+
+### `formula-negation`
+
+**What varies:** the code that builds the negation or the dual of a formula × the node under a `¬` (an atom, a boolean body, a step, a fixpoint, the variable of a fixpoint) × the number of `¬` between a fixpoint and its variable × the guard of a step. The negation of `¬A` is `A`; a walk that inverts under the `¬` as well returns `¬A`.
+
+mununu#1517: `invert` did that. The reachability rescue decides `EF p` on `invert(EF p)`, so a `cover` with a negated literal was decided on another question: `holds` for a cover that is never true, `violated` for one that is true right after reset. The environment's region of a counterstrategy had states in which the formula holds.
+
+**The rule:** one walk negates a formula ([`nnf_node`](../crates/mununu-core/src/mu_calculus/nnf.rs), with the polarity as its argument); [`invert`](../crates/mununu-core/src/mu_calculus/invert.rs) is the checked way in. A variable of a fixpoint is never written negated; a formula whose variable is under an odd number of `¬` from its binder has no value, and its inversion is refused with the variable's name.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| `¬` above an atom or a boolean body | the body as it is | mununu#1517 |
+| `¬` above a step or a fixpoint, with its own variables or an open one, an even number of `¬` to the binder | the body as it is, in negation normal form | mununu#1517 |
+| a variable under an odd number of `¬` from its binder, or bound by nothing | refused (`context graph --counterstrategy`, the `counterstrategy` of `/context/eval` and `/context/synth`). Was inverted into another formula, which converged on a region with no meaning | mununu#1517 |
+| `to_nnf` (the `parity-game` mode of `context synth`) | already correct on every formula that has a value | — |
+| `ltl` negated at the source ([`nnf`](../crates/mununu-core/src/ltl/universal.rs)), comparison operators (`Atom::negated`, `negate_cmp`, `negate_comparison_op`), guards ([`negate_guard`](../crates/mununu-core/src/abstraction/refinement.rs), `invert_guard`) | already correct, by reading | — |
+| `[ctrl = controllable]` and its dual `<ctrl = environment>` | the formula is the right one; the evaluator does not read the second guard as the complement of the first (30 of the 256 one-step models), so the environment's region of a game can be too large. No verdict rests on it | open |
+| `[steps <= N]` and `<steps <= N>` | the evaluator does not read them as complements in a state with an uncontrollable move: the bounded diamond is false there although a successor satisfies it | open |
+| `context eval` of a formula whose variable is under an odd number of `¬` (`mu X. (!X)`) | the evaluation does not end | open |
+
+**Enumerating tests:** `x1517_the_negation_is_the_complement_of_the_formula` (every kind of node, alone, under `!` and under `! !`, on 300 models; a new kind fails to compile), `x1517_the_negation_of_a_drawn_formula_is_its_complement` (1500 drawn formulas), `x1517_the_game_dual_is_the_environments_step_and_the_evaluator_reads_another` (the `ctrl` law on every one-step model), `x1517_the_bad_of_an_ef_dual_is_its_target` (the rescue), `r1517_the_environment_does_not_win_where_the_formula_holds` (the counterstrategy); through the lift, `e2e_x1517_a_cover_with_a_negated_literal_is_decided_on_its_own_dual`.
+
+**Why no gate saw it:** the one test with a `¬` inverted `¬¬p`, whose inverse is `¬p` under both readings. No test compared an inverse with the complement of its formula on a model.

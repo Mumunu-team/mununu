@@ -15,6 +15,7 @@ mod ctxdsl_variable_atom_binding;
 mod diagnostics;
 mod dual_condition_start;
 mod integration_tests;
+mod invert_complement_1517;
 mod ltl_patterns;
 mod mu_calculus_response_pattern;
 mod r5_0_subitem_4_6_audit;

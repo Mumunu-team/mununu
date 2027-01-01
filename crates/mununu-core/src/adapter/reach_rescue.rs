@@ -526,6 +526,8 @@ pub enum RescueDecline {
     MonitorEmissionFailed(String),
     /// The emitted monitor did not re-parse as BTOR2 (an internal inconsistency).
     MonitoredDesignUnparseable(String),
+    /// The target of an `EF` has no dual to decide it on — carries the reason.
+    NoDual(String),
 }
 
 impl std::fmt::Display for RescueDecline {
@@ -542,6 +544,7 @@ impl std::fmt::Display for RescueDecline {
             RescueDecline::MonitoredDesignUnparseable(m) => {
                 write!(f, "the emitted monitor did not re-parse: {m}")
             }
+            RescueDecline::NoDual(m) => write!(f, "{m}"),
         }
     }
 }
@@ -603,6 +606,14 @@ fn emit_boolean_or_implies_next(
     )
     .map(|(monitored, _depth)| monitored)
     .map_err(|e| RescueDecline::MonitorEmissionFailed(e.message))
+}
+
+/// The dual `AG !p` that a plain `EF p` ([`reduce_ef_target`]) is decided on by
+/// [`reach_portfolio_rescue_diagnosed`]: `Violated` there says `p` is reached, `Holds` that it
+/// is not. SOUNDNESS: the dual's `bad` is `p` itself, for `p` with negated literals too
+/// (`x1517_the_bad_of_an_ef_dual_is_its_target`).
+pub(crate) fn ef_dual(formula: &Formula) -> Result<Formula, RescueDecline> {
+    crate::mu_calculus::invert::invert(formula).map_err(|e| RescueDecline::NoDual(e.to_string()))
 }
 
 /// As [`reach_portfolio_rescue`], but reports WHY it declined instead of returning a bare `None`.
@@ -905,6 +916,47 @@ mod tests {
 
     fn parse(s: &str) -> Formula {
         mu_parser::parse(s).unwrap_or_else(|e| panic!("parse `{s}`: {e:?}"))
+    }
+
+    /// mununu#1517 — the seam between the negation and the monitor: the `bad` of the dual of
+    /// `EF t` is `t`, for a target with negated atoms in every position. `q` holds one value
+    /// for ever, so the dual is refuted exactly when `t` is true of that value.
+    #[test]
+    fn x1517_the_bad_of_an_ef_dual_is_its_target() {
+        type Truth = fn(u8) -> bool;
+        let targets: [(&str, Truth); 10] = [
+            ("q == 1", |q| q == 1),
+            ("! (q == 1)", |q| q != 1),
+            ("! (q == 1) && (q == 1)", |_| false),
+            ("! (q == 1) || (q == 1)", |_| true),
+            ("! (q == 1) && ! (q == 2)", |q| q != 1 && q != 2),
+            ("! (q == 1) && (q == 2)", |q| q == 2),
+            ("! ((q == 1) || (q == 2))", |q| q != 1 && q != 2),
+            ("! ((q == 1) || ! (q == 2))", |q| q == 2),
+            ("! (! (q == 1))", |q| q == 1),
+            ("! (! (! (q == 1)))", |q| q != 1),
+        ];
+        for (target, truth) in targets {
+            let ef = parse(&format!("mu Z. (({target}) || <> Z)"));
+            assert!(
+                reduce_ef_target(&ef).is_some(),
+                "{target}: the lane's shape"
+            );
+            for q in 0..4u8 {
+                let design = format!(
+                    "1 sort bitvec 2\n2 state 1 q\n3 const 1 {q:02b}\n4 init 1 2 3\n5 next 1 2 2\n"
+                );
+                let dual = ef_dual(&ef).unwrap();
+                let (verdict, _) = reach_portfolio_rescue_diagnosed(&design, &dual, false)
+                    .unwrap_or_else(|e| panic!("{target}: {e}"));
+                let expected = if truth(q) {
+                    RescueVerdict::Violated
+                } else {
+                    RescueVerdict::Holds
+                };
+                assert_eq!(verdict, expected, "EF ({target}) with q = {q}");
+            }
+        }
     }
 
     /// REPRODUCER (mununu#1346) — a register behind an asynchronous reset the run did not

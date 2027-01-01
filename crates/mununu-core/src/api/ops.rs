@@ -204,7 +204,7 @@ pub fn context_verify(request: ContextVerifyRequest) -> ApiResult<ContextVerifyR
                 &env,
                 &eval_options,
                 request.minimize_counterstrategy,
-            )
+            )?
         } else {
             None
         };
@@ -355,11 +355,15 @@ pub(crate) fn compute_counterstrategy_result(
     env: &Environment,
     eval_options: &EvaluationOptions,
     minimize: bool,
-) -> Option<CounterstrategyResult> {
-    use crate::mu_calculus::invert;
-
-    let clts = realized.context.clts(automaton_name)?;
-    let inverted = invert::invert(formula);
+) -> Result<Option<CounterstrategyResult>, ApiError> {
+    let Some(clts) = realized.context.clts(automaton_name) else {
+        return Ok(None);
+    };
+    let inverted =
+        crate::mu_calculus::invert::invert(formula).map_err(|e| ApiError::BadRequest {
+            message: format!("no counterstrategy: {e}"),
+            details: None,
+        })?;
 
     let inverted_result = if minimize {
         realized
@@ -375,7 +379,7 @@ pub(crate) fn compute_counterstrategy_result(
             .map(|bv| (bv, None))
     };
 
-    inverted_result.map(|(inv_bv, witness_map)| {
+    Ok(inverted_result.map(|(inv_bv, witness_map)| {
         let winning_set: HashSet<usize> = clts
             .states()
             .filter(|sid| inv_bv.get(sid.index()).map(|bit| *bit).unwrap_or(false))
@@ -407,7 +411,7 @@ pub(crate) fn compute_counterstrategy_result(
             inverted_formula: format!("{:?}", inverted),
             minimized: minimize,
         }
-    })
+    }))
 }
 
 /// Resolve a formula reference (direct name or template_ref) into a name + an

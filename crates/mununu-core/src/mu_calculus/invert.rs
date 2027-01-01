@@ -21,110 +21,102 @@
 //! | `<> Φ`                 | `[] ¬Φ`                   |
 //! | `[ctrl=controllable] Φ`| `<ctrl=environment> ¬Φ`   |
 //! | `<ctrl=environment> Φ` | `[ctrl=controllable] ¬Φ`  |
+//!
+//! # One walk, by polarity
+//!
+//! The negation is pushed inwards by the walk of [`super::nnf`], which carries the polarity:
+//! a `¬` flips it, so what stands under a `¬` is copied, not inverted (mununu#1517: a second
+//! walk that lived here inverted it, and answered `¬p` for the negation of `¬p`).
+//!
+//! A variable of a fixpoint is never written negated. The dual binder denotes the complement of
+//! the original one, so a reference under an even number of `¬` from its binder is the dual's
+//! variable as it is, whatever binders and `¬` stand in between. A reference under an odd number
+//! has no such reading, and neither has the formula it is in (a fixpoint that is not monotone
+//! has no value): [`invert`] refuses it, as [`InvertError`].
+//!
+//! # With a controllability guard
+//!
+//! The dual of `[ctrl=controllable] Φ` by the table is the game dual. It is the complement of
+//! the original only as far as the evaluator reads the two guards as complements of each other;
+//! see `x1517_the_game_dual_…` in `tests/ctxdsl/invert_complement_1517.rs` for where it does.
 
-use super::{Control, Formula, FormulaBuilder, FormulaVarId, Guard, ModalKind, Node, NodeId};
 use std::collections::HashMap;
+use std::fmt;
+
+use super::{Formula, FormulaVarId, Node, NodeId};
+
+/// Why a formula has no negation ([`invert`]). `Display` is the text a user reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvertError {
+    /// The variable is under an odd number of `!` from the fixpoint that binds it.
+    NegatedVariable(String),
+    /// No fixpoint binds the variable.
+    UnboundVariable(String),
+}
+
+impl fmt::Display for InvertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InvertError::NegatedVariable(name) => write!(
+                f,
+                "the formula has no negation: `{name}` stands under an odd number of `!` inside \
+                 the `mu {name}` or `nu {name}` that binds it, so that fixpoint has no value. \
+                 Write the formula with every `{name}` under an even number of `!`"
+            ),
+            InvertError::UnboundVariable(name) => write!(
+                f,
+                "the formula has no negation: no `mu {name}` or `nu {name}` binds the variable \
+                 `{name}`"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InvertError {}
 
 /// Produces the logical negation of `formula` by applying De Morgan's laws,
 /// fixpoint duality, and modal operator flipping throughout the AST.
-pub fn invert(formula: &Formula) -> Formula {
-    let mut builder = FormulaBuilder::default();
-    let mut var_map: HashMap<FormulaVarId, FormulaVarId> = HashMap::new();
-    let root = invert_node(formula, formula.root(), &mut builder, &mut var_map);
-    builder.into_formula(root)
+///
+/// SOUNDNESS: exact for every node kind and every nesting of `¬`, with no `ctrl` guard and no
+/// step bound: the result holds in a state of a 2-valued model exactly where `formula` does not
+/// (`x1517_the_negation_is_the_complement_of_the_formula`). `Err` when the formula has no value
+/// to negate.
+pub fn invert(formula: &Formula) -> Result<Formula, InvertError> {
+    check_variables(formula, formula.root(), false, &mut HashMap::new())?;
+    Ok(super::nnf::negated(formula))
 }
 
-fn invert_node(
+/// Every variable is bound, and under an even number of `¬` from its binder.
+fn check_variables(
     formula: &Formula,
     node_id: NodeId,
-    builder: &mut FormulaBuilder,
-    var_map: &mut HashMap<FormulaVarId, FormulaVarId>,
-) -> NodeId {
-    match formula.node(node_id).clone() {
-        Node::True => builder.push_node(Node::False),
-        Node::False => builder.push_node(Node::True),
-
-        Node::Predicate(p) => {
-            let inner = builder.push_node(Node::Predicate(p));
-            builder.push_node(Node::Not(inner))
+    negated: bool,
+    binders: &mut HashMap<FormulaVarId, bool>,
+) -> Result<(), InvertError> {
+    match formula.node(node_id) {
+        Node::True | Node::False | Node::Predicate(_) => Ok(()),
+        Node::Not(inner) => check_variables(formula, *inner, !negated, binders),
+        Node::And(a, b) | Node::Or(a, b) => {
+            check_variables(formula, *a, negated, binders)?;
+            check_variables(formula, *b, negated, binders)
         }
-
-        // Double negation: ¬(¬A) = A
-        Node::Not(inner) => invert_node(formula, inner, builder, var_map),
-
-        // De Morgan: ¬(A ∧ B) = ¬A ∨ ¬B
-        Node::And(a, b) => {
-            let na = invert_node(formula, a, builder, var_map);
-            let nb = invert_node(formula, b, builder, var_map);
-            builder.push_node(Node::Or(na, nb))
-        }
-
-        // De Morgan: ¬(A ∨ B) = ¬A ∧ ¬B
-        Node::Or(a, b) => {
-            let na = invert_node(formula, a, builder, var_map);
-            let nb = invert_node(formula, b, builder, var_map);
-            builder.push_node(Node::And(na, nb))
-        }
-
-        // Modal duality: ¬(□Φ) = ◇¬Φ, ¬(◇Φ) = □¬Φ
-        // With game duality: Controllable ↔ Environment
-        Node::Modal {
-            kind,
-            guard,
-            target,
-        } => {
-            let new_target = invert_node(formula, target, builder, var_map);
-            let new_kind = match kind {
-                ModalKind::Box => ModalKind::Diamond,
-                ModalKind::Diamond => ModalKind::Box,
+        Node::Modal { target, .. } => check_variables(formula, *target, negated, binders),
+        Node::Mu { var, body } | Node::Nu { var, body } => {
+            let outer = binders.insert(*var, negated);
+            check_variables(formula, *body, negated, binders)?;
+            match outer {
+                Some(polarity) => binders.insert(*var, polarity),
+                None => binders.remove(var),
             };
-            let new_control = match guard.control {
-                Control::All => Control::All,
-                Control::Controllable => Control::Environment,
-                Control::Environment => Control::Controllable,
-            };
-            let new_guard = Guard {
-                control: new_control,
-                ..guard
-            };
-            builder.push_node(Node::Modal {
-                kind: new_kind,
-                guard: new_guard,
-                target: new_target,
-            })
+            Ok(())
         }
-
-        // Fixpoint duality: ¬(μX. Φ(X)) = νX. ¬Φ(¬X)
-        Node::Mu { var, body } => {
-            let new_var = builder.push_var(formula.vars()[var.0].name.clone());
-            var_map.insert(var, new_var);
-            let new_body = invert_node(formula, body, builder, var_map);
-            builder.push_node(Node::Nu {
-                var: new_var,
-                body: new_body,
-            })
-        }
-
-        // Fixpoint duality: ¬(νX. Φ(X)) = μX. ¬Φ(¬X)
-        Node::Nu { var, body } => {
-            let new_var = builder.push_var(formula.vars()[var.0].name.clone());
-            var_map.insert(var, new_var);
-            let new_body = invert_node(formula, body, builder, var_map);
-            builder.push_node(Node::Mu {
-                var: new_var,
-                body: new_body,
-            })
-        }
-
-        // Variable reference inside fixpoint body: keep as-is.
-        // The fixpoint duality works by flipping mu↔nu (which changes the
-        // starting point: empty vs full) and applying De Morgan to the body.
-        // Variable references stay positive because the dual fixpoint's
-        // iteration semantics already account for the negation via the
-        // changed starting point and convergence direction.
         Node::Variable(var) => {
-            let mapped_var = var_map.get(&var).copied().unwrap_or(var);
-            builder.push_node(Node::Variable(mapped_var))
+            let name = || formula.vars()[var.0].name.clone();
+            match binders.get(var) {
+                Some(at_binder) if *at_binder == negated => Ok(()),
+                Some(_) => Err(InvertError::NegatedVariable(name())),
+                None => Err(InvertError::UnboundVariable(name())),
+            }
         }
     }
 }
@@ -132,13 +124,13 @@ fn invert_node(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mu_calculus::parser;
+    use crate::mu_calculus::{Control, ModalKind, parser};
 
     #[test]
     fn invert_safety_invariant() {
         // nu X. ([] X) → mu X. (<> (! X))
         let formula = parser::parse("nu X. ([] X)").unwrap();
-        let inverted = invert(&formula);
+        let inverted = invert(&formula).expect("a monotone formula");
 
         // Root should be Mu
         match inverted.node(inverted.root()) {
@@ -151,7 +143,7 @@ mod tests {
     fn invert_reachability() {
         // mu X. (Full || <> X) → nu X. (! Full && [] (! X))
         let formula = parser::parse("mu X. (Full || <> X)").unwrap();
-        let inverted = invert(&formula);
+        let inverted = invert(&formula).expect("a monotone formula");
 
         // Root should be Nu
         match inverted.node(inverted.root()) {
@@ -160,27 +152,61 @@ mod tests {
         }
     }
 
+    /// mununu#1517: the negation of `¬p` is `p`; the one that was returned was `¬p`.
     #[test]
-    fn invert_double_negation() {
-        // ! (! p) → p
-        let formula = parser::parse("! (! p)").unwrap();
-        let inverted = invert(&formula);
+    fn invert_removes_one_negation_and_adds_one() {
+        let of = |text: &str| {
+            let inverted = invert(&parser::parse(text).unwrap()).expect("a monotone formula");
+            match inverted.node(inverted.root()) {
+                Node::Predicate(_) => "p",
+                Node::Not(inner) if matches!(inverted.node(*inner), Node::Predicate(_)) => "!p",
+                other => panic!("{text}: {other:?}"),
+            }
+        };
+        assert_eq!(of("p"), "!p");
+        assert_eq!(of("! p"), "p");
+        assert_eq!(of("! (! p)"), "!p");
+        assert_eq!(of("! (! (! p))"), "p");
+    }
 
-        // Inverted of ¬(¬p) should be ¬p (since invert(¬(¬p)) = invert(p) = ¬p)
-        // Wait: invert applies ¬ to the whole formula.
-        // ¬(¬(¬p)) = ¬p... Actually invert(¬(¬p)):
-        // invert(Not(Not(p))) = invert(p) = Not(Predicate("p"))
-        match inverted.node(inverted.root()) {
-            Node::Not(_) => {}
-            other => panic!("expected Not(Predicate), got {:?}", other),
+    /// A variable under an odd number of `¬` from its binder is refused, by name; an even
+    /// number, and a binder that is itself under a `¬`, are not.
+    #[test]
+    fn invert_refuses_a_fixpoint_that_is_not_monotone() {
+        for (text, refused) in [
+            ("mu X. (! X)", Some("X")),
+            ("nu Y. (p && ! ([] Y))", Some("Y")),
+            ("mu X. (p || ! (nu Y. (X && [] Y)))", Some("X")),
+            ("! (mu X. (! X))", Some("X")),
+            ("mu X. (! (! X))", None),
+            ("! (mu X. (p || <> X))", None),
+            ("mu X. (! (nu Y. ((! X) && [] Y)))", None),
+        ] {
+            let got = invert(&parser::parse(text).unwrap());
+            match refused {
+                Some(name) => assert_eq!(
+                    got.err(),
+                    Some(InvertError::NegatedVariable(name.to_string())),
+                    "{text}"
+                ),
+                None => assert!(got.is_ok(), "{text}: {:?}", got.err()),
+            }
         }
+        // A variable no fixpoint binds: the parser writes none, a builder can.
+        let mut builder = crate::mu_calculus::FormulaBuilder::default();
+        let var = builder.push_var("Z".to_string());
+        let root = builder.push_node(Node::Variable(var));
+        assert_eq!(
+            invert(&builder.into_formula(root)).err(),
+            Some(InvertError::UnboundVariable("Z".to_string()))
+        );
     }
 
     #[test]
     fn invert_controllable_box() {
         // [ (ctrl = controllable) ] p → < (ctrl = environment) > (! p)
         let formula = parser::parse("[ (ctrl = controllable) ] p").unwrap();
-        let inverted = invert(&formula);
+        let inverted = invert(&formula).expect("a monotone formula");
 
         match inverted.node(inverted.root()) {
             Node::Modal { kind, guard, .. } => {
@@ -196,7 +222,7 @@ mod tests {
         // mu X. (Full || [ (ctrl = controllable) ] X)
         // → nu X. (! Full && < (ctrl = environment) > (! X))
         let formula = parser::parse("mu X. (Full || [ (ctrl = controllable) ] X)").unwrap();
-        let inverted = invert(&formula);
+        let inverted = invert(&formula).expect("a monotone formula");
 
         // Root: Nu
         match inverted.node(inverted.root()) {
