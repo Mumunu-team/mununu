@@ -517,8 +517,29 @@ version does not know.
 cannot read — a tag typo (`@mununu_gurantee`), a malformed head (`@mununu_guarantee(a b)`, an
 unclosed `(`, empty `()`) — used to vanish: the obligation was silently not checked. It is now a
 `skipped` item of the `annotation-properties` note with the file, the line and the reason, and that
-note becomes a scope caveat. An unknown `(* mununu_… *)` attribute is still skipped silently: that
-namespace is shared with other tools.
+note becomes a scope caveat. An unknown `(* mununu_… *)` attribute is reported in the same way
+(mununu#1525); it was skipped silently before.
+
+### An annotation that is not read (mununu#1525)
+
+> Source of truth: [`finish_unasked_rows`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) + [`scan_annotation_properties`](../crates/mununu-core/src/adapter/slang/verify_auto.rs) — surface: (CLI+API) — every `--source` of `sv verify-auto` and `POST /api/v1/sv/verify-auto`, and the `sv-yosys` sources of a `verify` project.
+
+A property that the run cannot read is a property that the run did not check, so the strict outcome is
+not `holds`.
+
+| The text | What the report says | Strict outcome of a run where everything else holds |
+|---|---|---|
+| a `@mununu_guarantee` or `@mununu_template` that does not parse, has a malformed name, names no known template, or repeats a name | a `skipped` row `ann_unread_<n>`, labelled with the name you wrote, with the parse error and the source line | `unknown` |
+| a tag that mununu does not know (`@mununu_gurantee`, `(* mununu_foo = "…" *)`) | the same row: it may be a misspelt guarantee | `unknown` |
+| an `@mununu_assume` that the run cannot read or does not apply | an entry of the `assumptions` note, under what was not applied | `holds` stays; a `violated` is `unknown`, because the counterexample may break the assumption |
+| a `@mununu_predicate` that cannot be read | the `annotation-properties` note only: a predicate is a hint to the engine and changes no answer | unchanged |
+
+The rows are numbered apart, so `ann_guarantee_<n>` keeps its number when a neighbour stops parsing.
+`--expect '<label>=skipped'` accepts one. Before, the text was named in the `annotation-properties` note and
+the run could end `holds`, with exit code 0.
+
+`@mununu_assume SIGNAL = VALUE` is applied only when the run has `--pin SIGNAL=VALUE`. The annotation
+alone ties nothing.
 
 ## No-sidecar SystemVerilog verification: `sv verify-auto`
 
@@ -2004,9 +2025,14 @@ un-faulted one (`en ≡ 0` is one input sequence). A safety / response **HOLDS t
 reads "the countermeasure responds for every corruption at these sites within the budget". A
 **VIOLATED is a real escape** under the declared sites, budget and warm-up — the fault inputs are named,
 so the undriven-net withholding of mununu#751 does not apply; read `mununu_fault_en_i` /
-`mununu_fault_val_i` in the trace to see where and what was injected. An **alternating** (νμ) row whose
-cone holds a site is **skipped** with a reason: the fault player can restore any state, so `AG EF Idle`
-would hold trivially (decide it without `--fault`). A non-countermeasure row whose cone holds a site may
+`mununu_fault_val_i` in the trace to see where and what was injected. An **alternating** (νμ) row that
+asks for some step (a `<>`, or a `ctrl` guard) and whose cone holds a site is **skipped** with a reason,
+whatever `--engine` is: the fault player can restore any state, so `AG EF Idle`
+would hold trivially (decide it without `--fault`). Until mununu#1526 only `--engine exact-symbolic`
+skipped it, and the other choices could answer `holds`. An alternating row that asks for every step, such
+as the response `AG (a -> AF b)`, is decided: a fault can only make it fail. A row with no
+alternation that asks for some step (`EF t`, a `cover`) is decided too, and its `holds` may be reached
+only through a fault. A non-countermeasure row whose cone holds a site may
 flip to VIOLATED (a corrupted ack FSM against a bus-stability row): sound, labelled per row by the
 posture note.
 

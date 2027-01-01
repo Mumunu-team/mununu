@@ -1413,6 +1413,36 @@ The sources, by `vacuity.kind`: `antecedent-unreachable` → `unknown`, `vacuous
 
 **Why no gate saw it:** no test asked what a pass would say with its consequent replaced by `false`. For the never-enabled disable (mununu#1426) the tests of mununu#1281 and mununu#1339 pinned the `holds` itself, beside the note that said nothing had been checked: the note was taken for the report of the fact, and no reader of the verdict sees a note. The antecedent check existed since the fault posture and ran only for countermeasure chains under a posture, and it left the verdict as it was.
 
+### `row-not-asked`
+
+**What varies:** why a run asks no engine about a property (the text cannot be read, the model makes the answer trivial), which later pass could still answer it or lose it (the portfolio, the re-plan, a rescue, the merge, the report), and which reader lists the properties (`sv verify-auto`, its `--plan`, a `verify` project, `sv mutate`). Each skip used to be local to one engine or one note. Now the rows are set apart in one place, `prepare_model` (`AutoVerifyReport.unasked`), so no engine, merge or rescue sees them, and `finish_unasked_rows` puts them in the report as `skipped`, which makes the strict outcome `unknown`.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| a `@mununu_guarantee` body that does not parse: mu-calculus, `ltl` outside the fragment, `eltl`, a fixpoint variable under `!` | a `skipped` row with the parse error. Was a line of the `annotation-properties` note, and the run could end `holds` | mununu#1525 |
+| a `@mununu_template` with an unknown id, a missing or unknown key, an unclosed quote | the same | mununu#1525 |
+| a malformed name or modifier, a duplicate name | the same | mununu#1525 |
+| a tag that is not known, as a comment or as a `(* mununu_… *)` attribute | the same: it may be a misspelt guarantee. The attribute said nothing at all | mununu#1525 |
+| an annotation that runs over several lines of a block comment | the same. It said nothing at all | mununu#1525 |
+| a formula cut at a comma inside a quoted attribute value | read whole | mununu#1525 |
+| an `@mununu_assume` that the run does not apply | listed in `assumptions.unapplied`; a strict `violated` is `unknown`, a `holds` stays (the rule of mununu#1484) | mununu#1525 |
+| a `@mununu_predicate` that cannot be read | the note only: a predicate is a hint and changes no answer | by design |
+| an SVA assertion that does not translate | `unsupported` on `sv verify-auto`, already `unknown` (`sv-yosys` sources of a `verify` project left it out: now a `skipped` row) | mununu#1525 |
+| `--template` on the command line, a sidecar property, a `verify.toml` property, an API field | refused as an input error | already correct |
+| a contract's bodies (`contract discover`, `contract review`) | recorded as written, no verdict | out of the class |
+| `AG EF p` and the like over a register that `--fault` corrupts | `skipped` whatever the engine is. Only `exact-symbolic` skipped it, and the rescue pass of the other choices could answer `holds` | mununu#1526 |
+| the same with the corrupted register on the right of a comparison (`x == st`) | the same. Only the name on the left was read | mununu#1526 |
+| a response `AG (a -> AF b)` over such a register | decided, by every engine: a fault can only make it fail. `exact-symbolic` skipped it | mununu#1526 |
+| `EF p` or a `cover` over such a register | decided: `holds` may be reached only through a fault | open for a ruling |
+| a row of `--fault-model sec-cm` for which no register was found | a `fault-row-without-site` note. Was known and not said | mununu#1526 |
+| `btor2 verify --fault` | decides `bad` lines only, which are safety | already correct |
+| `btor2 game --fault` | the attacker is the controller: the property is the attack | out of the class |
+| a file written by `btor2 inject-fault` and given to any verb | an ordinary model: nothing says that an input is a fault | open |
+
+**Enumerating tests:** `x1525_a_property_annotation_that_is_not_read_is_a_skipped_row`, `x1525_an_assume_annotation_is_applied_or_listed_as_not_applied`, `x1525_a_row_that_was_not_asked_makes_the_run_unknown`, `x1525_every_form_the_extractor_cannot_read_is_reported`, `x1525_a_source_lists_the_assertions_its_run_could_not_translate`, `x1526_a_row_the_fault_could_restore_reaches_no_engine`; end to end `e2e_x1526_no_engine_choice_answers_a_row_the_run_does_not_ask` (image only).
+
+**Why no gate saw it:** the tests read the note, or asked the one engine that skipped. None read the run's outcome, or asked the same row under each engine choice.
+
 ### `run-result-read-from-parts`
 
 **What varies:** the verb, and with it where a caller has to look to learn what the run as a whole decided: a run-level `outcome`, a list of per-property outcomes it must fold itself, a `realizable` flag, the exit code. Each reading has a hole a correct report can fall into: an empty list folds to a pass, a `skipped` row is not a failure, an unrealisable synthesis exits `0`, and an assumption the verdict rests on (no reset declared) sits in a note beside it. The rule: every verdict verb's report carries one `verdict` object, built by one function from the report itself (`RunVerdict::derive`), and `unknown` and `skipped` are never a pass in it. No existing field or default exit code changes.

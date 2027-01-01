@@ -176,6 +176,7 @@ fn verify_auto_with(
 ) -> Result<AutoVerifyReport, AdapterError> {
     let Some(text) = opts.resume_from.as_deref() else {
         let mut report = verify_auto_dispatch(sources, yosys_opts, opts)?;
+        finish_unasked_rows(&mut report, opts.run_fingerprint.as_deref());
         finish_assumptions(&mut report);
         return Ok(report);
     };
@@ -200,6 +201,7 @@ fn verify_auto_with(
     // before the overlay, a resumed run read the row as not attempted, reported the
     // consistency `unknown`, and kept every HOLDS under assumptions the killed run had found
     // contradictory.
+    finish_unasked_rows(&mut report, opts.run_fingerprint.as_deref());
     finish_assumptions(&mut report);
     Ok(report)
 }
@@ -216,7 +218,8 @@ pub struct PlanReport {
     /// mununu#941 — the properties with no estimate, each with its reason.
     pub misses: Vec<crate::routing::RoutingMiss>,
     /// mununu#939 — the properties the run would NOT execute, each with why: resumed from the
-    /// breadcrumb, or left out by the row selection (`MUNUNU_VERIFY_AUTO_ONLY_ROWS`, `skip_rows`).
+    /// breadcrumb, left out by the row selection (`MUNUNU_VERIFY_AUTO_ONLY_ROWS`, `skip_rows`), or
+    /// a row no engine is asked about ([`AutoVerifyReport::unasked`]).
     /// They are still listed (the run reports them, as not attempted) but carry no band.
     pub not_run: Vec<(String, String)>,
     /// Assertions that did not translate, as in the run's report.
@@ -258,20 +261,40 @@ pub fn plan_auto(
                 .resumed
         }
     };
+    // mununu#1525, mununu#1526 — the rows the run lists as skipped without asking an engine.
+    let unasked = |report: &AutoVerifyReport| -> Vec<(String, Option<String>, String, String)> {
+        report
+            .unasked
+            .iter()
+            .filter_map(|p| match &p.outcome {
+                VerifyOutcome::Skipped { reason } => Some((
+                    p.name.clone(),
+                    p.label.clone(),
+                    p.formula.clone(),
+                    reason.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    };
     let not_run_reason = |name: &str, label: Option<&String>| {
         row_not_run_reason(name, label, only_rows.as_ref(), &opts.skip_rows, &resumed)
     };
     let t0 = std::time::Instant::now();
     let prepared = prepare_model(sources, yosys_opts, opts)?;
     let lift_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok(match prepared {
+    let (mut plan, unasked) = match prepared {
         // No property, so `prepare_model` returned before the lift: there is no lift for
         // `lift_notes` to describe.
-        Prepared::Empty(report) => PlanReport {
-            unsupported: report.unsupported,
-            lift_ms,
-            ..PlanReport::default()
-        },
+        Prepared::Empty(report) => {
+            let rows = unasked(&report);
+            let plan = PlanReport {
+                unsupported: report.unsupported,
+                lift_ms,
+                ..PlanReport::default()
+            };
+            (plan, rows)
+        }
         Prepared::Model(m) => {
             let plan = crate::planner::plan(Some(&m), opts);
             // The assumption-consistency check is a row the run folds into
@@ -279,7 +302,7 @@ pub fn plan_auto(
             // does not list it either — the plan names exactly the run's rows (the box's
             // out-of-sample check found 16 planned rows against 15 reported on two designs).
             let reported = |name: &str| name != ASSUMPTION_CONSISTENCY_PROPERTY;
-            PlanReport {
+            let plan = PlanReport {
                 properties: m
                     .extraction
                     .translated
@@ -312,9 +335,15 @@ pub fn plan_auto(
                     LiftReader::Plan,
                     LiftDecisions::of_report(&m.report, yosys_opts),
                 ),
-            }
+            };
+            (plan, unasked(&m.report))
         }
-    })
+    };
+    for (name, label, formula, why) in unasked {
+        plan.properties.push((name.clone(), label, formula));
+        plan.not_run.push((name, why));
+    }
+    Ok(plan)
 }
 
 /// The dispatch as it was before J3: portfolio through the planner, else the single engine.

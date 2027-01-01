@@ -356,6 +356,15 @@ impl Formula {
             .count()
     }
 
+    /// Whether some part of the formula asks that a step exists: a `<>`, a `[]` under a `!`, or a
+    /// step of a player (`ctrl`), which the player picks.
+    pub fn asks_for_some_step(&self) -> bool {
+        self.with_negations_at_the_atoms().nodes.iter().any(|n| {
+            matches!(n, Node::Modal { kind, guard, .. }
+                if *kind == ModalKind::Diamond || guard.control != Control::All)
+        })
+    }
+
     /// Whether the formula contains ANY modality (`[]` or `<>`). A modal formula's
     /// definite verdict depends on the may relation's completeness in BOTH directions —
     /// a definite `KleeneT` on `[]φ` (all may-successors) and a definite `KleeneF` on

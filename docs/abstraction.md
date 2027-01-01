@@ -91,8 +91,9 @@ sub-behaviour with every enable low, so the posture is a plain over-approximatio
 corners apply: a **safety / response HOLDS transfers** to the RTL ("the countermeasure responds for every
 corruption at these sites within the budget"); a **VIOLATED is a real escape** of the declared adversary
 (the fault inputs are named, so it is not withheld as an undriven-net artifact); an **alternating** (νμ)
-property over a corrupted register is **skipped**, not decided — the fault player can restore any state,
-and a recoverability HOLDS there would be the collapse the soundness table warns of. The budget is
+property that asks for some step (`AG EF p`) over a corrupted register is **skipped** under every engine
+choice, not decided — the fault player can restore any state, and a recoverability HOLDS there would be
+the collapse the soundness table warns of (mununu#1526). The budget is
 structural (a counter and a warm-up clock in the model, no BTOR2 `constraint`) so every engine — cube,
 exact, native BMC / k-induction, the subprocess members, the game — reads the same total relation. The
 posture is declared on the report (`diagnostics.fault_model`, `fault_sites`, the per-row note) and in the
