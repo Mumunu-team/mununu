@@ -518,7 +518,8 @@ cannot read — a tag typo (`@mununu_gurantee`), a malformed head (`@mununu_guar
 unclosed `(`, empty `()`) — used to vanish: the obligation was silently not checked. It is now a
 `skipped` item of the `annotation-properties` note with the file, the line and the reason, and that
 note becomes a scope caveat. An unknown `(* mununu_… *)` attribute is reported in the same way
-(mununu#1525); it was skipped silently before.
+(mununu#1525); it was skipped silently before. `(* mununu_missing_module *)`, the mark of a stub, is
+known and is no annotation.
 
 ### An annotation that is not read (mununu#1525)
 

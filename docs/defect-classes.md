@@ -1427,7 +1427,7 @@ The sources, by `vacuity.kind`: `antecedent-unreachable` → `unknown`, `vacuous
 
 ### `row-not-asked`
 
-**What varies:** why a run asks no engine about a property (the text cannot be read, the model makes the answer trivial), which later pass could still answer it or lose it (the portfolio, the re-plan, a rescue, the merge, the report), and which reader lists the properties (`sv verify-auto`, its `--plan`, a `verify` project, `sv mutate`). Each skip used to be local to one engine or one note. Now the rows are set apart in one place, `prepare_model` (`AutoVerifyReport.unasked`), so no engine, merge or rescue sees them, and `finish_unasked_rows` puts them in the report as `skipped`, which makes the strict outcome `unknown`.
+**What varies:** why a run asks no engine about a property (the text cannot be read, the model makes the answer trivial), which later pass could still answer it or lose it (the portfolio, the re-plan, a rescue, the merge, the report), and which reader lists the properties (`sv verify-auto`, its `--plan-only`, a `verify` project, `sv mutate`). Each skip used to be local to one engine or one note. Now the rows are set apart in one place, `prepare_model` (`AutoVerifyReport.unasked`), so no engine, merge or rescue sees them, and `finish_unasked_rows` puts them in the report as `skipped`, which makes the strict outcome `unknown`.
 
 | Case | Behaviour | Landed |
 |---|---|---|
