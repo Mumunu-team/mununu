@@ -380,13 +380,9 @@ where
         }
 
         Node::Modal { target, .. } => {
-            // MVP: enumerate all outgoing transitions. Modal guards
-            // (label filters, controllability, current/next variable
-            // guards, max_steps) are honoured by the SOLVER, not by
-            // the game-build step. The game-build's job is to expose
-            // every potentially-relevant successor; the solver's
-            // job is to prune to those that satisfy the guard.
-            // sub-item 4.3 ships the guard-aware pruning.
+            // Every outgoing transition is a move: this construction reads no modality guard
+            // (labels, controllability, `req_*` / `forb_*`, `max_steps`), and neither does its
+            // solver, so it is defined for bare `[]` / `<>` only. No verb decides through it.
             //
             // For Sharp-only inputs, this matches the existing
             // evaluate_tri semantics (which considers every outgoing

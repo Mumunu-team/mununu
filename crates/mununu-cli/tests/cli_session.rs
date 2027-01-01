@@ -1818,6 +1818,59 @@ fn x1267_a_sidecar_that_does_not_parse_is_refused_where_the_command_line_takes_i
     Ok(())
 }
 
+/// mununu#1507 — a modality guard's state predicates on the two engines of `btor2 cegar`, over a
+/// design whose register `q` is 0 at reset and free after it. The default engine matched the
+/// names against a list the lift leaves empty, so the guarded box held and the guarded diamond
+/// was violated; both engines let a name that is no predicate through.
+#[test]
+fn x1507_both_cube_engines_read_the_predicates_a_modality_guard_names() -> Result<(), Box<dyn Error>>
+{
+    let temp = tempdir()?;
+    fs::write(
+        temp.path().join("free.btor2"),
+        "1 sort bitvec 1\n2 zero 1\n4 input 1 en\n5 state 1 q\n6 init 1 5 2\n7 next 1 5 4\n",
+    )?;
+    let run = |engine: &str, formula: &str, predicate: &str| {
+        assert_cmd::cargo::cargo_bin_cmd!("mununu")
+            .current_dir(temp.path())
+            .args(["--quiet", "btor2", "cegar", "free.btor2", "--json"])
+            .args(["--formula", formula, "--predicate", predicate])
+            .args(["--engine", engine])
+            .output()
+    };
+    for engine in ["explicit", "symbolic"] {
+        for (formula, atom_form) in [
+            ("[ (req_next = {q}) ] false", "[] (!q)"),
+            ("< (req_next = {q}) > true", "<> q"),
+            ("[ (forb_next = {q}) ] false", "[] q"),
+            ("< (forb_next = {q}) > true", "<> (!q)"),
+            ("[ (req_cur = {q}) ] false", "(!q) || [] false"),
+        ] {
+            let verdict = |formula: &str| -> Result<serde_json::Value, Box<dyn Error>> {
+                let output = run(engine, formula, "q:q == 1")?;
+                assert!(output.status.success(), "{engine} {formula}: {output:?}");
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+                Ok(serde_json::json!([report["outcome"], report["cells"]]))
+            };
+            let guarded = verdict(formula)?;
+            assert!(guarded[0].is_string(), "{engine}: {guarded}");
+            assert_eq!(guarded, verdict(atom_form)?, "{engine}: {formula}");
+        }
+        // Under `--predicate "q == 1"` the predicate's name is `q == 1`, so `q` is none.
+        for formula in ["[ (req_next = {q}) ] false", "[] (!q)"] {
+            let output = run(engine, formula, "q == 1")?;
+            assert!(!output.status.success(), "{engine} {formula}: {output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("`q`, which is no state predicate of the model")
+                    && stderr.contains("q == 1"),
+                "{engine} {formula}: {stderr}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// mununu#1263 — a sidecar's `simulate_reset` block on `btor2 cegar`: no reset simulation
 /// runs on a predicate-cube run, and the report of each engine says so once. A sidecar without
 /// the block says nothing about it. `--sv-source`, which the verb had for that simulation and

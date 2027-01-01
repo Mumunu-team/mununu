@@ -103,6 +103,25 @@ pub struct Formula {
 }
 
 impl Formula {
+    /// The state predicates the formula's modality guards name (`req_cur` / `forb_cur` /
+    /// `req_next` / `forb_next`), sorted, each once. A reader that collects a formula's atoms
+    /// to bind, seed or check them reads these too: a guard name is an atom of the formula
+    /// (mununu#1507).
+    pub(crate) fn guard_state_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                Node::Modal { guard, .. } => Some(guard.state_names()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     /// Creates a new formula from its constituent arena.
     pub(crate) fn new(root: NodeId, nodes: Vec<Node>, vars: Vec<FormulaVar>) -> Self {
         Self { root, nodes, vars }
@@ -525,11 +544,20 @@ impl Control {
     }
 }
 
-/// Variable guard describing required/forbidden symbols.
+/// The state side of a modality's guard: the state predicates the source (`req_cur` /
+/// `forb_cur`) or the target (`req_next` / `forb_next`) of a step must, or must not, satisfy.
+/// Each name is read as the atom of the same name is (mununu#1507).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VariableGuard {
     pub required: Vec<String>,
     pub forbidden: Vec<String>,
+}
+
+impl VariableGuard {
+    /// Does the guard name no state predicate?
+    pub fn is_empty(&self) -> bool {
+        self.required.is_empty() && self.forbidden.is_empty()
+    }
 }
 
 /// Aggregated guard information for label/variable/controllability constraints.
@@ -551,6 +579,19 @@ impl Default for Guard {
             control: Control::All,
             max_steps: None,
         }
+    }
+}
+
+impl Guard {
+    /// The state predicates the guard names, on either side of the step.
+    pub(crate) fn state_names(&self) -> impl Iterator<Item = &str> {
+        self.current
+            .required
+            .iter()
+            .chain(&self.current.forbidden)
+            .chain(&self.next.required)
+            .chain(&self.next.forbidden)
+            .map(String::as_str)
     }
 }
 
@@ -591,7 +632,44 @@ impl FormulaBuilder {
 // Shared guard filter — used by both the evaluator and the parity game
 // ---------------------------------------------------------------------------
 
-/// Returns `true` if `transition` passes the label and state-variable sub-filters
+/// The state predicates a formula's modality guards name, each bound to the states where it is
+/// true, by the lookup that binds the atom of the same name (mununu#1507). Until then every
+/// explicit reader matched the names against the CLTS's per-state VARIABLE set, which the lifts
+/// leave empty: `[req_next = {q}] φ` kept no step and held at every state.
+///
+/// Built by [`evaluator::resolve_guard_names`], which refuses a name the model does not have and
+/// one whose value the abstraction leaves open, so a lookup here always finds its states.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GuardNames {
+    states:
+        std::collections::HashMap<String, bitvec::prelude::BitVec<usize, bitvec::prelude::Lsb0>>,
+    /// The out-of-bounds sink.
+    oob: bitvec::prelude::BitVec<usize, bitvec::prelude::Lsb0>,
+}
+
+impl GuardNames {
+    /// Is `name` true at the state with index `state`?
+    fn holds(&self, name: &str, state: usize) -> bool {
+        let bits = self.states.get(name);
+        debug_assert!(bits.is_some(), "guard name `{name}` was not resolved");
+        bits.is_some_and(|bits| bits.get(state).is_some_and(|bit| *bit))
+    }
+
+    /// Does the state with index `state` pass `guard`?
+    ///
+    /// SOUNDNESS: over-approx on the out-of-bounds sink — a step into it passes every guard. The
+    /// sink stands for states outside the abstracted range, where the named predicate may have
+    /// either value; dropping the step would hide it from a box. Pinned by
+    /// `x1507_a_step_out_of_bounds_passes_every_state_guard`.
+    pub(crate) fn matches(&self, guard: &VariableGuard, state: usize) -> bool {
+        guard.is_empty()
+            || self.oob.get(state).is_some_and(|bit| *bit)
+            || (guard.required.iter().all(|name| self.holds(name, state))
+                && !guard.forbidden.iter().any(|name| self.holds(name, state)))
+    }
+}
+
+/// Returns `true` if `transition` passes the label and state-predicate sub-filters
 /// of `guard`.
 ///
 /// This is the common "phase 2–4" filter shared by:
@@ -609,10 +687,9 @@ impl FormulaBuilder {
 ///    exactly a vector `{a, b}` is the conjunction of its single-label guards on the same
 ///    edge, which no guard can express; "this exact vector is enabled" is a transition
 ///    property, not a modality.
-/// 2. **Current-state variable filter**: `guard.current.required` names must
-///    all be present in the source state's variable set; `guard.current.forbidden`
-///    names must all be absent.
-/// 3. **Next-state variable filter**: same logic applied to the target state.
+/// 2. **Current-state filter**: every predicate of `guard.current.required` is true at the
+///    source state, and none of `guard.current.forbidden` is ([`GuardNames`]).
+/// 3. **Next-state filter**: same logic applied to the target state.
 ///
 /// Controllability (`guard.control`) is **not** checked here. Callers are
 /// responsible for controllability filtering before calling this function.
@@ -621,6 +698,7 @@ pub(crate) fn guard_matches_labels_and_vars<S, L>(
     transition: &Transition<S, L>,
     guard: &Guard,
     clts: &Clts<S, L>,
+    names: &GuardNames,
 ) -> bool
 where
     S: IdStorage,
@@ -640,49 +718,9 @@ where
         }
     }
 
-    // 2. Current-state variable filter.
-    if !guard.current.required.is_empty() || !guard.current.forbidden.is_empty() {
-        let state_vars = clts.state_variable_bitset(source);
-        if guard
-            .current
-            .required
-            .iter()
-            .any(|var| !state_vars.contains(var.as_str()))
-        {
-            return false;
-        }
-        if guard
-            .current
-            .forbidden
-            .iter()
-            .any(|var| state_vars.contains(var.as_str()))
-        {
-            return false;
-        }
-    }
-
-    // 3. Next-state variable filter.
-    if !guard.next.required.is_empty() || !guard.next.forbidden.is_empty() {
-        let target_vars = clts.state_variable_bitset(transition.target());
-        if guard
-            .next
-            .required
-            .iter()
-            .any(|var| !target_vars.contains(var.as_str()))
-        {
-            return false;
-        }
-        if guard
-            .next
-            .forbidden
-            .iter()
-            .any(|var| target_vars.contains(var.as_str()))
-        {
-            return false;
-        }
-    }
-
-    true
+    // 2–3. Current- and next-state predicate filters.
+    names.matches(&guard.current, source.index())
+        && names.matches(&guard.next, transition.target().index())
 }
 
 #[cfg(test)]

@@ -2160,7 +2160,9 @@ where
     let Node::And(lhs, rhs) = formula.node(*body) else {
         return None;
     };
-    // `phi && [] X` in either order.
+    // `phi && [] X` in either order. A guarded box (labels, controllability, `req_*` /
+    // `forb_*`, a step bound) follows only some steps, so a state outside `phi` that the other
+    // steps reach is no violation (mununu#1507).
     let phi = [(lhs, rhs), (rhs, lhs)]
         .into_iter()
         .find_map(|(cand, modal)| match formula.node(*modal) {
@@ -2168,7 +2170,7 @@ where
                 kind: ModalKind::Box,
                 guard,
                 target,
-            } if guard.labels.is_empty()
+            } if *guard == crate::mu_calculus::Guard::default()
                 && matches!(formula.node(*target), Node::Variable(v) if v == var) =>
             {
                 Some(*cand)
@@ -3094,6 +3096,27 @@ name = "System"
             rows[1].2.is_some_and(|r| r.contains("could not be read")),
             "{rows:?}"
         );
+    }
+
+    /// mununu#1507 — a guarded box follows only some steps, so a state outside `phi` that the
+    /// other steps reach is no violation, and the shortest path to one is no counterexample.
+    #[test]
+    fn x1507_a_guarded_safety_shape_has_no_violating_states() {
+        use crate::clts::{Clts, DefaultLabelIdx, DefaultStateIdx};
+        let mut b = Clts::<DefaultStateIdx, DefaultLabelIdx>::builder();
+        b.state("s0").initial("s0");
+        let clts = b.build().unwrap();
+        let env = crate::mu_calculus::Environment::new(1)
+            .with_predicate("q", std::iter::once(false).collect());
+        let violations = |text: &str| {
+            let formula = crate::mu_calculus::parser::parse(text).unwrap();
+            safety_body_violations(&formula, &clts, &env, &EvaluationOptions::default())
+        };
+        assert!(violations("nu X. (q && [] X)").is_some_and(|bad| bad[0]));
+        for guard in ["req_next = {q}", "forb_cur = {q}", "ctrl = controllable"] {
+            let text = format!("nu X. (q && [ ({guard}) ] X)");
+            assert_eq!(violations(&text), None, "{text}");
+        }
     }
 
     /// mununu#594 — the counterexample for a safety property is a SHORTEST PATH to a `!phi`
