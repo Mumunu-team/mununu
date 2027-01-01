@@ -2727,6 +2727,66 @@ fn x1384_verify_recoverability_reports_an_input_error_and_the_ladders_stop()
     Ok(())
 }
 
+/// mununu#1537 — a `btor2 game` won only where the environment has no legal input keeps its
+/// outcome and is a strict `unknown` that names the cause; a game that can be won without that
+/// stays as it is. The API answers the same table in
+/// `x1537_a_game_won_only_with_no_legal_input_is_a_strict_unknown_over_http`.
+#[test]
+fn x1537_a_game_won_only_with_no_legal_input_is_a_strict_unknown() -> Result<(), Box<dyn Error>> {
+    use serde_json::Value;
+    let rows: Vec<Value> = serde_json::from_str(include_str!(
+        "../../mununu-core/tests/fixtures/game_no_legal_input.json"
+    ))?;
+    let temp = tempdir()?;
+    let file = temp.path().join("game.btor2");
+    let words = |v: &Value| -> Vec<String> {
+        v.as_array().map_or(Vec::new(), |a| {
+            a.iter()
+                .filter_map(|w| w.as_str().map(str::to_string))
+                .collect()
+        })
+    };
+    for row in &rows {
+        let case = &row["case"];
+        fs::write(&file, words(&row["btor2"]).join("\n") + "\n")?;
+        let mut command = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        command.args(["--quiet", "--strict", "btor2", "game"]);
+        command.arg(&file).args(["--reset", "rst=high"]);
+        command.args(["--good", row["good"].as_str().unwrap_or("")]);
+        command.args(["--objective", row["objective"].as_str().unwrap_or("")]);
+        command.args(["--fault-warmup", "0"]);
+        for input in words(&row["controllable"]) {
+            command.args(["--controllable", &input]);
+        }
+        for fault in words(&row["faults"]) {
+            command.args(["--fault", &fault]);
+        }
+        let output = command.output()?;
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        let verdict = &report["verdict"];
+        assert_eq!(report["outcome"], row["outcome"], "{case}: {report}");
+        assert_eq!(verdict["outcome"], row["outcome"], "{case}: {report}");
+        assert_eq!(
+            verdict["strict_outcome"], row["strict_outcome"],
+            "{case}: {report}"
+        );
+        let moved = row["outcome"] != row["strict_outcome"];
+        assert_eq!(report.get("no_legal_input").is_some(), moved, "{case}");
+        if moved {
+            let why = verdict["strict_reason"].as_str().unwrap_or("");
+            assert!(why.contains("no legal input"), "{case}: {why}");
+            assert!(why.contains("Check that the constraints"), "{case}: {why}");
+        }
+        let code = match row["strict_outcome"].as_str() {
+            Some("holds") => 0,
+            Some("violated") => 2,
+            _ => 3,
+        };
+        assert_eq!(output.status.code(), Some(code), "{case}");
+    }
+    Ok(())
+}
+
 /// mununu#1410 / #1415 / #1416 — one fixture through every verdict verb of the CLI
 /// (`mununu_core::run_verdict::VERDICT_VERBS`): each prints the run-level `verdict` object as
 /// the last member of its JSON, the object agrees with what the report itself says, and the
