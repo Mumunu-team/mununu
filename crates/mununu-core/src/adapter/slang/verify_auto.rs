@@ -35684,7 +35684,8 @@ mod clock_root_note_tests {
         let merged = vec![rising[0].clone(), falling[0].clone()];
         let none = Vec::new();
         // (the model's clock, the assertion's event, the assumption's events, applied)
-        let cases: [(&str, &[ClockDomain], Option<Event>, &[Event], bool); 12] = [
+        type Case<'c> = (&'c str, &'c [ClockDomain], Option<Event>, &'c [Event], bool);
+        let cases: [Case; 12] = [
             ("rising", &rising, Some(RISE), &[RISE], true),
             ("rising", &rising, Some(RISE), &[FALL], false),
             ("rising", &rising, Some(RISE), &[ANY], false),
