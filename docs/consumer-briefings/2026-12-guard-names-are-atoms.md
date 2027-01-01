@@ -38,7 +38,7 @@
 - **Fixes:** #1507, and the last item taken from #966 (the instance prefix).
 - **Class:** `atom-binds-to-nothing` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1507_every_reader_binds_a_guard_name_as_the_atom_of_that_name`, `x1507_both_cube_engines_read_the_predicates_a_modality_guard_names`, `x1507_a_parity_game_controller_reads_guard_names_and_comparisons_as_the_evaluator_does`.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 157 passed, 0 failed, 0 CRASHED — head 575fed44 (code head; only this line changed after it)
 
 ## Not covered here
 
