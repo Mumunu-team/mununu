@@ -892,6 +892,11 @@ A `mismatch` names the first disagreeing comparison (`first at cycle 3: state_q 
 0x1`); an assertion that fires on the final state is a `replay assertion:` line; everything `make`
 printed is in `DIR/<property>/replay.log`.
 
+Another assertion of the design may fail at an earlier step of the same trace. The bench goes on to
+the last step, and that failure is in the log (`result.log`, `replay.log`) above the `MATCH` line, not
+in `result.assertions`. An assertion whose action is `$fatal` does end the simulation: the row is then
+`replay: unavailable`, and the reason shows Verilator's line for it.
+
 **What a replay confirmed.** `match` says one thing: the bench made at least one comparison and no
 register disagreed with the trace. Two more things are said beside it, never left to the absence of
 a line:

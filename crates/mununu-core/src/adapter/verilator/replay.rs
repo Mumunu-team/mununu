@@ -616,6 +616,11 @@ pub fn counterexample_testbench_with_signals(
     tb.push_str("    }\n}\n\n");
     tb.push_str("int main(int argc, char** argv) {\n");
     tb.push_str("    Verilated::commandArgs(argc, argv);\n");
+    // mununu#1543 — Verilator stops at the first failing assertion, so a trace on which another
+    // assertion of the design fails at an earlier step never reached the comparison. A `$fatal`
+    // is not counted against the limit and still ends the run.
+    tb.push_str("    // Another assertion may fail before the last step: report it and go on.\n");
+    tb.push_str("    Verilated::errorLimit(0x7fffffff);\n");
     tb.push_str(&format!("    dut = new V{top}();\n"));
     tb.push_str(
         "#ifdef MUNUNU_TRACE\n    Verilated::traceEverOn(true);\n    tfp = new VerilatedVcdC;\n",
@@ -1300,6 +1305,85 @@ mod tests {
             cycle: vec![],
             inputs: vec![vec![("go$next".into(), v(1, 1))]],
             unreachable_target: vec![],
+        }
+    }
+
+    /// mununu#1543 — what stops the simulation before the trace's last step, over the actions
+    /// another assertion can have when it fails first. Every one but `$fatal` lets the bench
+    /// reach its verdict, with the row's own assertion failing on the final state.
+    #[test]
+    #[ignore = "requires the mununu-sva image (verilator + make); run by the e2e sweep"]
+    fn e2e_x1543_another_assertion_failing_earlier_does_not_end_the_replay() {
+        let root = crate::adapter::verilator::scratch_root().expect("a scratch root");
+        let dir = tempfile::Builder::new()
+            .prefix("x1543")
+            .tempdir_in(root)
+            .expect("tempdir");
+        let cex = ExactCounterexample {
+            prefix: (0..4).map(|n| vec![("a".to_string(), v(n, 2))]).collect(),
+            cycle: vec![],
+            inputs: vec![],
+            unreachable_target: vec![],
+        };
+        let own = ExpectedAssertion {
+            at: Some(crate::trace::SourceLoc {
+                file: "one.sv".into(),
+                line: 5,
+            }),
+        };
+        for (what, action, reaches) in [
+            ("default", "", true),
+            ("error", "else $error(\"mine\")", true),
+            ("stop", "else $stop", true),
+            ("finish", "else $finish", true),
+            ("fatal", "else $fatal(1, \"mine\")", false),
+        ] {
+            let at = dir.path().join(what);
+            std::fs::create_dir_all(&at).expect("mkdir");
+            let source = at.join("one.sv");
+            std::fs::write(
+                &source,
+                format!(
+                    "module one(input logic clk, input logic rst_n, output logic [1:0] a);\n\
+                     always_ff @(posedge clk)\n\
+                     if (!rst_n) a <= 0; else a <= a + 1;\n\
+                     a_first: assert property (@(posedge clk) disable iff (!rst_n) a != 1) {action};\n\
+                     a_later: assert property (@(posedge clk) disable iff (!rst_n) a != 3);\n\
+                     endmodule\n"
+                ),
+            )
+            .expect("write");
+            let sources = vec![source.to_string_lossy().into_owned()];
+            let bench = counterexample_testbench(
+                &ReplayDesign {
+                    top: "one",
+                    clock: "clk",
+                    resets: &[("rst_n".to_string(), 0)],
+                    unread_resets: &[],
+                    free_start: &[],
+                    sources: &sources,
+                    include_dirs: &[],
+                    both_edges: false,
+                },
+                &cex,
+            )
+            .expect("a bench");
+            std::fs::write(at.join("tb.cpp"), &bench.tb_cpp).expect("write");
+            std::fs::write(at.join("Makefile"), &bench.makefile).expect("write");
+            let run = run_replay(&at, false);
+            if reaches {
+                let run = run.unwrap_or_else(|e| panic!("{what}: {}", e.reason));
+                assert_eq!(run.parse.matched, Some(true), "{what}: {}", run.output);
+                assert_eq!(
+                    assertion_seen(&own, &run.parse.assertions),
+                    AssertionSeen::Fired,
+                    "{what}: {}",
+                    run.output
+                );
+            } else {
+                let reason = run.expect_err("a $fatal ends the run").reason;
+                assert!(reason.contains("one.sv:4"), "{what}: {reason}");
+            }
         }
     }
 
@@ -2088,21 +2172,28 @@ pub struct ReplayParse {
     pub matched: Option<bool>,
     pub mismatches: usize,
     pub first_mismatch: Option<ReplayMismatch>,
-    /// Verilator's `Assertion failed` lines (`%Error: ` stripped): the design's own assertion
-    /// firing on the final state.
+    /// Verilator's `Assertion failed` lines after the verdict line, without their severity: the
+    /// assertions that failed on the final state. A failure printed before the verdict is at an
+    /// earlier step (mununu#1543): it says nothing of this row, and stays in the run's log.
     pub assertions: Vec<String>,
     /// `make trace` printed `wrote replay.vcd`.
     pub vcd_written: bool,
 }
 
-/// Verilator's line for a failing assertion without its prefix: the simulation time and
-/// `%Error: ` (`[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: …`; the time was
-/// left in, so the `%Error: ` after it was too). Any other line is returned as it is.
+/// Verilator's line for a failing assertion without its prefix: the simulation time and the
+/// severity (`[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: …`; the time was
+/// left in, so the `%Error: ` after it was too). The severity is the one of the assertion's
+/// `else` action: `%Fatal: ` for `$fatal`. Any other line is returned as it is.
 fn assertion_line(line: &str) -> &str {
-    match line.split_once("%Error: ") {
-        Some((before, rest)) if before.is_empty() || before.trim_end().ends_with(']') => rest,
-        _ => line,
-    }
+    ["%Error: ", "%Fatal: ", "%Warning: ", "-Info: "]
+        .iter()
+        .find_map(|severity| match line.split_once(severity) {
+            Some((before, rest)) if before.is_empty() || before.trim_end().ends_with(']') => {
+                Some(rest)
+            }
+            _ => None,
+        })
+        .unwrap_or(line)
 }
 
 /// The assertion of the design a row's replay is expected to show failing: the row is a
@@ -2188,7 +2279,9 @@ pub fn parse_replay_output(text: &str) -> ReplayParse {
                 });
             }
         } else if line.contains("Assertion failed") {
-            p.assertions.push(assertion_line(line).to_string());
+            if p.matched.is_some() {
+                p.assertions.push(assertion_line(line).to_string());
+            }
         } else if line == "wrote replay.vcd" {
             p.vcd_written = true;
         }
@@ -2551,6 +2644,12 @@ mod run_tests {
             "MATCH\n[0] %Error: /w/rtl/gen.sv:14: Assertion failed in TOP.gen.p_small: x\n";
         let other = "MATCH\n[0] %Error: gen.sv:9: Assertion failed in TOP.gen.p_other: x\n";
         let other_file = "MATCH\n[0] %Error: again.sv:14: Assertion failed in TOP.gen.u.p: x\n";
+        let own = "[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: x\n";
+        let another = "[0] %Error: gen.sv:9: Assertion failed in TOP.gen.p_other: x\n";
+        let earlier = format!("{another}MATCH\n{own}");
+        let too_soon = "[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: x\nMATCH\n";
+        let both = format!("MATCH\n{another}{own}");
+        let fatal = "MATCH\n[0] %Fatal: gen.sv:14: Assertion failed in TOP.gen.p_small: x\n";
         let quiet = "MATCH\n";
         let differs = "cycle 1: q = 0x1, trace says 0x0\nMISMATCH (1)\n";
         // (checks, expected, output) → (outcome, assertion, a note is present)
@@ -2562,8 +2661,16 @@ mod run_tests {
             &str,
             Option<&str>,
             bool,
-        ); 11] = [
+        ); 15] = [
             (4, Some(&here), fired, "match", Some("fired"), false),
+            // mununu#1543 — another assertion at an earlier step, then the row's own.
+            (4, Some(&here), &earlier, "match", Some("fired"), false),
+            // The row's own only at an earlier step: not on the final state.
+            (4, Some(&here), too_soon, "match", Some("not-fired"), true),
+            // Two on the final state, the row's own second.
+            (4, Some(&here), &both, "match", Some("fired"), false),
+            // `else $fatal(…)` as the row's own action.
+            (4, Some(&here), fatal, "match", Some("fired"), false),
             (4, Some(&here), fired_abs, "match", Some("fired"), false),
             (4, Some(&unplaced), fired, "match", Some("fired"), false),
             (4, Some(&here), quiet, "match", Some("not-fired"), true),
