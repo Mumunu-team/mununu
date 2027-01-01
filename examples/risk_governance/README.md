@@ -439,10 +439,16 @@ risk-protocol model is most likely to reach for.
   `internal { ... }`. Distinguishes what the desk *chooses* (deploy,
   flatten, cut) from what the desk *observes* (drawdown signals,
   backtest results, market events). Used here.
-- **Modal guards with a `ctrl` axis** — `[(ctrl = controllable)] φ` and
-  `[(ctrl = environment)] φ` let you say "every controller move
-  preserves φ" or "every environment move preserves φ" separately. The
-  turn-based encoding in the TLSF/AIGER adapter is built on this.
+- **Modal guards with a `ctrl` axis** — `[(ctrl = controllable)] φ` says
+  "the desk can keep the next state in φ": every environment move
+  preserves φ, and the desk has an action that does, or can wait.
+  `<(ctrl = controllable)> φ` says "the desk can force a step into φ".
+  The `(ctrl = environment)` forms are their negations, not "every
+  environment move preserves φ"; for that, name the environment's
+  labels: `[(labels = {…})] φ`. The
+  [Mu-Calculus Reference](../../wiki/Mu-Calculus-Reference.md#controllability-aware-modalities)
+  has the four in one table. The turn-based encoding in the TLSF/AIGER
+  adapter is built on this.
 
 ### State-level structure
 

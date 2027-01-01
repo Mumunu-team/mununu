@@ -41,5 +41,5 @@
 
 ## Not covered here
 
-- The meaning of `ctrl = environment` is open (#1521): the evaluators and the parity game read it in different ways. A bounded step with it follows the step without the bound, in each of them.
+- The meaning of a step with `ctrl = environment` and of `<(ctrl = controllable)>`: see [the briefing on the `ctrl` operators](2027-01-four-ctrl-operators.md). A bounded step follows the step without the bound.
 - The symbolic engines over a predicate cube still refuse `steps`. Write the steps out: `<> (p || <> p)` for `<(steps <= 2)> p`.

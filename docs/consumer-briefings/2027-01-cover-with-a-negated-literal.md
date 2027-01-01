@@ -35,5 +35,5 @@
 
 ## Not covered here
 
-- The counterstrategy of a formula with `[ctrl = controllable]` can still list states the controller wins from: the evaluator does not read `<ctrl = environment>` as the exact complement. The verdict does not depend on it.
+- The counterstrategy of a formula with `[ctrl = controllable]` is repaired by #1521: see [the briefing on the `ctrl` operators](2027-01-four-ctrl-operators.md).
 - A formula that negates its own fixpoint variable is refused on every surface by #1520: see the briefing on step bounds of this month.

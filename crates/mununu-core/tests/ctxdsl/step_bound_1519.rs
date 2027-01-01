@@ -280,22 +280,26 @@ fn x1519_a_bound_of_zero_reads_the_state_itself() {
 }
 
 /// On a model where every edge is a must-edge and `p` is decided there is nothing to withhold:
-/// the 3-valued controllable box is the 2-valued one, which the rulings of mununu#1469 and
-/// mununu#1485 define. The 3-valued one took one good transition of a label for a good label,
-/// and refused a controller that only has to wait.
+/// the 3-valued answer is the 2-valued one, for both kinds and both players, with the filters of
+/// a guard and the bounds too. Until mununu#1519 the two read the controllable box differently,
+/// and until mununu#1521 the other three.
 #[test]
-fn x1519_the_two_evaluators_read_one_controllable_step() {
+fn x1519_the_two_evaluators_read_one_ctrl_step() {
     let mut draw = Draw(1469);
     for i in 0..400 {
         let m = draw_model(&mut draw, true);
-        for bound in ["", "steps <= 1", "steps <= 3"] {
-            for filter in FILTERS {
-                let text = format!("{} p", modality("[", "]", [filter, CONTROLS[1], bound]));
-                let f = parser::parse(&text).unwrap();
-                let two = evaluate(&f, &m.clts, &m.env).unwrap();
-                let three = evaluate_tri(&f, &m.clts, &m.env).unwrap();
-                assert_eq!(*three.must_true(), two, "{text}: model {i}");
-                assert_eq!(*three.may_true(), two, "{text}: model {i}");
+        for (open, close) in [("<", ">"), ("[", "]")] {
+            for ctrl in &CONTROLS[1..] {
+                for bound in ["", "steps <= 1", "steps <= 3"] {
+                    for filter in FILTERS {
+                        let text = format!("{} p", modality(open, close, [filter, ctrl, bound]));
+                        let f = parser::parse(&text).unwrap();
+                        let two = evaluate(&f, &m.clts, &m.env).unwrap();
+                        let three = evaluate_tri(&f, &m.clts, &m.env).unwrap();
+                        assert_eq!(*three.must_true(), two, "{text}: model {i}");
+                        assert_eq!(*three.may_true(), two, "{text}: model {i}");
+                    }
+                }
             }
         }
     }
@@ -314,11 +318,7 @@ fn x1519_the_parity_game_reads_the_step_bound() {
             for filter in FILTERS {
                 for bound in [0, 1, 2, 3, 1_000_000] {
                     let steps = format!("steps <= {bound}");
-                    let mut rows = vec![modality(open, close, [filter, "", &steps])];
-                    if open == "[" {
-                        rows.push(modality(open, close, [filter, CONTROLS[1], &steps]));
-                    }
-                    for row in rows {
+                    for row in CONTROLS.map(|c| modality(open, close, [filter, c, &steps])) {
                         for text in [
                             format!("{row} p"),
                             format!("nu X. ((p || {row} X) && [] X)"),

@@ -2251,7 +2251,7 @@ fn x1408_the_codesign_uart_transcripts_record_what_the_tool_gives() -> Result<()
     }
     // The verdict the README and the write-up are built on.
     assert!(
-        transcript.contains("states satisfying: 8/16")
+        transcript.contains("states satisfying: 4/16")
             && transcript.contains("verdict: VIOLATED at initial state(s)"),
         "the chaotic-stub verdict of `sending_reachable`"
     );
