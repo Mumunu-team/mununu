@@ -37,6 +37,57 @@ pub use parity_game_3v::{
 };
 pub use simplify::simplify;
 
+/// The words the formula parser never reads as a name, in ANY letter case (`TRUE`, `Nu`, `NOT`):
+/// the one table [`parser`] recognises them from and a CTXDSL document's declarations are
+/// checked against, so that no state, label, predicate or variable is declared under a name a
+/// formula cannot spell (mununu#1509). `and` and `or` are not here: they are operators only
+/// between two operands, where no name can stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReservedWord {
+    True,
+    False,
+    Mu,
+    Nu,
+    Not,
+}
+
+impl ReservedWord {
+    pub(crate) const ALL: [ReservedWord; 5] = [
+        ReservedWord::True,
+        ReservedWord::False,
+        ReservedWord::Mu,
+        ReservedWord::Nu,
+        ReservedWord::Not,
+    ];
+
+    /// The word in lower case.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            ReservedWord::True => "true",
+            ReservedWord::False => "false",
+            ReservedWord::Mu => "mu",
+            ReservedWord::Nu => "nu",
+            ReservedWord::Not => "not",
+        }
+    }
+
+    /// What a formula means by the word.
+    pub(crate) const fn meaning(self) -> &'static str {
+        match self {
+            ReservedWord::True | ReservedWord::False => "the constant",
+            ReservedWord::Mu | ReservedWord::Nu => "the fixpoint operator",
+            ReservedWord::Not => "the negation operator",
+        }
+    }
+
+    /// The word `name` is read as, if it is one.
+    pub(crate) fn of(name: &str) -> Option<ReservedWord> {
+        Self::ALL
+            .into_iter()
+            .find(|word| name.eq_ignore_ascii_case(word.as_str()))
+    }
+}
+
 /// Every identifier `text` spells: the maximal runs of letters, digits and `_` that do not
 /// start with a digit, and for a dotted name (`a.b.c`) the whole of it as well.
 ///

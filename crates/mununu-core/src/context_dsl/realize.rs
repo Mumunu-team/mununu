@@ -20,8 +20,8 @@ use bitvec::prelude::{BitVec, Lsb0};
 
 use super::ast::{
     AlphabetEntry, Automaton, CompositionKind, ContextDoc, Expr, ExprKind, FormulaExpr,
-    FormulaTargets, Meta, PredicateDecl, PredicateTarget, StateDecl, StateRef, StateSelector,
-    TransitionDecl, TransitionLabel, TransitionModalitySpec, UnaryOp,
+    FormulaTargets, Ident, Meta, PredicateDecl, PredicateTarget, StateDecl, StateRef,
+    StateSelector, TransitionDecl, TransitionLabel, TransitionModalitySpec, UnaryOp,
 };
 use super::runtime::ResolvedControllerOptions;
 use super::state_matching::StateNameMatcher;
@@ -597,6 +597,18 @@ pub enum RealizationError {
         label: String,
         owner: String,
         other: String,
+    },
+    /// mununu#1509 — a formula cannot spell the name: it reads it as `word`.
+    #[error(
+        "{kind} '{name}'{place} has a name that a formula cannot use: `true`, `false`, `mu`, `nu` and `not` are read as operators or constants in any letter case, and `{name}` is read as {meaning} `{word}`. Rename the {kind}"
+    )]
+    ReservedName {
+        kind: &'static str,
+        name: String,
+        /// Empty, or ` in automaton 'P' (line 4)`.
+        place: String,
+        meaning: &'static str,
+        word: &'static str,
     },
     #[error("unsupported DSL feature: {feature}")]
     UnsupportedFeature { feature: &'static str },
@@ -2096,6 +2108,72 @@ pub fn realize_with_templates(
     realize_inner(doc, sidecars, Some(registry))
 }
 
+/// mununu#1509 — every name a formula may write is one it can read back. The formula parser
+/// takes [`ReservedWord`]s in any letter case, so a state `TRUE` was the constant in every
+/// body: `ltl G (S -> F (TRUE))` held on a plant that never reaches it. The lower-case spelling
+/// was already refused by the document parser (`true`, `false` and `mu` are its keywords), and
+/// the other spellings are refused here, on the document, which a parsed text and an adapter's
+/// model both pass through.
+///
+/// [`ReservedWord`]: crate::mu_calculus::ReservedWord
+fn refuse_reserved_names(doc: &ContextDoc) -> Result<(), RealizationError> {
+    let check = |kind: &'static str, ident: &Ident, automaton: Option<&Ident>| {
+        let Some(word) = crate::mu_calculus::ReservedWord::of(&ident.name) else {
+            return Ok(());
+        };
+        let mut place = String::new();
+        if let Some(automaton) = automaton {
+            place.push_str(&format!(" in automaton '{}'", automaton.name));
+        }
+        if ident.span.line > 0 {
+            place.push_str(&format!(" (line {})", ident.span.line));
+        }
+        Err(RealizationError::ReservedName {
+            kind,
+            name: ident.name.clone(),
+            place,
+            meaning: word.meaning(),
+            word: word.as_str(),
+        })
+    };
+    for entry in &doc.alphabet {
+        check("label", &entry.name, None)?;
+    }
+    for constant in &doc.constants {
+        check("constant", &constant.name, None)?;
+    }
+    for variant in doc.enums.iter().flat_map(|e| &e.variants) {
+        check("enum variant", variant, None)?;
+    }
+    for automaton in &doc.automata {
+        let within = Some(&automaton.name);
+        for label in automaton
+            .alphabet
+            .iter()
+            .chain(&automaton.controllable)
+            .chain(&automaton.internal)
+        {
+            check("label", &label.name, within)?;
+        }
+        for variable in &automaton.variables {
+            check("variable", &variable.name, within)?;
+        }
+        for state in &automaton.states {
+            check("state", &state.name, within)?;
+            for predicate in &state.three_valued {
+                check("predicate", &predicate.name, within)?;
+            }
+            for valuation in &state.valuations {
+                check("valuation", &valuation.target, within)?;
+            }
+        }
+        for predicate in &automaton.predicates {
+            check("predicate", &predicate.name, within)?;
+        }
+    }
+    Ok(())
+}
+
 fn realize_inner(
     doc: &ContextDoc,
     sidecars: &[ContextDoc],
@@ -2104,6 +2182,10 @@ fn realize_inner(
     let mut docs: Vec<&ContextDoc> = Vec::with_capacity(1 + sidecars.len());
     docs.push(doc);
     docs.extend(sidecars.iter());
+
+    for doc in &docs {
+        refuse_reserved_names(doc)?;
+    }
 
     let label_universe = LabelUniverse::from_alphabet(&doc.alphabet);
     let user_predicates = collect_user_predicates(doc);
@@ -4292,6 +4374,111 @@ context typo_test {
             matches!(err, RealizationError::UnknownPredicate { ref predicate, .. } if predicate == "Bar"),
             "expected UnknownPredicate(Bar), got {err:?}"
         );
+    }
+
+    /// mununu#1509 — the class: a name some reader takes for a constant or an operator. What
+    /// varies: the word, its letter case, and the kind of declaration. Every one is refused,
+    /// with the word, the kind and the place; a name that only starts like one is a name.
+    #[test]
+    fn x1509_a_name_the_formula_parser_reads_as_a_word_is_refused_where_it_is_declared() {
+        // One document per kind of declaration, `@` the name.
+        let sites = [
+            ("label", "alphabet { label go; label @; }", "", "", "", ""),
+            (
+                "constant",
+                "alphabet { label go; } constants { const @ = 3; }",
+                "",
+                "",
+                "",
+                "",
+            ),
+            (
+                "enum variant",
+                "alphabet { label go; } enums { enum M { Off, @ }; }",
+                "",
+                "",
+                "",
+                "",
+            ),
+            (
+                "variable",
+                "alphabet { label go; }",
+                "variables { var @: i64 = 0; }",
+                "",
+                "",
+                "",
+            ),
+            ("state", "alphabet { label go; }", "", "state @;", "", ""),
+            (
+                "valuation",
+                "alphabet { label go; }",
+                "",
+                "",
+                "{ valuations { @ = 1; } }",
+                "",
+            ),
+            (
+                "predicate",
+                "alphabet { label go; }",
+                "",
+                "",
+                "",
+                "predicates { predicate @ = state S; }",
+            ),
+            (
+                "predicate",
+                "alphabet { label go; }",
+                "",
+                "",
+                "{ predicates_3v { @ = unknown; } }",
+                "",
+            ),
+        ];
+        let document = |site: &(&str, &str, &str, &str, &str, &str), name: &str| {
+            let (_, top, variables, state, block, predicates) = site;
+            format!(
+                "context c {{ {top}\n automata {{ automaton P {{ {variables}\n \
+                 states {{ state S initial {block}; {state} }}\n \
+                 transitions {{ transition S -> S on label go; }}\n {predicates} }} }}\n \
+                 mu_formulas {{ formula f {{ over P; body = nu X. (S && [] X); }} }} }}"
+            )
+            .replace('@', name)
+        };
+        for site in &sites {
+            for word in crate::mu_calculus::ReservedWord::ALL {
+                let lower = word.as_str();
+                let capital = format!("{}{}", lower[..1].to_uppercase(), &lower[1..]);
+                let mixed = format!("{}{}", &lower[..1], lower[1..].to_uppercase());
+                for name in [lower.to_owned(), lower.to_uppercase(), capital, mixed] {
+                    let case = format!("{} `{name}`", site.0);
+                    let error = match parse(&document(site, &name)) {
+                        // `true`, `false` and `mu` in lower case are words of the language.
+                        Err(_) => {
+                            assert!(["true", "false", "mu"].contains(&name.as_str()), "{case}");
+                            continue;
+                        }
+                        Ok(doc) => realize(&doc, &[]).expect_err(&case),
+                    };
+                    assert!(
+                        matches!(&error, RealizationError::ReservedName { .. }),
+                        "{case}: {error}"
+                    );
+                    let message = error.to_string();
+                    assert!(
+                        message.starts_with(&format!("{} '{name}'", site.0)),
+                        "{message}"
+                    );
+                    assert!(message.contains("(line "), "{message}");
+                    assert!(message.contains(&format!("`{lower}`")), "{message}");
+                }
+            }
+            for name in [
+                "Truth", "TRUE_1", "Mux", "Nut", "Note", "AND", "Or", "G", "T",
+            ] {
+                let doc = parse(&document(site, name)).expect("parses");
+                realize(&doc, &[]).unwrap_or_else(|e| panic!("{} `{name}`: {e}", site.0));
+            }
+        }
     }
 
     #[test]

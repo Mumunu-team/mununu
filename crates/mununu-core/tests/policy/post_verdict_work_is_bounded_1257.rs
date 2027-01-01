@@ -55,6 +55,10 @@ const NO_SEARCH_PATHS: &[&str] = &[
     // (`ternary::SETTLE_CYCLES`, `ternary::WIDEN_PASSES`) passes over the lines; no engine.
     "btor2::held_in_reset::",
     "btor2::model_facts::",
+    // mununu#1510 — the same simulation from the start state, with the ties, without them and
+    // once per tie when something stops; each pass loses a bit, so the passes are at most the
+    // register bits; no engine.
+    "btor2::stopped_by_ties::",
     "btor2::parser::",
     // The breadcrumb of a run: one line per row, appended to a file.
     "partial_json::Breadcrumb::",

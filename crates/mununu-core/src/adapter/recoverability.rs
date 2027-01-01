@@ -1870,6 +1870,18 @@ pub fn request_notes(
             notes.push(crate::adapter::btor2::held_in_reset::tied_not_declared_note(&tied));
         }
     }
+    // mununu#1510 (the ruling of 2026-12-31) — a register the target depends on that the ties of
+    // the run stop: the strict reading of a HOLDS is `unknown`, as on `sv verify-auto`.
+    if let Ok(reach) = mu_parser::parse(&format!("mu X. (({target}) || <> X)")) {
+        use crate::adapter::btor2::stopped_by_ties::{StoppedByTies, stopped_by_ties_note};
+        let declared: Vec<String> = resets.iter().map(|(name, _)| name.clone()).collect();
+        let atoms = crate::adapter::btor2::symbolic_bitblast::formula_seed_atoms(&reach);
+        notes.extend(
+            StoppedByTies::of(model, &declared, &[]).and_then(|stopped| {
+                stopped_by_ties_note(&[(format!("AG EF ({target})"), stopped.read_by(&atoms))])
+            }),
+        );
+    }
     // mununu#1486 — a declared reset under which no register is loaded only ties the input:
     // said here as `sv verify-auto` says it.
     {
@@ -1879,7 +1891,10 @@ pub fn request_notes(
         );
         if !idle.is_empty() {
             notes.push(
-                crate::adapter::btor2::held_in_reset::declared_reset_loads_nothing_note(&idle),
+                crate::adapter::btor2::held_in_reset::declared_reset_loads_nothing_note(
+                    &idle,
+                    crate::adapter::btor2::held_in_reset::design_has_registers(model),
+                ),
             );
         }
     }

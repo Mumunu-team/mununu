@@ -3,6 +3,14 @@
   "additionalProperties": false,
   "description": "Request for the recoverability endpoint (`POST /api/v1/btor2/verify-recoverability`). Mirrors the CLI `mununu btor2 verify-recoverability`: decides `AG EF target` — \"from every reachable state, can the design get back to `target`?\". `target` is a single register-comparison atom string (`\"state_q == 3\"`).",
   "properties": {
+    "accept_stopped": {
+      "default": [],
+      "description": "Registers the caller accepts stopped by the run's ties, by name, each one of the items of the report's `stopped-by-ties` note: the strict reading (`verdict.strict_outcome`) then keeps a `holds` that depends on them. Mirrors the CLI `--accept-stopped`. Default empty.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "content": {
       "description": "BTOR2 source content.",
       "type": "string"

@@ -153,6 +153,54 @@ pub(crate) fn emit_cmp_const(
     n
 }
 
+/// The model a monitor's question is asked on: `content` without the questions of its own
+/// (`bad`, `justice` and `fair` lines), then the monitor's lines `appended`, whose `bad` is the
+/// only one left. Every emitter of a monitor assembles its text here.
+///
+/// A safety engine decides ALL the `bad` lines of the file it is given, so a `bad` the design
+/// came with was decided together with the question: a `btor2 verify-liveness` whose response
+/// holds was `violated` when the file's own `bad` is reachable (mununu#1513, and mununu#1511,
+/// which was the same defect on files that also have a `constraint`). A `justice` line made
+/// rIC3 1.5.2 abort (mununu#980).
+// SOUNDNESS: a `bad`, `justice` or `fair` line defines no value and restricts no run (a
+// `constraint` does, and stays), so the runs of the model are the same with and without them,
+// and the answer is about the monitor's `bad` alone. No other line can name one as an operand.
+// Test: `x1513_the_question_of_a_monitor_is_the_only_one_of_its_model`.
+pub(crate) fn monitored(
+    content: &str,
+    file: &crate::adapter::btor2::ast::Btor2File,
+    appended: &[String],
+) -> String {
+    let own_questions: std::collections::HashSet<Nid> = file
+        .lines
+        .iter()
+        .filter(|l| {
+            matches!(
+                l.node,
+                Node::Bad { .. } | Node::Justice { .. } | Node::Fair { .. }
+            )
+        })
+        .map(|l| l.nid)
+        .collect();
+    let mut text = String::with_capacity(content.len() + appended.len() * 24);
+    for line in content.trim_end().lines() {
+        let nid = line
+            .split_whitespace()
+            .next()
+            .and_then(|t| t.parse::<Nid>().ok());
+        if nid.is_some_and(|n| own_questions.contains(&n)) {
+            continue;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    for line in appended {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
+}
+
 /// Find an existing `sort bitvec 1` line, or append one. Returns its NID.
 pub(crate) fn find_or_make_bool_sort(
     file: &crate::adapter::btor2::ast::Btor2File,
@@ -316,7 +364,7 @@ pub fn emit_ag_state_atom_monitor(
     let bad_line = next_nid;
     appended.push(format!("{bad_line} bad {bad_cond}"));
 
-    Ok(format!("{}\n{}\n", content.trim_end(), appended.join("\n")))
+    Ok(monitored(content, &file, &appended))
 }
 
 /// P1 — append a `bad` monitor for `AG (signal ∈ legal)`, the FSM-encoding-legality
@@ -402,7 +450,7 @@ pub fn emit_ag_state_in_set_monitor_by_nid(
 
     let bad_line = next_nid;
     appended.push(format!("{bad_line} bad {acc}"));
-    Ok(format!("{}\n{}\n", content.trim_end(), appended.join("\n")))
+    Ok(monitored(content, &file, &appended))
 }
 
 /// Append a `bad` monitor for "the register changes at most one bit per step" (a gray-coded
@@ -448,7 +496,7 @@ pub fn emit_ag_gray_step_monitor_by_nid(
         &mut appended,
     );
     fresh(format!("bad {cond}"), &mut appended);
-    Ok(format!("{}\n{}\n", content.trim_end(), appended.join("\n")))
+    Ok(monitored(content, &file, &appended))
 }
 
 /// H.O.1b — append a `bad` monitor for `ante |=> cons` (= `AG (ante → AX cons)`).
@@ -545,7 +593,7 @@ pub fn emit_ag_implies_next_monitor(
     let bad_line = next_nid;
     appended.push(format!("{bad_line} bad {bad_cond}"));
 
-    Ok(format!("{}\n{}\n", content.trim_end(), appended.join("\n")))
+    Ok(monitored(content, &file, &appended))
 }
 
 /// Append a 1-bit latch state (init 0, `next = (atom.signal atom.op atom.value)`) named
@@ -941,7 +989,7 @@ pub fn emit_ag_implies_next_compound_monitor(
     let bad_line = next_nid;
     appended.push(format!("{bad_line} bad {bad_cond}"));
 
-    Ok(format!("{}\n{}\n", content.trim_end(), appended.join("\n")))
+    Ok(monitored(content, &file, &appended))
 }
 
 /// mununu#492 — append a `bad` monitor for `AG (COMPOUND)` where `COMPOUND` is a
@@ -993,7 +1041,7 @@ pub fn emit_ag_boolean_invariant_monitor(
     let bad_line = next_nid;
     appended.push(format!("{bad_line} bad {bad_cond}"));
 
-    Ok(format!("{}\n{}\n", content.trim_end(), appended.join("\n")))
+    Ok(monitored(content, &file, &appended))
 }
 
 /// Symbol prefix of the history latches [`emit_bounded_safety_witness_monitor`] appends.
@@ -1526,10 +1574,7 @@ pub fn emit_bounded_chain_monitor(
         e.fresh(format!("and {bool_sort} {armed} {bad} {BAD_COND_SYMBOL}"))
     };
     e.fresh(format!("bad {bad_cond}"));
-    Ok((
-        format!("{}\n{}\n", content.trim_end(), e.appended.join("\n")),
-        depth,
-    ))
+    Ok((monitored(content, &file, &e.appended), depth))
 }
 
 #[cfg(test)]
@@ -1541,6 +1586,121 @@ mod tests {
         AgOracle, ag_implies_next, ag_state_atom, reachable_register_states,
     };
     use std::collections::HashMap;
+
+    /// mununu#1513 — the class: a question the file came with, beside the one a monitor adds.
+    /// What varies: the emitter, and the kind of the file's line (`bad`, `justice`, `fair`; a
+    /// `constraint` is no question and stays).
+    #[test]
+    fn x1513_the_question_of_a_monitor_is_the_only_one_of_its_model() {
+        use crate::adapter::btor2::{kliveness_monitor, l2s_monitor};
+        let design = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 req\n4 state 2 st\n5 zero 2\n\
+                      6 one 2\n7 init 2 4 5\n8 add 2 4 6\n9 ite 2 3 8 4\n10 next 2 4 9\n\
+                      11 eq 1 4 6\n12 bad 11\n13 justice 1 11\n14 fair 3\n15 constraint 3\n\
+                      16 output 4 st_o\n17 bad 3 written\n";
+        let atom = |signal: &str, value: u64| OracleAtom {
+            signal: signal.to_string(),
+            op: CmpOp::Eq,
+            value: value.into(),
+        };
+        let formula = |t: &str| crate::mu_calculus::parser::parse(t).expect("parses");
+        let invariant = formula("nu X. ((!(st == 3)) && [] X)");
+        let block = |f: &crate::mu_calculus::Formula| match f.node(f.root()) {
+            crate::mu_calculus::Node::Nu { body, .. } => match f.node(*body) {
+                crate::mu_calculus::Node::And(l, _) => *l,
+                _ => panic!("a block"),
+            },
+            _ => panic!("a block"),
+        };
+        let chain = formula("nu X. (((!(req)) || [] (st == 1)) && [] X)");
+        let (req, st) = (("req", CmpOp::Eq, 1), ("st", CmpOp::Eq, 0));
+        let monitors: Vec<(&str, String)> = vec![
+            (
+                "state atom",
+                emit_ag_state_atom_monitor(design, "st", CmpOp::Eq, 0, false).unwrap(),
+            ),
+            (
+                "state in set",
+                emit_ag_state_in_set_monitor(design, "st", &[0, 1], false).unwrap(),
+            ),
+            (
+                "gray step",
+                emit_ag_gray_step_monitor_by_nid(design, 4, 2).unwrap(),
+            ),
+            (
+                "implies next",
+                emit_ag_implies_next_monitor(design, &atom("req", 1), &atom("st", 1), false)
+                    .unwrap(),
+            ),
+            (
+                "invariant",
+                emit_ag_boolean_invariant_monitor(design, &invariant, block(&invariant), false)
+                    .unwrap(),
+            ),
+            (
+                "chain",
+                emit_bounded_chain_monitor(design, &chain, block(&chain), false)
+                    .unwrap()
+                    .0,
+            ),
+            (
+                "l2s",
+                l2s_monitor::emit_response_l2s_monitor(design, req, st, false).unwrap(),
+            ),
+            (
+                "l2s under fairness",
+                l2s_monitor::emit_response_l2s_monitor_under_fairness(
+                    design,
+                    req,
+                    st,
+                    &[req],
+                    false,
+                )
+                .unwrap(),
+            ),
+            (
+                "k-liveness of a justice line",
+                kliveness_monitor::emit_kliveness_monitor(design, 0, 2).unwrap(),
+            ),
+            (
+                "k-liveness",
+                kliveness_monitor::emit_response_kliveness_monitor(design, req, st, &[], false, 2)
+                    .unwrap(),
+            ),
+        ];
+        let max_nid = parser::parse(design)
+            .unwrap()
+            .lines
+            .iter()
+            .map(|l| l.nid)
+            .max()
+            .unwrap();
+        for (what, text) in &monitors {
+            let file = parser::parse(text).expect("re-parses");
+            let bads: Vec<Nid> = file
+                .lines
+                .iter()
+                .filter_map(|l| match &l.node {
+                    Node::Bad { signal } => Some(signal.nid()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(bads.len(), 1, "{what}:\n{text}");
+            assert!(
+                bads[0] > max_nid,
+                "{what}: the monitor's own, not the file's"
+            );
+            assert!(
+                !file
+                    .lines
+                    .iter()
+                    .any(|l| matches!(l.node, Node::Justice { .. } | Node::Fair { .. })),
+                "{what}"
+            );
+            for kept in ["15 constraint 3", "16 output 4 st_o", "10 next 2 4 9"] {
+                assert!(text.lines().any(|l| l == kept), "{what}: `{kept}`");
+            }
+        }
+    }
 
     /// mununu#1012 — the out-of-range table: a constant past the signal's width fixes the answer.
     #[test]

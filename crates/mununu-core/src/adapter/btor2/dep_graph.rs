@@ -516,6 +516,16 @@ fn seed_binding_nids(
     }
 }
 
+/// The nodes the property atoms `atoms` read: the seeds of their cone of influence.
+pub(crate) fn binding_nids(file: &Btor2File, atoms: &[String]) -> Vec<Nid> {
+    let symbols = parser::collect_symbols(file);
+    let mut out = Vec::new();
+    for atom in atoms {
+        seed_binding_nids(file, &symbols, atom, &mut out);
+    }
+    out
+}
+
 /// Collect the COI seed set for a BTOR2 file from its intrinsic
 /// property declarations (`bad`, `constraint`, `justice`, `fair`).
 ///
