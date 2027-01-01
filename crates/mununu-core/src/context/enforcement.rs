@@ -19,8 +19,11 @@
 use super::{Context, ContextError};
 use crate::clts::{Clts, CltsBuilder, DefaultLabelIdx, DefaultStateIdx, StateId, Transition};
 use crate::mu_calculus::{
-    Control, Environment, EvaluationOptions, Formula, ModalKind, Node, NodeId, VariableGuard,
+    Control, Environment, EvaluationOptions, Formula, Guard, ModalKind, Node, NodeId,
+    VariableGuard,
+    ctrl_step::{Choice, not_asked_here},
     evaluate_with_options_and_automaton,
+    nnf::with_steps_written_out,
 };
 use bitvec::prelude::{BitVec, Lsb0};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -57,6 +60,55 @@ const IDLE_ATOM: &str = "#controller-idles";
 /// no atom of a model can be it.
 const STEP_ATOM: &str = "#controller-takes-a-step";
 
+/// A controllable box whose guard has other filters, in the reading of [`every_run_reading`]: the
+/// two atoms that say at which states of the closed loop the step asks nothing, and at which the
+/// controller answers it.
+#[derive(Debug)]
+pub(crate) struct FilteredStep {
+    guard: Guard,
+    asks_nothing: String,
+    answered: String,
+}
+
+impl FilteredStep {
+    /// Both atoms at one state of the closed loop: the plant is in `state` and the controller
+    /// keeps the plant moves `kept` (indices of `plant.outgoing(state)`) there.
+    fn at(
+        &self,
+        plant: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+        state: StateId<DefaultStateIdx>,
+        kept: &[usize],
+    ) -> (bool, bool) {
+        let choice = Choice::at(state, &self.guard, plant);
+        let environment = !choice.environment.is_empty();
+        let asks_nothing = not_asked_here(ModalKind::Box, &self.guard, state, plant).is_some()
+            || (!choice.chooses && !environment);
+        let keeps_a_choice = choice
+            .labels
+            .iter()
+            .any(|(_, moves)| moves.iter().any(|i| kept.contains(i)));
+        (
+            asks_nothing,
+            keeps_a_choice || environment || !choice.chooses,
+        )
+    }
+}
+
+/// An objective as [`every_run_reading`] reads it.
+#[derive(Debug)]
+pub(crate) struct EveryRunReading {
+    pub formula: Formula,
+    /// The steps whose atoms the caller binds.
+    pub filtered: Vec<FilteredStep>,
+}
+
+/// Whether a guard limits which move the step is about (`labels`, `req_*`, `forb_*`).
+fn has_filters(guard: &Guard) -> bool {
+    !guard.labels.is_empty()
+        || guard.current != VariableGuard::default()
+        || guard.next != VariableGuard::default()
+}
+
 /// The objective read over every run a controller leaves: each controllable box
 /// `[(ctrl = controllable)] φ` ("every environment move leads into φ and the controller has a
 /// move into φ") becomes the plain box `[] φ` ("every move that is left leads into φ").
@@ -73,14 +125,23 @@ const STEP_ATOM: &str = "#controller-takes-a-step";
 /// where the plant has one and by the environment where it has none (mununu#1521). Waiting for
 /// the environment does not answer a diamond, and stopping the plant does not either.
 ///
-/// `Err` names, in the user's words, a shape this reading is not defined for.
+/// The other filters of a controllable box limit the controller's choice only (mununu#1538), so
+/// the plain box is over every move that is left, whether or not it passes them, with two atoms
+/// beside it ([`FilteredStep`]): the step asks nothing where `req_cur` / `forb_cur` fail, and
+/// where there is neither a move to choose nor one of the environment; elsewhere the controller
+/// keeps a label the filters let it choose, unless it has none or waits for the environment.
+///
+/// `states` is how many states the closed loop can have, which bounds the steps written out for
+/// a filtered box with a step bound. `Err` names, in the user's words, a shape this reading is
+/// not defined for.
 ///
 /// SOUNDNESS: for a formula in which no controllable step is under a negation, a state of the
 /// closed loop where this reading of a step holds is one where the step holds on the plant: the
 /// moves left are all the environment's and the labels kept, all into φ. So a controller whose
 /// closed loop satisfies the reading at its initial states wins the game from them, and every
 /// run it leaves satisfies the objective. The diamond is pinned on every one-step model and mode
-/// by `x1521_a_controller_for_a_diamond_takes_the_step` (`tests/ctxdsl`). Cases and the test that pins them: safety,
+/// by `x1521_a_controller_for_a_diamond_takes_the_step`, the box with filters by
+/// `x1538_a_controller_for_a_filtered_box_answers_the_environment_too` (`tests/ctxdsl`). Cases and the test that pins them: safety,
 /// reachability, until, weak until, next, recurrence, response, two recurrences, the
 /// two-conjunct response of mununu#1427, each in every mode with and without
 /// `may_disable_all`, against the composition of plant and controller —
@@ -88,7 +149,12 @@ const STEP_ATOM: &str = "#controller-takes-a-step";
 pub(crate) fn every_run_reading(
     formula: &Formula,
     idle_atom: Option<&str>,
-) -> Result<Formula, String> {
+    states: usize,
+) -> Result<EveryRunReading, String> {
+    // The atoms of a filtered step are about one step, so its bound is written out first.
+    let formula = &with_steps_written_out(formula, states, |guard| {
+        guard.control == Control::Controllable && has_filters(guard)
+    });
     // Polarity first: under a negation "the controller has a move" turns into "it has none",
     // which no set of kept moves enforces.
     let mut seen: HashSet<(usize, bool)> = HashSet::new();
@@ -123,10 +189,7 @@ pub(crate) fn every_run_reading(
                             .to_owned());
                     }
                     (Control::Controllable, ModalKind::Diamond)
-                        if !guard.labels.is_empty()
-                            || guard.max_steps.is_some()
-                            || guard.current != VariableGuard::default()
-                            || guard.next != VariableGuard::default() =>
+                        if has_filters(guard) || guard.max_steps.is_some() =>
                     {
                         return Err("the objective has a controllable diamond \
                              `<(ctrl = controllable)>` that also names labels, a state \
@@ -150,6 +213,7 @@ pub(crate) fn every_run_reading(
     // The nodes keep their ids; a box that takes the idle step is rewritten in place as a
     // conjunction whose parts are appended.
     let mut nodes: Vec<Node> = formula.nodes().to_vec();
+    let mut filtered: Vec<FilteredStep> = Vec::new();
     for index in 0..formula.nodes().len() {
         let Node::Modal {
             kind,
@@ -177,18 +241,39 @@ pub(crate) fn every_run_reading(
         }
         // The idle step exists for the unrestricted box only (see the evaluator).
         let idles = idle_atom.filter(|_| guard.labels.is_empty() && guard.max_steps.is_none());
+        if idles.is_some() && has_filters(guard) {
+            return Err(
+                "under `may_disable_all` the objective has a controllable box with a \
+                 state condition (`req_cur`, `req_next`, `forb_cur` or `forb_next`)"
+                    .to_owned(),
+            );
+        }
+        // `steps <= 0` takes no step: it is its target, under the filters, whoever would move.
+        if has_filters(guard) && guard.max_steps != Some(0) {
+            let known = filtered.iter().position(|step| step.guard == *guard);
+            let known = known.unwrap_or_else(|| {
+                filtered.push(FilteredStep {
+                    guard: guard.clone(),
+                    asks_nothing: format!("#step-{index}-asks-nothing"),
+                    answered: format!("#step-{index}-is-answered"),
+                });
+                filtered.len() - 1
+            });
+            let step = &filtered[known];
+            nodes.push(Node::Modal {
+                kind: ModalKind::Box,
+                guard: Guard::default(),
+                target: *target,
+            });
+            nodes.push(Node::Predicate(step.answered.clone()));
+            nodes.push(Node::And(NodeId(nodes.len() - 2), NodeId(nodes.len() - 1)));
+            nodes.push(Node::Predicate(step.asks_nothing.clone()));
+            nodes[index] = Node::Or(NodeId(nodes.len() - 1), NodeId(nodes.len() - 2));
+            continue;
+        }
         nodes[index] = match idles {
             None => every_move,
             Some(atom) => {
-                if guard.current != VariableGuard::default()
-                    || guard.next != VariableGuard::default()
-                {
-                    return Err(
-                        "under `may_disable_all` the objective has a controllable box with a \
-                         state condition (`req_cur`, `req_next`, `forb_cur` or `forb_next`)"
-                            .to_owned(),
-                    );
-                }
                 let mut push = |node: Node| {
                     nodes.push(node);
                     NodeId(nodes.len() - 1)
@@ -201,7 +286,10 @@ pub(crate) fn every_run_reading(
             }
         };
     }
-    Ok(Formula::new(formula.root(), nodes, formula.vars().to_vec()))
+    Ok(EveryRunReading {
+        formula: Formula::new(formula.root(), nodes, formula.vars().to_vec()),
+        filtered,
+    })
 }
 
 /// The atoms `formula` reads.
@@ -311,7 +399,9 @@ impl Context {
         let Some(plant) = self.clts(source) else {
             return ClosedLoop::not_checked(format!("no automaton `{source}` to compose with"));
         };
-        let reading = match every_run_reading(formula, may_disable_all.then_some(IDLE_ATOM)) {
+        let pairs = plant.state_count().saturating_mul(controller.state_count());
+        let idles = may_disable_all.then_some(IDLE_ATOM);
+        let reading = match every_run_reading(formula, idles, pairs) {
             Ok(reading) => reading,
             Err(why) => return ClosedLoop::not_checked(why),
         };
@@ -407,6 +497,9 @@ impl Context {
         let mut stopped: Vec<StateId<DefaultStateIdx>> = Vec::new();
         let mut stopped_pairs: Vec<StateId<DefaultStateIdx>> = Vec::new();
         let mut stepping_pairs: Vec<StateId<DefaultStateIdx>> = Vec::new();
+        // Per filtered step of the objective, the pairs at which each of its two atoms holds.
+        let mut filtered_pairs: Vec<[Vec<StateId<DefaultStateIdx>>; 2]> =
+            vec![Default::default(); reading.filtered.len()];
         while let Some((plant_state, controller_state)) = queue.pop_front() {
             let Some(from) = enter(
                 (plant_state, controller_state),
@@ -419,7 +512,8 @@ impl Context {
             let mut plant_has_controllable = false;
             let mut loop_has_controllable = false;
             let mut loop_has_move = false;
-            for transition in plant.outgoing(plant_state) {
+            let mut kept: Vec<usize> = Vec::new();
+            for (index, transition) in plant.outgoing(plant_state).iter().enumerate() {
                 let controllable = transition.is_controllable(plant);
                 plant_has_controllable |= controllable;
                 let all = symbols(plant, transition);
@@ -457,6 +551,17 @@ impl Context {
                     builder.transition_ids(from, transition.labels(), to);
                     loop_has_controllable |= controllable;
                     loop_has_move = true;
+                    kept.push(index);
+                }
+            }
+            for (step, [asks_nothing, answered]) in reading.filtered.iter().zip(&mut filtered_pairs)
+            {
+                let (nothing, answers) = step.at(plant, plant_state, &kept);
+                if nothing {
+                    asks_nothing.push(from);
+                }
+                if answers {
+                    answered.push(from);
                 }
             }
             if loop_has_move && (loop_has_controllable || !plant_has_controllable) {
@@ -552,20 +657,29 @@ impl Context {
             bits
         };
         closed_env = closed_env.with_predicate(STEP_ATOM, at(&stepping_pairs));
+        for (step, [asks_nothing, answered]) in reading.filtered.iter().zip(&filtered_pairs) {
+            closed_env = closed_env
+                .with_predicate(step.asks_nothing.as_str(), at(asks_nothing))
+                .with_predicate(step.answered.as_str(), at(answered));
+        }
         if may_disable_all {
             // The full stops: the composition has no move where the plant has one.
             closed_env = closed_env.with_predicate(IDLE_ATOM, at(&stopped_pairs));
         }
-        let holds =
-            match evaluate_with_options_and_automaton(&reading, &closed, &closed_env, &options) {
-                Ok(bits) => bits,
-                Err(e) => {
-                    return ClosedLoop::not_checked(format!(
-                        "the objective could not be evaluated on the plant composed with the \
+        let holds = match evaluate_with_options_and_automaton(
+            &reading.formula,
+            &closed,
+            &closed_env,
+            &options,
+        ) {
+            Ok(bits) => bits,
+            Err(e) => {
+                return ClosedLoop::not_checked(format!(
+                    "the objective could not be evaluated on the plant composed with the \
                          controller ({e})"
-                    ));
-                }
-            };
+                ));
+            }
+        };
         let losing = closed
             .initial_states()
             .iter()
@@ -615,27 +729,46 @@ mod tests {
         .expect("parses");
         assert_eq!(controllable_boxes(&response), 3);
 
-        let read = every_run_reading(&response, None).expect("a game of boxes is read");
+        let read = every_run_reading(&response, None, 4)
+            .expect("a game of boxes is read")
+            .formula;
         assert_eq!(controllable_boxes(&read), 0);
         assert_eq!(read.nodes().len(), response.nodes().len());
         assert_eq!(read.root(), response.root());
         assert!(!atoms(&read).contains(IDLE_ATOM));
 
-        let idle = every_run_reading(&response, Some(IDLE_ATOM)).expect("read with the idle step");
+        let idle = every_run_reading(&response, Some(IDLE_ATOM), 4)
+            .expect("read with the idle step")
+            .formula;
         assert_eq!(controllable_boxes(&idle), 0);
         // Per box: the plain box, the idle atom, its negation, the disjunction.
         assert_eq!(idle.nodes().len(), response.nodes().len() + 3 * 4);
         assert!(atoms(&idle).contains(IDLE_ATOM));
 
-        // A box that names labels has no idle step in the evaluator, so none here.
+        // A box that names labels has no idle step in the evaluator, so none here. The labels
+        // limit the controller's choice, not the moves the box is over.
         let labelled =
             parse("nu X. (p && [(labels = {go}, ctrl = controllable)] X)").expect("parses");
-        let read = every_run_reading(&labelled, Some(IDLE_ATOM)).expect("read");
-        assert_eq!(read.nodes().len(), labelled.nodes().len());
+        let read = every_run_reading(&labelled, Some(IDLE_ATOM), 4).expect("read");
+        assert_eq!(controllable_boxes(&read.formula), 0);
+        assert!(!atoms(&read.formula).contains(IDLE_ATOM));
+        assert_eq!(read.filtered.len(), 1);
+        assert!(read.formula.nodes().iter().all(|node| {
+            !matches!(node, Node::Modal { guard, .. } if *guard != Guard::default())
+        }));
+
+        // Its bound is written out, and the steps share the two atoms of their guard.
+        let bounded =
+            parse("[(labels = {go}, ctrl = controllable, steps <= 3)] p").expect("parses");
+        let read = every_run_reading(&bounded, None, 4).expect("read");
+        assert_eq!(controllable_boxes(&read.formula), 0);
+        assert_eq!(read.filtered.len(), 1);
 
         // A formula with no controllable step is its own every-run reading.
         let plain = parse("nu X. (p && [] X)").expect("parses");
-        let read = every_run_reading(&plain, Some(IDLE_ATOM)).expect("read");
+        let read = every_run_reading(&plain, Some(IDLE_ATOM), 4)
+            .expect("read")
+            .formula;
         assert_eq!(read.nodes(), plain.nodes());
     }
 
@@ -657,7 +790,7 @@ mod tests {
             ("nu X. (p && [(ctrl = environment)] X)", "environment step"),
         ] {
             let formula = parse(body).unwrap_or_else(|e| panic!("{body}: {e:?}"));
-            let why = every_run_reading(&formula, None).expect_err(body);
+            let why = every_run_reading(&formula, None, 4).expect_err(body);
             assert!(why.contains(names), "{body}: {why}");
         }
     }

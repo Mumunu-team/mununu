@@ -64,8 +64,13 @@ pub(super) fn negated(formula: &Formula) -> Formula {
 /// evaluator reads them (`eval_modal_generic`). `steps <= 0` stays: it takes no step.
 ///
 /// `states` is the model's state count: a repetition adds a state or is the last one that can,
-/// so no more than that many are written. Every node of `formula` keeps its identifier.
-pub(super) fn with_steps_written_out(formula: &Formula, states: usize) -> Formula {
+/// so no more than that many are written. Every node of `formula` keeps its identifier. `which`
+/// picks the guards to write out; the others keep their bound.
+pub(crate) fn with_steps_written_out(
+    formula: &Formula,
+    states: usize,
+    which: impl Fn(&Guard) -> bool,
+) -> Formula {
     let mut nodes = formula.nodes().to_vec();
     for id in 0..nodes.len() {
         let Node::Modal {
@@ -76,7 +81,7 @@ pub(super) fn with_steps_written_out(formula: &Formula, states: usize) -> Formul
         else {
             continue;
         };
-        let Some(bound @ 1..) = guard.max_steps else {
+        let Some(bound @ 1..) = guard.max_steps.filter(|_| which(&guard)) else {
             continue;
         };
         let step = |target| Node::Modal {
