@@ -26,6 +26,7 @@ use crate::adapter::{AdapterError, AdapterErrorKind};
 
 pub mod assertion_rewrite;
 pub mod assume_guarantee;
+mod clocking;
 pub mod expectations;
 pub mod expr_ir;
 pub mod extract;

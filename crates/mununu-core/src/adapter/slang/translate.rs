@@ -231,6 +231,8 @@ pub struct TranslatedAssertion {
 #[derive(Debug, Clone)]
 pub struct UnsupportedAssertion {
     pub name: String,
+    /// The SV label, as on [`TranslatedAssertion::label`]; `None` when it has none.
+    pub label: Option<String>,
     pub kind: Option<SvaKind>,
     pub reason: String,
 }
@@ -336,6 +338,8 @@ pub struct TranslationReport {
     /// clock is stripped from the formula; verify-auto compares the event with the edge the
     /// model has a state at and withholds a row that samples at another instant.
     pub clocking_events: Vec<ClockingEvent>,
+    /// mununu#1512 — the names of the `restrict property` statements among the assumptions.
+    pub restricts: Vec<String>,
     /// Unbounded sequences (`##[m:$] b`) read with the STRONG semantics. IEEE 1800-2017 makes a
     /// sequence in an `assert` weak by default, and a weak `##[1:$] b` is satisfied by every
     /// infinite trace — vacuous. Authors who write it mean "eventually", so the translator reads it
@@ -448,6 +452,16 @@ impl TranslationReport {
     pub fn total(&self) -> usize {
         self.translated.len() + self.unsupported.len()
     }
+
+    /// The clocking events of the translated assertion `name`, as written (`@(posedge clk)`):
+    /// the ticks its formula steps on, which the formula itself does not say.
+    pub fn events_as_written(&self, name: &str) -> Vec<String> {
+        self.clocking_events
+            .iter()
+            .filter(|e| e.assertion == name)
+            .map(|e| e.written.clone())
+            .collect()
+    }
 }
 
 /// Translate every concurrent assertion in a slang `--ast-json` document.
@@ -476,6 +490,7 @@ pub(crate) fn assertion_sites(
             rel: String::new(),
             genvars: Vec::new(),
             default_disable: None,
+            when: super::clocking::Context::default(),
         },
         &bodies,
         &mut scopes,
@@ -516,6 +531,7 @@ pub(crate) fn immediate_assertion_sites(root: &Value) -> Vec<ImmediateAssertionS
             rel: String::new(),
             genvars: Vec::new(),
             default_disable: None,
+            when: super::clocking::Context::default(),
         },
         &bodies,
         &mut scopes,
@@ -563,6 +579,7 @@ pub fn translate_ast_json_with_source(
             rel: String::new(),
             genvars: Vec::new(),
             default_disable: None,
+            when: super::clocking::Context::default(),
         },
         &bodies,
         &mut scopes,
@@ -595,11 +612,12 @@ pub fn translate_ast_json_with_source(
     // Unpacked ports, keyed by the symbol a `NamedValue` carries — read before `scope_refs` renames.
     let unpacked_ports = super::assertion_rewrite::collect_unpacked_ports(&root);
     // Phase 3: user functions the expression compiler may inline, typedefs resolved like specs.
-    let subroutines: std::collections::HashMap<String, Value> =
-        super::expr_ir::collect_subroutines(&root)
-            .into_iter()
-            .map(|(addr, def)| (addr, resolve_type_aliases(&def, &type_aliases)))
-            .collect();
+    let raw_subroutines = super::expr_ir::collect_subroutines(&root);
+    let subroutines: std::collections::HashMap<String, Value> = raw_subroutines
+        .iter()
+        .map(|(addr, def)| (addr.clone(), resolve_type_aliases(def, &type_aliases)))
+        .collect();
+    let clocking_blocks = super::clocking::ClockingBlocks::collect(&root);
     MINT.with(|m| m.borrow_mut().subroutines = subroutines);
 
     let mut report = TranslationReport {
@@ -616,6 +634,7 @@ pub fn translate_ast_json_with_source(
             scope,
             genvars,
             default_disable,
+            when,
         } = found;
         // An assertion inside a sub-instance names its instance (`u_rx.u_dec.prim_diff_decode_sva_12`):
         // a module instantiated twice yields the same label twice, one per instance.
@@ -625,13 +644,20 @@ pub fn translate_ast_json_with_source(
         let kind = match node.get("assertionKind").and_then(Value::as_str) {
             Some("Assert") => SvaKind::Assert,
             Some("Assume") => SvaKind::Assume,
+            // `restrict property` constrains a formal run as `assume property` does (IEEE
+            // 1800-2023 §16.14.4) and is never a check: `--assumes check` leaves it out.
+            Some("Restrict") => {
+                report.restricts.push(name.clone());
+                SvaKind::Assume
+            }
             Some(s) if s.starts_with("Cover") => SvaKind::Cover,
             other => {
                 report.unsupported.push(UnsupportedAssertion {
                     name,
+                    label: label.clone(),
                     kind: None,
                     reason: format!(
-                        "unknown assertionKind: {} (expected one of: Assert, Assume, Cover*)",
+                        "unknown assertionKind: {} (expected one of: Assert, Assume, Restrict, Cover*)",
                         other.unwrap_or("<missing>")
                     ),
                 });
@@ -641,6 +667,7 @@ pub fn translate_ast_json_with_source(
         let Some(spec) = node.get("propertySpec") else {
             report.unsupported.push(UnsupportedAssertion {
                 name,
+                label: label.clone(),
                 kind: Some(kind),
                 reason: "assertion has no propertySpec".to_string(),
             });
@@ -649,12 +676,14 @@ pub fn translate_ast_json_with_source(
         // Named sequence / property instances → their bound bodies; then an unpacked PORT's
         // element → its flattened slice or a per-element case split (`assertion_rewrite`). Both
         // read the raw slang symbols, so they run before `scope_refs` renames them.
+        let spec = clocking_blocks.resolve(spec);
         let spec =
-            match super::assertion_rewrite::inline_assertion_instances(spec, &local_var_domains) {
+            match super::assertion_rewrite::inline_assertion_instances(&spec, &local_var_domains) {
                 Ok(spec) => spec,
                 Err(reason) => {
                     report.unsupported.push(UnsupportedAssertion {
                         name,
+                        label: label.clone(),
                         kind: Some(kind),
                         reason,
                     });
@@ -663,6 +692,25 @@ pub fn translate_ast_json_with_source(
             };
         // mununu#1281 — the scope's `default disable iff`, unless the property has its own.
         let spec = under_default_disable(spec, *default_disable);
+        // mununu#1512 — then the clock and the condition it is evaluated under, written into it.
+        let spec = match super::clocking::with_clock_and_condition(
+            spec,
+            node,
+            kind,
+            when,
+            &raw_subroutines,
+        ) {
+            Ok(spec) => spec,
+            Err(reason) => {
+                report.unsupported.push(UnsupportedAssertion {
+                    name,
+                    label: label.clone(),
+                    kind: Some(kind),
+                    reason,
+                });
+                continue;
+            }
+        };
         let spec = super::assertion_rewrite::rewrite_unpacked_port_selects(&spec, &unpacked_ports);
         // Rewrite enum-member references to integer literals before translating.
         let spec = resolve_enum_refs(&spec, &enum_values);
@@ -677,6 +725,7 @@ pub fn translate_ast_json_with_source(
             Err(reason) => {
                 report.unsupported.push(UnsupportedAssertion {
                     name,
+                    label: label.clone(),
                     kind: Some(kind),
                     reason,
                 });
@@ -784,6 +833,7 @@ pub fn translate_ast_json_with_source(
             }
             Err(reason) => report.unsupported.push(UnsupportedAssertion {
                 name,
+                label,
                 kind: Some(kind),
                 reason,
             }),
@@ -900,6 +950,8 @@ struct FoundAssertion<'a> {
     genvars: Vec<(String, i64)>,
     /// mununu#1281 — the `default disable iff` condition in force where it sits.
     default_disable: Option<&'a Value>,
+    /// mununu#1512 — the default clocking and the procedural block it sits in.
+    when: super::clocking::Context<'a>,
 }
 
 /// One instance occurrence: where its body's declarations live in the flattened design.
@@ -971,6 +1023,8 @@ struct Walk<'s, 'a> {
     /// mununu#1281 — the condition of the `default disable iff` in force here: the nearest
     /// enclosing scope's own (see [`scope_default_disable`]).
     default_disable: Option<&'a Value>,
+    /// mununu#1512 — the default clocking in force here and the procedural block around it.
+    when: super::clocking::Context<'a>,
 }
 
 /// mununu#1281 — the condition of the `default disable iff` a scope declares, if it declares one.
@@ -1139,6 +1193,7 @@ fn collect_assertions<'a>(
                     scope: at.scope.clone(),
                     genvars: at.genvars.clone(),
                     default_disable: at.default_disable,
+                    when: at.when,
                 }),
                 // mununu#988 / mununu#1001 — recorded, not translated: see `ImmediateAssertionSite`.
                 // An unknown `assertionKind` is recorded as an `assert` — the reading that says a
@@ -1227,6 +1282,8 @@ fn collect_assertions<'a>(
                             // A default does not reach into an instantiated module: the
                             // body's own, read when the body is walked, or none.
                             default_disable: None,
+                            // Nor does a default clocking.
+                            when: super::clocking::Context::default(),
                         },
                         bodies,
                         scopes,
@@ -1280,6 +1337,13 @@ fn collect_assertions<'a>(
                             rel: format!("{}{seg}.", at.rel),
                             genvars,
                             default_disable: scope_default_disable(block).or(at.default_disable),
+                            when: super::clocking::Context {
+                                default_clocking: super::clocking::scope_default_clocking(
+                                    block,
+                                    at.when.default_clocking,
+                                ),
+                                ..at.when
+                            },
                         };
                         for v in block.values() {
                             collect_assertions(v, &inner, bodies, scopes, out);
@@ -1351,6 +1415,19 @@ fn collect_assertions<'a>(
                 rel,
                 genvars: at.genvars.clone(),
                 default_disable: scope_default_disable(map).or(at.default_disable),
+                when: super::clocking::Context {
+                    default_clocking: super::clocking::scope_default_clocking(
+                        map,
+                        at.when.default_clocking,
+                    ),
+                    procedure: if kind == Some("ProceduralBlock") {
+                        Some(node)
+                    } else {
+                        at.when.procedure
+                    },
+                    procedural_checker: at.when.procedural_checker
+                        || map.get("isProcedural").and_then(Value::as_bool) == Some(true),
+                },
             };
             for v in map.values() {
                 collect_assertions(v, &inner, bodies, scopes, out);
@@ -6191,9 +6268,19 @@ mod tests {
         assert_eq!(disables, vec!["(!(rst_n))".to_string()]);
     }
 
+    /// `@(posedge clk) <spec>` as slang writes it: a statement with no clocking event is not
+    /// legal, and is refused (mununu#1512).
+    fn on_posedge(spec: Value) -> Value {
+        serde_json::json!({"kind": "Clocking",
+            "clocking": {"kind": "SignalEvent", "edge": "PosEdge",
+                         "expr": {"kind": "NamedValue", "type": "logic", "symbol": "99 clk"}},
+            "expr": spec})
+    }
+
     /// A labelled concurrent assertion as slang serialises it: a procedural block whose `Block`
     /// carries the label, around the `ConcurrentAssertion`.
     fn labelled(label: &str, kind: &str, spec: Value) -> Value {
+        let spec = on_posedge(spec);
         serde_json::json!({
             "kind": "ProceduralBlock", "procedureKind": "Always",
             "body": {"kind": "Block", "blockKind": "Sequential", "block": format!("900 {label}"),
@@ -7196,27 +7283,27 @@ mod tests {
             "body": [
                 {
                     "kind": "ConcurrentAssertion", "assertionKind": "Assert",
-                    "propertySpec": { "kind": "Simple", "expr": {
+                    "propertySpec": on_posedge(serde_json::json!({ "kind": "Simple", "expr": {
                         "kind": "BinaryOp", "op": "Equality",
                         "left":  {"kind": "NamedValue", "symbol": "1 retry_cnt_q", "type": "logic[1:0]"},
                         "right": {"kind": "NamedValue", "symbol": "2 MAX_RETRIES", "type": "int"}
-                    }}
+                    }}))
                 },
                 {
                     "kind": "ConcurrentAssertion", "assertionKind": "Assert",
-                    "propertySpec": { "kind": "Simple", "expr": {
+                    "propertySpec": on_posedge(serde_json::json!({ "kind": "Simple", "expr": {
                         "kind": "BinaryOp", "op": "Equality",
                         "left":  {"kind": "NamedValue", "symbol": "3 state_q", "type": "logic[2:0]"},
                         "right": {"kind": "NamedValue", "symbol": "4 S_XFER", "type": "logic[2:0]"}
-                    }}
+                    }}))
                 },
                 {
                     "kind": "ConcurrentAssertion", "assertionKind": "Assert",
-                    "propertySpec": { "kind": "Simple", "expr": {
+                    "propertySpec": on_posedge(serde_json::json!({ "kind": "Simple", "expr": {
                         "kind": "BinaryOp", "op": "Equality",
                         "left":  {"kind": "NamedValue", "symbol": "5 tag_q", "type": "string"},
                         "right": {"kind": "NamedValue", "symbol": "6 NAME", "type": "string"}
-                    }}
+                    }}))
                 }
             ]
         });
@@ -7262,14 +7349,14 @@ mod tests {
             "body": {
                 "kind": "ConcurrentAssertion",
                 "assertionKind": "Assert",
-                "propertySpec": {
+                "propertySpec": on_posedge(serde_json::json!({
                     "kind": "Simple",
                     "expr": {
                         "kind": "BinaryOp", "op": "Equality",
                         "left":  {"kind": "NamedValue", "symbol": "1 state_q", "type": "csrng_pkg::main_sm_state_e"},
                         "right": {"kind": "NamedValue", "symbol": "2 MainSmError", "type": "csrng_pkg::main_sm_state_e"}
                     }
-                }
+                }))
             }
         });
         let report = translate_ast_json(&doc.to_string()).expect("valid");

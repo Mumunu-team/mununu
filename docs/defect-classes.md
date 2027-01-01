@@ -1124,7 +1124,7 @@ The seams and controls:
 
 ### `property-clocking-event`
 
-**What varies:** the clocking event of a property against the edge the model has a state at. The rule (the founder's, 2026-12-23, on mununu#1378): a property is checked only when its event is an edge the model has a state at; otherwise it is refused with the reason, never read at the model's step. The events were enumerated from the translator's `EventEdge`, the models from the clock scan's domains.
+**What varies:** when a concurrent statement is evaluated: its clocking event against the edge the model has a state at, the `iff` of that event, and the condition of the procedural code it sits in. The rule (the founder's, 2026-12-23, on mununu#1378): a property is checked only when its event is an edge the model has a state at; otherwise it is refused with the reason, never read at the model's step. The events were enumerated from the translator's `EventEdge`, the models from the clock scan's domains.
 
 | Case | Behaviour | Landed |
 |---|---|---|
@@ -1133,16 +1133,23 @@ The seams and controls:
 | the falling edge written as the rising edge of an inverted copy (`posedge clk_n`, `clk_n = ~clk`) | an event on the copy is compared through the names the scan recorded: `@(posedge clk_n)` and `@(negedge clk)` are checked, `@(posedge clk)` refused | mununu#1378 |
 | a design on both edges of one clock (one step per clock period) | only a rising edge is checked | mununu#1256 |
 | `@(edge s)`, `@(s)`, an event list | refused on every design with storage | mununu#1378 (on a both-edges design: mununu#1256) |
-| a design with no storage | every event is checked: nothing samples on a clock | by design |
+| a design with no storage | every event is checked: nothing samples on a clock. A property on two events is refused, and an `assume` on another event than the assertions' is not applied (mununu#1512) | by design |
 | both edges of one clock under `--merge-clock-domains` | both edges are the lockstep model's, with the merged-domains caveat | by design |
-| a property with no clocking event of its own | checked | by design |
+| no clocking event of its own | the event of its procedural block, else the default clocking of its scope, compared as a written one; it was checked at the model's step whatever the default clocking said | mununu#1512 |
+| an `assume` off the model's edge, on any `sv` verb | not applied, and reported with the assumptions that were not; it was applied at every step, which proved false assertions | mununu#1512 |
+| `@(posedge clk iff en)`, a property of one cycle | started only with `en`; the `iff` was dropped with nothing said | mununu#1512 |
+| the same, over several cycles or reading `$past` and its family | refused: its cycles are the gated ticks | mununu#1512 |
+| under `if` / `else` / `case` in `always @(posedge clk)` | started only on that branch: the condition is joined to the first cycle; it was dropped with nothing said | mununu#1512 |
+| `initial`, `final`, `always_comb`, a loop, `casez`, a second timing control, a condition the block writes with `=`, a checker in procedural code | refused | mununu#1512 |
+| two events inside one property (`a \|=> @(posedge clk2) b`) | refused; the same event twice is one clock | mununu#1512 |
+| `restrict property` | an assumption (IEEE 1800 §16.14.4); it was ignored with nothing said | mununu#1512 |
 | the clock under another name of its net (a checker's port, an instance's port, a copy through inverters and buffers) | resolved to the net through the names the scan reads off the netlist, and compared at that net's edge; a name the scan did not know was compared by edge alone, so on a design with an inverted copy the two edges were swapped | mununu#1387 |
 | a signal that is no clock of the design's storage (a data signal, an expression, a name the flattened design does not have) | refused with that reason; it was read at the model's step | mununu#1387 |
 | a name a clock net and another net of the design both carry, or two clock nets on different edges | refused: the event is known by its last name, which does not say which net | mununu#1387 |
 | two clock nets of one name on the same edge (merged domains) | checked | mununu#1387 |
-| `sv extract-sva` (no verdict) | lists the formula without the event | unchanged |
+| `sv extract-sva` (no verdict) | lists each formula with its clocking events | mununu#1512 |
 
-**Enumerating test:** `x1378_a_property_is_checked_only_on_an_edge_the_model_has_a_state_at` (every `EventEdge` against every model shape); `x1387_the_signal_of_an_event_is_resolved_to_a_clock_net_or_the_row_is_refused` (each way a signal fails to resolve, with its reason); `x1387_every_name_of_a_clock_net_is_listed_with_its_edge` (the producer of the names, on a netlist); in the image `e2e_x1387_the_signal_of_a_clocking_event_is_resolved_to_a_net_of_the_design`; `x1378_a_row_off_the_model_edge_is_withheld_with_the_event_and_the_reason`; in the image `e2e_x1378_a_property_on_the_other_edge_of_a_single_edge_design_is_refused` and `e2e_x1256_a_design_on_both_edges_of_one_clock_is_verified`.
+**Enumerating test:** `x1512_every_form_of_the_event_and_the_condition_is_carried_or_refused` (every way slang gives an event or a condition, over its own output) and `x1512_an_assumption_off_the_model_edge_is_not_applied`; in the image `e2e_x1512_an_event_and_a_condition_are_part_of_the_property` and `e2e_x1512_the_event_of_an_assumption_reaches_every_request_verb`; `x1378_a_property_is_checked_only_on_an_edge_the_model_has_a_state_at` (every `EventEdge` against every model shape); `x1387_the_signal_of_an_event_is_resolved_to_a_clock_net_or_the_row_is_refused` (each way a signal fails to resolve, with its reason); `x1387_every_name_of_a_clock_net_is_listed_with_its_edge` (the producer of the names, on a netlist); in the image `e2e_x1387_the_signal_of_a_clocking_event_is_resolved_to_a_net_of_the_design`; `x1378_a_row_off_the_model_edge_is_withheld_with_the_event_and_the_reason`; in the image `e2e_x1378_a_property_on_the_other_edge_of_a_single_edge_design_is_refused` and `e2e_x1256_a_design_on_both_edges_of_one_clock_is_verified`.
 
 ### `context-variable-write`
 

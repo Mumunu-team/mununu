@@ -755,6 +755,11 @@ pub const DROPPED_ASSUME: &str = "dropped-assume";
 /// caller asked for it, so it is no caveat.
 const IGNORED_ASSUME_REASON: &str = "ignored (--assumes ignore)";
 
+/// Why a `restrict property` is in [`AssumptionReport::unapplied`] under `--assumes check`.
+const RESTRICT_NOT_CHECKED_REASON: &str = "a `restrict property` constrains the run and is not a \
+     property to check, and `--assumes check` on `sv verify-auto` applies no constraint: run \
+     with `--assumes precondition` on `sv verify-auto` (the default) to have it applied";
+
 /// mununu#1339 — the `kind` of the note of a request that carried the older reset-gating
 /// switch, which has no effect.
 pub const GATE_RESET_IGNORED: &str = "gate-reset-ignored";
@@ -966,6 +971,28 @@ fn plan_assumptions(
     (rep, candidates)
 }
 
+/// `plan` with the `assume` statements that did not translate listed as not applied. Under
+/// `--assumes check` they are listed with the assertions that were not checked instead.
+fn with_untranslated_assumes(
+    mut plan: AssumptionReport,
+    extraction: &crate::adapter::slang::translate::TranslationReport,
+    mode: AssumeMode,
+) -> AssumptionReport {
+    if mode != AssumeMode::Check {
+        for u in extraction
+            .unsupported
+            .iter()
+            .filter(|u| u.kind == Some(SvaKind::Assume))
+        {
+            plan.unapplied.push((
+                u.label.clone().unwrap_or_else(|| u.name.clone()),
+                format!("did not translate: {}", u.reason),
+            ));
+        }
+    }
+    plan
+}
+
 /// [`plan_assumptions`] over the concurrent `assume property` statements alone.
 fn plan_concurrent_assumptions(
     ex: &mut crate::adapter::slang::translate::TranslationReport,
@@ -1015,6 +1042,14 @@ fn plan_concurrent_assumptions(
     };
     match mode {
         AssumeMode::Check => {
+            // A `restrict property` is never a check (IEEE 1800-2023 §16.14.4).
+            let restricts = std::mem::take(&mut ex.restricts);
+            ex.translated.retain(|t| !restricts.contains(&t.name));
+            rep.unapplied = assumes
+                .iter()
+                .filter(|a| restricts.contains(&a.name))
+                .map(|a| (display(a), RESTRICT_NOT_CHECKED_REASON.to_string()))
+                .collect();
             rep.exempt = exempt_rows(
                 "--assumes check on `sv verify-auto` applies no assumption: the modifier \
                      changed nothing",
@@ -1229,14 +1264,23 @@ pub(crate) fn finish_assumptions(report: &mut AutoVerifyReport) {
 /// | the statement did not translate (`did not translate: …`) | yes |
 /// | its form is not one the monitor applies (only `assume property (B)`, `A \|=> B`, a chain) | yes |
 /// | the monitor could not read it (a signal that is no signal of the model) | yes |
+/// | it is clocked on an edge the model has no state at, or under a condition mununu does not carry (mununu#1512) | yes |
 /// | `--assumes ignore` | no: the caller asked for the rows to be judged without it |
+/// | a `restrict property` under `--assumes check` | no: the same |
 /// | an immediate `assume` in procedural code | no: it has its own caveat, `dropped-immediate-assume`, with the same reading |
 ///
 /// Cases: `x1484_an_assumption_that_was_not_applied_is_a_caveat_and_the_summary_names_it`.
 fn dropped_assumptions(a: &AssumptionReport) -> Vec<(String, String)> {
     a.unapplied
         .iter()
-        .filter(|(_, why)| why != IGNORED_ASSUME_REASON && why != IMMEDIATE_ASSUME_REASON)
+        .filter(|(_, why)| {
+            ![
+                IGNORED_ASSUME_REASON,
+                IMMEDIATE_ASSUME_REASON,
+                RESTRICT_NOT_CHECKED_REASON,
+            ]
+            .contains(&why.as_str())
+        })
         .cloned()
         .collect()
 }
@@ -2896,8 +2940,137 @@ fn sampling_of(
     }
 }
 
+/// The clocking events of the row `name`, as an identity: two rows are on one clock when these
+/// are equal. An event on an expression is equal to none, itself included: its text is not kept.
+fn events_of(
+    extraction: &crate::adapter::slang::translate::TranslationReport,
+    name: &str,
+) -> std::collections::BTreeSet<(String, Option<String>)> {
+    extraction
+        .clocking_events
+        .iter()
+        .filter(|e| e.assertion == name)
+        .map(|e| {
+            let on_an_expression = e.signal.is_none().then(|| e.assertion.clone());
+            (e.written.clone(), on_an_expression)
+        })
+        .collect()
+}
+
+/// mununu#1256, mununu#1378, mununu#1512 — why the statement `name` is not read at the model's
+/// step: one of its clocking events is not an edge the model has a state at ([`sampling_of`]),
+/// or, on a model with no storage, it has several events, each with its own ticks. `None` when
+/// it is read. The one answer for every reader of the extraction: the rows of `sv verify-auto`
+/// ([`withhold_rows_off_the_model_edge`]) and the assumptions of every `sv` verb
+/// ([`assumptions_off_the_model_edge`]).
+fn off_the_model_edge(
+    extraction: &crate::adapter::slang::translate::TranslationReport,
+    name: &str,
+    clock_domains: &[crate::adapter::yosys::ClockDomain],
+) -> Option<(String, String)> {
+    let events = || {
+        extraction
+            .clocking_events
+            .iter()
+            .filter(|e| e.assertion == name)
+    };
+    if clock_domains.is_empty() && events_of(extraction, name).len() > 1 {
+        let written: Vec<&str> = events().map(|e| e.written.as_str()).collect();
+        return Some((
+            written.join("`, `"),
+            "the design has no storage, so its model steps on the one event of a property"
+                .to_string(),
+        ));
+    }
+    let off: Vec<(&str, String)> = events()
+        .filter_map(|e| match sampling_of(e, clock_domains) {
+            Sampling::AtAModelState => None,
+            Sampling::NotAModelState(model) => Some((e.written.as_str(), model)),
+        })
+        .collect();
+    let (_, model) = off.first()?;
+    let written: Vec<&str> = off.iter().map(|(w, _)| *w).collect();
+    Some((written.join("`, `"), model.clone()))
+}
+
+/// mununu#1512 — move every translated `assume` (and `restrict`) that does not sample where the
+/// model has a state out of the translated list, to the statements that did not translate, with
+/// its event and the reason. `true` when one was moved. Every verb that applies the assumptions
+/// of the source calls it before it reads them: `sv verify-auto` (and what is built on it),
+/// `sv verify-recoverability`, `sv verify-liveness`, `sv check-fsm`.
+///
+/// SOUNDNESS: an assumption at another instant says nothing of the model's states, and read at
+/// each of them it removes runs it allows (`@(negedge clk) !x` let `x` rise at a rising edge).
+/// Left out, the model has every run of the design under it and more, which each verb's reading
+/// of an assumption not applied accounts for. On a model with no storage nothing samples on a
+/// clock, so the step is the event of the assertions: an assumption on another one is left out.
+/// Test: `x1512_an_assumption_off_the_model_edge_is_not_applied`.
+pub(crate) fn assumptions_off_the_model_edge(
+    extraction: &mut crate::adapter::slang::translate::TranslationReport,
+    clock_domains: &[crate::adapter::yosys::ClockDomain],
+) -> bool {
+    use crate::adapter::slang::translate::UnsupportedAssertion;
+    let assumes =
+        |t: &&crate::adapter::slang::translate::TranslatedAssertion| t.kind == SvaKind::Assume;
+    // The step of a model with no storage: the event the rows are on, or, with no row that has
+    // one, the event the assumptions share.
+    let mut steps: std::collections::BTreeSet<_> = extraction
+        .translated
+        .iter()
+        .filter(|t| !assumes(t))
+        .map(|t| events_of(extraction, &t.name))
+        .filter(|e| !e.is_empty())
+        .collect();
+    if steps.is_empty() {
+        steps = extraction
+            .translated
+            .iter()
+            .filter(assumes)
+            .map(|t| events_of(extraction, &t.name))
+            .filter(|e| !e.is_empty())
+            .collect();
+    }
+    let mut off: Vec<(String, String, String)> = Vec::new();
+    for t in extraction.translated.iter().filter(assumes) {
+        let own = events_of(extraction, &t.name);
+        let why = off_the_model_edge(extraction, &t.name, clock_domains).or_else(|| {
+            let elsewhere =
+                clock_domains.is_empty() && !own.is_empty() && steps.iter().any(|s| *s != own);
+            elsewhere.then(|| {
+                let written: Vec<&str> = own.iter().map(|(w, _)| w.as_str()).collect();
+                (
+                    written.join("`, `"),
+                    "the design has no storage and other statements of it are on another event"
+                        .to_string(),
+                )
+            })
+        });
+        if let Some((written, model)) = why {
+            off.push((t.name.clone(), written, model));
+        }
+    }
+    for (name, written, model) in &off {
+        let Some(i) = extraction.translated.iter().position(|t| t.name == *name) else {
+            continue;
+        };
+        let t = extraction.translated.remove(i);
+        extraction.unsupported.push(UnsupportedAssertion {
+            name: t.name,
+            label: t.label,
+            kind: Some(SvaKind::Assume),
+            reason: crate::adapter::owner::mununu_limitation(
+                &format!(
+                    "the assumption is clocked on `{written}`, and {model}, where it says nothing"
+                ),
+                Some("an assumption clocked on an edge the design's storage is on is applied"),
+            ),
+        });
+    }
+    !off.is_empty()
+}
+
 /// mununu#1256, mununu#1378 — withhold every row whose clocking event is not an edge the
-/// model has a state at ([`sampling_of`]). The row leaves the translated list before any
+/// model has a state at ([`off_the_model_edge`]). The row leaves the translated list before any
 /// engine or monitor reads it and is reported with the assertions that were not checked,
 /// with the event and the reason.
 fn withhold_rows_off_the_model_edge(
@@ -2905,34 +3078,23 @@ fn withhold_rows_off_the_model_edge(
     unsupported: &mut Vec<(String, String)>,
     clock_domains: &[crate::adapter::yosys::ClockDomain],
 ) {
-    let events = std::mem::take(&mut extraction.clocking_events);
-    extraction.translated.retain(|t| {
-        let off: Vec<(&str, String)> = events
-            .iter()
-            .filter(|e| e.assertion == t.name)
-            .filter_map(|e| match sampling_of(e, clock_domains) {
-                Sampling::AtAModelState => None,
-                Sampling::NotAModelState(model) => Some((e.written.as_str(), model)),
-            })
-            .collect();
-        let Some((_, model)) = off.first() else {
-            return true;
+    let rows = std::mem::take(&mut extraction.translated);
+    for t in rows {
+        let Some((written, model)) = off_the_model_edge(extraction, &t.name, clock_domains) else {
+            extraction.translated.push(t);
+            continue;
         };
-        let written: Vec<&str> = off.iter().map(|(w, _)| *w).collect();
         unsupported.push((
             t.name.clone(),
             crate::adapter::owner::mununu_limitation(
                 &format!(
-                    "the property is clocked on `{}`, and {model}, where this property does \
-                     not sample, so the property was not checked",
-                    written.join("`, `")
+                    "the property is clocked on `{written}`, and {model}, where this property \
+                     does not sample, so the property was not checked"
                 ),
                 Some("a property clocked on an edge the design's storage is on is checked"),
             ),
         ));
-        false
-    });
-    extraction.clocking_events = events;
+    }
 }
 
 /// A state cell with no `init` line is free at cycle 0: the design neither initialises it nor
@@ -6814,7 +6976,10 @@ pub(crate) fn prepare_model(
     // Phase 4 — `assume` statements: split off, guarantees relativized (the monitor itself is
     // emitted below, once the expressions it reads are minted); a row whose annotation head says
     // `assumes=ignore` keeps its formula.
-    let (assumption_report, assume_candidates) =
+    // mununu#1512 — the edge an assumption is on is compared with the model's once there is a
+    // model: the plan is made again, from the extraction as it was, if one is off it.
+    let mut unplanned = extraction.clone();
+    let (assumption_report, mut assume_candidates) =
         plan_assumptions(&mut extraction, opts.assume_mode, &ann_scan.assume_exempt);
 
     // Validate `--param` override names against the design's declared parameters
@@ -6882,20 +7047,7 @@ pub(crate) fn prepare_model(
             })
             .map(|u| (u.name.clone(), u.reason.clone()))
             .collect(),
-        assumptions: {
-            let mut a = assumption_report;
-            if opts.assume_mode != AssumeMode::Check {
-                for u in extraction
-                    .unsupported
-                    .iter()
-                    .filter(|u| u.kind == Some(SvaKind::Assume))
-                {
-                    a.unapplied
-                        .push((u.name.clone(), format!("did not translate: {}", u.reason)));
-                }
-            }
-            a
-        },
+        assumptions: with_untranslated_assumes(assumption_report, &extraction, opts.assume_mode),
         diagnostics: ModelDiagnostics {
             written_formulas: written_formulas_of(&extraction.translated),
             template_forms: ann_scan.template_forms.clone(),
@@ -6962,6 +7114,16 @@ pub(crate) fn prepare_model(
     // box, a cut net, no driver) is a note the reader sees; the rebuild below keeps it (a kind
     // it does not regenerate).
     report.notes.extend(clock_root_notes(&clock_domains));
+    if opts.assume_mode != AssumeMode::Check
+        && assumptions_off_the_model_edge(&mut unplanned, &clock_domains)
+    {
+        extraction = unplanned;
+        let (plan, candidates) =
+            plan_assumptions(&mut extraction, opts.assume_mode, &ann_scan.assume_exempt);
+        assume_candidates = candidates;
+        report.assumptions = with_untranslated_assumes(plan, &extraction, opts.assume_mode);
+        report.diagnostics.written_formulas = written_formulas_of(&extraction.translated);
+    }
     withhold_rows_off_the_model_edge(&mut extraction, &mut report.unsupported, &clock_domains);
     report.diagnostics.blackboxed_modules = blackboxed_modules;
     report.diagnostics.auto_provided_stubs = auto_provided_stubs;
@@ -28186,6 +28348,150 @@ endmodule
         }
     }
 
+    /// mununu#1512 — the clocking event and the enabling condition of a statement on a real
+    /// lift, through `sv verify-auto`. `st` counts 0, 1, 2 while `go`; the truth of each row is
+    /// read off that. An assumption that is not applied leaves the violation reported beside
+    /// the caveat, never a proof.
+    #[test]
+    #[ignore = "requires slang + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1512_an_event_and_a_condition_are_part_of_the_property() {
+        const HOLDS: &str = "holds";
+        const VIOLATED: &str = "violated";
+        // (the statements, the outcome of `p`; `None`: not checked, is an assumption dropped)
+        let cases: [(&str, Option<&str>, bool); 17] = [
+            // What the assertion says without its condition is false.
+            (
+                "p: assert property (@(posedge clk) st != 2'd2);",
+                Some(VIOLATED),
+                false,
+            ),
+            (
+                "p: assert property (@(posedge clk iff !go) !go);",
+                Some(HOLDS),
+                false,
+            ),
+            (
+                "always @(posedge clk) if (st == 2'd1) p: assert property (st == 2'd1);",
+                Some(HOLDS),
+                false,
+            ),
+            (
+                "always @(posedge clk) if (st == 2'd1) p: assert property (go |=> st == 2'd2);",
+                Some(HOLDS),
+                false,
+            ),
+            (
+                "always @(posedge clk) if (st == 2'd1) begin end else p: assert property (st != 2'd1);",
+                Some(HOLDS),
+                false,
+            ),
+            (
+                "p: cover property (@(posedge clk iff !go) go);",
+                Some(VIOLATED),
+                false,
+            ),
+            // What an assumption says without its condition proves `p`.
+            (
+                "m: assume property (@(posedge clk iff st == 2'd1) !go); p: assert property (@(posedge clk) st != 2'd1);",
+                Some(VIOLATED),
+                false,
+            ),
+            (
+                "m: assume property (@(posedge clk iff st == 2'd1) !go); p: assert property (@(posedge clk) st != 2'd2);",
+                Some(HOLDS),
+                false,
+            ),
+            (
+                "always @(posedge clk) if (st == 2'd1) m: assume property (!go); p: assert property (@(posedge clk) st != 2'd1);",
+                Some(VIOLATED),
+                false,
+            ),
+            (
+                "always @(posedge clk) if (st == 2'd1) m: assume property (!go); p: assert property (@(posedge clk) st != 2'd2);",
+                Some(HOLDS),
+                false,
+            ),
+            (
+                "m: restrict property (@(posedge clk) !go); p: assert property (@(posedge clk) st != 2'd1);",
+                Some(HOLDS),
+                false,
+            ),
+            // Not applied.
+            (
+                "m: assume property (@(negedge clk) !go); p: assert property (@(posedge clk) st != 2'd1);",
+                Some(VIOLATED),
+                true,
+            ),
+            (
+                "m: assume property (@(posedge go) !go); p: assert property (@(posedge clk) st != 2'd1);",
+                Some(VIOLATED),
+                true,
+            ),
+            (
+                "initial m: assume property (@(posedge clk) !go); p: assert property (@(posedge clk) st != 2'd1);",
+                Some(VIOLATED),
+                true,
+            ),
+            // Not checked.
+            (
+                "p: assert property (@(posedge clk iff go) go |=> st == 2'd1);",
+                None,
+                false,
+            ),
+            (
+                "initial p: assert property (@(posedge clk) st == 2'd0);",
+                None,
+                false,
+            ),
+            (
+                "p: cover property (@(posedge clk iff go) go ##1 st == 2'd2);",
+                None,
+                false,
+            ),
+        ];
+        for (statements, expected, dropped) in cases {
+            let source = format!(
+                "module ev (input logic clk, input logic rst_n, input logic go, \
+                 output logic [1:0] st);\n\
+                 always_ff @(posedge clk) if (!rst_n) st <= 2'd0;\n\
+                 else if (go && st != 2'd2) st <= st + 2'd1;\n{statements}\nendmodule\n"
+            );
+            let yopts = YosysOptions {
+                top: Some("ev".into()),
+                ..Default::default()
+            };
+            let opts = VerifyAutoOptions {
+                exact_symbolic: true,
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            };
+            let report = verify_auto(&[("ev.sv".into(), source)], &yopts, &opts)
+                .unwrap_or_else(|e| panic!("{statements}: {e}"));
+            let row = report
+                .properties
+                .iter()
+                .find(|r| r.label.as_deref() == Some("p"));
+            eprintln!(
+                "  {:?} dropped {:?} | {statements}",
+                row.map(|r| r.outcome.label()),
+                dropped_assumptions(&report.assumptions)
+            );
+            match (&expected, row) {
+                (Some(e), Some(r)) => {
+                    assert_eq!(*e, r.outcome.label(), "{statements}")
+                }
+                (None, None) => assert_eq!(report.unsupported.len(), 1, "{statements}"),
+                (e, r) => panic!("{statements}: expected {e:?}, got {r:?}"),
+            }
+            assert_eq!(
+                !dropped_assumptions(&report.assumptions).is_empty(),
+                dropped,
+                "{statements}: {:?}",
+                report.assumptions.unapplied
+            );
+        }
+    }
+
     /// mununu#1387 — the signal of a property's clocking event is resolved to a net of the
     /// lifted design. A property clocked on a data signal is refused (it was checked at the
     /// clock's edges). A checker's property clocked on its own port is checked when the port is
@@ -35039,6 +35345,111 @@ mod clock_root_note_tests {
         withhold_rows_off_the_model_edge(&mut ex, &mut unsupported, &[]);
         assert_eq!(ex.translated.len(), 3);
         assert!(unsupported.is_empty());
+    }
+
+    /// mununu#1512 — an `assume` (or `restrict`) is applied only at an edge the model has a
+    /// state at. The event of the assumption against every shape of the model's clock; on a
+    /// model with no storage, against the event of the rows. One left out is an assumption that
+    /// did not translate, under its label, and the plan made from what is left is a caveat.
+    #[test]
+    fn x1512_an_assumption_off_the_model_edge_is_not_applied() {
+        use crate::adapter::slang::translate::{ClockingEvent, EventEdge, TranslationReport};
+        const RISE: (EventEdge, &str) = (EventEdge::Rising, "@(posedge clk)");
+        const FALL: (EventEdge, &str) = (EventEdge::Falling, "@(negedge clk)");
+        const ANY: (EventEdge, &str) = (EventEdge::Either, "@(edge clk)");
+        type Event = (EventEdge, &'static str);
+        let extraction = |assert_on: Option<Event>, assume_on: &[Event]| {
+            let event = |assertion: &str, (edge, written): Event| ClockingEvent {
+                assertion: assertion.into(),
+                edge,
+                signal: Some("clk".into()),
+                written: written.into(),
+            };
+            let mut assume = translated_row("m_sva_1", "nu X. ((!(d)) && [] X)");
+            assume.kind = SvaKind::Assume;
+            assume.label = Some("quiet".into());
+            let mut events: Vec<_> = assert_on.map(|e| event("m_sva_0", e)).into_iter().collect();
+            events.extend(assume_on.iter().map(|e| event("m_sva_1", *e)));
+            TranslationReport {
+                translated: vec![
+                    translated_row("m_sva_0", "nu X. ((r == q) && [] X)"),
+                    assume,
+                ],
+                clocking_events: events,
+                ..Default::default()
+            }
+        };
+        let rising = vec![domain("clk", ClockRoot::Input)];
+        let falling = vec![ClockDomain {
+            posedge: false,
+            names: clock_names(&[("clk", false)]),
+            ..domain("clk", ClockRoot::Input)
+        }];
+        let both = vec![domain(
+            "clk",
+            ClockRoot::InputBothEdges {
+                falling_cells: 1,
+                fall_inputs: vec![],
+            },
+        )];
+        let merged = vec![rising[0].clone(), falling[0].clone()];
+        let none = Vec::new();
+        // (the model's clock, the assertion's event, the assumption's events, applied)
+        let cases: [(&str, &[ClockDomain], Option<Event>, &[Event], bool); 12] = [
+            ("rising", &rising, Some(RISE), &[RISE], true),
+            ("rising", &rising, Some(RISE), &[FALL], false),
+            ("rising", &rising, Some(RISE), &[ANY], false),
+            // Started on one edge of a block, clocked on the other.
+            ("rising", &rising, Some(RISE), &[RISE, FALL], false),
+            ("falling", &falling, Some(FALL), &[FALL], true),
+            ("falling", &falling, Some(FALL), &[RISE], false),
+            ("both edges", &both, Some(RISE), &[FALL], false),
+            // `--merge-clock-domains`: the lockstep model steps on both, with its caveat.
+            ("merged", &merged, Some(RISE), &[FALL], true),
+            ("no storage", &none, Some(FALL), &[FALL], true),
+            ("no storage", &none, Some(RISE), &[FALL], false),
+            ("no storage", &none, None, &[FALL], true),
+            ("no storage", &none, Some(RISE), &[RISE, FALL], false),
+        ];
+        for (model, domains, assert_on, assume_on, applied) in cases {
+            let what = format!("{model}: assert {assert_on:?}, assume {assume_on:?}");
+            let mut ex = extraction(assert_on, assume_on);
+            let moved = assumptions_off_the_model_edge(&mut ex, domains);
+            assert_eq!(moved, !applied, "{what}");
+            assert_eq!(
+                ex.translated.iter().any(|t| t.kind == SvaKind::Assume),
+                applied,
+                "{what}"
+            );
+            assert!(
+                ex.translated.iter().any(|t| t.name == "m_sva_0"),
+                "an assertion is not this function's to move: {what}"
+            );
+            let (plan, _) = plan_assumptions(&mut ex, AssumeMode::Precondition, &[]);
+            let plan = with_untranslated_assumes(plan, &ex, AssumeMode::Precondition);
+            let dropped = dropped_assumptions(&plan);
+            assert_eq!(dropped.is_empty(), applied, "{what}: {dropped:?}");
+            if let Some((name, why)) = dropped.first() {
+                assert_eq!(name, "quiet", "{what}");
+                for needle in ["the assumption is clocked on", "instead:", assume_on[0].1] {
+                    assert!(
+                        why.contains(needle) || assume_on.len() > 1,
+                        "{what}: {needle}: {why}"
+                    );
+                }
+            }
+        }
+        // `restrict property` under `--assumes check`: neither a row nor a constraint, and the
+        // caller asked for it, so no caveat.
+        let mut ex = extraction(Some(RISE), &[RISE]);
+        ex.restricts = vec!["m_sva_1".into()];
+        let (plan, _) = plan_assumptions(&mut ex, AssumeMode::Check, &[]);
+        assert_eq!(ex.translated.len(), 1);
+        assert_eq!(
+            plan.unapplied,
+            vec![("quiet".to_string(), RESTRICT_NOT_CHECKED_REASON.to_string())]
+        );
+        assert!(dropped_assumptions(&plan).is_empty());
     }
 
     #[test]

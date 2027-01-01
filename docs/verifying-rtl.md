@@ -1601,7 +1601,7 @@ and the design's edge; it gets no verdict, and it is never read at the model's s
 | on the falling edge of `clk` | `@(negedge clk)` | `@(posedge clk)` |
 | on the falling edge, written `posedge clk_n` with `clk_n = ~clk` | `@(posedge clk_n)`, `@(negedge clk)` | `@(posedge clk)`, `@(negedge clk_n)` |
 | on both edges of `clk` (one step per clock period) | `@(posedge clk)` | `@(negedge clk)` |
-| none (a combinational design) | every event | — |
+| none (a combinational design) | every event | a property on two events |
 
 `@(edge clk)`, `@(clk)` and an event list are refused on every design that has storage. Before
 mununu#1378 a falling-edge property on a rising-edge design was checked at the rising edge with
@@ -1624,6 +1624,41 @@ The event is known by the last name of its signal, which is why a name shared wi
 no clock is refused. Before mununu#1387 a signal the design does not clock storage on was taken
 for the design's clock: a property on `@(posedge strobe)` was checked at every rising edge of
 `clk`, with nothing said.
+
+### When a statement is evaluated: `iff`, procedural code, default clocking (mununu#1512)
+
+> Source of truth: [`with_clock_and_condition`](../crates/mununu-core/src/adapter/slang/clocking.rs) — surface: (CLI+API) — every `sv` verb that reads the assertions or assumptions of the source
+
+The clocking event and the condition a statement runs under are part of what it says. mununu
+writes them into the property, or refuses the statement with the reason. It never drops them.
+
+| how the statement is written | read as |
+|---|---|
+| no clocking event of its own | on the event of its procedural block, else the default clocking of its scope |
+| `@(cb)`, or a property declared in the clocking block `cb` | on the event of `cb` |
+| `@(posedge clk iff en)`, a property of one cycle (`a`, `a \|-> b`) | started only with `en` |
+| `@(posedge clk iff en)`, over several cycles or with `$past`, `$rose`, `$stable` | refused: its cycles are the ticks with `en` |
+| under `if`, `else` or a `case` item of `always @(posedge clk)` | started only on that branch; the cycles after the first need no condition |
+| in the clocked branch of `always_ff @(posedge clk or negedge rst_n)` | the same, on `clk` |
+| under `casez`, `casex`, `case … inside`, a loop, or a condition the block writes with `=` | refused |
+| in `initial`, `final` or `always_comb`, or after another timing control | refused |
+| in a checker instantiated in procedural code | refused |
+| two events in one property (`a \|=> @(posedge clk2) b`) | refused |
+
+A refused `assert` or `cover` is listed with the assertions that were not checked. A refused
+`assume`, and one clocked on an edge the model has no state at, is **not applied**: it is reported
+as every assumption that is not applied (`dropped-assume` on `sv verify-auto`,
+`assumptions-not-applied` on the other verbs), and under `--strict` a violation that depends on it
+is `unknown`. A `cover` under a condition is reached only in a cycle with the condition true.
+
+A `restrict property` is applied as an `assume`, as formal tools read it. With `--assumes check` it
+is neither checked nor applied, and is listed so.
+
+To have a refused form checked, write the condition in the property, as a module item:
+`assert property (@(posedge clk) en |-> …);`. Under `iff` that counts every clock cycle, not only
+the ones with `en`; for a property of several cycles the two differ.
+
+`sv extract-sva` lists the clocking events of each translated statement (`clocking_events`).
 
 ### What the lift decided besides the model: `lift_notes` (mununu#1189)
 
