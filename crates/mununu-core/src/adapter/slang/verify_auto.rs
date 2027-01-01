@@ -7854,7 +7854,8 @@ pub(crate) fn flag_held_in_reset_deciding(
         named_conditions,
     };
     use crate::adapter::btor2::stopped_by_ties::{
-        StoppedByTies, StoppedRegister, stopped_by_ties_note, stopped_not_decided_note,
+        StoppedByTies, StoppedRegister, stopped_by_assumption_note, stopped_by_ties_note,
+        stopped_not_decided_note,
     };
     let ties_began = std::time::Instant::now();
     let exempt: Vec<String> = report
@@ -7912,8 +7913,9 @@ pub(crate) fn flag_held_in_reset_deciding(
     // The candidates that never change on a run, at each level at which a tie would matter.
     let mut constant: Vec<ImpliedTie> = Vec::new();
     // The candidates whose tie would stop a register, and nothing more, and was not decided:
-    // `(the candidate, the reason)`.
+    // `(the candidate, the reason)`, the inputs apart from the load conditions.
     let mut not_decided: Vec<(String, String)> = Vec::new();
+    let mut not_decided_conditions: Vec<(String, String)> = Vec::new();
     if let Some(decide) = decide
         && !report.assumptions.applied.is_empty()
         && rows.iter().any(|(_, _, under)| *under)
@@ -8002,13 +8004,13 @@ pub(crate) fn flag_held_in_reset_deciding(
                         .filter(|(_, skips_a_reset)| *skips_a_reset)
                         .map(|(value, _)| tie_at(*value, TieStrength::NeverChanges)),
                 ),
-                Implied::Undecided(why) if at.is_empty() => {
-                    let what = condition.as_ref().map_or_else(
-                        || format!("`{signal}`"),
-                        |(_, what)| crate::adapter::btor2::held_in_reset::condition_in_words(what),
-                    );
-                    not_decided.push((what, why));
-                }
+                Implied::Undecided(why) if at.is_empty() => match condition.as_ref() {
+                    None => not_decided.push((format!("`{signal}`"), why)),
+                    Some((_, what)) => not_decided_conditions.push((
+                        crate::adapter::btor2::held_in_reset::condition_in_words(what),
+                        why,
+                    )),
+                },
                 Implied::Undecided(why) => possible.extend(
                     at.iter()
                         .map(|(value, _)| tie_at(*value, TieStrength::Undecided(why.clone()))),
@@ -8018,7 +8020,21 @@ pub(crate) fn flag_held_in_reset_deciding(
     }
     // mununu#1510 (the ruling of 2026-12-31) — the registers the ties stop, per row: read
     // after the rows are, because a row withheld as held in reset has its own reason.
-    let stopped_with = StoppedByTies::of(model_btor2, &declared, &ties);
+    //
+    // SOUNDNESS: the ruling of 2026-12-31 (R81) — what withholds the strict `holds` is an INPUT
+    // held at one value. A load condition that the assumptions make impossible with every input
+    // free is the work of the assumption: said, and not withheld. The HOLDS is for the runs that
+    // keep the assumptions in both cases. Cases:
+    // `x1510_a_register_an_assumption_over_time_stops_is_noted_and_not_withheld`.
+    let held_inputs: Vec<ImpliedTie> = ties
+        .iter()
+        .filter(|t| t.condition.is_none())
+        .cloned()
+        .collect();
+    let stopped_with = StoppedByTies::of(model_btor2, &declared, &held_inputs);
+    let stopped_with_conditions = (held_inputs.len() < ties.len())
+        .then(|| StoppedByTies::of(model_btor2, &declared, &ties))
+        .flatten();
     let stopped_without = if ties.is_empty() || exempt.is_empty() {
         None
     } else {
@@ -8042,10 +8058,31 @@ pub(crate) fn flag_held_in_reset_deciding(
                 Some((name, stopped.as_ref()?.read_by(atoms)))
             })
             .collect();
-        let undecided: Vec<(String, String)> = not_decided.clone();
+        // The registers that stop only with the load conditions.
+        let by_conditions: Vec<(String, Vec<StoppedRegister>)> = rows
+            .iter()
+            .filter(|(index, _, under)| {
+                let p = &report.properties[*index];
+                *under && p.vacuity.is_none() && p.kind != SvaKind::Cover
+            })
+            .filter_map(|(index, atoms, _)| {
+                let by_inputs: Vec<String> = stopped_with
+                    .iter()
+                    .flat_map(|s| s.read_by(atoms))
+                    .map(|r| r.name)
+                    .collect();
+                let mut more = stopped_with_conditions.as_ref()?.read_by(atoms);
+                more.retain(|r| !by_inputs.contains(&r.name));
+                Some((report.properties[*index].name.clone(), more))
+            })
+            .collect();
         let notes = stopped_by_ties_note(&read)
             .into_iter()
-            .chain(stopped_not_decided_note(&undecided));
+            .chain(stopped_not_decided_note(&not_decided))
+            .chain(stopped_by_assumption_note(
+                &by_conditions,
+                &not_decided_conditions,
+            ));
         for note in notes {
             if !report.notes.iter().any(|n| n.kind == note.kind) {
                 report.notes.push(note);
@@ -8166,7 +8203,9 @@ pub(crate) fn reset_tied_by_the_assumptions(
     resets: &[(String, u64)],
 ) -> (bool, Vec<VerificationNote>) {
     use crate::adapter::btor2::held_in_reset::{HELD_IN_RESET, RESET_TIED_NOT_DECLARED};
-    use crate::adapter::btor2::stopped_by_ties::{STOPPED_BY_TIES, STOPPED_NOT_DECIDED};
+    use crate::adapter::btor2::stopped_by_ties::{
+        STOPPED_BY_ASSUMPTION, STOPPED_BY_TIES, STOPPED_NOT_DECIDED,
+    };
     let mut report = AutoVerifyReport {
         properties: vec![PropertyVerdict {
             name: "the target".to_string(),
@@ -8202,6 +8241,7 @@ pub(crate) fn reset_tied_by_the_assumptions(
             RESET_TIED_NOT_DECLARED,
             STOPPED_BY_TIES,
             STOPPED_NOT_DECIDED,
+            STOPPED_BY_ASSUMPTION,
         ]
         .contains(&n.kind.as_str())
     });
@@ -22597,14 +22637,15 @@ module uart_tx(); endmodule"#;
     /// |---|---|---|
     /// | `boot`: a counter that `en` lets count, `st` waits for its last value | `--pin en=0` | `cnt`, `st` |
     /// | `flag`: a sticky flag that `en` sets, `st` waits for it | `assume (!en)` | `flag`, `st` |
-    /// | `late`: a mode register that settles at the value that clears `st` | `--pin en=0` | `st` (`m` samples the pin) |
-    /// | `only`: every value `st` loads is its reset value, under a free enable | `--pin en=0` | `st` |
+    /// | `late`: a mode register that settles at the value that clears `st` | `--pin en=0` | none: held in reset, `unknown` |
+    /// | `only`: every value `st` loads is its reset value, under a free enable | `--pin en=0` | none: held in reset, `unknown` |
+    /// | `err`: an error flag that `assume (en \|=> go)` keeps still | the assumption | none: strict `holds`, `stopped-by-assumption` names `st` |
     /// | each of them | none | none: `violated` |
     /// | `scan` (control): a scan register behind a mode the pin turns off, a sampled pin | `--pin en=0` | none: strict `holds` |
     #[test]
     #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
     fn e2e_x1510_a_register_the_ties_stop_withholds_the_strict_holds() {
-        use crate::adapter::btor2::stopped_by_ties::STOPPED_BY_TIES;
+        use crate::adapter::btor2::stopped_by_ties::{STOPPED_BY_ASSUMPTION, STOPPED_BY_TIES};
         let design = |name: &str, registers: &str, reset: &str, run: &str, extra: &str| {
             format!(
                 "module {name} (input logic clk, input logic rst_n, input logic en, \
@@ -22620,7 +22661,22 @@ module uart_tx(); endmodule"#;
         };
         let count = "if (st != 2'd3) st <= st + 2'd1;";
         let assume = "a_en: assume property (@(posedge clk) !en);";
-        let cases: [(&str, String, &str, &[&str]); 5] = [
+        let over_time = "a_en: assume property (@(posedge clk) disable iff (!rst_n) en |=> go);";
+        // (the design, its source, the tie, the outcome, the registers the note names)
+        let cases: [(&str, String, &str, &str, &[&str]); 6] = [
+            (
+                "err",
+                design(
+                    "err",
+                    "logic en_q;",
+                    "en_q <= 1'b0;",
+                    "en_q <= en; if (en_q && !go) st <= 2'd3;",
+                    over_time,
+                ),
+                "assume",
+                "holds",
+                &[],
+            ),
             (
                 "boot",
                 design(
@@ -22631,6 +22687,7 @@ module uart_tx(); endmodule"#;
                     "",
                 ),
                 "pin",
+                "holds",
                 &["cnt", "st"],
             ),
             (
@@ -22643,6 +22700,7 @@ module uart_tx(); endmodule"#;
                     assume,
                 ),
                 "assume",
+                "holds",
                 &["st", "up"],
             ),
             (
@@ -22655,7 +22713,8 @@ module uart_tx(); endmodule"#;
                     "",
                 ),
                 "pin",
-                &["st"],
+                "unknown",
+                &[],
             ),
             (
                 "only",
@@ -22667,7 +22726,8 @@ module uart_tx(); endmodule"#;
                     "",
                 ),
                 "pin",
-                &["st"],
+                "unknown",
+                &[],
             ),
             (
                 "scan",
@@ -22679,10 +22739,11 @@ module uart_tx(); endmodule"#;
                     "",
                 ),
                 "pin",
+                "holds",
                 &[],
             ),
         ];
-        for (name, source, tie, stopped) in cases {
+        for (name, source, tie, outcome, stopped) in cases {
             let yopts = YosysOptions {
                 top: Some(name.to_string()),
                 ..Default::default()
@@ -22691,7 +22752,7 @@ module uart_tx(); endmodule"#;
                 let source = if tied {
                     source.clone()
                 } else {
-                    source.replace(assume, "")
+                    source.replace(assume, "").replace(over_time, "")
                 };
                 let pinned = tied && tie == "pin";
                 let report = verify_auto(
@@ -22714,7 +22775,13 @@ module uart_tx(); endmodule"#;
                     assert!(note.is_none(), "{case}");
                     continue;
                 }
-                assert_eq!(verdict.outcome.as_str(), "holds", "{case}");
+                assert_eq!(verdict.outcome.as_str(), outcome, "{case}");
+                let over = report
+                    .notes
+                    .iter()
+                    .find(|n| n.kind == STOPPED_BY_ASSUMPTION)
+                    .map(|n| n.items.clone());
+                assert_eq!(over, (name == "err").then(|| vec!["st".into()]), "{case}");
                 match note {
                     None => assert!(stopped.is_empty(), "{case}"),
                     Some(note) => {
@@ -22725,7 +22792,7 @@ module uart_tx(); endmodule"#;
                     }
                 }
                 let want = if stopped.is_empty() {
-                    "holds"
+                    outcome
                 } else {
                     "unknown"
                 };
@@ -24813,6 +24880,169 @@ module uart_tx(); endmodule"#;
                     "{case}, pass {pass}"
                 );
             }
+        }
+    }
+
+    /// The ruling of 2026-12-31 (R81) — what withholds a strict `holds` is an input held at one
+    /// value. What varies: what the applied assumptions say, and whether an input is held.
+    ///
+    /// `err` is set when `a_q && !b` (and, in the second design, `!flush && !f1_q`), `a_q`
+    /// samples `a`; the declared reset `rst_n` clears them. The last columns are the strict
+    /// reading and the note.
+    ///
+    /// | the assumptions | an input is held | strict | the note |
+    /// |---|---|---|---|
+    /// | `a \|=> b` | no | `holds` | `stopped-by-assumption`, `err` |
+    /// | `a \|=> b` aborted by `flush`, the design that ignores `flush` | no | `holds` | the same |
+    /// | `!(a && c)`, `c` a second condition of the load: two inputs never 1 together | no | `holds` | the same |
+    /// | `!a` | `a=0` at every cycle | `unknown` | `stopped-by-ties` |
+    /// | `a \|-> b` and `a \|-> !b`: neither holds `a`, both do | `a=0` | `unknown` | `stopped-by-ties` |
+    /// | `started \|-> !a` | `a=0` from some cycle on | `unknown` | `stopped-by-ties`, "may stop" |
+    /// | `a \|=> b`, the question not answered | not known | `holds` | `stopped-by-assumption`, not decided |
+    #[test]
+    fn x1510_a_register_an_assumption_over_time_stops_is_noted_and_not_withheld() {
+        use crate::adapter::btor2::held_in_reset::LOAD_CONDITION_PREFIX;
+        use crate::adapter::btor2::stopped_by_ties::{
+            STOPPED_BY_ASSUMPTION, STOPPED_BY_TIES, STOPPED_NOT_DECIDED,
+        };
+        // `load` is the condition that sets `err` (node 29).
+        let design = |load: &str| {
+            format!(
+                "1 sort bitvec 1\n2 input 1 a\n3 input 1 b\n4 input 1 c\n5 input 1 flush\n\
+                 6 zero 1\n7 one 1\n8 state 1 a_q\n9 init 1 8 6\n19 input 1 rst_n\n32 ite 1 19 2 6\n10 next 1 8 32\n\
+                 11 state 1 f1_q\n12 init 1 11 6\n13 next 1 11 5\n14 state 1 err\n\
+                 15 init 1 14 6\n16 state 1 started\n17 init 1 16 6\n18 next 1 16 7\n\
+                 {load}30 ite 1 29 7 14\n33 ite 1 19 30 6\n31 next 1 14 33\n"
+            )
+        };
+        let ok = design("20 not 1 3\n29 and 1 8 20\n");
+        let nxo = design(
+            "20 not 1 3\n21 and 1 8 20\n22 not 1 5\n23 and 1 21 22\n24 not 1 11\n\
+             29 and 1 23 24\n",
+        );
+        // `err` samples `c` under the condition: at either level of it `err` is not held.
+        let samples = ok.replace("30 ite 1 29 7 14", "30 ite 1 29 4 14");
+        let both = design("29 and 1 2 4\n");
+        const OVER: &str = "nu X. (((!(a)) || [] (b)) && [] X)";
+        const OVER_FLUSH: &str = "nu X. ((flush || ((!(a)) || [] (flush || b))) && [] X)";
+        // (the case, the model, the assumptions, the answer, the strict reading, the kind of
+        // the note, what its summary says)
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            &'a [&'a str],
+            Option<&'a str>,
+            &'a str,
+            &'a str,
+            &'a str,
+        );
+        let cases: [Case; 7] = [
+            (
+                "a |=> b",
+                &ok,
+                &[OVER],
+                None,
+                "holds",
+                STOPPED_BY_ASSUMPTION,
+                "`err` stays at 0",
+            ),
+            (
+                "a |=> b, flush",
+                &nxo,
+                &[OVER_FLUSH],
+                None,
+                "holds",
+                STOPPED_BY_ASSUMPTION,
+                "`err` stays at 0",
+            ),
+            (
+                "two inputs never together",
+                &both,
+                &["(!(a && c))"],
+                None,
+                "holds",
+                STOPPED_BY_ASSUMPTION,
+                "`err` stays at 0",
+            ),
+            (
+                "!a",
+                &ok,
+                &["(!(a && true))"],
+                None,
+                "unknown",
+                STOPPED_BY_TIES,
+                "`err` stays at 0 because of `a=0`",
+            ),
+            (
+                "two assumptions together",
+                &ok,
+                &["((!(a)) || b)", "((!(a)) || (!(b)))"],
+                None,
+                "unknown",
+                STOPPED_BY_TIES,
+                "because of `a=0` (assumed by `a0`, `a1`)",
+            ),
+            (
+                "from some cycle on",
+                &ok,
+                &["((!(started)) || (!(a)))"],
+                None,
+                "unknown",
+                STOPPED_BY_TIES,
+                "`err` may stop moving from some cycle on because of `a=0` from some cycle on",
+            ),
+            (
+                "not answered",
+                &samples,
+                &[OVER],
+                Some("out of budget"),
+                "holds",
+                STOPPED_BY_ASSUMPTION,
+                "not decided: whether",
+            ),
+        ];
+        const ROW: &str = "nu X. (((!(mununu_assume_ok)) || (!(err))) && [] X)";
+        let opts = VerifyAutoOptions::default();
+        for (case, design, bodies, answer, strict, kind, says) in cases {
+            let model = x1464_assumed(design, bodies, &[("rst_n", 1)]);
+            let mut report = AutoVerifyReport {
+                properties: vec![x1449_row("p", ROW, VerifyOutcome::Holds)],
+                ..Default::default()
+            };
+            report.diagnostics.gated_resets = vec!["rst_n=1".to_string()];
+            report.assumptions.applied = (0..bodies.len()).map(|i| format!("a{i}")).collect();
+            // Only the question about a load condition goes unanswered.
+            let mut ask = |named: &str, question: &str| match answer {
+                Some(why) if question.contains(LOAD_CONDITION_PREFIX) => Err(why.to_string()),
+                _ => decide_on_model(named, question, &opts),
+            };
+            let ask: &mut DecideOnModel<'_> = &mut ask;
+            flag_held_in_reset_deciding(&mut report, &model, &[], Some(ask));
+            assert_eq!(report.properties[0].outcome.label(), "holds", "{case}");
+            let found: Vec<&VerificationNote> = report
+                .notes
+                .iter()
+                .filter(|n| {
+                    [STOPPED_BY_ASSUMPTION, STOPPED_BY_TIES, STOPPED_NOT_DECIDED]
+                        .contains(&n.kind.as_str())
+                })
+                .collect();
+            assert_eq!(found.len(), 1, "{case}: {:?}", report.notes);
+            let note = found[0];
+            assert_eq!(note.kind, kind, "{case}");
+            assert!(note.summary.contains(says), "{case}: {}", note.summary);
+            if kind == STOPPED_BY_ASSUMPTION {
+                assert!(note.summary.contains("not withheld"), "{case}");
+                assert!(!note.detail.contains("accept-stopped"), "{case}");
+            }
+            let verdict = run_verdict_of(&report, &["rst_n=low".to_string()], &[]);
+            assert_eq!(verdict.outcome.as_str(), "holds", "{case}");
+            assert_eq!(
+                verdict.strict_outcome.as_str(),
+                strict,
+                "{case}: {:?}",
+                verdict.strict_reason
+            );
         }
     }
 

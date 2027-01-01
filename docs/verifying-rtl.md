@@ -3095,6 +3095,24 @@ The register is judged by what the ties do to it, not by the shape of the logic 
 | `cfg_q <= cfg` with `cfg` tied | the tied value | moves | not counted: it is the tie itself |
 | a reset-done flag, a counter that saturates | one value from some cycle on | the same | not stopped by the tie |
 | a scan register behind `test_mode ? scan_q : d` with `test_mode=0` | | | not counted: the property no longer depends on it |
+| an error flag that `assume (a \|=> b)` keeps still, every input free to take both values | one value | moves | not a tie: noted, not withheld |
+
+**Only an input held at one value is a tie** (the ruling of 2026-12-31): by a `--pin`, or by the
+applied assumptions together, whatever the way they are written.
+
+| the applied assumptions | the input | strict reading of the `holds` |
+|---|---|---|
+| `!en`, `en \|-> 1'b0`, or `en \|-> x` beside `en \|-> !x` (neither holds `en`, both do) | `en=0` at every cycle | `unknown`, `stopped-by-ties` |
+| `started \|-> !en` | `en=0` from some cycle on | `unknown`, `stopped-by-ties`; the register "may stop", because what it does before is not followed |
+| `a \|=> b`, `!(a && c)` | every input takes both values | `holds`, with a `stopped-by-assumption` note |
+
+The `stopped-by-assumption` note names the register, the load condition that is never true and the
+assumption. It withholds nothing: an assumption that relates signals over time is there to remove
+runs, and the `holds` is for the runs that keep it. `--accept-stopped` has nothing to accept there.
+When the question about a load condition is not answered, the same note says so. This is the
+reading of a run whose reset is declared; with no reset declared, a load condition that never
+comes true is still read as a reset that the run may have skipped (`reset-tied-not-declared`,
+strict `unknown`).
 
 A declared reset is not a tie here: it is held inactive on both sides of the comparison.
 `--accept-stopped REGISTER` (repeatable, a name of the note) accepts one register; the run lists

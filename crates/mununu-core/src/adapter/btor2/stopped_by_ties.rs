@@ -12,10 +12,16 @@
 //! register that settles at the value that holds the design in reset, a reset sampled when a
 //! divider ticks. The shape rules of [`crate::adapter::btor2::held_in_reset`] still decide
 //! which runs are `unknown` whatever the reading (a run held in reset).
+//!
+//! A tie is an INPUT held at one value, by a pin or by the applied assumptions (the ruling of
+//! 2026-12-31, R81). An assumption that relates signals over time (`a |=> b`) can also keep a
+//! register still, an error flag for one, by making its load condition impossible with every
+//! input free to move: that is what the assumption is for. It is said, with
+//! [`STOPPED_BY_ASSUMPTION`], and withholds nothing.
 
 use crate::adapter::btor2::ast::{Btor2File, Nid, Node, Op};
 use crate::adapter::btor2::held_in_reset::{
-    ImpliedTie, added_for_the_properties, condition_in_words, named_constant_lines,
+    ImpliedTie, TieStrength, added_for_the_properties, condition_in_words, named_constant_lines,
     with_assumed_ties,
 };
 use crate::adapter::btor2::parser;
@@ -35,6 +41,9 @@ pub struct StoppedRegister {
     pub value: String,
     /// Whether it has that value from the first cycle on; otherwise from some cycle on.
     pub from_the_start: bool,
+    /// Whether a tie it stops under holds only from some cycle on. The value and the stop are
+    /// read with that tie held from the start, so for this register they are a possibility.
+    pub late: bool,
     /// The ties without which it moves, as a note names them: `en=0`, or a load condition in
     /// words. Every tie its next value depends on, when no single one is enough.
     pub by: Vec<String>,
@@ -154,6 +163,7 @@ impl StoppedByTies {
             let in_words = |name: &String| -> (String, Option<String>) {
                 let tie = applied.iter().find(|t| t.signal == *name);
                 let by = tie.map(|t| t.by.clone());
+                let late = tie.is_some_and(|t| t.strength == TieStrength::FromSomeCycleOn);
                 match tie.and_then(|t| t.condition.as_ref()) {
                     Some((_, what)) => (condition_in_words(what), by),
                     None => {
@@ -165,7 +175,11 @@ impl StoppedByTies {
                             })
                             .and_then(|w| known(&w))
                             .map_or_else(String::new, |v| format!("={}", v.to_biguint()));
-                        (format!("{name}{at}"), by)
+                        if late {
+                            (format!("`{name}{at}` from some cycle on"), by)
+                        } else {
+                            (format!("{name}{at}"), by)
+                        }
                     }
                 }
             };
@@ -180,6 +194,11 @@ impl StoppedByTies {
                     if by.is_empty() {
                         by = ties.keys().collect();
                     }
+                    let late = by.iter().any(|name| {
+                        applied.iter().any(|t| {
+                            t.signal == **name && t.strength == TieStrength::FromSomeCycleOn
+                        })
+                    });
                     let (by, assumed_by): (Vec<String>, Vec<Option<String>>) =
                         by.into_iter().map(in_words).unzip();
                     let mut assumed_by: Vec<String> = assumed_by.into_iter().flatten().collect();
@@ -192,7 +211,8 @@ impl StoppedByTies {
                             .or_else(|| unnamed.get(c))
                             .cloned()
                             .unwrap_or_else(|| "an unnamed register".to_string()),
-                        from_the_start: from_the_start.is_some(),
+                        from_the_start: from_the_start.is_some() && !late,
+                        late,
                         value: from_the_start
                             .or_else(|| value(&with.in_the_end, *c))
                             .unwrap_or_default(),
@@ -358,6 +378,123 @@ fn samples_of(file: &Btor2File, sim: &Sim, ties: HashSet<Nid>) -> HashSet<Nid> {
     known_samples.difference(&ties).copied().collect()
 }
 
+/// At most `most` of `shown`, and how many more there are.
+fn shortened(mut shown: Vec<String>, most: usize, by: &str) -> String {
+    let more = shown.len().saturating_sub(most);
+    shown.truncate(most);
+    let text = shown.join(by);
+    if more == 0 {
+        text
+    } else {
+        format!("{text}{by}and {more} more")
+    }
+}
+
+/// The properties of `rows` that depend on a register, as a note names them.
+fn names_of(rows: &[(String, Vec<StoppedRegister>)]) -> Vec<String> {
+    rows.iter()
+        .filter(|(_, r)| !r.is_empty())
+        .map(|(name, _)| format!("`{name}`"))
+        .collect()
+}
+
+/// A stopped register, its value and what stops it, in the words of a note.
+fn in_a_note(r: &StoppedRegister) -> String {
+    let what = if r.late {
+        "may stop moving from some cycle on".to_string()
+    } else if r.from_the_start {
+        format!("stays at {}", r.value)
+    } else {
+        format!("stays at {} from some cycle on", r.value)
+    };
+    let by: Vec<String> =
+        r.by.iter()
+            .map(|b| {
+                // A load condition is said in words, which name signals themselves.
+                if b.contains('`') {
+                    b.clone()
+                } else {
+                    format!("`{b}`")
+                }
+            })
+            .collect();
+    let assumed_by = if r.assumed_by.is_empty() {
+        String::new()
+    } else {
+        format!(" (assumed by `{}`)", r.assumed_by.join("`, `"))
+    };
+    format!(
+        "`{}` {what} because of {}{assumed_by}",
+        r.name,
+        by.join(" and ")
+    )
+}
+
+/// The kind of [`stopped_by_assumption_note`]; no reading of a run goes by it.
+pub const STOPPED_BY_ASSUMPTION: &str = "stopped-by-assumption";
+
+/// The note of the registers that stop only because the applied assumptions make a load
+/// condition impossible, no input being held at one value (the ruling of 2026-12-31, R81):
+/// `rows` as in [`stopped_by_ties_note`], and `open`, the conditions for which the question
+/// was not answered, with the reason.
+pub fn stopped_by_assumption_note(
+    rows: &[(String, Vec<StoppedRegister>)],
+    open: &[(String, String)],
+) -> Option<VerificationNote> {
+    let mut registers: Vec<&StoppedRegister> = rows.iter().flat_map(|(_, r)| r).collect();
+    registers.sort();
+    registers.dedup();
+    if registers.is_empty() && open.is_empty() {
+        return None;
+    }
+    let mut said: Vec<String> = Vec::new();
+    if !registers.is_empty() {
+        said.push(format!(
+            "the applied assumptions keep registers that {} depends on still, with no input held \
+             at one value: {}",
+            shortened(names_of(rows), 5, ", "),
+            shortened(registers.iter().map(|r| in_a_note(r)).collect(), 6, "; "),
+        ));
+    }
+    if !open.is_empty() {
+        let names: Vec<String> = open.iter().map(|(what, _)| what.clone()).collect();
+        said.push(format!(
+            "not decided: whether the applied assumptions hold {} at one value, which would keep \
+             a register still",
+            shortened(names, 6, "; ")
+        ));
+    }
+    let why = open
+        .first()
+        .map(|(_, why)| {
+            format!(
+                " The question was not decided because: {why}. A mununu limitation, nothing to \
+                 change in the design."
+            )
+        })
+        .unwrap_or_default();
+    let mut items: Vec<String> = registers.iter().map(|r| r.name.clone()).collect();
+    items.dedup();
+    Some(VerificationNote {
+        kind: STOPPED_BY_ASSUMPTION.to_string(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "{}. The strict outcome is not withheld for it",
+            said.join(". ")
+        ),
+        detail: format!(
+            "An assumption that relates signals over time removes the runs in which such a \
+             register moves, and every input still takes both values. That is what an \
+             assumption on the environment is for, so a HOLDS stands in both readings, for the \
+             runs that keep the assumptions. Check that the environment does keep them. A \
+             register that stops because an input is held at one value is a different note, \
+             `{STOPPED_BY_TIES}`.{why}"
+        ),
+        items,
+        property: None,
+    })
+}
+
 /// The note of the registers the ties stop, `rows` being the properties that hold, by name,
 /// with the registers each depends on. `None` when there is none. One note per run: `items`
 /// are the registers, which is what the strict reading compares with the ones the user accepts.
@@ -368,49 +505,6 @@ pub fn stopped_by_ties_note(rows: &[(String, Vec<StoppedRegister>)]) -> Option<V
     if registers.is_empty() {
         return None;
     }
-    let shortened = |mut shown: Vec<String>, most: usize, by: &str| {
-        let more = shown.len().saturating_sub(most);
-        shown.truncate(most);
-        let text = shown.join(by);
-        if more == 0 {
-            text
-        } else {
-            format!("{text}{by}and {more} more")
-        }
-    };
-    let one = |r: &&StoppedRegister| {
-        format!(
-            "`{}` stays at {}{} because of {}{}",
-            r.name,
-            r.value,
-            if r.from_the_start {
-                ""
-            } else {
-                " from some cycle on"
-            },
-            r.by.iter()
-                .map(|b| {
-                    // A load condition is said in words, which name signals themselves.
-                    if b.contains('`') {
-                        b.clone()
-                    } else {
-                        format!("`{b}`")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" and "),
-            if r.assumed_by.is_empty() {
-                String::new()
-            } else {
-                format!(" (assumed by `{}`)", r.assumed_by.join("`, `"))
-            }
-        )
-    };
-    let properties: Vec<String> = rows
-        .iter()
-        .filter(|(_, r)| !r.is_empty())
-        .map(|(name, _)| format!("`{name}`"))
-        .collect();
     let mut items: Vec<String> = registers.iter().map(|r| r.name.clone()).collect();
     items.dedup();
     let flags = items
@@ -424,8 +518,8 @@ pub fn stopped_by_ties_note(rows: &[(String, Vec<StoppedRegister>)]) -> Option<V
         summary: format!(
             "registers the property depends on stop moving under what this run ties, and may \
              move without it: {}. A HOLDS of {} is about the design with them stopped",
-            shortened(registers.iter().map(one).collect(), 6, "; "),
-            shortened(properties, 5, ", ")
+            shortened(registers.iter().map(|r| in_a_note(r)).collect(), 6, "; "),
+            shortened(names_of(rows), 5, ", ")
         ),
         detail: format!(
             "A `--pin` (API `pins`), or an `assume` that holds an input, removes runs of the \
@@ -448,7 +542,7 @@ pub fn stopped_by_ties_note(rows: &[(String, Vec<StoppedRegister>)]) -> Option<V
 pub const STOPPED_NOT_DECIDED: &str = "stopped-by-ties-not-decided";
 
 /// The note of the assumptions that may hold an input at one level, which would stop a register,
-/// when the question was not answered: `(the input or the condition, the reason)`. The strict
+/// when the question was not answered: `(the input, the reason)`. The strict
 /// reading of a HOLDS is `unknown` beside it, as it is beside [`stopped_by_ties_note`].
 pub fn stopped_not_decided_note(open: &[(String, String)]) -> Option<VerificationNote> {
     let (_, why) = open.first()?;
