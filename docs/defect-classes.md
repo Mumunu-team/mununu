@@ -1063,6 +1063,11 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 | at least one comparison, none disagrees, the row's assertion fails | `match`, `assertion: "fired"` | already correct; the field is mununu#1255 |
 | the same, and no assertion fails, on a violated `assert` of the design with a finite path | `match`, `assertion: "not-fired"`, a `note` that says the replay cannot tell a run the design does not have from an assertion Verilator does not check (was: a plain `match`) | mununu#1255 |
 | the same, and an assertion fails at another source line | `match`, `assertion: "another-fired"`, a `note` | mununu#1255 |
+| another assertion fails at an earlier step (default action, `$error`, `$stop`, `$finish`), then the row's own on the last | `match`, `assertion: "fired"` (was: Verilator stopped at the first failure and the row was `unavailable`). The earlier failure is in the log | mununu#1543 |
+| another assertion fails at an earlier step with `$fatal` | `unavailable`; the reason shows Verilator's line for it | mununu#1543 |
+| two assertions fail on the last step, the row's own second | `fired` (was: `another-fired`, Verilator stopped at the first) | mununu#1543 |
+| the row's own assertion has `else $fatal` | `fired` (was: `another-fired`, the `%Fatal:` prefix hid the location) | mununu#1543 |
+| the row's own assertion has `else $stop`, `else $finish` or another action that prints nothing | `not-fired`, with the `note` that says what that leaves open | open by design: Verilator prints no line to read |
 | no comparison at all | `nothing-compared` with a `note` (was: `match` with `checks: 0`) | mununu#1207 |
 | a comparison disagrees | `mismatch` with the first difference; `assertion` as seen | already correct |
 | a row with no assertion to expect: an annotation, a template row, a `cover`, a lasso | no `assertion` field; `match` means the registers | already correct |
@@ -1070,7 +1075,7 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 | an assertion Verilator compiles out or does not support | not told apart from "did not fire": open, the note names both | — |
 | the row's assertion found by its source line when the report has none for the row | any failing assertion counts as the row's: open | — |
 
-**Enumerating test:** `x1207_every_kind_of_cell_name_is_read_or_left_out_with_a_true_reason` (the names, the bench's text and the save file) and `x1207_x1255_a_replay_says_what_it_compared_and_whether_the_assertion_fired` (the evidence, eleven cases) in `adapter/verilator/replay.rs`; `e2e_x1207_registers_under_generate_scopes_are_replayed_on_the_rtl` (`api/handlers.rs`: a nested generate loop and an instance array through `sv/verify-auto` and Verilator).
+**Enumerating test:** `x1207_every_kind_of_cell_name_is_read_or_left_out_with_a_true_reason` (the names, the bench's text and the save file) and `x1207_x1255_a_replay_says_what_it_compared_and_whether_the_assertion_fired` (the evidence, fifteen cases) in `adapter/verilator/replay.rs`; `e2e_x1543_another_assertion_failing_earlier_does_not_end_the_replay` (what stops the simulation, five actions, under Verilator); `e2e_x1207_registers_under_generate_scopes_are_replayed_on_the_rtl` (`api/handlers.rs`: a nested generate loop and an instance array through `sv/verify-auto` and Verilator).
 
 ### `replay-bench-compile`
 
