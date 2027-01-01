@@ -16,7 +16,7 @@ Understanding the counterstrategy is essential for debugging unrealizable specif
 
 Mununu computes the counterstrategy by **inverting** the original formula. Inversion applies De Morgan's laws and fixpoint duality throughout the formula AST, producing a new formula that computes the environment's winning region.
 
-For a formula with no `ctrl` guard and no `steps` bound, this region is the exact complement of the states in which the formula holds. With `[ctrl = controllable]` the region can be **too large**: see [the limitation below](#controlenvironment-semantics).
+For a formula with no `ctrl` guard, this region is the exact complement of the states in which the formula holds. With `[ctrl = controllable]` the region can be **too large**: see [the limitation below](#controlenvironment-semantics).
 
 The inverted formula answers: "From which states can the environment force the original property to be violated?"
 
@@ -43,7 +43,7 @@ Key points:
 - **Fixpoint duality**: `mu` (least, reachability) becomes `nu` (greatest, invariance) and vice versa. The starting point flips: mu starts empty and grows, nu starts full and shrinks.
 - **Modal duality**: box `[]` (for-all-successors) becomes diamond `<>` (exists-a-successor) and vice versa.
 - **Negation**: what stands under a `!` is kept as it is, so the inverse of `!A` is `A`.
-- **A variable is never negated.** A formula in which a variable stands under an odd number of `!` from its `mu` or `nu` (`mu X. (!X)`) has no value, and its counterstrategy is refused with the name of the variable.
+- **A variable is never negated.** A formula in which a variable stands under an odd number of `!` from its `mu` or `nu` (`mu X. (!X)`) has no value, and the formula is refused with the name of the variable.
 - **Game duality**: `Controllable` becomes `Environment` and vice versa. The perspective flips -- what was the controller's choice becomes the environment's choice.
 
 ## Control::Environment Semantics

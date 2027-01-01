@@ -585,12 +585,11 @@ impl SymbolicKmts {
             } => {
                 // The symbolic evaluator supports the SOUND in-fragment guards: label +
                 // current/next state-variable guards (R-F5.2b/5c, `guarded_relations`).
-                // Controllability (`ctrl`) and step-bounds (`steps`) are DELIBERATELY
-                // kept as honest errors — they are OUT-of-fragment over a predicate cube
-                // (ctrl = a build-time default partition, not a real game; steps = not
-                // may/must-filtered — the PO-4 gap), so evaluating them would return an
-                // unsound/vacuous verdict. This mirrors the soundness boundary the cube
-                // path draws via `cube_modality_soundness_warnings` (mu_calculus/mod.rs).
+                // Controllability (`ctrl`) is DELIBERATELY kept as an honest error: over a
+                // predicate cube it is a build-time default partition, not a real game, so
+                // evaluating it would return a vacuous verdict (the boundary the cube path
+                // draws via `cube_modality_soundness_warnings`, mu_calculus/mod.rs). A step
+                // bound (`steps`) is not carried here; the formula with the steps written out is.
                 if guard.control != Control::All {
                     return Err(
                         "symbolic evaluator: controllability guards (`ctrl`) are out-of-fragment \
@@ -600,8 +599,8 @@ impl SymbolicKmts {
                 }
                 if guard.max_steps.is_some() {
                     return Err(
-                        "symbolic evaluator: step-bounded modalities (`steps`) are out-of-fragment \
-                         over a predicate cube — use an unbounded `[]`/`<>` modality"
+                        "symbolic evaluator: step-bounded modalities (`steps`) are not read — write \
+                         the steps out, as `<> (p || <> p)` for `<(steps <= 2)> p`"
                             .into(),
                     );
                 }

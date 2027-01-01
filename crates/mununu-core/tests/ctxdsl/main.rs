@@ -20,6 +20,7 @@ mod ltl_patterns;
 mod mu_calculus_response_pattern;
 mod r5_0_subitem_4_6_audit;
 mod shared_label_controllability;
+mod step_bound_1519;
 mod sterile_batch_release;
 mod synchronous_examples;
 mod synth_controller_enforces_1433;

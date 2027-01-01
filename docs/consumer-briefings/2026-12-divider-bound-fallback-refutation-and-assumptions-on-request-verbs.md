@@ -51,4 +51,4 @@
 - An implication under a `disable iff`, an assumption with `$past`, and any assumption that is more than a tie on a design clocked on both edges are not applied on the three request verbs: the verdict is withheld.
 - `sv check-fsm`, `sv verify-recoverability --refine` and `sv verify-liveness --response` apply ties only.
 - The `btor2` verbs take a model with no source, and so no `assume` statements; a BTOR2 `constraint` is read as before.
-- The bounded step (`steps <= N`) over an edge with several members: its not-false reading of `<>` still follows one member.
+- The bounded step (`steps <= N`) over an edge with several members: its not-false reading of `<>` still follows one member (repaired by #1519).

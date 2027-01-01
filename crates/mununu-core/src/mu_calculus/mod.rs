@@ -267,8 +267,32 @@ impl Formula {
     /// versa). Depth 0 = no fixpoints, depth 1 = single-type fixpoints (safety
     /// or reachability), depth 2+ = requires memory for correct strategy
     /// extraction (liveness, GR(1), parity).
+    ///
+    /// Counted with the negations pushed to the atoms: `!(mu X. φ)` is a greatest fixpoint, so
+    /// `nu X. (!(nu Y. (p && [] Y)) && [] X)` — `AG EF !p` — has depth 2.
+    // SOUNDNESS: the depth decides what is not asked (a νμ row under `--fault`, which would hold
+    // trivially) and which caveats a report carries, and read a negated fixpoint as the one that
+    // is written until mununu#1519's fix. `x1519_a_negated_fixpoint_counts_as_its_dual`.
     pub fn alternation_depth(&self) -> usize {
-        self.ad_node(self.root, &mut vec![None; self.nodes.len()])
+        let formula = self.with_negations_at_the_atoms();
+        formula.ad_node(formula.root, &mut vec![None; formula.nodes.len()])
+    }
+
+    /// The formula as it is when no compound node stands under a `!`, and otherwise its negation
+    /// normal form.
+    fn with_negations_at_the_atoms(&self) -> std::borrow::Cow<'_, Formula> {
+        let pushed = self.nodes.iter().all(|node| match node {
+            Node::Not(inner) => matches!(
+                self.node(*inner),
+                Node::Predicate(_) | Node::True | Node::False
+            ),
+            _ => true,
+        });
+        if pushed {
+            std::borrow::Cow::Borrowed(self)
+        } else {
+            std::borrow::Cow::Owned(nnf::to_nnf(self))
+        }
     }
 
     /// Recursive helper for alternation depth computation.
@@ -307,7 +331,7 @@ impl Formula {
         depth
     }
 
-    /// Number of `Box` (`[]`) modalities anywhere in the formula.
+    /// Number of `Box` (`[]`) modalities anywhere in the formula, a negated `<>` being one.
     ///
     /// A box quantifies universally over successors, so it is evaluated
     /// against the **may** relation. When the may relation is an
@@ -316,7 +340,8 @@ impl Formula {
     /// definite `KleeneT` on a box property is then unsound. Callers use this
     /// to decide whether to emit an A.4 sampling-may soundness warning.
     pub fn box_modality_count(&self) -> usize {
-        self.nodes
+        self.with_negations_at_the_atoms()
+            .nodes
             .iter()
             .filter(|n| {
                 matches!(
@@ -362,10 +387,12 @@ impl Formula {
     }
 
     /// Classifies this formula into a [`PropertyClass`] based on its fixpoint
-    /// structure.
+    /// structure, with the negations pushed to the atoms: `!(mu X. (p || <> X))` is the safety
+    /// property `nu X. (!p && [] X)`.
     pub fn property_class(&self) -> PropertyClass {
-        let (has_mu, has_nu) = self.fixpoint_kinds(self.root);
-        let ad = self.alternation_depth();
+        let formula = self.with_negations_at_the_atoms();
+        let (has_mu, has_nu) = formula.fixpoint_kinds(formula.root);
+        let ad = formula.ad_node(formula.root, &mut vec![None; formula.nodes.len()]);
 
         match (has_mu, has_nu, ad) {
             (false, false, _) => PropertyClass::Propositional,
@@ -401,17 +428,18 @@ impl Formula {
 
 /// PO-2 (cube-modal soundness audit, 2026-06-23) — scan a formula for
 /// modality forms that fall OUTSIDE the one audited-sound predicate-cube
-/// fragment (`Control::All`, bare/label-agnostic, unbounded — the only
-/// slice the §4.5 preservation theorem covers over a cube; see
-/// `.claude/reviews/cube-modal-soundness/`). Returns one human-readable
+/// fragment (`Control::All`, bare/label-agnostic — the only slice the §4.5
+/// preservation theorem covers over a cube; see
+/// `.claude/reviews/cube-modal-soundness/`). A step bound is the step
+/// repeated (`eval_modal_generic`), so it is in the fragment when the step
+/// is. Returns one human-readable
 /// soundness warning per offending modality (deduplicated).
 ///
 /// `cube_labels` is the set of label symbols the cube actually carries: a
 /// label-specific modality on one of those is sound (it equals the bare
 /// modality), while one on any other label is *vacuous* because the cube
 /// collapses every concrete action onto its own label(s). The `control`
-/// and `bounded` checks are cube-label-independent (out-of-fragment over
-/// any cube).
+/// check is cube-label-independent.
 ///
 /// Used by the CEGAR loop ([`crate::adapter::btor2::cegar`]) to surface a
 /// warning on the `btor2 cegar` / `sv cegar` / `/cegar` cube surfaces,
@@ -431,26 +459,28 @@ pub fn cube_modality_soundness_warnings(
             ModalKind::Diamond => "<>",
         };
         if guard.control != Control::All {
-            out.push(format!(
-                "{op} modality with ctrl={} over a predicate cube: the per-player \
-                 (controller × environment) 3-valued game semantics is SOUND \
-                 (de Alfaro–Godefroid–Jagadeesan LICS 2004; the controllability arms are \
-                 evaluated by the per-player rule). BUT over a \
-                 plain *verification* cube the controllability partition is a build-time \
-                 default (the lone `step` label is Controllable-by-default), so a \
-                 controllability verdict is only MEANINGFUL over a controllability-aware \
-                 cube with declared controllable inputs. Use a bare {op} for plain \
-                 verification.",
-                guard.control.as_str()
-            ));
-        }
-        if let Some(k) = guard.max_steps {
-            out.push(format!(
-                "{op} bounded modality (steps={k}) over a predicate cube: the may/must \
-                 (3-valued) filter is NOT applied to bounded modal steps, \
-                 so the 3-valued soundness of the bounded verdict is not established. Use an \
-                 unbounded {op} for a sound cube verdict."
-            ));
+            let split = cube_labels
+                .iter()
+                .any(|l| l.starts_with("env_c") || l.starts_with("ctrl_c"));
+            out.push(if split {
+                format!(
+                    "{op} modality with ctrl={} over a predicate cube whose steps name the \
+                     controller's inputs: the cube has no transition that is surely there, so the \
+                     answer is often undecided. This is a mununu limitation; nothing in the \
+                     design changes it.",
+                    guard.control.as_str()
+                )
+            } else {
+                format!(
+                    "{op} modality with ctrl={} over a predicate cube: one step of the cube \
+                     stands for every value of every input, the controller's and the \
+                     environment's, also when controllable inputs are declared. The answer is \
+                     definite only where it is the same for every split of the inputs, and \
+                     undecided otherwise. This is a mununu limitation; nothing in the design \
+                     changes it. Use a bare {op} to ask about every step or some step.",
+                    guard.control.as_str()
+                )
+            });
         }
         for lbl in &guard.labels {
             if !cube_labels.contains(lbl.as_str()) {
@@ -737,7 +767,7 @@ mod tests {
     }
 
     /// PO-2 — the cube-modal soundness linter flags out-of-fragment
-    /// modality forms (controllability / bounded / non-cube-label) and
+    /// modality forms (controllability / non-cube-label) and
     /// stays silent on the audited-sound fragment (bare `Control::All`).
     #[test]
     fn po2_cube_modality_soundness_warnings() {
@@ -759,29 +789,90 @@ mod tests {
             "alternation-free bare safety is in-fragment"
         );
 
-        // Controllability ⇒ semantics SOUND (PO-3 / R.6.8 closed), but the
-        // partition is meaningful only over a controllability-aware cube — still
-        // one advisory warning.
+        // Controllability ⇒ one advisory warning, which says what the cube's step stands for.
         let w = warn("[ (ctrl = controllable) ] p");
         assert_eq!(w.len(), 1, "one ctrl warning: {w:?}");
         assert!(
-            w[0].contains("SOUND") && w[0].contains("per-player") && w[0].contains("MEANINGFUL")
+            w[0].contains("the same for every split of the inputs"),
+            "{w:?}"
+        );
+        let split: std::collections::HashSet<&str> = ["env_c0", "ctrl_c0"].into_iter().collect();
+        let f = parser::parse("[ (ctrl = controllable) ] p").expect("parse");
+        let w = cube_modality_soundness_warnings(&f, &split);
+        assert!(
+            w.len() == 1 && w[0].contains("no transition that is surely there"),
+            "{w:?}"
         );
 
-        // Bounded ⇒ 3-valued-blind (PO-4).
-        let w = warn("< (steps = 5) > p");
-        assert_eq!(w.len(), 1, "one bounded warning: {w:?}");
-        assert!(w[0].contains("steps=5") && w[0].contains("NOT applied to bounded"));
+        // A step bound is the step repeated (mununu#1519): in the fragment as the step is.
+        assert!(warn("< (steps = 5) > p").is_empty());
 
         // Label-specific on a non-cube label ⇒ vacuous.
         let w = warn("<foo>p");
         assert_eq!(w.len(), 1, "one label warning: {w:?}");
         assert!(w[0].contains("VACUOUS") && w[0].contains("foo"));
 
-        // Combined on one node ⇒ both control + bounded fire; dedup keeps
-        // distinct messages.
         let w = warn("< (steps = 2, ctrl = controllable) > p");
-        assert_eq!(w.len(), 2, "control + bounded both flagged: {w:?}");
+        assert_eq!(w.len(), 1, "the control advisory, bound or not: {w:?}");
+    }
+
+    /// A fixpoint under a `!` is the dual one, and a `<>` under a `!` a `[]`: each formula beside
+    /// its twin with the negation written out gives the same class, depth and number of boxes.
+    /// `AG EF p` written `nu X. (!(nu Y. (!p && [] Y)) && [] X)` was a depth-1 safety property,
+    /// so a run with `--fault` decided it where it refuses `AG EF p`, and reported `holds`.
+    #[test]
+    fn x1519_a_negated_fixpoint_counts_as_its_dual() {
+        for (negated, twin, class, depth) in [
+            ("!(!p && q)", "p || !q", PropertyClass::Propositional, 0),
+            (
+                "!(mu X. (p || <> X))",
+                "nu X. (!p && [] X)",
+                PropertyClass::Safety,
+                1,
+            ),
+            (
+                "!(nu X. (!p && [] X))",
+                "mu X. (p || <> X)",
+                PropertyClass::Reachability,
+                1,
+            ),
+            (
+                "nu X. (!(nu Y. (!p && [] Y)) && [] X)",
+                "nu X. ((mu Y. (p || <> Y)) && [] X)",
+                PropertyClass::Liveness,
+                2,
+            ),
+            (
+                "!(mu X. ((nu Y. (!p && [] Y)) || <> X))",
+                "nu X. ((mu Y. (p || <> Y)) && [] X)",
+                PropertyClass::Liveness,
+                2,
+            ),
+            (
+                "nu X. (!(!(nu Y. (p && [] Y))) && [] X)",
+                "nu X. ((nu Y. (p && [] Y)) && [] X)",
+                PropertyClass::Safety,
+                1,
+            ),
+            (
+                "(!(nu X. (p && [] X))) && (nu Z. (q && [] Z))",
+                "(mu X. (!p || <> X)) && (nu Z. (q && [] Z))",
+                PropertyClass::Mixed,
+                1,
+            ),
+        ] {
+            let facts = |text: &str| {
+                let f = parser::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+                (
+                    f.property_class(),
+                    f.alternation_depth(),
+                    f.box_modality_count(),
+                )
+            };
+            let (c, d, boxes) = facts(negated);
+            assert_eq!((c, d), (class, depth), "{negated}");
+            assert_eq!(facts(twin), (c, d, boxes), "{negated} beside {twin}");
+        }
     }
 
     #[test]

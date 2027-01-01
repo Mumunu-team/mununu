@@ -49,7 +49,11 @@ use super::{Formula, FormulaVarId, Node, NodeId};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvertError {
     /// The variable is under an odd number of `!` from the fixpoint that binds it.
-    NegatedVariable(String),
+    NegatedVariable {
+        /// `mu` or `nu`.
+        binder: &'static str,
+        name: String,
+    },
     /// No fixpoint binds the variable.
     UnboundVariable(String),
 }
@@ -57,10 +61,10 @@ pub enum InvertError {
 impl fmt::Display for InvertError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            InvertError::NegatedVariable(name) => write!(
+            InvertError::NegatedVariable { binder, name } => write!(
                 f,
                 "the formula has no negation: `{name}` stands under an odd number of `!` inside \
-                 the `mu {name}` or `nu {name}` that binds it, so that fixpoint has no value. \
+                 the `{binder} {name}` that binds it, so that fixpoint has no value. \
                  Write the formula with every `{name}` under an even number of `!`"
             ),
             InvertError::UnboundVariable(name) => write!(
@@ -77,33 +81,44 @@ impl std::error::Error for InvertError {}
 /// Produces the logical negation of `formula` by applying De Morgan's laws,
 /// fixpoint duality, and modal operator flipping throughout the AST.
 ///
-/// SOUNDNESS: exact for every node kind and every nesting of `¬`, with no `ctrl` guard and no
-/// step bound: the result holds in a state of a 2-valued model exactly where `formula` does not
-/// (`x1517_the_negation_is_the_complement_of_the_formula`). `Err` when the formula has no value
+/// SOUNDNESS: exact for every node kind and every nesting of `¬`, with no `ctrl` guard: the
+/// result holds in a state of a 2-valued model exactly where `formula` does not
+/// (`x1517_the_negation_is_the_complement_of_the_formula`). The one exception is `steps <= 0`
+/// with a filter on a step, which is false for both kinds. `Err` when the formula has no value
 /// to negate.
 pub fn invert(formula: &Formula) -> Result<Formula, InvertError> {
-    check_variables(formula, formula.root(), false, &mut HashMap::new())?;
+    check_variables(formula)?;
     Ok(super::nnf::negated(formula))
 }
 
-/// Every variable is bound, and under an even number of `¬` from its binder.
-fn check_variables(
+/// Every variable is bound, and under an even number of `¬` from its binder. The parser refuses
+/// a formula that fails this; [`invert`] asks again for one that was built, not parsed.
+pub(super) fn check_variables(formula: &Formula) -> Result<(), InvertError> {
+    check_from(formula, formula.root(), false, &mut HashMap::new())
+}
+
+fn check_from(
     formula: &Formula,
     node_id: NodeId,
     negated: bool,
-    binders: &mut HashMap<FormulaVarId, bool>,
+    binders: &mut HashMap<FormulaVarId, (bool, &'static str)>,
 ) -> Result<(), InvertError> {
     match formula.node(node_id) {
         Node::True | Node::False | Node::Predicate(_) => Ok(()),
-        Node::Not(inner) => check_variables(formula, *inner, !negated, binders),
+        Node::Not(inner) => check_from(formula, *inner, !negated, binders),
         Node::And(a, b) | Node::Or(a, b) => {
-            check_variables(formula, *a, negated, binders)?;
-            check_variables(formula, *b, negated, binders)
+            check_from(formula, *a, negated, binders)?;
+            check_from(formula, *b, negated, binders)
         }
-        Node::Modal { target, .. } => check_variables(formula, *target, negated, binders),
-        Node::Mu { var, body } | Node::Nu { var, body } => {
-            let outer = binders.insert(*var, negated);
-            check_variables(formula, *body, negated, binders)?;
+        Node::Modal { target, .. } => check_from(formula, *target, negated, binders),
+        node @ (Node::Mu { var, body } | Node::Nu { var, body }) => {
+            let binder = if matches!(node, Node::Mu { .. }) {
+                "mu"
+            } else {
+                "nu"
+            };
+            let outer = binders.insert(*var, (negated, binder));
+            check_from(formula, *body, negated, binders)?;
             match outer {
                 Some(polarity) => binders.insert(*var, polarity),
                 None => binders.remove(var),
@@ -113,8 +128,11 @@ fn check_variables(
         Node::Variable(var) => {
             let name = || formula.vars()[var.0].name.clone();
             match binders.get(var) {
-                Some(at_binder) if *at_binder == negated => Ok(()),
-                Some(_) => Err(InvertError::NegatedVariable(name())),
+                Some((at_binder, _)) if *at_binder == negated => Ok(()),
+                Some((_, binder)) => Err(InvertError::NegatedVariable {
+                    binder,
+                    name: name(),
+                }),
                 None => Err(InvertError::UnboundVariable(name())),
             }
         }
@@ -169,31 +187,25 @@ mod tests {
         assert_eq!(of("! (! (! p))"), "p");
     }
 
-    /// A variable under an odd number of `¬` from its binder is refused, by name; an even
-    /// number, and a binder that is itself under a `¬`, are not.
+    /// What the parser refuses (`x1520_…` in `parser.rs`) and a builder can still write.
     #[test]
-    fn invert_refuses_a_fixpoint_that_is_not_monotone() {
-        for (text, refused) in [
-            ("mu X. (! X)", Some("X")),
-            ("nu Y. (p && ! ([] Y))", Some("Y")),
-            ("mu X. (p || ! (nu Y. (X && [] Y)))", Some("X")),
-            ("! (mu X. (! X))", Some("X")),
-            ("mu X. (! (! X))", None),
-            ("! (mu X. (p || <> X))", None),
-            ("mu X. (! (nu Y. ((! X) && [] Y)))", None),
-        ] {
-            let got = invert(&parser::parse(text).unwrap());
-            match refused {
-                Some(name) => assert_eq!(
-                    got.err(),
-                    Some(InvertError::NegatedVariable(name.to_string())),
-                    "{text}"
-                ),
-                None => assert!(got.is_ok(), "{text}: {:?}", got.err()),
-            }
-        }
+    fn invert_refuses_a_built_fixpoint_that_is_not_monotone() {
+        use crate::mu_calculus::FormulaBuilder;
+        // mu X. (! X)
+        let mut builder = FormulaBuilder::default();
+        let var = builder.push_var("X".to_string());
+        let x = builder.push_node(Node::Variable(var));
+        let body = builder.push_node(Node::Not(x));
+        let root = builder.push_node(Node::Mu { var, body });
+        assert_eq!(
+            invert(&builder.into_formula(root)).err(),
+            Some(InvertError::NegatedVariable {
+                binder: "mu",
+                name: "X".to_string()
+            })
+        );
         // A variable no fixpoint binds: the parser writes none, a builder can.
-        let mut builder = crate::mu_calculus::FormulaBuilder::default();
+        let mut builder = FormulaBuilder::default();
         let var = builder.push_var("Z".to_string());
         let root = builder.push_node(Node::Variable(var));
         assert_eq!(

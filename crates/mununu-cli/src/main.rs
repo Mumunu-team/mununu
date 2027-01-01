@@ -1523,6 +1523,10 @@ struct Btor2CegarArgs {
     /// single-`step` label shape (pre-R.6.6 behaviour, no
     /// controllability axis on labels).
     ///
+    /// Only the sampled lift (`--may-edge-inference off`) names the inputs on its labels. With the
+    /// default, one step stands for every value of every input, and a `ctrl` guard is decided only
+    /// where the answer is the same for every split of the inputs.
+    ///
     /// Example: `--controllable ctrl_g0 --controllable ctrl_g1`.
     #[arg(long = "controllable", value_name = "INPUT")]
     controllable_inputs: Vec<String>,
@@ -2769,7 +2773,9 @@ struct SvCegarArgs {
     #[arg(long)]
     json: bool,
     /// R.6.6 controllability split — controller-driven input symbol,
-    /// repeatable.
+    /// repeatable. Only the sampled lift (`--may-edge-inference off`) names the inputs on its
+    /// labels: with the default, a `ctrl` guard is decided only where the answer is the same for
+    /// every split of the inputs.
     #[arg(long = "controllable", value_name = "INPUT")]
     controllable_inputs: Vec<String>,
     /// Sidecar `.mununu.json` path (abstractions / simulate_reset /

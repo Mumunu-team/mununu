@@ -58,6 +58,53 @@ pub(super) fn negated(formula: &Formula) -> Formula {
     builder.into_formula(root)
 }
 
+/// `formula` with every step bound of 1 or more written out as the steps it stands for, for a
+/// reader that plays one step at a time (the parity game): `<(steps <= N)> φ` is `D_N` with
+/// `D_1 = <> φ` and `D_{k+1} = <> (φ || D_k)`, `[(steps <= N)] φ` the same with `&&`, as the
+/// evaluator reads them (`eval_modal_generic`). `steps <= 0` stays: it takes no step.
+///
+/// `states` is the model's state count: a repetition adds a state or is the last one that can,
+/// so no more than that many are written. Every node of `formula` keeps its identifier.
+pub(super) fn with_steps_written_out(formula: &Formula, states: usize) -> Formula {
+    let mut nodes = formula.nodes().to_vec();
+    for id in 0..nodes.len() {
+        let Node::Modal {
+            kind,
+            guard,
+            target,
+        } = nodes[id].clone()
+        else {
+            continue;
+        };
+        let Some(bound @ 1..) = guard.max_steps else {
+            continue;
+        };
+        let step = |target| Node::Modal {
+            kind,
+            guard: Guard {
+                max_steps: None,
+                ..guard.clone()
+            },
+            target,
+        };
+        let mut node = step(target);
+        for _ in 1..usize::try_from(bound)
+            .unwrap_or(usize::MAX)
+            .min(states.max(1))
+        {
+            nodes.push(node);
+            let reached = NodeId(nodes.len() - 1);
+            nodes.push(match kind {
+                ModalKind::Diamond => Node::Or(target, reached),
+                ModalKind::Box => Node::And(target, reached),
+            });
+            node = step(NodeId(nodes.len() - 1));
+        }
+        nodes[id] = node;
+    }
+    Formula::new(formula.root(), nodes, formula.vars().to_vec())
+}
+
 fn nnf_node(
     formula: &Formula,
     node_id: NodeId,

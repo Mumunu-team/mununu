@@ -2171,6 +2171,8 @@ pub fn materialize_clts_from_lazy(
                 "adapter/btor2/materialize_clts_from_lazy: label intern failed: {e}"
             )),
         })?;
+    // Every valuation of every input is under it, the controller's and the environment's.
+    builder.set_label_of_both_players(label_id);
     for i in 0..cube_count {
         let src_id = state_ids[i];
         for edge in lazy.expand_cube(i) {
@@ -3075,6 +3077,8 @@ pub fn predicate_cube_lift(
                     "adapter/btor2/predicate_cube_lift MIG-3.2: label intern failed: {e}"
                 )),
             })?;
+        // Every valuation of every input is under it, the controller's and the environment's.
+        builder.set_label_of_both_players(step_label);
         // P1 #2 (IR-unification track) — consume the STS-IR seam's
         // batched `SmtEncode::may_edges` instead of re-inlining the
         // `encode_design_for_lift` → `build_register_nid_map` →
@@ -3424,6 +3428,8 @@ pub fn predicate_cube_lift(
                     "adapter/btor2/predicate_cube_lift: label intern failed: {e}"
                 )),
             })?;
+        // Every valuation of every input is under it, the controller's and the environment's.
+        builder.set_label_of_both_players(label_id);
 
         // R.6.6 — pre-intern the per-combo controllability-aware
         // labels when opted in. We intern up-front (rather than
@@ -7671,6 +7677,89 @@ mod tests {
             "R.6.6 gate: controllability-aware mode skips MustHyperOnly emission; got {}",
             result.hyper_must_edges_emitted
         );
+    }
+
+    /// mununu#1519 — every 1-bit design with one input `e` of the environment and one input `c` of
+    /// the controller: from `q = 0` the next `q` is the entry `(e, c)` of the table. The `step` of
+    /// the cube stands for all four input values, so a `ctrl` guard has a definite answer only
+    /// where it is the same whoever owns what: for the empty table and for the full one. Before,
+    /// one good value was enough for `[(ctrl = controllable)]` to hold: a false `holds` on the six
+    /// tables that are not empty and where the environment can keep the controller out.
+    #[test]
+    fn x1519_a_ctrl_step_over_a_cube_is_right_for_every_design() {
+        use crate::mu_calculus::evaluator::{Environment, evaluate_tri};
+        use crate::mu_calculus::{parser, trit::Trit};
+        for table in 0u32..16 {
+            let mut lines: Vec<String> = [
+                "1 sort bitvec 1",
+                "2 input 1 e",
+                "3 input 1 c",
+                "4 state 1 q",
+                "5 zero 1",
+                "6 init 1 4 5",
+                "7 not 1 2",
+                "8 not 1 3",
+            ]
+            .map(String::from)
+            .to_vec();
+            let (mut nid, mut next) = (9, 4);
+            for entry in (0..4).filter(|entry| table >> entry & 1 == 1) {
+                let e = if entry & 2 == 2 { 2 } else { 7 };
+                let c = if entry & 1 == 1 { 3 } else { 8 };
+                lines.push(format!("{nid} and 1 {e} {c}"));
+                lines.push(format!("{} or 1 {next} {nid}", nid + 1));
+                next = nid + 1;
+                nid += 2;
+            }
+            lines.push(format!("{nid} next 1 4 {next}"));
+            let forces = (0..2).all(|e| (0..2).any(|c| table >> (2 * e + c) & 1 == 1));
+            for controllable in [vec![], vec!["c".to_string()]] {
+                let adapter_opts = AdapterOptions {
+                    controllable_inputs: controllable,
+                    ..Default::default()
+                };
+                let lift_opts = PredicateCubeLiftOptions {
+                    may_edge_inference: MayEdgeInference::SmtAllPairs,
+                    must_edge_inference: MustEdgeInference::SmtHyperMust,
+                    ..Default::default()
+                };
+                let preds = vec![PredicateSpec {
+                    name: "q1".into(),
+                    register: "q".into(),
+                    value: 1,
+                }];
+                let lift = predicate_cube_lift(preds, &lines.join("\n"), &adapter_opts, &lift_opts)
+                    .expect("the design lifts");
+                let env = Environment::new(lift.clts.state_count());
+                for text in [
+                    "[(ctrl = controllable)] q1",
+                    "[(ctrl = controllable, steps <= 2)] q1",
+                    "<(ctrl = controllable)> q1",
+                    "<(ctrl = environment)> q1",
+                ] {
+                    let formula = parser::parse(text).expect("parses");
+                    let got = evaluate_tri(&formula, &lift.clts, &env)
+                        .expect("evaluates")
+                        .verdict_at(0);
+                    let want = match table {
+                        0 => Trit::False,
+                        15 => Trit::True,
+                        _ => Trit::Unknown,
+                    };
+                    assert_eq!(got, want, "table {table:04b}: {text}");
+                    if text.starts_with("[(ctrl = controllable)]") {
+                        assert!(
+                            got != Trit::True || forces,
+                            "table {table:04b}: false holds"
+                        );
+                        assert!(
+                            got != Trit::False || !forces,
+                            "table {table:04b}: false violated"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// MIG-3.2 — `MayEdgeInference::SmtAllPairs` emits the SOUND
