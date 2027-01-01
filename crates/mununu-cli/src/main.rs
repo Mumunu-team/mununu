@@ -843,10 +843,9 @@ enum MayEdgeInferenceArg {
 ///
 /// surface: CLI-only — the `ic3` engine (IC3ia predicate abstraction,
 /// [`mununu_core::adapter::btor2::abs_safety::verify_safety_ic3`]) is an experimental,
-/// guarded foundation: on real designs its backward refinement stalls and it abstains
-/// (the P2.3b make-or-break finding). It is surfaced for evaluation, NOT production
-/// routing — the production safety path is `cube`. No API/UI surface until it decides
-/// real cases competitively with the cube + `native_interp`.
+/// guarded foundation: on real designs its refinement stalls and it abstains. It is surfaced
+/// for evaluation, NOT production routing — the production safety path is the `portfolio`. No
+/// API surface until it decides cases the portfolio does not.
 #[derive(Clone, Debug, Copy, clap::ValueEnum, Default)]
 enum SafetyEngineArg {
     /// The bit-level reachability portfolio (default): exact ⊕ native BMC / k-induction ⊕

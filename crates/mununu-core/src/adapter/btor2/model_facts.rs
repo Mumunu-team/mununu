@@ -715,4 +715,34 @@ mod tests {
         // `shadow` copies `cnt` without stepping and `err` is one bit.
         assert_eq!(found, vec![(7, 22), (16, 22)]);
     }
+
+    /// mununu#948 — `MUNUNU_DEBUG_DUMP=<dumped model> cargo test -p mununu-core --lib
+    /// debug_stride_counters_timing_on_dump -- --ignored --nocapture`: the time of
+    /// [`detect_stride_counters`] on a `MUNUNU_SHADOW_BTOR2_DUMP` file (a full IP's prepared
+    /// model), beside the time to parse it, three times.
+    #[test]
+    #[ignore = "manual: a hand-run timing probe on a `MUNUNU_SHADOW_BTOR2_DUMP` file"]
+    fn debug_stride_counters_timing_on_dump() {
+        let Ok(path) = std::env::var("MUNUNU_DEBUG_DUMP") else {
+            return;
+        };
+        let model = std::fs::read_to_string(&path).expect("the dump reads");
+        let started = std::time::Instant::now();
+        let file = crate::adapter::btor2::parser::parse(&model).expect("the dump parses");
+        let parse = started.elapsed();
+        let states = file.states().count();
+        eprintln!(
+            "{} lines, {states} states, parsed in {parse:?}",
+            file.lines.len()
+        );
+        for run in 0..3 {
+            let started = std::time::Instant::now();
+            let found = detect_stride_counters(&file);
+            eprintln!(
+                "run {run}: detect_stride_counters: {} counters in {:?}",
+                found.len(),
+                started.elapsed()
+            );
+        }
+    }
 }
