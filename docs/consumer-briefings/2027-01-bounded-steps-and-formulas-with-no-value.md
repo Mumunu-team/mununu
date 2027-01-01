@@ -8,7 +8,7 @@
 
 - **Verdicts change for a formula with `steps <= N`.** `<(steps <= N)> p` was false in a state with a move of the environment that does not lead to `p`, even when another move does. It now holds there, as `<> p` does. A `violated` that rests on it can become `holds`, and under a `!` a `holds` can become `violated`.
 - **A bounded controllable box with a `labels` or next-state filter** was false where it should hold. It is now the plain box, repeated.
-- **A formula that negates its own fixpoint variable is refused.** `mu X. (!X)` has no value. Its evaluation never ended, and an API request with it ran until its time was up. It is now an input error that names the variable and the formula.
+- **A formula that negates its own fixpoint variable is refused.** `mu X. (!X)` has no value. Its evaluation never ended, and an API request with it ran until its time was up. It is now an input error that names the variable and the formula. As a `@mununu_guarantee` it was reported `holds` (`decided_by: constant`); it is now left out with every other annotation that does not parse, and the `annotation-properties` note names it. Such a run can still end `holds`: read the note.
 - **`[(ctrl = controllable)]` over a predicate cube** (`--controllable` on `btor2 cegar` and `sv cegar`) follows the two rulings that `context eval` already follows: the controller picks a label and not one of its transitions, and it may wait where the environment has a move. A `holds` can become `violated` or `unknown`, and a `violated` can become `holds`.
 - **`AG EF p` written with a `!` above a fixpoint** is now classified as `AG EF p`. Under `sv verify-auto --fault` with `--engine exact-symbolic` it is skipped, where it was reported `holds`.
 - **A formula with none of these is unchanged.**
@@ -21,7 +21,7 @@
 
 | consumer | what changes for you | action |
 |---|---|---|
-| **rosf** | a formula with `steps` or a negated fixpoint variable | rerun a recorded verdict of a formula with `steps`; no template that mununu ships uses it |
+| **rosf** | a formula with `steps` or a negated fixpoint variable | rerun a recorded verdict of a formula with `steps` or of a guarantee that negates its own variable; no template that mununu ships uses either |
 | **monono** | the same | the same |
 | **mununu-ui** | a formula that negates its own variable gives an error at once, and not a timeout | none |
 
