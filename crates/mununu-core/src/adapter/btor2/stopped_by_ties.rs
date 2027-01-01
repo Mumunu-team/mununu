@@ -449,7 +449,7 @@ pub const STOPPED_NOT_DECIDED: &str = "stopped-by-ties-not-decided";
 
 /// The note of the assumptions that may hold an input at one level, which would stop a register,
 /// when the question was not answered: `(the input or the condition, the reason)`. The strict
-/// reading does not go by it: what it says is that a question about the run was not answered.
+/// reading of a HOLDS is `unknown` beside it, as it is beside [`stopped_by_ties_note`].
 pub fn stopped_not_decided_note(open: &[(String, String)]) -> Option<VerificationNote> {
     let (_, why) = open.first()?;
     let names: Vec<&str> = open.iter().map(|(what, _)| what.as_str()).collect();

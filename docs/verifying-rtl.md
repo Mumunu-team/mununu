@@ -3111,7 +3111,8 @@ the same. `sv mutate` puts the note in its baseline notes and has no strict read
   two registers; a counter that moves first and then stops at a value it is compared with). An
   assumption that is not a tie by its form is asked of the exact engine whether it holds an input;
   when that question is not answered, the report says so (`stopped-by-ties-not-decided`, a
-  scope caveat) and the strict reading is not changed.
+  scope caveat) and the strict reading of a `holds` is `unknown`. Measured on 1,867 runs, the
+  question stayed open on 6, all of them `violated`.
 
 **An assumption that makes an undeclared reset impossible** (the ruling of 2026-12-31): when the
 condition of a `disable iff` can never be true under the applied assumptions, or is never false

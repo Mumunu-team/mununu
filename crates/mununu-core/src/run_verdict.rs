@@ -683,6 +683,13 @@ impl RunVerdict {
                         || stopped
                             .iter()
                             .any(|name| !declared.accept_stopped.contains(name))
+                })
+                // A question about the ties that was not answered is withheld too.
+                .or_else(|| {
+                    note_summary(
+                        report,
+                        &[crate::adapter::btor2::stopped_by_ties::STOPPED_NOT_DECIDED],
+                    )
                 }),
                 controller_not_shown: note_summary(
                     report,
@@ -2863,6 +2870,43 @@ mod tests {
                         n.starts_with("accept-stopped: `typo`") && n.contains("`lk`, `st`")
                     });
                     assert_eq!(says_typo, accept.contains(&"typo"), "{at}: {:?}", v.notes);
+                }
+            }
+        }
+        // Whether an assumption holds an input was not answered: a `holds` is withheld, also
+        // beside registers that are all accepted, and nothing else changes.
+        let open = json!({
+            "kind": crate::adapter::btor2::stopped_by_ties::STOPPED_NOT_DECIDED,
+            "level": "scope-caveat",
+            "summary": "not decided: whether the applied assumptions hold `en` at one value",
+            "items": [],
+        });
+        for verb in VERDICT_VERBS.iter().filter(|v| v.rtl) {
+            let mut declared = DeclaredInputs::rtl(verb, &["rst_n=low".to_string()], &[]);
+            declared.accept_stopped = vec!["lk".to_string(), "st".to_string()];
+            for notes in [json!([open]), json!([note[0], open])] {
+                for outcome in ["holds", "violated", "unknown"] {
+                    let report = |notes: &Value| match verb.property {
+                        PropertyClass::ByFormula => json!({
+                            "properties": [{
+                                "name": "a",
+                                "formula": "nu X. ((st != 3) && [] X)",
+                                "outcome": outcome,
+                            }],
+                            "notes": notes,
+                        }),
+                        _ => json!({"outcome": outcome, "notes": notes}),
+                    };
+                    let v = RunVerdict::derive(&report(&notes), &declared);
+                    let plain = RunVerdict::derive(&report(&json!([])), &declared);
+                    let at = format!("`{}`, {outcome}, {notes}", verb.cli);
+                    assert_eq!(v.outcome.as_str(), outcome, "{at}");
+                    if outcome == "holds" {
+                        assert_eq!(v.strict_outcome.as_str(), "unknown", "{at}");
+                        assert_eq!(v.strict_reason.as_deref(), open["summary"].as_str(), "{at}");
+                    } else {
+                        assert_eq!(v.strict_outcome, plain.strict_outcome, "{at}");
+                    }
                 }
             }
         }
