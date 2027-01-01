@@ -155,7 +155,14 @@ The two environment operators are the exact negations of the controller's: `< (c
 
 **A state where the two controllable operators differ.** The environment's moves all lead to `p`, and every controllable label leads out of it. The box is true: the controller waits. The diamond is false: no label of the controller is good, and the environment's moves are not the only ones.
 
-**With other filters in the guard** (`labels`, `req_cur`, `forb_next`, …), the step is about the transitions that pass them, and the others are not there. The environment move that the box may wait for is the exception: it can be any move of the state that the controller cannot withhold.
+**With other filters in the guard**, the filters limit the controller's choice and nothing else. The environment does not obey them, so its moves are all still asked about.
+
+- `labels`, `req_next`, `forb_next` say which labels the controller may choose. A label is a good choice when **every** one of its outcomes passes the filters and is in `p`: the plant picks the outcome. "No controllable move" in the table reads "no controllable move that passes the filters".
+- **Every environment move has to lead to `p`**, whether or not it passes the filters. `[ (labels = {go}, ctrl = controllable) ] p` is false where the environment has a move `fault` that leads out of `p`.
+- `req_cur`, `forb_cur` are about the state the step starts from. Where they fail nothing is asked: both boxes are true and both diamonds false.
+- The environment's two operators are still the exact negations, with the same filters.
+
+Without `ctrl`, a filter says which transitions the step is about, and the others are not there: `[ (labels = {go}) ] p` says nothing about `fault`.
 
 ## Nondeterminism and Controllability (Skolem Paradigm)
 

@@ -26,8 +26,8 @@ use super::{ContextError, ControllerMode};
 use crate::clts::{Clts, CltsBuilder, CltsError, DefaultLabelIdx, DefaultStateIdx, StateId};
 use crate::mu_calculus::parity_game::{ParityGame, ParitySolution, Player, Position, WAIT};
 use crate::mu_calculus::{
-    Control, Formula, FormulaVarId, Guard, ModalKind, Node, NodeId, WitnessMap,
-    guard_matches_labels_and_vars,
+    Control, Formula, FormulaVarId, Guard, ModalKind, Node, NodeId, WitnessMap, ctrl_step::Choice,
+    guard_matches_labels_and_vars, move_passes_the_filters,
 };
 use bitvec::prelude::{BitVec, Lsb0};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -374,8 +374,10 @@ pub(super) fn build_core(
 /// - every uncontrollable move of the plant is kept;
 /// - a controllable label an open controllable step (`[(ctrl = controllable)]` or
 ///   `<(ctrl = controllable)>`) ranges over is kept when the strategy chose it at one of them;
-///   where every such step chose to wait, which only a box can, none of them is. A
-///   controllable label no open controllable step ranges over is kept. A plain diamond takes a
+///   where every such step chose to wait, which only a box can, none of them is. A step ranges
+///   over every controllable label, except one outside its other filters whose outcomes are all
+///   won: the controller may not choose that one to answer the step, and keeping it is harmless.
+///   A controllable label no open controllable step ranges over is kept. A plain diamond takes a
 ///   move that is kept already and leads into its target; only when there is none does it
 ///   add the label of the move its own strategy takes;
 /// - a kept move leads to the core state of the positions it opens: the target of each open
@@ -509,6 +511,25 @@ pub(super) fn parity_core(
         // greatest one, an inner one before an outer one), provided every other box still
         // wins after it. Keeping one label per box would let the plant take the move that
         // serves the invariant and abandons the goal.
+        // What an open step of the controller leaves it to choose, and the labels the controller
+        // must not keep for nothing: those the step lets it choose, and those outside the
+        // filters of the step with an outcome that is not won.
+        let choice_of = |guard: &Guard, target: NodeId| -> (Choice, HashSet<Vec<usize>>) {
+            let choice = Choice::at(on, guard, plant);
+            let offered = |key: &Vec<usize>| choice.labels.iter().any(|(k, _)| k == key);
+            let ranges = outgoing
+                .iter()
+                .filter(|t| t.is_controllable(plant))
+                .map(|t| (t, t.label_key()))
+                .filter(|(t, key)| {
+                    offered(key)
+                        || move_passes_the_filters(t, guard, plant)
+                        || !position_of(t.target(), target).is_some_and(&wins)
+                })
+                .map(|(_, key)| key)
+                .collect();
+            (choice, ranges)
+        };
         // Per open controllable box with a label to choose: its rank, and the label of its
         // strategy (`None` where it waits for the environment).
         let boxes: Vec<(usize, Option<Vec<usize>>)> = steps
@@ -521,30 +542,32 @@ pub(super) fn parity_core(
                 if guard.control != Control::Controllable {
                     return None;
                 }
-                let mut labels: Vec<Vec<usize>> = Vec::new();
-                let mut lands: Vec<usize> = Vec::new();
-                for t in outgoing.iter().filter(|t| {
-                    t.is_controllable(plant) && guard_matches_labels_and_vars(on, t, guard, plant)
-                }) {
-                    let k = t.label_key();
-                    if !labels.contains(&k) {
-                        labels.push(k);
-                    }
-                    lands.extend(position_of(t.target(), *target));
-                }
+                let (
+                    Choice {
+                        labels, chooses, ..
+                    },
+                    _,
+                ) = choice_of(guard, *target);
+                let lands: Vec<usize> = outgoing
+                    .iter()
+                    .filter(|t| {
+                        t.is_controllable(plant) && move_passes_the_filters(t, guard, plant)
+                    })
+                    .filter_map(|t| position_of(t.target(), *target))
+                    .collect();
                 let chosen = solution
                     .eve_strategy
                     .get(*p)
                     .copied()
                     .flatten()
                     .and_then(|q| game.positions.get(q))?;
-                if labels.is_empty() {
+                if !chooses {
                     return None;
                 }
                 let label = usize::try_from(chosen.choice)
                     .ok()
                     .filter(|_| chosen.choice != 0 && chosen.choice != WAIT)
-                    .and_then(|k| labels.get(k.checked_sub(1)?).cloned());
+                    .and_then(|k| labels.get(k.checked_sub(1)?).map(|(key, _)| key.clone()));
                 // Odd (a least fixpoint) before even, then the smaller priority first.
                 let priority = lands
                     .iter()
@@ -577,21 +600,17 @@ pub(super) fn parity_core(
                 if guard.control != Control::Controllable {
                     return true;
                 }
-                let ranges_over = || {
-                    outgoing.iter().filter(|t| {
-                        t.is_controllable(plant)
-                            && guard_matches_labels_and_vars(on, t, guard, plant)
-                    })
+                let (choice, _) = choice_of(guard, *target);
+                let Some(label) = label else {
+                    return *kind == ModalKind::Box || !choice.chooses;
                 };
-                let enables = |t: &&crate::clts::Transition<DefaultStateIdx, DefaultLabelIdx>| {
-                    label.is_some_and(|label| t.label_key() == *label)
-                };
-                let answered = *kind == ModalKind::Box
-                    || ranges_over().next().is_none()
-                    || ranges_over().any(|t| enables(&t));
+                let answered = choice.labels.iter().any(|(key, _)| key == label)
+                    || !choice.chooses
+                    || (*kind == ModalKind::Box && !choice.environment.is_empty());
                 answered
-                    && ranges_over()
-                        .filter(enables)
+                    && outgoing
+                        .iter()
+                        .filter(|t| t.is_controllable(plant) && t.label_key() == *label)
                         .all(|t| position_of(t.target(), *target).is_some_and(&wins))
             })
         };
@@ -644,34 +663,32 @@ pub(super) fn parity_core(
                 .and_then(|q| game.positions.get(q));
             match guard.control {
                 Control::Controllable => {
-                    // The labels the box ranges over, in the order the game numbered them.
-                    let mut labels: Vec<Vec<usize>> = Vec::new();
-                    for i in in_guard.iter().copied().filter(|i| is_controllable(*i)) {
-                        if let Some(k) = key(i)
-                            && !labels.contains(&k)
-                        {
-                            labels.push(k);
-                        }
-                    }
+                    // The labels the step lets the controller choose, in the order the game
+                    // numbered them, and those it ranges over.
+                    let (Choice { labels, .. }, ranges) = choice_of(guard, *target);
                     // The strategy's label; none where it waits or the box has none.
                     let label = chosen
                         .filter(|c| c.choice != 0 && c.choice != WAIT)
                         .and_then(|c| usize::try_from(c.choice).ok())
-                        .and_then(|k| labels.get(k.checked_sub(1)?).cloned());
+                        .and_then(|k| labels.get(k.checked_sub(1)?).map(|(key, _)| key.clone()));
                     let label = match &common {
                         Some(None) => None,
-                        Some(Some(one)) if labels.contains(one) => Some(one.clone()),
+                        Some(Some(one)) if labels.iter().any(|(key, _)| key == one) => {
+                            Some(one.clone())
+                        }
                         _ => label,
                     };
-                    ranged.extend(labels);
                     if let Some(label) = &label {
                         wanted.insert(label.clone());
                     }
-                    for i in in_guard {
-                        if !is_controllable(i) || (label.is_some() && key(i) == label) {
+                    for i in 0..outgoing.len() {
+                        let serves = key(i)
+                            .is_some_and(|k| label.as_ref() == Some(&k) || !ranges.contains(&k));
+                        if !is_controllable(i) || serves {
                             follows.push((i, *target));
                         }
                     }
+                    ranged.extend(ranges);
                 }
                 // A plain diamond asks for one move into its target: one the controller
                 // already keeps, else the move the strategy takes, whose label is then kept.

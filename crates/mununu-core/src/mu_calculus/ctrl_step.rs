@@ -9,59 +9,117 @@
 //!
 //! | operator | true at a state where |
 //! |---|---|
-//! | `[(ctrl = controllable)] p` | every environment move leads to `p`, and: no controllable move, or one controllable label whose outcomes are all in `p`, or a move that cannot be withheld to wait for (mununu#1469, mununu#1485) |
-//! | `<(ctrl = controllable)> p` | every environment move leads to `p`, and a step is taken: one controllable label whose outcomes are all in `p`, or there are only environment moves, at least one (mununu#1521) |
+//! | `[(ctrl = controllable)] p` | every environment move leads to `p`, and: nothing to choose, or a good label, or an environment move to wait for (mununu#1469, mununu#1485) |
+//! | `<(ctrl = controllable)> p` | every environment move leads to `p`, and a step is taken: a good label, or nothing to choose and at least one environment move (mununu#1521) |
 //! | `<(ctrl = environment)> p` | `[(ctrl = controllable)] !p` is false |
 //! | `[(ctrl = environment)] p` | `<(ctrl = controllable)> !p` is false |
 //!
-//! The other filters of the guard (labels, state conditions) say which transitions the step is
-//! about: one outside them is not there for the step. The move to wait for is the exception: any
-//! move of the state that the controller cannot withhold keeps the plant running.
+//! The other filters of the guard limit the controller's choice and nothing else (mununu#1538):
 //!
-//! The readers: the 2-valued and the 3-valued evaluator ([`ctrl_step`]), the parity game
-//! ([`may_leave_it_to_the_environment`]; its positions play the same choice move by move), and the
-//! check of a controller on the plant (`context/enforcement.rs`, which reads the moves a
-//! controller keeps). The exact two-player engine on RTL
+//! - `labels`, `req_next`, `forb_next`: a **good label** is a controllable one whose every outcome
+//!   passes them and is in `p`. The plant picks the outcome, so one outcome outside them spoils
+//!   the label. There is **nothing to choose** where no controllable move passes them. An
+//!   environment move is asked to lead to `p` whether or not it passes them.
+//! - `req_cur`, `forb_cur` are about the state, not about a move: where they fail the step is not
+//!   asked for, so both boxes are true and both diamonds false ([`not_asked_here`]).
+//!
+//! The readers: the 2-valued and the 3-valued evaluator ([`ctrl_step`]), the parity game and the
+//! controller built from it ([`may_leave_it_to_the_environment`], [`Choice`]; the positions play
+//! the same choice move by move), and the check of a controller on the plant
+//! (`context/enforcement.rs`, which reads the moves a controller keeps). The exact two-player engine on RTL
 //! (`adapter/btor2/symbolic_bitblast.rs`) plays one step of a design as an input of the
 //! environment and then one of the controller; what that has in common with this is said there.
 //!
 //! engine: none of its own; a pure function of the transitions of one state.
 
 use super::trit::Trit;
-use super::{Control, ModalKind};
+use super::{Control, Guard, ModalKind, move_passes_the_filters, state_condition_holds};
+use crate::clts::{Clts, IdStorage, StateId};
+
+/// The answer of a modality at a state where `req_cur` or `forb_cur` fails: the step is not asked
+/// for there. `None` where they hold.
+pub(crate) fn not_asked_here<S: IdStorage, L: IdStorage>(
+    kind: ModalKind,
+    guard: &Guard,
+    state: StateId<S>,
+    clts: &Clts<S, L>,
+) -> Option<bool> {
+    (!state_condition_holds(state, guard, clts)).then_some(kind == ModalKind::Box)
+}
 
 /// May the controller answer the step by enabling none of its own moves?
 ///
-/// `controllable`, `environment`: whether the state has such a move inside the guard. `waits`:
-/// whether the state has any move the controller cannot withhold.
+/// `chooses`: whether the guard leaves the controller a move to choose. `environment`: whether
+/// the state has a move the controller cannot withhold.
 ///
-/// In the box it may where it has nothing to enable or something to wait for; in the diamond, which
-/// asks for a step that is taken, only where the environment's moves are all there is.
+/// In the box it may where it has nothing to choose or something to wait for; in the diamond, which
+/// asks for a step that is taken, only where it has nothing to choose and the environment moves.
 pub(crate) fn may_leave_it_to_the_environment(
     kind: ModalKind,
-    controllable: bool,
+    chooses: bool,
     environment: bool,
-    waits: bool,
 ) -> bool {
     match kind {
-        ModalKind::Box => !controllable || waits,
-        ModalKind::Diamond => !controllable && environment,
+        ModalKind::Box => !chooses || environment,
+        ModalKind::Diamond => !chooses && environment,
+    }
+}
+
+/// What the controller can choose at one state of a model: the one reading of a `ctrl` guard's
+/// filters for the readers that play the step label by label.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Choice {
+    /// The labels (as [`crate::clts::Transition::label_key`]) whose every outcome passes the
+    /// filters, in the order the state lists them, each with its transitions (as indices of
+    /// `clts.outgoing(state)`).
+    pub labels: Vec<(Vec<usize>, Vec<usize>)>,
+    /// Some controllable move passes the filters, so there is a choice to make, also where
+    /// another outcome spoils every label.
+    pub chooses: bool,
+    /// The environment's moves (indices of `clts.outgoing(state)`), none left out.
+    pub environment: Vec<usize>,
+}
+
+impl Choice {
+    pub(crate) fn at<S: IdStorage, L: IdStorage>(
+        state: StateId<S>,
+        guard: &Guard,
+        clts: &Clts<S, L>,
+    ) -> Self {
+        let mut choice = Choice::default();
+        let mut spoiled: Vec<Vec<usize>> = Vec::new();
+        for (index, transition) in clts.outgoing(state).iter().enumerate() {
+            if !transition.is_controllable(clts) {
+                choice.environment.push(index);
+                continue;
+            }
+            let key = transition.label_key();
+            if move_passes_the_filters(transition, guard, clts) {
+                choice.chooses = true;
+            } else if !spoiled.contains(&key) {
+                spoiled.push(key.clone());
+            }
+            match choice.labels.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, moves)) => moves.push(index),
+                None => choice.labels.push((key, vec![index])),
+            }
+        }
+        choice.labels.retain(|(key, _)| !spoiled.contains(key));
+        choice
     }
 }
 
 /// What one state offers for a controllable step into a set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Offers {
-    /// There is an environment move inside the guard.
-    environment: bool,
-    /// Every environment move inside the guard leads into the set.
-    environment_good: bool,
-    /// There is a controllable move inside the guard.
-    controllable: bool,
-    /// One controllable label has all its outcomes in the set.
-    label_good: bool,
     /// The state has a move the controller cannot withhold.
-    waits: bool,
+    environment: bool,
+    /// Every one of them leads into the set.
+    environment_good: bool,
+    /// There is a controllable move that passes the filters.
+    chooses: bool,
+    /// Every outcome of one controllable label passes the filters and is in the set.
+    label_good: bool,
 }
 
 /// Does the controller bring the step into the set? `[(ctrl = controllable)]` and
@@ -69,15 +127,10 @@ struct Offers {
 fn controller_takes_the_step(kind: ModalKind, offers: Offers) -> bool {
     offers.environment_good
         && (offers.label_good
-            || may_leave_it_to_the_environment(
-                kind,
-                offers.controllable,
-                offers.environment,
-                offers.waits,
-            ))
+            || may_leave_it_to_the_environment(kind, offers.chooses, offers.environment))
 }
 
-/// One transition of a state, inside the guard of the step.
+/// One transition of a state where the guard's `req_cur` and `forb_cur` hold.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EdgeFacts {
     /// The controller owns the transition. Otherwise it is the environment's.
@@ -90,6 +143,11 @@ pub(crate) struct EdgeFacts {
     pub reaches_must: bool,
     /// It possibly leads into the set.
     pub reaches_may: bool,
+    /// It surely passes the guard's filters on a move (`labels`, `req_next`, `forb_next`). For
+    /// `ctrl = all` that is every transition given; otherwise it is asked of the controller's.
+    pub passes_must: bool,
+    /// It possibly passes them.
+    pub passes_may: bool,
 }
 
 impl EdgeFacts {
@@ -125,23 +183,26 @@ fn not(answer: Trit) -> Trit {
     }
 }
 
-/// The answer of a modal step at one state, from its transitions inside the guard.
+/// The answer of a modal step at one state where the guard's state condition holds: from its
+/// transitions inside the guard for `ctrl = all`, and from all its transitions for a player.
 ///
-/// `waits` = (surely, possibly): whether the state has a move the controller cannot withhold,
-/// inside the guard or not. Where every transition is surely there and every target decided (the
-/// 2-valued evaluation), the answer is definite.
+/// `stops_well`: the controller may stop the plant here and the stop serves the step
+/// (`EvaluationOptions::controller_may_idle`), which is one more thing to wait for. Where every
+/// transition is surely there and every target decided (the 2-valued evaluation), the answer is
+/// definite.
 ///
 // SOUNDNESS: a definite answer is the answer of every completion of the edges (each may-only
 // edge there or not, each undecided target good or bad); `unknown` may be weaker than needed.
-// The law grows with every field of `Offers` but `controllable`, in which it falls, so reading
-// each field at its worst over the completions gives a lower bound and at its best an upper one.
-// Exhaustive over the completions of every state of up to three edges, for the four operators:
+// The law grows with every field of `Offers` but `chooses`, in which it falls, so reading each
+// field at its worst over the completions gives a lower bound and at its best an upper one.
+// Exhaustive over the completions of every state of up to three edges, each of the controller's
+// passing the filters or not, for the four operators:
 // `x1521_a_definite_ctrl_step_is_the_step_of_every_completion`.
 pub(crate) fn ctrl_step(
     kind: ModalKind,
     control: Control,
     edges: &[EdgeFacts],
-    waits: (bool, bool),
+    stops_well: bool,
 ) -> Trit {
     match control {
         // No player: some transition, or every transition.
@@ -160,13 +221,19 @@ pub(crate) fn ctrl_step(
         }
         Control::Environment => {
             let (dual, edges) = negated(kind, edges);
-            not(ctrl_step(dual, Control::Controllable, &edges, waits))
+            not(ctrl_step(dual, Control::Controllable, &edges, stops_well))
         }
         Control::Controllable => {
             let of =
                 |controllable: bool| edges.iter().filter(move |e| e.controllable == controllable);
             let label_good = |def: bool| {
-                let good = |e: &EdgeFacts| if def { e.reaches_must } else { e.reaches_may };
+                let good = |e: &EdgeFacts| {
+                    if def {
+                        e.passes_must && e.reaches_must
+                    } else {
+                        e.passes_may && e.reaches_may
+                    }
+                };
                 of(true).any(|e| {
                     good(e)
                         && (e.is_must || !def)
@@ -178,21 +245,20 @@ pub(crate) fn ctrl_step(
             let worst = Offers {
                 environment: of(false).any(|e| e.is_must),
                 environment_good: of(false).all(|e| e.reaches_must),
-                controllable: of(true).next().is_some(),
+                chooses: of(true).any(|e| e.passes_may),
                 label_good: label_good(true),
-                waits: waits.0,
             };
             let best = Offers {
                 environment: of(false).any(|e| e.reaches_may),
                 environment_good: of(false).all(|e| !e.is_must || e.reaches_may),
-                controllable: of(true).any(|e| e.is_must),
+                chooses: of(true).any(|e| e.is_must && e.passes_must),
                 label_good: label_good(false),
-                waits: waits.1,
             };
-            trit(
-                controller_takes_the_step(kind, worst),
-                controller_takes_the_step(kind, best),
-            )
+            let takes = |offers: Offers| {
+                let stop = stops_well && kind == ModalKind::Box && offers.environment_good;
+                stop || controller_takes_the_step(kind, offers)
+            };
+            trit(takes(worst), takes(best))
         }
     }
 }
@@ -209,37 +275,33 @@ fn trit(surely: bool, possibly: bool) -> Trit {
 
 /// What [`ctrl_step`] answers for a `ctrl` guard, whichever player owns which move, in a state
 /// where a label stands for the moves of both
-/// ([`crate::clts::CltsBuilder::set_label_of_both_players`]). `edges` are the transitions inside
-/// the guard; `all_inside` says that they are all the transitions of the state.
+/// ([`crate::clts::CltsBuilder::set_label_of_both_players`]). `edges` are all the transitions of
+/// the state, as in [`ctrl_step`].
 ///
-/// The controller takes the step surely where every transition is inside the guard and good, and
-/// (in the diamond) there surely is one. It surely does not where no transition can be good: in
-/// the diamond at once, in the box where the step surely is asked for a move.
+/// The controller takes the step surely where every transition surely passes the filters and is
+/// good, and (in the diamond) there surely is one. It surely does not where no transition can be
+/// good: in the diamond at once, in the box where there surely is a move that passes the filters
+/// (whoever owns it, the step then asks for a good one).
 ///
 // SOUNDNESS: under every split of the moves, a step that only meets good transitions is won by
-// the player that wants it, and one that meets none is lost. The split may also be inside one
-// step (the environment picks its inputs, then the controller its own). Measured on every 1-bit
-// design with one input of each player: `x1519_a_ctrl_step_over_a_cube_is_right_for_every_design`.
-pub(crate) fn step_of_both_players(
-    kind: ModalKind,
-    control: Control,
-    edges: &[EdgeFacts],
-    all_inside: bool,
-) -> Trit {
+// the player that wants it, and one that meets none is lost. Every split of up to three edges,
+// with the filters: `x1538_a_step_of_both_players_is_the_step_of_every_split`. The split may also
+// be inside one step (the environment picks its inputs, then the controller its own). Measured on
+// every 1-bit design with one input of each player:
+// `x1519_a_ctrl_step_over_a_cube_is_right_for_every_design`.
+pub(crate) fn step_of_both_players(kind: ModalKind, control: Control, edges: &[EdgeFacts]) -> Trit {
     if control == Control::Environment {
         let (dual, edges) = negated(kind, edges);
-        return not(step_of_both_players(
-            dual,
-            Control::Controllable,
-            &edges,
-            all_inside,
-        ));
+        return not(step_of_both_players(dual, Control::Controllable, &edges));
     }
     let surely_moves = edges.iter().any(|e| e.is_must);
-    let good = all_inside && edges.iter().all(|e| e.reaches_must);
+    let good = edges.iter().all(|e| e.passes_must && e.reaches_must);
     let bad = !edges.iter().any(|e| e.reaches_may);
     let (surely, surely_not) = match kind {
-        ModalKind::Box => (good, bad && all_inside && surely_moves),
+        ModalKind::Box => (
+            good,
+            bad && edges.iter().any(|e| e.is_must && e.passes_must),
+        ),
         ModalKind::Diamond => (good && surely_moves, bad),
     };
     trit(surely, !surely_not)
@@ -307,13 +369,13 @@ mod tests {
                         is_must: true,
                         reaches_must: good != complement,
                         reaches_may: good != complement,
+                        passes_must: true,
+                        passes_may: true,
                     })
                     .collect()
             };
-            let waits = moves.iter().any(|m| !m.0);
-            let at = |kind, control, complement| {
-                ctrl_step(kind, control, &edges(complement), (waits, waits))
-            };
+            let at =
+                |kind, control, complement| ctrl_step(kind, control, &edges(complement), false);
             let trit = |b: bool| if b { Trit::True } else { Trit::False };
             use Control::{Controllable, Environment};
             use ModalKind::{Box, Diamond};

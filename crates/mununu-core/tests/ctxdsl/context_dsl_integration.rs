@@ -446,9 +446,14 @@ context sync_guard_demo {
     }
 
     mu_formulas {
-        // Real-world style invariant: under controllable `step` actions, the system
-        // can stay in safe states forever (controller never chooses a bad `step`).
+        // Every `step` stays in the safe states; `fault` is not asked about.
         formula safe_under_step {
+            over System;
+            body = nu X. (is_safe and [ ( labels = {step} ) ] X);
+        }
+        // The controller keeps the system in the safe states by `step`: it cannot, because
+        // `fault` is the environment's move, in or out of the filter (mununu#1538).
+        formula kept_safe_by_step {
             over System;
             body = nu X. (is_safe and [ ( labels = {step}, ctrl = controllable ) ] X);
         }
@@ -475,11 +480,23 @@ context sync_guard_demo {
 
     assert!(
         result.get(safe.index()).is_some_and(|bit| *bit),
-        "Safe should satisfy the safety invariant under controllable step"
+        "Safe should satisfy the safety invariant under step"
     );
     assert!(
         !result.get(error.index()).is_some_and(|bit| *bit),
         "Error should not satisfy the safety invariant"
+    );
+
+    let kept = realized
+        .formulas
+        .get("kept_safe_by_step")
+        .expect("formula present");
+    let result = realized
+        .context
+        .evaluate_mu("System", &kept.formula, &env, None)?;
+    assert!(
+        result.not_any(),
+        "the environment's `fault` leaves the safe states"
     );
 
     Ok(())
