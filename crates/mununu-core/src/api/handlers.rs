@@ -2503,6 +2503,7 @@ fn sv_extract_sva_handler_impl(
                 kind: kind_str(t.kind),
                 formula: t.formula.clone(),
                 recoverability_companion: t.recoverability_companion.clone(),
+                clocking_events: report.events_as_written(&t.name),
             })
             .collect(),
         unsupported: report

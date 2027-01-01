@@ -5440,7 +5440,13 @@ fn render_extract_sva_text(report: &mununu_core::adapter::slang::translate::Tran
         report.total()
     );
     for t in &report.translated {
-        println!("  [{}] {}: {}", sva_kind_str(t.kind), t.name, t.formula);
+        let events = report.events_as_written(&t.name);
+        let on = if events.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", events.join(", "))
+        };
+        println!("  [{}] {}{on}: {}", sva_kind_str(t.kind), t.name, t.formula);
         if let Some(c) = &t.recoverability_companion {
             println!("        recoverability (AG EF): {c}");
         }
@@ -5486,6 +5492,7 @@ fn render_extract_sva_json(report: &mununu_core::adapter::slang::translate::Tran
                 "kind": sva_kind_str(t.kind),
                 "formula": t.formula,
                 "recoverability_companion": t.recoverability_companion,
+                "clocking_events": report.events_as_written(&t.name),
             })
         })
         .collect();

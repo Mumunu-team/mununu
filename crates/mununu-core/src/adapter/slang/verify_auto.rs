@@ -63,7 +63,7 @@ use std::collections::HashSet;
 use crate::adapter::btor2::cex_value::CexValue;
 use crate::adapter::btor2::kmts_lift::{MayEdgeInference, MustEdgeInference, PredicateSpec};
 use crate::adapter::btor2::predicate_expr::{CmpOp, PredicateExpr, parse_predicate_expr};
-use crate::adapter::slang::translate::SvaKind;
+use crate::adapter::slang::translate::{AttemptQuestions, SvaKind};
 use crate::adapter::yosys::YosysOptions;
 use crate::adapter::{AdapterError, AdapterErrorKind};
 use crate::mu_calculus::{Formula, Node};
@@ -755,6 +755,11 @@ pub const DROPPED_ASSUME: &str = "dropped-assume";
 /// caller asked for it, so it is no caveat.
 const IGNORED_ASSUME_REASON: &str = "ignored (--assumes ignore)";
 
+/// Why a `restrict property` is in [`AssumptionReport::unapplied`] under `--assumes check`.
+const RESTRICT_NOT_CHECKED_REASON: &str = "a `restrict property` constrains the run and is not a \
+     property to check, and `--assumes check` on `sv verify-auto` applies no constraint: run \
+     with `--assumes precondition` on `sv verify-auto` (the default) to have it applied";
+
 /// mununu#1339 — the `kind` of the note of a request that carried the older reset-gating
 /// switch, which has no effect.
 pub const GATE_RESET_IGNORED: &str = "gate-reset-ignored";
@@ -966,6 +971,28 @@ fn plan_assumptions(
     (rep, candidates)
 }
 
+/// `plan` with the `assume` statements that did not translate listed as not applied. Under
+/// `--assumes check` they are listed with the assertions that were not checked instead.
+fn with_untranslated_assumes(
+    mut plan: AssumptionReport,
+    extraction: &crate::adapter::slang::translate::TranslationReport,
+    mode: AssumeMode,
+) -> AssumptionReport {
+    if mode != AssumeMode::Check {
+        for u in extraction
+            .unsupported
+            .iter()
+            .filter(|u| u.kind == Some(SvaKind::Assume))
+        {
+            plan.unapplied.push((
+                u.label.clone().unwrap_or_else(|| u.name.clone()),
+                format!("did not translate: {}", u.reason),
+            ));
+        }
+    }
+    plan
+}
+
 /// [`plan_assumptions`] over the concurrent `assume property` statements alone.
 fn plan_concurrent_assumptions(
     ex: &mut crate::adapter::slang::translate::TranslationReport,
@@ -1015,6 +1042,14 @@ fn plan_concurrent_assumptions(
     };
     match mode {
         AssumeMode::Check => {
+            // A `restrict property` is never a check (IEEE 1800-2023 §16.14.4).
+            let restricts = std::mem::take(&mut ex.restricts);
+            ex.translated.retain(|t| !restricts.contains(&t.name));
+            rep.unapplied = assumes
+                .iter()
+                .filter(|a| restricts.contains(&a.name))
+                .map(|a| (display(a), RESTRICT_NOT_CHECKED_REASON.to_string()))
+                .collect();
             rep.exempt = exempt_rows(
                 "--assumes check on `sv verify-auto` applies no assumption: the modifier \
                      changed nothing",
@@ -1229,14 +1264,23 @@ pub(crate) fn finish_assumptions(report: &mut AutoVerifyReport) {
 /// | the statement did not translate (`did not translate: …`) | yes |
 /// | its form is not one the monitor applies (only `assume property (B)`, `A \|=> B`, a chain) | yes |
 /// | the monitor could not read it (a signal that is no signal of the model) | yes |
+/// | it is clocked on an edge the model has no state at, or under a condition mununu does not carry (mununu#1512) | yes |
 /// | `--assumes ignore` | no: the caller asked for the rows to be judged without it |
+/// | a `restrict property` under `--assumes check` | no: the same |
 /// | an immediate `assume` in procedural code | no: it has its own caveat, `dropped-immediate-assume`, with the same reading |
 ///
 /// Cases: `x1484_an_assumption_that_was_not_applied_is_a_caveat_and_the_summary_names_it`.
 fn dropped_assumptions(a: &AssumptionReport) -> Vec<(String, String)> {
     a.unapplied
         .iter()
-        .filter(|(_, why)| why != IGNORED_ASSUME_REASON && why != IMMEDIATE_ASSUME_REASON)
+        .filter(|(_, why)| {
+            ![
+                IGNORED_ASSUME_REASON,
+                IMMEDIATE_ASSUME_REASON,
+                RESTRICT_NOT_CHECKED_REASON,
+            ]
+            .contains(&why.as_str())
+        })
         .cloned()
         .collect()
 }
@@ -2896,8 +2940,137 @@ fn sampling_of(
     }
 }
 
+/// The clocking events of the row `name`, as an identity: two rows are on one clock when these
+/// are equal. An event on an expression is equal to none, itself included: its text is not kept.
+fn events_of(
+    extraction: &crate::adapter::slang::translate::TranslationReport,
+    name: &str,
+) -> std::collections::BTreeSet<(String, Option<String>)> {
+    extraction
+        .clocking_events
+        .iter()
+        .filter(|e| e.assertion == name)
+        .map(|e| {
+            let on_an_expression = e.signal.is_none().then(|| e.assertion.clone());
+            (e.written.clone(), on_an_expression)
+        })
+        .collect()
+}
+
+/// mununu#1256, mununu#1378, mununu#1512 — why the statement `name` is not read at the model's
+/// step: one of its clocking events is not an edge the model has a state at ([`sampling_of`]),
+/// or, on a model with no storage, it has several events, each with its own ticks. `None` when
+/// it is read. The one answer for every reader of the extraction: the rows of `sv verify-auto`
+/// ([`withhold_rows_off_the_model_edge`]) and the assumptions of every `sv` verb
+/// ([`assumptions_off_the_model_edge`]).
+fn off_the_model_edge(
+    extraction: &crate::adapter::slang::translate::TranslationReport,
+    name: &str,
+    clock_domains: &[crate::adapter::yosys::ClockDomain],
+) -> Option<(String, String)> {
+    let events = || {
+        extraction
+            .clocking_events
+            .iter()
+            .filter(|e| e.assertion == name)
+    };
+    if clock_domains.is_empty() && events_of(extraction, name).len() > 1 {
+        let written: Vec<&str> = events().map(|e| e.written.as_str()).collect();
+        return Some((
+            written.join("`, `"),
+            "the design has no storage, so its model steps on the one event of a property"
+                .to_string(),
+        ));
+    }
+    let off: Vec<(&str, String)> = events()
+        .filter_map(|e| match sampling_of(e, clock_domains) {
+            Sampling::AtAModelState => None,
+            Sampling::NotAModelState(model) => Some((e.written.as_str(), model)),
+        })
+        .collect();
+    let (_, model) = off.first()?;
+    let written: Vec<&str> = off.iter().map(|(w, _)| *w).collect();
+    Some((written.join("`, `"), model.clone()))
+}
+
+/// mununu#1512 — move every translated `assume` (and `restrict`) that does not sample where the
+/// model has a state out of the translated list, to the statements that did not translate, with
+/// its event and the reason. `true` when one was moved. Every verb that applies the assumptions
+/// of the source calls it before it reads them: `sv verify-auto` (and what is built on it),
+/// `sv verify-recoverability`, `sv verify-liveness`, `sv check-fsm`.
+///
+/// SOUNDNESS: an assumption at another instant says nothing of the model's states, and read at
+/// each of them it removes runs it allows (`@(negedge clk) !x` let `x` rise at a rising edge).
+/// Left out, the model has every run of the design under it and more, which each verb's reading
+/// of an assumption not applied accounts for. On a model with no storage nothing samples on a
+/// clock, so the step is the event of the assertions: an assumption on another one is left out.
+/// Test: `x1512_an_assumption_off_the_model_edge_is_not_applied`.
+pub(crate) fn assumptions_off_the_model_edge(
+    extraction: &mut crate::adapter::slang::translate::TranslationReport,
+    clock_domains: &[crate::adapter::yosys::ClockDomain],
+) -> bool {
+    use crate::adapter::slang::translate::UnsupportedAssertion;
+    let assumes =
+        |t: &&crate::adapter::slang::translate::TranslatedAssertion| t.kind == SvaKind::Assume;
+    // The step of a model with no storage: the event the rows are on, or, with no row that has
+    // one, the event the assumptions share.
+    let mut steps: std::collections::BTreeSet<_> = extraction
+        .translated
+        .iter()
+        .filter(|t| !assumes(t))
+        .map(|t| events_of(extraction, &t.name))
+        .filter(|e| !e.is_empty())
+        .collect();
+    if steps.is_empty() {
+        steps = extraction
+            .translated
+            .iter()
+            .filter(assumes)
+            .map(|t| events_of(extraction, &t.name))
+            .filter(|e| !e.is_empty())
+            .collect();
+    }
+    let mut off: Vec<(String, String, String)> = Vec::new();
+    for t in extraction.translated.iter().filter(assumes) {
+        let own = events_of(extraction, &t.name);
+        let why = off_the_model_edge(extraction, &t.name, clock_domains).or_else(|| {
+            let elsewhere =
+                clock_domains.is_empty() && !own.is_empty() && steps.iter().any(|s| *s != own);
+            elsewhere.then(|| {
+                let written: Vec<&str> = own.iter().map(|(w, _)| w.as_str()).collect();
+                (
+                    written.join("`, `"),
+                    "the design has no storage and other statements of it are on another event"
+                        .to_string(),
+                )
+            })
+        });
+        if let Some((written, model)) = why {
+            off.push((t.name.clone(), written, model));
+        }
+    }
+    for (name, written, model) in &off {
+        let Some(i) = extraction.translated.iter().position(|t| t.name == *name) else {
+            continue;
+        };
+        let t = extraction.translated.remove(i);
+        extraction.unsupported.push(UnsupportedAssertion {
+            name: t.name,
+            label: t.label,
+            kind: Some(SvaKind::Assume),
+            reason: crate::adapter::owner::mununu_limitation(
+                &format!(
+                    "the assumption is clocked on `{written}`, and {model}, where it says nothing"
+                ),
+                Some("an assumption clocked on an edge the design's storage is on is applied"),
+            ),
+        });
+    }
+    !off.is_empty()
+}
+
 /// mununu#1256, mununu#1378 — withhold every row whose clocking event is not an edge the
-/// model has a state at ([`sampling_of`]). The row leaves the translated list before any
+/// model has a state at ([`off_the_model_edge`]). The row leaves the translated list before any
 /// engine or monitor reads it and is reported with the assertions that were not checked,
 /// with the event and the reason.
 fn withhold_rows_off_the_model_edge(
@@ -2905,34 +3078,23 @@ fn withhold_rows_off_the_model_edge(
     unsupported: &mut Vec<(String, String)>,
     clock_domains: &[crate::adapter::yosys::ClockDomain],
 ) {
-    let events = std::mem::take(&mut extraction.clocking_events);
-    extraction.translated.retain(|t| {
-        let off: Vec<(&str, String)> = events
-            .iter()
-            .filter(|e| e.assertion == t.name)
-            .filter_map(|e| match sampling_of(e, clock_domains) {
-                Sampling::AtAModelState => None,
-                Sampling::NotAModelState(model) => Some((e.written.as_str(), model)),
-            })
-            .collect();
-        let Some((_, model)) = off.first() else {
-            return true;
+    let rows = std::mem::take(&mut extraction.translated);
+    for t in rows {
+        let Some((written, model)) = off_the_model_edge(extraction, &t.name, clock_domains) else {
+            extraction.translated.push(t);
+            continue;
         };
-        let written: Vec<&str> = off.iter().map(|(w, _)| *w).collect();
         unsupported.push((
             t.name.clone(),
             crate::adapter::owner::mununu_limitation(
                 &format!(
-                    "the property is clocked on `{}`, and {model}, where this property does \
-                     not sample, so the property was not checked",
-                    written.join("`, `")
+                    "the property is clocked on `{written}`, and {model}, where this property \
+                     does not sample, so the property was not checked"
                 ),
                 Some("a property clocked on an edge the design's storage is on is checked"),
             ),
         ));
-        false
-    });
-    extraction.clocking_events = events;
+    }
 }
 
 /// A state cell with no `init` line is free at cycle 0: the design neither initialises it nor
@@ -6814,7 +6976,10 @@ pub(crate) fn prepare_model(
     // Phase 4 — `assume` statements: split off, guarantees relativized (the monitor itself is
     // emitted below, once the expressions it reads are minted); a row whose annotation head says
     // `assumes=ignore` keeps its formula.
-    let (assumption_report, assume_candidates) =
+    // mununu#1512 — the edge an assumption is on is compared with the model's once there is a
+    // model: the plan is made again, from the extraction as it was, if one is off it.
+    let mut unplanned = extraction.clone();
+    let (assumption_report, mut assume_candidates) =
         plan_assumptions(&mut extraction, opts.assume_mode, &ann_scan.assume_exempt);
 
     // Validate `--param` override names against the design's declared parameters
@@ -6882,20 +7047,7 @@ pub(crate) fn prepare_model(
             })
             .map(|u| (u.name.clone(), u.reason.clone()))
             .collect(),
-        assumptions: {
-            let mut a = assumption_report;
-            if opts.assume_mode != AssumeMode::Check {
-                for u in extraction
-                    .unsupported
-                    .iter()
-                    .filter(|u| u.kind == Some(SvaKind::Assume))
-                {
-                    a.unapplied
-                        .push((u.name.clone(), format!("did not translate: {}", u.reason)));
-                }
-            }
-            a
-        },
+        assumptions: with_untranslated_assumes(assumption_report, &extraction, opts.assume_mode),
         diagnostics: ModelDiagnostics {
             written_formulas: written_formulas_of(&extraction.translated),
             template_forms: ann_scan.template_forms.clone(),
@@ -6962,6 +7114,16 @@ pub(crate) fn prepare_model(
     // box, a cut net, no driver) is a note the reader sees; the rebuild below keeps it (a kind
     // it does not regenerate).
     report.notes.extend(clock_root_notes(&clock_domains));
+    if opts.assume_mode != AssumeMode::Check
+        && assumptions_off_the_model_edge(&mut unplanned, &clock_domains)
+    {
+        extraction = unplanned;
+        let (plan, candidates) =
+            plan_assumptions(&mut extraction, opts.assume_mode, &ann_scan.assume_exempt);
+        assume_candidates = candidates;
+        report.assumptions = with_untranslated_assumes(plan, &extraction, opts.assume_mode);
+        report.diagnostics.written_formulas = written_formulas_of(&extraction.translated);
+    }
     withhold_rows_off_the_model_edge(&mut extraction, &mut report.unsupported, &clock_domains);
     report.diagnostics.blackboxed_modules = blackboxed_modules;
     report.diagnostics.auto_provided_stubs = auto_provided_stubs;
@@ -8298,11 +8460,18 @@ fn constant_condition(condition: &str) -> Option<bool> {
 /// Round 6 (the rulings of 2026-12-31) — the question is whether an ATTEMPT can complete
 /// un-aborted where it could fail, not whether some cycle is enabled. Between the two
 /// questions above a third is asked, of a property that has one (`attempt_questions`,
-/// [`crate::adapter::slang::translate::TranslationReport::attempt_never_completes`]: the
+/// [`crate::adapter::slang::translate::AttemptQuestions::never_completes`]: the
 /// assertion with every block of its body `false`): *is the condition true at a cycle each
 /// attempt looks at?* Holds: every attempt is aborted before its end (`disable iff (tog)
 /// go |=> st != 3` with `tog` toggling every clock: an enabled cycle is reachable, and no
 /// attempt has two in a row), so the row is `unknown`. No answer: `unknown`, not decided.
+///
+/// mununu#1508 — a fourth, when the third does not hold and the assertion is an implication
+/// over more than one cycle: *is each attempt that matches the antecedent aborted before its
+/// consequent is decided?* Holds, with a match in some reachable state: the consequent was
+/// never checked, so the row is `unknown`. With no match at all the row is left to
+/// [`check_assertion_antecedents`], which says that. No answer: the row stays as it is with a
+/// [`MATCH_ABORTED_NOT_DECIDED`] note, as that check does with a question of the same shape.
 ///
 /// And a row that keeps its HOLDS is asked a last question: *is the assertion enabled in a
 /// bounded number of cycles only?* (`AF AG condition`, on the runs the row is judged on).
@@ -8315,6 +8484,7 @@ fn constant_condition(condition: &str) -> Option<bool> {
 /// |---|---|---|
 /// | the condition is true at every reachable cycle | 1 | `unknown` |
 /// | each attempt meets the condition at one of its cycles | 3 | `unknown` |
+/// | each attempt that matches the antecedent meets it before the consequent is decided | 4 | `unknown` |
 /// | the body cannot fail in any state at which it is enabled | 2 | `unknown`, the reason says that |
 /// | the assertion is enabled in the first N cycles only | the last | `holds`, noted with N |
 /// | a register the condition reads is set in the cycle of the failure (`disable iff (lk_q)`, `lk_q` true exactly when `st == 3`) | the assertion without its disable (`without_disable`) | `holds`, strict `holds`, with an informational [`DISABLE_MASKS_FAILURES`] note (the ruling of 2026-12-31): the masked failure is what a reset or a flush under a `disable iff` also is |
@@ -8346,7 +8516,7 @@ fn check_disables_by_reachability(
     report: &mut AutoVerifyReport,
     model_btor2: &str,
     property_disables: &[(String, String)],
-    attempt_questions: &[(String, String)],
+    attempt_questions: &[AttemptQuestions],
     without_disable: &[(String, String)],
     config_values: &[(String, u64)],
     opts: &VerifyAutoOptions,
@@ -8432,26 +8602,64 @@ fn check_disables_by_reachability(
             Ok(false) => {
                 let under_assumptions = report.properties[idx].formula.contains(ASSUME_OK_SYMBOL);
                 // Question 3: can an attempt run to its end un-aborted?
-                let attempt = attempt_questions
-                    .iter()
-                    .find(|(name, _)| name == property)
-                    .and_then(|(_, question)| {
-                        let question = substitute_config_in_formula(question, &held);
-                        if under_assumptions {
-                            super::assume_guarantee::relativize(&question, ASSUME_OK_SYMBOL, false)
-                                .ok()
-                        } else {
-                            Some(question)
-                        }
-                    });
-                let third = match attempt {
+                let attempt = attempt_questions.iter().find(|q| q.property == *property);
+                let on_the_runs = |question: &str| {
+                    let question = substitute_config_in_formula(question, &held);
+                    if under_assumptions {
+                        super::assume_guarantee::relativize(&question, ASSUME_OK_SYMBOL, false).ok()
+                    } else {
+                        Some(question)
+                    }
+                };
+                let third = match attempt.and_then(|q| on_the_runs(&q.never_completes)) {
                     Some(question) => answers
                         .entry(question.clone())
                         .or_insert_with(|| decide_on_model(model_btor2, &question, opts))
                         .clone(),
                     None => Ok(false),
                 };
+                // Question 4: does an attempt that matches the antecedent get to its end?
+                let mut ask = |question: &str| -> Result<bool, String> {
+                    on_the_runs(question).map_or(Ok(false), |question| {
+                        answers
+                            .entry(question.clone())
+                            .or_insert_with(|| decide_on_model(model_btor2, &question, opts))
+                            .clone()
+                    })
+                };
+                let fourth = match attempt.and_then(|q| q.matched_never_completes.as_ref()) {
+                    Some((question, no_match)) if third == Ok(false) => {
+                        ask(question).and_then(|aborted| Ok(aborted && !ask(no_match)?))
+                    }
+                    _ => Ok(false),
+                };
+                if let Err(why) = &fourth
+                    && !report.notes.iter().any(|n| {
+                        n.kind == MATCH_ABORTED_NOT_DECIDED
+                            && n.property.as_deref() == Some(property.as_str())
+                    })
+                {
+                    report
+                        .notes
+                        .push(match_aborted_not_decided_note(property, condition, why));
+                }
                 match third {
+                    Ok(false) if fourth == Ok(true) => Some(format!(
+                        "NO MATCH IS CHECKED — this assertion stands under a `disable iff` whose \
+                         condition, `{condition}` as the property reads it, is true at some \
+                         cycle of every attempt that matches the antecedent (the condition left \
+                         of `|->` / `|=>`){}: the antecedent does match, and each time the \
+                         attempt is aborted before its consequent is decided. The consequent is \
+                         never checked, so the assertion holds whatever it says. To have it \
+                         checked, look at what makes the condition true between the match and \
+                         the consequent, or write the part of the condition that matters into \
+                         the property instead of the `disable iff`.",
+                        if under_assumptions {
+                            " on the runs that keep the applied assumptions"
+                        } else {
+                            ""
+                        }
+                    )),
                     Ok(true) => Some(format!(
                         "NO ATTEMPT COMPLETES — this assertion stands under a `disable iff` \
                          whose condition, `{condition}` as the property reads it, is true at \
@@ -8573,6 +8781,31 @@ fn check_disables_by_reachability(
         }
     }
     withhold_vacuous_passes(report);
+}
+
+/// The kind of [`match_aborted_not_decided_note`].
+pub const MATCH_ABORTED_NOT_DECIDED: &str = "disable-iff-match-not-decided";
+
+/// mununu#1508 — the note of an assertion that holds and for which it was not decided whether
+/// each attempt that matches its antecedent is aborted before the consequent is decided.
+fn match_aborted_not_decided_note(property: &str, condition: &str, why: &str) -> VerificationNote {
+    VerificationNote {
+        kind: MATCH_ABORTED_NOT_DECIDED.to_string(),
+        level: NoteLevel::Info,
+        summary: format!(
+            "`{property}`: it was not decided whether an attempt that matches the antecedent \
+             reaches its consequent with the `disable iff` condition (`{condition}` as the \
+             property reads it) false all the way."
+        ),
+        detail: format!(
+            "The HOLDS stands and is not shown to be checked by a completed attempt. The \
+             question was not answered ({why}). A larger per-property budget (`{}`) may let it \
+             be answered.",
+            crate::adapter::run_budget::PROPERTY_BUDGET_ENV
+        ),
+        items: Vec::new(),
+        property: Some(property.to_string()),
+    }
 }
 
 /// The kind of [`enabled_in_a_prefix_note`].
@@ -8836,7 +9069,7 @@ pub(crate) fn finish_fault_posture(
         report,
         &prepared.btor2,
         &prepared.extraction.property_disables,
-        &prepared.extraction.attempt_never_completes,
+        &prepared.extraction.attempt_questions,
         &prepared.extraction.without_disable,
         &prepared.applied_config_values,
         &planner_opts,
@@ -10649,7 +10882,7 @@ pub(crate) fn verify_auto_impl(
             &mut report,
             &btor2,
             &extraction.property_disables,
-            &extraction.attempt_never_completes,
+            &extraction.attempt_questions,
             &extraction.without_disable,
             &applied_config_values,
             opts,
@@ -22345,6 +22578,88 @@ module uart_tx(); endmodule"#;
         }
     }
 
+    /// mununu#1508 — the disable is true in a middle cycle of an attempt, through the verb on a
+    /// real lift: a two-stage pipeline that `flush` clears, one whose flush is broken, and a
+    /// machine every match of which meets the disable. `cnt` runs modulo 3.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1508_a_disable_in_a_middle_cycle_aborts_the_attempt() {
+        let source = "module mid (input logic clk, input logic rst_n, input logic vld, \
+                      input logic flush, output logic q);\n\
+                      \x20   logic v1, v2, b1, b2;\n\
+                      \x20   logic [1:0] st, cnt;\n\
+                      \x20   always_ff @(posedge clk)\n\
+                      \x20       if (!rst_n || flush) begin v1 <= 1'b0; v2 <= 1'b0; end\n\
+                      \x20       else begin v1 <= vld; v2 <= v1; end\n\
+                      \x20   always_ff @(posedge clk)\n\
+                      \x20       if (!rst_n) begin b1 <= 1'b0; b2 <= 1'b0; end\n\
+                      \x20       else begin b1 <= vld && !b2; b2 <= b1; end\n\
+                      \x20   always_ff @(posedge clk)\n\
+                      \x20       if (!rst_n) begin st <= 2'd0; cnt <= 2'd0; end\n\
+                      \x20       else begin\n\
+                      \x20           cnt <= (cnt == 2'd2) ? 2'd0 : cnt + 2'd1;\n\
+                      \x20           if (st == 2'd0) begin if (vld) st <= 2'd1; end\n\
+                      \x20           else if (st != 2'd3) st <= st + 2'd1;\n\
+                      \x20       end\n\
+                      \x20   assign q = v2 ^ b2 ^ st[0];\n\
+                      \x20   default clocking cb @(posedge clk); endclocking\n\
+                      \x20   p_pipe: assert property (disable iff (!rst_n || flush) vld |-> ##2 v2);\n\
+                      \x20   p_next: assert property (disable iff (!rst_n || flush) vld |=> ##1 v2);\n\
+                      \x20   p_bug: assert property (disable iff (!rst_n || flush) vld |-> ##2 b2);\n\
+                      \x20   p_all: assert property (disable iff (cnt == 2'd2) \
+                      vld |-> ##2 st == 2'd0);\n\
+                      \x20   p_match: assert property (disable iff (st == 2'd1) \
+                      st == 2'd0 && vld |-> ##3 st != 2'd3);\n\
+                      \x20   c_gap: cover property (disable iff (!rst_n || flush) v1 ##2 !v1);\n\
+                      \x20   c_none: cover property (disable iff (st == 2'd2) \
+                      st == 2'd1 ##2 st == 2'd3);\n\
+                      endmodule\n";
+        let sources = vec![("mid.sv".to_string(), source.to_string())];
+        let yopts = YosysOptions {
+            top: Some("mid".to_string()),
+            ..Default::default()
+        };
+        let report = verify_auto(
+            &sources,
+            &yopts,
+            &VerifyAutoOptions {
+                resets: vec![("rst_n".to_string(), 1)],
+                exact_symbolic: true,
+                ..Default::default()
+            },
+        )
+        .expect("verify_auto runs");
+        for (label, want) in [
+            ("p_pipe", "holds"),
+            ("p_next", "holds"),
+            ("p_bug", "violated"),
+            ("p_all", "unknown"),
+            ("p_match", "unknown"),
+            ("c_gap", "holds"),
+            ("c_none", "violated"),
+        ] {
+            let row = report
+                .properties
+                .iter()
+                .find(|p| p.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("no `{label}`: {:?}", report.properties));
+            assert_eq!(
+                row.outcome.label(),
+                want,
+                "{label}: {} {:?}",
+                row.formula,
+                row.bottom_reason
+            );
+            if want == "unknown" {
+                assert_eq!(
+                    row.bottom_reason.as_ref().map(BottomReason::tag),
+                    Some("never-checked-disable-iff"),
+                    "{label}"
+                );
+            }
+        }
+    }
+
     /// mununu#1465 — a failure that the `disable iff` covers in every cycle it happens is a
     /// `holds` with an informational note, through the verb on a real lift. `st` counts to 3 and
     /// stays, `lk` is set in the cycle `st` becomes 3; `p_masked` is written under `lk`,
@@ -24265,6 +24580,140 @@ module uart_tx(); endmodule"#;
         }
     }
 
+    /// mununu#1508 — a HOLDS says nothing when each attempt that matches the antecedent is
+    /// aborted before its consequent is decided. The machine goes 0 → 1 (on `go`) → 2 → 3 and
+    /// stays; the row is `(ANTE) |-> ##3 (CONS)` under a `disable iff`. What varies is where the
+    /// disable falls between the match and the consequent, and whether there is a match.
+    #[test]
+    fn x1508_a_holds_whose_every_match_is_aborted_is_withheld() {
+        const MODEL: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 go\n4 input 1 fl\n\
+             5 state 2 st\n6 zero 2\n7 one 2\n8 constd 2 2\n9 constd 2 3\n10 init 2 5 6\n\
+             11 eq 1 5 6\n12 eq 1 5 7\n13 ite 2 3 7 6\n14 ite 2 12 8 9\n15 ite 2 11 13 14\n\
+             16 next 2 5 15\n17 state 1 dead\n18 zero 1\n19 init 1 17 18\n\
+             20 next 1 17 17\n";
+        let row = |d: &str, ante: &str, cons: &str| {
+            format!(
+                "nu X. (((({d}) || (!({ante}))) || [] (({d}) || [] (({d}) || [] (({d}) || \
+                 ({cons}))))) && [] X)"
+            )
+        };
+        let opts = VerifyAutoOptions::default();
+        let start = "((st == 0) && go)";
+        // (case, disable, antecedent, consequent, the question when not the row's own,
+        //  the row's reason, the note)
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            bool,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "a middle cycle of each match",
+                "(st == 1)",
+                start,
+                "(st != 3)",
+                None,
+                Some("NO MATCH IS CHECKED"),
+                false,
+            ),
+            (
+                "the last cycle of each match",
+                "(st == 3)",
+                start,
+                "(st != 3)",
+                None,
+                Some("NO MATCH IS CHECKED"),
+                false,
+            ),
+            (
+                "some matches only",
+                "fl",
+                start,
+                "(st == 3)",
+                None,
+                None,
+                false,
+            ),
+            (
+                "no match",
+                "(st == 1)",
+                "dead",
+                "(st != 3)",
+                None,
+                None,
+                false,
+            ),
+            (
+                "not answered",
+                "fl",
+                start,
+                "(st == 3)",
+                Some("nu X. ((no_such_signal) && [] X)"),
+                None,
+                true,
+            ),
+        ];
+        for (case, d, ante, cons, question, withheld, noted) in cases {
+            let formula = row(d, ante, cons);
+            // The row is what the engine says, not what the test says.
+            assert_eq!(decide_on_model(MODEL, &formula, &opts), Ok(true), "{case}");
+            let mut report = AutoVerifyReport {
+                properties: vec![x1449_row("p", &formula, VerifyOutcome::Holds)],
+                ..Default::default()
+            };
+            let attempts = vec![AttemptQuestions {
+                property: "p".to_string(),
+                never_completes: row(d, "true", "false"),
+                matched_never_completes: Some((
+                    question.map_or_else(|| row(d, ante, "false"), String::from),
+                    format!("nu X. ((({d}) || (!({ante}))) && [] X)"),
+                )),
+            }];
+            let disables = vec![("p".to_string(), d.to_string())];
+            for pass in 1..=2 {
+                check_disables_by_reachability(
+                    &mut report,
+                    MODEL,
+                    &disables,
+                    &attempts,
+                    &[],
+                    &[],
+                    &opts,
+                );
+                let p = &report.properties[0];
+                assert_eq!(
+                    p.outcome.label(),
+                    if withheld.is_some() {
+                        "unknown"
+                    } else {
+                        "holds"
+                    },
+                    "{case}: {:?}",
+                    p.bottom_reason
+                );
+                let reason = p
+                    .bottom_reason
+                    .as_ref()
+                    .map(BottomReason::one_line)
+                    .unwrap_or_default();
+                assert!(reason.contains(withheld.unwrap_or("")), "{case}: {reason}");
+                assert_eq!(
+                    report
+                        .notes
+                        .iter()
+                        .filter(|n| n.kind == MATCH_ABORTED_NOT_DECIDED)
+                        .count(),
+                    usize::from(noted),
+                    "{case}, pass {pass}"
+                );
+            }
+        }
+    }
+
     /// mununu#1465 — a HOLDS under a `disable iff` is withheld when no reachable cycle has
     /// the assertion enabled, or when the disable is true wherever it could fail, whatever
     /// makes the condition true: decided by reachability on the model, not by folding the
@@ -24459,14 +24908,15 @@ module uart_tx(); endmodule"#;
                 .map(|p| (p.to_string(), condition.to_string()))
                 .collect();
             // The translator's question for `p`: the row with every block `false`.
-            let attempts = vec![(
-                "p".to_string(),
-                if case.contains("|=>") {
+            let attempts = vec![AttemptQuestions {
+                property: "p".to_string(),
+                never_completes: if case.contains("|=>") {
                     attempt_of_two(condition)
                 } else {
                     attempt_of_one(condition)
                 },
-            )];
+                matched_never_completes: None,
+            }];
             // A portfolio member leaves it to the planner.
             let mut member = report.clone();
             check_disables_by_reachability(
@@ -24573,8 +25023,8 @@ module uart_tx(); endmodule"#;
             );
             assert_eq!(report.notes.len(), once.notes.len(), "{case}: said once");
         }
-        // With no question from the translator (a body the per-block guard does not take)
-        // the toggling case is as it was: the third question is the only one that sees it.
+        // With no question from the translator the toggling case is as it was: the third
+        // question is the only one that sees it.
         let mut report = AutoVerifyReport {
             properties: vec![x1449_row("p", &two_cycles("tog"), VerifyOutcome::Holds)],
             ..Default::default()
@@ -24584,10 +25034,11 @@ module uart_tx(); endmodule"#;
         assert_eq!(report.properties[0].outcome.label(), "holds");
         // The third question not answered (a formula the engine does not read): withheld,
         // and the reason says it was not decided.
-        let unread = vec![(
-            "p".to_string(),
-            "nu X. ((no_such_signal) && [] X)".to_string(),
-        )];
+        let unread = vec![AttemptQuestions {
+            property: "p".to_string(),
+            never_completes: "nu X. ((no_such_signal) && [] X)".to_string(),
+            matched_never_completes: None,
+        }];
         check_disables_by_reachability(&mut report, &plain, &disables, &unread, &[], &[], &opts);
         assert_eq!(report.properties[0].outcome.label(), "unknown");
         let reason = report.properties[0]
@@ -28250,6 +28701,150 @@ endmodule
                     report.unsupported
                 );
             }
+        }
+    }
+
+    /// mununu#1512 — the clocking event and the enabling condition of a statement on a real
+    /// lift, through `sv verify-auto`. `st` counts 0, 1, 2 while `go`; the truth of each row is
+    /// read off that. An assumption that is not applied leaves the violation reported beside
+    /// the caveat, never a proof.
+    #[test]
+    #[ignore = "requires slang + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1512_an_event_and_a_condition_are_part_of_the_property() {
+        const HOLDS: &str = "holds";
+        const VIOLATED: &str = "violated";
+        // (the statements, the outcome of `p`; `None`: not checked, is an assumption dropped)
+        let cases: [(&str, Option<&str>, bool); 17] = [
+            // What the assertion says without its condition is false.
+            (
+                "p: assert property (@(posedge clk) st != 2'd2);",
+                Some(VIOLATED),
+                false,
+            ),
+            (
+                "p: assert property (@(posedge clk iff !go) !go);",
+                Some(HOLDS),
+                false,
+            ),
+            (
+                "always @(posedge clk) if (st == 2'd1) p: assert property (st == 2'd1);",
+                Some(HOLDS),
+                false,
+            ),
+            (
+                "always @(posedge clk) if (st == 2'd1) p: assert property (go |=> st == 2'd2);",
+                Some(HOLDS),
+                false,
+            ),
+            (
+                "always @(posedge clk) if (st == 2'd1) begin end else p: assert property (st != 2'd1);",
+                Some(HOLDS),
+                false,
+            ),
+            (
+                "p: cover property (@(posedge clk iff !go) go);",
+                Some(VIOLATED),
+                false,
+            ),
+            // What an assumption says without its condition proves `p`.
+            (
+                "m: assume property (@(posedge clk iff st == 2'd1) !go); p: assert property (@(posedge clk) st != 2'd1);",
+                Some(VIOLATED),
+                false,
+            ),
+            (
+                "m: assume property (@(posedge clk iff st == 2'd1) !go); p: assert property (@(posedge clk) st != 2'd2);",
+                Some(HOLDS),
+                false,
+            ),
+            (
+                "always @(posedge clk) if (st == 2'd1) m: assume property (!go); p: assert property (@(posedge clk) st != 2'd1);",
+                Some(VIOLATED),
+                false,
+            ),
+            (
+                "always @(posedge clk) if (st == 2'd1) m: assume property (!go); p: assert property (@(posedge clk) st != 2'd2);",
+                Some(HOLDS),
+                false,
+            ),
+            (
+                "m: restrict property (@(posedge clk) !go); p: assert property (@(posedge clk) st != 2'd1);",
+                Some(HOLDS),
+                false,
+            ),
+            // Not applied.
+            (
+                "m: assume property (@(negedge clk) !go); p: assert property (@(posedge clk) st != 2'd1);",
+                Some(VIOLATED),
+                true,
+            ),
+            (
+                "m: assume property (@(posedge go) !go); p: assert property (@(posedge clk) st != 2'd1);",
+                Some(VIOLATED),
+                true,
+            ),
+            (
+                "initial m: assume property (@(posedge clk) !go); p: assert property (@(posedge clk) st != 2'd1);",
+                Some(VIOLATED),
+                true,
+            ),
+            // Not checked.
+            (
+                "p: assert property (@(posedge clk iff go) go |=> st == 2'd1);",
+                None,
+                false,
+            ),
+            (
+                "initial p: assert property (@(posedge clk) st == 2'd0);",
+                None,
+                false,
+            ),
+            (
+                "p: cover property (@(posedge clk iff go) go ##1 st == 2'd2);",
+                None,
+                false,
+            ),
+        ];
+        for (statements, expected, dropped) in cases {
+            let source = format!(
+                "module ev (input logic clk, input logic rst_n, input logic go, \
+                 output logic [1:0] st);\n\
+                 always_ff @(posedge clk) if (!rst_n) st <= 2'd0;\n\
+                 else if (go && st != 2'd2) st <= st + 2'd1;\n{statements}\nendmodule\n"
+            );
+            let yopts = YosysOptions {
+                top: Some("ev".into()),
+                ..Default::default()
+            };
+            let opts = VerifyAutoOptions {
+                exact_symbolic: true,
+                resets: vec![("rst_n".to_string(), 1)],
+                ..Default::default()
+            };
+            let report = verify_auto(&[("ev.sv".into(), source)], &yopts, &opts)
+                .unwrap_or_else(|e| panic!("{statements}: {e}"));
+            let row = report
+                .properties
+                .iter()
+                .find(|r| r.label.as_deref() == Some("p"));
+            eprintln!(
+                "  {:?} dropped {:?} | {statements}",
+                row.map(|r| r.outcome.label()),
+                dropped_assumptions(&report.assumptions)
+            );
+            match (&expected, row) {
+                (Some(e), Some(r)) => {
+                    assert_eq!(*e, r.outcome.label(), "{statements}")
+                }
+                (None, None) => assert_eq!(report.unsupported.len(), 1, "{statements}"),
+                (e, r) => panic!("{statements}: expected {e:?}, got {r:?}"),
+            }
+            assert_eq!(
+                !dropped_assumptions(&report.assumptions).is_empty(),
+                dropped,
+                "{statements}: {:?}",
+                report.assumptions.unapplied
+            );
         }
     }
 
@@ -35106,6 +35701,112 @@ mod clock_root_note_tests {
         withhold_rows_off_the_model_edge(&mut ex, &mut unsupported, &[]);
         assert_eq!(ex.translated.len(), 3);
         assert!(unsupported.is_empty());
+    }
+
+    /// mununu#1512 — an `assume` (or `restrict`) is applied only at an edge the model has a
+    /// state at. The event of the assumption against every shape of the model's clock; on a
+    /// model with no storage, against the event of the rows. One left out is an assumption that
+    /// did not translate, under its label, and the plan made from what is left is a caveat.
+    #[test]
+    fn x1512_an_assumption_off_the_model_edge_is_not_applied() {
+        use crate::adapter::slang::translate::{ClockingEvent, EventEdge, TranslationReport};
+        const RISE: (EventEdge, &str) = (EventEdge::Rising, "@(posedge clk)");
+        const FALL: (EventEdge, &str) = (EventEdge::Falling, "@(negedge clk)");
+        const ANY: (EventEdge, &str) = (EventEdge::Either, "@(edge clk)");
+        type Event = (EventEdge, &'static str);
+        let extraction = |assert_on: Option<Event>, assume_on: &[Event]| {
+            let event = |assertion: &str, (edge, written): Event| ClockingEvent {
+                assertion: assertion.into(),
+                edge,
+                signal: Some("clk".into()),
+                written: written.into(),
+            };
+            let mut assume = translated_row("m_sva_1", "nu X. ((!(d)) && [] X)");
+            assume.kind = SvaKind::Assume;
+            assume.label = Some("quiet".into());
+            let mut events: Vec<_> = assert_on.map(|e| event("m_sva_0", e)).into_iter().collect();
+            events.extend(assume_on.iter().map(|e| event("m_sva_1", *e)));
+            TranslationReport {
+                translated: vec![
+                    translated_row("m_sva_0", "nu X. ((r == q) && [] X)"),
+                    assume,
+                ],
+                clocking_events: events,
+                ..Default::default()
+            }
+        };
+        let rising = vec![domain("clk", ClockRoot::Input)];
+        let falling = vec![ClockDomain {
+            posedge: false,
+            names: clock_names(&[("clk", false)]),
+            ..domain("clk", ClockRoot::Input)
+        }];
+        let both = vec![domain(
+            "clk",
+            ClockRoot::InputBothEdges {
+                falling_cells: 1,
+                fall_inputs: vec![],
+            },
+        )];
+        let merged = vec![rising[0].clone(), falling[0].clone()];
+        let none = Vec::new();
+        // (the model's clock, the assertion's event, the assumption's events, applied)
+        type Case<'c> = (&'c str, &'c [ClockDomain], Option<Event>, &'c [Event], bool);
+        let cases: [Case; 12] = [
+            ("rising", &rising, Some(RISE), &[RISE], true),
+            ("rising", &rising, Some(RISE), &[FALL], false),
+            ("rising", &rising, Some(RISE), &[ANY], false),
+            // Started on one edge of a block, clocked on the other.
+            ("rising", &rising, Some(RISE), &[RISE, FALL], false),
+            ("falling", &falling, Some(FALL), &[FALL], true),
+            ("falling", &falling, Some(FALL), &[RISE], false),
+            ("both edges", &both, Some(RISE), &[FALL], false),
+            // `--merge-clock-domains`: the lockstep model steps on both, with its caveat.
+            ("merged", &merged, Some(RISE), &[FALL], true),
+            ("no storage", &none, Some(FALL), &[FALL], true),
+            ("no storage", &none, Some(RISE), &[FALL], false),
+            ("no storage", &none, None, &[FALL], true),
+            ("no storage", &none, Some(RISE), &[RISE, FALL], false),
+        ];
+        for (model, domains, assert_on, assume_on, applied) in cases {
+            let what = format!("{model}: assert {assert_on:?}, assume {assume_on:?}");
+            let mut ex = extraction(assert_on, assume_on);
+            let moved = assumptions_off_the_model_edge(&mut ex, domains);
+            assert_eq!(moved, !applied, "{what}");
+            assert_eq!(
+                ex.translated.iter().any(|t| t.kind == SvaKind::Assume),
+                applied,
+                "{what}"
+            );
+            assert!(
+                ex.translated.iter().any(|t| t.name == "m_sva_0"),
+                "an assertion is not this function's to move: {what}"
+            );
+            let (plan, _) = plan_assumptions(&mut ex, AssumeMode::Precondition, &[]);
+            let plan = with_untranslated_assumes(plan, &ex, AssumeMode::Precondition);
+            let dropped = dropped_assumptions(&plan);
+            assert_eq!(dropped.is_empty(), applied, "{what}: {dropped:?}");
+            if let Some((name, why)) = dropped.first() {
+                assert_eq!(name, "quiet", "{what}");
+                for needle in ["the assumption is clocked on", "instead:", assume_on[0].1] {
+                    assert!(
+                        why.contains(needle) || assume_on.len() > 1,
+                        "{what}: {needle}: {why}"
+                    );
+                }
+            }
+        }
+        // `restrict property` under `--assumes check`: neither a row nor a constraint, and the
+        // caller asked for it, so no caveat.
+        let mut ex = extraction(Some(RISE), &[RISE]);
+        ex.restricts = vec!["m_sva_1".into()];
+        let (plan, _) = plan_assumptions(&mut ex, AssumeMode::Check, &[]);
+        assert_eq!(ex.translated.len(), 1);
+        assert_eq!(
+            plan.unapplied,
+            vec![("quiet".to_string(), RESTRICT_NOT_CHECKED_REASON.to_string())]
+        );
+        assert!(dropped_assumptions(&plan).is_empty());
     }
 
     #[test]

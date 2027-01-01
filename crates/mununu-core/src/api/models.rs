@@ -2497,6 +2497,9 @@ pub struct TranslatedAssertionView {
     pub formula: String,
     /// XL.2 `AG EF` recoverability companion — `Some` only for covers.
     pub recoverability_companion: Option<String>,
+    /// The clocking events the assertion is on (`@(posedge clk)`): one step of the formula is
+    /// one of these. A condition on the event or on the statement is in the formula already.
+    pub clocking_events: Vec<String>,
 }
 
 /// Roadmap J2 — `POST /api/v1/sv/plan` and `sv verify-auto --plan-only --json`: what a run of the
