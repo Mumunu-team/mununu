@@ -329,3 +329,36 @@ fn game_cegar_wp_does_not_scale_on_a_deep_attractor() {
     );
     assert_eq!(refs, 12, "the budget was exhausted");
 }
+
+/// mununu#1537 — the cube game keeps the rule of a `constraint` (whoever breaks it loses): with the
+/// state pinned its answer is the exact engine's, over the environment's input, the controller's,
+/// both and the state.
+#[test]
+fn x1537_the_cube_game_reads_a_constraint_as_the_exact_one() {
+    let f = parser::parse("mu X. ((st == 1) || <(ctrl = controllable)> X)").unwrap();
+    let p = preds(&[("st == 1", "st == 1")]);
+    let mut wins = 0;
+    for (name, base) in [("CTRL", CTRL), ("ENVBLK", ENVBLK)] {
+        for constraint in [
+            "20 not 1 3\n21 constraint 20\n",
+            "21 constraint 3\n",
+            "20 not 1 2\n21 constraint 20\n",
+            "20 and 1 2 3\n21 constraint 20\n",
+            "20 or 1 2 3\n21 constraint 20\n",
+            "20 not 1 4\n21 constraint 20\n",
+            "21 constraint 4\n",
+        ] {
+            let text = format!("{base}{constraint}");
+            let cube = kmts_two_player_verdict(&text, &f, &p, &["c"], MustSemantics::ForallExists)
+                .unwrap();
+            let exact = exact_two_player_verdict(&text, &f, &["c"]).unwrap();
+            let expected = match exact {
+                ExactVerdict::Holds => Trit::True,
+                _ => Trit::False,
+            };
+            assert_eq!(cube, expected, "{name} {constraint}");
+            wins += usize::from(exact == ExactVerdict::Holds);
+        }
+    }
+    assert!(wins > 2 && wins < 12, "{wins}");
+}

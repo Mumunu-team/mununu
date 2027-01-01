@@ -1704,13 +1704,18 @@ impl BddBitBlaster {
         };
 
         // P2.5-F — retain the concrete game pieces when a controllable partition was requested.
-        let game = controllable.map(|_| GamePieces {
-            a: a.clone(),
-            a_prime: a_prime.clone(),
-            reg_cube: reg_cube.clone(),
-            ctrl_cube,
-            env_cube,
-        });
+        let game = match controllable {
+            Some(_) => Some(GamePieces {
+                a: a.clone(),
+                a_prime: a_prime.clone(),
+                reg_cube: reg_cube.clone(),
+                constraint: self.constraint_bdd.clone(),
+                legal: oom(self.constraint_bdd.exists(&ctrl_cube))?,
+                ctrl_cube,
+                env_cube,
+            }),
+            None => None,
+        };
 
         Ok(AbstractRelation {
             num_predicates: k,
@@ -1787,6 +1792,10 @@ struct GamePieces {
     ctrl_cube: BDDFunction,
     /// Cube of the ENVIRONMENT (uncontrolled) input bits.
     env_cube: BDDFunction,
+    /// The `constraint` conjunction over `(x, i)`, and the environment moves the controller can
+    /// answer within it, `∃ctrl. constraint`: the rule of [`ExactModel::legal_environment_moves`].
+    constraint: BDDFunction,
+    legal: BDDFunction,
 }
 
 impl AbstractRelation {
@@ -1984,15 +1993,15 @@ impl AbstractRelation {
             .as_ref()
             .expect("cpre_controllable requires a game relation (abstract_game)");
         // The concrete controller-win region toward next-set `r_next` (over concrete x):
-        // `∀env. ∃ctrl. ∃p'. A'(x, ctrl, env, p') ∧ r_next(p')` = "the controller can step into r".
+        // `∀env. legal → ∃ctrl. constraint ∧ ∃p'. A'(x, ctrl, env, p') ∧ r_next(p')` = "the
+        // controller can step into r" (mununu#1537).
         let win = |r_next: &BDDFunction| -> Result<BDDFunction, String> {
             use oxidd::{BooleanFunctionQuant, BooleanOperator};
-            let reach =
-                oom(oom(g
-                    .a_prime
-                    .apply_exists(BooleanOperator::And, r_next, &self.next_cube))?
-                .exists(&g.ctrl_cube))?;
-            oom(reach.forall(&g.env_cube))
+            let step = oom(g
+                .a_prime
+                .apply_exists(BooleanOperator::And, r_next, &self.next_cube))?;
+            let reach = oom(oom(step.and(&g.constraint))?.exists(&g.ctrl_cube))?;
+            oom(oom(reach.or(&oom(g.legal.not())?))?.forall(&g.env_cube))
         };
         self.lift_game_win(
             g,
@@ -2009,13 +2018,15 @@ impl AbstractRelation {
             .game
             .as_ref()
             .expect("cpre_environment requires a game relation (abstract_game)");
-        // `∃env. ∀ctrl. ∃p'. A'(x, ctrl, env, p') ∧ r_next(p')`.
+        // `∃env. legal ∧ ∀ctrl. constraint → ∃p'. A'(x, ctrl, env, p') ∧ r_next(p')`.
         let win = |r_next: &BDDFunction| -> Result<BDDFunction, String> {
             use oxidd::{BooleanFunctionQuant, BooleanOperator};
             let step = oom(g
                 .a_prime
                 .apply_exists(BooleanOperator::And, r_next, &self.next_cube))?;
-            oom(oom(step.forall(&g.ctrl_cube))?.exists(&g.env_cube))
+            let answered = oom(step.or(&oom(g.constraint.not())?))?;
+            let forced = oom(oom(answered.forall(&g.ctrl_cube))?.and(&g.legal))?;
+            oom(forced.exists(&g.env_cube))
         };
         self.lift_game_win(
             g,
@@ -2908,6 +2919,10 @@ pub struct ExactModel {
     /// successor; `exact_bad_reachable` conjoins the same set into `bad`. Built lazily; `tt`
     /// for an unconstrained design, so the plain modalities are unchanged there.
     legal_next: std::cell::OnceCell<BDDFunction>,
+    /// mununu#1537 — states that the two-player steps count as lost for the controller although the
+    /// environment has no legal move there. `None`, the rule, everywhere but in the second question
+    /// of [`exact_two_player_win_needs_a_stuck_environment`].
+    stuck_loses: std::cell::RefCell<Option<BDDFunction>>,
     tt: BDDFunction,
     ff: BDDFunction,
     /// Fixpoint ITERATION budget — the total μ/ν fixpoint iterations across one
@@ -4311,6 +4326,7 @@ impl BddBitBlaster {
             env_next_cube,
             constraint: self.constraint_bdd.clone(),
             legal_next: std::cell::OnceCell::new(),
+            stuck_loses: std::cell::RefCell::new(None),
             tt: self.tt.clone(),
             ff: self.ff.clone(),
             iter_budget: fixpoint_iter_budget(),
@@ -4600,10 +4616,30 @@ impl ExactModel {
         oom(implies.forall(&self.input_cube))
     }
 
+    /// The environment moves that are legal: `{ (s, env) : ∃ ctrl. constraint(s, env, ctrl) }`.
+    ///
+    /// The rule for a `constraint` in a game (the maintainer's ruling of mununu#1537): whoever
+    /// breaks a constraint loses. The environment moves first, so an input of its own that the
+    /// controller cannot answer within the constraints is the environment's break, and it may not
+    /// be played. To a legal one the controller has to answer within the constraints. A
+    /// constraint over the inputs of both players needs no case of its own.
+    fn legal_environment_moves(&self) -> Result<BDDFunction, String> {
+        use oxidd::BooleanFunctionQuant;
+        oom(self.constraint.exists(&self.ctrl_cube))
+    }
+
+    /// The states where the environment has a legal move ([`Self::legal_environment_moves`]).
+    /// At any other state every input breaks a constraint, whatever the controller does: by the
+    /// rule the environment loses there, whatever the objective is.
+    fn environment_can_move(&self) -> Result<BDDFunction, String> {
+        use oxidd::BooleanFunctionQuant;
+        oom(self.legal_environment_moves()?.exists(&self.env_cube))
+    }
+
     /// P2.5-F — the CONTROLLABLE PREDECESSOR `CPre_ctrl(φ)`: the states from which the controller can
-    /// force the next state into `φ` against every environment move —
-    /// `{ s : ∀ env, ∃ ctrl, constraint(s, env, ctrl) ∧ next(s, env, ctrl) ∈ φ }`. This is the
-    /// two-player (synchronous, Mealy: environment moves, controller responds) analogue of
+    /// force the next state into `φ` against every legal environment move —
+    /// `{ s : ∀ env, legal(s, env) → ∃ ctrl, constraint(s, env, ctrl) ∧ next(s, env, ctrl) ∈ φ }`.
+    /// This is the two-player (synchronous, Mealy: environment moves, controller responds) analogue of
     /// [`Self::diamond_pre`], and the modal step of a controller-side game fixpoint. `Control::All`
     /// still uses `diamond_pre`; with no controllable inputs (`ctrl_cube = tt`) this degenerates to
     /// `box_pre` (the environment owns everything), the correct "controller cannot influence" reading.
@@ -4613,17 +4649,22 @@ impl ExactModel {
     /// **Against `mu_calculus::ctrl_step`, the meaning of a `ctrl` guard on labelled transitions.**
     /// There the two players own different transitions of a state and one of them is taken; here
     /// both have a part in every step: an input of the environment, then one of the controller.
-    /// Where every pair of inputs is a legal step the two ask the same question, "does the
-    /// controller bring the next state into `φ`": a state always has a step, and nobody can
+    /// Where the environment has a legal move the two ask the same question, "does the
+    /// controller bring the next state into `φ`": the state has a step, and nobody can
     /// decline it, so what tells `[(ctrl = controllable)]` from `<(ctrl = controllable)>` there
     /// (waiting for the environment, a state with no move) does not occur. Both kinds are then
     /// this operator, and both kinds of `ctrl = environment` are [`Self::cpre_environment`], its
-    /// negation dual, as the rulings on mununu#1521 ask.
-    ///
-    /// Under a `constraint` a state can have an environment input with no legal answer. The step
-    /// is then not forced and this operator is false, for either kind: the reading of the diamond.
-    /// The box of `ctrl_step` is true in a state with no move at all. Pinned by
+    /// negation dual, as the rulings on mununu#1521 ask. Pinned by
     /// `x1521_a_step_of_a_design_is_the_environments_move_then_the_controllers` (`tests/engine`).
+    ///
+    /// Where the environment has no legal move this operator is true for either kind: the
+    /// environment has lost. That differs from `<(ctrl = controllable)>` at a state with no
+    /// move, which nobody has broken a rule to reach.
+    ///
+    // SOUNDNESS: exact for the game of the rule in [`Self::legal_environment_moves`]. Against an
+    // enumeration of the game, for constraints over the environment's inputs, the controller's,
+    // both and the state, one and two of them, reach and recurrence:
+    // `x1537_whoever_breaks_a_constraint_loses`.
     pub fn cpre_controllable(&self, phi: &BDDFunction) -> Result<BDDFunction, String> {
         use oxidd::BooleanFunctionQuant;
         self.tick(3);
@@ -4633,52 +4674,57 @@ impl ExactModel {
         // next-frame choice for a lifted input (no look-ahead).
         let committed = oom(step.forall(&self.env_next_cube))?;
         let reachable = oom(committed.exists(&self.ctrl_cube))?;
-        // ∀env: the controller has such a response to every environment move.
-        oom(reachable.forall(&self.env_cube))
+        // ∀env: the controller has such a response to every legal environment move.
+        let answered = oom(reachable.or(&oom(self.legal_environment_moves()?.not())?))?;
+        let forced = oom(answered.forall(&self.env_cube))?;
+        match self.stuck_loses.borrow().as_ref() {
+            Some(stuck) => oom(forced.and(&oom(stuck.not())?)),
+            None => Ok(forced),
+        }
     }
 
     /// P2.5-F — the ENVIRONMENT PREDECESSOR `CPre_env(φ)`, the De Morgan dual of
     /// [`Self::cpre_controllable`]: the states from which the ENVIRONMENT can force `φ` against every
-    /// controllable move — `{ s : ∃ env, ∀ ctrl, constraint ⟹ next ∈ φ }`. Used for the environment
-    /// side of the game (e.g. extracting the counterstrategy region when the controller loses).
+    /// legal answer — `{ s : ∃ env, legal(s, env) ∧ ∀ ctrl, constraint ⟹ next ∈ φ }`. Used for the
+    /// environment side of the game (e.g. extracting the counterstrategy region when the controller
+    /// loses).
     pub fn cpre_environment(&self, phi: &BDDFunction) -> Result<BDDFunction, String> {
         use oxidd::BooleanFunctionQuant;
         self.tick(4);
-        // ∀ctrl: every controllable response leads (constraint-respecting) into φ.
-        let not_c = oom(self.constraint.not())?;
-        let implies = oom(not_c.or(&self.to_next(phi)?))?;
-        // mununu#661 — the dual order: the environment picks a lifted input's next-frame value
-        // AFTER seeing the controller's move (`∃env ∀ctrl ∃env_next`).
-        let after_ctrl = oom(implies.exists(&self.env_next_cube))?;
-        let forced = oom(after_ctrl.forall(&self.ctrl_cube))?;
-        // ∃env: some environment move imposes that.
-        oom(forced.exists(&self.env_cube))
+        // ∃env: some legal environment move imposes that.
+        let forced = oom(self.env_forcing_moves(phi)?.exists(&self.env_cube))?;
+        match self.stuck_loses.borrow().as_ref() {
+            Some(stuck) => oom(forced.or(stuck)),
+            None => Ok(forced),
+        }
     }
 
-    /// P2.5-F (strategy extraction) — the `(state, ctrl-input)` pairs from which, WHATEVER the
-    /// environment does, the controller's move lands the successor in `keep`: `∀env. constraint ∧ next ∈
-    /// keep`. `cpre_controllable(keep) = ctrl_forcing_moves(keep).∃ctrl`. A single state's slice,
-    /// projected onto the controllable inputs, is the controller's forced move there (env-oblivious /
-    /// positional; with no environment inputs it is the whole move).
+    /// P2.5-F (strategy extraction) — the `(state, ctrl-input)` pairs from which, WHATEVER legal move
+    /// the environment makes, the controller's move is legal and lands the successor in `keep`:
+    /// `∀env. legal → constraint ∧ next ∈ keep`. A single state's slice, projected onto the
+    /// controllable inputs, is the controller's forced move there (env-oblivious / positional; with
+    /// no environment inputs it is the whole move).
     pub fn ctrl_forcing_moves(&self, keep: &BDDFunction) -> Result<BDDFunction, String> {
         use oxidd::BooleanFunctionQuant;
         let step = oom(self.to_next(keep)?.and(&self.constraint))?;
         // mununu#661 — robust to the environment's next-frame choice for a lifted input too.
         let committed = oom(step.forall(&self.env_next_cube))?;
-        oom(committed.forall(&self.env_cube))
+        let answers = oom(committed.or(&oom(self.legal_environment_moves()?.not())?))?;
+        oom(answers.forall(&self.env_cube))
     }
 
-    /// Dual — the `(state, env-input)` pairs from which, WHATEVER the controller does, the successor is
-    /// in `keep`: `∀ctrl. constraint ⟹ next ∈ keep`. The environment's forcing moves, for the
-    /// counterstrategy when the controller loses.
+    /// Dual — the `(state, env-input)` pairs that are legal and from which, WHATEVER the controller
+    /// answers within the constraints, the successor is in `keep`: `legal ∧ ∀ctrl. constraint ⟹
+    /// next ∈ keep`. The environment's forcing moves, for the counterstrategy when the controller
+    /// loses.
     pub fn env_forcing_moves(&self, keep: &BDDFunction) -> Result<BDDFunction, String> {
         use oxidd::BooleanFunctionQuant;
+        // mununu#661 — the environment picks a lifted input's next-frame value AFTER seeing the
+        // controller's move (`∃env ∀ctrl ∃env_next`).
+        let after_ctrl = oom(self.to_next(keep)?.exists(&self.env_next_cube))?;
         let not_c = oom(self.constraint.not())?;
-        let implies = oom(not_c.or(&self.to_next(keep)?))?;
-        // mununu#661 — the environment's next-frame choice for a lifted input is made after the
-        // controller's move: `∀ctrl ∃env_next`.
-        let after_ctrl = oom(implies.exists(&self.env_next_cube))?;
-        oom(after_ctrl.forall(&self.ctrl_cube))
+        let forced = oom(oom(not_c.or(&after_ctrl))?.forall(&self.ctrl_cube))?;
+        oom(forced.and(&self.legal_environment_moves()?))
     }
 
     // ---- Phase 2b: symbolic environment-strategy synthesis ----------------------------------------
@@ -6172,6 +6218,113 @@ pub fn exact_two_player_reach_realizable(
     Ok(exact_two_player_verdict(btor2_content, &formula, controllable)? == ExactVerdict::Holds)
 }
 
+/// mununu#1537 — does a game that the controller wins need a state where the environment has no
+/// legal input? There every input breaks a `constraint` of the file, so by the rule (whoever
+/// breaks a constraint loses) the environment has lost. Such a win says as much about the
+/// constraints as about the design: it is often one constraint that the design cannot keep.
+///
+/// Asks the game a second time with such states lost for the controller, the initial one
+/// included. `false` at once for a file with no `constraint`.
+///
+/// engine: `exact-symbolic` ROBDD (OxiDD), the fixpoint of the verdict on the same model.
+pub fn exact_two_player_win_needs_a_stuck_environment(
+    btor2_content: &str,
+    good: &str,
+    recurrence: bool,
+    controllable: &[&str],
+) -> Result<bool, String> {
+    let ctrl = "<(ctrl = controllable)>";
+    // `<ctrl> true` is "the environment can move" in this question, and true in the verdict's.
+    let formula = if recurrence {
+        format!("nu Z. (mu Y. ((({good}) && {ctrl} Z) || {ctrl} Y))")
+    } else {
+        format!("mu X. ((({good}) && {ctrl} true) || {ctrl} X)")
+    };
+    Ok(!game_won_past_a_stuck_environment(
+        btor2_content,
+        &formula,
+        controllable,
+    )?)
+}
+
+/// Whether the initial state satisfies the game `formula` when a state where the environment has
+/// no legal input is lost for the controller.
+fn game_won_past_a_stuck_environment(
+    btor2_content: &str,
+    formula: &str,
+    controllable: &[&str],
+) -> Result<bool, String> {
+    let file = crate::adapter::btor2::parser::parse(btor2_content)
+        .map_err(|e| format!("exact two-player MC: {}", e.message))?;
+    let constrained = file
+        .lines
+        .iter()
+        .any(|l| matches!(l.node, crate::adapter::btor2::ast::Node::Constraint { .. }));
+    let parsed = crate::mu_calculus::parser::parse(formula)
+        .map_err(|e| format!("exact two-player MC: parsing `{formula}`: {e}"))?;
+    if !constrained {
+        return Ok(
+            exact_two_player_verdict(btor2_content, &parsed, controllable)? == ExactVerdict::Holds,
+        );
+    }
+    let set: std::collections::HashSet<String> =
+        controllable.iter().map(|s| s.to_string()).collect();
+    let opts = ExactSymbolicOptions::default();
+    catching_an_arena_overflow(|| {
+        use oxidd::BooleanFunctionQuant;
+        let session = ExactSession::prepare(btor2_content, &parsed, &set, &opts)?;
+        if session.init == session.bb.ff {
+            return Ok(false);
+        }
+        let mut can_move = session.exact.environment_can_move()?;
+        if let Some(sampled) = &session.game_sampled_cube {
+            can_move = oom(can_move.exists(sampled))?;
+        }
+        *session.exact.stuck_loses.borrow_mut() = Some(oom(can_move.not())?);
+        let (verdict, _) = session.attempt(&AttemptOptions::from_options(&opts))?;
+        Ok(verdict == ExactVerdict::Holds)
+    })
+}
+
+/// The note a game report owes when the controller's win needs a state where the environment has no
+/// legal input ([`exact_two_player_win_needs_a_stuck_environment`]), one wording for the CLI and
+/// the API: an entry of `notes`, and the report's `no_legal_input`, which the strict reading takes
+/// its reason from. `None` when the controller does not win or wins without one.
+pub fn game_stuck_environment_note(
+    btor2_content: &str,
+    good: &str,
+    recurrence: bool,
+    controllable: &[&str],
+    realizable: bool,
+    under_fault: bool,
+) -> Option<String> {
+    if !realizable {
+        return None;
+    }
+    let winner = if under_fault {
+        "the attack"
+    } else {
+        "the controller"
+    };
+    match exact_two_player_win_needs_a_stuck_environment(
+        btor2_content,
+        good,
+        recurrence,
+        controllable,
+    ) {
+        Ok(false) => None,
+        Ok(true) => Some(format!(
+            "{winner} wins only because the environment is left with no legal input: in some state \
+             every input breaks a `constraint` of the file, and who breaks a constraint loses. \
+             Check that the constraints can be met in every state of the design"
+        )),
+        Err(e) => Some(format!(
+            "not checked whether {winner} wins only because the constraints leave the environment \
+             no legal input in some state: {e}"
+        )),
+    }
+}
+
 /// P2.5-F — is the controllable-RECURRENCE (Büchi) game "visit `good` INFINITELY OFTEN" REALIZABLE?
 /// Builds the recurrence formula `νZ. μY. ((good ∧ ⟨ctrl⟩Z) ∨ ⟨ctrl⟩Y)` and decides it via
 /// [`exact_two_player_verdict`] — the nested `νμ` is the genuine Büchi winning region (the exact engine
@@ -6269,15 +6422,29 @@ pub fn exact_two_player_gr1_conjunction_realizable(
     assumes: &[crate::adapter::btor2::concrete_oracle::OracleAtom],
     controllable: &[&str],
 ) -> Result<bool, String> {
-    use crate::adapter::btor2::bad_monitor::{
-        ASSUME_PREV_SYMBOL, emit_latched_predicate_state_named,
-    };
     if assumes.is_empty() {
         return exact_two_player_buchi_realizable(btor2_content, good, controllable);
     }
+    let (content, formula_str, _) = gr1_conjunction_game(btor2_content, good, assumes)?;
+    let formula = crate::mu_calculus::parser::parse(&formula_str)
+        .map_err(|e| format!("exact two-player GR(1) conjunction: parsing `{formula_str}`: {e}"))?;
+    Ok(exact_two_player_verdict(&content, &formula, controllable)? == ExactVerdict::Holds)
+}
+
+/// The model with one latch per assumption, the formula of its multi-pair GR(1) game
+/// ([`exact_two_player_gr1_conjunction_realizable`]), and the latches' names.
+fn gr1_conjunction_game(
+    btor2_content: &str,
+    good: &str,
+    assumes: &[crate::adapter::btor2::concrete_oracle::OracleAtom],
+) -> Result<(String, String, Vec<String>), String> {
+    use crate::adapter::btor2::bad_monitor::{
+        ASSUME_PREV_SYMBOL, emit_latched_predicate_state_named,
+    };
     let ctrl = "<(ctrl = controllable)>";
     let mut content = btor2_content.to_string();
     let mut disjuncts: Vec<String> = Vec::with_capacity(assumes.len());
+    let mut latches: Vec<String> = Vec::with_capacity(assumes.len());
     for (i, a) in assumes.iter().enumerate() {
         let sym = format!("{ASSUME_PREV_SYMBOL}_{i}");
         content = emit_latched_predicate_state_named(&content, a, &sym, false).map_err(|e| {
@@ -6287,11 +6454,49 @@ pub fn exact_two_player_gr1_conjunction_realizable(
         disjuncts.push(format!(
             "(nu X{i}. ((({good}) && {ctrl} Z) || {ctrl} Y || (({sym} == 0) && {ctrl} X{i})))"
         ));
+        latches.push(sym);
     }
-    let formula_str = format!("nu Z. (mu Y. ({}))", disjuncts.join(" || "));
-    let formula = crate::mu_calculus::parser::parse(&formula_str)
-        .map_err(|e| format!("exact two-player GR(1) conjunction: parsing `{formula_str}`: {e}"))?;
-    Ok(exact_two_player_verdict(&content, &formula, controllable)? == ExactVerdict::Holds)
+    let formula = format!("nu Z. (mu Y. ({}))", disjuncts.join(" || "));
+    Ok((content, formula, latches))
+}
+
+/// mununu#1537 — is a fairness assumption that wins a game one that the environment can keep? Under
+/// `constraint` lines it need not be: `GF e == 1` under `constraint !e` is met by no run, and every
+/// objective follows from it. `true` when the controller also wins with a state that has no legal
+/// input lost for it, and some run within the constraints meets every assumption infinitely often.
+/// A file with no `constraint` answers `true` at once: an input can then take any value at any
+/// time.
+///
+/// engine: `exact-symbolic` ROBDD (OxiDD): the game's own fixpoint, and the one-player generalised
+/// Büchi fixpoint over the same latches.
+pub fn exact_two_player_fairness_is_kept_within_the_constraints(
+    btor2_content: &str,
+    good: &str,
+    assumes: &[crate::adapter::btor2::concrete_oracle::OracleAtom],
+    controllable: &[&str],
+) -> Result<bool, String> {
+    let file = crate::adapter::btor2::parser::parse(btor2_content)
+        .map_err(|e| format!("exact two-player GR(1): {}", e.message))?;
+    if !file
+        .lines
+        .iter()
+        .any(|l| matches!(l.node, crate::adapter::btor2::ast::Node::Constraint { .. }))
+    {
+        return Ok(true);
+    }
+    let (content, game, latches) = gr1_conjunction_game(btor2_content, good, assumes)?;
+    if !game_won_past_a_stuck_environment(&content, &game, controllable)? {
+        return Ok(false);
+    }
+    let met = latches
+        .iter()
+        .map(|l| format!("(mu Y. ((({l} == 1) && <> Z) || <> Y))"))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let some_run = format!("nu Z. ({met})");
+    let parsed = crate::mu_calculus::parser::parse(&some_run)
+        .map_err(|e| format!("exact two-player GR(1): parsing `{some_run}`: {e}"))?;
+    Ok(exact_symbolic_verdict(&content, &parsed)? == ExactVerdict::Holds)
 }
 
 /// P2.5-F — decide a Control-tagged μ-calculus `formula` on the TWO-PLAYER KMTS (3-valued predicate
@@ -6422,10 +6627,17 @@ fn verdict_with_witness_catching(
     controllable: &std::collections::HashSet<String>,
     opts: &ExactSymbolicOptions,
 ) -> Result<(ExactVerdict, Option<StallLasso>), String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    catching_an_arena_overflow(|| {
         exact_symbolic_verdict_with_witness_inner(btor2_content, formula, controllable, opts)
-    }))
-    .unwrap_or_else(|_| {
+    })
+}
+
+/// `question`, with a panic of the BDD library on an exhausted arena turned into the abstention it
+/// is.
+fn catching_an_arena_overflow<T>(
+    question: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(question)).unwrap_or_else(|_| {
         Err(format!(
             "symbolic bit-blaster: BDD arena overflow while building the transition relation \
              — abstained on the NODE budget (the cone does not compress to a tractable BDD); \
@@ -6460,6 +6672,9 @@ pub struct ExactSession {
     /// introduced (the cycle-0 input lives in the initial state). `None` when nothing was lifted
     /// and on the two-player path.
     sampled_input_cube: Option<BDDFunction>,
+    /// The cells of the environment inputs that a two-player question samples into the state
+    /// (mununu#661); `None` when none was.
+    game_sampled_cube: Option<BDDFunction>,
     /// Plan P5 — what `prepare` decided about the model (the inputs-in-the-state trade: which
     /// inputs were lifted and the cone width that resulted).
     notes: Vec<String>,
@@ -6946,10 +7161,11 @@ impl ExactSession {
         let init = oom(init.and(&exact.constraint_satisfiable()?))?;
         // One-player only: on the game verbs the cycle-0 environment input is the ADVERSARY's
         // choice whatever the controller's modality, so the universal reading stands there.
-        let sampled_input_cube = if controllable.is_empty() {
-            bb.state_cube_of(&lifted_sampled)?
+        let sampled = bb.state_cube_of(&lifted_sampled)?;
+        let (sampled_input_cube, game_sampled_cube) = if controllable.is_empty() {
+            (sampled, None)
         } else {
-            None
+            (None, sampled)
         };
         Ok(ExactSession {
             file,
@@ -6959,6 +7175,7 @@ impl ExactSession {
             resolved,
             init,
             sampled_input_cube,
+            game_sampled_cube,
             notes: prepare_notes,
             witness_miss: std::sync::Mutex::new(None),
         })
@@ -7726,6 +7943,9 @@ pub struct StrategyEntry {
     /// move leaves free is omitted, so a nonempty map is the minimal driving discipline. The SAME input
     /// appearing with DIFFERENT forced values across rows is the positional obligation, made explicit as
     /// a map rather than read off a single trace.
+    ///
+    /// In the counterstrategy of a game a value is also given where the forced ones are not enough
+    /// (`e1 != e2` forces neither), so that the row is a move that wins.
     pub forced_inputs: BTreeMap<String, u128>,
 }
 
@@ -7814,10 +8034,11 @@ pub struct MealyEntry {
     /// The attractor rank (distance to `good`); 0 = already `good` (no move needed).
     pub rank: u32,
     /// The controller's move(s). A single `env_inputs`-empty move = a Moore (env-independent) response;
-    /// several moves = a genuinely reactive response, one per environment input valuation.
+    /// several moves = a genuinely reactive response, one per legal environment input valuation.
+    /// Empty where none is needed: `good` is reached, or every input breaks a `constraint`.
     pub moves: Vec<MealyMove>,
-    /// `false` = the reactive-move enumeration hit its bound and `moves` is a partial cover (only for
-    /// wide-environment reactive states; never for the Moore fast-path). No silent truncation.
+    /// `false` = `moves` is a partial cover: the enumeration hit its bound, or the states with this
+    /// register value need different moves and the row shows one of them. No silent truncation.
     pub complete: bool,
 }
 
@@ -8923,8 +9144,8 @@ impl BddBitBlaster {
             return Ok(None); // the env cannot force the play into the stall from reset.
         }
         // One env-forcing concrete step from `s`: pick the env's `∀ctrl`-robust move into `target`
-        // (`env_forcing_moves`), intersected with `to_next(target)` so the chosen `(ctrl, env)` actually
-        // lands in `target` (constraint-respecting), then step via `eval_step`. Non-empty whenever
+        // (`env_forcing_moves`), intersected with `move_into(target)` so the chosen `(ctrl, env)` keeps
+        // the constraints and lands in `target`, then step via `eval_step`. Non-empty whenever
         // `s ∈ CPre_env(target)`. `Ok(None)` when no such move exists.
         /// `(input, next_state)` of one env-forcing step; `None` when no move lands in the target.
         type EnvStep = Result<Option<(BTreeMap<String, u128>, BTreeMap<String, u128>)>, String>;
@@ -8932,7 +9153,7 @@ impl BddBitBlaster {
             let moves = oom(oom(self
                 .state_minterm(s)?
                 .and(&exact.env_forcing_moves(target)?))?
-            .and(&exact.to_next(target)?))?;
+            .and(&exact.move_into(target)?))?;
             if moves == self.ff {
                 return Ok(None);
             }
@@ -9032,6 +9253,8 @@ impl BddBitBlaster {
         let mut visited: std::collections::HashSet<BTreeMap<String, u128>> =
             std::collections::HashSet::new();
         let mut reached: Vec<(BTreeMap<String, u128>, u32)> = Vec::new();
+        let mut stuck: Vec<(BTreeMap<String, u128>, u32)> = Vec::new();
+        let can_move = exact.environment_can_move()?;
         let mut guard = 0usize;
         while let Some(s) = frontier.pop() {
             guard += 1;
@@ -9047,11 +9270,23 @@ impl BddBitBlaster {
                 }
             }
             // Only states in the winner's region carry a strategy row.
-            if self.in_layer(&self.state_minterm(&s)?, region)? {
+            let m = self.state_minterm(&s)?;
+            if self.in_layer(&m, region)? {
                 let k = self.rank_of(&s, layers)?;
-                reached.push((s, k));
+                if self.in_layer(&m, &can_move)? {
+                    reached.push((s, k));
+                } else {
+                    stuck.push((s, k));
+                }
             }
         }
+        // mununu#1537 — a state with no legal input asks for no move. It gives the row of its
+        // register value only where no other state has that value.
+        let value = |s: &BTreeMap<String, u128>| *s.get(reg_name).unwrap_or(&0);
+        let moving: std::collections::HashSet<u128> =
+            reached.iter().map(|(s, _)| value(s)).collect();
+        stuck.retain(|(s, _)| !moving.contains(&value(s)));
+        reached.extend(stuck);
         // Min rank per state-register value (its fastest progress, as in the 1-player extractor).
         let min_rank = min_rank_by_value(&reached, reg_name);
         Ok((reached, min_rank))
@@ -9076,8 +9311,11 @@ impl BddBitBlaster {
     ) -> Result<MealyStrategy, String> {
         let (reached, min_rank) = ranked;
         const MAX_REACTIVE_MOVES: usize = 256;
-        let is_ctrl = |c: &&Cell| -> bool { !c.is_state && controllable.contains(&c.symbol) };
-        let is_env = |c: &&Cell| -> bool { !c.is_state && !controllable.contains(&c.symbol) };
+        let (ctrl_cells, env_cells): (Vec<&Cell>, Vec<&Cell>) = self
+            .cells
+            .iter()
+            .filter(|c| !c.is_state)
+            .partition(|c| controllable.contains(&c.symbol));
         // Per value: the union of its min-rank state minterms + that value's (uniform) rank.
         let mut states_by_val: BTreeMap<u128, (BDDFunction, u32)> = BTreeMap::new();
         for (s, k) in reached {
@@ -9114,15 +9352,20 @@ impl BddBitBlaster {
             } else {
                 &layers[(*rank - 1) as usize]
             };
+            // No legal environment input: nothing to answer (mununu#1537).
+            if oom(mt.and(&exact.environment_can_move()?))? == self.ff {
+                entries.push(MealyEntry {
+                    state_value: v,
+                    rank: *rank,
+                    moves: Vec::new(),
+                    complete: true,
+                });
+                continue;
+            }
             // Moore fast-path: a single controllable move robust to every environment input.
-            let moore = oom(mt.and(&exact.ctrl_forcing_moves(target)?))?;
-            if moore != self.ff {
-                let mut forced_ctrl = BTreeMap::new();
-                for cell in self.cells.iter().filter(is_ctrl) {
-                    if let Some(val) = self.forced_cell_value(&moore, cell)? {
-                        forced_ctrl.insert(cell.symbol.clone(), val);
-                    }
-                }
+            let moore = exact.ctrl_forcing_moves(target)?;
+            let for_all = self.in_every_state(mt, &moore)?;
+            if let Some(forced_ctrl) = self.values_that_suffice(&for_all, &ctrl_cells)? {
                 entries.push(MealyEntry {
                     state_value: v,
                     rank: *rank,
@@ -9134,32 +9377,39 @@ impl BddBitBlaster {
                 });
                 continue;
             }
-            // Reactive: enumerate one controllable response per environment-input valuation. The state is
-            // in the attractor, so `∀env ∃ctrl` — every environment column has a response.
-            let mut rem = oom(mt.and(&exact.move_into(target)?))?;
+            // Reactive: enumerate one controllable response per legal environment-input valuation,
+            // one that serves every state of the row where there is one. The state is in the
+            // attractor, so every legal environment column has a response.
+            let legal = oom(mt.and(&exact.legal_environment_moves()?))?;
+            let here = oom(mt.and(&exact.move_into(target)?))?;
+            let for_all = oom(self
+                .in_every_state(mt, &oom(here.or(&oom(legal.not())?))?)?
+                .and(&here))?;
+            let mut rem = here.clone();
+            let mut fits_every_state = true;
             let mut moves: Vec<MealyMove> = Vec::new();
             for _ in 0..MAX_REACTIVE_MOVES {
                 if rem == self.ff {
                     break;
                 }
-                let full = self.pick_full_assignment(&rem)?;
-                let mut env_inputs = BTreeMap::new();
-                let mut env_mt = self.tt.clone();
-                for cell in self.cells.iter().filter(is_env) {
-                    let val = *full.get(&cell.symbol).unwrap_or(&0);
-                    env_inputs.insert(cell.symbol.clone(), val);
-                    for (b, var) in cell.vars.iter().enumerate() {
-                        let lit = if (val >> b) & 1 == 1 {
-                            var.clone()
-                        } else {
-                            oom(var.not())?
-                        };
-                        env_mt = oom(env_mt.and(&lit))?;
-                    }
+                let mut from = oom(rem.and(&for_all))?;
+                if from == self.ff {
+                    fits_every_state = false;
+                    from = rem.clone();
                 }
-                let mut forced_ctrl = BTreeMap::new();
-                for cell in self.cells.iter().filter(is_ctrl) {
-                    forced_ctrl.insert(cell.symbol.clone(), *full.get(&cell.symbol).unwrap_or(&0));
+                let full = self.pick_full_assignment(&from)?;
+                let shown = |cells: &[&Cell]| -> BTreeMap<String, u128> {
+                    cells
+                        .iter()
+                        .map(|c| (c.symbol.clone(), *full.get(&c.symbol).unwrap_or(&0)))
+                        .collect()
+                };
+                let env_inputs = shown(&env_cells);
+                let forced_ctrl = shown(&ctrl_cells);
+                let mut env_mt = self.tt.clone();
+                for cell in &env_cells {
+                    let value = env_inputs.get(&cell.symbol).copied().unwrap_or(0);
+                    env_mt = oom(env_mt.and(&self.cell_is(cell, value)?))?;
                 }
                 moves.push(MealyMove {
                     env_inputs,
@@ -9171,7 +9421,9 @@ impl BddBitBlaster {
                 state_value: v,
                 rank: *rank,
                 moves,
-                complete: rem == self.ff, // false = the reactive fan-out hit the bound (no silent cap)
+                // false = the reactive fan-out hit the bound, or a move serves only some of the
+                // states with this register value (no silent cap)
+                complete: rem == self.ff && fits_every_state,
             });
         }
         entries.sort_by(|a, b| a.rank.cmp(&b.rank).then(a.state_value.cmp(&b.state_value)));
@@ -9314,20 +9566,44 @@ impl BddBitBlaster {
             // (`env_forcing_moves`, robust to every controllable move). The `∀ctrl` is the correct dual of
             // `cpre_controllable`'s `∀env ∃ctrl`, so this exists iff the controller has no strategy.
             let (reached, min_rank) = &ranked;
-            let mut moves_by_val: BTreeMap<u128, BDDFunction> = BTreeMap::new();
+            let forcing = exact.env_forcing_moves(&region)?;
+            let mut states_by_val: BTreeMap<u128, BDDFunction> = BTreeMap::new();
             for (s, k) in reached {
                 let v = *s.get(reg_name).unwrap_or(&0);
-                if *k != min_rank[&v] {
-                    continue;
+                if *k == min_rank[&v] {
+                    union_into(&mut states_by_val, v, self.state_minterm(s)?)?;
                 }
-                let m = oom(self
-                    .state_minterm(s)?
-                    .and(&exact.env_forcing_moves(&region)?))?;
-                union_into(&mut moves_by_val, v, m)?;
             }
-            let entries = self.positional_entries(min_rank, &moves_by_val, |c| {
-                !c.is_state && !controllable.contains(&c.symbol)
-            })?;
+            let env_cells: Vec<&Cell> = self
+                .cells
+                .iter()
+                .filter(|c| !c.is_state && !controllable.contains(&c.symbol))
+                .collect();
+            let mut entries: Vec<StrategyEntry> = Vec::new();
+            for (&state_value, at) in &states_by_val {
+                // One move that serves every state of the row; where there is none, the inputs
+                // that every state's own move agrees on.
+                let for_all = self.in_every_state(at, &forcing)?;
+                let forced_inputs = match self.values_that_suffice(&for_all, &env_cells)? {
+                    Some(values) => values,
+                    None => {
+                        let moves = oom(at.and(&forcing))?;
+                        let mut agreed = BTreeMap::new();
+                        for cell in &env_cells {
+                            if let Some(value) = self.forced_cell_value(&moves, cell)? {
+                                agreed.insert(cell.symbol.clone(), value);
+                            }
+                        }
+                        agreed
+                    }
+                };
+                entries.push(StrategyEntry {
+                    state_value,
+                    rank: min_rank[&state_value],
+                    forced_inputs,
+                });
+            }
+            entries.sort_by(|a, b| a.rank.cmp(&b.rank).then(a.state_value.cmp(&b.state_value)));
             Ok(Some(TwoPlayerStrategy::EnvironmentCounterstrategy(
                 PositionalStrategy {
                     state_register: reg_name.to_string(),
@@ -9364,6 +9640,84 @@ impl BddBitBlaster {
             outs.push(ns);
         }
         Ok(outs)
+    }
+
+    /// `cell = value` over the cell's variables.
+    fn cell_is(&self, cell: &Cell, value: u128) -> Result<BDDFunction, String> {
+        let mut is = self.tt.clone();
+        for (b, var) in cell.vars.iter().enumerate() {
+            let lit = if (value >> b) & 1 == 1 {
+                var.clone()
+            } else {
+                oom(var.not())?
+            };
+            is = oom(is.and(&lit))?;
+        }
+        Ok(is)
+    }
+
+    /// The input valuations that are in `moves` at every state of `at`: `∀s ∈ at. moves(s, ·)`.
+    fn in_every_state(&self, at: &BDDFunction, moves: &BDDFunction) -> Result<BDDFunction, String> {
+        use oxidd::BooleanFunctionQuant;
+        let mut state_cube = self.tt.clone();
+        for var in self
+            .cells
+            .iter()
+            .filter(|c| c.is_state)
+            .flat_map(|c| &c.vars)
+        {
+            state_cube = oom(state_cube.and(var))?;
+        }
+        oom(oom(moves.or(&oom(at.not())?))?.forall(&state_cube))
+    }
+
+    /// Values of `cells` that put an input valuation in `moves` whatever the other inputs are: the
+    /// forced ones, and, where those are not enough (`c1 != c2` forces neither), more, none of
+    /// which can be left out. `None` when `moves` is empty.
+    fn values_that_suffice(
+        &self,
+        moves: &BDDFunction,
+        cells: &[&Cell],
+    ) -> Result<Option<BTreeMap<String, u128>>, String> {
+        if *moves == self.ff {
+            return Ok(None);
+        }
+        let mut shown = BTreeMap::new();
+        let mut picked: Vec<&Cell> = Vec::new();
+        let mut fixed = self.tt.clone();
+        for cell in cells {
+            if let Some(value) = self.forced_cell_value(moves, cell)? {
+                shown.insert(cell.symbol.clone(), value);
+                fixed = oom(fixed.and(&self.cell_is(cell, value)?))?;
+            }
+        }
+        for cell in cells {
+            if oom(fixed.and(&oom(moves.not())?))? == self.ff {
+                break;
+            }
+            if shown.contains_key(&cell.symbol) {
+                continue;
+            }
+            let full = self.pick_full_assignment(&oom(moves.and(&fixed))?)?;
+            let value = *full.get(&cell.symbol).unwrap_or(&0);
+            shown.insert(cell.symbol.clone(), value);
+            picked.push(cell);
+            fixed = oom(fixed.and(&self.cell_is(cell, value)?))?;
+        }
+        for cell in picked {
+            let mut rest = shown.clone();
+            rest.remove(&cell.symbol);
+            let mut fixed = self.tt.clone();
+            for cell in cells {
+                if let Some(value) = rest.get(&cell.symbol) {
+                    fixed = oom(fixed.and(&self.cell_is(cell, *value)?))?;
+                }
+            }
+            if oom(fixed.and(&oom(moves.not())?))? == self.ff {
+                shown = rest;
+            }
+        }
+        Ok(Some(shown))
     }
 
     /// The value `cell` is forced to across the (state,input) set `set` (assumed non-empty), or `None`

@@ -1255,6 +1255,7 @@ enum Btor2Command {
     /// line per register; exits non-zero on any reachable illegal encoding.
     CheckFsm(Btor2CheckFsmArgs),
     /// Solve a two-player controllable-reachability GAME and synthesize the winner's strategy.
+    /// Whoever breaks a `constraint` of the file loses.
     ///
     /// Partitions the primary inputs into controller-owned (`--controllable`, repeatable) vs
     /// environment-owned (the rest, adversarial), then decides whether the CONTROLLER can force the
@@ -4400,7 +4401,7 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
     } else {
         mununu_core::adapter::btor2::reset_init::hold_declared_resets(&raw, &resets, &[])?.btor2
     };
-    let posture_notes = mununu_core::adapter::btor2::symbolic_bitblast::game_posture_notes(
+    let mut notes = mununu_core::adapter::btor2::symbolic_bitblast::game_posture_notes(
         &resets,
         args.assume_clock_reset,
     );
@@ -4435,6 +4436,17 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
     } else {
         exact_two_player_reach_realizable(&content, &args.good, &controllable)?
     };
+    // mununu#1537 — a win that needs a state where every input breaks a `constraint`.
+    let no_legal_input =
+        mununu_core::adapter::btor2::symbolic_bitblast::game_stuck_environment_note(
+            &content,
+            &args.good,
+            recurrence,
+            &controllable,
+            realizable,
+            fault_label.is_some(),
+        );
+    notes.extend(no_legal_input.clone());
     // STRATEGY extraction — the WINNER's strategy, best-effort (needs a STATE-register target, so it is
     // omitted for a combinational-output / relational `good`). `reach` = the reachability attractor
     // strategy (controller Mealy, or the env positional counterstrategy when unrealizable); `recurrence`
@@ -4472,9 +4484,13 @@ fn btor2_game(args: Btor2GameArgs) -> Result<(), String> {
         summary["fault"] = serde_json::Value::String(label.clone());
         summary["attack_exists"] = serde_json::Value::Bool(realizable);
     }
-    // mununu#1342 — what the posture held (the same `notes` the API carries).
-    if !posture_notes.is_empty() {
-        summary["notes"] = serde_json::json!(posture_notes);
+    // mununu#1342 — what the posture held, and the note above (the same `notes` the API carries).
+    if !notes.is_empty() {
+        summary["notes"] = serde_json::json!(notes);
+    }
+    // The strict reading takes its reason from this member.
+    if let Some(why) = no_legal_input {
+        summary[mununu_core::run_verdict::NO_LEGAL_INPUT] = serde_json::Value::String(why);
     }
     if let Some(s) = &strategy {
         summary["strategy"] =

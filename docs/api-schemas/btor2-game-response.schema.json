@@ -234,11 +234,11 @@
       "description": "One control-state row of a [`MealyStrategy`]: the controller's response(s) at that control value.",
       "properties": {
         "complete": {
-          "description": "`false` = the reactive-move enumeration hit its bound and `moves` is a partial cover (only for wide-environment reactive states; never for the Moore fast-path). No silent truncation.",
+          "description": "`false` = `moves` is a partial cover: the enumeration hit its bound, or the states with this register value need different moves and the row shows one of them. No silent truncation.",
           "type": "boolean"
         },
         "moves": {
-          "description": "The controller's move(s). A single `env_inputs`-empty move = a Moore (env-independent) response; several moves = a genuinely reactive response, one per environment input valuation.",
+          "description": "The controller's move(s). A single `env_inputs`-empty move = a Moore (env-independent) response; several moves = a genuinely reactive response, one per legal environment input valuation. Empty where none is needed: `good` is reached, or every input breaks a `constraint`.",
           "items": {
             "$ref": "#/definitions/MealyMove"
           },
@@ -815,7 +815,7 @@
             "minimum": 0.0,
             "type": "integer"
           },
-          "description": "The inputs the strategy FORCES in this state (name → value). An input that some rank-decreasing move leaves free is omitted, so a nonempty map is the minimal driving discipline. The SAME input appearing with DIFFERENT forced values across rows is the positional obligation, made explicit as a map rather than read off a single trace.",
+          "description": "The inputs the strategy FORCES in this state (name → value). An input that some rank-decreasing move leaves free is omitted, so a nonempty map is the minimal driving discipline. The SAME input appearing with DIFFERENT forced values across rows is the positional obligation, made explicit as a map rather than read off a single trace.\n\nIn the counterstrategy of a game a value is also given where the forced ones are not enough (`e1 != e2` forces neither), so that the row is a move that wins.",
           "type": "object"
         },
         "rank": {
@@ -1316,8 +1316,15 @@
       },
       "type": "array"
     },
+    "no_legal_input": {
+      "description": "mununu#1537 — present when the winner (the controller, or under `faults` the attack) wins only because in some state every input breaks a `constraint`, or when that could not be checked. The text is also in `notes`, and is the `strict_reason` of a strict `unknown`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "notes": {
-      "description": "mununu#1342 — what the posture held, and what it did not: the declared resets held inactive, or, with `assume_clock_reset` and no reset declared, that none was held. Empty otherwise.",
+      "description": "mununu#1342 — what the posture held, and what it did not: the declared resets held inactive, or, with `assume_clock_reset` and no reset declared, that none was held. Since mununu#1537 also that the controller (under `faults`, the attack) wins only because every input breaks a `constraint` in some state. Empty otherwise.",
       "items": {
         "type": "string"
       },

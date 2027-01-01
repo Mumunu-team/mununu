@@ -667,6 +667,10 @@ impl RunVerdict {
                         crate::context::NOTE_CONTROLLER_NOT_CHECKED,
                     ],
                 ),
+                no_legal_input: report
+                    .get(NO_LEGAL_INPUT)
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 caveats: &soundness_caveats(report),
             },
         );
@@ -1023,9 +1027,16 @@ struct StrictRows<'a> {
     /// The summary of the report's `controller-does-not-enforce` or `controller-not-checked`
     /// note, when it has one (mununu#1433, mununu#1420).
     controller_not_shown: Option<String>,
+    /// The report's [`NO_LEGAL_INPUT`] member, when it has one.
+    no_legal_input: Option<String>,
     /// [`soundness_caveats`]: the report's notes at level `soundness-caveat`, `(kind, summary)`.
     caveats: &'a [(String, String)],
 }
+
+/// The member of a game's report that says its win rests on a state where the environment has no
+/// legal input, or that this could not be checked (`btor2 game`, mununu#1537). Its text is the
+/// reason of the strict reading.
+pub const NO_LEGAL_INPUT: &str = "no_legal_input";
 
 /// The value of [`RunVerdict::counterexample_model`] under merged clock domains.
 pub const MERGED_CLOCK_MODEL: &str = "merged-clock-model";
@@ -1202,6 +1213,7 @@ pub fn fails_only_for_lack_of_a_run(formula: &str) -> bool {
 /// | any, with a `reset-tied-not-declared` note (mununu#1431) | `holds` | `unknown` |
 /// | any, with a `declared-reset-loads-nothing` note (mununu#1486, the ruling of 2026-12-31) | `holds` | `unknown` |
 /// | synthesis, with a `controller-does-not-enforce` or `controller-not-checked` note (mununu#1433, mununu#1420) | `holds` | `unknown` |
+/// | a game whose report has [`NO_LEGAL_INPUT`] (mununu#1537, the ruling of 2027-01-01) | `holds`, and `violated` under `--fault`, where the winner is the attacker | `unknown` |
 /// | any, with a soundness caveat under which no pass transfers (mununu#1467, [`CaveatReading::NoPassTransfers`]: `--merge-clock-domains`) | `holds` | `unknown` |
 /// | RTL, with a soundness caveat under which only a pass about every run transfers ([`CaveatReading::OnlyAPassAboutEveryRunTransfers`]: a cut) | `holds`, some property that holds needs a run to exist | `unknown` |
 /// | any, under a caveat under which no pass transfers | `violated` | `violated`; under merged clocks the object says the trace is one of the merged model ([`RunVerdict::counterexample_model`]) |
@@ -1238,7 +1250,10 @@ pub fn fails_only_for_lack_of_a_run(formula: &str) -> bool {
 // every outcome) in `x1467_a_holds_under_a_caveat_that_says_it_does_not_transfer_is_a_strict_unknown`;
 // the `violated` row of a model with more runs than the design (every such kind x every verb
 // x a universal and an existential row) in
-// `x1484_a_violated_on_a_model_with_more_runs_than_the_design_is_a_strict_unknown`.
+// `x1484_a_violated_on_a_model_with_more_runs_than_the_design_is_a_strict_unknown`; the game
+// row (both outcomes x a reset declared or not) in
+// `x1537_a_win_over_an_environment_with_no_legal_input_is_a_strict_unknown`, and against an
+// enumeration of drawn games in `x1537_whoever_breaks_a_constraint_loses`.
 fn strict_reading(
     outcome: PropertyVerdict,
     declared: &DeclaredInputs,
@@ -1262,6 +1277,14 @@ fn strict_reading(
     // has no controller to stand on.
     if outcome == PropertyVerdict::Holds
         && let Some(reason) = &rows.controller_not_shown
+    {
+        return (PropertyVerdict::Unknown, Some(reason.clone()));
+    }
+    // mununu#1537 (the ruling of 2027-01-01) — a game won only because the constraints leave the
+    // environment no legal input says something about the constraints, not about the design. The
+    // winner is the controller, or under `--fault` the attacker: then the win is a `violated`.
+    if matches!(outcome, PropertyVerdict::Holds | PropertyVerdict::Violated)
+        && let Some(reason) = &rows.no_legal_input
     {
         return (PropertyVerdict::Unknown, Some(reason.clone()));
     }
@@ -3258,6 +3281,29 @@ mod tests {
                 "{:?}",
                 v.notes
             );
+        }
+    }
+
+    /// mununu#1537, the ruling of 2027-01-01 — a game whose win rests on a state where the
+    /// environment has no legal input is a strict `unknown`, with a reset declared and without
+    /// one, as a `holds` and (the attacker wins) as a `violated`. `outcome` and `realizable` stay.
+    #[test]
+    fn x1537_a_win_over_an_environment_with_no_legal_input_is_a_strict_unknown() {
+        const WHY: &str = "the controller wins only because …";
+        let verb = verb_for_cli("btor2 game").expect("the verb");
+        for resets in [vec![], vec!["rst=high".to_string()]] {
+            for outcome in ["holds", "violated"] {
+                let mut report = json!({"outcome": outcome, "realizable": outcome == "holds"});
+                let declared = DeclaredInputs::rtl(verb, &resets, &[]);
+                let plain = RunVerdict::derive(&report, &declared);
+                assert_ne!(plain.strict_reason.as_deref(), Some(WHY));
+                report[NO_LEGAL_INPUT] = json!(WHY);
+                let v = RunVerdict::derive(&report, &declared);
+                assert_eq!(v.outcome.as_str(), outcome);
+                assert_eq!(v.realizable, plain.realizable);
+                assert_eq!(v.strict_outcome.as_str(), "unknown");
+                assert_eq!(v.strict_reason.as_deref(), Some(WHY));
+            }
         }
     }
 }

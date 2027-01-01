@@ -10,8 +10,9 @@
 //! `⌈log₂(k+n+1)⌉` bits) and a warm-up clock `mununu_fault_warm` (true from cycle `W` on) gate
 //! the firing STRUCTURALLY: `fire_i = en_i ∧ warm ∧ (cnt + popcount(en) ≤ k)` and
 //! `cnt' = cnt + popcount(fire)`. No BTOR2 `constraint` is used — the cube engines never read
-//! `Node::Constraint`, and in a game a constraint over an environment input would be conjoined
-//! inside the controller's `∃` — so every engine sees the same total transition relation.
+//! `Node::Constraint`, and in a game who breaks a constraint loses (mununu#1537), so an injection
+//! outside the budget would lose the game instead of doing nothing — so every engine sees the same
+//! total transition relation.
 //!
 //! **SOUNDNESS.** The injected design over-approximates the un-faulted one (`en ≡ 0` is one
 //! input sequence). A safety / response HOLDS transfers to the RTL and reads "the countermeasure
