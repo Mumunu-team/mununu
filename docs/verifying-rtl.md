@@ -1457,7 +1457,7 @@ undriven clock was named as its driver (mununu#1180).
 
 ### Both edges of one clock: one step per clock period, `clock-both-edges` (mununu#1256)
 
-> Source of truth: [`compose_clock_cycle`](../crates/mununu-core/src/adapter/btor2/both_edges.rs#L62) · [`both_edges_lift`](../crates/mununu-core/src/adapter/yosys/mod.rs#L1605) — surface: (CLI+API)
+> Source of truth: [`compose_clock_cycle`](../crates/mununu-core/src/adapter/btor2/both_edges.rs#L66) · [`both_edges_lift`](../crates/mununu-core/src/adapter/yosys/mod.rs#L1634) — surface: (CLI+API)
 
 A design with storage cells on `posedge clk` and on `negedge clk` (written directly, or as
 `posedge clk_n` with `clk_n = ~clk`) is one clock and no crossing. Every `sv` verb that lifts the
@@ -1495,6 +1495,10 @@ What a reader of the report needs to know:
   rose. The note lists the copies (`items` after the clock and the two cell counts). A
   counterexample shows them among a step's inputs, and the replay bench (`--emit-testbench`)
   raises the clock, drives them, lowers the clock and then compares.
+- **An asynchronous reset or load acts at both edges**, including the one where the register
+  only holds: a falling-edge register is cleared by a reset seen at the rising edge alone. Before
+  2027-01-01 such a reset was lost (mununu#1530). A pulse that starts and ends between two edges
+  is not in the model, as on a single-edge design.
 - **A property clocked on the falling edge is not checked.** `@(negedge clk)`, `@(edge clk)` and
   `@(clk)` sample between the two edges, which is not a state of this model. The row is listed
   with the assertions that were not checked, with the reason. The rule for every design is

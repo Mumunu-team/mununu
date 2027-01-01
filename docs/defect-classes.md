@@ -1223,3 +1223,21 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 **Enumerating test:** `x1499_a_bit_outside_the_cone_never_changes_the_result_for_every_operator` (`adapter/btor2/dep_graph.rs`): every operator (a match with no wildcard), at widths 3 and 4, with two inputs and with every constant second operand in binary, hexadecimal and negative decimal, each operand plain and negated, against the evaluator. `x1499_a_shift_amount_is_read_whole_at_every_width_of_the_amount` (`adapter/btor2/bv.rs`) has the amounts wider than 32 and 128 bits, and `x1499_a_shift_by_a_constant_past_the_width_gives_the_verdict_of_the_whole_register` compares the verdicts with the signal-level cone's.
 
 **Fixes:** mununu#602, mununu#1499.
+
+### `async-control-at-the-holding-edge`
+
+**What varies:** the asynchronous control of a flop (none, a reset, a reset with an enable, a load, a set and clear) and the edge the flop is on, in a model that steps on more edges than the flop's own. `async2sync` splits an asynchronous flop into a stored bit and the value it shows, `Q = reset ? value : stored`. A rule that makes the flop hold must hold what it shows; holding the stored bit drops a reset that came at the holding edge.
+
+| Case | Behaviour |
+|---|---|
+| a flop with no asynchronous control, either edge (synchronous resets and enables included) | holds its value; always was correct (mununu#1256) |
+| an asynchronous reset, with or without an enable, on either edge | the reset acts at both edges. It was lost at the edge where the flop holds: a strict `holds` on a property the design violates, and a violation of one it meets (mununu#1530) |
+| an asynchronous load of a value that is not a constant, on either edge | the same (mununu#1530) |
+| an asynchronous set and clear on one flop (`$dffsr`) | the same rule; yosys-slang refuses such a source ("multiple asynchronous loads unsupported"), so no lift reaches it. The rule was run on one such cell by hand |
+| a latch, a memory with a write port or a clocked read port | refused by type (mununu#1256) |
+| a single-clock lift | the flop takes `D` on every step and never holds: not this class |
+| `--merge-clock-domains` | the lockstep model, every flop on every step: not this class |
+
+**Enumerating tests:** `e2e_x1530_an_asynchronous_control_acts_at_the_edge_where_the_register_holds` (image: three controls × both edges, one property the design meets and one it violates each); `x1256_the_second_run_enables_every_flop_before_async2sync` (one rule for every flop type `dffunmap` leaves, each holding the visible value).
+
+**Fixes:** mununu#1530.
