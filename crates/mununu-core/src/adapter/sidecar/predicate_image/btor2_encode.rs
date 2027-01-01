@@ -764,7 +764,7 @@ fn eval_operand(
                     op_name: "input",
                 })?
         }
-        Node::Const { sort, value } => encode_const(line.nid, *sort, value, file)?,
+        Node::Const { sort, value, .. } => encode_const(line.nid, *sort, value, file)?,
         Node::Op { sort, op, args, .. } => {
             let width = bv_width(file, *sort)
                 .ok_or(EncodeError::ArraySortUnsupportedInBvOnly { nid: line.nid })?;

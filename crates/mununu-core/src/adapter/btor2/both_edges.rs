@@ -96,6 +96,7 @@ pub fn compose_clock_cycle(per_edge: &str, clock: &str) -> Result<ClockCycleMode
         base.lines[i].node = Node::Const {
             sort: clock_sort,
             value: ConstValue::Zero,
+            symbol: None,
         };
     }
     let mut c = Composer {
@@ -111,6 +112,7 @@ pub fn compose_clock_cycle(per_edge: &str, clock: &str) -> Result<ClockCycleMode
     let one = c.push(Node::Const {
         sort: clock_sort,
         value: ConstValue::One,
+        symbol: None,
     });
     c.one = Some(one);
 

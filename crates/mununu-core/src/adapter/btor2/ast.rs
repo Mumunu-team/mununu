@@ -65,7 +65,17 @@ pub enum Node {
     State { sort: Nid, symbol: Option<String> },
 
     /// Constant (zero/one/ones/const/constd/consth).
-    Const { sort: Nid, value: ConstValue },
+    /// `<nid> one <sort> [name]`, and the other spellings.
+    Const {
+        sort: Nid,
+        value: ConstValue,
+        /// mununu#1545 — the name of the input this constant stands for: a pin and a declared
+        /// reset rewrite `input 1 rst_n` to `one 1 rst_n`
+        /// ([`super::pin::pin_inputs_to_constants`]), and every reader of the ties (the
+        /// `disable iff` check, held-in-reset, stopped-by-ties) finds them by this name. The
+        /// constants of the design and the minted ones have none.
+        symbol: Option<String>,
+    },
 
     /// Bit-vector operator with `n` operands.
     Op {

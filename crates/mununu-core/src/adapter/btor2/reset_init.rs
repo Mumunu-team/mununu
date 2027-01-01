@@ -476,7 +476,7 @@ fn init_leaves_words_open(
     use crate::adapter::btor2::ast::{Op, Sort};
     let constant = |nid: Nid| -> Option<BigUint> {
         match file.lookup(nid).map(|l| &l.node) {
-            Some(Node::Const { sort, value }) => {
+            Some(Node::Const { sort, value, .. }) => {
                 let width = parser::bv_width(file, *sort)?;
                 crate::adapter::btor2::bit_blast::eval_const_value(value, width)
                     .ok()

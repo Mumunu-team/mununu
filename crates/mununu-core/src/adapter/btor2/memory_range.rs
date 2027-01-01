@@ -1115,6 +1115,7 @@ mod tests {
         let Some(Node::Const {
             sort,
             value: crate::adapter::btor2::ast::ConstValue::Dec(13),
+            symbol: None,
         }) = file.lookup(args[1].nid()).map(|l| &l.node)
         else {
             panic!("the bound is not the decimal 13:\n{out}");

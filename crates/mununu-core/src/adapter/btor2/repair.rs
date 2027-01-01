@@ -142,6 +142,7 @@ pub fn repair_query(
         Node::Const {
             sort: cyc_sort,
             value: ConstValue::Zero,
+            symbol: None,
         },
         &mut lines,
     );
@@ -149,6 +150,7 @@ pub fn repair_query(
         Node::Const {
             sort: cyc_sort,
             value: ConstValue::One,
+            symbol: None,
         },
         &mut lines,
     );
@@ -194,6 +196,7 @@ pub fn repair_query(
             Node::Const {
                 sort: cyc_sort,
                 value: ConstValue::Dec(t as i128),
+                symbol: None,
             },
             &mut lines,
         );
@@ -210,6 +213,7 @@ pub fn repair_query(
                 Node::Const {
                     sort,
                     value: ConstValue::Hex(value.to_hex().trim_start_matches("0x").to_string()),
+                    symbol: None,
                 },
                 &mut lines,
             );
@@ -234,6 +238,7 @@ pub fn repair_query(
             Node::Const {
                 sort: cyc_sort,
                 value: ConstValue::Dec(t0 as i128),
+                symbol: None,
             },
             &mut lines,
         );
@@ -275,6 +280,7 @@ pub fn repair_query(
         Node::Const {
             sort: bool_sort,
             value: ConstValue::Zero,
+            symbol: None,
         },
         &mut lines,
     );
@@ -299,6 +305,7 @@ pub fn repair_query(
         Node::Const {
             sort: cyc_sort,
             value: ConstValue::Dec(k as i128),
+            symbol: None,
         },
         &mut lines,
     );

@@ -129,7 +129,7 @@ pub fn walk_design<B: BvTermBackend>(
         match &line.node {
             // Inputs / states pre-bound; sort lines carry no value.
             Node::Sort { .. } | Node::Input { .. } | Node::State { .. } => {}
-            Node::Const { sort, value } => {
+            Node::Const { sort, value, .. } => {
                 let width = bv_width(file, *sort).ok_or(WalkError::NonBitvecSort(line.nid))?;
                 let v = backend
                     .eval_const(value, width)

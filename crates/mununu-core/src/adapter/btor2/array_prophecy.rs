@@ -123,6 +123,7 @@ impl Elim<'_> {
         let n = self.push(Node::Const {
             sort: self.elem_sort,
             value: crate::adapter::btor2::ast::ConstValue::Dec(v as i128),
+            symbol: None,
         });
         self.const_of.insert((v, self.elem_sort), n);
         n
@@ -755,6 +756,7 @@ fn fold_and_dce(file: &Btor2File) -> Btor2File {
                     node: Node::Const {
                         sort: *sort,
                         value: ConstValue::Dec(v as i128),
+                        symbol: None,
                     },
                     immediates: Vec::new(),
                     source_line: 0,
@@ -988,9 +990,14 @@ fn renumber_monotonic(lines: Vec<Line>) -> Vec<Line> {
                     sort: m(sort),
                     symbol,
                 },
-                Node::Const { sort, value } => Node::Const {
+                Node::Const {
+                    sort,
+                    value,
+                    symbol,
+                } => Node::Const {
                     sort: m(sort),
                     value,
+                    symbol,
                 },
                 Node::Init { sort, state, value } => Node::Init {
                     sort: m(sort),

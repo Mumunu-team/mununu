@@ -118,7 +118,9 @@ pub(crate) fn init_values_full(file: &Btor2File) -> BTreeMap<String, Option<num_
             continue;
         };
         let full = file.lookup(value.nid()).and_then(|cl| match &cl.node {
-            Node::Const { sort, value: cv } => {
+            Node::Const {
+                sort, value: cv, ..
+            } => {
                 // The literal at its width, in full; `init s -N` is the constant's bit-not
                 // within that width (PR A5).
                 let bv = bit_blast::eval_const_value(cv, bv_width(file, *sort)?).ok()?;

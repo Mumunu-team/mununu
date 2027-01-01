@@ -311,7 +311,7 @@ fn build_frame(
         let nid = l.nid;
         match &l.node {
             Node::Sort { .. } => {}
-            Node::Const { sort, value } => {
+            Node::Const { sort, value, .. } => {
                 let bv = const_bv(btor, value, width_of(sort)?);
                 env.insert(nid, bv);
             }

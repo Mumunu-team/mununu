@@ -16,6 +16,9 @@
 use super::ast::{Btor2File, ConstValue, Line, Nid, Node, Operand, Sort};
 
 /// Serialise `file` to BTOR2 text (one node per line, declaration order, trailing newline).
+/// Every name the file carries is written, that of a constant that stands for a tied input
+/// included (mununu#1545): a rewrite that parses a model and emits it again (`--fault`,
+/// `sv mutate`, the both-edges step) must leave the readers of the ties what they read.
 pub fn emit_btor2(file: &Btor2File) -> String {
     let mut out = String::new();
     for line in &file.lines {
@@ -35,7 +38,8 @@ pub fn emit_btor2(file: &Btor2File) -> String {
 /// Order: sorts, then constants (they reference only sorts), then everything else in declaration
 /// order; ids are reassigned 1..n in that order and every reference — a sort, a state, an operand
 /// with its sign — is rewritten. A renumbering: the design's semantics, symbols and immediates are
-/// unchanged, so a verdict on this text IS a verdict on the design. An `init` whose value is an
+/// unchanged, so a verdict on this text IS a verdict on the design. The name of a constant (a tied
+/// input, mununu#1545) is for mununu's own readers and is left out of this text. An `init` whose value is an
 /// expression rather than a constant keeps its relative order and may still be rejected; no yosys
 /// or mununu path emits one.
 pub fn emit_btor2_for_subprocess(file: &Btor2File) -> String {
@@ -82,9 +86,10 @@ pub fn emit_btor2_for_subprocess(file: &Btor2File) -> String {
                 sort: re(*sort),
                 symbol: symbol.clone(),
             },
-            Node::Const { sort, value } => Node::Const {
+            Node::Const { sort, value, .. } => Node::Const {
                 sort: re(*sort),
                 value: value.clone(),
+                symbol: None,
             },
             Node::Op {
                 sort,
@@ -159,26 +164,21 @@ fn emit_line(line: &Line, out: &mut String) {
             let _ = write!(out, "{nid} state {sort}");
             emit_symbol(symbol, out);
         }
-        Node::Const { sort, value } => match value {
-            ConstValue::Zero => {
-                let _ = write!(out, "{nid} zero {sort}");
-            }
-            ConstValue::One => {
-                let _ = write!(out, "{nid} one {sort}");
-            }
-            ConstValue::Ones => {
-                let _ = write!(out, "{nid} ones {sort}");
-            }
-            ConstValue::Bin(s) => {
-                let _ = write!(out, "{nid} const {sort} {s}");
-            }
-            ConstValue::Dec(d) => {
-                let _ = write!(out, "{nid} constd {sort} {d}");
-            }
-            ConstValue::Hex(s) => {
-                let _ = write!(out, "{nid} consth {sort} {s}");
-            }
-        },
+        Node::Const {
+            sort,
+            value,
+            symbol,
+        } => {
+            let _ = match value {
+                ConstValue::Zero => write!(out, "{nid} zero {sort}"),
+                ConstValue::One => write!(out, "{nid} one {sort}"),
+                ConstValue::Ones => write!(out, "{nid} ones {sort}"),
+                ConstValue::Bin(s) => write!(out, "{nid} const {sort} {s}"),
+                ConstValue::Dec(d) => write!(out, "{nid} constd {sort} {d}"),
+                ConstValue::Hex(s) => write!(out, "{nid} consth {sort} {s}"),
+            };
+            emit_symbol(symbol, out);
+        }
         Node::Op {
             sort,
             op,
@@ -287,6 +287,33 @@ mod tests {
             ),
             "{after:?}"
         );
+    }
+
+    /// mununu#1545 — a constant that stands for a tied input keeps its name through a rewrite
+    /// that parses the model and emits it again, in every spelling of a constant; the text for
+    /// an external engine does not have it, and a comment is not a name.
+    #[test]
+    fn x1545_a_constant_keeps_its_name() {
+        for line in [
+            "one 1",
+            "zero 1",
+            "ones 1",
+            "const 1 1",
+            "constd 1 1",
+            "consth 1 1",
+        ] {
+            let text = format!("1 sort bitvec 1\n2 {line} rst_n\n3 output 2 o\n");
+            let file = parser::parse(&text).expect("parses");
+            assert_eq!(emit_btor2(&file), text, "{line}");
+            let outside = emit_btor2_for_subprocess(&file);
+            assert!(!outside.contains("rst_n"), "{line}: {outside}");
+            let plain = format!("1 sort bitvec 1\n2 {line}\n3 output 2 o\n");
+            let commented = plain.replace(&format!("2 {line}"), &format!("2 {line} ; rst_n"));
+            for unnamed in [&plain, &commented] {
+                let file = parser::parse(unnamed).expect("parses");
+                assert_eq!(emit_btor2(&file), plain, "{line}");
+            }
+        }
     }
 
     /// A negated operand (`-N`, BTOR2's bit-not shorthand) keeps its sign through the renumbering.

@@ -90,7 +90,7 @@ fn append(out: &mut String, next: &mut Nid, body: &str) -> Nid {
 /// The 1-bit `one` / `zero` constant of `bool_sort`, if the design already has one.
 fn find_bool_const(file: &Btor2File, bool_sort: Nid, want_one: bool) -> Option<Nid> {
     file.lines.iter().find_map(|l| match &l.node {
-        Node::Const { sort, value } if *sort == bool_sort => match (value, want_one) {
+        Node::Const { sort, value, .. } if *sort == bool_sort => match (value, want_one) {
             (ConstValue::One, true) | (ConstValue::Zero, false) => Some(l.nid),
             _ => None,
         },

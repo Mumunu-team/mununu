@@ -392,6 +392,7 @@ pub fn inject_faults(
         Node::Const {
             sort: bool_sort,
             value: ConstValue::One,
+            symbol: None,
         },
         vec![],
         &mut added,
@@ -400,6 +401,7 @@ pub fn inject_faults(
         Node::Const {
             sort: bool_sort,
             value: ConstValue::Zero,
+            symbol: None,
         },
         vec![],
         &mut added,
@@ -421,6 +423,7 @@ pub fn inject_faults(
             Node::Const {
                 sort: s,
                 value: ConstValue::Zero,
+                symbol: None,
             },
             vec![],
             &mut added,
@@ -429,6 +432,7 @@ pub fn inject_faults(
             Node::Const {
                 sort: s,
                 value: ConstValue::One,
+                symbol: None,
             },
             vec![],
             &mut added,
@@ -437,6 +441,7 @@ pub fn inject_faults(
             Node::Const {
                 sort: s,
                 value: ConstValue::Dec(spec.warmup as i128),
+                symbol: None,
             },
             vec![],
             &mut added,
@@ -539,6 +544,7 @@ pub fn inject_faults(
                 Node::Const {
                     sort: s,
                     value: ConstValue::Zero,
+                    symbol: None,
                 },
                 vec![],
                 &mut added,
@@ -547,6 +553,7 @@ pub fn inject_faults(
                 Node::Const {
                     sort: s_wide,
                     value: ConstValue::Dec(k as i128),
+                    symbol: None,
                 },
                 vec![],
                 &mut added,

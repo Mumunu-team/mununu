@@ -637,7 +637,7 @@ pub fn bit_cone(file: &Btor2File, atoms: &[String]) -> Option<HashMap<Nid, Vec<b
                     (0..w).map(|i| HashSet::from([(line.nid, i)])).collect(),
                 );
             }
-            Node::Const { sort, value } => {
+            Node::Const { sort, value, .. } => {
                 let w = widths.get(sort).copied().unwrap_or(0);
                 consts.insert(line.nid, const_u128(value, w));
                 support.insert(line.nid, vec![HashSet::new(); w]);

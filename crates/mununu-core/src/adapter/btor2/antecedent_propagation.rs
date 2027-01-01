@@ -539,6 +539,7 @@ fn const_nid(
         Node::Const {
             sort: s,
             value: ConstValue::Dec(v as i128),
+            symbol: None,
         },
         Vec::new(),
     ));
