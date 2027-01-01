@@ -168,10 +168,10 @@ impl SvLift {
     /// [`Self::lift_with_notes`] plus how a counterexample names the lift's registers and clocks
     /// ([`crate::trace::TraceNames`]: the design's aliases for bound-checker port names, the clock
     /// nets).
-    fn lift_named(
-        &self,
-        reader: LiftReader,
-    ) -> Result<Lifted<(String, crate::trace::TraceNames)>, String> {
+    ///
+    /// mununu#1512 — with the clock domains of the lift: what says on which edge the model has
+    /// a state, and so which `assume` of the source it can apply ([`file_assumptions`]).
+    fn lift_named(&self, reader: LiftReader) -> Result<Lifted<LiftedModel>, String> {
         let (lifted, lift_notes) = self.lift_domains(reader, |yopts| yopts)?;
         let names = crate::trace::TraceNames {
             aliases: crate::adapter::yosys::trace_aliases(&lifted.flat_netlist_json),
@@ -180,7 +180,11 @@ impl SvLift {
         };
         Ok(Lifted {
             lift_notes,
-            result: (lifted.btor2, names),
+            result: LiftedModel {
+                btor2: lifted.btor2,
+                names,
+                clock_domains: lifted.clock_domains,
+            },
         })
     }
 
@@ -206,6 +210,13 @@ impl SvLift {
             result: lifted.btor2,
         })
     }
+}
+
+/// The model of a request verb that reads the `assume` statements of the source.
+struct LiftedModel {
+    btor2: String,
+    names: crate::trace::TraceNames,
+    clock_domains: Vec<crate::adapter::yosys::ClockDomain>,
 }
 
 /// Parse `NAME=VALUE` / `MODULE.NAME=VALUE` parameter overrides (the CLI's `--param`, the API's
@@ -286,20 +297,26 @@ pub fn sv_verify_liveness(
 ) -> Result<Lifted<(LivenessVerdict, ReachOutcome)>, String> {
     let ante: Atom = parse_response_atom(request)?;
     let cons: Atom = parse_response_atom(grant)?;
-    lift.lift_with_notes(LiftReader::ResponseLiveness)?
-        .try_map_noting(|btor2| {
-            let atoms = request_grant_roles(&ante, &cons, &[]);
-            let mut assumed = file_assumptions(lift, &btor2, &[], &[]);
-            let model = assumed.liveness_model(&btor2);
-            let (verdict, outcome) = assumed
-                .decide_response(&model, &ante, &cons, &[], |m| {
-                    response_liveness_rescue_atoms(m, &ante, &cons, false)
-                })
-                .ok_or_else(|| unbuilt_monitor_message(&model, &atoms))?;
-            let mut notes = request_notes(&btor2, &atoms);
-            notes.extend(assumed.liveness_notes(verdict));
-            Ok((assumed.reported_liveness(verdict, outcome), notes))
-        })
+    lift.lift_named(LiftReader::ResponseLiveness)?
+        .try_map_noting(
+            |LiftedModel {
+                 btor2,
+                 clock_domains,
+                 ..
+             }| {
+                let atoms = request_grant_roles(&ante, &cons, &[]);
+                let mut assumed = file_assumptions(lift, &btor2, &clock_domains, &[], &[]);
+                let model = assumed.liveness_model(&btor2);
+                let (verdict, outcome) = assumed
+                    .decide_response(&model, &ante, &cons, &[], |m| {
+                        response_liveness_rescue_atoms(m, &ante, &cons, false)
+                    })
+                    .ok_or_else(|| unbuilt_monitor_message(&model, &atoms))?;
+                let mut notes = request_notes(&btor2, &atoms);
+                notes.extend(assumed.liveness_notes(verdict));
+                Ok((assumed.reported_liveness(verdict, outcome), notes))
+            },
+        )
 }
 
 /// `sv verify-liveness --fairness` — lift SV and decide `AG(request → AF grant)` under the
@@ -314,22 +331,28 @@ pub fn sv_verify_liveness_under_fairness(
     let ante: Atom = parse_response_atom(request)?;
     let cons: Atom = parse_response_atom(grant)?;
     let fair = crate::adapter::liveness_rescue::parse_fairness_atoms(fairness)?;
-    lift.lift_with_notes(LiftReader::ResponseLiveness)?
-        .try_map_noting(|btor2| {
-            let atoms = request_grant_roles(&ante, &cons, &fair);
-            let mut assumed = file_assumptions(lift, &btor2, &[], &[]);
-            let model = assumed.liveness_model(&btor2);
-            let (verdict, outcome) = assumed
-                .decide_response(&model, &ante, &cons, &fair, |m| {
-                    crate::adapter::liveness_rescue::response_liveness_rescue_under_fairness(
-                        m, &ante, &cons, &fair, false,
-                    )
-                })
-                .ok_or_else(|| unbuilt_monitor_message(&model, &atoms))?;
-            let mut notes = request_notes(&btor2, &atoms);
-            notes.extend(assumed.liveness_notes(verdict));
-            Ok((assumed.reported_liveness(verdict, outcome), notes))
-        })
+    lift.lift_named(LiftReader::ResponseLiveness)?
+        .try_map_noting(
+            |LiftedModel {
+                 btor2,
+                 clock_domains,
+                 ..
+             }| {
+                let atoms = request_grant_roles(&ante, &cons, &fair);
+                let mut assumed = file_assumptions(lift, &btor2, &clock_domains, &[], &[]);
+                let model = assumed.liveness_model(&btor2);
+                let (verdict, outcome) = assumed
+                    .decide_response(&model, &ante, &cons, &fair, |m| {
+                        crate::adapter::liveness_rescue::response_liveness_rescue_under_fairness(
+                            m, &ante, &cons, &fair, false,
+                        )
+                    })
+                    .ok_or_else(|| unbuilt_monitor_message(&model, &atoms))?;
+                let mut notes = request_notes(&btor2, &atoms);
+                notes.extend(assumed.liveness_notes(verdict));
+                Ok((assumed.reported_liveness(verdict, outcome), notes))
+            },
+        )
 }
 
 /// `sv verify-liveness --response` — lift SV and decide the **conjunction** of
@@ -345,37 +368,44 @@ pub fn sv_verify_liveness_all(
     responses: &[String],
 ) -> Result<Lifted<(LivenessVerdict, Vec<ReachOutcome>)>, String> {
     let pairs = parse_response_pairs(responses)?;
-    lift.lift_with_notes(LiftReader::ResponseLiveness)?
-        .try_map_noting(|btor2| {
-            let atoms = response_roles(&pairs);
-            let mut assumed = file_assumptions(lift, &btor2, &[], &[]);
-            // The conjunction is decided pair by pair on the model the ties leave; an
-            // assumption that says more than a tie is not applied on this form.
-            assumed.decline_monitor(
-                "`--response` decides its pairs on the design without the signal an \
+    lift.lift_named(LiftReader::ResponseLiveness)?
+        .try_map_noting(
+            |LiftedModel {
+                 btor2,
+                 clock_domains,
+                 ..
+             }| {
+                let atoms = response_roles(&pairs);
+                let mut assumed = file_assumptions(lift, &btor2, &clock_domains, &[], &[]);
+                // The conjunction is decided pair by pair on the model the ties leave; an
+                // assumption that says more than a tie is not applied on this form.
+                assumed.decline_monitor(
+                    "`--response` decides its pairs on the design without the signal an \
                  assumption of this kind is applied through; ask one pair at a time with \
                  `--request` and `--grant` (API `request`, `grant`)",
-            );
-            let model = assumed.liveness_model(&btor2);
-            let (verdict, outcomes) = response_liveness_rescue_conjunction(&model, &pairs, false)
-                .ok_or_else(|| unbuilt_monitor_message(&model, &atoms))?;
-            let mut notes = request_notes(&btor2, &atoms);
-            notes.extend(assumed.liveness_notes(verdict));
-            // A pair proved without the assumption stays proved; a refuted one is withheld.
-            let outcomes = outcomes
-                .into_iter()
-                .map(|o| {
-                    let refuted =
-                        o.verdict == crate::adapter::reach_portfolio::ReachVerdict::Reachable;
-                    if refuted && !assumed.every_one_applied() {
-                        withheld_outcome(o)
-                    } else {
-                        o
-                    }
-                })
-                .collect();
-            Ok(((assumed.withhold_liveness(verdict), outcomes), notes))
-        })
+                );
+                let model = assumed.liveness_model(&btor2);
+                let (verdict, outcomes) =
+                    response_liveness_rescue_conjunction(&model, &pairs, false)
+                        .ok_or_else(|| unbuilt_monitor_message(&model, &atoms))?;
+                let mut notes = request_notes(&btor2, &atoms);
+                notes.extend(assumed.liveness_notes(verdict));
+                // A pair proved without the assumption stays proved; a refuted one is withheld.
+                let outcomes = outcomes
+                    .into_iter()
+                    .map(|o| {
+                        let refuted =
+                            o.verdict == crate::adapter::reach_portfolio::ReachVerdict::Reachable;
+                        if refuted && !assumed.every_one_applied() {
+                            withheld_outcome(o)
+                        } else {
+                            o
+                        }
+                    })
+                    .collect();
+                Ok(((assumed.withhold_liveness(verdict), outcomes), notes))
+            },
+        )
 }
 
 /// The outcome of the reachability portfolio as it is reported beside a withheld liveness
@@ -1123,8 +1153,12 @@ pub(crate) fn read_assumptions(
 /// The `assume` statements of the sources of `lift` ([`read_assumptions`]'s input): every
 /// concurrent `assume` the translator carried, each it could not, and each immediate
 /// `assume`. From the sources as written, not as `lift_overrides` replaced them: the same
-/// text `sv verify-auto` extracts its properties from.
-fn source_assumptions(lift: &SvLift) -> Result<Vec<SourceAssumption>, String> {
+/// text `sv verify-auto` extracts its properties from. One on an edge the model has no state
+/// at is listed as not translated, by the function `sv verify-auto` calls (mununu#1512).
+fn source_assumptions(
+    lift: &SvLift,
+    clock_domains: &[crate::adapter::yosys::ClockDomain],
+) -> Result<Vec<SourceAssumption>, String> {
     use crate::adapter::slang::translate::SvaKind;
     let sources: Vec<(String, String)> =
         std::iter::once((lift.primary_name.clone(), lift.source.clone()))
@@ -1133,18 +1167,21 @@ fn source_assumptions(lift: &SvLift) -> Result<Vec<SourceAssumption>, String> {
     // Sources that cannot carry an `assume` are not extracted: a file the extraction does
     // not read keeps its verdict when it has none. One that includes another file may get
     // an `assume` from it (a macro), and is extracted.
-    let may_assume = sources
-        .iter()
-        .any(|(_, text)| text.to_ascii_lowercase().contains("assume") || text.contains("`include"));
+    let may_assume = sources.iter().any(|(_, text)| {
+        let lower = text.to_ascii_lowercase();
+        // A `restrict property` is an assumption of a formal run.
+        lower.contains("assume") || lower.contains("restrict") || text.contains("`include")
+    });
     if !may_assume {
         return Ok(Vec::new());
     }
-    let (report, _) = crate::adapter::slang::extract::extract_sva_with_declarations_in(
+    let (mut report, _) = crate::adapter::slang::extract::extract_sva_with_declarations_in(
         &sources,
         &lift.params,
         &lift.include_dirs,
     )
     .map_err(|e| e.message)?;
+    crate::adapter::slang::verify_auto::assumptions_off_the_model_edge(&mut report, clock_domains);
     let mut out: Vec<SourceAssumption> = report
         .translated
         .iter()
@@ -1160,7 +1197,7 @@ fn source_assumptions(lift: &SvLift) -> Result<Vec<SourceAssumption>, String> {
             .iter()
             .filter(|u| u.kind == Some(SvaKind::Assume))
             .map(|u| SourceAssumption {
-                name: u.name.clone(),
+                name: u.label.clone().unwrap_or_else(|| u.name.clone()),
                 formula: Err(format!("it could not be translated: {}", u.reason)),
             }),
     );
@@ -1181,10 +1218,16 @@ fn source_assumptions(lift: &SvLift) -> Result<Vec<SourceAssumption>, String> {
 fn file_assumptions(
     lift: &SvLift,
     lifted: &str,
+    clock_domains: &[crate::adapter::yosys::ClockDomain],
     resets: &[(String, u64)],
     pins: &[(String, u64)],
 ) -> ReadAssumptions {
-    read_assumptions(source_assumptions(lift), lifted, resets, pins)
+    read_assumptions(
+        source_assumptions(lift, clock_domains),
+        lifted,
+        resets,
+        pins,
+    )
 }
 
 /// `sv verify-recoverability` — lift SV and decide `AG EF target`. The target atom is
@@ -1228,8 +1271,13 @@ pub fn sv_verify_recoverability_explained(
         format!("recoverability target `{target}` is not a register-comparison atom: {e}")
     })?;
     lift.lift_named(LiftReader::Recoverability)?.try_map_noting(
-        |(lifted, names)| -> Result<_, String> {
-            let mut assumed = file_assumptions(lift, &lifted, resets, pins);
+        |LiftedModel {
+             btor2: lifted,
+             names,
+             clock_domains,
+         }|
+         -> Result<_, String> {
+            let mut assumed = file_assumptions(lift, &lifted, &clock_domains, resets, pins);
             let tied =
                 crate::adapter::recoverability::apply_pins(&lifted, resets, &assumed.pins, &[])?;
             // mununu#1476 — the assumptions that say more than a tie, behind the signal.
@@ -1314,8 +1362,13 @@ pub fn sv_verify_recoverability_refined_explained(
         format!("recoverability target `{target}` is not a register-comparison atom: {e}")
     })?;
     lift.lift_named(LiftReader::Recoverability)?.try_map_noting(
-        |(lifted, names)| -> Result<_, String> {
-            let mut assumed = file_assumptions(lift, &lifted, resets, pins);
+        |LiftedModel {
+             btor2: lifted,
+             names,
+             clock_domains,
+         }|
+         -> Result<_, String> {
+            let mut assumed = file_assumptions(lift, &lifted, &clock_domains, resets, pins);
             // The refinement (the vacuity witness, the partition, the discovery) reads the
             // target on the design's own model: an assumption that says more than a tie is
             // not applied on this form of the verb.
@@ -1385,32 +1438,40 @@ pub fn sv_check_fsm(
     liveness: Option<&[(String, u64)]>,
     resets: &[(String, u64)],
 ) -> Result<Lifted<FsmCheck>, String> {
-    lift.lift_with_notes(fsm_check_reader(liveness.is_some()))?
-        .try_map_noting(|lifted| {
-            // mununu#1476 — the `assume` statements of the source: one that holds an input
-            // at 0 or 1 ties it for both scans; any other is reported and the verdicts withheld.
-            let mut assumed = file_assumptions(lift, &lifted, resets, &[]);
-            assumed.decline_monitor(
-                "`check-fsm` applies an assumption only when it holds an input at 0 or 1; a \
+    lift.lift_named(fsm_check_reader(liveness.is_some()))?
+        .try_map_noting(
+            |LiftedModel {
+                 btor2: lifted,
+                 clock_domains,
+                 ..
+             }| {
+                // mununu#1476 — the `assume` statements of the source: one that holds an input
+                // at 0 or 1 ties it for both scans; any other is reported and the verdicts withheld.
+                let mut assumed = file_assumptions(lift, &lifted, &clock_domains, resets, &[]);
+                assumed.decline_monitor(
+                    "`check-fsm` applies an assumption only when it holds an input at 0 or 1; a \
                  mununu limitation, nothing to change in the design",
-            );
-            let (btor2, _) =
-                crate::adapter::btor2::pin::pin_inputs_to_constants(&lifted, &assumed.pins);
-            let check = FsmCheck {
-                registers: crate::adapter::fsm_scan::fsm_encoding_scan(&btor2, max_width, resets)?,
-                liveness: liveness
-                    .map(|terminal| {
-                        crate::adapter::fsm_scan::fsm_liveness_scan(
-                            &btor2, max_width, terminal, resets,
-                        )
-                    })
-                    .transpose()?,
-            };
-            let mut start =
-                crate::adapter::fsm_scan::start_value_notes(&btor2, liveness.is_some(), resets);
-            start.extend(assumed.notes());
-            Ok::<_, String>((assumed.withhold_fsm(check), start))
-        })
+                );
+                let (btor2, _) =
+                    crate::adapter::btor2::pin::pin_inputs_to_constants(&lifted, &assumed.pins);
+                let check = FsmCheck {
+                    registers: crate::adapter::fsm_scan::fsm_encoding_scan(
+                        &btor2, max_width, resets,
+                    )?,
+                    liveness: liveness
+                        .map(|terminal| {
+                            crate::adapter::fsm_scan::fsm_liveness_scan(
+                                &btor2, max_width, terminal, resets,
+                            )
+                        })
+                        .transpose()?,
+                };
+                let mut start =
+                    crate::adapter::fsm_scan::start_value_notes(&btor2, liveness.is_some(), resets);
+                start.extend(assumed.notes());
+                Ok::<_, String>((assumed.withhold_fsm(check), start))
+            },
+        )
 }
 
 /// Whether a lint finding names a state register (or its alias) or a
@@ -3562,6 +3623,85 @@ endmodule
                     "check-fsm `{assumption}`: {:?}",
                     fsm.result.registers
                 );
+            }
+        }
+    }
+
+    /// mununu#1512 — the event and the condition of an `assume` on the verbs that take their
+    /// property from the request. `en` is the only way back to idle, so `en` assumed at every
+    /// step proves the answer, and `!en` assumed at every step refutes the return:
+    ///
+    /// | the assumption | `verify-liveness` busy → AF idle | `verify-recoverability` idle |
+    /// |---|---|---|
+    /// | `@(posedge clk iff req) en` | never `holds` | `holds` |
+    /// | `@(negedge clk) en`, `initial … en` | the same, `assumptions-not-applied` | `unknown` |
+    /// | `@(negedge clk) !en` | the same | `unknown` (was `violated`) |
+    #[test]
+    #[ignore = "requires the mununu-sva image (yosys + slang + z3); run by the e2e sweep"]
+    fn e2e_x1512_the_event_of_an_assumption_reaches_every_request_verb() {
+        let resets = [("rst_n".to_string(), 1u64)];
+        let rows: [(&str, bool, Option<PropertyVerdict>); 5] = [
+            ("a0: assume property (@(posedge clk) en);", true, None),
+            (
+                "a0: assume property (@(posedge clk iff req) en);",
+                true,
+                None,
+            ),
+            (
+                "a0: assume property (@(negedge clk) en);",
+                false,
+                Some(PropertyVerdict::Unknown),
+            ),
+            (
+                "initial a0: assume property (@(posedge clk) en);",
+                false,
+                Some(PropertyVerdict::Unknown),
+            ),
+            (
+                "a0: assume property (@(negedge clk) !en);",
+                false,
+                Some(PropertyVerdict::Unknown),
+            ),
+        ];
+        for (i, (assumption, applied, recoverability)) in rows.into_iter().enumerate() {
+            let source = format!(
+                "module rq (input logic clk, input logic rst_n, input logic req, \
+                 input logic en, output logic busy);\n\
+                 always_ff @(posedge clk) if (!rst_n) busy <= 1'b0;\n\
+                 else if (!busy) busy <= req; else if (en) busy <= 1'b0;\n\
+                 {assumption}\nendmodule\n"
+            );
+            let not_applied = |notes: &[VerificationNote]| {
+                notes
+                    .iter()
+                    .any(|n| n.kind == ASSUMPTIONS_NOT_APPLIED && format!("{n:?}").contains("a0"))
+            };
+            let live = sv_verify_liveness(&lift_of(&source), "busy == 1", "busy == 0")
+                .unwrap_or_else(|e| panic!("{e}"));
+            let recov = sv_verify_recoverability_explained(
+                &lift_of(&source),
+                "busy == 0",
+                &[],
+                &[],
+                &resets,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            let fsm =
+                sv_check_fsm(&lift_of(&source), 8, None, &resets).unwrap_or_else(|e| panic!("{e}"));
+            eprintln!("  {:?} {:?} | {assumption}", live.result.0, recov.result.0);
+            assert_eq!(
+                live.result.0 == LivenessVerdict::Holds,
+                i == 0,
+                "{assumption}"
+            );
+            assert_eq!(not_applied(&live.lift_notes), !applied, "{assumption}");
+            assert_eq!(not_applied(&recov.lift_notes), !applied, "{assumption}");
+            // `check-fsm` applies a tie and nothing else.
+            assert_eq!(not_applied(&fsm.lift_notes), i != 0, "{assumption}");
+            if let Some(expected) = recoverability {
+                assert_eq!(recov.result.0, expected, "{assumption}");
+            } else {
+                assert_eq!(recov.result.0, PropertyVerdict::Holds, "{assumption}");
             }
         }
     }
