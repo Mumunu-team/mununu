@@ -265,8 +265,10 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 | a memory `init` did not encode | withheld; outranks an inconclusive query; remedy per cause | mununu#1085, mununu#1106 |
 | the candidate set proved empty | withheld; its own remedy | mununu#1085 |
 | the verbs' own cube ladder (`sv` / `btor2 verify-recoverability`, `btor2 verify --engine cube`): a predicate over a name that is a wire or an output, not a state cell or an input | its start value is read off the model when every start state agrees on it (`c = rstn ? cell : 0` with `rstn` starting at 0 is 0); otherwise both truth values over-approximate the start set and a `violated` read only there is `unknown`. Before, a name with no `init` was read as free whatever it was, and a start state the design does not have shipped as `violated` with no trace | mununu#1277 |
+| a predicate that the refinement added, on `sv verify-auto` (`--engine symbolic` and the explicit cube engine): the verdict's cells are over the predicates at the end of the refinement, and the start cubes were read over the ones at its beginning | the start cubes are read over the same predicates as the verdict, each added one with its value at the start, or both values where it has none. Before, an added predicate counted as false at the start, so a property was read at a cell the design does not start in: `holds` on a violated invariant, and `violated` on a reachable target | found with mununu#1526 |
+| the same on the verbs' own cube ladder | read over the final predicates | already correct (`verify_recoverability`'s start cube) |
 
-**Enumerating test:** none recorded.
+**Enumerating test:** for the added predicates, `a_refined_cube_is_read_where_the_design_starts` (two engines × 16 designs × an invariant and a target, against the known answer); none for the other rows.
 
 ### `post-reset-value-source`
 

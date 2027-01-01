@@ -6001,6 +6001,174 @@ fn free_input_init_cubes_feasible(
         .collect()
 }
 
+/// What the registers that the predicates of one cube run read hold at cycle 0.
+struct StartValues {
+    /// The registers with one value at cycle 0.
+    init: std::collections::HashMap<String, u64>,
+    /// The ones with none (mununu#579): a free input, an init-less cell, a function of either.
+    free: std::collections::BTreeSet<String>,
+}
+
+impl StartValues {
+    /// Add what `registers` hold, each classified by [`cycle_zero_class`].
+    fn read(
+        &mut self,
+        file: &crate::adapter::btor2::ast::Btor2File,
+        reset_pinned: bool,
+        registers: impl Iterator<Item = String>,
+    ) {
+        let mentioned: std::collections::BTreeSet<String> = registers
+            .filter(|r| !self.init.contains_key(r) && !self.free.contains(r))
+            .collect();
+        let mut comb_names: Vec<String> = Vec::new();
+        for r in mentioned {
+            match cycle_zero_class(file, &r, reset_pinned) {
+                CycleZero::Established(v) => {
+                    self.init.insert(r, v);
+                }
+                CycleZero::Unestablished => {
+                    self.free.insert(r);
+                }
+                CycleZero::Combinational => comb_names.push(r),
+            }
+        }
+        if comb_names.is_empty() {
+            return;
+        }
+        // A function of the state: its value is observed at the reset state. One that is not
+        // observed is in neither set, and its bit is free (`StartBits::push_spec`).
+        let established: std::collections::HashMap<String, u128> = self
+            .init
+            .iter()
+            .map(|(k, v)| (k.clone(), *v as u128))
+            .collect();
+        if let Ok(outcome) = crate::adapter::btor2::bit_blast::simulate_one_step_observe(
+            file,
+            &established,
+            &std::collections::HashMap::new(),
+            &comb_names,
+        ) {
+            for n in &comb_names {
+                if let Some(&v) = outcome.observed.get(n) {
+                    self.init.insert(n.clone(), v as u64);
+                }
+            }
+        }
+    }
+
+    /// The free registers that are no free input of the property: those a `bottom_reason` names.
+    fn free_registers_outside(&self, inputs: &HashSet<String>) -> Vec<String> {
+        self.free
+            .iter()
+            .filter(|r| !inputs.contains(*r))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The start cubes of a cube run, one bit per predicate, in the lift's order: the seeded specs,
+/// the seeded compounds, the predicates the refinement added.
+#[derive(Default)]
+struct StartBits {
+    /// The number of bits.
+    len: u32,
+    /// The bits that are true at cycle 0.
+    base: usize,
+    /// The bits with no value at cycle 0: both are enumerated (H.B, mununu#579).
+    free_bits: Vec<u32>,
+    /// `(register, value)` of each free bit: two values of one register exclude each other
+    /// (mununu#503).
+    free_dims: Vec<(String, u64)>,
+}
+
+impl StartBits {
+    fn push_spec(&mut self, s: &PredicateSpec, start: &StartValues) {
+        match start.init.get(&s.register) {
+            Some(v) if !start.free.contains(&s.register) => {
+                if *v == s.value {
+                    self.base |= 1 << self.len;
+                }
+            }
+            _ => {
+                self.free_bits.push(self.len);
+                self.free_dims.push((s.register.clone(), s.value));
+            }
+        }
+        self.len += 1;
+    }
+
+    fn push_compound(
+        &mut self,
+        name: &str,
+        expr: &crate::adapter::btor2::predicate_expr::PredicateExpr,
+        start: &StartValues,
+    ) {
+        if expr.registers().iter().any(|r| start.free.contains(r)) {
+            // Keyed by its own name: no other dimension shares it, so the exclusivity filter
+            // does nothing here.
+            self.free_bits.push(self.len);
+            self.free_dims.push((name.to_string(), 1));
+        } else {
+            let values: std::collections::HashMap<String, u128> = start
+                .init
+                .iter()
+                .map(|(k, v)| (k.clone(), *v as u128))
+                .collect();
+            if expr.eval(&values) {
+                self.base |= 1 << self.len;
+            }
+        }
+        self.len += 1;
+    }
+
+    /// The start cubes with the names of their bits.
+    ///
+    /// mununu#637 — the product of the free bits admits a cell no cycle-0 state inhabits once a
+    /// dimension is a FUNCTION of others (an output over state cells, a compound over the
+    /// atoms' registers): such a cell is edgeless, `downgrade_unsatisfiable_cells` masks it
+    /// to ⊥, and the whole property would read ⊥ at it. Only the cubes a concrete reset state
+    /// inhabits are kept. mununu#1085 — the filter also names the cubes it kept on DOUBT (an
+    /// inconclusive query, a spent budget, a memory `init` that did not encode, …):
+    /// [`cube_outcome`] withholds a `violated` read only at such a cube.
+    fn cubes(
+        &self,
+        file: &crate::adapter::btor2::ast::Btor2File,
+        seeded: &Seeded,
+        added: &[PredicateSpec],
+        start: &StartValues,
+    ) -> (crate::adapter::btor2::kmts_lift::InitialCubes, Vec<String>) {
+        let product = free_input_init_cubes_feasible(self.base, &self.free_bits, &self.free_dims);
+        let mut dims: Vec<PredicateSpec> = seeded.specs.clone();
+        let mut exprs = std::collections::HashMap::new();
+        for (name, expr) in &seeded.compounds {
+            dims.push(PredicateSpec {
+                name: name.clone(),
+                register: expr.registers().into_iter().next().unwrap_or_default(),
+                value: 0,
+            });
+            exprs.insert(name.clone(), expr.clone());
+        }
+        dims.extend(added.iter().cloned());
+        let pins: std::collections::HashMap<String, Vec<u64>> = start
+            .init
+            .iter()
+            .map(|(k, v)| (k.clone(), vec![*v]))
+            .collect();
+        // mununu#1292 — the start values `pins` cannot carry (past 64 bits, or not a
+        // constant): the cells are free bits here, and the query asserts the wide ones in full
+        // so that only the cubes the design's start state inhabits are kept.
+        let cubes = crate::adapter::btor2::kmts_lift::cycle_zero_feasible_cubes(
+            file,
+            &dims,
+            &exprs,
+            product,
+            &pins,
+            &crate::adapter::btor2::kmts_lift::StartBeyondPins::of(file),
+        );
+        (cubes, dims.into_iter().map(|d| d.name).collect())
+    }
+}
+
 /// R-F5.5d — project the R-F5 symbolic engine's per-cube verdicts into the
 /// explicit path's `TritSet` shape (`2^|final P|` cells, same cube indexing), so
 /// the reset-cube read in [`verify_auto`] is identical across engines. Feasible
@@ -10621,96 +10789,29 @@ pub(crate) fn verify_auto_impl(
         // state cell in its cone has an `init` and no primary input feeds it. A cone with an
         // init-less cell or an input in it has no single cycle-0 value, and observing it with
         // those defaulted to 0 would be the pin this change removes, one node downstream.
-        let mut init_for_cube = init_values.clone();
-        // mununu#579 — the registers whose predicate bits are free at cycle 0.
-        let mut unestablished_registers: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
-        {
-            let mentioned: std::collections::BTreeSet<String> = seeded
+        let mut start = StartValues {
+            init: init_values.clone(),
+            free: seeded.input_registers.iter().cloned().collect(),
+        };
+        start.read(
+            &file,
+            reset_pinned,
+            seeded
                 .specs
                 .iter()
                 .map(|s| s.register.clone())
-                .chain(seeded.compounds.iter().flat_map(|(_, e)| e.registers()))
-                .filter(|r| !init_for_cube.contains_key(r) && !seeded.input_registers.contains(r))
-                .collect();
-            let mut comb_names: Vec<String> = Vec::new();
-            for r in mentioned {
-                match cycle_zero_class(&file, &r, reset_pinned) {
-                    CycleZero::Established(v) => {
-                        init_for_cube.insert(r, v);
-                    }
-                    CycleZero::Unestablished => {
-                        unestablished_registers.insert(r);
-                    }
-                    CycleZero::Combinational => comb_names.push(r),
-                }
-            }
-            if !comb_names.is_empty() {
-                let established: std::collections::HashMap<String, u128> = init_for_cube
-                    .iter()
-                    .map(|(k, v)| (k.clone(), *v as u128))
-                    .collect();
-                if let Ok(outcome) = crate::adapter::btor2::bit_blast::simulate_one_step_observe(
-                    &file,
-                    &established,
-                    &std::collections::HashMap::new(),
-                    &comb_names,
-                ) {
-                    for n in &comb_names {
-                        if let Some(&v) = outcome.observed.get(n) {
-                            init_for_cube.insert(n.clone(), v as u64);
-                        }
-                    }
-                }
-            }
-        }
-        let init_for_cube_u128: std::collections::HashMap<String, u128> = init_for_cube
-            .iter()
-            .map(|(k, v)| (k.clone(), *v as u128))
-            .collect();
-        let mut base_init_cube = 0usize;
-        let mut free_input_bits: Vec<u32> = Vec::new();
-        // mununu#503 — carry each free dimension's `(register, value)` so mutually exclusive
-        // combinations (two `Eq`s on one register) are not enumerated as initial cubes.
-        let mut free_input_dims: Vec<(String, u64)> = Vec::new();
-        let mut bit = 0u32;
+                .chain(seeded.compounds.iter().flat_map(|(_, e)| e.registers())),
+        );
+        let mut start_bits = StartBits::default();
         for s in &seeded.specs {
-            if seeded.input_registers.contains(&s.register) {
-                // Free input dimension — left unset in the base; enumerated below.
-                free_input_bits.push(bit);
-                free_input_dims.push((s.register.clone(), s.value));
-            } else if let Some(v) = init_for_cube.get(&s.register) {
-                if *v == s.value {
-                    base_init_cube |= 1 << bit;
-                }
-            } else {
-                // mununu#579 — no cycle-0 value to pin: the bit is FREE, like an input's, so
-                // the verdict is read over both polarities (the exact engine's and the
-                // portfolio's reading of the same cell).
-                free_input_bits.push(bit);
-                free_input_dims.push((s.register.clone(), s.value));
-            }
-            bit += 1;
+            start_bits.push_spec(s, &start);
         }
         for (name, expr) in &seeded.compounds {
-            let free = expr.registers().into_iter().any(|r| {
-                seeded.input_registers.contains(&r) || unestablished_registers.contains(&r)
-            });
-            if !free {
-                if expr.eval(&init_for_cube_u128) {
-                    base_init_cube |= 1 << bit;
-                }
-            } else {
-                // A compound over a free register: free at cycle 0, keyed by its own name
-                // (no other dimension shares it, so the exclusivity filter is a no-op).
-                free_input_bits.push(bit);
-                free_input_dims.push((name.clone(), 1));
-            }
-            bit += 1;
+            start_bits.push_compound(name, expr, &start);
         }
         // mununu#579 — bounded. The initial cube set is the product of the free dimensions;
         // past the cap the property abstains by name rather than enumerating `2^n`.
-        if free_input_bits.len() > MAX_FREE_INIT_DIMENSIONS {
+        if start_bits.free_bits.len() > MAX_FREE_INIT_DIMENSIONS {
             report.properties.push(PropertyVerdict {
                 name: t.name.clone(),
                 label: t.label.clone(),
@@ -10720,9 +10821,9 @@ pub(crate) fn verify_auto_impl(
                 seeded_predicates: seeded_names,
                 counterexample: None,
                 bottom_reason: Some(BottomReason::UnestablishedInitialCubes {
-                    free_dimensions: free_input_bits.len(),
+                    free_dimensions: start_bits.free_bits.len(),
                     cap: MAX_FREE_INIT_DIMENSIONS,
-                    registers: unestablished_registers.iter().cloned().collect(),
+                    registers: start.free_registers_outside(&seeded.input_registers),
                 }),
                 decided_by: None,
                 vacuity: None,
@@ -10730,49 +10831,6 @@ pub(crate) fn verify_auto_impl(
             });
             continue;
         }
-        // All initial cubes = base ⊗ every combination of the free bits (inputs and
-        // init-less registers). No free bits ⇒ a single cube, the pre-H.B single read.
-        let init_cubes =
-            free_input_init_cubes_feasible(base_init_cube, &free_input_bits, &free_input_dims);
-        // mununu#637 — the product above admits a cell no cycle-0 state inhabits once a
-        // dimension is a FUNCTION of others (an output over state cells, a compound over the
-        // atoms' registers): such a cell is edgeless, `downgrade_unsatisfiable_cells` masks it
-        // to ⊥, and the whole property would read ⊥ at it. Keep the cubes a concrete reset
-        // state inhabits, under the cycle-0 pins established above (bit order as the lift's:
-        // simple specs, then compounds).
-        // mununu#1085 — the filter also names the cubes it kept on DOUBT (an inconclusive
-        // query, a spent budget, a memory `init` that did not encode, …): `cube_outcome`
-        // withholds a `violated` read only at such a cube. `dim_names` renders them.
-        let (init_cubes, dim_names) = {
-            let mut dims: Vec<PredicateSpec> = seeded.specs.clone();
-            let mut exprs = std::collections::HashMap::new();
-            for (name, expr) in &seeded.compounds {
-                dims.push(PredicateSpec {
-                    name: name.clone(),
-                    register: expr.registers().into_iter().next().unwrap_or_default(),
-                    value: 0,
-                });
-                exprs.insert(name.clone(), expr.clone());
-            }
-            let pins: std::collections::HashMap<String, Vec<u64>> = init_for_cube
-                .iter()
-                .map(|(k, v)| (k.clone(), vec![*v]))
-                .collect();
-            // mununu#1292 — the start values `pins` cannot carry (past 64 bits, or not a
-            // constant): the cells are free dimensions above, and the query asserts the wide
-            // ones in full so that only the cubes the design's start state inhabits are kept.
-            let cubes = crate::adapter::btor2::kmts_lift::cycle_zero_feasible_cubes(
-                &file,
-                &dims,
-                &exprs,
-                init_cubes,
-                &pins,
-                &crate::adapter::btor2::kmts_lift::StartBeyondPins::of(&file),
-            );
-            let names: Vec<String> = dims.into_iter().map(|d| d.name).collect();
-            (cubes, names)
-        };
-
         // R-F5.5d — the final 3-valued verdict over the cube space, from the
         // selected engine. The explicit path runs `cegar_refine_loop`; the
         // symbolic path runs the R-F5 BDD CEGAR loop and projects its per-cube
@@ -10782,7 +10840,7 @@ pub(crate) fn verify_auto_impl(
         // `(verdict, the refinement stopped on a wall-clock budget)` — the termination travels
         // with the verdict so a budget stop is ATTRIBUTED (mununu#728: it used to be dropped).
         let final_verdict_res: Result<
-            (crate::mu_calculus::trit::TritSet, bool),
+            (crate::mu_calculus::trit::TritSet, bool, Vec<PredicateSpec>),
             crate::adapter::AdapterError,
         > = if opts.symbolic_engine {
             crate::adapter::btor2::symbolic_engine::symbolic_cegar_refine(
@@ -10798,7 +10856,7 @@ pub(crate) fn verify_auto_impl(
                     r.terminated_with,
                     crate::adapter::btor2::symbolic_engine::SymbolicCegarTermination::BudgetExpired
                 );
-                (symbolic_final_verdict(&r), on_budget)
+                (symbolic_final_verdict(&r), on_budget, r.final_predicates)
             })
         } else {
             cegar_refine_loop(
@@ -10814,11 +10872,42 @@ pub(crate) fn verify_auto_impl(
                     trace.terminated_with,
                     crate::adapter::btor2::cegar::CegarTermination::BudgetExpired
                 );
-                (trace.final_verdict, on_budget)
+                (trace.final_verdict, on_budget, trace.final_predicates)
             })
         };
+        // SOUNDNESS: the cells of the verdict are over the predicates at the END of the
+        // refinement, so the start cubes are read over the same ones. Until this they were read
+        // over the seeded predicates, and a predicate the refinement added counted as false at
+        // the start: a guarantee could be read at a cell the design does not start in, `holds`
+        // where it is violated included. Every start value of an added predicate is either
+        // established or enumerated. Test: `a_refined_cube_is_read_where_the_design_starts`.
+        let seeded_dims = seeded.specs.len() + seeded.compounds.len();
+        let added: Vec<PredicateSpec> = match &final_verdict_res {
+            Ok((_, _, all)) => all.iter().skip(seeded_dims).cloned().collect(),
+            Err(_) => Vec::new(),
+        };
+        start.read(
+            &file,
+            reset_pinned,
+            added.iter().map(|s| s.register.clone()),
+        );
+        for s in &added {
+            start_bits.push_spec(s, &start);
+        }
+        let too_many_free = (start_bits.free_bits.len() > MAX_FREE_INIT_DIMENSIONS).then(|| {
+            BottomReason::UnestablishedInitialCubes {
+                free_dimensions: start_bits.free_bits.len(),
+                cap: MAX_FREE_INIT_DIMENSIONS,
+                registers: start.free_registers_outside(&seeded.input_registers),
+            }
+        });
+        let (init_cubes, dim_names) = if too_many_free.is_some() {
+            Default::default()
+        } else {
+            start_bits.cubes(&file, &seeded, &added, &start)
+        };
         let (outcome, cube_bottom_reason, stop_run) = cube_outcome(
-            final_verdict_res,
+            final_verdict_res.map(|(verdict, on_budget, _)| (verdict, on_budget)),
             &init_cubes,
             &dim_names,
             crate::adapter::run_budget::expired(),
@@ -10827,6 +10916,10 @@ pub(crate) fn verify_auto_impl(
         if stop_run {
             time_budget_hit = true;
         }
+        let (outcome, cube_bottom_reason) = match too_many_free {
+            Some(reason) => (VerifyOutcome::Unknown { unknown_cells: 0 }, Some(reason)),
+            None => (outcome, cube_bottom_reason),
+        };
 
         // AR-S2 — the cube lift uses the sound `SmtAllPairs` may-relation, so a
         // definite cube verdict is sound by over-approximation; the A.4 honest-⊥
@@ -14467,6 +14560,89 @@ mod tests {
             "the cube path withholds the unestablished violation itself; a witness search \
              must not have to contradict it: {p:?}"
         );
+    }
+
+    /// A predicate that the refinement adds has a value at the start of the run like a seeded
+    /// one. `st` goes to 3 in the cycle in which `k` is `at`, and `k` counts from `from` to 3:
+    /// `st == 3` is reached exactly where `from <= at`, and the refinement adds `k == at`.
+    /// Both cube engines against that, on every pair. Until this `k == at` read as false at the
+    /// start, and `from == at` was `holds` on a design that reaches `st == 3` in one step.
+    #[test]
+    fn a_refined_cube_is_read_where_the_design_starts() {
+        use crate::adapter::slang::translate::{SvaKind, TranslatedAssertion, TranslationReport};
+        let mut decided = 0;
+        for (symbolic, from, at) in [false, true]
+            .into_iter()
+            .flat_map(|e| (0..4u32).flat_map(move |from| (0..4u32).map(move |at| (e, from, at))))
+        {
+            let btor2 = format!(
+                "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 go\n4 state 2 st\n5 zero 2\n\
+                 6 init 2 4 5\n7 state 2 k\n8 constd 2 {from}\n9 init 2 7 8\n10 constd 2 3\n\
+                 11 eq 1 7 10\n12 one 2\n13 add 2 7 12\n14 ite 2 11 7 13\n15 next 2 7 14\n\
+                 16 constd 2 {at}\n17 eq 1 7 16\n18 and 1 3 17\n19 ite 2 18 10 4\n\
+                 20 next 2 4 19\n"
+            );
+            let row = |name: &str, formula: &str| TranslatedAssertion {
+                name: name.to_string(),
+                label: None,
+                kind: SvaKind::Assert,
+                formula: formula.to_string(),
+                recoverability_companion: None,
+                antecedent_never: None,
+                written: None,
+            };
+            let prepared = PreparedModel {
+                btor2,
+                report: AutoVerifyReport::default(),
+                extraction: TranslationReport {
+                    translated: vec![
+                        row("never", "nu X. ((st != 3) && [] X)"),
+                        row("reached", "mu X. ((st == 3) || <> X)"),
+                    ],
+                    ..Default::default()
+                },
+                predicate_hints: Vec::new(),
+                ann_scan: AnnotationScan::default(),
+                applied_config_values: Vec::new(),
+                never_enabled: Vec::new(),
+                assumed_ties: Vec::new(),
+                fault: None,
+                source_index: Err("no source index in this test".to_string()),
+            };
+            let opts = VerifyAutoOptions {
+                symbolic_engine: symbolic,
+                replan_defer: true,
+                ..Default::default()
+            };
+            let report = verify_auto_impl(&[], &YosysOptions::default(), &opts, Some(prepared))
+                .expect("the prepared model verifies");
+            let reached = from <= at;
+            for p in &report.properties {
+                let wrong = match p.name.as_str() {
+                    "never" => {
+                        if reached {
+                            "holds"
+                        } else {
+                            "violated"
+                        }
+                    }
+                    _ => {
+                        if reached {
+                            "violated"
+                        } else {
+                            "holds"
+                        }
+                    }
+                };
+                let label = p.outcome.label();
+                assert_ne!(
+                    label, wrong,
+                    "symbolic={symbolic} from={from} at={at}: {p:?}"
+                );
+                decided += usize::from(label == "holds" || label == "violated");
+            }
+        }
+        assert!(decided >= 16, "the engines decide some of these: {decided}");
     }
 
     /// mununu#1085 — the withheld row names the cube and the doubt, and reads host-dependent
