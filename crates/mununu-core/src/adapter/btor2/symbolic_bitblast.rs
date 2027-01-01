@@ -5807,7 +5807,7 @@ pub(crate) fn formula_seed_atoms(formula: &Formula) -> Vec<String> {
 /// constraint, calls safe). Refusing to decide there keeps every verdict it DOES emit sound.
 pub fn exact_bad_reachable(btor2_content: &str) -> Result<bool, String> {
     use crate::mu_calculus::parser as mu_parser;
-    let file = crate::adapter::btor2::parser::parse(btor2_content)
+    let file = crate::adapter::btor2::rom::parse_for_bit_blast(btor2_content)
         .map_err(|e| format!("exact bad-reachability: parse: {}", e.message))?;
 
     // `constraint` (assume) is now modelled soundly: the bit-blaster folds every
@@ -6254,7 +6254,7 @@ fn game_won_past_a_stuck_environment(
     formula: &str,
     controllable: &[&str],
 ) -> Result<bool, String> {
-    let file = crate::adapter::btor2::parser::parse(btor2_content)
+    let file = crate::adapter::btor2::rom::parse_for_bit_blast(btor2_content)
         .map_err(|e| format!("exact two-player MC: {}", e.message))?;
     let constrained = file
         .lines
@@ -6516,7 +6516,7 @@ pub fn kmts_two_player_verdict(
     controllable: &[&str],
     must_semantics: MustSemantics,
 ) -> Result<Trit, String> {
-    let file = crate::adapter::btor2::parser::parse(btor2_content)
+    let file = crate::adapter::btor2::rom::parse_for_bit_blast(btor2_content)
         .map_err(|e| format!("adapter/btor2/kmts two-player: {}", e.message))?;
     let exprs: Vec<PredicateExpr> = predicates.iter().map(|(_, e)| e.clone()).collect();
     let names: Vec<String> = predicates.iter().map(|(n, _)| n.clone()).collect();
@@ -6560,7 +6560,7 @@ pub fn kmts_two_player_verdict_cegar(
     must_semantics: MustSemantics,
     max_refinements: usize,
 ) -> Result<(Trit, usize), String> {
-    let file = crate::adapter::btor2::parser::parse(btor2_content)
+    let file = crate::adapter::btor2::rom::parse_for_bit_blast(btor2_content)
         .map_err(|e| format!("adapter/btor2/kmts two-player CEGAR: {}", e.message))?;
     let exprs: Vec<PredicateExpr> = predicates.iter().map(|(_, e)| e.clone()).collect();
     let names: Vec<String> = predicates.iter().map(|(n, _)| n.clone()).collect();
@@ -6724,7 +6724,7 @@ impl ExactSession {
         controllable: &std::collections::HashSet<String>,
         opts: &ExactSymbolicOptions,
     ) -> Result<Self, String> {
-        let file = crate::adapter::btor2::parser::parse(btor2_content)
+        let file = crate::adapter::btor2::rom::parse_for_bit_blast(btor2_content)
             .map_err(|e| format!("adapter/btor2/exact MC: {}", e.message))?;
 
         // mununu#677 — the mununu#476 antecedent shadow synthesis used to run here: for an SVA
@@ -6932,7 +6932,12 @@ impl ExactSession {
         // verbs, or on a defect — `input_atom_remedy` names each (mununu#1121).
         let input_leaf_names: std::collections::HashSet<String> = sts
             .leaf_cells()
-            .map_err(|e| format!("exact MC: {e}"))?
+            .map_err(|e| {
+                format!(
+                    "exact MC: {}",
+                    crate::adapter::btor2::rom::memory_in_the_way(&file).unwrap_or(e)
+                )
+            })?
             .into_iter()
             .filter(|c| !c.is_state)
             .map(|c| c.name)
@@ -7740,7 +7745,7 @@ pub enum EnvStrategyOutcome {
 /// host-runnable. Bounded by the exact engine's cone/bit cap (an over-cap cone ⇒ `Inapplicable`).
 pub fn exact_env_strategy(btor2_content: &str, good: &str) -> Result<EnvStrategyOutcome, String> {
     use crate::adapter::btor2::parser;
-    let file = parser::parse(btor2_content)
+    let file = crate::adapter::btor2::rom::parse_for_bit_blast(btor2_content)
         .map_err(|e| format!("adapter/btor2/env-strategy: {}", e.message))?;
     let resolve = |name: &str| -> String {
         parser::resolve_to_canonical_name(
@@ -7872,8 +7877,8 @@ fn build_atom_model(
     good: &str,
 ) -> Result<(BddBitBlaster, Btor2File, BDDFunction), String> {
     use crate::adapter::btor2::parser;
-    let file =
-        parser::parse(btor2_content).map_err(|e| format!("the BTOR2 does not parse: {e}"))?;
+    let file = crate::adapter::btor2::rom::parse_for_bit_blast(btor2_content)
+        .map_err(|e| format!("the BTOR2 does not parse: {e}"))?;
     let resolve = |name: &str| -> String {
         parser::resolve_to_canonical_name(
             &file,

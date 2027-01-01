@@ -1425,6 +1425,26 @@ The sources, by `vacuity.kind`: `antecedent-unreachable` → `unknown`, `vacuous
 
 **Why no gate saw it:** no test asked what a pass would say with its consequent replaced by `false`. For the never-enabled disable (mununu#1426) the tests of mununu#1281 and mununu#1339 pinned the `holds` itself, beside the note that said nothing had been checked: the note was taken for the report of the fact, and no reader of the verdict sees a note. The antecedent check existed since the fault posture and ran only for countermeasure chains under a posture, and it left the verdict as it was.
 
+### `constant-memory-in-the-cone`
+
+**What varies:** what the memory in the cone of a question is. Yosys keeps a `case` that is a full table of constants as a memory with no write port, and the bit-blasting engines take no memory. A design of a few bits with such a `case` was refused by them, and a question that only they answer stayed open. The rule: a memory that nothing writes is a function of its address, and every bit-blasting engine reads the model through one function that makes it one.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| every address written once by the start value | each read is the multiplexer of the words. Was refused | mununu#1546, `x1546_a_memory_that_is_never_written_is_a_function_of_its_address` |
+| an address written twice | the last write counts | mununu#1546, the same test |
+| an address with no start value, or a memory with none | the word is any value, the same at every read | mununu#1546, the same test |
+| one word at every address | that word | mununu#1546, the same test |
+| a memory the design writes | refused, and the reason names the memory: the exact engine has no reading of it. The engines that take arrays decide the row | open; `x1546_a_memory_that_is_not_a_table_of_constants_is_left_as_it_is` |
+| a table of more than 1024 words, counted once for each read of it | refused, with that reason | a limit, the same test |
+| whether conditional assumptions hold an input at one value, on a design with such a table | decided: strict `holds` when the input takes both values, `stopped-by-ties` when it is held and a register stops. Was `stopped-by-ties-not-decided` | mununu#1546, `x1546_a_tie_is_decided_on_a_design_with_a_table` |
+| `AG EF p` on a machine whose branch such a table decides | decided by the exact engine. Was `unknown`, from the predicate-cube ladder | mununu#1546, `x1483_a_branch_a_memory_decides_is_not_refuted_by_the_branch_it_never_takes` |
+| the note of a question with no answer | gives the reason, and a limit only when one stopped it. It named `MUNUNU_RESCUE_SLICE_MS` for every reason | mununu#1546 |
+
+**Enumerating tests:** the three above; end to end `e2e_x1546_a_tie_is_decided_on_a_design_with_a_table` (image only).
+
+**Why no gate saw it:** the tests of the questions use models written by hand, and none had a memory: no test took a `case` through the lift.
+
 ### `rewrite-drops-a-name`
 
 **What varies:** the step that reads a model and writes it again, and the reader of a name that the step lost. A declared reset or a pin turns the line of an input into a constant that keeps the input's name, and every later reader of what the run holds finds it by that name. A rewrite that parses the model and emits it again lost the name of a constant, so the readers saw a model with no tie. The rule: the parsed form carries every name of the text, and the emitter writes it.

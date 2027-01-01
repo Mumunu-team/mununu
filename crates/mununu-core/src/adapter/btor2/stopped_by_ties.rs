@@ -556,11 +556,7 @@ pub fn stopped_not_decided_note(open: &[(String, String)]) -> Option<Verificatio
              the design with that register stopped",
             names.join("; ")
         ),
-        detail: format!(
-            "The reason: {why}. A mununu limitation, nothing to change in the design; a larger \
-             `{}` may let the question be answered.",
-            crate::adapter::run_budget::RESCUE_SLICE_ENV
-        ),
+        detail: format!("The reason: {why}. A mununu limitation, nothing to change in the design."),
         items: Vec::new(),
         property: None,
     })

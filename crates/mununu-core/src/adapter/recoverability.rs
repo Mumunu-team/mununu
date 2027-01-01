@@ -7870,8 +7870,8 @@ mod held_in_reset_tests {
         );
     }
 
-    /// mununu#1483 — a memory in the target's cone sends the model past the exact engine to
-    /// the predicate-cube ladder, and what the ladder answers there must be a refutation or
+    /// mununu#1483 — a memory that the design writes, in the target's cone, sends the model past
+    /// the exact engine to the predicate-cube ladder, and what the ladder answers there must be a refutation or
     /// nothing. The machine is `0 -go-> 1`, `1 -> (lock ? 3 : 2)`, `2 -done-> 0`, with `3` a
     /// trap and `lock` a bit read from the memory. The cube of state 1 has one branch into the
     /// trap and one out of it, and which a run takes is the memory's content, which the cubes
@@ -7879,9 +7879,11 @@ mod held_in_reset_tests {
     ///
     /// | the memory | the branch of state 1 | truth | the ladder |
     /// |---|---|---|---|
-    /// | all zeros, never written | `lock ? 3 : 2` | recoverable | `unknown` (was `violated`) |
-    /// | no start value, never written | `lock ? 3 : 2` | not recoverable | `unknown`, never `holds` |
-    /// | all zeros, never written | `lock ? 3 : 3` | not recoverable | `violated`, kept |
+    /// | all zeros, only zeros are written | `lock ? 3 : 2` | recoverable | `unknown` (was `violated`) |
+    /// | no start value, only zeros are written | `lock ? 3 : 2` | not recoverable | `unknown`, never `holds` |
+    /// | all zeros, only zeros are written | `lock ? 3 : 3` | not recoverable | `violated`, kept |
+    /// | all zeros, never written | `lock ? 3 : 2` | recoverable | exact: `holds` (mununu#1546; the ladder said `unknown`) |
+    /// | no start value, never written | `lock ? 3 : 2` | not recoverable | exact: `violated` (mununu#1546, the same) |
     /// | no memory: `lock` is the constant 0 | `lock ? 3 : 2` | recoverable | exact: `holds` |
     #[test]
     fn x1483_a_branch_a_memory_decides_is_not_refuted_by_the_branch_it_never_takes() {
@@ -7895,12 +7897,14 @@ mod held_in_reset_tests {
                  26 ite 2 18 21 25\n27 ite 2 3 26 14\n28 next 2 13 27\n"
             )
         }
-        let zeros = "8 state 7 mem\n10 init 7 8 9\n11 next 7 8 8\n";
-        let free = "8 state 7 mem\n11 next 7 8 8\n";
+        let zeros = "8 state 7 mem\n10 init 7 8 9\n29 write 7 8 6 9\n11 next 7 8 29\n";
+        let free = "8 state 7 mem\n29 write 7 8 6 9\n11 next 7 8 29\n";
+        let zeros_kept = "8 state 7 mem\n10 init 7 8 9\n11 next 7 8 8\n";
+        let free_kept = "8 state 7 mem\n11 next 7 8 8\n";
         let read = "12 read 1 8 6\n";
         let either = "22 ite 2 12 17 16\n";
         let trap = "22 ite 2 12 17 17\n";
-        let rows: [(&str, String, PropertyVerdict, RecoverabilityEngine); 4] = [
+        let rows: [(&str, String, PropertyVerdict, RecoverabilityEngine); 6] = [
             (
                 "a memory of zeros, the trap branch never taken",
                 machine(zeros, read, either),
@@ -7918,6 +7922,18 @@ mod held_in_reset_tests {
                 machine(zeros, read, trap),
                 PropertyVerdict::Violated,
                 RecoverabilityEngine::CubeLadder,
+            ),
+            (
+                "a memory of zeros, never written",
+                machine(zeros_kept, read, either),
+                PropertyVerdict::Holds,
+                RecoverabilityEngine::Exact,
+            ),
+            (
+                "a memory with no start value, never written",
+                machine(free_kept, read, either),
+                PropertyVerdict::Violated,
+                RecoverabilityEngine::Exact,
             ),
             (
                 "no memory",

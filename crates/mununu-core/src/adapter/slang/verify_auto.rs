@@ -23976,6 +23976,62 @@ endmodule
         }
     }
 
+    /// mununu#1546 — the design of the issue through the verb on a real lift: yosys keeps its
+    /// full `case` as a memory, and whether the assumption holds `x` at one value is decided.
+    ///
+    /// | the assumption stands while | `x` | strict (the parent: `unknown`, not decided) |
+    /// |---|---|---|
+    /// | `!r \|\| st[0]`, and `r` stays 0 | 0 at every cycle: `st` stops at 0 | `unknown`, `stopped-by-ties` |
+    /// | `st[1]` | both values, again and again | `holds` |
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1546_a_tie_is_decided_on_a_design_with_a_table() {
+        use crate::adapter::btor2::stopped_by_ties::{STOPPED_BY_TIES, STOPPED_NOT_DECIDED};
+        let design = |while_: &str, never: u8| {
+            format!(
+                "module d(input logic clk, input logic rst_n, input logic x, \
+                 output logic [1:0] o);\n\
+                 \x20 logic [1:0] st; logic r;\n\
+                 \x20 always_ff @(posedge clk) if (!rst_n) begin st <= 2'd0; r <= 1'b0; end\n\
+                 \x20   else begin r <= (!st[1] && r); case ({{st, x}}) 3'd0: st <= 2'd0; \
+                 3'd1: st <= 2'd1; 3'd2: st <= 2'd1; 3'd3: st <= 2'd2; 3'd4: st <= 2'd0; \
+                 3'd5: st <= 2'd2; 3'd6: st <= 2'd3; 3'd7: st <= 2'd2; endcase end\n\
+                 \x20 assign o = st ^ {{1'b0, r}};\n\
+                 \x20 always @(posedge clk) if ({while_}) m: assume property ((!x));\n\
+                 \x20 p: assert property (@(posedge clk) st != 2'd{never});\n\
+                 endmodule\n"
+            )
+        };
+        for (while_, never, strict, kind) in [
+            ("(!r || st[0])", 1, "unknown", Some(STOPPED_BY_TIES)),
+            ("st[1]", 3, "holds", None),
+        ] {
+            let report = verify_auto(
+                &[("d.sv".to_string(), design(while_, never))],
+                &YosysOptions {
+                    top: Some("d".to_string()),
+                    ..Default::default()
+                },
+                &VerifyAutoOptions {
+                    resets: vec![("rst_n".to_string(), 1)],
+                    exact_symbolic: true,
+                    ..Default::default()
+                },
+            )
+            .expect("verify_auto runs");
+            let found: Vec<&str> = report
+                .notes
+                .iter()
+                .map(|n| n.kind.as_str())
+                .filter(|k| [STOPPED_BY_TIES, STOPPED_NOT_DECIDED].contains(k))
+                .collect();
+            assert_eq!(found, kind.into_iter().collect::<Vec<_>>(), "{while_}");
+            let verdict = run_verdict_of(&report, &["rst_n=low".to_string()], &[]);
+            assert_eq!(verdict.outcome.as_str(), "holds", "{while_}");
+            assert_eq!(verdict.strict_outcome.as_str(), strict, "{while_}");
+        }
+    }
+
     /// mununu#1510 — a register that the user's ties stop, through the verb on real lifts. What
     /// varies: the logic between the tie and the register the property reads, and the kind of
     /// tie. `st` runs 0 → 1 → 2 → 3 once it is let go, so `st != 3` is false of every design.
@@ -27133,6 +27189,56 @@ endmodule
             assert!(note.summary.contains(says), "{}", note.summary);
             assert!(!note.summary.contains(does_not_say), "{}", note.summary);
             assert!(!note.detail.contains("MUNUNU_"), "{}", note.detail);
+        }
+    }
+
+    /// mununu#1546 — whether the assumptions hold an input at one value is decided on a design
+    /// whose `case` is a table of constants (yosys keeps it as a memory). `st` goes 0, 1, 2 and
+    /// back to 0 while `x` is 1, and stays while it is 0, by a table over `{st, x}`; 3 is not
+    /// reached.
+    ///
+    /// | the assumption | `x` | strict (the parent: `unknown`, not decided) |
+    /// |---|---|---|
+    /// | `st == 2 \|-> x` | free in two states | `holds` |
+    /// | `st != 3 \|-> !x` | 0 at every cycle | `unknown`, the tie named |
+    #[test]
+    fn x1546_a_tie_is_decided_on_a_design_with_a_table() {
+        const MODEL: &str = "1 sort bitvec 1\n2 sort bitvec 2\n3 sort bitvec 3\n\
+             4 sort array 3 2\n5 input 1 x\n6 state 2 st\n7 zero 2\n8 init 2 6 7\n9 one 2\n\
+             10 constd 2 2\n11 state 4\n20 constd 3 0\n21 constd 3 1\n22 constd 3 2\n\
+             23 constd 3 3\n24 constd 3 4\n25 constd 3 5\n26 constd 3 6\n27 constd 3 7\n\
+             30 write 4 11 20 7\n31 write 4 30 21 9\n32 write 4 31 22 9\n\
+             33 write 4 32 23 10\n34 write 4 33 24 10\n35 write 4 34 25 7\n\
+             36 write 4 35 26 7\n37 write 4 36 27 7\n38 state 4 rom\n39 init 4 38 37\n\
+             40 next 4 38 38\n41 concat 3 6 5\n42 read 2 38 41\n43 next 2 6 42\n";
+        use crate::adapter::btor2::stopped_by_ties::{STOPPED_BY_TIES, STOPPED_NOT_DECIDED};
+        for (assumption, strict, tie) in [
+            ("((!(st == 2)) || x)", "holds", None),
+            ("((!(st != 3)) || (!(x)))", "unknown", Some("x=0")),
+        ] {
+            let model = x1464_assumed(MODEL, &[assumption], &[]);
+            let (report, verdict, asked) = x1464_pass(&model, &["m"], None);
+            assert!(asked > 0, "{assumption}");
+            assert!(
+                !report.notes.iter().any(|n| n.kind == STOPPED_NOT_DECIDED),
+                "{assumption}: {:?}",
+                report.notes
+            );
+            assert_eq!(
+                verdict.strict_outcome.as_str(),
+                strict,
+                "{assumption}: {:?}",
+                report.notes
+            );
+            let named = report
+                .notes
+                .iter()
+                .find(|n| n.kind == STOPPED_BY_TIES)
+                .map(|n| n.summary.clone());
+            assert_eq!(named.is_some(), tie.is_some(), "{assumption}: {named:?}");
+            if let (Some(named), Some(tie)) = (named, tie) {
+                assert!(named.contains(tie), "{assumption}: {named}");
+            }
         }
     }
 
