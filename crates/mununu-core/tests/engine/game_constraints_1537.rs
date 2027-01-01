@@ -16,6 +16,7 @@ use mununu_core::adapter::btor2::{emit::emit_btor2, parser::parse};
 use mununu_core::adapter::recoverability::{
     discover_game_env_assumption, discover_game_fairness_assumption,
 };
+use mununu_core::run_verdict::{DeclaredInputs, NO_LEGAL_INPUT, RunVerdict, verb_for_cli};
 use std::collections::{BTreeMap, BTreeSet};
 
 const CONTROLLABLE: [&str; 2] = ["c1", "c2"];
@@ -297,9 +298,22 @@ fn x1537_whoever_breaks_a_constraint_loses() {
             let needs_it = wins && !wins_past_stuck;
             assert_eq!(note.is_some(), needs_it, "{case}\n{note:?}");
             assert!(
-                note.is_none_or(|n| n.starts_with("the controller wins only because")),
+                note.as_deref()
+                    .is_none_or(|n| n.starts_with("the controller wins only because")),
                 "{case}"
             );
+            // And so does the strict reading: that win, and no other answer, is an `unknown`.
+            let outcome = if wins { "holds" } else { "violated" };
+            let mut report = serde_json::json!({"outcome": outcome, "realizable": wins});
+            if let Some(why) = note {
+                report[NO_LEGAL_INPUT] = why.into();
+            }
+            let verb = verb_for_cli("btor2 game").expect("the verb");
+            let declared = DeclaredInputs::rtl(verb, &["rst=high".to_string()], &[]);
+            let verdict = RunVerdict::derive(&report, &declared);
+            assert_eq!(verdict.outcome.as_str(), outcome, "{case}");
+            let strict = if needs_it { "unknown" } else { outcome };
+            assert_eq!(verdict.strict_outcome.as_str(), strict, "{case}");
             *seen.entry(format!("stuck {needs_it}")).or_default() += 1;
 
             // What the report shows is a legal play that wins.
@@ -437,5 +451,17 @@ fn x1537_the_clock_and_reset_posture_keeps_the_rule() {
     assert_eq!(
         exact_two_player_reach_realizable(&model, "st == 1", &["c"]),
         Ok(true)
+    );
+}
+
+/// When the second solve gives no answer the report says that it was not checked, so the strict
+/// reading has a reason not to pass.
+#[test]
+fn x1537_a_win_that_could_not_be_checked_says_so() {
+    let note = game_stuck_environment_note(ISSUE, "nosuch == 1", false, &["c"], true, false)
+        .expect("a note");
+    assert!(
+        note.starts_with("not checked whether the controller wins only because"),
+        "{note}"
     );
 }

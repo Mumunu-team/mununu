@@ -1933,6 +1933,11 @@ pub struct Btor2GameResponse {
     /// input breaks a `constraint` in some state. Empty otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// mununu#1537 — present when the winner (the controller, or under `faults` the attack) wins
+    /// only because in some state every input breaks a `constraint`, or when that could not be
+    /// checked. The text is also in `notes`, and is the `strict_reason` of a strict `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_legal_input: Option<String>,
 }
 
 /// Request for `POST /api/v1/sv/verify-liveness` — the SV lift fields plus the
