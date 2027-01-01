@@ -84,7 +84,15 @@ type ComposedContext = (Context, HashMap<String, Vec<String>>, Vec<String>);
 #[derive(Debug)]
 pub struct RealizedContext {
     pub context: Context,
+    /// The formulas that can be evaluated. Look one up by a name the user gave with
+    /// [`Self::formula`], which also knows the refused ones.
     pub formulas: HashMap<String, RealizedFormula>,
+    /// The declared formulas mununu cannot evaluate, each with the reason (mununu#1437): an
+    /// `ltl` body outside the translated fragment, or a formula over a
+    /// `fairness weak;` composition together with other automata. The file is valid and its
+    /// other formulas are usable; a formula that is a mistake (a syntax error, an unknown
+    /// predicate or template) still refuses the file.
+    pub refused_formulas: BTreeMap<String, String>,
     pub controllers: HashMap<String, RealizedController>,
     pub predicates: HashMap<String, HashSet<String>>,
     predicate_metadata: HashMap<String, HashMap<String, PredicateMetadata>>,
@@ -235,6 +243,23 @@ pub enum FormulaTargetsKind {
 }
 
 impl RealizedContext {
+    /// The formula a user asked for by name. `Ok(None)` when the context declares no such
+    /// formula.
+    ///
+    /// # Errors
+    ///
+    /// [`RealizationError::InvalidFormula`] with the reason when the context declares it and
+    /// mununu cannot evaluate it ([`Self::refused_formulas`]) — never an "unknown formula".
+    pub fn formula(&self, name: &str) -> Result<Option<&RealizedFormula>, RealizationError> {
+        match self.refused_formulas.get(name) {
+            Some(error) => Err(RealizationError::InvalidFormula {
+                name: name.to_string(),
+                error: error.clone(),
+            }),
+            None => Ok(self.formulas.get(name)),
+        }
+    }
+
     /// A composition's member automata (transitively expanded), `None` for an automaton.
     pub fn members_of(&self, name: &str) -> Option<&[String]> {
         self.composition_members.get(name).map(Vec::as_slice)
@@ -1799,13 +1824,18 @@ fn composition_fairness(
     out
 }
 
+/// The formulas of a context: the ones that can be evaluated, and the refused ones with the
+/// reason ([`RealizedContext::refused_formulas`]).
+type CollectedFormulas = (HashMap<String, RealizedFormula>, BTreeMap<String, String>);
+
 /// Collects and parses all μ-calculus formulas from the main document and sidecars.
 fn collect_formulas(
     docs: &[&ContextDoc],
     registry: Option<&TemplateRegistry>,
-) -> Result<HashMap<String, RealizedFormula>, RealizationError> {
+) -> Result<CollectedFormulas, RealizationError> {
     let fairness = composition_fairness(docs);
     let mut formulas: HashMap<String, RealizedFormula> = HashMap::new();
+    let mut refused: BTreeMap<String, String> = BTreeMap::new();
     // The catalog a `template` clause expands through: the caller's (project packs included), or
     // the configured one (built-ins + the deployment's packs), built once and only when a file
     // uses the clause.
@@ -1817,7 +1847,7 @@ fn collect_formulas(
             if name == "__input_signals__" {
                 return Ok(());
             }
-            if formulas.contains_key(&name) {
+            if formulas.contains_key(&name) || refused.contains_key(&name) {
                 return Err(RealizationError::Duplicate {
                     kind: "μ-formula",
                     name,
@@ -1903,15 +1933,16 @@ fn collect_formulas(
                         .filter(|t| fairness.contains_key(*t))
                         .collect();
                     if !fair_targets.is_empty() && named.len() > 1 {
-                        return Err(RealizationError::InvalidFormula {
+                        refused.insert(
                             name,
-                            error: format!(
+                            format!(
                                 "it targets the fair composition `{}` together with other \
                                  automata; a formula over a `fairness weak;` composition is read \
                                  over its fair paths and must target it alone",
                                 fair_targets[0]
                             ),
-                        });
+                        );
+                        return Ok(());
                     }
                     let (keyword, translated) = if ltl_expr.existential {
                         (
@@ -1937,14 +1968,11 @@ fn collect_formulas(
                                 format!("{keyword} {}", ltl::universal::show(&ltl_expr.formula));
                             (translated, None, raw)
                         }
+                        // The formula is well-formed and outside what mununu translates: it is
+                        // refused alone, and the file's other formulas stay usable.
                         Err(error) => {
-                            let fallback = mu_parser::parse("true")
-                                .expect("fallback μ-calculus formula parses successfully");
-                            (
-                                fallback,
-                                Some(format!("LTL translation error: {}", error)),
-                                format!("ltl {:?} (translation failed)", ltl_expr.formula),
-                            )
+                            refused.insert(name, format!("LTL translation error: {error}"));
+                            return Ok(());
                         }
                     }
                 }
@@ -1955,7 +1983,7 @@ fn collect_formulas(
                     FormulaTargetsKind::Named(list.iter().map(|ident| ident.name.clone()).collect())
                 }
             };
-            // A formula that does not parse or translate used to be stored as `true` with the
+            // A formula that does not parse used to be stored as `true` with the
             // error beside it, and nothing downstream read the error: it was evaluated as `true`
             // and came back HOLDS. Refuse it.
             if let Some(error) = parse_error {
@@ -1981,7 +2009,7 @@ fn collect_formulas(
             Ok::<(), RealizationError>(())
         })?;
     }
-    Ok(formulas)
+    Ok((formulas, refused))
 }
 
 /// Realises a primary DSL document and optional sidecars into runtime structures.
@@ -2027,7 +2055,7 @@ fn realize_inner(
     let (context, composition_members, notes) =
         build_context_with_compositions(doc, &label_universe, &input_signals)?;
 
-    let mut formulas = collect_formulas(&docs, registry)?;
+    let (mut formulas, refused_formulas) = collect_formulas(&docs, registry)?;
 
     // Generate structural predicates for each automaton.
     generate_structural_predicates(&context, &mut formulas)?;
@@ -2047,7 +2075,9 @@ fn realize_inner(
                 return Err(RealizationError::UnknownAutomaton(source));
             }
             let formula_name = controller.formula.name.clone();
-            if !formulas.contains_key(&formula_name) {
+            if !formulas.contains_key(&formula_name)
+                && !refused_formulas.contains_key(&formula_name)
+            {
                 return Err(RealizationError::UnknownFormula(formula_name));
             }
             let options = ResolvedControllerOptions::from_ast(&controller.options);
@@ -2074,6 +2104,7 @@ fn realize_inner(
     let mut realized = RealizedContext {
         context,
         formulas,
+        refused_formulas,
         controllers,
         predicates,
         predicate_metadata,
@@ -5542,6 +5573,133 @@ context test {
             matches!(&err, RealizationError::InvalidFormula { name, .. } if name == "bad"),
             "{err}"
         );
+    }
+
+    /// Two toggling automata, their `fairness weak;` composition, and `formulas` in the
+    /// `mu_formulas` block.
+    fn x1437_context(formulas: &str) -> crate::context_dsl::ast::ContextDoc {
+        parse(&format!(
+            r#"
+context test {{
+    alphabet {{ label a; label b; }}
+    automata {{
+        automaton A {{
+            alphabet {{ label a; }}
+            states {{ state A0 initial; state A1; }}
+            transitions {{
+                transition A0 -> A1 on label a;
+                transition A1 -> A0 on label a;
+            }}
+        }}
+        automaton B {{
+            alphabet {{ label b; }}
+            states {{ state B0 initial; state B1; }}
+            transitions {{
+                transition B0 -> B1 on label b;
+                transition B1 -> B0 on label b;
+            }}
+        }}
+    }}
+    composition {{
+        asynchronous Fair {{ members [A, B]; fairness weak; }}
+    }}
+    mu_formulas {{
+        formula good {{ over A; body = ltl G F A1; }}
+        {formulas}
+    }}
+    controllers {{ controller late {{ source A; satisfying good; }} }}
+}}
+"#
+        ))
+        .unwrap_or_else(|e| panic!("{formulas}: {e:?}"))
+    }
+
+    /// mununu#1437 — a formula mununu cannot evaluate is refused alone. Every construct that
+    /// reaches the refusal: the file realizes, the supported formula is there, and asking for
+    /// the refused one gives the reason, not "unknown formula".
+    #[test]
+    fn x1437_a_formula_outside_the_fragment_is_refused_alone() {
+        for (what, formula, reason) in [
+            (
+                "persistence",
+                "over A; body = ltl F G A1;",
+                "LTL translation error",
+            ),
+            (
+                "a fairness assumption",
+                "over A; body = ltl (G F A1) -> (G F A0);",
+                "LTL translation error",
+            ),
+            (
+                "persistence over fair paths",
+                "over Fair; body = ltl F G A1;",
+                "LTL translation error",
+            ),
+            (
+                "a fair composition with another automaton",
+                "over Fair, A; body = ltl G F A1;",
+                "must target it alone",
+            ),
+        ] {
+            let doc = x1437_context(&format!("formula refused {{ {formula} }}"));
+            let realized = realize(&doc, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(
+                matches!(realized.formula("good"), Ok(Some(rf)) if rf.name == "good"),
+                "{what}"
+            );
+            assert!(!realized.formulas.contains_key("refused"), "{what}");
+            let Err(err) = realized.formula("refused") else {
+                panic!("{what}: the refused formula is not answered");
+            };
+            let message = err.to_string();
+            assert!(
+                message.starts_with("formula 'refused' cannot be evaluated: ")
+                    && message.contains(reason),
+                "{what}: {message}"
+            );
+            assert!(matches!(realized.formula("absent"), Ok(None)), "{what}");
+        }
+    }
+
+    /// mununu#1437 — the other half: a formula that is a mistake still refuses the file, and a
+    /// refused formula's name is taken.
+    #[test]
+    fn x1437_a_mistake_in_a_formula_still_refuses_the_file() {
+        for (what, formulas) in [
+            ("a syntax error", "formula bad { over A; body = mu X. (; }"),
+            (
+                "an unknown predicate",
+                "formula bad { over A; body = nu X. (A9 && [] X); }",
+            ),
+            (
+                "an unknown predicate in ltl",
+                "formula bad { over A; body = ltl G F A9; }",
+            ),
+            (
+                "an unknown template",
+                "formula bad { over A; body = template no_such_template { }; }",
+            ),
+            (
+                "the name of a refused formula",
+                "formula bad { over A; body = ltl F G A1; } formula bad { over A; body = true; }",
+            ),
+        ] {
+            assert!(realize(&x1437_context(formulas), &[]).is_err(), "{what}");
+        }
+    }
+
+    /// mununu#1437 — a controller over a refused formula leaves the file usable.
+    #[test]
+    fn x1437_a_controller_over_a_refused_formula_leaves_the_file_usable() {
+        let mut doc = x1437_context("formula refused { over A; body = ltl F G A1; }");
+        doc.controllers[0].formula.name = "refused".to_string();
+        let realized = realize(&doc, &[]).expect("the file is usable");
+        assert_eq!(realized.controllers["late"].formula, "refused");
+        doc.controllers[0].formula.name = "absent".to_string();
+        assert!(matches!(
+            realize(&doc, &[]),
+            Err(RealizationError::UnknownFormula(name)) if name == "absent"
+        ));
     }
 
     #[test]

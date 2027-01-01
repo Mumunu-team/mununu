@@ -145,6 +145,51 @@ fn context_summarize_with_print_structure_outputs_to_file() -> Result<(), Box<dy
     Ok(())
 }
 
+/// mununu#1437 — a file with one formula outside the `ltl` fragment and one inside it, on every
+/// `context` verb that reads a formula: the supported one is answered, the refused one gives its
+/// reason, and a summary lists it. On the parent every run fails on the refused formula.
+#[test]
+fn x1437_every_context_verb_answers_beside_a_refused_formula() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let file = dir.path().join("m.ctxdsl");
+    fs::write(
+        &file,
+        "context m { alphabet { label go; } automata { automaton A { \
+         controllable { label go; } states { state Init initial; state Done; } transitions { \
+         transition Init -> Done on label go; transition Done -> Init on label go; } } } \
+         mu_formulas { formula good { over A; body = ltl G F Done; } \
+         formula refused { over A; body = ltl F G Done; } } }",
+    )?;
+    let graph = dir.path().join("graph.html");
+    let run = |verb: &str, extra: &[&str]| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.arg("context").arg(verb).arg(&file).args(extra);
+        if verb == "graph" {
+            cmd.arg("--output").arg(&graph);
+        }
+        cmd.assert()
+    };
+    let refusal = "formula 'refused' cannot be evaluated: LTL translation error";
+    for (verb, extra) in [
+        ("eval", &["--automaton", "A"][..]),
+        ("synth", &["--automaton", "A"][..]),
+        ("graph", &["--automaton", "A", "--counterstrategy"][..]),
+    ] {
+        let with = |formula: &'static str| [extra, &["--formula", formula]].concat();
+        run(verb, &with("good")).success();
+        run(verb, &with("refused"))
+            .failure()
+            .stderr(predicate::str::contains(refusal));
+    }
+    run("summarize", &[])
+        .success()
+        .stdout(predicate::str::contains("\"refused_formulas\""));
+    run("merge", &[])
+        .success()
+        .stdout(predicate::str::contains("refused cannot be evaluated: LTL"));
+    Ok(())
+}
+
 #[test]
 fn context_eval_with_print_structure_outputs_structure() -> Result<(), Box<dyn Error>> {
     let temp = tempdir()?;

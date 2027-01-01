@@ -66,7 +66,12 @@ pub struct ContextSummarizeResponse {
 pub struct ContextSummary {
     pub context_name: String,
     pub automata: Vec<AutomatonSummary>,
+    /// The formulas that can be evaluated.
     pub formulas_count: usize,
+    /// The declared formulas mununu cannot evaluate, each with the reason (mununu#1437).
+    /// Absent when there is none.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub refused_formulas: std::collections::BTreeMap<String, String>,
     pub controllers_count: usize,
     #[serde(default)]
     pub controllers: Vec<ControllerSummary>,

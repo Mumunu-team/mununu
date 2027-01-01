@@ -1861,8 +1861,11 @@ fn evaluate_one_property(
     // unique relative to predicates/controllers — but our assembler
     // is the only writer, so the lookup is stable.
     let formula = realized
-        .formulas
-        .get(name)
+        .formula(name)
+        .map_err(|e| VerifyError::EvaluationFailed {
+            property: name.to_string(),
+            message: e.to_string(),
+        })?
         .ok_or_else(|| VerifyError::EvaluationFailed {
             property: name.to_string(),
             message: format!(

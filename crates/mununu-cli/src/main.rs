@@ -6944,13 +6944,16 @@ fn codesign_verify(args: CodesignVerifyArgs) -> Result<(), String> {
     })?;
     let sidecar_docs: Vec<ContextDoc> = Vec::new();
     let realized = realize_documents(&context_doc, &sidecar_docs)?;
-    let formula = realized.formulas.get(&args.formula).ok_or_else(|| {
-        format!(
-            "unknown formula '{}' in composed context — expected one of: {}",
-            args.formula,
-            known_formulas(&realized, &args.formula)
-        )
-    })?;
+    let formula = realized
+        .formula(&args.formula)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "unknown formula '{}' in composed context — expected one of: {}",
+                args.formula,
+                known_formulas(&realized, &args.formula)
+            )
+        })?;
     let clts = realized.context.clts(&automaton_name).ok_or_else(|| {
         format!(
             "unknown automaton/composition '{automaton_name}' in composed context — expected one of: {}",
@@ -8629,6 +8632,9 @@ struct ContextSummaryOutput {
     automata: Vec<AutomatonSummaryOutput>,
     controllers: Vec<String>,
     formulas: Vec<String>,
+    /// The formulas of `formulas` mununu cannot evaluate, each with the reason (mununu#1437).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    refused_formulas: BTreeMap<String, String>,
     guard_predicates: BTreeMap<String, Vec<String>>,
 }
 
@@ -8685,6 +8691,7 @@ fn build_context_summary(
         automata,
         controllers: controllers.into_iter().collect(),
         formulas: formulas.into_iter().collect(),
+        refused_formulas: realized.refused_formulas.clone(),
         guard_predicates,
     }
 }
@@ -8732,6 +8739,9 @@ fn context_merge(args: ContextMergeArgs) -> Result<(), String> {
         println!("  μ-formulas: none");
     } else {
         println!("  μ-formulas: {}", summary.formulas.join(", "));
+    }
+    for (name, reason) in &summary.refused_formulas {
+        println!("    - {name} cannot be evaluated: {reason}");
     }
     if summary.controllers.is_empty() {
         println!("  Controllers: none");
@@ -8962,13 +8972,16 @@ fn context_eval_impl(args: ContextEvalArgs) -> Result<(), String> {
             return Ok(());
         }
     }
-    let formula = realized.formulas.get(&formula_name).ok_or_else(|| {
-        format!(
-            "unknown formula '{}' in realised context — expected one of: {}",
-            formula_name,
-            known_formulas(&realized, &formula_name)
-        )
-    })?;
+    let formula = realized
+        .formula(&formula_name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "unknown formula '{}' in realised context — expected one of: {}",
+                formula_name,
+                known_formulas(&realized, &formula_name)
+            )
+        })?;
     let clts = realized
         .context
         .clts(&args.automaton)
@@ -9513,13 +9526,16 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
         automaton: &args.automaton,
         allow_no_formula: false,
     })?;
-    let realized_formula = realized.formulas.get(&formula_name).ok_or_else(|| {
-        format!(
-            "unknown formula '{}' in realised context — expected one of: {}",
-            formula_name,
-            known_formulas(&realized, &formula_name)
-        )
-    })?;
+    let realized_formula = realized
+        .formula(&formula_name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "unknown formula '{}' in realised context — expected one of: {}",
+                formula_name,
+                known_formulas(&realized, &formula_name)
+            )
+        })?;
     if realized.context.clts(&args.automaton).is_none() {
         return Err(format!(
             "unknown automaton '{}' in realised context — expected one of: {}",
@@ -9843,12 +9859,15 @@ fn context_graph(args: ContextGraphArgs) -> Result<(), String> {
             .as_ref()
             .ok_or("--counterstrategy requires --automaton")?;
 
-        let rf = realized.formulas.get(formula_name).ok_or_else(|| {
-            format!(
-                "unknown formula '{formula_name}' — expected one of: {}",
-                known_formulas(&realized, formula_name)
-            )
-        })?;
+        let rf = realized
+            .formula(formula_name)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "unknown formula '{formula_name}' — expected one of: {}",
+                    known_formulas(&realized, formula_name)
+                )
+            })?;
         let clts = realized.context.clts(automaton_name).ok_or_else(|| {
             format!(
                 "unknown automaton '{automaton_name}' — expected one of: {}",
