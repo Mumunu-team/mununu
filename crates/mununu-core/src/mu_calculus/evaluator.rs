@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use thiserror::Error;
 
 use super::{
-    Control, Formula, FormulaVarId, Guard, ModalKind, Node, NodeId, NodeOps,
+    Control, Formula, FormulaVarId, Guard, GuardNames, ModalKind, Node, NodeId, NodeOps,
     guard_matches_labels_and_vars, memo::MemoizationCache,
 };
 use crate::clts::{Clts, IdStorage, LabelId, StateId, Transition, TransitionModality};
@@ -655,6 +655,9 @@ impl Environment {
     }
 }
 
+/// The states where a predicate is definitely true, and those where it is possibly true.
+type MustMay = (BitVec<usize, Lsb0>, BitVec<usize, Lsb0>);
+
 /// Errors produced during μ-calculus evaluation.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum EvaluationError {
@@ -685,6 +688,110 @@ pub enum EvaluationError {
         /// The names some abstract state does declare, sorted.
         declared: Vec<String>,
     },
+    /// mununu#1507 — a modality guard (`req_cur` / `forb_cur` / `req_next` / `forb_next`), or a
+    /// bare atom over a predicate abstraction, names no state predicate of the model. The guard
+    /// used to keep no step at all, so a box under it held at every state; the atom was false
+    /// everywhere, so its negation held.
+    #[error(
+        "{role} names `{name}`, which is no state predicate of the model. State predicates of \
+         the model: {}. Check the spelling, or give the predicate a name: `predicate {name} = \
+         …;` in a CTXDSL automaton, `--predicate \"{name}:<register> == <value>\"` on a BTOR2 \
+         run (mununu#1507).",
+        list_names(known)
+    )]
+    UnknownStatePredicate {
+        /// Where the name stands: "a modality guard" or "an atom".
+        role: &'static str,
+        name: String,
+        /// The state predicates the model has, sorted.
+        known: Vec<String>,
+    },
+    /// mununu#1507 — a modality guard names a predicate whose value the abstraction leaves open
+    /// at some state, so which steps the guard keeps is open too.
+    #[error(
+        "a modality guard names `{name}`, whose value the abstraction leaves undecided at \
+         {states} state(s), so the steps the guard keeps are undecided. Write the condition in \
+         the formula, which carries an undecided value: `[] (!({name}) || φ)` for `[req_next = \
+         {{{name}}}] φ`, `<> (({name}) && φ)` for `<req_next = {{{name}}}> φ` (mununu#1507)."
+    )]
+    UndecidedGuardName { name: String, states: usize },
+}
+
+/// The first 16 of `names`, for a message.
+fn list_names(names: &[String]) -> String {
+    const SHOWN: usize = 16;
+    if names.is_empty() {
+        return "none".to_string();
+    }
+    let mut out = names[..names.len().min(SHOWN)].join(", ");
+    if names.len() > SHOWN {
+        out.push_str(&format!(", … ({} in all)", names.len()));
+    }
+    out
+}
+
+/// The refusal for a name that is no predicate of a predicate cube, in the words of
+/// [`EvaluationError::UnknownStatePredicate`] — for the symbolic evaluators, whose names are a
+/// list and not a CLTS (mununu#1507).
+pub(crate) fn unknown_state_predicate<'n>(
+    role: &'static str,
+    name: &str,
+    known: impl IntoIterator<Item = &'n str>,
+) -> EvaluationError {
+    let mut known: Vec<String> = known.into_iter().map(str::to_string).collect();
+    known.sort();
+    known.dedup();
+    EvaluationError::UnknownStatePredicate {
+        role,
+        name: name.to_string(),
+        known,
+    }
+}
+
+/// [`EvaluationError::UnknownStatePredicate`]'s role for a name in a modality guard.
+pub(crate) const IN_A_GUARD: &str = "a modality guard";
+/// [`EvaluationError::UnknownStatePredicate`]'s role for an atom of the formula.
+pub(crate) const AS_AN_ATOM: &str = "an atom of the formula";
+
+/// The state predicates `formula`'s modality guards name, bound to the states of `clts` where
+/// each is true: the reading of the atom of the same name (mununu#1507). For the readers of a
+/// guard that are not [`EvalContext`]; the evaluator resolves them once, in its constructor.
+pub(crate) fn resolve_guard_names<S, L>(
+    formula: &Formula,
+    clts: &Clts<S, L>,
+    env: &Environment,
+) -> Result<GuardNames, EvaluationError>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    let ctx = EvalContext::new(formula, clts, env, EvaluationOptions::default())?;
+    Ok(ctx.guard_names)
+}
+
+/// The states where each atom of `formula` is true, by the evaluator's lookup. For the
+/// parity-game construction, which read only the environment's precomputed predicates and took
+/// an expression atom (`n == 2`) to be false everywhere (mununu#1507).
+pub(crate) fn resolve_atoms<S, L>(
+    formula: &Formula,
+    clts: &Clts<S, L>,
+    env: &Environment,
+) -> Result<HashMap<String, BitVec<usize, Lsb0>>, EvaluationError>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    let mut ctx = EvalContext::new(formula, clts, env, EvaluationOptions::default())?;
+    let mut atoms = HashMap::new();
+    for node in formula.nodes() {
+        if let Node::Predicate(name) = node
+            && !atoms.contains_key(name)
+        {
+            let (holds, _) = ctx.predicate_bits(name)?;
+            atoms.insert(name.clone(), holds);
+        }
+    }
+    Ok(atoms)
 }
 
 /// The variables an atom of a formula reads: for an expression atom (`cnt == 7`, `a < b`) the
@@ -913,20 +1020,7 @@ where
     );
     warn_guard_labels_absent_from_model(formula, clts);
 
-    let oob_bits = compute_oob_bits(clts);
-    let not_oob_bits = !oob_bits.clone();
-    let mut ctx = EvalContext {
-        formula,
-        clts,
-        env,
-        options: options.clone(),
-        memo: MemoizationCache::default(),
-        guard_cache: HashMap::new(),
-        expression_eval_cache: HashMap::new(),
-        witness_map: None,
-        not_oob_bits,
-        oob_bits,
-    };
+    let mut ctx = EvalContext::new(formula, clts, env, options.clone())?;
     let bindings = HashMap::new();
     let result = ctx.eval_node(formula.root(), &bindings)?;
     Ok(result)
@@ -953,20 +1047,8 @@ where
         "environment state count does not match CLTS"
     );
 
-    let oob_bits = compute_oob_bits(clts);
-    let not_oob_bits = !oob_bits.clone();
-    let mut ctx = EvalContext {
-        formula,
-        clts,
-        env,
-        options: options.clone(),
-        memo: MemoizationCache::default(),
-        guard_cache: HashMap::new(),
-        expression_eval_cache: HashMap::new(),
-        witness_map: Some(WitnessMap::default()),
-        not_oob_bits,
-        oob_bits,
-    };
+    let mut ctx = EvalContext::new(formula, clts, env, options.clone())?;
+    ctx.witness_map = Some(WitnessMap::default());
     let bindings = HashMap::new();
     let result = ctx.eval_node(formula.root(), &bindings)?;
     let witnesses = ctx.witness_map.unwrap_or_default();
@@ -1018,20 +1100,7 @@ where
     );
 
     warn_guard_labels_absent_from_model(formula, clts);
-    let oob_bits = compute_oob_bits(clts);
-    let not_oob_bits = !oob_bits.clone();
-    let mut ctx = EvalContext {
-        formula,
-        clts,
-        env,
-        options: options.clone(),
-        memo: MemoizationCache::default(),
-        guard_cache: HashMap::new(),
-        expression_eval_cache: HashMap::new(),
-        witness_map: None,
-        not_oob_bits,
-        oob_bits,
-    };
+    let mut ctx = EvalContext::new(formula, clts, env, options.clone())?;
     let bindings: HashMap<FormulaVarId, super::trit::TritSet> = HashMap::new();
     ctx.eval_node_tri(formula.root(), &bindings)
 }
@@ -1221,6 +1290,96 @@ where
     /// three-valued (TritSet) evaluator to construct `Unknown` cells at OOB
     /// states (must=false, may=true).
     oob_bits: BitVec<usize, Lsb0>,
+    /// The state predicates the formula's modality guards name, bound once at construction.
+    guard_names: GuardNames,
+}
+
+impl<'a, S, L> EvalContext<'a, S, L>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    /// The one constructor. Binds the names the formula's modality guards use, and refuses the
+    /// formula when one cannot be bound (mununu#1507), so no modal step reads an unbound name.
+    fn new(
+        formula: &'a Formula,
+        clts: &'a Clts<S, L>,
+        env: &'a Environment,
+        options: EvaluationOptions,
+    ) -> Result<Self, EvaluationError> {
+        let oob_bits = compute_oob_bits(clts);
+        let mut ctx = Self {
+            formula,
+            clts,
+            env,
+            options,
+            memo: MemoizationCache::default(),
+            guard_cache: HashMap::new(),
+            expression_eval_cache: HashMap::new(),
+            witness_map: None,
+            not_oob_bits: !oob_bits.clone(),
+            guard_names: GuardNames {
+                states: HashMap::new(),
+                oob: oob_bits.clone(),
+            },
+            oob_bits,
+        };
+        for name in formula.guard_state_names() {
+            let states = ctx.guard_name_states(name)?;
+            ctx.guard_names.states.insert(name.to_string(), states);
+        }
+        Ok(ctx)
+    }
+
+    /// The states where the guard name `name` is true: the atom's reading, else the states that
+    /// carry `name` in their variable set.
+    ///
+    /// SOUNDNESS: exact — a name with no reading, or one the abstraction leaves open at a state,
+    /// is refused, never guessed. The variable set is read only when some states carry the name
+    /// and others do not: a CTXDSL automaton puts every declared variable on every state, where
+    /// the set says that the variable exists and nothing of its value. Pinned by
+    /// `x1507_every_reader_binds_a_guard_name_as_the_atom_of_that_name` and
+    /// `x1507_a_guard_name_with_no_reading_is_refused`.
+    fn guard_name_states(&mut self, name: &str) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        if let Some((must, may)) = self.lookup_predicate(name)? {
+            let undecided = may.count_ones() - must.count_ones();
+            if undecided > 0 {
+                return Err(EvaluationError::UndecidedGuardName {
+                    name: name.to_string(),
+                    states: undecided,
+                });
+            }
+            return Ok(must);
+        }
+        let mut carried = self.alloc_bitvec(false)?;
+        for state in self.clts.states() {
+            if self.clts.state_variable_bitset(state).contains(name) {
+                carried.set(state.index(), true);
+            }
+        }
+        if carried.any() && !carried.all() {
+            return Ok(carried);
+        }
+        Err(self.unknown_state_predicate(IN_A_GUARD, name))
+    }
+
+    fn unknown_state_predicate(&self, role: &'static str, name: &str) -> EvaluationError {
+        let labelled: std::collections::BTreeSet<&str> = self
+            .clts
+            .states()
+            .flat_map(|state| self.clts.state_3valued_predicate_entries(state))
+            .map(|(name, _)| name)
+            .collect();
+        unknown_state_predicate(
+            role,
+            name,
+            self.env
+                .predicates
+                .keys()
+                .map(String::as_str)
+                .chain(labelled),
+        )
+    }
 }
 
 /// Compute the bitset of states whose CLTS valuation contains the
@@ -2965,35 +3124,11 @@ where
     }
 
     fn guard_current_matches(&self, state: StateId<S>, guard: &Guard) -> bool {
-        if !guard.current.required.is_empty() {
-            let vars = self.clts.state_variable_bitset(state);
-            if guard
-                .current
-                .required
-                .iter()
-                .any(|var| !vars.contains(var.as_str()))
-            {
-                return false;
-            }
-        }
-
-        if !guard.current.forbidden.is_empty() {
-            let vars = self.clts.state_variable_bitset(state);
-            if guard
-                .current
-                .forbidden
-                .iter()
-                .any(|var| vars.contains(var.as_str()))
-            {
-                return false;
-            }
-        }
-
-        true
+        self.guard_names.matches(&guard.current, state.index())
     }
 
     fn guard_zero_step_allowed(&self, guard: &Guard) -> bool {
-        guard.labels.is_empty() && guard.next.required.is_empty() && guard.next.forbidden.is_empty()
+        guard.labels.is_empty() && guard.next.is_empty()
     }
 
     fn guard_matches(
@@ -3006,7 +3141,7 @@ where
         // the free `guard_matches_labels_and_vars` function. Controllability is
         // handled at the `eval_modal` / `modal_exists` / `modal_forall` level
         // before this method is called, so we do not check it here.
-        guard_matches_labels_and_vars(state, transition, guard, self.clts)
+        guard_matches_labels_and_vars(state, transition, guard, self.clts, &self.guard_names)
     }
 
     /// The single generic fixpoint body, monomorphised per [`EvalDomain`].
@@ -3089,7 +3224,13 @@ where
         let signature = GuardSignature::new(guard);
         self.guard_cache
             .entry(signature)
-            .or_insert_with(|| Arc::new(GuardPartitions::new(guard, self.clts)))
+            .or_insert_with(|| {
+                Arc::new(GuardPartitions::new(
+                    guard,
+                    &self.guard_names,
+                    self.clts.state_count(),
+                ))
+            })
             .clone()
     }
 
@@ -3116,26 +3257,44 @@ where
     /// (KleeneT ∪ KleeneBot). The 2v caller uses `must`; the 3v caller builds
     /// `TritSet::from_parts(must, may | oob)`. All paths but the 3-valued
     /// labelling are definite, so `may == must` there.
-    // The `(must, may)` pair is a clear, local return shape; a named alias would
-    // obscure rather than clarify this single private helper.
-    #[allow(clippy::type_complexity)]
-    fn predicate_bits(
-        &mut self,
-        name: &str,
-    ) -> Result<(BitVec<usize, Lsb0>, BitVec<usize, Lsb0>), EvaluationError> {
+    fn predicate_bits(&mut self, name: &str) -> Result<MustMay, EvaluationError> {
+        if let Some(bits) = self.lookup_predicate(name)? {
+            return Ok(bits);
+        }
+        // mununu#1507 — over a predicate abstraction the labelling is the whole set of names a
+        // formula can use, so a name outside it is refused, as the symbolic cube refuses it.
+        if self.clts.has_3valued_predicates() {
+            return Err(self.unknown_state_predicate(AS_AN_ATOM, name));
+        }
+
+        // SOUNDNESS: under-approx — a bare name that is no predicate of the model is assumed
+        // false (empty bitset). That is conservative only where the atom occurs positively
+        // under universal modalities; under a negation the same assumption makes the atom's
+        // negation true everywhere. A formula of a CTXDSL document is checked for such names
+        // before it gets here (`realize::validate_formula_predicates`, for a model without
+        // valuations); nothing here pins the other callers (mununu#1398, "not known yet").
+        // (The empty bitset is already OOB-clear; no extra masking needed.)
+        let empty = self.alloc_bitvec(false)?;
+        Ok((empty.clone(), empty))
+    }
+
+    /// The states where `name` is true, and possibly true, or `None` for a bare name the model
+    /// has no predicate for. The one lookup of a state predicate: an atom and a modality
+    /// guard's name both go through it.
+    fn lookup_predicate(&mut self, name: &str) -> Result<Option<MustMay>, EvaluationError> {
         // First check pre-computed predicates (definite).
         if let Some(bits) = self.env.predicate(name) {
             let mut out = self.clone_bitvec(bits)?;
             // OOB-as-bottom invariant: pre-computed bitsets may include OOB if
             // the predicate-map population didn't mask it. Re-mask defensively.
             out.bitand_assign(self.not_oob_bits.as_bitslice());
-            return Ok((out.clone(), out));
+            return Ok(Some((out.clone(), out)));
         }
 
         // Check cache for on-demand evaluation results (already OOB-masked when
         // stored; these are definite, so may == must).
         if let Some(bits) = self.expression_eval_cache.get(name).cloned() {
-            return Ok((bits.clone(), bits));
+            return Ok(Some((bits.clone(), bits)));
         }
 
         // M.4 verdict-binding fix — predicate-cube-lifted models
@@ -3189,7 +3348,7 @@ where
             if mentioned {
                 must.bitand_assign(self.not_oob_bits.as_bitslice());
                 may.bitand_assign(self.not_oob_bits.as_bitslice());
-                return Ok((must, may));
+                return Ok(Some((must, may)));
             }
         }
 
@@ -3200,7 +3359,7 @@ where
             bits.bitand_assign(self.not_oob_bits.as_bitslice());
             let cached = bits.clone();
             self.expression_eval_cache.insert(name.to_string(), cached);
-            return Ok((bits.clone(), bits));
+            return Ok(Some((bits.clone(), bits)));
         }
 
         // mununu#1398 — an atom that reads a variable (`a == 1`) on a model whose states carry
@@ -3226,15 +3385,7 @@ where
             }
         }
 
-        // SOUNDNESS: under-approx — a bare name that is no predicate of the model is assumed
-        // false (empty bitset). That is conservative only where the atom occurs positively
-        // under universal modalities; under a negation the same assumption makes the atom's
-        // negation true everywhere. A formula of a CTXDSL document is checked for such names
-        // before it gets here (`realize::validate_formula_predicates`, for a model without
-        // valuations); nothing here pins the other callers (mununu#1398, "not known yet").
-        // (The empty bitset is already OOB-clear; no extra masking needed.)
-        let empty = self.alloc_bitvec(false)?;
-        Ok((empty.clone(), empty))
+        Ok(None)
     }
 
     /// Evaluates a variable expression on-demand over abstract states.
@@ -3570,85 +3721,32 @@ impl GuardSignature {
     }
 }
 
+/// The states that pass a guard's current- and next-state filter.
 #[derive(Debug, Clone)]
 struct GuardPartitions {
-    current_required: BitVec<usize, Lsb0>,
-    current_forbidden: BitVec<usize, Lsb0>,
-    next_required: BitVec<usize, Lsb0>,
-    next_forbidden: BitVec<usize, Lsb0>,
+    current: BitVec<usize, Lsb0>,
+    next: BitVec<usize, Lsb0>,
 }
 
 impl GuardPartitions {
-    fn new<S, L>(guard: &Guard, clts: &Clts<S, L>) -> Self
-    where
-        S: IdStorage,
-        L: IdStorage,
-    {
-        let state_count = clts.state_count();
-        let mut current_required = BitVec::repeat(true, state_count);
-        let mut current_forbidden = BitVec::repeat(true, state_count);
-        let mut next_required = BitVec::repeat(true, state_count);
-        let mut next_forbidden = BitVec::repeat(true, state_count);
-
-        for state in clts.states() {
-            let idx = state.index();
-            let vars = clts.state_variable_bitset(state);
-
-            if !guard.current.required.is_empty()
-                && guard
-                    .current
-                    .required
-                    .iter()
-                    .any(|var| !vars.contains(var.as_str()))
-            {
-                current_required.set(idx, false);
-            }
-
-            if !guard.current.forbidden.is_empty()
-                && guard
-                    .current
-                    .forbidden
-                    .iter()
-                    .any(|var| vars.contains(var.as_str()))
-            {
-                current_forbidden.set(idx, false);
-            }
-
-            if !guard.next.required.is_empty()
-                && guard
-                    .next
-                    .required
-                    .iter()
-                    .any(|var| !vars.contains(var.as_str()))
-            {
-                next_required.set(idx, false);
-            }
-
-            if !guard.next.forbidden.is_empty()
-                && guard
-                    .next
-                    .forbidden
-                    .iter()
-                    .any(|var| vars.contains(var.as_str()))
-            {
-                next_forbidden.set(idx, false);
-            }
-        }
-
+    fn new(guard: &Guard, names: &GuardNames, state_count: usize) -> Self {
+        let passing = |side: &super::VariableGuard| {
+            (0..state_count)
+                .map(|state| names.matches(side, state))
+                .collect()
+        };
         Self {
-            current_required,
-            current_forbidden,
-            next_required,
-            next_forbidden,
+            current: passing(&guard.current),
+            next: passing(&guard.next),
         }
     }
 
     fn matches_current(&self, idx: usize) -> bool {
-        bit_is_set(&self.current_required, idx) && bit_is_set(&self.current_forbidden, idx)
+        bit_is_set(&self.current, idx)
     }
 
     fn matches_next(&self, idx: usize) -> bool {
-        bit_is_set(&self.next_required, idx) && bit_is_set(&self.next_forbidden, idx)
+        bit_is_set(&self.next, idx)
     }
 }
 
@@ -5008,11 +5106,10 @@ mod modal_trit_draft_tests {
     //! `integration_controllable_mayonly_edge_is_unknown` (end-to-end).
     use super::*;
     use crate::clts::{
-        Clts, DefaultLabelIdx, DefaultStateIdx, LabelControllability, TransitionModality,
+        Clts, DefaultLabelIdx, DefaultStateIdx, LabelControllability, TransitionModality, Tristate,
     };
     use crate::mu_calculus::parser;
     use crate::mu_calculus::trit::{Trit, TritSet};
-    use std::collections::HashMap;
 
     // Single-target edge facts from a target Trit (the draft-test idiom). For
     // a single target, `reaches_must ⟺ target == True` and
@@ -5358,20 +5455,8 @@ mod modal_trit_draft_tests {
         clts: &'a Clts<DefaultStateIdx, DefaultLabelIdx>,
         env: &'a Environment,
     ) -> EvalContext<'a, DefaultStateIdx, DefaultLabelIdx> {
-        let oob_bits = compute_oob_bits(clts);
-        let not_oob_bits = !oob_bits.clone();
-        EvalContext {
-            formula,
-            clts,
-            env,
-            options: EvaluationOptions::default(),
-            memo: MemoizationCache::default(),
-            guard_cache: HashMap::new(),
-            expression_eval_cache: HashMap::new(),
-            witness_map: None,
-            not_oob_bits,
-            oob_bits,
-        }
+        EvalContext::new(formula, clts, env, EvaluationOptions::default())
+            .expect("the formula's guard names resolve")
     }
 
     /// 2-state KMTS: a single controllable `act` edge `s0 -> s1`, plus a
@@ -6138,6 +6223,234 @@ mod modal_trit_draft_tests {
             Trit::Unknown,
             "R.6.3: []false on a CLTS where the only outgoing edge is \
              MayOnly ⇒ Unknown (vacuously satisfied over the empty must-edge set)."
+        );
+    }
+
+    // ---- mununu#1507: the state predicates a modality guard names ----
+
+    /// `s0 -> {s0, s1}`, `s1 -> s2`, `s2 -> s1`, `s3` has no step; `q` is true at `s1` and `s3`.
+    /// `carry` says where the model keeps `q`.
+    fn guard_name_fixture(carry: &str) -> (Clts<DefaultStateIdx, DefaultLabelIdx>, Environment) {
+        const Q: [bool; 4] = [false, true, false, true];
+        let mut b = Clts::<DefaultStateIdx, DefaultLabelIdx>::builder();
+        let tick = b.labels().intern(["tick"]).unwrap();
+        let ids: Vec<_> = (0..4)
+            .map(|i| b.state_id_or_insert(format!("s{i}")).unwrap())
+            .collect();
+        b.initial("s0");
+        for (from, to) in [(0, 0), (0, 1), (1, 2), (2, 1)] {
+            b.transition_ids(ids[from], &[tick], ids[to]);
+        }
+        for (id, holds) in ids.iter().zip(Q) {
+            match carry {
+                "labelling" => {
+                    let value = if holds {
+                        Tristate::KleeneT
+                    } else {
+                        Tristate::KleeneF
+                    };
+                    b.with_3valued_predicate(*id, "q", value);
+                }
+                "variable set" if holds => {
+                    b.with_variables_for_state(*id, ["q"]);
+                }
+                _ => {}
+            }
+        }
+        let clts = b.build().expect("fixture builds");
+        let mut env = Environment::new(clts.state_count());
+        if carry == "environment" {
+            env = env.with_predicate("q", Q.iter().copied().collect());
+        }
+        (clts, env)
+    }
+
+    /// One fixture through every reader of a guard: `[req_next = {q}] φ` and its siblings mean
+    /// the formula with the atom `q` in the guard's place. The predicate-cube engine is held to
+    /// `evaluate_tri` in `rf5_5c_*` (`adapter/btor2/symbolic_bitblast.rs`).
+    #[test]
+    fn x1507_every_reader_binds_a_guard_name_as_the_atom_of_that_name() {
+        use crate::mu_calculus::parity_game::{Player, Position, build_parity_game, solve};
+        use crate::mu_calculus::symbolic::SymbolicKmts;
+        // (guarded formula, the states where it is true). `s3` has no step.
+        const CASES: [(&str, [bool; 4]); 8] = [
+            ("[ (req_next = {q}) ] false", [false, true, false, true]),
+            ("< (req_next = {q}) > true", [true, false, true, false]),
+            ("[ (forb_next = {q}) ] false", [false, false, true, true]),
+            ("< (forb_next = {q}) > true", [true, true, false, false]),
+            ("[ (req_cur = {q}) ] false", [true, false, true, true]),
+            ("< (req_cur = {q}) > true", [false, true, false, false]),
+            ("[ (forb_cur = {q}) ] false", [false, true, false, true]),
+            ("< (forb_cur = {q}) > true", [true, false, true, false]),
+        ];
+        for carry in ["environment", "labelling", "variable set"] {
+            let (clts, env) = guard_name_fixture(carry);
+            for (text, expected) in CASES {
+                let formula = parser::parse(text).unwrap();
+                let check = |reader: &str, got: Vec<bool>| {
+                    assert_eq!(got, expected, "{reader}, q in the {carry}: {text}");
+                };
+                for use_partitions in [true, false] {
+                    let options = EvaluationOptions {
+                        use_partitions,
+                        ..EvaluationOptions::default()
+                    };
+                    let two = evaluate_with_options(&formula, &clts, &env, &options).unwrap();
+                    check("evaluate", two.iter().map(|b| *b).collect());
+                    let (seen, _) =
+                        evaluate_with_witnesses(&formula, &clts, &env, &options).unwrap();
+                    check("evaluate_with_witnesses", seen.iter().map(|b| *b).collect());
+                    let tri = evaluate_tri_with_options(&formula, &clts, &env, &options).unwrap();
+                    check(
+                        "evaluate_tri",
+                        (0..4).map(|i| tri.verdict_at(i) == Trit::True).collect(),
+                    );
+                }
+                let game = build_parity_game(&formula, &clts, &env).unwrap();
+                let solution = solve(&game);
+                for (state, expected) in expected.iter().enumerate() {
+                    let position = Position {
+                        state: state as _,
+                        node: game.formula.root(),
+                    };
+                    // The game is built from the initial state, `s0`.
+                    if let Some(&at) = game.position_idx.get(&position) {
+                        assert_eq!(
+                            solution.winner[at] == Player::Eve,
+                            *expected,
+                            "parity game, q in the {carry}: {text} at s{state}"
+                        );
+                    }
+                }
+                // The enumerated symbolic model takes no environment.
+                if carry != "environment" {
+                    let model = SymbolicKmts::from_clts(&clts, &formula).unwrap();
+                    let set = model.evaluate(&formula).unwrap();
+                    check(
+                        "SymbolicKmts",
+                        (0..4)
+                            .map(|i| set.verdict_at(model.context(), i) == Trit::True)
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn x1507_a_guard_name_with_no_reading_is_refused() {
+        use crate::mu_calculus::parity_game::build_parity_game;
+        use crate::mu_calculus::symbolic::SymbolicKmts;
+        let refused = |clts: &Clts<DefaultStateIdx, DefaultLabelIdx>, env: &Environment| {
+            for text in [
+                "[ (req_next = {nosuch}) ] false",
+                "< (forb_cur = {nosuch}) > true",
+            ] {
+                let formula = parser::parse(text).unwrap();
+                let wanted = evaluate(&formula, clts, env).expect_err(text);
+                assert!(
+                    matches!(&wanted, EvaluationError::UnknownStatePredicate { name, .. }
+                        if name == "nosuch"),
+                    "{wanted}"
+                );
+                assert_eq!(evaluate_tri(&formula, clts, env).unwrap_err(), wanted);
+                assert_eq!(build_parity_game(&formula, clts, env).unwrap_err(), wanted);
+                assert!(SymbolicKmts::from_clts(clts, &formula).is_err(), "{text}");
+            }
+        };
+        for carry in ["environment", "labelling", "variable set"] {
+            let (clts, env) = guard_name_fixture(carry);
+            refused(&clts, &env);
+        }
+        // The model's predicates are listed.
+        let (clts, env) = guard_name_fixture("labelling");
+        let message = evaluate(
+            &parser::parse("[ (req_next = {nosuch}) ] false").unwrap(),
+            &clts,
+            &env,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.contains("State predicates of the model: q."),
+            "{message}"
+        );
+
+        // A variable every state declares (a CTXDSL automaton's) says nothing of its value.
+        let mut b = Clts::<DefaultStateIdx, DefaultLabelIdx>::builder();
+        b.state("s0").initial("s0");
+        b.state("s1");
+        b.with_variables("s0", ["nosuch"]);
+        b.with_variables("s1", ["nosuch"]);
+        let clts = b.build().unwrap();
+        refused(&clts, &Environment::new(2));
+    }
+
+    /// Which steps `[req_next = {q}]` keeps is open where `q` is; the atom carries the ⊥.
+    #[test]
+    fn x1507_a_guard_name_the_abstraction_leaves_open_is_refused() {
+        let mut b = Clts::<DefaultStateIdx, DefaultLabelIdx>::builder();
+        let tick = b.labels().intern(["tick"]).unwrap();
+        let s0 = b.state_id_or_insert("s0").unwrap();
+        let s1 = b.state_id_or_insert("s1").unwrap();
+        b.initial("s0");
+        b.transition_ids(s0, &[tick], s1);
+        b.with_3valued_predicate(s0, "q", Tristate::KleeneF);
+        b.with_3valued_predicate(s1, "q", Tristate::KleeneBot);
+        let clts = b.build().unwrap();
+        let env = Environment::new(2);
+        let guarded = parser::parse("[ (req_next = {q}) ] false").unwrap();
+        let refusal = evaluate_tri(&guarded, &clts, &env).unwrap_err();
+        assert_eq!(
+            refusal,
+            EvaluationError::UndecidedGuardName {
+                name: "q".to_string(),
+                states: 1
+            }
+        );
+        // The remedy the message names.
+        assert!(
+            refusal.to_string().contains("`[] (!(q) || φ)`"),
+            "{refusal}"
+        );
+        let written_out = parser::parse("[] (!(q) || false)").unwrap();
+        let tri = evaluate_tri(&written_out, &clts, &env).unwrap();
+        assert_eq!(tri.verdict_at(0), Trit::Unknown);
+    }
+
+    #[test]
+    fn x1507_a_step_out_of_bounds_passes_every_state_guard() {
+        let mut b = Clts::<DefaultStateIdx, DefaultLabelIdx>::builder();
+        let tick = b.labels().intern(["tick"]).unwrap();
+        let s0 = b.state_id_or_insert("s0").unwrap();
+        let sink = b.state_id_or_insert("sink").unwrap();
+        b.initial("s0");
+        b.transition_ids(s0, &[tick], sink);
+        b.with_valuation_for_state(
+            sink,
+            [("__mununu_oob__".to_string(), "true".to_string())].into(),
+        );
+        let clts = b.build().unwrap();
+        let env = Environment::new(2).with_predicate("q", [false, false].into_iter().collect());
+        for text in ["[ (req_next = {q}) ] false", "[ (forb_next = {q}) ] false"] {
+            let formula = parser::parse(text).unwrap();
+            assert!(!evaluate(&formula, &clts, &env).unwrap()[0], "{text}");
+        }
+    }
+
+    /// Over a predicate abstraction the labelling is every name a formula can use. The atom used
+    /// to read as false, so its negation held; the symbolic cube refused it.
+    #[test]
+    fn x1507_a_bare_atom_a_predicate_abstraction_does_not_have_is_refused() {
+        let (clts, env) = guard_name_fixture("labelling");
+        let refusal = evaluate_tri(&parser::parse("!(nosuch)").unwrap(), &clts, &env).unwrap_err();
+        assert_eq!(
+            refusal,
+            EvaluationError::UnknownStatePredicate {
+                role: AS_AN_ATOM,
+                name: "nosuch".to_string(),
+                known: vec!["q".to_string()],
+            }
         );
     }
 }

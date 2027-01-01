@@ -29,7 +29,7 @@
 //!
 //! Modal guards are filtered exactly per the mu-calculus semantics:
 //! controllability flag (`Control::All` / `Controllable` / `Environment`),
-//! label-name set (`Guard::labels`), and current/next state-variable filters
+//! label-name set (`Guard::labels`), and current/next state-predicate filters
 //! (`Guard::current` / `Guard::next`). The matching mirrors
 //! `mu_calculus::evaluator::guard_matches`.
 
@@ -40,7 +40,9 @@ use bitvec::prelude::{BitVec, Lsb0};
 use crate::clts::{Clts, DefaultLabelIdx, DefaultStateIdx, StateId};
 
 use super::{
-    Control, Environment, Formula, FormulaVarId, Guard, ModalKind, Node, NodeId,
+    Control, Environment, EvaluationError, Formula, FormulaVarId, Guard, GuardNames, ModalKind,
+    Node, NodeId,
+    evaluator::{resolve_atoms, resolve_guard_names},
     guard_matches_labels_and_vars,
 };
 
@@ -126,8 +128,9 @@ pub struct ParitySolution {
 /// (lazy expansion). This avoids materializing irrelevant `(state, node)`
 /// combinations.
 ///
-/// Predicate atoms are evaluated against the environment and become
-/// terminal positions (Eve-winning iff the predicate holds at the state).
+/// Predicate atoms become terminal positions (Eve-winning iff the predicate holds at the
+/// state). Atoms and the names of the modality guards are read by the evaluator's lookup, and
+/// refused where it refuses them (mununu#1507).
 ///
 /// The returned `ParityGame` retains the NNF-transformed formula. Callers
 /// that need root-position identification should use `game.formula.root()`,
@@ -136,7 +139,7 @@ pub fn build_parity_game(
     formula: &Formula,
     clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
     env: &Environment,
-) -> ParityGame {
+) -> Result<ParityGame, EvaluationError> {
     // Preprocess: rewrite to NNF so the rest of the construction can assume
     // negation only ever appears above atoms (Predicate / True / False).
     // The NNF formula is then both used for the build and stashed in the
@@ -166,10 +169,13 @@ pub fn build_parity_game(
         formula: nnf_formula.clone(),
     };
 
+    let atoms = resolve_atoms(formula, clts, env)?;
+    let guard_names = resolve_guard_names(formula, clts, env)?;
     let ctx = BuildContext {
         formula,
         clts,
-        env,
+        atoms: &atoms,
+        guard_names: &guard_names,
         var_priority: &var_priority,
         var_body: &var_body,
     };
@@ -196,7 +202,7 @@ pub fn build_parity_game(
         expand_position(pos, pos_idx, &ctx, &mut game, &mut queue);
     }
 
-    game
+    Ok(game)
 }
 
 /// Assign a parity priority to each fixpoint variable. Priorities follow
@@ -232,14 +238,16 @@ fn assign_var_priorities(formula: &Formula) -> HashMap<FormulaVarId, usize> {
 }
 
 /// Read-only view of the inputs `expand_position` needs. Bundles the
-/// formula, plant CLTS, predicate environment, and the two precomputed
+/// formula, plant CLTS, the states of its atoms and guard names, and the two precomputed
 /// variable maps so the helper's signature stays under the
 /// `clippy::too_many_arguments` threshold and the immutable-vs-mutable
 /// boundary in BFS is explicit.
 struct BuildContext<'a> {
     formula: &'a Formula,
     clts: &'a Clts<DefaultStateIdx, DefaultLabelIdx>,
-    env: &'a Environment,
+    /// The states where each atom of the formula is true.
+    atoms: &'a HashMap<String, BitVec<usize, Lsb0>>,
+    guard_names: &'a GuardNames,
     var_priority: &'a HashMap<FormulaVarId, usize>,
     var_body: &'a HashMap<FormulaVarId, NodeId>,
 }
@@ -265,7 +273,8 @@ fn expand_position(
 ) {
     let formula = ctx.formula;
     let clts = ctx.clts;
-    let env = ctx.env;
+    let atoms = ctx.atoms;
+    let guard_names = ctx.guard_names;
     let var_priority = ctx.var_priority;
     let var_body = ctx.var_body;
     let node = formula.node(pos.node);
@@ -277,8 +286,8 @@ fn expand_position(
             set_terminal(game, pos_idx, false);
         }
         Node::Predicate(name) => {
-            let holds = env
-                .predicate(name)
+            let holds = atoms
+                .get(name)
                 .map(|bits| bits.get(pos.state).is_some_and(|b| *b))
                 .unwrap_or(false);
             set_terminal(game, pos_idx, holds);
@@ -292,8 +301,8 @@ fn expand_position(
                 Node::True => set_terminal(game, pos_idx, false),
                 Node::False => set_terminal(game, pos_idx, true),
                 Node::Predicate(name) => {
-                    let holds = env
-                        .predicate(name)
+                    let holds = atoms
+                        .get(name)
                         .map(|bits| bits.get(pos.state).is_some_and(|b| *b))
                         .unwrap_or(false);
                     set_terminal(game, pos_idx, !holds);
@@ -356,7 +365,13 @@ fn expand_position(
                     let mut env_targets: Vec<Position> = Vec::new();
                     let mut ctrl_targets: Vec<Position> = Vec::new();
                     for transition in clts.outgoing(state_id) {
-                        if !guard_matches_labels_and_vars(state_id, transition, guard, clts) {
+                        if !guard_matches_labels_and_vars(
+                            state_id,
+                            transition,
+                            guard,
+                            clts,
+                            guard_names,
+                        ) {
                             continue;
                         }
                         let next = Position {
@@ -416,7 +431,8 @@ fn expand_position(
                     let owner = modal_owner(*kind);
                     game.owners[pos_idx] = owner;
                     for transition in clts.outgoing(state_id) {
-                        if !transition_matches_guard(transition, guard, clts, state_id) {
+                        if !transition_matches_guard(transition, guard, clts, state_id, guard_names)
+                        {
                             continue;
                         }
                         let next = Position {
@@ -546,7 +562,7 @@ fn modal_owner(kind: ModalKind) -> Player {
 
 /// Match a transition against a modal guard. Respects:
 /// - The controllability flag (`Control::All|Controllable|Environment`).
-/// - Label-name filter, current-state variable filter, and next-state variable
+/// - Label-name filter, current-state filter, and next-state
 ///   filter — all delegated to the shared
 ///   [`super::guard_matches_labels_and_vars`] helper so that parity-game and
 ///   evaluator semantics stay in sync.
@@ -555,6 +571,7 @@ fn transition_matches_guard(
     guard: &Guard,
     clts: &Clts<DefaultStateIdx, DefaultLabelIdx>,
     source: StateId<DefaultStateIdx>,
+    guard_names: &GuardNames,
 ) -> bool {
     // 1. Controllability flag.
     let control_ok = match guard.control {
@@ -567,7 +584,7 @@ fn transition_matches_guard(
     }
 
     // 2–4. Label and variable filters — shared with the evaluator.
-    guard_matches_labels_and_vars(source, transition, guard, clts)
+    guard_matches_labels_and_vars(source, transition, guard, clts, guard_names)
 }
 
 // ---------------------------------------------------------------------------
@@ -839,7 +856,7 @@ context test {
     fn build_game_for_safety_formula_terminates() {
         let (clts, env) = realize_for_test(TICK_CTXDSL, "M");
         let formula = parser::parse("nu X. (true && [] X)").unwrap();
-        let game = build_parity_game(&formula, &clts, &env);
+        let game = build_parity_game(&formula, &clts, &env).unwrap();
         assert!(!game.is_empty(), "game should have positions");
         assert_eq!(game.owners.len(), game.len());
         assert_eq!(game.priorities.len(), game.len());
@@ -849,7 +866,7 @@ context test {
     fn solve_safety_realizable_when_invariant_holds() {
         let (clts, env) = realize_for_test(TICK_CTXDSL, "M");
         let formula = parser::parse("nu X. (true && [] X)").unwrap();
-        let game = build_parity_game(&formula, &clts, &env);
+        let game = build_parity_game(&formula, &clts, &env).unwrap();
         let solution = solve(&game);
         let initial_pos = Position {
             state: 0,
@@ -865,7 +882,7 @@ context test {
     fn solve_safety_unrealizable_when_invariant_violated() {
         let (clts, env) = realize_for_test(TICK_CTXDSL, "M");
         let formula = parser::parse("nu X. (false && [] X)").unwrap();
-        let game = build_parity_game(&formula, &clts, &env);
+        let game = build_parity_game(&formula, &clts, &env).unwrap();
         let solution = solve(&game);
         let initial_pos = Position {
             state: 0,
@@ -892,7 +909,7 @@ context test {
         let (clts, env) = realize_for_test(TICK_CTXDSL, "M");
         // Compound Not: `! ((! q) && (! r))` → DNF/NNF: `q || r`
         let formula = parser::parse("! ((! q) && (! r))").unwrap();
-        let game = build_parity_game(&formula, &clts, &env);
+        let game = build_parity_game(&formula, &clts, &env).unwrap();
         // Build did not panic on compound Not — that's the main check.
         assert!(!game.is_empty());
         let solution = solve(&game);
@@ -916,7 +933,7 @@ context test {
     fn build_handles_compound_not_through_fixpoint() {
         let (clts, env) = realize_for_test(TICK_CTXDSL, "M");
         let formula = parser::parse("! (mu Y. (true || (<> Y)))").unwrap();
-        let game = build_parity_game(&formula, &clts, &env);
+        let game = build_parity_game(&formula, &clts, &env).unwrap();
         let solution = solve(&game);
         let initial_pos = Position {
             state: 0,
@@ -937,7 +954,7 @@ context test {
     fn build_filters_by_label_name() {
         let (clts, env) = realize_for_test(TICK_CTXDSL, "M");
         let formula = parser::parse("nu X. (true && [labels = {tick}] X)").unwrap();
-        let game = build_parity_game(&formula, &clts, &env);
+        let game = build_parity_game(&formula, &clts, &env).unwrap();
         let solution = solve(&game);
         let initial_pos = Position {
             state: 0,
@@ -956,7 +973,7 @@ context test {
         // Label `nonexistent` is not in the alphabet — all transitions
         // are filtered out. Box becomes vacuous (Eve wins).
         let formula = parser::parse("nu X. (true && [labels = {nonexistent}] X)").unwrap();
-        let game = build_parity_game(&formula, &clts, &env);
+        let game = build_parity_game(&formula, &clts, &env).unwrap();
         let solution = solve(&game);
         let initial_pos = Position {
             state: 0,
@@ -984,6 +1001,7 @@ context test {
         // Get the first initial state — s0 at index 0
         let s0 = StateId::<DefaultStateIdx>::from_index(0).expect("s0 exists");
 
+        let names = GuardNames::default();
         let mut matching_tick = 0usize;
         let mut matching_other = 0usize;
 
@@ -997,10 +1015,10 @@ context test {
         };
 
         for transition in clts.outgoing(s0) {
-            if guard_matches_labels_and_vars(s0, transition, &guard_tick, &clts) {
+            if guard_matches_labels_and_vars(s0, transition, &guard_tick, &clts, &names) {
                 matching_tick += 1;
             }
-            if guard_matches_labels_and_vars(s0, transition, &guard_other, &clts) {
+            if guard_matches_labels_and_vars(s0, transition, &guard_other, &clts, &names) {
                 matching_other += 1;
             }
         }

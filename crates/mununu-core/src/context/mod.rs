@@ -2290,7 +2290,7 @@ fn build_parity_game_controller(
 ) -> Result<Clts<DefaultStateIdx, DefaultLabelIdx>, ContextError> {
     use crate::mu_calculus::parity_game::{Player, build_parity_game, position_name, solve};
 
-    let game = build_parity_game(formula, clts, env);
+    let game = build_parity_game(formula, clts, env)?;
     let solution = solve(&game);
 
     // Identify Eve-winning positions.

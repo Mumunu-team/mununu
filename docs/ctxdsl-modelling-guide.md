@@ -199,7 +199,10 @@ Inside a `mu_formulas { formula f { over A; body = … ; } }` body you have:
   automaton
 - labelled modalities — `< labels = {accept} > true` holds exactly at states
   with an outgoing `accept` edge; the full guard shape is
-  `[(labels = {a}, req_next = {p}, ctrl = controllable)] φ`
+  `[(labels = {a}, req_next = {p}, ctrl = controllable)] φ`. The names after
+  `req_cur` / `forb_cur` / `req_next` / `forb_next` are the names an atom can
+  use, read the same way: `[(req_next = {p})] φ` is `[] (!p || φ)`. A name that
+  is no predicate of the automaton is refused
 - `mu` / `nu` fixpoints
 
 So a conjunctive condition you cannot express as a guard is usually
