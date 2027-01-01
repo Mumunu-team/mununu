@@ -7849,8 +7849,9 @@ pub(crate) fn flag_held_in_reset_deciding(
 ) {
     use crate::adapter::btor2::held_in_reset::{
         FrozenByTies, Implied, ImpliedTie, LoadCondition, TieStrength,
-        declared_reset_loads_nothing_note, declared_resets_that_load_nothing, frozen_by_ties,
-        frozen_under_ties, implied_tie, inputs_the_assumptions_read, named_conditions,
+        declared_reset_loads_nothing_note, declared_resets_that_load_nothing, design_has_registers,
+        frozen_by_ties, frozen_under_ties, implied_tie, inputs_the_assumptions_read,
+        named_conditions,
     };
     let ties_began = std::time::Instant::now();
     let exempt: Vec<String> = report
@@ -7870,7 +7871,7 @@ pub(crate) fn flag_held_in_reset_deciding(
     // said once, whatever the rows are.
     let idle = declared_resets_that_load_nothing(model_btor2, &declared);
     if !idle.is_empty() {
-        let note = declared_reset_loads_nothing_note(&idle);
+        let note = declared_reset_loads_nothing_note(&idle, design_has_registers(model_btor2));
         if !report.notes.iter().any(|n| n.kind == note.kind) {
             report.notes.push(note);
         }

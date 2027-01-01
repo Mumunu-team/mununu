@@ -1251,7 +1251,10 @@ fn strict_reading(
     // not a result about the design after reset: the runs that go through the reset are not
     // in it, and the argument at [`is_universal_safety`] needs them. mununu#1486 — the same
     // for a declared reset that resets nothing: the declaration removed the runs on which the
-    // input has its other value, and gave no post-reset state for them.
+    // input has its other value, and gave no post-reset state for them. The ruling of
+    // 2026-12-31 — not on a design with no registers: that note has a kind of its own
+    // (`held_in_reset::DECLARED_RESET_NO_REGISTERS`), which is not read here, because there is
+    // no state after reset for the run to have missed.
     if outcome == PropertyVerdict::Holds
         && let Some(reason) = &rows.tied_not_declared
     {
@@ -2716,6 +2719,44 @@ mod tests {
                 }
             }
             assert!(seen >= 12, "the table ran: {seen}");
+        }
+    }
+
+    /// The ruling of 2026-12-31 — the note of a declared reset on a design with no registers
+    /// changes no reading of any RTL verb: every outcome is what it is without the note, and
+    /// the note is carried.
+    #[test]
+    fn x1486_the_note_of_a_design_with_no_registers_withholds_nothing() {
+        let summary = "1 declared reset(s) reset nothing: `rst_n`. The design has no registers";
+        let note = json!([{
+            "kind": crate::adapter::btor2::held_in_reset::DECLARED_RESET_NO_REGISTERS,
+            "level": "scope-caveat",
+            "summary": summary,
+        }]);
+        for verb in VERDICT_VERBS.iter().filter(|v| v.rtl) {
+            let declared = DeclaredInputs::rtl(verb, &["rst_n=low".to_string()], &[]);
+            for outcome in ["holds", "violated", "unknown"] {
+                let report = |notes: &Value| match verb.property {
+                    PropertyClass::ByFormula => json!({
+                        "properties": [{
+                            "name": "a",
+                            "formula": "nu X. ((y != 1) && [] X)",
+                            "outcome": outcome,
+                        }],
+                        "notes": notes,
+                    }),
+                    _ => json!({"outcome": outcome, "notes": notes}),
+                };
+                let with = RunVerdict::derive(&report(&note), &declared);
+                let without = RunVerdict::derive(&report(&json!([])), &declared);
+                let at = format!("`{}`, {outcome}", verb.cli);
+                assert_eq!(with.outcome, without.outcome, "{at}");
+                assert_eq!(with.strict_outcome, without.strict_outcome, "{at}");
+                assert!(with.notes.iter().any(|n| n.contains(summary)), "{at}");
+                if outcome == "holds" && matches!(verb.property, PropertyClass::ByFormula) {
+                    assert_eq!(with.strict_outcome.as_str(), "holds", "{at}");
+                }
+            }
         }
     }
 

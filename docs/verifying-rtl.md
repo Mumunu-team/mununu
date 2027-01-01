@@ -3058,7 +3058,9 @@ loaded with constants at the level the run holds the input at (a reset declared 
 level, `--reset rst_n=high` on `if (!rst_n)`; also an input that sets a sticky register), the
 note says so and names the declaration to write if the input is a reset (`--reset rst_n=low`). `outcome` is unchanged; the strict
 reading of a `holds` beside the note is `unknown`, with the note's summary as `strict_reason` (the
-ruling of 2026-12-31): the runs the declaration removed were not examined.
+ruling of 2026-12-31): the runs the declaration removed were not examined. On a design with no
+registers at all the note has the kind `declared-reset-no-registers` and withholds nothing: a
+`holds` is a strict `holds`, because there is no state after reset for the run to have missed.
 
 Not a tie: an internal net that follows no input, and an assumption
 `--assumes ignore` or `assumes=ignore` leaves out. The reading by what the assumptions imply is

@@ -1014,10 +1014,32 @@ fn added_for_the_properties(name: &str) -> bool {
 /// The kind of [`declared_reset_loads_nothing_note`].
 pub const DECLARED_RESET_LOADS_NOTHING: &str = "declared-reset-loads-nothing";
 
+/// The kind of the same note on a design with NO registers (the ruling of 2026-12-31): nothing
+/// can be reset, every cycle is the same combinational question, and there is no state after
+/// reset for the run to have missed. The note is said; the strict reading keeps the `holds`.
+pub const DECLARED_RESET_NO_REGISTERS: &str = "declared-reset-no-registers";
+
+/// Whether the design of `btor2` has a register: a state with a next value that mununu did not
+/// add for the properties ([`added_for_the_properties`]). A model that does not parse has one,
+/// which is the reading that withholds.
+pub fn design_has_registers(btor2: &str) -> bool {
+    let Ok(file) = parser::parse(btor2) else {
+        return true;
+    };
+    let names = parser::canonical_register_names(&file);
+    Sim::new(&file).cells.iter().any(|cell| {
+        cell.next.is_some()
+            && !names
+                .get(&cell.nid)
+                .is_some_and(|n| added_for_the_properties(n))
+    })
+}
+
 /// mununu#1486 — the note of a declared reset under which no register is loaded
 /// ([`declared_resets_that_load_nothing`]): what the declaration did, and what to change.
 pub fn declared_reset_loads_nothing_note(
     idle: &[(String, u64, bool)],
+    design_has_registers: bool,
 ) -> crate::adapter::slang::verify_auto::VerificationNote {
     let level = |held_at: u64| if held_at == 1 { "low" } else { "high" };
     let other = |held_at: u64| if held_at == 1 { "high" } else { "low" };
@@ -1060,14 +1082,24 @@ pub fn declared_reset_loads_nothing_note(
         ));
     }
     crate::adapter::slang::verify_auto::VerificationNote {
-        kind: DECLARED_RESET_LOADS_NOTHING.to_string(),
+        kind: if design_has_registers {
+            DECLARED_RESET_LOADS_NOTHING
+        } else {
+            DECLARED_RESET_NO_REGISTERS
+        }
+        .to_string(),
         level: crate::adapter::slang::verify_auto::NoteLevel::ScopeCaveat,
         summary: format!(
-            "{} declared reset(s) reset nothing: {shown}. No register of the design is loaded \
-             when the input is at its declared active level, so the declaration only ties the \
+            "{} declared reset(s) reset nothing: {shown}. {}, so the declaration only ties the \
              input for the whole run, as a `--pin` (API `pins`) would, and the runs on which \
              it has the other value are not examined",
-            idle.len()
+            idle.len(),
+            if design_has_registers {
+                "No register of the design is loaded when the input is at its declared active \
+                 level"
+            } else {
+                "The design has no registers"
+            }
         ),
         detail: format!(
             "A declared reset is applied before the run starts and held at its inactive level \
@@ -3765,10 +3797,10 @@ mod tests {
         let pinned = tied(&plain, &[], &[("go", 0)]);
         assert!(declared_resets_that_load_nothing(&pinned, &[]).is_empty());
         // The note: what the declaration did, and what to write instead, in the user's names.
-        let note = declared_reset_loads_nothing_note(&[
-            ("go".to_string(), 0, false),
-            ("rst_n".to_string(), 0, true),
-        ]);
+        let note = declared_reset_loads_nothing_note(
+            &[("go".to_string(), 0, false), ("rst_n".to_string(), 0, true)],
+            true,
+        );
         assert_eq!(note.kind, DECLARED_RESET_LOADS_NOTHING);
         assert_eq!(
             note.level,
@@ -3789,6 +3821,38 @@ mod tests {
             "write `--reset rst_n=low`",
         ] {
             assert!(note.detail.contains(part), "`{part}` in {}", note.detail);
+        }
+    }
+
+    /// The ruling of 2026-12-31 on a design with no registers. What varies: the states of the
+    /// model (none; one with no next value; mununu's own `$past` copy; a register), and what
+    /// the note is then called, which is what the strict reading goes by.
+    #[test]
+    fn x1486_a_design_with_no_registers_has_nothing_to_reset() {
+        let base = "1 sort bitvec 1\n2 input 1 rst_n\n3 input 1 a\n4 and 1 2 3\n5 output 4 y\n";
+        for (case, states, registers) in [
+            ("combinational", "", false),
+            ("a constant of the design", "6 state 1 cfg\n", false),
+            ("a `$past` copy", "6 state 1 a__past\n7 next 1 6 3\n", false),
+            ("a register", "6 state 1 q\n7 next 1 6 3\n", true),
+        ] {
+            let model = tied(&format!("{base}{states}"), &[("rst_n", 1)], &[]);
+            assert_eq!(design_has_registers(&model), registers, "{case}");
+            let idle = declared_resets_that_load_nothing(&model, &["rst_n".to_string()]);
+            assert_eq!(idle.len(), 1, "{case}: it loads nothing");
+            let note = declared_reset_loads_nothing_note(&idle, registers);
+            let kind = if registers {
+                DECLARED_RESET_LOADS_NOTHING
+            } else {
+                DECLARED_RESET_NO_REGISTERS
+            };
+            assert_eq!(note.kind, kind, "{case}");
+            assert_eq!(
+                note.summary.contains("The design has no registers"),
+                !registers,
+                "{case}: {}",
+                note.summary
+            );
         }
     }
 
