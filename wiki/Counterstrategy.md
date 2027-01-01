@@ -14,7 +14,9 @@ Understanding the counterstrategy is essential for debugging unrealizable specif
 
 ## Formula Inversion
 
-Mununu computes the counterstrategy by **inverting** the original formula. Inversion applies De Morgan's laws and fixpoint duality throughout the formula AST, producing a new formula that computes the environment's winning region -- the exact complement of the controller's winning region.
+Mununu computes the counterstrategy by **inverting** the original formula. Inversion applies De Morgan's laws and fixpoint duality throughout the formula AST, producing a new formula that computes the environment's winning region.
+
+For a formula with no `ctrl` guard and no `steps` bound, this region is the exact complement of the states in which the formula holds. With `[ctrl = controllable]` the region can be **too large**: see [the limitation below](#controlenvironment-semantics).
 
 The inverted formula answers: "From which states can the environment force the original property to be violated?"
 
@@ -40,6 +42,8 @@ The inversion rules applied by Mununu:
 Key points:
 - **Fixpoint duality**: `mu` (least, reachability) becomes `nu` (greatest, invariance) and vice versa. The starting point flips: mu starts empty and grows, nu starts full and shrinks.
 - **Modal duality**: box `[]` (for-all-successors) becomes diamond `<>` (exists-a-successor) and vice versa.
+- **Negation**: what stands under a `!` is kept as it is, so the inverse of `!A` is `A`.
+- **A variable is never negated.** A formula in which a variable stands under an odd number of `!` from its `mu` or `nu` (`mu X. (!X)`) has no value, and its counterstrategy is refused with the name of the variable.
 - **Game duality**: `Controllable` becomes `Environment` and vice versa. The perspective flips -- what was the controller's choice becomes the environment's choice.
 
 ## Control::Environment Semantics
@@ -50,6 +54,8 @@ When the inverted formula contains `<ctrl=environment>`, it evaluates with **env
 - **All** controllable transitions lead to states satisfying Phi
 
 This is the dual of `[ctrl=controllable]`, which requires all uncontrollable transitions to satisfy Phi AND at least one controllable transition to satisfy Phi. The environment wins if it can find any uncontrollable move that stays in its winning region, or if every controllable move the controller might try also stays in the environment's winning region.
+
+**Limitation (mununu, nothing to change in the model).** The evaluator does not read the two guards as exact complements yet. It counts a state with no controllable move as won by the environment, and one controllable label that leads into the region as enough, where the controller has another one. A state can then be in both regions. The verdict (`satisfied`, `realizable`) is computed on the original formula and is not affected.
 
 ## Example: Water Tank
 

@@ -23,17 +23,17 @@
 //! | `¬νX. Φ(X)`            | `μX. ¬Φ(X)`               |
 //!
 //! Modal control flags also dualize: `Controllable ↔ Environment`,
-//! `All ↔ All`. This matches the existing `invert` module's logic but
-//! exposes it as a standalone "transform without changing meaning"
-//! operation, rather than "produce the negation".
+//! `All ↔ All`. [`to_nnf`] starts the walk at the positive polarity and keeps the
+//! meaning; [`super::invert::invert`] starts it at the negative one and is the negation.
 //!
 //! # Variable handling
 //!
 //! Mu/Nu binders rebind their variable; references inside the body keep
 //! pointing at the new binder. The dual fixpoint inherits the same set
 //! of variable references — the changed starting point (mu starts empty,
-//! nu starts full) handles the polarity flip semantically. This matches
-//! the convention used in `invert.rs`.
+//! nu starts full) handles the polarity flip semantically. This holds for a
+//! reference under an even number of `Not` from its binder; [`super::invert`],
+//! the other caller of this walk, refuses a formula with any other.
 
 use std::collections::HashMap;
 
@@ -46,6 +46,15 @@ pub fn to_nnf(formula: &Formula) -> Formula {
     let mut builder = FormulaBuilder::default();
     let mut var_map: HashMap<FormulaVarId, FormulaVarId> = HashMap::new();
     let root = nnf_node(formula, formula.root(), false, &mut builder, &mut var_map);
+    builder.into_formula(root)
+}
+
+/// The negation of `formula`, in negation normal form: the walk of [`to_nnf`] started at the
+/// negative polarity. [`super::invert::invert`] is the checked way in.
+pub(super) fn negated(formula: &Formula) -> Formula {
+    let mut builder = FormulaBuilder::default();
+    let mut var_map: HashMap<FormulaVarId, FormulaVarId> = HashMap::new();
+    let root = nnf_node(formula, formula.root(), true, &mut builder, &mut var_map);
     builder.into_formula(root)
 }
 

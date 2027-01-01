@@ -10546,7 +10546,8 @@ fn context_graph(args: ContextGraphArgs) -> Result<(), String> {
         let eval_options = mununu_core::mu_calculus::EvaluationOptions::default();
 
         // Invert formula and evaluate to get environment winning region
-        let inverted = mununu_core::mu_calculus::invert::invert(&rf.formula);
+        let inverted = mununu_core::mu_calculus::invert::invert(&rf.formula)
+            .map_err(|e| format!("no counterstrategy for '{formula_name}': {e}"))?;
         let inv_bv = realized
             .context
             .evaluate_mu(automaton_name, &inverted, &env, Some(&eval_options))

@@ -181,7 +181,7 @@ The `/context/synth` endpoint automatically returns a `counterstrategy` field (w
 
 ## Formula inversion
 
-When inverting mu-calculus formulas, do **not** negate fixpoint variable references inside the body. Keep variables positive — the dual fixpoint's changed starting point (mu starts empty, nu starts full) handles the semantics. Negating variables causes infinite oscillation between all-true and all-false. This is also stated in CLAUDE.md's API & Endpoint Performance bullet because it bites at the handler layer.
+When inverting mu-calculus formulas, do **not** negate fixpoint variable references inside the body. Keep variables positive — the dual fixpoint's changed starting point (mu starts empty, nu starts full) handles the semantics. Negating variables causes infinite oscillation between all-true and all-false. What stands under a `!` is copied, not inverted: the negation of `!p` is `p` (mununu#1517). The inversion ([`invert`](../crates/mununu-core/src/mu_calculus/invert.rs)) tracks the polarity, so a variable under an even number of `!` from its binder stays as written; under an odd number the fixpoint has no value, and the inversion is refused with the variable's name. This is also stated in CLAUDE.md's API & Endpoint Performance bullet because it bites at the handler layer.
 
 ## Nondeterminism and controllability (Skolem paradigm)
 

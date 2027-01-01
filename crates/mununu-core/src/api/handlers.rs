@@ -517,7 +517,7 @@ fn context_synthesize_handler_impl(
                 &env,
                 &eval_options,
                 request.options.minimize,
-            )
+            )?
         }
         _ => None,
     };

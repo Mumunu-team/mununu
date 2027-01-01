@@ -7580,6 +7580,7 @@ fn check_antecedent_vacuity_within(
                          HOLDS is neither shown vacuous nor non-vacuous.",
                         match &decline {
                             crate::adapter::reach_rescue::RescueDecline::ShapeNotReducible
+                            | crate::adapter::reach_rescue::RescueDecline::NoDual(_)
                             | crate::adapter::reach_rescue::RescueDecline::MonitorEmissionFailed(
                                 _,
                             ) => crate::adapter::owner::mununu_limitation(
@@ -11397,11 +11398,10 @@ pub(crate) fn escalate_bottom_with_slice(
                     && crate::adapter::reach_rescue::reduce_ef_target(&formula).is_some() =>
             {
                 lane = "reachability";
-                let dual = crate::mu_calculus::invert::invert(&formula);
                 let rescued = under_rescue_slice(slice_ms, &mut slice_expired, || {
                     crate::adapter::reach_rescue::reach_portfolio_rescue_diagnosed(
                         design_btor2,
-                        &dual,
+                        &crate::adapter::reach_rescue::ef_dual(&formula)?,
                         reset_pinned,
                     )
                 });
@@ -11905,6 +11905,7 @@ impl NoRescue {
                 ),
             },
             RescueDecline::MonitorEmissionFailed(_)
+            | RescueDecline::NoDual(_)
             | RescueDecline::MonitoredDesignUnparseable(_) => Self::Declined {
                 step: step.to_string(),
                 why: decline.to_string(),
@@ -22596,6 +22597,72 @@ module uart_tx(); endmodule"#;
                 );
             }
             assert_eq!(verdict.strict_outcome.as_str(), *strict, "{name}");
+        }
+    }
+
+    /// mununu#1517 — a `cover` with a negated literal, decided by the reachability rescue (a
+    /// next state read from a case table is a memory to the exact engine). The dual was taken
+    /// of the wrong formula: a cover that is never true was `holds`, one true right after reset
+    /// `violated`. `never` and `start` are the rows of the issue; `start_as_equality` is the
+    /// same question without a negation.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1517_a_cover_with_a_negated_literal_is_decided_on_its_own_dual() {
+        // With `2'd0` in the second row of the table `st` stays at 0.
+        let sources = |from_one: &str| {
+            vec![(
+                "h.sv".to_string(),
+                format!(
+                    "module h(input logic clk, input logic rst_n, input logic x, output logic [1:0] o);\n\
+                     logic [1:0] st; logic r;\n\
+                     always_ff @(posedge clk) if (!rst_n) begin st <= 2'd0; r <= 1'b0; end\n\
+                     else begin r <= (st[1]); case ({{st, x}})\n\
+                     3'd0: st <= 2'd0; 3'd1: st <= {from_one}; 3'd2: st <= 2'd3; 3'd3: st <= 2'd1;\n\
+                     3'd4: st <= 2'd2; 3'd5: st <= 2'd3; 3'd6: st <= 2'd3; 3'd7: st <= 2'd0;\n\
+                     endcase end\n\
+                     assign o = st ^ {{1'b0, r}};\n\
+                     never: cover property (@(posedge clk) (!st[0] && st[0]));\n\
+                     start: cover property (@(posedge clk) !st[0]);\n\
+                     start_as_equality: cover property (@(posedge clk) st == 2'd0);\n\
+                     odd: cover property (@(posedge clk) (!st[1] && st[0]));\n\
+                     endmodule\n"
+                ),
+            )]
+        };
+        let yopts = YosysOptions {
+            top: Some("h".to_string()),
+            ..Default::default()
+        };
+        let opts = VerifyAutoOptions {
+            resets: vec![("rst_n".to_string(), 1)],
+            ..Default::default()
+        };
+        for (from_one, odd_is_reached) in [("2'd1", true), ("2'd0", false)] {
+            let report = verify_auto(&sources(from_one), &yopts, &opts).expect("verify_auto runs");
+            let mut by_rescue = 0;
+            for (label, reached) in [
+                ("never", false),
+                ("start", true),
+                ("start_as_equality", true),
+                ("odd", odd_is_reached),
+            ] {
+                let row = report
+                    .properties
+                    .iter()
+                    .find(|p| p.label.as_deref() == Some(label))
+                    .unwrap_or_else(|| panic!("no `{label}`"));
+                by_rescue += usize::from(row.decided_by.as_deref() == Some("reach-rescue"));
+                assert!(
+                    match row.outcome {
+                        VerifyOutcome::Holds => reached,
+                        VerifyOutcome::Violated { .. } => !reached,
+                        _ => false,
+                    },
+                    "{from_one}, {label}: {:?}",
+                    row.outcome
+                );
+            }
+            assert!(by_rescue > 0, "{from_one}: no row reached the rescue");
         }
     }
 
