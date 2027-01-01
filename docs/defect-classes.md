@@ -1224,6 +1224,24 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 
 **Fixes:** mununu#602, mununu#1499.
 
+### `async-control-at-the-holding-edge`
+
+**What varies:** the asynchronous control of a flop (none, a reset, a reset with an enable, a load, a set and clear) and the edge the flop is on, in a model that steps on more edges than the flop's own. `async2sync` splits an asynchronous flop into a stored bit and the value it shows, `Q = reset ? value : stored`. A rule that makes the flop hold must hold what it shows; holding the stored bit drops a reset that came at the holding edge.
+
+| Case | Behaviour |
+|---|---|
+| a flop with no asynchronous control, either edge (synchronous resets and enables included) | holds its value; always was correct (mununu#1256) |
+| an asynchronous reset, with or without an enable, on either edge | the reset acts at both edges. It was lost at the edge where the flop holds: a strict `holds` on a property the design violates, and a violation of one it meets (mununu#1530) |
+| an asynchronous load of a value that is not a constant, on either edge | the same (mununu#1530) |
+| an asynchronous set and clear on one flop (`$dffsr`) | the same rule; yosys-slang refuses such a source ("multiple asynchronous loads unsupported"), so no lift reaches it. The rule was run on one such cell by hand |
+| a latch, a memory with a write port or a clocked read port | refused by type (mununu#1256) |
+| a single-clock lift | the flop takes `D` on every step and never holds: not this class |
+| `--merge-clock-domains` | the lockstep model, every flop on every step: not this class |
+
+**Enumerating tests:** `e2e_x1530_an_asynchronous_control_acts_at_the_edge_where_the_register_holds` (image: three controls × both edges, one property the design meets and one it violates each); `x1256_the_second_run_enables_every_flop_before_async2sync` (one rule for every flop type `dffunmap` leaves, each holding the visible value).
+
+**Fixes:** mununu#1530.
+
 ### `output-that-cannot-be-written`
 
 **What varies:** who writes, and why the write fails. `println!` panics on a failed write, so a run could end with a panic message and exit 101 because of what its reader did.

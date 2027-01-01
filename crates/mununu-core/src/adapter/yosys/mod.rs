@@ -1665,8 +1665,8 @@ pub(crate) fn both_edges_lift(
 }
 
 /// The cell types of the flattened netlist that hold state and are not flops the script's
-/// per-edge enable reaches ([`EDGE_ENABLE_MAP`] maps `$dff`, which is what `async2sync` and
-/// `dffunmap` leave of every flop type): a memory with a write port or a clocked read port, a
+/// per-edge enable reaches ([`EDGE_ENABLED_TYPES`], which `dffunmap` lowers every flop type
+/// to): a memory with a write port or a clocked read port, a
 /// latch, an `$sr`, a `$ff`. Sorted, each once. An unreadable netlist lists nothing: the scan
 /// read it before this is asked.
 fn storage_without_an_edge_enable(flat_netlist_json: &str) -> Vec<String> {
@@ -1714,12 +1714,22 @@ fn cached_lift_needs_the_second_run(hit: &CachedLift, yopts: &YosysOptions) -> b
         .unwrap_or(false)
 }
 
-/// The techmap rule of the second run: every `$dff` becomes a cell that updates on every model
-/// step and takes its `D` only while its clock is at the level it has before the cell's edge
-/// (low before a rising edge, high before a falling one), holding its value otherwise. The
-/// enable reads the cell's own clock net, so a cell on an inverted copy of the clock is enabled
-/// on the copy's level. `_TECHMAP_REPLACE_` keeps the cell's name; the start value is on the
-/// `Q` wire, outside the cell.
+/// The techmap rules of the second run: every flop takes its `D` only while its clock is at the
+/// level it has before the cell's edge (low before a rising edge, high before a falling one),
+/// and keeps its value otherwise. The enable reads the cell's own clock net, so a cell on an
+/// inverted copy of the clock is enabled on the copy's level. `_TECHMAP_REPLACE_` keeps the
+/// cell's name; the start value is on the `Q` wire, outside the cell.
+///
+/// One rule per flop type `dffunmap` leaves. A `$dff` becomes a cell that updates on every
+/// model step. A flop with an asynchronous reset, load, or set and clear keeps its type, so
+/// `async2sync`, which runs after, still models that control on every step.
+///
+/// SOUNDNESS: the rules run BEFORE `async2sync`, where `Q` is the value the register shows.
+/// `async2sync` splits the register into a stored bit and `Q = reset ? value : stored`; an
+/// enable placed after it kept the stored bit, so a reset asserted at the edge where the
+/// register holds was lost (mununu#1530: a strict `holds` on a property the design violates).
+/// Pinned on every flop type and both edges by
+/// `e2e_x1530_an_asynchronous_control_acts_at_the_edge_where_the_register_holds`.
 const EDGE_ENABLE_MAP: &str = "(* techmap_celltype = \"$dff\" *)\n\
 module _mununu_edge_enable_dff_ (CLK, D, Q);\n\
   parameter WIDTH = 1;\n\
@@ -1729,18 +1739,63 @@ module _mununu_edge_enable_dff_ (CLK, D, Q);\n\
   output [WIDTH-1:0] Q;\n\
   wire en = CLK_POLARITY ? ~CLK : CLK;\n\
   \\$ff #(.WIDTH(WIDTH)) _TECHMAP_REPLACE_ (.D(en ? D : Q), .Q(Q));\n\
+endmodule\n\
+(* techmap_celltype = \"$adff\" *)\n\
+module _mununu_edge_enable_adff_ (CLK, ARST, D, Q);\n\
+  parameter WIDTH = 1;\n\
+  parameter CLK_POLARITY = 1'b1;\n\
+  parameter ARST_POLARITY = 1'b1;\n\
+  parameter ARST_VALUE = 0;\n\
+  input CLK, ARST;\n\
+  input [WIDTH-1:0] D;\n\
+  output [WIDTH-1:0] Q;\n\
+  wire en = CLK_POLARITY ? ~CLK : CLK;\n\
+  \\$adff #(.WIDTH(WIDTH), .CLK_POLARITY(CLK_POLARITY), .ARST_POLARITY(ARST_POLARITY), \
+.ARST_VALUE(ARST_VALUE)) _TECHMAP_REPLACE_ (.CLK(CLK), .ARST(ARST), .D(en ? D : Q), .Q(Q));\n\
+endmodule\n\
+(* techmap_celltype = \"$aldff\" *)\n\
+module _mununu_edge_enable_aldff_ (CLK, ALOAD, AD, D, Q);\n\
+  parameter WIDTH = 1;\n\
+  parameter CLK_POLARITY = 1'b1;\n\
+  parameter ALOAD_POLARITY = 1'b1;\n\
+  input CLK, ALOAD;\n\
+  input [WIDTH-1:0] AD, D;\n\
+  output [WIDTH-1:0] Q;\n\
+  wire en = CLK_POLARITY ? ~CLK : CLK;\n\
+  \\$aldff #(.WIDTH(WIDTH), .CLK_POLARITY(CLK_POLARITY), .ALOAD_POLARITY(ALOAD_POLARITY)) \
+_TECHMAP_REPLACE_ (.CLK(CLK), .ALOAD(ALOAD), .AD(AD), .D(en ? D : Q), .Q(Q));\n\
+endmodule\n\
+(* techmap_celltype = \"$dffsr\" *)\n\
+module _mununu_edge_enable_dffsr_ (CLK, SET, CLR, D, Q);\n\
+  parameter WIDTH = 1;\n\
+  parameter CLK_POLARITY = 1'b1;\n\
+  parameter SET_POLARITY = 1'b1;\n\
+  parameter CLR_POLARITY = 1'b1;\n\
+  input CLK;\n\
+  input [WIDTH-1:0] SET, CLR, D;\n\
+  output [WIDTH-1:0] Q;\n\
+  wire en = CLK_POLARITY ? ~CLK : CLK;\n\
+  \\$dffsr #(.WIDTH(WIDTH), .CLK_POLARITY(CLK_POLARITY), .SET_POLARITY(SET_POLARITY), \
+.CLR_POLARITY(CLR_POLARITY)) _TECHMAP_REPLACE_ (.CLK(CLK), .SET(SET), .CLR(CLR), \
+.D(en ? D : Q), .Q(Q));\n\
 endmodule\n";
 
 /// The file [`EDGE_ENABLE_MAP`] is staged as, in the directory yosys runs in.
 const EDGE_ENABLE_MAP_FILE: &str = "mununu_edge_enable.v";
 
-/// `script` with the per-edge enable spliced in after `dffunmap` (every flop is a `$dff`
-/// there). `None` when the script has no `dffunmap` step to follow.
+/// The flop types the per-edge enable is spliced in on: every clocked flop `dffunmap` leaves
+/// (it lowers the `…e` and `$sdff…` types to these). [`EDGE_ENABLE_MAP`] has one rule for each.
+const EDGE_ENABLED_TYPES: [&str; 4] = ["$dff", "$adff", "$aldff", "$dffsr"];
+
+/// `script` with the per-edge enable spliced in before `async2sync`, after a `dffunmap` of its
+/// own ([`EDGE_ENABLE_MAP`] says why there). One iteration: the rules for the asynchronous
+/// types write the type they match. `None` when the script has no `async2sync` step.
 fn edge_enable_script(script: &str) -> Option<String> {
-    const AFTER: &str = "; dffunmap; ";
-    let idx = script.rfind(AFTER)? + AFTER.len();
+    const BEFORE: &str = "; async2sync; ";
+    let idx = script.rfind(BEFORE)? + "; ".len();
+    let types = EDGE_ENABLED_TYPES.map(|t| format!("t:{t}")).join(" ");
     Some(format!(
-        "{}techmap -map {EDGE_ENABLE_MAP_FILE} t:$dff; {}",
+        "{}dffunmap; techmap -max_iter 1 -map {EDGE_ENABLE_MAP_FILE} {types}; {}",
         &script[..idx],
         &script[idx..]
     ))
@@ -15490,24 +15545,37 @@ pub(crate) mod x1324_tests {
     /// `dffunmap`, also when the first was the retry, and the one domain of the composed lift
     /// is described with both counts.
     #[test]
-    fn x1256_the_second_run_enables_every_flop_after_dffunmap() {
+    fn x1256_the_second_run_enables_every_flop_before_async2sync() {
+        const SPLICE: &str = "; dffunmap; techmap -max_iter 1 -map mununu_edge_enable.v t:$dff t:$adff t:$aldff t:$dffsr; async2sync; chformal -lower; dffunmap; ";
         let script = "read_slang a.sv; async2sync; chformal -lower; dffunmap; setundef -anyseq; write_btor design.btor";
         assert_eq!(
-            edge_enable_script(script).as_deref(),
-            Some(
-                "read_slang a.sv; async2sync; chformal -lower; dffunmap; techmap -map mununu_edge_enable.v t:$dff; setundef -anyseq; write_btor design.btor"
-            )
+            edge_enable_script(script),
+            Some(format!(
+                "read_slang a.sv{SPLICE}setundef -anyseq; write_btor design.btor"
+            ))
         );
         let retry =
             backend_loop_retry_script(script, "ERROR: Found topological loop").expect("a retry");
         assert!(
             edge_enable_script(&retry)
                 .expect("spliced")
-                .contains("; dffunmap; techmap -map mununu_edge_enable.v t:$dff; "),
+                .contains("dffunmap; techmap -max_iter 1 -map mununu_edge_enable.v t:$dff "),
         );
         assert_eq!(edge_enable_script("read_slang a.sv; write_btor x"), None);
-        assert!(EDGE_ENABLE_MAP.contains("wire en = CLK_POLARITY ? ~CLK : CLK;"));
-        assert!(EDGE_ENABLE_MAP.contains("\\$ff #(.WIDTH(WIDTH)) _TECHMAP_REPLACE_"));
+        // mununu#1530: one rule per type, each holding the visible `Q`.
+        for t in EDGE_ENABLED_TYPES {
+            let rule = EDGE_ENABLE_MAP
+                .split("endmodule\n")
+                .find(|m| m.contains(&format!("techmap_celltype = \"{t}\"")))
+                .unwrap_or_else(|| panic!("no rule for `{t}`"));
+            assert!(
+                rule.contains("wire en = CLK_POLARITY ? ~CLK : CLK;")
+                    && rule.contains(".D(en ? D : Q)"),
+                "{rule}"
+            );
+            let written = if t == "$dff" { "$ff" } else { t };
+            assert!(rule.contains(&format!("\\{written} #(")), "{rule}");
+        }
         let composed = [ClockDomain {
             net: "clk".into(),
             posedge: true,

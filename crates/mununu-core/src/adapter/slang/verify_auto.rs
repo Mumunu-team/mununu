@@ -21821,6 +21821,91 @@ module uart_tx(); endmodule"#;
         );
     }
 
+    /// mununu#1530 — on a model with one step per clock period, an asynchronous control acts at
+    /// the edge where the register only holds: a falling-edge register is reset by a control
+    /// seen at the rising edge alone, a rising-edge one by a control seen at the falling edge
+    /// alone. The enable used to keep the value from before the reset, so `a_survives` was a
+    /// strict HOLDS and `a_cleared` VIOLATED, each the opposite of the design (the six designs
+    /// under iverilog, 200,000 random half periods each, 2027-01-01: `a_cleared` never fails,
+    /// `a_survives` does; the load changes its value only while released, since a simulator
+    /// does not follow a level-sensitive load and synthesis does). Every asynchronous flop a source can be read as, on
+    /// both edges: a reset, a reset with an enable, a load of a value that is not a constant.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1530_an_asynchronous_control_acts_at_the_edge_where_the_register_holds() {
+        // (name, the register's body under `if (!clr_n) … else …`)
+        let bodies = [
+            ("reset", "if (!clr_n) f <= 1'b0; else f <= f | set;"),
+            (
+                "reset_enable",
+                "if (!clr_n) f <= 1'b0; else if (set) f <= 1'b1;",
+            ),
+            ("load", "if (!clr_n) f <= lv; else f <= f | set;"),
+        ];
+        // (edge, the control was seen only where the register holds and loads 0; `f` was 1
+        // before that). `cr` / `lr` are the control and the loaded value at the last rising
+        // edge, `cf` / `lf` / `sf` the control, the loaded value and `set` at the last falling.
+        let edges = [
+            (
+                "negedge",
+                "!cr && !lr && cf && !sf && clr_n",
+                "$past(f,2) && $past(cf) && !cr && !lr && cf && !sf && clr_n",
+            ),
+            (
+                "posedge",
+                "!cf && !lf && clr_n",
+                "$past(f) && !cf && !lf && clr_n",
+            ),
+        ];
+        for (kind, body) in bodies {
+            for (edge, cleared, survives) in edges {
+                let top = format!("{kind}_{edge}");
+                let design = format!(
+                    "module {top}(input logic clk, input logic clr_n, input logic set, input logic lv, output logic f);
+  logic cr, cf, lr, lf, sf;
+  initial begin f = 1'b0; cr = 1'b1; cf = 1'b1; lr = 1'b0; lf = 1'b0; sf = 1'b0; end
+  always_ff @({edge} clk or negedge clr_n) {body}
+  always_ff @(posedge clk) begin cr <= clr_n; lr <= lv; end
+  always_ff @(negedge clk) begin cf <= clr_n; lf <= lv; sf <= set; end
+  a_cleared: assert property (@(posedge clk) ({cleared}) |-> !f);
+  a_survives: assert property (@(posedge clk) ({survives}) |-> f);
+endmodule
+"
+                );
+                let sources = vec![(format!("{top}.sv"), design)];
+                let yopts = YosysOptions {
+                    top: Some(top.clone()),
+                    ..Default::default()
+                };
+                let opts = VerifyAutoOptions {
+                    exact_symbolic: true,
+                    ..Default::default()
+                };
+                let report =
+                    verify_auto(&sources, &yopts, &opts).unwrap_or_else(|e| panic!("{top}: {e}"));
+                assert!(report.one_step_per_clock_period(), "{top}");
+                let outcome = |label: &str| {
+                    &report
+                        .properties
+                        .iter()
+                        .find(|p| p.label.as_deref() == Some(label))
+                        .unwrap_or_else(|| panic!("{top}: no `{label}`"))
+                        .outcome
+                };
+                assert!(
+                    matches!(outcome("a_cleared"), VerifyOutcome::Holds),
+                    "{top}: a_cleared: {:?}",
+                    outcome("a_cleared")
+                );
+                assert!(
+                    matches!(outcome("a_survives"), VerifyOutcome::Violated { .. }),
+                    "{top}: a_survives: {:?}",
+                    outcome("a_survives")
+                );
+            }
+        }
+    }
+
     /// mununu#1256 — a design with storage cells on both edges of one clock is verified on a
     /// model with one step per clock period, on every engine. Three designs: the issue's
     /// (`r` follows `q` half a period later: `r == q` before every rising edge HOLDS; refused
