@@ -10,6 +10,7 @@ mod asynchronous_examples;
 mod carried_labels;
 mod context_dsl_controllability;
 mod context_dsl_integration;
+mod ctrl_operators_1521;
 mod ctxdsl_undeclared_atom_variable_1106;
 mod ctxdsl_variable_atom_binding;
 mod diagnostics;

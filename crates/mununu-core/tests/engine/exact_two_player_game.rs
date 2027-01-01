@@ -277,3 +277,98 @@ fn strategy_extraction_declines_a_combinational_output_target() {
         Ok(true),
     );
 }
+
+/// mununu#1521 — what the exact engine and the labelled evaluators have in common. One step of a
+/// design is an input of the environment `e` and then one of the controller `c`; on labelled
+/// transitions that is two steps, one of each player. On every design `st' = f(e, c)` with one
+/// input of each, the engine's answer to the four operators is the labelled evaluator's on the
+/// two steps written out. No state of a design can wait or be without a step, so the two kinds
+/// are one here, and the environment's operator is the negation of the controller's.
+///
+/// Under a `constraint` that leaves an environment input without a legal answer, both kinds are
+/// false for the controller. Nothing here says that this is the right answer under an
+/// assumption about the environment; it says what the operator is.
+#[test]
+fn x1521_a_step_of_a_design_is_the_environments_move_then_the_controllers() {
+    use mununu_core::clts::{Clts, DefaultLabelIdx, DefaultStateIdx, LabelControllability};
+    use mununu_core::mu_calculus::evaluator::{Environment, evaluate};
+    // `f` bit `2 * e + c` is the next value of `st`.
+    let value = |f: u32, e: usize, c: usize| f >> (2 * e + c) & 1 == 1;
+    let design = |f: u32| {
+        let mut terms = Vec::new();
+        let mut lines = String::from(
+            "1 sort bitvec 1\n2 input 1 c\n3 input 1 e\n4 state 1 st\n5 zero 1\n6 init 1 4 5\n\
+             7 not 1 2\n8 not 1 3\n",
+        );
+        let mut id = 9;
+        for e in 0..2 {
+            for c in 0..2 {
+                if value(f, e, c) {
+                    let (e, c) = ([8, 3][e], [7, 2][c]);
+                    lines += &format!("{id} and 1 {e} {c}\n");
+                    terms.push(id);
+                    id += 1;
+                }
+            }
+        }
+        let mut sum = 5;
+        for term in terms {
+            lines += &format!("{id} or 1 {sum} {term}\n");
+            sum = id;
+            id += 1;
+        }
+        lines + &format!("{id} next 1 4 {sum}\n")
+    };
+    let labelled = |f: u32| {
+        let mut b = Clts::<DefaultStateIdx, DefaultLabelIdx>::builder();
+        b.initial("s");
+        let mut id = |name: &str| b.state_id_or_insert(name.to_string()).expect("a state");
+        let (s, asked, zero, one) = (id("s"), [id("e0"), id("e1")], id("zero"), id("one"));
+        for (v, e) in [("e=0", 0), ("e=1", 1)] {
+            let l = b.labels().intern([v]).expect("a label");
+            b.set_label_controllability(l, LabelControllability::Uncontrollable);
+            b.transition_ids(s, &[l], asked[e]);
+        }
+        for (v, c) in [("c=0", 0), ("c=1", 1)] {
+            let l = b.labels().intern([v]).expect("a label");
+            b.set_label_controllability(l, LabelControllability::Controllable);
+            for (e, from) in asked.into_iter().enumerate() {
+                b.transition_ids(from, &[l], if value(f, e, c) { one } else { zero });
+            }
+        }
+        let clts = b.build().expect("a model");
+        let bits = (0..clts.state_count()).map(|i| i == one.index()).collect();
+        let env = Environment::new(clts.state_count()).with_predicate("p", bits);
+        (clts, env)
+    };
+    let ctrl = ["[(ctrl = controllable)]", "<(ctrl = controllable)>"];
+    let environment = ["[(ctrl = environment)]", "<(ctrl = environment)>"];
+    let mut holds = 0;
+    for f in 0..16u32 {
+        let text = design(f);
+        let (clts, env) = labelled(f);
+        for operator in ctrl.into_iter().chain(environment) {
+            let two_steps = parser::parse(&format!("{operator} {operator} p")).unwrap();
+            let expected = evaluate(&two_steps, &clts, &env).expect("it evaluates")[0];
+            let answer = verdict(&text, &format!("{operator} (st == 1)"));
+            assert_eq!(
+                answer == ExactVerdict::Holds,
+                expected,
+                "{f:04b} {operator}"
+            );
+            holds += usize::from(expected);
+        }
+    }
+    assert!(holds > 16 && holds < 48, "{holds}");
+
+    // `st' = c`, and the environment is assumed to hold `e` low.
+    let assumed = format!("{CTRL_INIT0}8 not 1 3\n9 constraint 8\n");
+    for operator in ctrl {
+        let answer = verdict(&assumed, &format!("{operator} (st == 1)"));
+        assert_eq!(answer, ExactVerdict::Violated, "{operator}");
+    }
+    for operator in environment {
+        let answer = verdict(&assumed, &format!("{operator} (st == 0)"));
+        assert_eq!(answer, ExactVerdict::Holds, "{operator}");
+    }
+}

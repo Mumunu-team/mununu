@@ -38,7 +38,7 @@
 //! errors, out of the predicate-cube fragment) and R-F5.6 (cone-of-influence restriction
 //! so the bit-blast is not capped by whole-design bit count).
 //!
-//! 3-valued box semantics (Bruns–Godefroid; mirrors `evaluator::modal_trit_core`):
+//! 3-valued box semantics (Bruns–Godefroid; mirrors `ctrl_step::ctrl_step`):
 //! for `[]φ`, `must = ∀ may-successors. φ.must` and `may = ∀ must-successors. φ.may`
 //! — as preimages, `box.must = ¬∃next. R_may ∧ ¬φ.must[next]` and
 //! `box.may = ¬∃next. R_must ∧ ¬φ.may[next]`.

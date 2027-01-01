@@ -6,6 +6,7 @@
 
 use crate::clts::{Clts, IdStorage, StateId, Transition};
 
+pub(crate) mod ctrl_step;
 pub mod env_enforce;
 pub mod evaluator;
 pub mod gr1;
@@ -664,10 +665,10 @@ impl FormulaBuilder {
 /// of `guard`.
 ///
 /// This is the common "phase 2–4" filter shared by:
-/// - [`evaluator::EvalContext::guard_matches`] (which additionally handles
-///   controllability at the `eval_modal` dispatch level before calling here).
-/// - [`parity_game::transition_matches_guard`] (which checks controllability
-///   upfront, then delegates here for the label and variable filters).
+/// - `evaluator::EvalContext::guard_matches`;
+/// - the modal positions of [`parity_game`].
+///
+/// Which player owns a transition is not a filter on it: [`ctrl_step`] reads it.
 ///
 /// Checks performed (in order):
 /// 1. **Label-name filter**: the transition must carry AT LEAST ONE of the names in

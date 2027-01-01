@@ -16,7 +16,7 @@ Understanding the counterstrategy is essential for debugging unrealizable specif
 
 Mununu computes the counterstrategy by **inverting** the original formula. Inversion applies De Morgan's laws and fixpoint duality throughout the formula AST, producing a new formula that computes the environment's winning region.
 
-For a formula with no `ctrl` guard, this region is the exact complement of the states in which the formula holds. With `[ctrl = controllable]` the region can be **too large**: see [the limitation below](#controlenvironment-semantics).
+This region is the exact complement of the states in which the formula holds, with and without `ctrl` guards.
 
 The inverted formula answers: "From which states can the environment force the original property to be violated?"
 
@@ -37,7 +37,9 @@ The inversion rules applied by Mununu:
 | `[] Phi` | `<> ~Phi` |
 | `<> Phi` | `[] ~Phi` |
 | `[ctrl=controllable] Phi` | `<ctrl=environment> ~Phi` |
+| `<ctrl=controllable> Phi` | `[ctrl=environment] ~Phi` |
 | `<ctrl=environment> Phi` | `[ctrl=controllable] ~Phi` |
+| `[ctrl=environment] Phi` | `<ctrl=controllable> ~Phi` |
 
 Key points:
 - **Fixpoint duality**: `mu` (least, reachability) becomes `nu` (greatest, invariance) and vice versa. The starting point flips: mu starts empty and grows, nu starts full and shrinks.
@@ -48,14 +50,16 @@ Key points:
 
 ## Control::Environment Semantics
 
-When the inverted formula contains `<ctrl=environment>`, it evaluates with **environment perspective** game semantics:
+> Source of truth: [`ctrl_step`](../crates/mununu-core/src/mu_calculus/ctrl_step.rs) — surface: CLI+API
 
-- There **exists** an uncontrollable transition leading to a state satisfying Phi, **OR**
-- **All** controllable transitions lead to states satisfying Phi
+The inverse of `[ctrl=controllable] Phi` is `<ctrl=environment> ~Phi`: the environment wins the step where the controller cannot keep it. `<ctrl=environment> Phi` is true where:
 
-This is the dual of `[ctrl=controllable]`, which requires all uncontrollable transitions to satisfy Phi AND at least one controllable transition to satisfy Phi. The environment wins if it can find any uncontrollable move that stays in its winning region, or if every controllable move the controller might try also stays in the environment's winning region.
+- there **exists** an uncontrollable transition leading to a state satisfying Phi, **OR**
+- the controller **has to move**, and **every** controllable label has a transition to a state satisfying Phi. It has to move where the state has a controllable move and no uncontrollable one: with an uncontrollable one it can wait.
 
-**Limitation (mununu, nothing to change in the model).** The evaluator does not read the two guards as exact complements yet. It counts a state with no controllable move as won by the environment, and one controllable label that leads into the region as enough, where the controller has another one. A state can then be in both regions. The verdict (`satisfied`, `realizable`) is computed on the original formula and is not affected.
+A label of the controller with two targets is enough for the environment when one of the two satisfies Phi, because the plant picks the target. One bad label is not enough when the controller has a good one.
+
+The inverse of `<ctrl=controllable> Phi` is `[ctrl=environment] ~Phi`. The [Mu-Calculus Reference](Mu-Calculus-Reference.md#controllability-aware-modalities) has the four operators in one table.
 
 ## Example: Water Tank
 

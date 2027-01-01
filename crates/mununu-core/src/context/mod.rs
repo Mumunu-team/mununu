@@ -902,6 +902,7 @@ impl Context {
                         witnesses,
                         nesting: &nesting,
                         obligations: &obligations,
+                        must_enable: controller_build::asks_to_enable(&core_formula),
                     },
                     may_disable_all,
                 ))
