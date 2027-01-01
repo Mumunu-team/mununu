@@ -1172,3 +1172,23 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 **Enumerating tests:** `x966_a_value_is_judged_against_the_width_of_its_input` (`adapter/btor2/pin.rs`: the exact fit, one past it, an input wider than 64 bits, an unknown name) and `x966_a_value_the_input_cannot_hold_is_refused` (`adapter/recoverability.rs`: both flags); `x966_an_integer_that_does_not_fit_is_refused_not_read_as_zero` (the Promela lexer).
 
 **Fixes:** mununu#1012, mununu#966.
+
+### `dependency-the-cone-leaves-out`
+
+**What varies:** the operator between a leaf bit and the property, and how its second operand is written. The bit-level cone of influence (`bit_cone`, `adapter/btor2/dep_graph.rs`) says which leaf bits a verdict can depend on, and every other bit is pinned to 0. A dependency it leaves out is a wrong verdict in either direction; one it adds costs bits.
+
+| Case | Behaviour |
+|---|---|
+| bitwise operators, `slice`, `concat`, extensions, `ite` | the bits named, exactly (mununu#602) |
+| `add`, `sub`, `inc`, `dec`, `neg` | every bit at or below the result's (mununu#602) |
+| comparisons, reductions, `mul`, divisions, overflow predicates, a shift by a signal | every bit of both operands (mununu#602) |
+| `sra` by a constant equal to the width or more | the sign bit. It was bit `i + k mod w`, so a property over the sign was reported holds (mununu#1499) |
+| `sll` / `srl` by a constant equal to the width or more | no bit; the result is 0. It named bits it does not depend on, which was larger than needed (mununu#1499) |
+| any shift or rotate whose constant amount is read through a negated operand (`-N`) | the complement of the constant; the sign was not read (mununu#1499) |
+| any shift or rotate by a negative `constd` | the literal at its sort's width; it was read at 128 bits (mununu#1499) |
+| `rol` / `ror` by a literal wider than 128 bits | the whole value modulo the width; it was read as 0. The simulator cut the amount to 32 bits before the modulo, and reads it whole too (mununu#1499) |
+| a cone that reaches an array | no bit-level cone: the signal-level cone and its memory havoc |
+
+**Enumerating test:** `x1499_a_bit_outside_the_cone_never_changes_the_result_for_every_operator` (`adapter/btor2/dep_graph.rs`): every operator (a match with no wildcard), at widths 3 and 4, with two inputs and with every constant second operand in binary, hexadecimal and negative decimal, each operand plain and negated, against the evaluator. `x1499_a_shift_amount_is_read_whole_at_every_width_of_the_amount` (`adapter/btor2/bv.rs`) has the amounts wider than 32 and 128 bits, and `x1499_a_shift_by_a_constant_past_the_width_gives_the_verdict_of_the_whole_register` compares the verdicts with the signal-level cone's.
+
+**Fixes:** mununu#602, mununu#1499.

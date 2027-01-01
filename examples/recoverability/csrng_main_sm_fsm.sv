@@ -1,3 +1,8 @@
+// Copyright lowRISC contributors (OpenTitan project).
+// Licensed under the Apache License, Version 2.0, see LICENSE for details.
+// SPDX-License-Identifier: Apache-2.0
+// Modified: extracted from hw/ip/csrng/rtl/csrng_main_sm.sv (lowRISC/opentitan 558921ccc8ae); the changes are listed under PROVENANCE.
+//
 // csrng_main_sm_fsm.sv — the OpenTitan CSRNG app-command state machine, extracted for isolated
 // FSM verification. It is the MONOTONE A/B CONTROL for the edn boot handshake (see edn_boot_sm.sv).
 //

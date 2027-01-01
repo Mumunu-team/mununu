@@ -1,12 +1,6 @@
-//! Mununu extraction frontend — model extraction from various sources.
+//! Mununu extraction frontend — `ast` builds a model from TypeScript/Python/Rust source code.
 //!
-//! Supports:
-//! - `ast`: AST-based extraction from TypeScript/Python/Rust source code
-//! - `circt`: Reactive system extraction from CIRCT MLIR output
-//! - `llvm`: Extraction from LLVM IR via GEP-based analysis
-
-mod circt;
-mod llvm;
+//! RTL and C firmware are read by the `mununu` binary (`sv verify-auto`, `codesign extract-c`).
 
 use clap::{Parser, Subcommand};
 use mununu_core::adapter::extraction::ast_extract;
@@ -15,7 +9,8 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(
     name = "mununu-extract",
-    about = "Model extraction from source code and hardware descriptions"
+    about = "Model extraction from source code",
+    after_help = "SystemVerilog is read by `mununu sv verify-auto`, C firmware by `mununu codesign extract-c`."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -63,34 +58,6 @@ enum Command {
         #[arg(long)]
         propose_composition: bool,
     },
-
-    /// Extract reactive system from CIRCT MLIR output.
-    ///
-    /// Usage: circt-verilog design.sv | mununu-extract circt --output spec.espec.json
-    Circt {
-        /// MLIR input file (reads from stdin if omitted).
-        input: Option<PathBuf>,
-
-        /// Output path for the generated .espec.json. Defaults to stdout.
-        #[arg(long, short)]
-        output: Option<PathBuf>,
-    },
-
-    /// Extract from LLVM IR via GEP-based struct field analysis.
-    ///
-    /// Usage: rustc --emit=llvm-ir source.rs && mununu-extract llvm source.ll
-    Llvm {
-        /// LLVM IR input file (.ll).
-        input: PathBuf,
-
-        /// Output path for the generated .espec.json. Defaults to stdout.
-        #[arg(long, short)]
-        output: Option<PathBuf>,
-
-        /// Target struct name (auto-detected if omitted).
-        #[arg(long = "struct")]
-        target_struct: Option<String>,
-    },
 }
 
 fn main() {
@@ -114,12 +81,6 @@ fn main() {
             list_composition_modes,
             propose_composition,
         ),
-        Command::Circt { input, output } => run_circt(input.as_deref(), output.as_deref()),
-        Command::Llvm {
-            input,
-            output,
-            target_struct,
-        } => run_llvm(&input, output.as_deref(), target_struct.as_deref()),
     };
 
     if let Err(e) = result {
@@ -248,82 +209,6 @@ fn run_propose_composition(
     write_json(&findings, output)
 }
 
-fn run_circt(
-    input: Option<&std::path::Path>,
-    output: Option<&std::path::Path>,
-) -> Result<(), String> {
-    let mlir_text = if let Some(path) = input {
-        std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?
-    } else {
-        use std::io::Read;
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("Failed to read stdin: {e}"))?;
-        buf
-    };
-
-    let module = circt::parse_mlir(&mlir_text);
-    let module_name = module.name.clone().unwrap_or_else(|| "unknown".to_string());
-
-    eprintln!("Module: {module_name}");
-    eprintln!(
-        "Inputs: {:?}",
-        module.inputs.iter().map(|p| &p.name).collect::<Vec<_>>()
-    );
-    eprintln!(
-        "Registers: {:?}",
-        module.registers.iter().map(|r| &r.name).collect::<Vec<_>>()
-    );
-    eprintln!("SSA ops: {}", module.ops.len());
-
-    let system = circt::extract_reactive_system(&module)?;
-
-    eprintln!(
-        "States: {}/{} reachable",
-        system.reachable, system.total_enumerated
-    );
-    eprintln!("Transitions: {}", system.transitions.len());
-
-    let spec = circt::build_espec(&system);
-    write_json(&spec, output)
-}
-
-fn run_llvm(
-    input: &std::path::Path,
-    output: Option<&std::path::Path>,
-    target_struct: Option<&str>,
-) -> Result<(), String> {
-    let ir_text = std::fs::read_to_string(input)
-        .map_err(|e| format!("Failed to read '{}': {e}", input.display()))?;
-
-    let module = llvm::parse_llvm_ir(&ir_text);
-
-    eprintln!(
-        "Source: {}",
-        module.source_filename.as_deref().unwrap_or("unknown")
-    );
-    eprintln!(
-        "Struct types: {:?}",
-        module.struct_types.keys().collect::<Vec<_>>()
-    );
-    eprintln!("Functions: {}", module.functions.len());
-
-    let spec = llvm::build_espec(&module, target_struct);
-
-    for aut in &spec.model_config.automata {
-        eprintln!(
-            "  {} — {} states, {} transitions",
-            aut.id,
-            aut.states.len(),
-            aut.transitions.len(),
-        );
-    }
-
-    write_json(&spec, output)
-}
-
 fn write_json<T: serde::Serialize>(
     value: &T,
     output: Option<&std::path::Path>,
@@ -340,4 +225,22 @@ fn write_json<T: serde::Serialize>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// `circt` and `llvm` wrote a model that lacked behaviour of the source, with exit 0 and no
+    /// message (#1501). A reader of another input form comes back only with a refusal for what
+    /// it does not read.
+    #[test]
+    fn x1501_the_only_reader_is_the_source_code_one() {
+        let names: Vec<String> = Cli::command()
+            .get_subcommands()
+            .map(|c| c.get_name().to_string())
+            .collect();
+        assert_eq!(names, ["ast"]);
+    }
 }

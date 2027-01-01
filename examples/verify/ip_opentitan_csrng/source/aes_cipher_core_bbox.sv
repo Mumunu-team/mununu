@@ -1,3 +1,8 @@
+// Copyright lowRISC contributors (OpenTitan project).
+// Licensed under the Apache License, Version 2.0, see LICENSE for details.
+// SPDX-License-Identifier: Apache-2.0
+// Modified: the module header of hw/ip/aes/rtl/aes_cipher_core.sv without its body.
+//
 // LOCAL (mununu): black-box stub of OpenTitan aes_cipher_core — the port list is the upstream header
 // (hw/ip/aes/rtl/aes_cipher_core.sv) verbatim; the body is deliberately absent and the module is
 // marked (* blackbox *), so the lift cuts every output to a free input: a declared

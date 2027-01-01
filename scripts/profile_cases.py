@@ -330,7 +330,7 @@ I2C_PREDS = [
 
 
 def gen_cube_rtl_i2c_preds(k: int):
-    """REAL RTL: the i2c master lift (44 registers, 154 state bits, 10 free inputs), the
+    """REAL RTL: the i2c master lift (44 registers, 154 state bits, 10 free inputs, one free 8-bit `x` cell), the
     register-dominated class. One cube lift with the first k control predicates from I2C_PREDS:
     2^k cells, each needing a post-image may query and a hyper-must ∀∃ query over the design's
     freed-input cone — the structure that grinds, not arithmetic width. |P| ≤ 10 under the

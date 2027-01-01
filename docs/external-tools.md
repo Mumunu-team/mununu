@@ -20,11 +20,10 @@ This document is the single canonical place describing each optional tool: what 
 | [MathSAT 5](#mathsat) | Craig interpolation predicate source (`--predicate-source craig`) | download from its site | download from its site | `MUNUNU_MATHSAT_PATH` |
 | [Verilator](#verilator) | Reset-state simulation seeding (R-S2b, sidecar `simulate_reset`) | `brew install verilator` | `apt install verilator` | `MUNUNU_VERILATOR_PATH` |
 | [slang](#slang) | SVA front-end (`sv extract-sva` / `POST /api/v1/sv/extract-sva`) | release tarball / build from source | release tarball / build from source | `MUNUNU_SLANG_PATH` |
-| [circt-verilog](#circt-verilog) | Alternative extraction frontend (`mununu-extract circt`) | build CIRCT / release tarball | build CIRCT / release tarball | n/a (pipe input) |
 
-Every **discovered** tool above (all but Z3, which is linked, and circt-verilog, which is a pipe-input producer) follows the same discovery pattern: the `MUNUNU_<TOOL>_PATH` env var is checked first; if absent, the bare binary name is invoked via `$PATH`. On a per-process basis — mununu does not cache discovery results across CLI invocations.
+Every **discovered** tool above (all but Z3, which is linked) follows the same discovery pattern: the `MUNUNU_<TOOL>_PATH` env var is checked first; if absent, the bare binary name is invoked via `$PATH`. On a per-process basis — mununu does not cache discovery results across CLI invocations.
 
-**Licensing posture (see [`deny.toml`](../deny.toml) + the `license-check` CI job).** Z3 is linked in-process (MIT — permissive, no contamination). Every other tool here is invoked as a **subprocess** (or, for circt-verilog, consumed as pipe input) — i.e. "mere aggregation", so its license (even Verilator's LGPL-3/Artistic-2) does **not** contaminate mununu's source license. None are bundled into the release archives; contributors install them. The on-prem bundle image (`scripts/bundle.sh`) is the exception: it carries one pinned oss-cad-suite release unmodified, with the suite's own licence texts, as listed in [`THIRD_PARTY.md`](../THIRD_PARTY.md) § "Bundled in the on-prem image". The only license-contamination vector — the *linked* Cargo crate graph — is gated by `cargo deny check licenses` (deny-by-default permissive allow-list).
+**Licensing posture (see [`deny.toml`](../deny.toml) + the `license-check` CI job).** Z3 is linked in-process (MIT — permissive, no contamination). Every other tool here is invoked as a **subprocess** — i.e. "mere aggregation", so its license (even Verilator's LGPL-3/Artistic-2) does **not** contaminate mununu's source license. None are bundled into the release archives; contributors install them. The on-prem bundle image (`scripts/bundle.sh`) is the exception: it carries one pinned oss-cad-suite release unmodified, with the suite's own licence texts, as listed in [`THIRD_PARTY.md`](../THIRD_PARTY.md) § "Bundled in the on-prem image". The only license-contamination vector — the *linked* Cargo crate graph — is gated by `cargo deny check licenses` (deny-by-default permissive allow-list).
 
 ---
 
@@ -317,28 +316,6 @@ verdict is still computed, just without the simulation-derived seeds.
 
 ---
 
-## circt-verilog
-
-> Source of truth: [`mununu-extract/src/circt.rs`](../crates/mununu-extract/src/circt.rs) — surface: CLI (`mununu-extract circt`)
-
-[`circt-verilog`](https://github.com/llvm/circt) (the CIRCT project's slang-based
-Verilog frontend) lowers SystemVerilog to CIRCT MLIR. Unlike the discovered tools
-above, mununu does **not** spawn it — it is a **pipe-input producer**: the user runs
-circt-verilog and pipes its MLIR into the `mununu-extract circt` subcommand, which
-parses the `hw`/`comb`/`seq` dialects into an explicit-state Kripke structure.
-
-```bash
-circt-verilog design.sv | mununu-extract circt --output spec.espec.json
-```
-
-This is an **alternative** extraction frontend (the primary RTL path is
-yosys-slang `read_slang` → Yosys → BTOR2). Because it's pipe input, there is no `MUNUNU_*_PATH`
-discovery and no in-mununu version check — the user supplies the MLIR. CIRCT is
-Apache-2.0 (with the LLVM exception); as upstream tooling whose output mununu
-consumes, it imposes no obligation on mununu.
-
----
-
 ## slang
 
 > Source of truth: [`adapter/slang/mod.rs::locate_slang`](../crates/mununu-core/src/adapter/slang/mod.rs#L56) — surface: CLI+API
@@ -351,7 +328,7 @@ of RTL: `slang --ast-json` serialises the elaborated design — including `asser
 ([`adapter/slang/translate.rs`](../crates/mununu-core/src/adapter/slang/translate.rs))
 lowers to mu-calculus formulas the verifier can check.
 
-slang is the right choice (the roadmap XL.0 decision) over circt-verilog because it runs a
+slang is the right choice (the roadmap XL.0 decision) because it runs a
 **real SV preprocessor**: OpenTitan's `` `ASSERT `` macros and `` `include `` directives
 expand correctly, which tree-sitter (no preprocessor) and sv2v (drops concurrent
 assertions) cannot do.

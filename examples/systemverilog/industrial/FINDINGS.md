@@ -1,72 +1,61 @@
-# Industrial Multi-Module Verification Findings
+# Two-module AXI-Lite example: a write response that is lost
 
-## Test Date: 2026-04-20
+> Source of truth: [`sv verify-auto` and `sv verify-recoverability`](../../../crates/mununu-cli/src/main.rs) — surface: CLI | API
 
-## Example 1: AXI-Lite Write Channel (Xilinx Bug Pattern)
+A constructed example. The defect class is the one ZipCPU describes for a vendor's AXI slave
+template ([article](https://zipcpu.com/formal/2019/05/13/axifull.html)). The modules here were
+written from the AXI-Lite handshake rules and that description; they are not a copy of any
+vendor's code, and the results below say nothing about a product.
 
-### Setup
-- **Master:** `axilite_write_master.sv` — 5-state FSM with backpressure capability
-- **Slave:** `axilite_write_slave_xilinx_bug.sv` — Faithful to Xilinx Vivado 2018.3 template pattern
-- **Sidecar:** Generated via `mununu sv init` (per-module), manually composed into multi-module sidecar
-- **Discovery:** Not applicable (all signals are boolean)
+## The defect
 
-### Pipeline Steps Completed
-1. `mununu sv init` on both modules — **SUCCESS** (correct signal/enum detection)
-2. Multi-module sidecar creation — **MANUAL** (no `sv init --multi` exists yet)
-3. `translate_multi_module` — **SUCCESS** (composition produced 6 reachable states)
-4. Property verification — **BOTH PASS** (no_deadlock + response_integrity)
+The slave takes one write at a time. `slot_busy` stops a second address, and it has to stay set
+until the master has taken the response (`bvalid && bready`). In the buggy slave it is cleared as
+soon as the data is accepted. If the master holds `bready` low, the slave accepts a second write
+while the first response still waits. It has one place for a response, so two writes get one
+answer.
 
-### Result: Bug DETECTED
+| file | what it is |
+|---|---|
+| `axilite_write_slave_bug.sv` | the slave that frees its slot too early, with its assertions |
+| `axilite_write_slave_fixed.sv` | the same slave, freeing the slot when the response is taken |
+| `axilite_write_master.sv` | a master that may start a write before the last one is answered; `owed` counts the unanswered ones |
+| `axilite_write_system_bug.sv`, `axilite_write_system_fixed.sv` | the master connected to each slave |
 
-**Property `no_response_window` is UNREALIZABLE** — the tool correctly identifies that the state `axi_bvalid=T, aw_flag=F` is reachable in the composed system.
+## Results
 
-The model faithfully reproduces the Xilinx pattern with separate `always_ff` blocks for:
-- AWREADY + aw_flag control (clears flag on data acceptance)
-- WREADY control
-- BVALID control (asserts on data acceptance, clears on bready)
+Measured on 2026-12-31 with mununu 0.5.12 and with development build `f1283a5f`; the outcomes are
+the same.
 
-The bug: `aw_flag` clears on `wready && wvalid` (data acceptance), but `axi_bvalid` is set on the same condition. After clearing, a new AWVALID can be accepted before the master acknowledges the response (BREADY). This exactly matches the ZipCPU documentation.
+| question | buggy | fixed |
+|---|---|---|
+| `a_no_response_lost`: no data is accepted while a response waits | violated | holds |
+| `a_response_stays`: an offered response stays until it is taken | holds | holds |
+| `c_response_waits`: a response does wait in some run | holds | holds |
+| `AG EF (owed == 0)`: from every reachable state, the master can still get all its answers | violated | holds |
 
-**Composed state space:** 7 reachable states (5 master × 16 slave potential → 7 reachable after synchronization). The tool exhaustively explored all reachable states and found the vulnerability window.
+`a_response_stays` holds on both: the handshake on the wires is correct even when a response is
+lost, so a protocol check of that rule alone does not find the defect. The last row is about the
+two modules together. In the buggy system a state is reachable from which no input sequence brings
+`owed` back to 0. The first row's counterexample takes four cycles.
 
-### What the tool found:
-- The invariant `!axi_bvalid || aw_flag` (response pending implies write-blocked) is VIOLATED
-- This means a new write CAN be accepted while a response is still outstanding
-- In a real system, this leads to permanent bus deadlock when the second write completes
+```bash
+cd examples/systemverilog/industrial
+mununu sv verify-auto axilite_write_slave_bug.sv --reset rst=high
+mununu sv verify-recoverability axilite_write_system_bug.sv \
+  --source axilite_write_master.sv --source axilite_write_slave_bug.sv \
+  --top axilite_write_system_bug --reset rst=high --target "master.owed == 0"
+```
 
-### First attempt (failed — documented for honesty):
-The initial SV model used a single `always_ff` block with `~axi_bvalid` as a guard on AWREADY. This inadvertently FIXED the bug by synchronizing the flag and bvalid in the same cycle. The real Xilinx code has them in SEPARATE blocks with DIFFERENT conditions (flag clears on WLAST, bvalid asserts on WLAST), creating the one-cycle window. Splitting them into separate blocks was key to reproducing the bug.
+Replace `_bug` with `_fixed` for the other column. `--reset rst=high` starts the run from the state
+the reset leaves and then holds the reset inactive; without it, a later build may start the
+registers at any value and report the fixed slave as violated. Release 0.5.12 has no `--reset`:
+leave it out of the first command, and write `--pin rst=0` in the second.
 
----
+**In simulation.** Under Verilator, with `start` and `stall` held high for eight cycles and then
+low, the buggy system accepts two writes, gives one response and stays at `owed == 1`; the fixed
+system accepts two and gives two. With assertions enabled, `a_no_response_lost` fails in the
+buggy slave.
 
-## Limitations Discovered
-
-### 1. No `sv init --multi` (multi-module sidecar generation)
-- Per-module init works perfectly
-- Multi-module sidecar must be assembled manually
-- Connections, composition mode, and cross-module properties are hand-written
-
-### 2. Combinational outputs require explicit declaration
-- Outputs driven by `assign` statements need `"combinational": true` in the sidecar
-- `sv init` does not auto-detect which outputs are combinational
-- Without this flag, composition cannot synchronize on combinational signals
-
-### 3. Timing races not captured by synchronous composition
-- Synchronous composition assumes all `always_ff` blocks fire atomically
-- Bugs requiring specific ordering WITHIN a clock cycle are not modeled
-- This is fundamental to the synchronous product approach, not a tool bug
-
-### 4. Property formulation requires domain expertise
-- `sv init` generates only `nu X. ([] X)` (no deadlock)
-- Meaningful safety properties must be written by hand
-- Predicate naming convention (`variable_value`) must be known
-
----
-
-## What Works Well
-
-1. **`sv init` signal detection** — correctly identifies enums, boolean flags, bounded counters
-2. **Multi-module composition** — synchronous product works correctly for the modeled behavior
-3. **Valuation-based predicates** — formulas can reference register values across composed systems
-4. **Combinational output tracking** — `assign`-driven signals included in state valuations
-5. **State space pruning** — reachability analysis reduces 5×16=80 potential states to 6 reachable
+**Not covered.** Address and data values are left out, there is one master and one slave on one
+clock, and the read channels are not modelled.

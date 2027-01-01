@@ -15,7 +15,6 @@ Mununu's verification engine, model checker, and synthesiser are **pure Rust + t
 | **CVC5** | the interpolation member of the reachability portfolio; the refinement queries of `btor2 verify --engine ic3` / `--engine cube` | discovered subprocess | `brew install cvc5` / `apt install cvc5` |
 | **MathSAT 5** | Craig-interpolation predicates (`--predicate-source craig`) | discovered subprocess | download from its site (its own licence terms) |
 | **Verilator** | reset-state simulation seeding (sidecar `simulate_reset`) | discovered subprocess | `brew install verilator` / `apt install verilator` |
-| **circt-verilog** | alternative extraction frontend (`mununu-extract circt`) | pipe input | build CIRCT / release tarball |
 
 Discovered subprocess tools follow one pattern: the `MUNUNU_<TOOL>_PATH` env var first, else the bare binary on `$PATH`.
 

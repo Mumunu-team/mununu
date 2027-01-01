@@ -389,11 +389,11 @@ FIFO controller missing `if (fill < DEPTH)` guard — fill exceeds capacity. Use
 
 ---
 
-## 11. AXI-Lite Overlapping Transactions (Xilinx Bug)
+## 11. AXI-Lite Overlapping Transactions
 
 **Source**: `examples/systemverilog/axilite_deadlock_bug.sv` + `.mununu.json`
 
-Based on the Xilinx Vivado AXI-lite slave template bug documented by [ZipCPU](https://zipcpu.com/formal/2019/04/16/axi-mistakes.html). The slave accepts new write transactions while the previous response (`bvalid`) is still pending — corrupting state.
+A constructed example of a defect class that [ZipCPU](https://zipcpu.com/formal/2019/04/16/axi-mistakes.html) describes for AXI slaves. The slave accepts new write transactions while the previous response (`bvalid`) is still pending — corrupting state.
 
 **Buggy:** unrealizable for `no_overlap` (8 states, overlapping states `bvalid_r_T_state_ADDR_WAIT` reachable).
 **Fixed:** realizable (ready signals gated by `!bvalid_r`, only 5 reachable states).

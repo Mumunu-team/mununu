@@ -1,3 +1,8 @@
+// Copyright lowRISC contributors (OpenTitan project).
+// Licensed under the Apache License, Version 2.0, see LICENSE for details.
+// SPDX-License-Identifier: Apache-2.0
+// Modified: extracted from hw/ip/otbn/rtl/otbn_start_stop_control.sv (lowRISC/opentitan 558921ccc8ae); the changes are listed under PROVENANCE.
+//
 // otbn_start_stop_fsm.sv — the OpenTitan OTBN (big-number crypto co-processor) start/stop controller
 // state machine, extracted for isolated FSM verification. It is the SECOND real POSITIONAL
 // environment-strategy case (a different module family from edn_boot_sm.sv — a compute-engine

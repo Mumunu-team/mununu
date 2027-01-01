@@ -34,7 +34,7 @@ directory is named after.
 | `examples/verify/dc_opentitan_aes_ctr_fsm/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 4 Apache-2.0 files; 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/dc_opentitan_csrng_main_sm/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 5 Apache-2.0 files; 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/dc_opentitan_edn_main_sm/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 6 Apache-2.0 files; 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
-| `examples/verify/dc_opentitan_keymgr_ctrl/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 10 Apache-2.0 files; 9 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
+| `examples/verify/dc_opentitan_keymgr_ctrl/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 17 Apache-2.0 files (7 port-list stubs of upstream modules, each saying so in its header); 2 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/dc_opentitan_otbn_start_stop_control/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 16 Apache-2.0 files (1 local lift-only variants, listed in the pin file); 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/dc_opentitan_prim_alert_sender/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 10 Apache-2.0 files (1 local lift-only variants, listed in the pin file); 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/dc_opentitan_prim_arbiter_ppc/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 3 Apache-2.0 files; 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
@@ -46,12 +46,12 @@ directory is named after.
 | `examples/verify/dc_opentitan_prim_packer_fifo/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 1 Apache-2.0 files; 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/dc_opentitan_rom_ctrl_fsm/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 12 Apache-2.0 files (1 local lift-only variants, listed in the pin file); 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/dc_opentitan_usbdev_linkstate/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 2 Apache-2.0 files; 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
-| `examples/verify/ip_opentitan_csrng/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 68 Apache-2.0 files (4 local lift-only variants, listed in the pin file); 4 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
-| `examples/verify/ip_opentitan_edn/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 60 Apache-2.0 files (4 local lift-only variants, listed in the pin file); 4 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
+| `examples/verify/ip_opentitan_csrng/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 70 Apache-2.0 files (6 local lift-only variants, listed in the pin file); 2 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
+| `examples/verify/ip_opentitan_edn/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 61 Apache-2.0 files (5 local lift-only variants, listed in the pin file); 3 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/m0_opentitan_prim_arbiter/source` | lowRISC/opentitan | `d71121d8452f` | Apache-2.0 | 7 Apache-2.0 files; 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/m1_opentitan_uart_tx/source` | lowRISC/opentitan | `21f062eb67c8` | Apache-2.0 | 1 Apache-2.0 files | `UPSTREAM_COMMIT.txt` |
-| `examples/verify/m2_opentitan_csrng_main_sm/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 1 Apache-2.0 files; 2 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
-| `examples/verify/m3_clustered_coi_csrng_pair/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 1 Apache-2.0 files; 3 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
+| `examples/verify/m2_opentitan_csrng_main_sm/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 2 Apache-2.0 files (`csrng_pkg.sv` reduced to two enums); 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
+| `examples/verify/m3_clustered_coi_csrng_pair/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 2 Apache-2.0 files (`csrng_pkg.sv` reduced to two enums); 2 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/opentitan_prim_onehot_check/source` | lowRISC/opentitan | `d71121d8452f` | Apache-2.0 | 6 Apache-2.0 files; 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/r46_pattgen_per_cluster/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 2 Apache-2.0 files; 1 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
 | `examples/verify/r46_sysrst_detect_k5/source` | lowRISC/opentitan | `558921ccc8ae` | Apache-2.0 | 2 Apache-2.0 files; 2 first-party (stubs, sidecars) | `UPSTREAM_COMMIT.txt` |
@@ -65,9 +65,9 @@ directory is named after.
 | directory | derived from | licence | what it is | provenance |
 |---|---|---|---|---|
 | `examples/verify/v7b_uart_recoverability/source` | `examples/verify/m1_opentitan_uart_tx/source` (lowRISC/opentitan `21f062eb`) | Apache-2.0 | `uart_tx_stuck.sv`: upstream `uart_tx.sv` with one planted bug | `UPSTREAM_COMMIT.txt` |
-| `examples/recoverability` | the `dc_opentitan_*` directories above (lowRISC/opentitan `558921cc`) | Apache-2.0 | `csrng_main_sm_fsm.sv`, `edn_boot_sm.sv`, `otbn_start_stop_fsm.sv`, `rom_ctrl_fsm.sv`: OpenTitan FSMs extracted for isolated verification, each header naming its source file; `compute_engine*.sv` are first-party (clean-room, see README) | the file headers |
+| `examples/recoverability` | the `dc_opentitan_*` directories above (lowRISC/opentitan `558921cc`) | Apache-2.0 | `csrng_main_sm_fsm.sv`, `edn_boot_sm.sv`, `otbn_start_stop_fsm.sv`, `rom_ctrl_fsm.sv`: OpenTitan FSMs extracted for isolated verification, each header carrying the upstream copyright line and naming its source file; `compute_engine*.sv` are first-party (clean-room, see README) | the file headers |
 | `crates/mununu-core/tests/fixtures/wall_classes` | the `dc_opentitan_*` directories and `examples/recoverability` above; one OpenCores core | Apache-2.0 (OpenTitan lifts); the OpenCores I2C core's own notice (`i2c_scl_padoen.btor`), reproduced in the fixture's header, in `PROVENANCE.md` and in [`NOTICE`](NOTICE) | Yosys BTOR2 lifts of RTL modules, used as class representatives by the wall-class matrix | `PROVENANCE.md` in the directory |
-| `crates/mununu-core/tests/data` | lowRISC/ibex | Apache-2.0 | `ibex_register_file_fpga_16x4.btor2`: a Yosys lift of `rtl/ibex_register_file_fpga.sv`, the source line named on every BTOR2 line | the file's header |
+| `crates/mununu-core/tests/data` | lowRISC/ibex `8fda2d600993` | Apache-2.0 | `ibex_register_file_fpga_16x4.btor2`: a Yosys lift of `rtl/ibex_register_file_fpga.sv`, the source line named on the BTOR2 lines | the file's header |
 
 ## Other third-party material
 
@@ -88,13 +88,16 @@ and `v6_controllability_kmts` hold hand-written fixtures; their headers say so (
   on 2026-12-30 by comparing each file's git blob hash with the upstream history of its path: the
   pin file names both commits and the hashes. The three files do not come from one commit (the
   package is the pre-fix commit's, not the post-fix one's).
-- `i2c_scl_padoen.btor` is a lift of an OpenCores core whose RTL is not in this repository. The
-  core's notice is now carried in the fixture's header, but the revision of the core that was
-  lifted is not established. See the fixture directory's `PROVENANCE.md`.
-- The four OpenTitan extracts in `examples/recoverability` and the BTOR2 lifts of OpenTitan and
-  Ibex modules name the file they derive from and its licence, but do not repeat the upstream
-  line `Copyright lowRISC contributors (OpenTitan project)` in their own headers; `NOTICE`
-  carries it for them.
+- `i2c_scl_padoen.btor` was lifted again on 2026-12-31 from a pinned revision of the public mirror
+  `freecores/i2c`; the core's RTL is not in this repository. The correspondence of that revision to
+  OpenCores SVN revision 76 is the mirror's own statement. See the fixture directory's
+  `PROVENANCE.md`.
+- The commit of `ibex_register_file_fpga_16x4.btor2` was not recorded when it was lifted
+  (2026-06-13). It was established on 2026-12-31: of the revisions of the RTL file, only the one of
+  `8fda2d600993` has the declarations of `mem`, `we`, `unused_rst_ni` and `unused_test_en` on the lines
+  the lift records.
+- The `prim_assert.sv` and `prim_flop.sv` stubs and the harnesses in the vendored directories are
+  hand-written against upstream interfaces and carry no upstream copyright line.
 - Pin files are not all in one format (some carry only the commit): roadmap item G2.
 
 ## Bundled in the release archives, not in this repository
