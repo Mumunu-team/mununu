@@ -450,14 +450,15 @@ fn free_one_bit_inputs(tied_btor2: &str) -> HashSet<String> {
         .collect()
 }
 
-/// mununu#1464 — [`frozen_under`] for ties of any [`TieStrength`], on one-bit inputs and on
-/// load conditions ([`ImpliedTie::condition`]).
-pub fn frozen_under_ties(tied_btor2: &str, assumed: &[ImpliedTie]) -> Option<FrozenByTies> {
-    if assumed.is_empty() {
-        return frozen_by_ties(tied_btor2);
-    }
+/// `tied_btor2` with the ties of `assumed` written in as the pins are, and the ones that apply:
+/// a free one-bit input of the model, or a load condition ([`ImpliedTie::condition`]). The one
+/// place an assumption becomes a tie of the model.
+pub(crate) fn with_assumed_ties<'t>(
+    tied_btor2: &str,
+    assumed: &'t [ImpliedTie],
+) -> (String, Vec<&'t ImpliedTie>) {
     let inputs = free_one_bit_inputs(tied_btor2);
-    let applies: Vec<&ImpliedTie> = assumed
+    let applies: Vec<&'t ImpliedTie> = assumed
         .iter()
         .filter(|t| t.value <= 1 && (t.condition.is_some() || inputs.contains(t.signal.as_str())))
         .collect();
@@ -472,6 +473,16 @@ pub fn frozen_under_ties(tied_btor2: &str, assumed: &[ImpliedTie]) -> Option<Fro
             pinned = tie_condition(&pinned, *nid, t.value == 1, &t.signal);
         }
     }
+    (pinned, applies)
+}
+
+/// mununu#1464 — [`frozen_under`] for ties of any [`TieStrength`], on one-bit inputs and on
+/// load conditions ([`ImpliedTie::condition`]).
+pub fn frozen_under_ties(tied_btor2: &str, assumed: &[ImpliedTie]) -> Option<FrozenByTies> {
+    if assumed.is_empty() {
+        return frozen_by_ties(tied_btor2);
+    }
+    let (pinned, applies) = with_assumed_ties(tied_btor2, assumed);
     let named: Vec<(String, String)> = applies
         .iter()
         .map(|t| (t.signal.clone(), t.by.clone()))
@@ -491,7 +502,7 @@ pub fn frozen_under_ties(tied_btor2: &str, assumed: &[ImpliedTie]) -> Option<Fro
 
 /// The constants of a model that kept a name, by node, with their width: what a pin or a
 /// declared reset leaves of an input ([`crate::adapter::btor2::pin::pin_inputs_to_constants`]).
-fn named_constant_lines(btor2: &str) -> HashMap<Nid, (String, u32)> {
+pub(crate) fn named_constant_lines(btor2: &str) -> HashMap<Nid, (String, u32)> {
     let widths: HashMap<&str, u32> = btor2
         .lines()
         .filter_map(|l| {
@@ -1004,7 +1015,7 @@ pub fn declared_resets_that_load_nothing(
 /// Whether the register `name` is one mununu added to the model for its properties: the
 /// monitor of the assumptions (`mununu_…`, [`crate::adapter::btor2::assume_monitor`]) and the
 /// `$past` copies (`x__past`, `x__past3`, [`crate::adapter::btor2::shadow`]).
-fn added_for_the_properties(name: &str) -> bool {
+pub(crate) fn added_for_the_properties(name: &str) -> bool {
     name.starts_with("mununu_")
         || name
             .trim_end_matches(|c: char| c.is_ascii_digit())
@@ -1849,7 +1860,7 @@ impl FrozenByTies {
 }
 
 /// How a note names a load condition: what it loads and what it reads.
-fn condition_in_words(what: &LoadCondition) -> String {
+pub(crate) fn condition_in_words(what: &LoadCondition) -> String {
     let list = |names: &[String]| {
         let shown = names
             .iter()

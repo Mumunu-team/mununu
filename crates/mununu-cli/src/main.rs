@@ -1878,6 +1878,13 @@ struct Btor2VerifyRecoverabilityArgs {
     /// every state recovers by pulsing it). Mirrored on the API as `pins`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
+    /// Accept that the run's ties (`--pin`, an `assume` that holds an input) stop the
+    /// register `REGISTER`: the property is then read as one about the design with it
+    /// stopped. Repeatable, one name of the `stopped-by-ties` note each; without it a
+    /// `holds` that depends on such a register is a strict `unknown` (`--strict` exits 3). A
+    /// name no tie stops is said and accepts nothing. Mirrored on the API as `accept_stopped`.
+    #[arg(long = "accept-stopped", value_name = "REGISTER")]
+    accept_stopped: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
     /// Declare a reset of the design: `SIGNAL=low` or `SIGNAL=high`, the level at
@@ -2874,6 +2881,13 @@ struct SvVerifyAutoArgs {
     /// a `config-concretization` note). Only actual inputs are pinned.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
+    /// Accept that the run's ties (`--pin`, an `assume` that holds an input) stop the
+    /// register `REGISTER`: the property is then read as one about the design with it
+    /// stopped. Repeatable, one name of the `stopped-by-ties` note each; without it a
+    /// `holds` that depends on such a register is a strict `unknown` (`--strict` exits 3). A
+    /// name no tie stops is said and accepts nothing. Mirrored on the API as `accept_stopped`.
+    #[arg(long = "accept-stopped", value_name = "REGISTER")]
+    accept_stopped: Vec<String>,
     /// H.H — counter upper bound: seed a `SIGNAL <= VALUE` cube-partition to refine
     /// a counter-monotonicity property (`cnt_q >= $past(cnt_q)`) whose ⊥ is the
     /// abstract 32-bit wraparound. Repeatable; format `SIGNAL<=VALUE` (e.g.
@@ -3189,6 +3203,13 @@ struct SvVerifyRecoverabilityArgs {
     /// every state recovers by pulsing it). Mirrored on the API as `pins`.
     #[arg(long = "pin", value_name = "SIGNAL=VALUE")]
     pin: Vec<String>,
+    /// Accept that the run's ties (`--pin`, an `assume` that holds an input) stop the
+    /// register `REGISTER`: the property is then read as one about the design with it
+    /// stopped. Repeatable, one name of the `stopped-by-ties` note each; without it a
+    /// `holds` that depends on such a register is a strict `unknown` (`--strict` exits 3). A
+    /// name no tie stops is said and accepts nothing. Mirrored on the API as `accept_stopped`.
+    #[arg(long = "accept-stopped", value_name = "REGISTER")]
+    accept_stopped: Vec<String>,
     #[command(flatten)]
     ci: CiArgs,
     #[command(flatten)]
@@ -4604,7 +4625,10 @@ fn btor2_verify_recoverability(args: Btor2VerifyRecoverabilityArgs) -> Result<()
 
     emit_report(
         &summary,
-        &rtl_declared("btor2 verify-recoverability", &args.reset, &args.pin),
+        &mununu_core::run_verdict::DeclaredInputs {
+            accept_stopped: args.accept_stopped.clone(),
+            ..rtl_declared("btor2 verify-recoverability", &args.reset, &args.pin)
+        },
         true,
     )?;
     ci_gate_exit(verdict.as_str(), args.ci.fail_on);
@@ -5725,7 +5749,10 @@ fn sv_verify_auto(args: SvVerifyAutoArgs) -> Result<(), String> {
         Some(dir) => emit_replay_testbenches(dir, &args, &sources, &report)?,
         None => std::collections::BTreeMap::new(),
     };
-    let declared = rtl_declared("sv verify-auto", &args.reset, &args.pin);
+    let declared = mununu_core::run_verdict::DeclaredInputs {
+        accept_stopped: args.accept_stopped.clone(),
+        ..rtl_declared("sv verify-auto", &args.reset, &args.pin)
+    };
     if args.json {
         render_verify_auto_json(&report, &expectation_result, &replays, &declared)?;
     } else {
@@ -8376,7 +8403,10 @@ fn sv_verify_recoverability_impl(args: SvVerifyRecoverabilityArgs) -> Result<(),
 
     emit_report(
         &report,
-        &rtl_declared("sv verify-recoverability", &args.reset, &args.pin),
+        &mununu_core::run_verdict::DeclaredInputs {
+            accept_stopped: args.accept_stopped.clone(),
+            ..rtl_declared("sv verify-recoverability", &args.reset, &args.pin)
+        },
         true,
     )?;
     ci_gate_exit(verdict.as_str(), args.ci.fail_on);

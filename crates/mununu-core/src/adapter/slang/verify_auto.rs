@@ -7853,6 +7853,9 @@ pub(crate) fn flag_held_in_reset_deciding(
         frozen_by_ties, frozen_under_ties, implied_tie, inputs_the_assumptions_read,
         named_conditions,
     };
+    use crate::adapter::btor2::stopped_by_ties::{
+        StoppedByTies, StoppedRegister, stopped_by_ties_note, stopped_not_decided_note,
+    };
     let ties_began = std::time::Instant::now();
     let exempt: Vec<String> = report
         .assumptions
@@ -7908,6 +7911,9 @@ pub(crate) fn flag_held_in_reset_deciding(
     let mut possible: Vec<ImpliedTie> = Vec::new();
     // The candidates that never change on a run, at each level at which a tie would matter.
     let mut constant: Vec<ImpliedTie> = Vec::new();
+    // The candidates whose tie would stop a register, and nothing more, and was not decided:
+    // `(the candidate, the reason)`.
+    let mut not_decided: Vec<(String, String)> = Vec::new();
     if let Some(decide) = decide
         && !report.assumptions.applied.is_empty()
         && rows.iter().any(|(_, _, under)| *under)
@@ -7962,7 +7968,26 @@ pub(crate) fn flag_held_in_reset_deciding(
                     (holds_in_reset || skips_a_reset).then_some((value, skips_a_reset))
                 })
                 .collect();
-            if at.is_empty() {
+            // mununu#1510 — a tie that would stop a register a row depends on, and that the ties
+            // known so far do not stop, matters too.
+            let stops = at.is_empty() && {
+                let stopped_with = |with: &[ImpliedTie]| -> Vec<String> {
+                    let stopped = StoppedByTies::of(model_btor2, &declared, with);
+                    rows.iter()
+                        .filter(|(_, _, under)| *under)
+                        .filter_map(|(_, atoms, _)| Some(stopped.as_ref()?.read_by(atoms)))
+                        .flatten()
+                        .map(|r| r.name)
+                        .collect()
+                };
+                let already = stopped_with(&ties);
+                [0, 1].into_iter().any(|value| {
+                    let mut with = ties.clone();
+                    with.push(tie_at(value, TieStrength::Always));
+                    stopped_with(&with).iter().any(|r| !already.contains(r))
+                })
+            };
+            if at.is_empty() && !stops {
                 continue;
             }
             let mut ask = |question: &str| decide(&named_model, question);
@@ -7977,6 +8002,13 @@ pub(crate) fn flag_held_in_reset_deciding(
                         .filter(|(_, skips_a_reset)| *skips_a_reset)
                         .map(|(value, _)| tie_at(*value, TieStrength::NeverChanges)),
                 ),
+                Implied::Undecided(why) if at.is_empty() => {
+                    let what = condition.as_ref().map_or_else(
+                        || format!("`{signal}`"),
+                        |(_, what)| crate::adapter::btor2::held_in_reset::condition_in_words(what),
+                    );
+                    not_decided.push((what, why));
+                }
                 Implied::Undecided(why) => possible.extend(
                     at.iter()
                         .map(|(value, _)| tie_at(*value, TieStrength::Undecided(why.clone()))),
@@ -7984,6 +8016,42 @@ pub(crate) fn flag_held_in_reset_deciding(
             }
         }
     }
+    // mununu#1510 (the ruling of 2026-12-31) — the registers the ties stop, per row: read
+    // after the rows are, because a row withheld as held in reset has its own reason.
+    let stopped_with = StoppedByTies::of(model_btor2, &declared, &ties);
+    let stopped_without = if ties.is_empty() || exempt.is_empty() {
+        None
+    } else {
+        StoppedByTies::of(model_btor2, &declared, &[])
+    };
+    let say_what_stops = |report: &mut AutoVerifyReport| {
+        let read: Vec<(String, Vec<StoppedRegister>)> = rows
+            .iter()
+            .filter(|(index, _, _)| {
+                let p = &report.properties[*index];
+                // A `cover` that is hit has its witness: a run of the design as it is.
+                p.vacuity.is_none() && p.kind != SvaKind::Cover
+            })
+            .filter_map(|(index, atoms, under)| {
+                let stopped = if *under || ties.is_empty() {
+                    &stopped_with
+                } else {
+                    &stopped_without
+                };
+                let name = report.properties[*index].name.clone();
+                Some((name, stopped.as_ref()?.read_by(atoms)))
+            })
+            .collect();
+        let undecided: Vec<(String, String)> = not_decided.clone();
+        let notes = stopped_by_ties_note(&read)
+            .into_iter()
+            .chain(stopped_not_decided_note(&undecided));
+        for note in notes {
+            if !report.notes.iter().any(|n| n.kind == note.kind) {
+                report.notes.push(note);
+            }
+        }
+    };
     // mununu#1450 — a row judged under the applied assumptions is read with the inputs they
     // hold tied; a row exempt from them (`assumes=ignore`) with the declared ties alone.
     let with_one = |more: &ImpliedTie| {
@@ -8011,6 +8079,7 @@ pub(crate) fn flag_held_in_reset_deciding(
         frozen_by_ties(model_btor2).into_iter().collect()
     };
     if under_assumptions.is_empty() && without.is_empty() && never_changing.is_empty() {
+        say_what_stops(report);
         return;
     }
     let mut note: Option<VerificationNote> = None;
@@ -8052,6 +8121,17 @@ pub(crate) fn flag_held_in_reset_deciding(
             report.notes.push(note);
         }
     }
+    say_what_stops(report);
+    // An assumption that ties the reset itself is said by the note of the tie.
+    if report
+        .notes
+        .iter()
+        .any(|n| n.kind == crate::adapter::btor2::held_in_reset::RESET_TIED_NOT_DECLARED)
+    {
+        report
+            .notes
+            .retain(|n| n.kind != DISABLE_REMOVED_BY_ASSUMPTIONS);
+    }
     // mununu#1484 — the run's `assumptions` note does not say "consistent" beside a tie of
     // the reset the assumptions write, whichever of the two was folded first.
     let summary = assumptions_summary(report);
@@ -8086,6 +8166,7 @@ pub(crate) fn reset_tied_by_the_assumptions(
     resets: &[(String, u64)],
 ) -> (bool, Vec<VerificationNote>) {
     use crate::adapter::btor2::held_in_reset::{HELD_IN_RESET, RESET_TIED_NOT_DECLARED};
+    use crate::adapter::btor2::stopped_by_ties::{STOPPED_BY_TIES, STOPPED_NOT_DECIDED};
     let mut report = AutoVerifyReport {
         properties: vec![PropertyVerdict {
             name: "the target".to_string(),
@@ -8115,9 +8196,15 @@ pub(crate) fn reset_tied_by_the_assumptions(
     let ask: &mut DecideOnModel<'_> = &mut ask;
     flag_held_in_reset_deciding(&mut report, model_btor2, &[], Some(ask));
     let withheld = !matches!(report.properties[0].outcome, VerifyOutcome::Holds);
-    report
-        .notes
-        .retain(|n| n.kind == HELD_IN_RESET || n.kind == RESET_TIED_NOT_DECLARED);
+    report.notes.retain(|n| {
+        [
+            HELD_IN_RESET,
+            RESET_TIED_NOT_DECLARED,
+            STOPPED_BY_TIES,
+            STOPPED_NOT_DECIDED,
+        ]
+        .contains(&n.kind.as_str())
+    });
     (withheld, report.notes)
 }
 
@@ -8551,6 +8638,56 @@ fn check_disables_by_reachability(
                 }
             }
         };
+        // The ruling of 2026-12-31 (a reset the assumptions remove) — do the applied
+        // assumptions keep the condition from ever being true, or, once it is true, from ever
+        // being false again? With no reset declared that is a reset the run never comes out
+        // of, and nothing else says so.
+        // SOUNDNESS: the row and both its readings stay `holds`: the assumption is the user's.
+        // The note says it only when the exact engine shows it on the runs that keep the
+        // assumptions AND shows the opposite on every run; a question with no answer says
+        // nothing. Test: `x1510_a_reset_the_assumptions_remove_is_noted`.
+        if detail.is_none()
+            && report.properties[idx].formula.contains(ASSUME_OK_SYMBOL)
+            && report.diagnostics.gated_resets.is_empty()
+            && !report.notes.iter().any(|n| {
+                n.kind == DISABLE_REMOVED_BY_ASSUMPTIONS
+                    && n.property.as_deref() == Some(property.as_str())
+            })
+        {
+            let broken = format!("(!({ASSUME_OK_SYMBOL}))");
+            // `(on the runs that keep the assumptions, on every run)`.
+            let never = (
+                format!("nu Z. (({broken} || (!({read}))) && [] Z)"),
+                format!("nu Z. ((!({read})) && [] Z)"),
+            );
+            let for_good = (
+                format!("nu Z. (({broken} || (!({read})) || ([] ({broken} || ({read})))) && [] Z)"),
+                format!("nu Z. (((!({read})) || ([] ({read}))) && [] Z)"),
+            );
+            let mut ask = |question: String| {
+                answers
+                    .entry(question.clone())
+                    .or_insert_with(|| decide_on_model(model_btor2, &question, opts))
+                    .clone()
+            };
+            let mut removed =
+                |(kept, every): (String, String)| ask(kept) == Ok(true) && ask(every) == Ok(false);
+            let what = if removed(never) {
+                Some(true)
+            } else if removed(for_good) {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(never) = what {
+                report.notes.push(disable_removed_by_assumptions_note(
+                    property,
+                    condition,
+                    never,
+                    &report.assumptions.applied,
+                ));
+            }
+        }
         // The row keeps its HOLDS: is the assertion enabled in a bounded prefix only?
         if detail.is_none()
             && !report.notes.iter().any(|n| {
@@ -8642,6 +8779,42 @@ fn match_aborted_not_decided_note(property: &str, condition: &str, why: &str) ->
             crate::adapter::run_budget::PROPERTY_BUDGET_ENV
         ),
         items: Vec::new(),
+        property: Some(property.to_string()),
+    }
+}
+
+/// The kind of [`disable_removed_by_assumptions_note`].
+pub const DISABLE_REMOVED_BY_ASSUMPTIONS: &str = "disable-iff-removed-by-assumptions";
+
+/// The ruling of 2026-12-31 — the note of an assertion that holds, with no reset declared, and
+/// whose `disable iff` condition the applied assumptions remove: `never` when it is never true
+/// on a run that keeps them, otherwise it is never false again once it is true.
+fn disable_removed_by_assumptions_note(
+    property: &str,
+    condition: &str,
+    never: bool,
+    applied: &[String],
+) -> VerificationNote {
+    VerificationNote {
+        kind: DISABLE_REMOVED_BY_ASSUMPTIONS.to_string(),
+        level: NoteLevel::ScopeCaveat,
+        summary: format!(
+            "`{property}`: under the applied assumptions (`{}`) the `disable iff` condition, \
+             `{condition}` as the property reads it, {}; without them it can. If it is the \
+             design's reset, no run of this result comes out of a reset",
+            applied.join("`, `"),
+            if never {
+                "is never true"
+            } else {
+                "is never false again once it is true"
+            }
+        ),
+        detail: "The HOLDS is about the design from its initial values, as the assumptions \
+                 leave it. If the condition is a reset, declare it with `--reset SIGNAL=low|high` \
+                 (API `resets`): the run then starts from the state the reset leaves and holds \
+                 it inactive, and the assumption is not needed for that."
+            .to_string(),
+        items: applied.to_vec(),
         property: Some(property.to_string()),
     }
 }
@@ -21815,7 +21988,7 @@ module uart_tx(); endmodule"#;
             "unsupported": [],
             "notes": report.notes.iter().map(|n| serde_json::json!({
                 "kind": n.kind, "level": n.level.label(), "summary": n.summary,
-                "property": n.property,
+                "property": n.property, "items": n.items,
             })).collect::<Vec<_>>(),
         });
         RunVerdict::derive(&doc, &DeclaredInputs::rtl(verb, resets, pins))
@@ -22412,6 +22585,151 @@ module uart_tx(); endmodule"#;
                     "{name}: {:?}",
                     row("p_ok").bottom_reason
                 );
+            }
+        }
+    }
+
+    /// mununu#1510 — a register that the user's ties stop, through the verb on real lifts. What
+    /// varies: the logic between the tie and the register the property reads, and the kind of
+    /// tie. `st` runs 0 → 1 → 2 → 3 once it is let go, so `st != 3` is false of every design.
+    ///
+    /// | design | tie | stopped |
+    /// |---|---|---|
+    /// | `boot`: a counter that `en` lets count, `st` waits for its last value | `--pin en=0` | `cnt`, `st` |
+    /// | `flag`: a sticky flag that `en` sets, `st` waits for it | `assume (!en)` | `flag`, `st` |
+    /// | `late`: a mode register that settles at the value that clears `st` | `--pin en=0` | `st` (`m` samples the pin) |
+    /// | `only`: every value `st` loads is its reset value, under a free enable | `--pin en=0` | `st` |
+    /// | each of them | none | none: `violated` |
+    /// | `scan` (control): a scan register behind a mode the pin turns off, a sampled pin | `--pin en=0` | none: strict `holds` |
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1510_a_register_the_ties_stop_withholds_the_strict_holds() {
+        use crate::adapter::btor2::stopped_by_ties::STOPPED_BY_TIES;
+        let design = |name: &str, registers: &str, reset: &str, run: &str, extra: &str| {
+            format!(
+                "module {name} (input logic clk, input logic rst_n, input logic en, \
+                 input logic go, output logic [1:0] q);\n\
+                 \x20   logic [1:0] st;\n    {registers}\n\
+                 \x20   always_ff @(posedge clk)\n\
+                 \x20       if (!rst_n) begin st <= 2'd0; {reset} end\n\
+                 \x20       else begin {run} end\n\
+                 \x20   assign q = st;\n    {extra}\n\
+                 \x20   p_never3: assert property (@(posedge clk) disable iff (!rst_n) st != 2'd3);\n\
+                 endmodule\n"
+            )
+        };
+        let count = "if (st != 2'd3) st <= st + 2'd1;";
+        let assume = "a_en: assume property (@(posedge clk) !en);";
+        let cases: [(&str, String, &str, &[&str]); 5] = [
+            (
+                "boot",
+                design(
+                    "boot",
+                    "logic [1:0] cnt;",
+                    "cnt <= 2'd0;",
+                    &format!("if (en && cnt != 2'd3) cnt <= cnt + 2'd1; if (cnt == 2'd3) {count}"),
+                    "",
+                ),
+                "pin",
+                &["cnt", "st"],
+            ),
+            (
+                "flag",
+                design(
+                    "flag",
+                    "logic up;",
+                    "up <= 1'b0;",
+                    &format!("if (en) up <= 1'b1; if (up) {count}"),
+                    assume,
+                ),
+                "assume",
+                &["st", "up"],
+            ),
+            (
+                "late",
+                design(
+                    "late",
+                    "logic m;",
+                    "m <= 1'b1;",
+                    &format!("m <= en; if (!m) st <= 2'd0; else {count}"),
+                    "",
+                ),
+                "pin",
+                &["st"],
+            ),
+            (
+                "only",
+                design(
+                    "only",
+                    "",
+                    "",
+                    &format!("if (go) begin if (!en) st <= 2'd0; else {count} end"),
+                    "",
+                ),
+                "pin",
+                &["st"],
+            ),
+            (
+                "scan",
+                design(
+                    "scan",
+                    "logic s, cfg;",
+                    "s <= 1'b0; cfg <= 1'b0;",
+                    "s <= go; cfg <= en; st <= en ? {s, st[0]} : {1'b0, go && !cfg};",
+                    "",
+                ),
+                "pin",
+                &[],
+            ),
+        ];
+        for (name, source, tie, stopped) in cases {
+            let yopts = YosysOptions {
+                top: Some(name.to_string()),
+                ..Default::default()
+            };
+            for tied in [true, false] {
+                let source = if tied {
+                    source.clone()
+                } else {
+                    source.replace(assume, "")
+                };
+                let pinned = tied && tie == "pin";
+                let report = verify_auto(
+                    &[(format!("{name}.sv"), source)],
+                    &yopts,
+                    &VerifyAutoOptions {
+                        resets: vec![("rst_n".to_string(), 1)],
+                        config_values: pinned.then(|| ("en".to_string(), 0)).into_iter().collect(),
+                        exact_symbolic: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("verify_auto runs");
+                let pins: Vec<String> = pinned.then(|| "en=0".to_string()).into_iter().collect();
+                let verdict = run_verdict_of(&report, &["rst_n=low".to_string()], &pins);
+                let case = format!("{name}, tied {tied}: {:?}", report.notes);
+                let note = report.notes.iter().find(|n| n.kind == STOPPED_BY_TIES);
+                if !tied {
+                    assert_eq!(verdict.outcome.as_str(), "violated", "{case}");
+                    assert!(note.is_none(), "{case}");
+                    continue;
+                }
+                assert_eq!(verdict.outcome.as_str(), "holds", "{case}");
+                match note {
+                    None => assert!(stopped.is_empty(), "{case}"),
+                    Some(note) => {
+                        for register in stopped {
+                            assert!(note.items.iter().any(|i| i == register), "{case}");
+                        }
+                        assert!(!stopped.is_empty(), "{case}");
+                    }
+                }
+                let want = if stopped.is_empty() {
+                    "holds"
+                } else {
+                    "unknown"
+                };
+                assert_eq!(verdict.strict_outcome.as_str(), want, "{case}");
             }
         }
     }
@@ -23878,7 +24196,9 @@ module uart_tx(); endmodule"#;
             }
         }
 
-        // Controls: the `holds` stays and nothing is noted, on both designs.
+        // Controls: the `holds` stays and no reset is noted, on both designs. `!go` ties no
+        // reset, but on the first design it is what keeps `st` at 0: the strict reading is
+        // withheld for the register it stops (mununu#1510), not for a reset.
         let controls: &[(&str, &[&str], Pins)] = &[
             ("go", &["go"], &[]),
             ("!go", &["(!(go))"], &[]),
@@ -23902,13 +24222,23 @@ module uart_tx(); endmodule"#;
                     "{case}: {:?}",
                     report.notes
                 );
-                assert_eq!(verdict.strict_outcome.as_str(), "holds", "{case}");
+                let stops = std::ptr::eq(design, &held) && *case == "!go";
+                let stopped = report
+                    .notes
+                    .iter()
+                    .find(|n| n.kind == crate::adapter::btor2::stopped_by_ties::STOPPED_BY_TIES);
+                assert_eq!(stopped.is_some(), stops, "{case}: {:?}", report.notes);
+                if let Some(note) = stopped {
+                    assert_eq!(note.items, ["st"], "{case}");
+                }
+                let strict = if stops { "unknown" } else { "holds" };
+                assert_eq!(verdict.strict_outcome.as_str(), strict, "{case}");
             }
         }
-        // An assumption about an input that is no reset costs no question.
-        let model = x1464_assumed(&held, &["(!(go))"], &[]);
+        // An assumption about an input that stops nothing the row reads costs no question.
+        let model = x1464_assumed(&held, &["(!(mode))"], &[]);
         let (_, _, asked) = run(&model, &["a0"], &[], false, None);
-        assert_eq!(asked, 0, "`go` freezes nothing the row reads");
+        assert_eq!(asked, 0, "`mode` stops nothing the row reads");
         // A row judged on every run is read without the assumptions.
         let model = x1464_assumed(&held, &["((!(rst_n)) || false)"], &[]);
         let (report, _, asked) = run(&model, &["a0"], &[], true, None);
@@ -24482,6 +24812,106 @@ module uart_tx(); endmodule"#;
                     usize::from(noted),
                     "{case}, pass {pass}"
                 );
+            }
+        }
+    }
+
+    /// The ruling of 2026-12-31 — a reset the applied assumptions remove, with none declared, is
+    /// noted, and the row keeps its `holds` in both readings. What varies: what the assumption
+    /// says, what the `disable iff` reads, and whether a reset is declared.
+    #[test]
+    fn x1510_a_reset_the_assumptions_remove_is_noted() {
+        // `st`: 0 -> 1 -> 2 -> 0 out of reset. `was` is the last `rst_n`, 1 at the start; `rq`
+        // samples `!rst_n` under `en`. Line 40 is the assumption, 43 the signal over it.
+        let model = |assumption: &str| {
+            format!(
+                "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 rst_n\n4 input 1 en\n5 zero 1\n\
+                 6 one 1\n7 state 2 st\n8 zero 2\n9 init 2 7 8\n10 one 2\n11 add 2 7 10\n\
+                 12 constd 2 2\n13 eq 1 7 12\n14 ite 2 13 8 11\n15 ite 2 3 14 8\n16 next 2 7 15\n\
+                 17 state 1 was\n18 init 1 17 6\n19 next 1 17 3\n20 not 1 3\n21 state 1 rq\n\
+                 22 init 1 21 5\n23 ite 1 4 20 21\n24 next 1 21 23\n25 not 1 17\n26 not 1 4\n\
+                 {assumption}\n41 state 1 mununu_assume_prev_ok\n42 init 1 41 6\n\
+                 43 and 1 41 40 mununu_assume_ok\n44 next 1 41 43\n"
+            )
+        };
+        let opts = VerifyAutoOptions::default();
+        // (the assumption, its line, the condition, the reset declared, what the note says)
+        let cases = [
+            (
+                "rst_n",
+                "40 and 1 3 3",
+                "!(rst_n)",
+                false,
+                Some("is never true"),
+            ),
+            (
+                "en |-> rst_n",
+                "40 or 1 26 3",
+                "rq",
+                false,
+                Some("is never true"),
+            ),
+            (
+                "!$rose(rst_n)",
+                "30 and 1 3 25\n40 not 1 30",
+                "!(rst_n)",
+                false,
+                Some("is never false again once it is true"),
+            ),
+            (
+                "!$rose(rst_n), the reset declared",
+                "30 and 1 3 25\n40 not 1 30",
+                "!(rst_n)",
+                true,
+                None,
+            ),
+            ("!en", "40 not 1 4", "!(rst_n)", false, None),
+        ];
+        for (case, line, disable, declared, says) in cases {
+            let model = model(line);
+            let formula =
+                format!("nu X. (((!(mununu_assume_ok)) || (({disable}) || (st != 3))) && [] X)");
+            assert_eq!(decide_on_model(&model, &formula, &opts), Ok(true), "{case}");
+            let mut report = AutoVerifyReport {
+                properties: vec![x1449_row("p", &formula, VerifyOutcome::Holds)],
+                ..Default::default()
+            };
+            report.assumptions.applied = vec!["m_env".to_string()];
+            if declared {
+                report.diagnostics.gated_resets = vec!["rst_n=1".to_string()];
+            }
+            // The body fails somewhere when the registers are free, so the row is kept.
+            let disables = vec![("p".to_string(), disable.to_string())];
+            for pass in 1..=2 {
+                check_disables_by_reachability(
+                    &mut report,
+                    &model,
+                    &disables,
+                    &[],
+                    &[],
+                    &[],
+                    &opts,
+                );
+                assert_eq!(report.properties[0].outcome.label(), "holds", "{case}");
+                let notes: Vec<&VerificationNote> = report
+                    .notes
+                    .iter()
+                    .filter(|n| n.kind == DISABLE_REMOVED_BY_ASSUMPTIONS)
+                    .collect();
+                assert_eq!(
+                    notes.len(),
+                    usize::from(says.is_some()),
+                    "{case}, pass {pass}"
+                );
+                if let (Some(note), Some(says)) = (notes.first(), says) {
+                    assert!(note.summary.contains(says), "{case}: {}", note.summary);
+                    assert!(
+                        note.detail.contains("--reset SIGNAL=low|high"),
+                        "{}",
+                        note.detail
+                    );
+                    assert_eq!(note.items, ["m_env"], "{case}");
+                }
             }
         }
     }

@@ -174,6 +174,11 @@ pub struct RunAssumptions {
     pub start_condition: StartCondition,
     /// The environment assumptions the run applied (the design's `assume` properties, by name).
     pub assumes: Vec<String>,
+    /// The registers the run's ties stop and the caller accepted stopped (`--accept-stopped`,
+    /// API `accept_stopped`), by name: the outcome is about the design with them stopped.
+    /// Absent when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_stopped: Vec<String>,
 }
 
 /// See [`RunAssumptions::resets`].
@@ -251,6 +256,11 @@ pub struct DeclaredInputs {
     pub resets: Option<Vec<String>>,
     /// The `--pin` / API `pins` entries, as written.
     pub pins: Vec<String>,
+    /// The `--accept-stopped` / API `accept_stopped` entries: the registers the caller accepts
+    /// stopped by the run's ties ([`STOPPED_BY_TIES`]), by name.
+    ///
+    /// [`STOPPED_BY_TIES`]: crate::adapter::btor2::stopped_by_ties::STOPPED_BY_TIES
+    pub accept_stopped: Vec<String>,
     /// The depth a bounded search was asked for (`btor2 verify --bmc-only --bmc-k N`).
     /// Reported as `bound` when the run did not decide.
     pub bound: Option<u64>,
@@ -268,6 +278,7 @@ impl DeclaredInputs {
             verb: Some(verb),
             resets: Some(resets.to_vec()),
             pins: pins.to_vec(),
+            accept_stopped: Vec::new(),
             bound: None,
         }
     }
@@ -289,6 +300,7 @@ impl DeclaredInputs {
             verb: verb.rtl.then_some(verb),
             resets: verb.rtl.then(|| strings("resets")),
             pins: strings("pins"),
+            accept_stopped: strings("accept_stopped"),
             // No route takes a bounded-search request today.
             bound: None,
         }
@@ -660,6 +672,18 @@ impl RunVerdict {
                         crate::adapter::btor2::held_in_reset::DECLARED_RESET_LOADS_NOTHING,
                     ],
                 ),
+                stopped_by_ties: note_summary(
+                    report,
+                    &[crate::adapter::btor2::stopped_by_ties::STOPPED_BY_TIES],
+                )
+                .filter(|_| {
+                    // A note that names none has nothing that could be accepted.
+                    let stopped = stopped_registers(report);
+                    stopped.is_empty()
+                        || stopped
+                            .iter()
+                            .any(|name| !declared.accept_stopped.contains(name))
+                }),
                 controller_not_shown: note_summary(
                     report,
                     &[
@@ -699,7 +723,10 @@ impl RunVerdict {
                     .iter()
                     .any(|(kind, _)| MERGED_CLOCK_NOTE_KINDS.contains(&kind.as_str())))
             .then(|| MERGED_CLOCK_MODEL.to_string()),
-            notes: caveat_notes(report),
+            notes: caveat_notes(report)
+                .into_iter()
+                .chain(accepted_and_not_stopped(report, declared))
+                .collect(),
             tool: Some(ToolIdentity::current()),
         }
     }
@@ -850,6 +877,12 @@ fn assumptions_of(report: &Value, declared: &DeclaredInputs) -> RunAssumptions {
         },
         start_condition,
         assumes,
+        accepted_stopped: declared
+            .accept_stopped
+            .iter()
+            .filter(|name| stopped_registers(report).contains(name))
+            .cloned()
+            .collect(),
     }
 }
 
@@ -911,6 +944,49 @@ fn soundness_caveats(report: &Value) -> Vec<(String, String)> {
 
 fn withheld_note(report: &Value) -> Option<String> {
     note_summary(report, WITHHELD_NOTE_KINDS)
+}
+
+/// The registers the ties of the run stop, by name: the items of the report's
+/// `stopped-by-ties` note (mununu#1510).
+fn stopped_registers(report: &Value) -> Vec<String> {
+    typed_notes(report)
+        .filter(|o| {
+            o.get("kind").and_then(Value::as_str)
+                == Some(crate::adapter::btor2::stopped_by_ties::STOPPED_BY_TIES)
+        })
+        .filter_map(|o| o.get("items").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+/// A line of [`RunVerdict::notes`] for the names of `--accept-stopped` that no tie of the run
+/// stops: a misspelt name accepts nothing, and is said with the names it could have been.
+fn accepted_and_not_stopped(report: &Value, declared: &DeclaredInputs) -> Option<String> {
+    let stopped = stopped_registers(report);
+    let idle: Vec<&str> = declared
+        .accept_stopped
+        .iter()
+        .filter(|name| !stopped.contains(name))
+        .map(String::as_str)
+        .collect();
+    if idle.is_empty() {
+        return None;
+    }
+    let named = |names: &[String]| {
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            format!("`{}`", names.join("`, `"))
+        }
+    };
+    Some(format!(
+        "accept-stopped: `{}` (`--accept-stopped`, API `accept_stopped`) accepts nothing: no \
+         property that holds depends on a register of that name that this run's ties stop. The \
+         registers it could name: {}",
+        idle.join("`, `"),
+        named(&stopped)
+    ))
 }
 
 /// The summary of the first typed note of `report` whose kind is one of `kinds`.
@@ -1020,6 +1096,9 @@ struct StrictRows<'a> {
     /// The summary of the report's `reset-tied-not-declared` or `declared-reset-loads-nothing`
     /// note, when it has one (mununu#1431, mununu#1486).
     tied_not_declared: Option<String>,
+    /// The summary of the report's `stopped-by-ties` note, when it lists a register the caller
+    /// did not accept (mununu#1510).
+    stopped_by_ties: Option<String>,
     /// The summary of the report's `controller-does-not-enforce` or `controller-not-checked`
     /// note, when it has one (mununu#1433, mununu#1420).
     controller_not_shown: Option<String>,
@@ -1257,6 +1336,17 @@ fn strict_reading(
     // no state after reset for the run to have missed.
     if outcome == PropertyVerdict::Holds
         && let Some(reason) = &rows.tied_not_declared
+    {
+        return (PropertyVerdict::Unknown, Some(reason.clone()));
+    }
+    // mununu#1510 (the ruling of 2026-12-31) — a register the property depends on stops moving
+    // because of what the caller tied, and moves without it: the HOLDS is about the design with
+    // that register stopped. Not a statement about the design until the caller says that this is
+    // the design meant, register by register (`--accept-stopped`). A `violated` is not touched:
+    // its run is a run of the design with the inputs at the tied values. A `cover` that is hit
+    // is not counted where the note is made: its witness is one too.
+    if outcome == PropertyVerdict::Holds
+        && let Some(reason) = &rows.stopped_by_ties
     {
         return (PropertyVerdict::Unknown, Some(reason.clone()));
     }
@@ -2720,6 +2810,65 @@ mod tests {
             }
             assert!(seen >= 12, "the table ran: {seen}");
         }
+    }
+
+    /// mununu#1510 (the ruling of 2026-12-31) — the strict reading of a run whose ties stop
+    /// registers. What varies: the outcome, and which of the registers the caller accepts.
+    #[test]
+    fn x1510_a_holds_with_a_register_the_ties_stop_is_a_strict_unknown_until_accepted() {
+        let summary = "registers the property depends on stop moving: `lk`, `st`";
+        let note = json!([{
+            "kind": crate::adapter::btor2::stopped_by_ties::STOPPED_BY_TIES,
+            "level": "scope-caveat",
+            "summary": summary,
+            "items": ["lk", "st"],
+        }]);
+        for verb in VERDICT_VERBS.iter().filter(|v| v.rtl) {
+            for (accept, kept) in [
+                (&[][..], false),
+                (&["lk"][..], false),
+                (&["st", "lk"][..], true),
+                (&["st", "lk", "typo"][..], true),
+            ] {
+                let mut declared =
+                    DeclaredInputs::rtl(verb, &["rst_n=low".to_string()], &["en=0".to_string()]);
+                declared.accept_stopped = accept.iter().map(|s| s.to_string()).collect();
+                for outcome in ["holds", "violated", "unknown"] {
+                    let report = |notes: &Value| match verb.property {
+                        PropertyClass::ByFormula => json!({
+                            "properties": [{
+                                "name": "a",
+                                "formula": "nu X. ((st != 3) && [] X)",
+                                "outcome": outcome,
+                            }],
+                            "notes": notes,
+                        }),
+                        _ => json!({"outcome": outcome, "notes": notes}),
+                    };
+                    let v = RunVerdict::derive(&report(&note), &declared);
+                    let plain = RunVerdict::derive(&report(&json!([])), &declared);
+                    let at = format!("`{}`, {outcome}, accepted {accept:?}", verb.cli);
+                    assert_eq!(v.outcome.as_str(), outcome, "{at}");
+                    if outcome == "holds" && !kept {
+                        assert_eq!(v.strict_outcome.as_str(), "unknown", "{at}");
+                        assert_eq!(v.strict_reason.as_deref(), Some(summary), "{at}");
+                    } else {
+                        assert_eq!(v.strict_outcome, plain.strict_outcome, "{at}");
+                        assert_eq!(v.strict_reason, plain.strict_reason, "{at}");
+                    }
+                    let known: Vec<&str> =
+                        accept.iter().copied().filter(|a| *a != "typo").collect();
+                    assert_eq!(v.assumptions.accepted_stopped, known, "{at}");
+                    let says_typo = v.notes.iter().any(|n| {
+                        n.starts_with("accept-stopped: `typo`") && n.contains("`lk`, `st`")
+                    });
+                    assert_eq!(says_typo, accept.contains(&"typo"), "{at}: {:?}", v.notes);
+                }
+            }
+        }
+        let body = json!({"pins": ["en=0"], "accept_stopped": ["lk"]});
+        let declared = DeclaredInputs::from_request(&VERDICT_VERBS[0], &body);
+        assert_eq!(declared.accept_stopped, ["lk"]);
     }
 
     /// The ruling of 2026-12-31 — the note of a declared reset on a design with no registers

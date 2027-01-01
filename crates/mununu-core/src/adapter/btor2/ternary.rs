@@ -515,6 +515,48 @@ impl<'a> Sim<'a> {
             .collect()
     }
 
+    /// A set of states, bit by bit, that every run from `start` stays in with `held` tied: the
+    /// smallest one the simulation can give, grown from `start` by joining each step into it.
+    /// A bit known in it has that value at every cycle of every run.
+    // SOUNDNESS: over-approximate. The result T covers `start` and step(T) (the loop ends when
+    // the join adds nothing), so by the soundness of [`Sim::eval`] and induction it covers every
+    // state of every run from `start`. Each round loses at least one bit, so it ends; the bound
+    // is a safeguard and answers with every register unknown. Test:
+    // `x1510_the_reached_states_are_covered`.
+    pub fn reached_from(&self, start: State, held: &HashMap<Nid, Word>) -> State {
+        let bits: usize = self.cells.iter().map(|c| c.width as usize).sum();
+        let mut state: State = self
+            .cells
+            .iter()
+            .map(|c| {
+                let word = held
+                    .get(&c.nid)
+                    .or_else(|| start.get(&c.nid))
+                    .filter(|w| w.len() == c.width as usize)
+                    .cloned()
+                    .unwrap_or_else(|| unknown(c.width));
+                (c.nid, word)
+            })
+            .collect();
+        for _ in 0..=bits {
+            let after = self.step(&state, held);
+            let joined: State = state
+                .iter()
+                .map(|(nid, word)| {
+                    let w = after
+                        .get(nid)
+                        .map_or_else(|| unknown(word.len() as u32), |a| join(word, a));
+                    (*nid, w)
+                })
+                .collect();
+            if joined == state {
+                return state;
+            }
+            state = joined;
+        }
+        self.any_state()
+    }
+
     /// Simulate from `start` with `held` tied until the state repeats, at most
     /// [`SETTLE_CYCLES`] cycles; then leave unknown every bit that still changes, until
     /// nothing does; then step the model from that state, at most [`NARROW_PASSES`] times,
@@ -1199,6 +1241,31 @@ mod tests {
             vec![B1, BX, B0]
         );
         assert_eq!(apply(Op::Redor, &[], &[vec![BX, B1, BX]], 1), vec![B1]);
+    }
+
+    /// [`Sim::reached_from`]: a 2-bit counter that stops at 2 while `go` is free, beside a flag
+    /// it never sets. What varies is the start: every state of the run is covered, and a bit no
+    /// run changes keeps its value.
+    #[test]
+    fn x1510_the_reached_states_are_covered() {
+        let text = "1 sort bitvec 1\n2 sort bitvec 2\n3 input 1 go\n4 state 2 n\n5 zero 2\n\
+                    6 init 2 4 5\n7 one 2\n8 constd 2 2\n9 eq 1 4 8\n10 add 2 4 7\n\
+                    11 ite 2 9 4 10\n12 ite 2 3 11 4\n13 next 2 4 12\n14 state 1 f\n\
+                    15 zero 1\n16 init 1 14 15\n17 ones 2\n18 eq 1 4 17\n19 or 1 14 18\n\
+                    20 next 1 14 19\n";
+        let file = crate::adapter::btor2::parser::parse(text).expect("parses");
+        let sim = Sim::new(&file);
+        let none = HashMap::new();
+        let from_start = sim.reached_from(sim.initial_state(), &none);
+        // The join of 0, 1 and 2 is every value of two bits, so the flag may be set.
+        assert_eq!(from_start[&4], vec![BX, BX]);
+        assert_eq!(from_start[&14], vec![BX]);
+        // Held: the counter does not move, and neither does the flag.
+        let held: HashMap<Nid, Word> = HashMap::from([(3, vec![B0])]);
+        let stopped = sim.reached_from(sim.initial_state(), &held);
+        assert_eq!(stopped[&4], vec![B0, B0]);
+        assert_eq!(stopped[&14], vec![B0]);
+        assert_eq!(sim.reached_from(sim.any_state(), &none)[&4], vec![BX, BX]);
     }
 
     /// The shift-vector synchroniser `s <= {s[0], rst_n}` and a register behind it: from any

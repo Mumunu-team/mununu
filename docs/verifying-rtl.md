@@ -3062,6 +3062,58 @@ ruling of 2026-12-31): the runs the declaration removed were not examined. On a 
 registers at all the note has the kind `declared-reset-no-registers` and withholds nothing: a
 `holds` is a strict `holds`, because there is no state after reset for the run to have missed.
 
+### A register that the ties stop
+
+> Source of truth: [`StoppedByTies`](../crates/mununu-core/src/adapter/btor2/stopped_by_ties.rs) + [`strict_reading`](../crates/mununu-core/src/run_verdict.rs) — surface: CLI+API (`sv verify-auto`, `sv verify-recoverability`, `btor2 verify-recoverability`: `--accept-stopped`, API `accept_stopped`)
+
+A `--pin`, or an `assume` that holds an input, removes behaviour. When a register the property
+depends on **stops moving because of it, and moves without it**, a `holds` is a result about a
+design with that register switched off (mununu#1510, the ruling of 2026-12-31). The row keeps its
+`holds`, the report carries a `stopped-by-ties` note (a scope caveat) that names each register, the
+value it stays at and the tie, and the strict reading is `unknown`.
+
+```bash
+# the boot counter never counts, so `st` never leaves reset: holds, strict unknown (exit 3)
+mununu --strict sv verify-auto dut.sv --reset rst_n=low --pin boot_en=0
+# the counter is meant to stand still in this run: holds, strict holds
+mununu --strict sv verify-auto dut.sv --reset rst_n=low --pin boot_en=0 \
+    --accept-stopped boot_cnt --accept-stopped st
+```
+
+The register is judged by what the ties do to it, not by the shape of the logic in between:
+
+| the register, over every run | with the ties | without them | read as |
+|---|---|---|---|
+| a boot counter, a sticky ready flag, a filter whose enable or set input is tied | one value from the first cycle on | moves | stopped |
+| a mode register that settles and then holds the design in reset | one value from some cycle on | moves | stopped |
+| a register whose only loadable value is its reset value, whatever drives its enable | one value | moves | stopped |
+| `cfg_q <= cfg` with `cfg` tied | the tied value | moves | not counted: it is the tie itself |
+| a reset-done flag, a counter that saturates | one value from some cycle on | the same | not stopped by the tie |
+| a scan register behind `test_mode ? scan_q : d` with `test_mode=0` | | | not counted: the property no longer depends on it |
+
+A declared reset is not a tie here: it is held inactive on both sides of the comparison.
+`--accept-stopped REGISTER` (repeatable, a name of the note) accepts one register; the run lists
+the accepted ones in `verdict.assumptions.accepted_stopped`, and a name that no tie stops is said
+in `verdict.notes` and accepts nothing. A `violated` and a `cover` that is hit are not changed:
+the run they show keeps the ties and is a run of the design. `btor2 verify-recoverability` reads
+the same. `sv mutate` puts the note in its baseline notes and has no strict reading.
+
+- engine: none. The three-valued simulation of the BTOR2 model, from the start state, with the
+  ties and without them, and once per tie to name the one that stops the register; role: a guard
+  on the strict reading of a `holds`, never a decider. It has no budget and gives the same answer
+  on every host.
+- **Not found:** a register that stops for a reason the simulation cannot fold (a relation between
+  two registers; a counter that moves first and then stops at a value it is compared with). An
+  assumption that is not a tie by its form is asked of the exact engine whether it holds an input;
+  when that question is not answered, the report says so (`stopped-by-ties-not-decided`, a
+  scope caveat) and the strict reading is not changed.
+
+**An assumption that makes an undeclared reset impossible** (the ruling of 2026-12-31): when the
+condition of a `disable iff` can never be true under the applied assumptions, or is never false
+again once it is true, and that is not so without them, the report carries a `disable-iff-removed-by-assumptions`
+note that names the condition and suggests to declare the reset. `outcome` and the strict reading
+are unchanged. A reset branch in the design with no `disable iff` on the property is not noted.
+
 Not a tie: an internal net that follows no input, and an assumption
 `--assumes ignore` or `assumes=ignore` leaves out. The reading by what the assumptions imply is
 `sv verify-auto`'s. `sv verify-recoverability`, `sv verify-liveness` and `sv check-fsm` apply an

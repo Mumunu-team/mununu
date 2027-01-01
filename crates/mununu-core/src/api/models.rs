@@ -1535,6 +1535,11 @@ pub struct Btor2VerifyRecoverabilityRequest {
     /// with `resets`, which also starts the run from the state it leaves.
     #[serde(default)]
     pub pins: Vec<String>,
+    /// Registers the caller accepts stopped by the run's ties, by name, each one of the items of
+    /// the report's `stopped-by-ties` note: the strict reading (`verdict.strict_outcome`) then
+    /// keeps a `holds` that depends on them. Mirrors the CLI `--accept-stopped`. Default empty.
+    #[serde(default)]
+    pub accept_stopped: Vec<String>,
     /// Config-partition (capability A): config inputs to split the verdict over, each
     /// `"NAME=v1,v2,..."`. The refinement then carries a `config_partition` decided exactly per config,
     /// every named value included — a single value is a scoped pin, reported as its one cell (#634).
@@ -1983,6 +1988,11 @@ pub struct SvVerifyRecoverabilityRequest {
     /// with `resets`, which also starts the run from the state it leaves.
     #[serde(default)]
     pub pins: Vec<String>,
+    /// Registers the caller accepts stopped by the run's ties, by name, each one of the items of
+    /// the report's `stopped-by-ties` note: the strict reading (`verdict.strict_outcome`) then
+    /// keeps a `holds` that depends on them. Mirrors the CLI `--accept-stopped`. Default empty.
+    #[serde(default)]
+    pub accept_stopped: Vec<String>,
     /// Config-partition config inputs, each `"NAME=v1,v2,..."` (mirrors the CLI `--partition`).
     #[serde(default)]
     pub partitions: Vec<String>,
@@ -2670,6 +2680,11 @@ pub struct SvVerifyAutoRequest {
     /// values (surfaced as a `config-concretization` note). Default empty.
     #[serde(default)]
     pub pins: Vec<String>,
+    /// Registers the caller accepts stopped by the run's ties, by name, each one of the items of
+    /// the report's `stopped-by-ties` note: the strict reading (`verdict.strict_outcome`) then
+    /// keeps a `holds` that depends on them. Mirrors the CLI `--accept-stopped`. Default empty.
+    #[serde(default)]
+    pub accept_stopped: Vec<String>,
     /// H.H — counter upper bounds: seed a `signal <= value` cube-partition to
     /// refine a counter-monotonicity property (`cnt_q >= $past(cnt_q)`) whose ⊥ is
     /// caused by the abstract 32-bit wraparound. Each entry `"signal<=value"` (the

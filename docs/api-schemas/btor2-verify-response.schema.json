@@ -330,6 +330,13 @@
     "RunAssumptions": {
       "description": "What a run assumed. Every member is something the caller declared or the report states.",
       "properties": {
+        "accepted_stopped": {
+          "description": "The registers the run's ties stop and the caller accepted stopped (`--accept-stopped`, API `accept_stopped`), by name: the outcome is about the design with them stopped. Absent when there is none.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "assumes": {
           "description": "The environment assumptions the run applied (the design's `assume` properties, by name).",
           "items": {
