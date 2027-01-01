@@ -346,12 +346,12 @@ What is established and what is refuted, in the two-valued law ([`ctrl_step`](..
 | **`⟨(ctrl = environment)⟩ φ`** | `[(ctrl = controllable)] ¬φ` is false |
 | **`[(ctrl = environment)] φ`** | `⟨(ctrl = controllable)⟩ ¬φ` is false |
 
-These are the maintainer's rulings of mununu#1469, mununu#1485 and mununu#1521. The labels, state and next-state filters of a guard are applied to the edges first; the `E` the controller waits for is read before them. `[(ctrl = environment)]` is therefore not "every environment edge", and `[(ctrl = environment)] ⟨(ctrl = controllable)⟩ φ` is not "for every move of the environment, an answer of the controller". In a turn-based model, where a state has the moves of one player only, that is `⟨(ctrl = controllable)⟩ ⟨(ctrl = controllable)⟩ φ`.
+These are the maintainer's rulings of mununu#1469, mununu#1485, mununu#1521 and mununu#1538. The label and next-state filters of a guard limit the controller's choice only: `E` is every uncontrollable edge of the state, in or out of them; a label is good when all its edges pass them and lead into `φ`; and "`C` is empty" reads "no edge of `C` passes them". Where a state filter (`req_cur`, `forb_cur`) fails, the boxes are true and the diamonds false. `[(ctrl = environment)]` is therefore not "every environment edge", and `[(ctrl = environment)] ⟨(ctrl = controllable)⟩ φ` is not "for every move of the environment, an answer of the controller". In a turn-based model, where a state has the moves of one player only, that is `⟨(ctrl = controllable)⟩ ⟨(ctrl = controllable)⟩ φ`.
 
 Over may and must edges the law is read twice. It grows with "all of `E` is good", "`E` is not empty" and "a label is good", and falls with "`C` is not empty". So:
 
 - the **definite-`T`** bound reads each of them at its worst over the concretisations: every `may` edge of `E` into `must_true(φ)`; a `must` edge in `E`; a label with a `must` edge and every `may` edge into `must_true(φ)`; any `may` edge in `C`;
-- the **not-`F`** bound reads each at its best: no `must` edge of `E` into `must_false(φ)`; a `may` edge in `E` (for the diamond, one not into `must_false(φ)`); a label with a `may` edge that is not bad and no `must` edge that is; a `must` edge in `C`;
+- the **not-`F`** bound reads each at its best: no `must` edge of `E` into `must_false(φ)`; a `may` edge in `E` not into `must_false(φ)`; a label with a `may` edge that is not bad and no `must` edge that is; a `must` edge in `C`;
 - `KleeneBot` between the two, **including the corner this section exists for**: the controller has only a `MayOnly` edge into a good state. The move *might not exist* in the concrete, so the verdict must be indefinite, not `T`.
 
 The environment's operators are the negations, so their bounds are these two exchanged, asked about `¬φ`.

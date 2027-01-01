@@ -1928,8 +1928,9 @@ pub struct Btor2GameResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attack_exists: Option<bool>,
     /// mununu#1342 — what the posture held, and what it did not: the declared resets held
-    /// inactive, or, with `assume_clock_reset` and no reset declared, that none was held. Empty
-    /// otherwise.
+    /// inactive, or, with `assume_clock_reset` and no reset declared, that none was held. Since
+    /// mununu#1537 also that the controller (under `faults`, the attack) wins only because every
+    /// input breaks a `constraint` in some state. Empty otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }

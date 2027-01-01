@@ -59,6 +59,8 @@ The inverse of `[ctrl=controllable] Phi` is `<ctrl=environment> ~Phi`: the envir
 
 A label of the controller with two targets is enough for the environment when one of the two satisfies Phi, because the plant picks the target. One bad label is not enough when the controller has a good one.
 
+A filter in the guard (`labels`, `req_next`, `forb_next`) says which labels the controller may choose. It does not limit the environment: its moves count whether or not they pass the filter, and a label of the controller with one outcome outside the filter does not answer the step.
+
 The inverse of `<ctrl=controllable> Phi` is `[ctrl=environment] ~Phi`. The [Mu-Calculus Reference](Mu-Calculus-Reference.md#controllability-aware-modalities) has the four operators in one table.
 
 ## Example: Water Tank

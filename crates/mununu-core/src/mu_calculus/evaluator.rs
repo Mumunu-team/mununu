@@ -7,9 +7,10 @@ use thiserror::Error;
 
 use super::{
     Control, Formula, FormulaVarId, Guard, ModalKind, Node, NodeId, NodeOps,
-    ctrl_step::{EdgeFacts, ctrl_step, step_of_both_players},
-    guard_matches_labels_and_vars,
+    ctrl_step::{EdgeFacts, ctrl_step, not_asked_here, step_of_both_players},
+    guard_matches_labels_and_vars, label_filter_passes,
     memo::MemoizationCache,
+    variables_pass,
 };
 use crate::clts::{Clts, IdStorage, StateId, Transition, TransitionModality};
 
@@ -926,7 +927,7 @@ where
 /// mununu#590 — a modality guard that names a label NO transition of the model carries is the
 /// vacuity trap: `[labels = {restat}] φ` (a typo) or `[labels = {a, c}] φ` on a model whose
 /// edges carry neither is true everywhere, and `<labels = {…}> φ` false everywhere, and nothing
-/// says so. Warned once per missing label per evaluation, before the fixpoint runs; the verdict
+/// says so. (With `ctrl`, the environment's moves are still asked about, mununu#1538.) Warned once per missing label per evaluation, before the fixpoint runs; the verdict
 /// is unchanged (the formula means what it says — this names the label the model does not
 /// have). Three properties in a real project were vacuously true this way until a mutant table
 /// exposed them.
@@ -939,7 +940,8 @@ where
         tracing::warn!(
             "[mununu#590] modality guard names label `{label}`, which no transition \
              of the model carries: a `[labels = {{…}}]` over it is vacuously TRUE and \
-             a `<labels = {{…}}>` vacuously FALSE. A label set is any-of — check the \
+             a `<labels = {{…}}>` vacuously FALSE. With `ctrl` in the same guard, the \
+             controller has nothing to choose there. A label set is any-of — check the \
              spelling, or that the label is on a step the model can take."
         );
     }
@@ -1831,24 +1833,10 @@ where
                     TransitionModalityFilter::All,
                 ),
                 (Control::Controllable | Control::Environment, _) => {
-                    // A hyper-must edge is good for the controller when every member is in its
-                    // target, so for the environment, whose target is the complement, when some
-                    // member is in this one.
-                    let covers = match guard.control {
-                        Control::Environment => transition_target_in_set_diamond::<S, L>,
-                        _ => transition_target_in_set_box::<S, L>,
-                    };
-                    self.ctrl_step_at(
-                        kind,
-                        state,
-                        guard,
-                        guard_parts.as_deref(),
-                        Some(target_set),
-                        |t| {
-                            let good = covers(t, target_set);
-                            (good, good)
-                        },
-                    ) == super::trit::Trit::True
+                    self.ctrl_step_at(kind, state, guard, Some(target_set), |t| {
+                        let good = bit_is_set(target_set, t.index());
+                        (good, good)
+                    }) == super::trit::Trit::True
                 }
             };
             if satisfies {
@@ -1856,21 +1844,21 @@ where
                 // Record witness: which transition satisfies the modality
                 if self.witness_map.is_some() && kind == ModalKind::Diamond {
                     // The first transition into the target (R.6.4: a hyper-must edge by ANY of
-                    // its members). A controller that has labels to enable enables a label, so
+                    // its members). A controller that has labels to choose enables a label, so
                     // there it is the first one under a label with every outcome in the target.
+                    // The filters are not asked of a move of the environment at a step of a
+                    // player (mununu#1538).
                     let outgoing = self.clts.outgoing(state);
                     let leads = |t: &Transition<S, L>| {
-                        self.guard_matches(state, t, guard)
+                        (self.guard_matches(state, t, guard)
+                            || (guard.control != Control::All && !t.is_controllable(self.clts)))
                             && transition_target_in_set_diamond(t, target_set)
                     };
                     let enables = |t: &Transition<S, L>| {
                         t.is_controllable(self.clts)
                             && outgoing
                                 .iter()
-                                .filter(|o| {
-                                    o.label_key() == t.label_key()
-                                        && self.guard_matches(state, o, guard)
-                                })
+                                .filter(|o| o.label_key() == t.label_key())
                                 .all(leads)
                     };
                     let of_a_label = (guard.control == Control::Controllable)
@@ -1966,20 +1954,30 @@ where
     /// The step of a player (`ctrl = controllable` or `ctrl = environment`) at `state`, by the
     /// one definition of [`super::ctrl_step`]. `sharp` is the target of the 2-valued evaluation,
     /// which reads every transition as surely there; `None` in the 3-valued one. `reaches` says
-    /// of a transition whether it surely and whether it possibly leads into the target.
+    /// of a state whether it is surely and whether it is possibly in the target.
+    ///
+    // SOUNDNESS: a hyper-must edge surely leads to SOME member of its target set, so of the whole
+    // edge something is sure when every member has it and possible when one does, the filters on
+    // the target included. The 2-valued evaluation has no third answer and reads each member as
+    // an outcome of its own, which the plant picks.
     fn ctrl_step_at(
         &self,
         kind: ModalKind,
         state: StateId<S>,
         guard: &Guard,
-        guard_parts: Option<&GuardPartitions>,
         sharp: Option<&BitVec<usize, Lsb0>>,
-        reaches: impl Fn(&Transition<S, L>) -> (bool, bool),
+        reaches: impl Fn(StateId<S>) -> (bool, bool),
     ) -> super::trit::Trit {
+        if let Some(answer) = not_asked_here(kind, guard, state, self.clts) {
+            return if answer {
+                super::trit::Trit::True
+            } else {
+                super::trit::Trit::False
+            };
+        }
         let outgoing = self.clts.outgoing(state);
         let mut edges: Vec<EdgeFacts> = Vec::with_capacity(outgoing.len());
         let mut labels: Vec<Vec<usize>> = Vec::new();
-        let mut waits = (false, false);
         let mut of_both = false;
         for transition in outgoing {
             of_both |= transition
@@ -1989,34 +1987,45 @@ where
             let controllable = transition.is_controllable(self.clts);
             let is_must =
                 sharp.is_some() || !matches!(transition.modality(), TransitionModality::MayOnly);
-            waits.0 |= !controllable && is_must;
-            waits.1 |= !controllable;
-            if !self.guard_matches(state, transition, guard)
-                || !guard_parts.is_none_or(|p| p.matches_next(transition.target().index()))
-            {
-                continue;
-            }
             let key = transition.label_key();
             let label = labels.iter().position(|k| *k == key).unwrap_or_else(|| {
                 labels.push(key);
                 labels.len() - 1
             });
-            let (reaches_must, reaches_may) = reaches(transition);
-            edges.push(EdgeFacts {
-                controllable,
-                label,
-                is_must,
-                reaches_must,
-                reaches_may,
-            });
+            let named = label_filter_passes(transition, guard, self.clts);
+            let outcome = |target: StateId<S>| {
+                let (reaches_must, reaches_may) = reaches(target);
+                let passes = named && variables_pass(target, &guard.next, self.clts);
+                EdgeFacts {
+                    controllable,
+                    label,
+                    is_must,
+                    reaches_must,
+                    reaches_may,
+                    passes_must: passes,
+                    passes_may: passes,
+                }
+            };
+            match transition.modality() {
+                TransitionModality::MustHyperOnly(members) if members.len() > 1 => {
+                    let outcomes = members.iter().map(|member| outcome(*member));
+                    if sharp.is_some() {
+                        edges.extend(outcomes);
+                    } else {
+                        edges.extend(outcomes.reduce(|whole, one| EdgeFacts {
+                            reaches_must: whole.reaches_must && one.reaches_must,
+                            reaches_may: whole.reaches_may || one.reaches_may,
+                            passes_must: whole.passes_must && one.passes_must,
+                            passes_may: whole.passes_may || one.passes_may,
+                            ..whole
+                        }));
+                    }
+                }
+                _ => edges.push(outcome(transition.target())),
+            }
         }
         if of_both && sharp.is_none() {
-            return step_of_both_players(
-                kind,
-                guard.control,
-                &edges,
-                edges.len() == outgoing.len(),
-            );
+            return step_of_both_players(kind, guard.control, &edges);
         }
         // mununu#1412, the opt-in reading: the controller may withhold every move of a state
         // that has no move of the environment. The plant then stays at `state` for ever, so the
@@ -2027,16 +2036,11 @@ where
         // `EvaluationOptions::controller_may_idle` for the two fixpoint polarities.
         let stops_well = self.options.controller_may_idle
             && guard.labels.is_empty()
-            && guard_parts.is_none_or(|parts| parts.matches_next(state.index()))
+            && variables_pass(state, &guard.next, self.clts)
             && sharp.is_some_and(|target| {
                 bit_is_set(target, state.index()) == (guard.control == Control::Controllable)
             });
-        ctrl_step(
-            kind,
-            guard.control,
-            &edges,
-            (waits.0 || stops_well, waits.1 || stops_well),
-        )
+        ctrl_step(kind, guard.control, &edges, stops_well)
     }
 
     fn guard_zero_step_allowed(&self, guard: &Guard) -> bool {
@@ -2454,19 +2458,13 @@ where
         // φ target sets: definite-true (`must`) and not-false (`may`) bits.
         let must_set = target.must_true().clone();
         let may_set = target.may_true().clone();
-        // Next-state guard partition (req_next / forb_next), as in the two-pass.
-        let guard_parts = if self.options.use_partitions {
-            Some(self.guard_partitions(guard))
-        } else {
-            None
-        };
         // SOUNDNESS (2026-07-11) — the per-edge hyper-target coverage keys on the BOUND, not the
         // modality. A `MustHyperOnly` edge guarantees reaching the target *set* but not *which*
         // member, so:
         //   - `reaches_must` (definite-true / lower bound): the edge reaches φ only if ALL
-        //     hyper-targets are definite-φ ⇒ ALL-coverage (`transition_target_in_set_box`).
+        //     hyper-targets are definite-φ ⇒ ALL-coverage.
         //   - `reaches_may` (not-false / upper bound): the edge might reach φ if ANY hyper-target
-        //     is possible-φ ⇒ ANY-coverage (`transition_target_in_set_diamond`).
+        //     is possible-φ ⇒ ANY-coverage (both in `ctrl_step_at`).
         // The ◇/□ distinction is the OUTER quantifier in `ctrl_step` (∃ over must-edges for
         // ◇-True, ∀ over may-edges for □-True), NOT the per-edge coverage. Keying coverage on
         // `kind` (pre-fix) made ◇'s `reaches_must` existential — unsound: a multi-target hyper-must
@@ -2474,13 +2472,12 @@ where
         // could be another). Singleton edges (Sharp / MayOnly / card-1 hyper) read identically
         // under both helpers, so this changes only multi-target `MustHyperOnly` edges.
         for state in self.clts.states() {
-            let verdict =
-                self.ctrl_step_at(kind, state, guard, guard_parts.as_deref(), None, |t| {
-                    (
-                        transition_target_in_set_box(t, &must_set),    // ALL
-                        transition_target_in_set_diamond(t, &may_set), // ANY
-                    )
-                });
+            let verdict = self.ctrl_step_at(kind, state, guard, None, |t| {
+                (
+                    bit_is_set(&must_set, t.index()),
+                    bit_is_set(&may_set, t.index()),
+                )
+            });
             match verdict {
                 Trit::True => {
                     must.set(state.index(), true);
@@ -4009,18 +4006,23 @@ mod modal_trit_draft_tests {
             is_must,
             reaches_must: matches!(target, Trit::True),
             reaches_may: !matches!(target, Trit::False),
+            passes_must: true,
+            passes_may: true,
         }
     }
 
-    /// [`ctrl_step`] with every edge inside the guard, so the edges themselves say whether
-    /// the controller may wait.
+    /// The same edge where the guard's other filters surely let it through, surely do not, or
+    /// may (a hyper-must edge whose members differ).
+    fn filtered(edge: EdgeFacts, passes: Trit) -> EdgeFacts {
+        EdgeFacts {
+            passes_must: matches!(passes, Trit::True),
+            passes_may: !matches!(passes, Trit::False),
+            ..edge
+        }
+    }
+
     fn core(kind: ModalKind, control: Control, edges: &[EdgeFacts]) -> Trit {
-        let env = |must: bool| {
-            edges
-                .iter()
-                .any(|e| !e.controllable && (e.is_must || !must))
-        };
-        ctrl_step(kind, control, edges, (env(true), env(false)))
+        ctrl_step(kind, control, edges, false)
     }
 
     fn bv(bits: &[bool]) -> BitVec<usize, Lsb0> {
@@ -4252,7 +4254,7 @@ mod modal_trit_draft_tests {
                 let poss_t = !env().any(|e| e.is_must && !not_false(e))
                     && (possible_label
                         || if is_box {
-                            !sure_ctrl || env().next().is_some()
+                            !sure_ctrl || env().any(not_false)
                         } else {
                             !sure_ctrl && env().any(not_false)
                         });
@@ -4273,7 +4275,8 @@ mod modal_trit_draft_tests {
                 let some_ctrl = ctrl().next().is_some();
                 let (trapped_surely, trapped_possibly) = match kind {
                     ModalKind::Diamond => (
-                        sure_ctrl && env().next().is_none(),
+                        // An environment move that may be there is a way into φ when it is good.
+                        sure_ctrl && env().all(def_true),
                         some_ctrl && !env().any(|e| e.is_must),
                     ),
                     ModalKind::Box => (
@@ -4363,16 +4366,18 @@ mod modal_trit_draft_tests {
     /// mununu#1519 / mununu#1521: a definite answer of the 3-valued step of a player is the answer
     /// of the 2-valued step on every model the edges stand for: each may-only edge there or not,
     /// each undecided target good or bad. Every state of up to three edges over two controllable
-    /// labels, for the four operators. With every edge a must-edge and every target decided the
-    /// two are equal, so nothing is withheld on a 2-valued model.
+    /// labels, each of the controller's passing the guard's other filters or not (mununu#1538),
+    /// for the four operators. With every edge a must-edge and every target decided the two are
+    /// equal, so nothing is withheld on a 2-valued model.
     #[test]
     fn x1521_a_definite_ctrl_step_is_the_step_of_every_completion() {
-        // (controllable, label, target good) of the edges that are there. The law as the rulings
-        // word it, on one model: the box and the diamond of the controller, and the
-        // environment's two as their negations on the complement.
-        fn sharp(kind: ModalKind, control: Control, edges: &[(bool, usize, bool)]) -> bool {
+        // (controllable, label, target good, passes the filters) of the edges that are there. The
+        // law as the rulings word it, on one model: the box and the diamond of the controller,
+        // and the environment's two as their negations on the complement.
+        type Edge = (bool, usize, bool, bool);
+        fn sharp(kind: ModalKind, control: Control, edges: &[Edge]) -> bool {
             if control == Control::Environment {
-                let complement: Vec<_> = edges.iter().map(|e| (e.0, e.1, !e.2)).collect();
+                let complement: Vec<_> = edges.iter().map(|e| (e.0, e.1, !e.2, e.3)).collect();
                 let dual = match kind {
                     ModalKind::Box => ModalKind::Diamond,
                     ModalKind::Diamond => ModalKind::Box,
@@ -4381,8 +4386,8 @@ mod modal_trit_draft_tests {
             }
             let ctrl = || edges.iter().filter(|e| e.0);
             let env = || edges.iter().filter(|e| !e.0);
-            let label = ctrl().any(|e| ctrl().filter(|o| o.1 == e.1).all(|o| o.2));
-            let none = ctrl().next().is_none();
+            let label = ctrl().any(|e| ctrl().filter(|o| o.1 == e.1).all(|o| o.2 && o.3));
+            let none = !ctrl().any(|e| e.3);
             let moves = env().next().is_some();
             env().all(|e| e.2)
                 && match kind {
@@ -4391,13 +4396,22 @@ mod modal_trit_draft_tests {
                 }
         }
         let mut types: Vec<EdgeFacts> = Vec::new();
-        for (controllable, label) in [(false, 0), (true, 0), (true, 1)] {
+        for (controllable, label, passes) in [
+            (false, 0, Trit::True),
+            (false, 0, Trit::False),
+            (true, 0, Trit::True),
+            (true, 0, Trit::False),
+            (true, 0, Trit::Unknown),
+            (true, 1, Trit::True),
+            (true, 1, Trit::False),
+        ] {
             for is_must in [true, false] {
                 for target in [Trit::True, Trit::Unknown, Trit::False] {
-                    types.push(EdgeFacts {
+                    let edge = EdgeFacts {
                         label,
                         ..edge(controllable, is_must, target)
-                    });
+                    };
+                    types.push(filtered(edge, passes));
                 }
             }
         }
@@ -4412,24 +4426,30 @@ mod modal_trit_draft_tests {
                 .filter(|i| *i < n)
                 .map(|i| types[i])
                 .collect();
-            let mut models: Vec<Vec<(bool, usize, bool)>> = vec![Vec::new()];
+            let mut models: Vec<Vec<Edge>> = vec![Vec::new()];
             for e in &edges {
-                let mut options: Vec<Option<bool>> = Vec::new();
+                let either = |surely: bool, possibly: bool| {
+                    [(possibly, true), (!surely, false)]
+                        .into_iter()
+                        .filter_map(|(there, value)| there.then_some(value))
+                };
+                let mut options: Vec<Option<(bool, bool)>> = Vec::new();
                 if !e.is_must {
                     options.push(None);
                 }
-                if e.reaches_may {
-                    options.push(Some(true));
-                }
-                if !e.reaches_must {
-                    options.push(Some(false));
+                for good in either(e.reaches_must, e.reaches_may) {
+                    for passes in either(e.passes_must, e.passes_may) {
+                        options.push(Some((good, passes)));
+                    }
                 }
                 models = models
                     .into_iter()
                     .flat_map(|m| {
                         options.iter().map(move |o| {
                             let mut m = m.clone();
-                            m.extend(o.map(|good| (e.controllable, e.label, good)));
+                            m.extend(
+                                o.map(|(good, passes)| (e.controllable, e.label, good, passes)),
+                            );
                             m
                         })
                     })
@@ -4455,6 +4475,64 @@ mod modal_trit_draft_tests {
             }
         }
         assert!(definite > weaker, "{definite} decided, {weaker} withheld");
+    }
+
+    /// mununu#1538 — where a label stands for the moves of both players, a definite answer is
+    /// never contradicted by [`ctrl_step`] under any split: each edge the controller's or the
+    /// environment's. Every state of up to three must- or may-edges, in or out of the filters.
+    #[test]
+    fn x1538_a_step_of_both_players_is_the_step_of_every_split() {
+        let mut types: Vec<EdgeFacts> = Vec::new();
+        for passes in [Trit::True, Trit::Unknown, Trit::False] {
+            for is_must in [true, false] {
+                for target in [Trit::True, Trit::Unknown, Trit::False] {
+                    types.push(filtered(edge(true, is_must, target), passes));
+                }
+            }
+        }
+        let n = types.len();
+        let (mut decided, mut total) = (0, 0);
+        for (a, b, c) in
+            (0..=n).flat_map(|a| (a..=n).flat_map(move |b| (b..=n).map(move |c| (a, b, c))))
+        {
+            let edges: Vec<EdgeFacts> = [a, b, c]
+                .into_iter()
+                .filter(|i| *i < n)
+                .map(|i| types[i])
+                .collect();
+            for kind in [ModalKind::Box, ModalKind::Diamond] {
+                for control in [Control::Controllable, Control::Environment] {
+                    let answer = step_of_both_players(kind, control, &edges);
+                    total += 1;
+                    if answer == Trit::Unknown {
+                        continue;
+                    }
+                    decided += 1;
+                    for split in 0u32..(1 << edges.len()) {
+                        let split: Vec<EdgeFacts> = edges
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| EdgeFacts {
+                                controllable: split >> i & 1 == 1,
+                                ..*e
+                            })
+                            .collect();
+                        // [`ctrl_step`] may withhold an answer on may-edges; it may not differ.
+                        let of_the_split = core(kind, control, &split);
+                        let sharp = split.iter().all(|e| {
+                            e.is_must
+                                && e.reaches_must == e.reaches_may
+                                && e.passes_must == e.passes_may
+                        });
+                        assert!(
+                            of_the_split == answer || (of_the_split == Trit::Unknown && !sharp),
+                            "{kind:?} {control:?}: {answer:?}, {of_the_split:?} on {split:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(decided > 100 && decided < total, "{decided} of {total}");
     }
 
     // ---- Integration tests: through a real KMTS Clts + EvalContext ----

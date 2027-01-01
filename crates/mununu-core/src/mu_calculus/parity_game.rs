@@ -27,9 +27,10 @@
 //! 3. A projection helper to convert the game-level strategy into a
 //!    plant-level Mealy controller (state space = `(plant_state, formula_node)`).
 //!
-//! Which player moves at a step with a `ctrl` guard is `mu_calculus::ctrl_step`'s. The rest of a
-//! modal guard filters the transitions exactly per the mu-calculus semantics: label-name set (`Guard::labels`), and current/next state-variable filters
-//! (`Guard::current` / `Guard::next`). The matching mirrors
+//! Which player moves at a step with a `ctrl` guard, and what the rest of the guard asks of whom,
+//! is `mu_calculus::ctrl_step`'s. Without `ctrl` the rest of a modal guard filters the
+//! transitions exactly per the mu-calculus semantics: label-name set (`Guard::labels`), and
+//! current/next state-variable filters (`Guard::current` / `Guard::next`). The matching mirrors
 //! `mu_calculus::evaluator::guard_matches`.
 
 use std::collections::{HashMap, HashSet};
@@ -38,6 +39,7 @@ use bitvec::prelude::{BitVec, Lsb0};
 
 use crate::clts::{Clts, DefaultLabelIdx, DefaultStateIdx, StateId};
 
+use super::ctrl_step::Choice;
 use super::{
     Control, Environment, Formula, FormulaVarId, ModalKind, Node, NodeId,
     guard_matches_labels_and_vars,
@@ -48,9 +50,9 @@ use super::{
 pub struct Position {
     pub state: usize,
     pub node: NodeId,
-    /// `0` for a position of the formula. At a step with a `ctrl` guard whose state has
-    /// controllable moves a label is chosen first ([`WAIT`], or `k` for the `k`-th controllable
-    /// label of the state, from 1), and the position that follows carries the choice: there the
+    /// `0` for a position of the formula. At a step with a `ctrl` guard whose state leaves the
+    /// controller a choice a label is chosen first ([`WAIT`], or `k` for the `k`-th label the
+    /// guard lets it choose, from 1, in the order of `ctrl_step::Choice::labels`), and the position that follows carries the choice: there the
     /// other player answers with one of the environment's moves or with a transition under that
     /// label. The controller chooses and the environment answers at `ctrl = controllable`; at
     /// `ctrl = environment`, the negation, the two are exchanged.
@@ -165,7 +167,7 @@ pub fn build_parity_game(
 
     // A position plays one step, so a step bound is written out first (mununu#1519: it was not
     // read, and `steps <= 2` was played as one step). The binders keep their identifiers.
-    let nnf_formula = super::nnf::with_steps_written_out(formula, clts.state_count());
+    let nnf_formula = super::nnf::with_steps_written_out(formula, clts.state_count(), |_| true);
     let formula = &nnf_formula;
 
     let mut game = ParityGame {
@@ -402,7 +404,9 @@ fn expand_position(
                     // every answer into φ is every environment move and every outcome of the
                     // chosen label into φ. The winner at the initial state is held to the
                     // evaluator's answer on every one-step model and the four operators by
-                    // `x1521_every_reader_gives_the_four_operators_one_meaning` (`tests/ctxdsl`).
+                    // `x1521_every_reader_gives_the_four_operators_one_meaning`, and with the
+                    // other filters by `x1538_the_filters_limit_only_the_controllers_choice`
+                    // (`tests/ctxdsl`).
                     let (chooser, answerer, of_the_chooser) = match (guard.control, kind) {
                         (Control::Environment, ModalKind::Diamond) => {
                             (Player::Adam, Player::Eve, ModalKind::Box)
@@ -412,40 +416,34 @@ fn expand_position(
                         }
                         (_, kind) => (Player::Eve, Player::Adam, *kind),
                     };
-                    let step = |transition: &crate::clts::Transition<
-                        DefaultStateIdx,
-                        DefaultLabelIdx,
-                    >| Position {
-                        state: transition.target().index(),
-                        node: *target,
-                        choice: 0,
-                    };
-                    let mut env_targets: Vec<Position> = Vec::new();
-                    // The controllable labels of the state inside the guard, in the plant's
-                    // order, each with the targets of its transitions.
-                    let mut labels: Vec<(Vec<usize>, Vec<Position>)> = Vec::new();
-                    let mut waits = false;
-                    for transition in clts.outgoing(state_id) {
-                        let controllable = transition.is_controllable(clts);
-                        waits |= !controllable;
-                        if !guard_matches_labels_and_vars(state_id, transition, guard, clts) {
-                            continue;
-                        }
-                        if !controllable {
-                            env_targets.push(step(transition));
-                            continue;
-                        }
-                        let key = transition.label_key();
-                        match labels.iter_mut().find(|(k, _)| *k == key) {
-                            Some((_, targets)) => targets.push(step(transition)),
-                            None => labels.push((key, vec![step(transition)])),
-                        }
+                    if let Some(holds) =
+                        super::ctrl_step::not_asked_here(*kind, guard, state_id, clts)
+                    {
+                        set_terminal(game, pos_idx, holds);
+                        return;
                     }
+                    let Choice {
+                        labels,
+                        chooses,
+                        environment,
+                    } = Choice::at(state_id, guard, clts);
+                    let outgoing = clts.outgoing(state_id);
+                    let steps = |moves: &[usize]| -> Vec<Position> {
+                        moves
+                            .iter()
+                            .filter_map(|i| outgoing.get(*i))
+                            .map(|transition| Position {
+                                state: transition.target().index(),
+                                node: *target,
+                                choice: 0,
+                            })
+                            .collect()
+                    };
+                    let env_targets = steps(&environment);
                     let may_wait = super::ctrl_step::may_leave_it_to_the_environment(
                         of_the_chooser,
-                        !labels.is_empty(),
-                        !env_targets.is_empty(),
-                        waits,
+                        chooses,
+                        !environment.is_empty(),
                     );
                     let answers: Option<Vec<Position>> = match pos.choice {
                         // Nothing to choose between: the step is the environment's.
@@ -456,7 +454,7 @@ fn expand_position(
                             let chosen = usize::try_from(k)
                                 .ok()
                                 .and_then(|k| labels.get(k.wrapping_sub(1)))
-                                .map(|(_, targets)| targets.clone())
+                                .map(|(_, moves)| steps(moves))
                                 .unwrap_or_default();
                             Some(env_targets.into_iter().chain(chosen).collect())
                         }

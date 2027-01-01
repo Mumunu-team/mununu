@@ -285,9 +285,8 @@ fn strategy_extraction_declines_a_combinational_output_target() {
 /// two steps written out. No state of a design can wait or be without a step, so the two kinds
 /// are one here, and the environment's operator is the negation of the controller's.
 ///
-/// Under a `constraint` that leaves an environment input without a legal answer, both kinds are
-/// false for the controller. Nothing here says that this is the right answer under an
-/// assumption about the environment; it says what the operator is.
+/// An input of the environment that the controller cannot answer within the `constraint` lines is
+/// no step at all (mununu#1537), for both kinds.
 #[test]
 fn x1521_a_step_of_a_design_is_the_environments_move_then_the_controllers() {
     use mununu_core::clts::{Clts, DefaultLabelIdx, DefaultStateIdx, LabelControllability};
@@ -365,10 +364,10 @@ fn x1521_a_step_of_a_design_is_the_environments_move_then_the_controllers() {
     let assumed = format!("{CTRL_INIT0}8 not 1 3\n9 constraint 8\n");
     for operator in ctrl {
         let answer = verdict(&assumed, &format!("{operator} (st == 1)"));
-        assert_eq!(answer, ExactVerdict::Violated, "{operator}");
+        assert_eq!(answer, ExactVerdict::Holds, "{operator}");
     }
     for operator in environment {
         let answer = verdict(&assumed, &format!("{operator} (st == 0)"));
-        assert_eq!(answer, ExactVerdict::Holds, "{operator}");
+        assert_eq!(answer, ExactVerdict::Violated, "{operator}");
     }
 }

@@ -17,6 +17,7 @@ mod exact_two_player_rtl;
 mod exact_two_player_strategy;
 mod fair_cycle_l2s;
 mod fault_adversary;
+mod game_constraints_1537;
 mod kmts_two_player_game;
 mod m3_5_failure_subgame;
 mod predicate_3valued_atom_binding;

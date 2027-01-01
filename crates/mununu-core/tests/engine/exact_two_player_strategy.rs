@@ -19,8 +19,8 @@
 //! - `edn` mode-controllable   : unrealizable — the counterstrategy forces only ENVIRONMENT inputs.
 
 use mununu_core::adapter::btor2::symbolic_bitblast::{
-    TwoPlayerStrategy, exact_env_positional_strategy, exact_two_player_strategy,
-    game_sound_posture_model,
+    PositionalStrategy, TwoPlayerStrategy, exact_env_positional_strategy,
+    exact_two_player_strategy, game_sound_posture_model,
 };
 
 // A reset-artifact game: `st' = rst ? 0 : c` (active-high async reset). controllable = {c}. With `rst`
@@ -183,8 +183,10 @@ fn environment_counterstrategy_positional_move() {
 }
 
 /// Reduction on real RTL: with EVERY input controllable, the game is Moore everywhere (no environment to
-/// react to), so the controller Mealy strategy projects to a positional one that EQUALS the 1-player
-/// `exact_env_positional_strategy`. Cross-checks the game extractor against the 1-player extractor on the
+/// react to), so the controller Mealy strategy projects to a positional one with the rows and ranks of
+/// the 1-player `exact_env_positional_strategy`. A 1-player row has the inputs that every good move
+/// agrees on; a game's row also picks a value where those are not enough to make the move
+/// (mununu#1537), so it holds the 1-player row and can be longer. Cross-checks the game extractor against the 1-player extractor on the
 /// OpenTitan boot FSM.
 #[test]
 fn edn_all_controllable_projects_to_one_player() {
@@ -196,10 +198,27 @@ fn edn_all_controllable_projects_to_one_player() {
     let TwoPlayerStrategy::ControllerStrategy(m) = strat else {
         panic!("all-controllable: the handshake is reachable ⇒ a controller strategy");
     };
+    let game = m
+        .as_positional()
+        .expect("no environment input to react to ⇒ positional");
+    assert_eq!(game.state_register, one.state_register);
+    let rows = |s: &PositionalStrategy| -> Vec<(u128, u32)> {
+        s.entries.iter().map(|e| (e.state_value, e.rank)).collect()
+    };
+    assert_eq!(rows(&game), rows(&one));
+    let mut longer = Vec::new();
+    for (g, o) in game.entries.iter().zip(&one.entries) {
+        for (input, value) in &o.forced_inputs {
+            assert_eq!(g.forced_inputs.get(input), Some(value), "{g:?} {o:?}");
+        }
+        if g.forced_inputs != o.forced_inputs {
+            longer.push(g.state_value);
+        }
+    }
     assert_eq!(
-        m.as_positional(),
-        Some(one),
-        "all-controllable Mealy strategy projects to the 1-player positional strategy"
+        longer,
+        [353],
+        "the one state whose good moves share too little"
     );
 }
 

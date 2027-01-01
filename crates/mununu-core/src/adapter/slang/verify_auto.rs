@@ -8064,6 +8064,86 @@ fn row_without_fault_site_note(rows: &[String], label: &str) -> VerificationNote
     }
 }
 
+/// The registers the posture corrupts in the cone of `formula`, over the injected model.
+fn corrupted_in_the_cone<'a>(
+    file: &crate::adapter::btor2::ast::Btor2File,
+    formula: &crate::mu_calculus::Formula,
+    applied: &'a crate::adapter::btor2::fault::FaultApplied,
+) -> Vec<&'a str> {
+    let cone = crate::adapter::btor2::fault::coi_states(file, &formula_atom_registers(formula));
+    applied
+        .injected
+        .iter()
+        .map(|i| i.register.as_str())
+        .filter(|r| cone.contains(*r))
+        .collect()
+}
+
+/// The note kind of [`note_reached_under_faults`].
+pub(crate) const REACHED_UNDER_FAULTS: &str = "holds-with-injected-faults";
+
+/// mununu#1539 — a row that asks whether something can be reached (a `cover`, `EF p`) is decided on
+/// the design with the injected faults, and its `holds` stands, also the strict one. Each such row
+/// whose cone has a corrupted register gets a note that reaching the state may need a fault.
+///
+/// One note per row, rebuilt on every call, so the single engine and the planner (on the merged
+/// report, before and after the re-plan) can both ask. Reads the verdicts and changes none.
+// SOUNDNESS: the injected design has every run of the design and more, so the `holds` is about the
+// design with the faults and need not carry over to the design. No second run tells which; the
+// note says "may". Cases: `x1539_a_state_reached_under_faults_is_noted`.
+fn note_reached_under_faults(
+    report: &mut AutoVerifyReport,
+    model_btor2: &str,
+    applied: &crate::adapter::btor2::fault::FaultApplied,
+) {
+    report.notes.retain(|n| n.kind != REACHED_UNDER_FAULTS);
+    if applied.injected.is_empty() {
+        return;
+    }
+    let model = crate::adapter::btor2::parser::parse(model_btor2);
+    for p in &report.properties {
+        if !matches!(p.outcome, VerifyOutcome::Holds) {
+            continue;
+        }
+        let formula = crate::mu_calculus::parser::parse(&p.formula);
+        let corrupted = match (&model, &formula) {
+            (Ok(_), Ok(formula)) if !formula.asks_for_some_step() => continue,
+            (Ok(model), Ok(formula)) => corrupted_in_the_cone(model, formula, applied),
+            // A cover whose cone cannot be read: every register of the posture may be in it.
+            _ if p.kind == SvaKind::Cover => applied
+                .injected
+                .iter()
+                .map(|i| i.register.as_str())
+                .collect(),
+            _ => continue,
+        };
+        if corrupted.is_empty() {
+            continue;
+        }
+        let registers = corrupted
+            .iter()
+            .map(|r| format!("`{r}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        report.notes.push(VerificationNote {
+            kind: REACHED_UNDER_FAULTS.to_string(),
+            level: NoteLevel::ScopeCaveat,
+            summary: format!(
+                "`{}` holds on the design with injected faults (`{}`), and reaching the state it \
+                 asks for may need one: a fault can write any value to {registers}",
+                p.name, applied.label
+            ),
+            detail: "The HOLDS and its strict reading are for the run that was asked for, faults \
+                     included. To know whether the design gets there by itself, run the same \
+                     property without `--fault` / `--fault-model` (on the API, without `faults` / \
+                     `fault_model`)."
+                .to_string(),
+            items: corrupted.iter().map(|r| r.to_string()).collect(),
+            property: Some(p.name.clone()),
+        });
+    }
+}
+
 /// mununu#1526 — take from the engines the rows that the faults of the posture could make true:
 /// an alternating property with a `<>` whose cone holds a corrupted register (`AG EF idle`). The
 /// fault may write any value, so "some run gets there" can hold by the fault alone. Each is a
@@ -8077,7 +8157,7 @@ fn row_without_fault_site_note(rows: &[String], label: &str) -> VerificationNote
 /// | safety, bounded response (`nu`, no `mu`) | yes |
 /// | response (`AG (a -> AF b)`: `mu` under `nu`, every step a `[]`) | yes: a fault can only break it |
 /// | `AG EF p`, `AG (a -> EF b)`, and the same written with `!` | no |
-/// | a reachability question (`EF p`, a `cover`) | yes: the answer is for the design with the faults |
+/// | a reachability question (`EF p`, a `cover`) | yes: the answer is for the design with the faults, and a `holds` gets a note ([`note_reached_under_faults`]) |
 /// | any, with no corrupted register in the cone, or with a budget of 0 | yes |
 // SOUNDNESS: the injected design has every run of the design and more, so a `holds` of a formula
 // that asks for some step does not carry over to the design; a `holds` of one that speaks of
@@ -8108,14 +8188,7 @@ fn withhold_rows_the_fault_could_restore(
         if formula.alternation_depth() < 2 || !formula.asks_for_some_step() {
             return true;
         }
-        let cone =
-            crate::adapter::btor2::fault::coi_states(&file, &formula_atom_registers(&formula));
-        let hit: Vec<&str> = applied
-            .injected
-            .iter()
-            .map(|i| i.register.as_str())
-            .filter(|r| cone.contains(*r))
-            .collect();
+        let hit = corrupted_in_the_cone(&file, &formula, applied);
         if hit.is_empty() {
             return true;
         }
@@ -9837,6 +9910,10 @@ pub(crate) fn finish_fault_posture(
     );
     // The posture's own finding is the same fact, and reported the same way.
     withhold_vacuous_passes(report);
+    // mununu#1539 — last, on the verdicts that ship.
+    if let Some(applied) = prepared.fault.as_ref() {
+        note_reached_under_faults(report, &prepared.btor2, applied);
+    }
     refresh_coverage_summary(report);
     refresh_vacuity_notes(report);
 }
@@ -11644,6 +11721,10 @@ pub(crate) fn verify_auto_impl(
     }
     report.notes.extend(rescue_notes);
     report.notes.extend(exact_skip_notes);
+    // mununu#1539 — a cover or `EF` row that holds under the fault posture.
+    if let Some(applied) = fault.as_ref() {
+        note_reached_under_faults(&mut report, &btor2, applied);
+    }
     // mununu#1332 — last: `exact-skip-rescue` and `dropped-immediate-assume` joined after
     // `build_notes`, and the former says a definite verdict transfers to the RTL.
     defer_transfer_claims_to_the_caveats(&mut report.notes);
@@ -22110,6 +22191,173 @@ module uart_tx(); endmodule"#;
                         row.outcome
                     );
                 }
+            }
+        }
+    }
+
+    /// mununu#1539 — which rows that hold under a fault posture get the note: one that asks for some
+    /// step and reads a corrupted register, whatever its kind. The verdict stays, asking twice
+    /// writes one note, and its level is one that `verdict.notes` carries.
+    #[test]
+    fn x1539_a_state_reached_under_faults_is_noted() {
+        use crate::adapter::btor2::fault::FaultPosture;
+        const MODEL: &str = "1 sort bitvec 1\n2 zero 1\n3 input 1 go\n4 state 1 st\n\
+                             5 init 1 4 2\n6 next 1 4 3\n7 state 1 seen\n8 init 1 7 2\n\
+                             9 next 1 7 4\n10 state 1 other\n11 init 1 10 2\n12 next 1 10 3\n";
+        let holds = VerifyOutcome::Holds;
+        let violated = VerifyOutcome::Violated { false_cells: 1 };
+        // (kind, formula, outcome, whether a run with injections notes it)
+        let rows = [
+            (
+                SvaKind::Cover,
+                "mu X. ((st == 1) || <> X)",
+                holds.clone(),
+                true,
+            ),
+            (
+                SvaKind::Cover,
+                "mu X. ((seen == 1) || <> X)",
+                holds.clone(),
+                true,
+            ),
+            (
+                SvaKind::Assert,
+                "mu X. ((st == 1) || <> X)",
+                holds.clone(),
+                true,
+            ),
+            (
+                SvaKind::Assert,
+                "!(nu X. ((!(st == 1)) && [] X))",
+                holds.clone(),
+                true,
+            ),
+            (
+                SvaKind::Cover,
+                "mu X. ((other == st) || <> X)",
+                holds.clone(),
+                true,
+            ),
+            (
+                SvaKind::Cover,
+                "mu X. ((other == 1) || <> X)",
+                holds.clone(),
+                false,
+            ),
+            (SvaKind::Cover, "mu X. ((st == 1) || <> X)", violated, false),
+            (
+                SvaKind::Assert,
+                "nu X. ((st != 1) && [] X)",
+                holds.clone(),
+                false,
+            ),
+            (
+                SvaKind::Assert,
+                "nu X. (((!(st == 1)) || (mu Y. ((st == 0) || [] Y))) && [] X)",
+                holds,
+                false,
+            ),
+        ];
+        for (selection, injects) in [("st:unbounded", true), ("st:1", true), ("st:0", false)] {
+            let posture = FaultPosture::parse(&[selection.to_string()], None, 0)
+                .expect("parses")
+                .expect("a posture");
+            let extraction = crate::adapter::slang::translate::TranslationReport::default();
+            let (model, applied) =
+                apply_fault_posture(MODEL, &extraction, &posture).expect("applies");
+            let mut report = AutoVerifyReport {
+                properties: rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (kind, formula, outcome, _))| {
+                        let mut row = unasked_row(
+                            format!("r{i}"),
+                            None,
+                            *kind,
+                            formula.to_string(),
+                            String::new(),
+                        );
+                        row.outcome = outcome.clone();
+                        row
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            note_reached_under_faults(&mut report, &model, &applied);
+            note_reached_under_faults(&mut report, &model, &applied);
+            let noted: Vec<String> = report
+                .notes
+                .iter()
+                .map(|n| n.property.clone().expect("a row"))
+                .collect();
+            let expected: Vec<String> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, (.., noted))| *noted && injects)
+                .map(|(i, _)| format!("r{i}"))
+                .collect();
+            assert_eq!(noted, expected, "{selection}");
+            for (row, (_, _, outcome, _)) in report.properties.iter().zip(&rows) {
+                assert_eq!(row.outcome.label(), outcome.label(), "{selection}");
+            }
+            for note in &report.notes {
+                assert_eq!(note.level, NoteLevel::ScopeCaveat);
+                assert_eq!(note.items, ["st"], "{note:?}");
+                assert!(note.summary.contains("may need one"), "{note:?}");
+            }
+        }
+    }
+
+    /// mununu#1539 — the design of the report, on the real lift, for every engine choice: the state
+    /// that only a fault reaches is `holds` with the note, and a run with no fault says
+    /// `violated` and has none.
+    #[test]
+    #[ignore = "requires slang + sv2v + Yosys + z3 (use the mununu-sva docker image); run with --ignored"]
+    fn e2e_x1539_a_cover_reached_by_a_fault_holds_with_a_note() {
+        use crate::adapter::btor2::fault::FaultPosture;
+        const DESIGN: &str = "\
+module fc(input logic clk, input logic rst_n, input logic go, output logic [1:0] st);
+  always_ff @(posedge clk) if (!rst_n) st <= 2'd0; else if (go) st <= (st == 2'd2) ? 2'd0 : st + 2'd1;
+  c_bad: cover property (@(posedge clk) disable iff (!rst_n) st == 2'd3);
+endmodule
+";
+        for (portfolio, exact_symbolic, symbolic_engine) in [
+            (Some(PortfolioMode::Sequential), false, false),
+            (Some(PortfolioMode::Parallel), false, false),
+            (None, true, false),
+            (None, false, true),
+            (None, false, false),
+        ] {
+            for (fault, outcome, notes) in [(Some("st:1"), "holds", 1), (None, "violated", 0)] {
+                let opts = VerifyAutoOptions {
+                    portfolio,
+                    exact_symbolic,
+                    symbolic_engine,
+                    faults: fault.and_then(|f| {
+                        FaultPosture::parse(&[f.to_string()], None, 2).expect("parses")
+                    }),
+                    resets: vec![("rst_n".to_string(), 1)],
+                    ..Default::default()
+                };
+                let report = verify_auto(
+                    &[("fc.sv".to_string(), DESIGN.to_string())],
+                    &YosysOptions {
+                        top: Some("fc".to_string()),
+                        ..Default::default()
+                    },
+                    &opts,
+                )
+                .expect("verify_auto runs");
+                let at = format!(
+                    "{portfolio:?} exact {exact_symbolic} symbolic {symbolic_engine} {fault:?}"
+                );
+                assert_eq!(report.properties[0].outcome.label(), outcome, "{at}");
+                let found = report
+                    .notes
+                    .iter()
+                    .filter(|n| n.kind == REACHED_UNDER_FAULTS)
+                    .count();
+                assert_eq!(found, notes, "{at}");
             }
         }
     }

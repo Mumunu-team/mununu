@@ -633,8 +633,10 @@ pub enum ModalKind {
 /// Controllability guard applied to modalities.
 ///
 /// - `All`: no controllability distinction (all transitions treated equally)
-/// - `Controllable`: system perspective — all uncontrollable must satisfy, some controllable must
-/// - `Environment`: environment perspective (dual of Controllable) — some uncontrollable satisfies OR all controllable satisfy
+/// - `Controllable`: a step the controller brings about, whatever the environment does
+/// - `Environment`: the negation of the controller's other operator
+///
+/// What the two mean, with the other filters of the guard: [`ctrl_step`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Control {
     #[default]
@@ -724,11 +726,12 @@ impl FormulaBuilder {
 /// Returns `true` if `transition` passes the label and state-variable sub-filters
 /// of `guard`.
 ///
-/// This is the common "phase 2–4" filter shared by:
+/// This is the common "phase 2–4" filter of a step with `ctrl = all`, shared by:
 /// - `evaluator::EvalContext::guard_matches`;
 /// - the modal positions of [`parity_game`].
 ///
-/// Which player owns a transition is not a filter on it: [`ctrl_step`] reads it.
+/// At a step of a player the filters limit the controller's choice only, so an environment move
+/// is there whether or not it passes them: [`ctrl_step`] reads the parts below.
 ///
 /// Checks performed (in order):
 /// 1. **Label-name filter**: the transition must carry AT LEAST ONE of the names in
@@ -756,63 +759,79 @@ where
     S: IdStorage,
     L: IdStorage,
 {
-    // 1. Label-name filter: the transition carries at least one of the guard's labels
-    //    (any-of; mununu#590).
-    if !guard.labels.is_empty() {
-        let found = guard.labels.iter().any(|wanted| {
+    state_condition_holds(source, guard, clts) && move_passes_the_filters(transition, guard, clts)
+}
+
+/// The filters of a guard that are about a move: its labels and the condition on its target
+/// (`labels`, `req_next`, `forb_next`).
+pub(crate) fn move_passes_the_filters<S, L>(
+    transition: &Transition<S, L>,
+    guard: &Guard,
+    clts: &Clts<S, L>,
+) -> bool
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    label_filter_passes(transition, guard, clts)
+        && variables_pass(transition.target(), &guard.next, clts)
+}
+
+/// The label filter of a guard: the transition carries at least one of its labels (any-of;
+/// mununu#590), or the guard names none.
+pub(crate) fn label_filter_passes<S, L>(
+    transition: &Transition<S, L>,
+    guard: &Guard,
+    clts: &Clts<S, L>,
+) -> bool
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    guard.labels.is_empty()
+        || guard.labels.iter().any(|wanted| {
             transition.labels().iter().any(|label_id| {
                 clts.label_bitset(*label_id)
                     .is_some_and(|bitset| bitset.test(wanted.as_str()))
             })
-        });
-        if !found {
-            return false;
-        }
-    }
+        })
+}
 
-    // 2. Current-state variable filter.
-    if !guard.current.required.is_empty() || !guard.current.forbidden.is_empty() {
-        let state_vars = clts.state_variable_bitset(source);
-        if guard
-            .current
-            .required
-            .iter()
-            .any(|var| !state_vars.contains(var.as_str()))
-        {
-            return false;
-        }
-        if guard
-            .current
+/// The condition of a guard on the state the step starts in (`req_cur`, `forb_cur`).
+pub(crate) fn state_condition_holds<S, L>(
+    source: StateId<S>,
+    guard: &Guard,
+    clts: &Clts<S, L>,
+) -> bool
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    variables_pass(source, &guard.current, clts)
+}
+
+/// Every required name is a variable of `state` and no forbidden one is.
+pub(crate) fn variables_pass<S, L>(
+    state: StateId<S>,
+    condition: &VariableGuard,
+    clts: &Clts<S, L>,
+) -> bool
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    if condition.required.is_empty() && condition.forbidden.is_empty() {
+        return true;
+    }
+    let names = clts.state_variable_bitset(state);
+    condition
+        .required
+        .iter()
+        .all(|name| names.contains(name.as_str()))
+        && !condition
             .forbidden
             .iter()
-            .any(|var| state_vars.contains(var.as_str()))
-        {
-            return false;
-        }
-    }
-
-    // 3. Next-state variable filter.
-    if !guard.next.required.is_empty() || !guard.next.forbidden.is_empty() {
-        let target_vars = clts.state_variable_bitset(transition.target());
-        if guard
-            .next
-            .required
-            .iter()
-            .any(|var| !target_vars.contains(var.as_str()))
-        {
-            return false;
-        }
-        if guard
-            .next
-            .forbidden
-            .iter()
-            .any(|var| target_vars.contains(var.as_str()))
-        {
-            return false;
-        }
-    }
-
-    true
+            .any(|name| names.contains(name.as_str()))
 }
 
 #[cfg(test)]
