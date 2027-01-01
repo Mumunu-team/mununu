@@ -5922,8 +5922,8 @@ fn refuse_what_a_ticked_lift_does_not_carry(
                  model with one clock"
             ),
             Some(
-                "with `--merge-clock-domains` the clocks are taken to tick together, and every \
-                 verdict is for that case only",
+                "with `--merge-clock-domains` (API `lift.merge_clock_domains`) the clocks are \
+                 taken to tick together, and every verdict is for that case only",
             ),
         ));
     }
@@ -29911,8 +29911,10 @@ endmodule
             config_values: [("clk_a".to_string(), 0)].into(),
             ..base()
         };
+        // A merge remedy names the flag and the request key: the message is read on both surfaces.
+        let merge = "`--merge-clock-domains` (API `lift.merge_clock_domains`)";
         for (opts, needles) in [
-            (&fault, ["`--fault`", "--merge-clock-domains"]),
+            (&fault, ["`--fault`", merge]),
             (&reset, ["--reset clk_b", "stop that clock"]),
             (&pin, ["--pin clk_a", "stop that clock"]),
         ] {

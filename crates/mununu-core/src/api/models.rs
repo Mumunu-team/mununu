@@ -2355,7 +2355,8 @@ pub struct SvPlanResponse {
     pub bands: std::collections::BTreeMap<String, usize>,
     /// What the lift decided besides the model (mununu#1181, mununu#1189), as typed notes —
     /// `clock-domains-merged` and one note per clock with no driver the model can follow, when
-    /// `lift.merge_clock_domains` accepted them; `blackbox-cut` for the modules with no body, whose
+    /// `lift.merge_clock_domains` accepted them; `clocks-tick-independently` when the design has
+    /// several independent clocks and each ticks on its own (mununu#1487); `blackbox-cut` for the modules with no body, whose
     /// outputs are free; `control-slice` for the nets cut; `lift-override` for the sources replaced; `parameter-override` for the
     /// parameters set; `flop-stub` for a flop primitive the lift supplied a model for; `lift-retry`
     /// when the lift ran its script twice. Each says what it means for this result. Empty — and

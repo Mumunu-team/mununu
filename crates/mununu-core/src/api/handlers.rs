@@ -8562,18 +8562,24 @@ endmodule
         assert!(kinds.contains(&"design-not-lifted"), "{kinds:?}");
         assert!(!kinds.contains(&"abstraction-posture"), "{kinds:?}");
 
-        // The control: with its assertion the design reaches the lift, which refuses it.
-        let refusal = body(sv_verify_auto_handler_impl(request(
+        // The control: with its assertion the design reaches the lift, and the report names its
+        // two clocks (mununu#1487).
+        let answer = body(sv_verify_auto_handler_impl(request(
             &lift_of(TWO_CLOCKS, false),
             json!({}),
         )))
-        .expect_err("two clock domains without the opt-in");
-        assert!(refusal.contains("2 clock domains"), "{refusal}");
+        .expect("lifted, each clock ticking on its own");
+        assert_eq!(answer["properties"].as_array().map(Vec::len), Some(1));
+        assert!(answer["diagnostics"]["not_lifted"].is_null(), "{answer:#}");
+        assert_eq!(
+            answer["diagnostics"]["independent_clocks"],
+            json!(["clk_a", "clk_b"])
+        );
     }
 
-    /// The refusal the opt-in answers is unchanged on every route of the table: without the
-    /// opt-in each refuses the two-clock design, counting the domains and naming the flag its
-    /// own request takes (`lift.merge_clock_domains`).
+    /// Without the opt-in every route of the table but one refuses the two-clock design, naming
+    /// its clocks and the flag its own request takes (`lift.merge_clock_domains`). The one is
+    /// `sv/plan`: it plans `sv verify-auto`, which gives each clock its own tick (mununu#1487).
     #[test]
     #[ignore = "requires yosys-slang (mununu-sva docker image); run with --ignored"]
     fn e2e_x1181_without_the_opt_in_a_two_clock_design_is_still_refused() {
@@ -8581,13 +8587,20 @@ endmodule
         assert_eq!(rows.len(), 11, "the routes and modes of the reporting test");
         for (route, answer) in rows {
             let refusal = match answer {
+                Ok(plan) if route == "sv/plan" => {
+                    let notes = plan["lift_notes"].to_string();
+                    assert!(notes.contains("clocks-tick-independently"), "{plan:#}");
+                    continue;
+                }
+                Err(refusal) if route == "sv/plan" => panic!("{route}: refused: {refusal}"),
                 Err(refusal) => refusal,
                 Ok(response) => {
                     panic!("{route}: lifted two clock domains without the opt-in: {response:#}")
                 }
             };
             assert!(
-                refusal.contains("2 clock domains")
+                refusal.contains("clk_a")
+                    && refusal.contains("clk_b")
                     && refusal.contains("--merge-clock-domains")
                     && refusal.contains("lift.merge_clock_domains"),
                 "{route}: {refusal}"
