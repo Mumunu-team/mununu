@@ -2983,6 +2983,11 @@ this reading at any width. To get a verdict on a design whose divider is wider t
 declare the reset at the level of the RTL's reset branch; nothing else in the request changes
 the bound (a mununu limitation).
 
+**An enable that an input drives is read in the same way** (mununu#1510, the ruling of
+2026-12-31): under `if (go) st <= rst_n ? st + 1 : 0` with `--pin rst_n=0` the only value `st`
+can load is its reset value, so a `holds` is `unknown` with `held-in-reset`, whatever drives the
+enable and whatever else runs in the design. It was a `holds` unless a wide divider ran somewhere.
+
 **A tie an `assume` writes is the same tie** (mununu#1450). An applied assumption that holds a
 one-bit input at one value at every cycle is read as the pin it amounts to: `assume property
 (@(posedge clk) !rst_n);`, the same without a clocking event, `rst_n == 1'b0`, `rst_n != 1'b1`,
@@ -3129,8 +3134,7 @@ the same way; what they do with every other form is in the table
   at both levels; a tie that freezes a block the property does not read. These are rows of
   `x1410_held_in_reset_cases`.
 - **Open, reported as before (`holds`):** a design held in reset through logic the simulation
-  cannot fold (a comparison of two unknown words that are always equal), or through an enable
-  that a divider wider than 6 bits drives; the wrong level on `sv
+  cannot fold (a comparison of two unknown words that are always equal); the wrong level on `sv
   verify-liveness` and the `btor2` liveness verbs, which take no reset declaration and no pin;
   `btor2 game`.
 - **Withheld with no way to keep it:** a deliberate pin of a sub-block's reset at its active
