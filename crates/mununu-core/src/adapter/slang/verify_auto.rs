@@ -6041,6 +6041,10 @@ pub(crate) fn lift_sv(
         memory_range: lift.memory_range,
         replaced_sources: yosys_opts.replaced_sources.clone(),
         trace_names: crate::trace::TraceNames {
+            top: yosys_opts
+                .top
+                .clone()
+                .or_else(|| crate::adapter::yosys::lifted_top(&lift.flat_netlist_json)),
             aliases: crate::adapter::yosys::trace_aliases(&lift.flat_netlist_json),
             // mununu#1487 — a clock with a tick of its own stays in the trace: which clocks tick
             // at a step is part of the run.
