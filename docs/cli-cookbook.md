@@ -141,6 +141,16 @@ mununu --quiet sv cdc-lint rtl/top.sv --top top --reset rst_ni=low
 scripts/cdc_formal_sby.sh --top top --mode bmc --depth 20 rtl/top.sv
 ```
 
+## Verify a design on several independent clocks
+
+> Source of truth: [`per_clock_lift`](../crates/mununu-core/src/adapter/yosys/mod.rs) — surface: (CLI+API)
+
+`mununu sv verify-auto` needs no flag for it: each clock ticks on its own, so a HOLDS is for every relation the clocks can have, and each step of a counterexample names the clocks that tick. The scope and an example are in [`docs/verifying-rtl.md`](verifying-rtl.md) §"Several independent clocks". Run `sv cdc-lint` as well: the model has no metastability.
+
+```bash
+mununu --quiet sv verify-auto rtl/fifo.sv --reset rst_n=low --emit-testbench tb --replay
+```
+
 ## Gate CI on a SystemVerilog design's own assertions (machine-readable)
 
 > Source of truth: [`impl From<&AutoVerifyReport> for SvVerifyAutoResponse`](../crates/mununu-core/src/api/models.rs) — surface: (CLI+API)

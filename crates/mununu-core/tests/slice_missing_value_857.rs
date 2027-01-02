@@ -55,6 +55,7 @@ fn status(state: Vec<CexCellView>, inputs: Vec<CexCellView>, seed: &str) -> (Str
     let mut trace = Trace {
         kind: TraceKind::Attack,
         steps: vec![TraceStep {
+            ticks: None,
             cycle: 0,
             state,
             state_name: None,

@@ -1603,15 +1603,30 @@ fn safety_cases() -> Vec<SafetyCase> {
 #[test]
 #[ignore = "manual: external corpus: set MUNUNU_HWMCC_ARRAY_DIR to the HWMCC'20 btor2/array dir; run in mununu-sva"]
 fn wall_class_safety_on_memory() {
-    use mununu_core::adapter::btor2::parser::parse as parse_btor2;
-    use mununu_core::adapter::reach_portfolio::{
-        ReachOutcome, ReachVerdict, decide_reach_owned_only, decide_reach_portfolio,
-    };
     let Some(dir) = std::env::var_os("MUNUNU_HWMCC_ARRAY_DIR") else {
         eprintln!(
             "SKIPPED wall_class_safety_on_memory: set MUNUNU_HWMCC_ARRAY_DIR (HWMCC'20 btor2/array)."
         );
         return;
+    };
+    let rows = safety_cases()
+        .into_iter()
+        .map(|c| {
+            let path = std::path::Path::new(&dir).join(c.file);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: cannot read {}: {e}", c.name, path.display()));
+            (c, text)
+        })
+        .collect();
+    judge_safety_cases(rows);
+}
+
+/// Run `full` and `owned` on each case's model (`SafetyCase`, BTOR2 text with its `bad` node), print
+/// the table, and fail on a lever that contradicts the oracle or a case no lever decides.
+fn judge_safety_cases(rows: Vec<(SafetyCase, String)>) {
+    use mununu_core::adapter::btor2::parser::parse as parse_btor2;
+    use mununu_core::adapter::reach_portfolio::{
+        ReachOutcome, ReachVerdict, decide_reach_owned_only, decide_reach_portfolio,
     };
     fn cell(o: &ReachOutcome) -> String {
         match o.verdict {
@@ -1628,10 +1643,7 @@ fn wall_class_safety_on_memory() {
     println!("{}", "-".repeat(120));
     let mut violations = Vec::new();
     let mut undecided = Vec::new();
-    for c in safety_cases() {
-        let path = std::path::Path::new(&dir).join(c.file);
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{}: cannot read {}: {e}", c.name, path.display()));
+    for (c, text) in rows {
         let file = parse_btor2(&text).unwrap_or_else(|e| panic!("{}: parse: {e:?}", c.name));
         let full = decide_reach_portfolio(&file);
         let owned = decide_reach_owned_only(&file, 60_000);
@@ -1683,8 +1695,65 @@ fn wall_class_safety_on_memory() {
     );
     assert!(
         undecided.is_empty(),
-        "no lever decides these safety-on-memory cases (marginal-reach regression): {undecided:?}"
+        "no lever decides these safety cases (marginal-reach regression): {undecided:?}"
     );
+}
+
+// ---- Safety on two independent clocks (mununu#1487) ---------------------------------------------
+// A model with one free tick per clock: on each step any subset of the clocks ticks, so a clock can
+// stand still for ever and the diameter grows with the interleavings. Every other case in this file
+// has one clock that ticks on every step.
+
+/// The ticked lift of a depth-8 Gray-pointer FIFO. Recipe and oracle: PROVENANCE.md.
+const TWO_CLOCK_FIFO: &str = include_str!("fixtures/wall_classes/two_clock_fifo.btor");
+
+/// The model with the negation of its node `ok` as the one `bad`.
+fn with_bad_not(btor2: &str, ok: &str) -> String {
+    let id = btor2
+        .lines()
+        .find(|l| l.split_whitespace().last() == Some(ok))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| panic!("the fixture names `{ok}`"));
+    let next = 1 + btor2
+        .lines()
+        .filter_map(|l| l.split_whitespace().next()?.parse::<u64>().ok())
+        .max()
+        .expect("the fixture has nodes");
+    // Sort 1 is `bitvec 1` in the fixture.
+    format!("{btor2}{next} not 1 {id}\n{} bad {next}\n", next + 1)
+}
+
+/// The reach-portfolio levers on the two-clock model, judged against an explicit-state search of
+/// the RTL made outside mununu.
+#[test]
+#[ignore = "manual: runs the whole reach portfolio; run in mununu-sva"]
+fn wall_class_safety_on_two_clocks() {
+    let oracle_by = "explicit-state search of the RTL, outside mununu";
+    let rows = [
+        ("no_overflow", "mununu_tick_ok0", Oracle::Holds),
+        ("level_8_is_full", "mununu_tick_ok1", Oracle::Holds),
+        ("level_0_is_empty", "mununu_tick_ok2", Oracle::Holds),
+        ("gray_step", "mununu_tick_ok3", Oracle::Holds),
+        ("level_below_8", "mununu_tick_ok4", Oracle::Violated),
+        ("full_is_level_8", "mununu_tick_ok5", Oracle::Violated),
+    ]
+    .into_iter()
+    .map(|(name, ok, oracle)| {
+        let class = match oracle {
+            Oracle::Holds => "two-clock-safety/HOLDS",
+            _ => "two-clock-safety/VIOLATED",
+        };
+        let case = SafetyCase {
+            name,
+            class,
+            file: "two_clock_fifo.btor",
+            oracle,
+            oracle_by,
+        };
+        (case, with_bad_not(TWO_CLOCK_FIFO, ok))
+    })
+    .collect();
+    judge_safety_cases(rows);
 }
 
 // ---- Response properties: l2s and the k-liveness fallback (mununu#1145) -------------------------

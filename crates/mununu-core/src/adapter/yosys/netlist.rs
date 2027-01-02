@@ -606,7 +606,21 @@ impl Netlist {
     /// whose output is 1 the operands that are 1 (the controlling-value rule); a register sends
     /// the walk to its `D` at the previous cycle; an input or a constant ends it. A cell this
     /// module cannot evaluate keeps every input and widens the slice (named in the report).
+    ///
+    /// One clock, which ticks at every step: a level `steps` happens to give it says nothing.
+    /// A trace whose steps name the clocks that tick is [`Self::slice_ticked`].
     pub fn slice(&self, steps: &[Step], seeds: &[String]) -> SliceReport {
+        self.slice_from(steps, seeds, false)
+    }
+
+    /// [`Self::slice`] for a model whose clocks tick independently (mununu#1487): `steps` gives
+    /// every clock its active level where it ticks and the other level where it does not, and a
+    /// register whose clock did not tick sends the walk to its own value at the previous cycle.
+    pub fn slice_ticked(&self, steps: &[Step], seeds: &[String]) -> SliceReport {
+        self.slice_from(steps, seeds, true)
+    }
+
+    fn slice_from(&self, steps: &[Step], seeds: &[String], ticked: bool) -> SliceReport {
         let evs: Vec<Evaluation> = steps.iter().map(|(s, i)| self.evaluate(s, i)).collect();
         let mut report = SliceReport::default();
         for ev in &evs {
@@ -703,8 +717,19 @@ impl Netlist {
                 let ty = c.ty.as_str();
                 if FLOPS.contains(&ty) {
                     if port == "Q" && t > 0 {
+                        // mununu#1487 — a flop whose clock did not tick holds what it held.
+                        let level = match c.conns.get("CLK").and_then(|v| v.first()) {
+                            Some(Bit::Id(id)) => evs[t - 1].bits.get(id).copied(),
+                            _ => None,
+                        };
+                        let active = c.params.get("CLK_POLARITY").copied().unwrap_or(1) != 0;
+                        let from = if ticked && level.is_some_and(|l| l != active) {
+                            "Q"
+                        } else {
+                            "D"
+                        };
                         push(
-                            c.conns.get("D").and_then(|d| d.get(*k)),
+                            c.conns.get(from).and_then(|d| d.get(*k)),
                             &mut relevant[t - 1],
                         );
                     }
@@ -1234,6 +1259,50 @@ mod tests {
         let s = n.slice(&steps, &["y".to_string()]);
         assert_eq!(s.too_wide.iter().collect::<Vec<_>>(), vec!["r"]);
         assert!(s.widened.is_empty(), "no unknown cell type here");
+    }
+
+    /// mununu#1487 — on a model with a tick per clock a register whose clock did not tick held
+    /// its value, so what fed it there is not on the path: for each active edge, the clock
+    /// ticking and not. On a one-clock trace the level some engine gave the clock is not a tick.
+    #[test]
+    fn x1487_a_register_whose_clock_did_not_tick_is_not_fed() {
+        for polarity in [1u128, 0] {
+            let j = serde_json::json!({"modules": {"m": {
+                "attributes": {"top": 1},
+                "ports": {"ck": {"direction": "input", "bits": [2]},
+                          "a": {"direction": "input", "bits": [3]},
+                          "b": {"direction": "input", "bits": [4]},
+                          "q": {"direction": "output", "bits": [6]}},
+                "cells": {
+                    "g": {"type": "$and", "parameters": {}, "attributes": {"src": "m.sv:5.3-5.20"},
+                          "port_directions": {"A": "input", "B": "input", "Y": "output"},
+                          "connections": {"A": [3], "B": [4], "Y": [5]}},
+                    "r": {"type": "$dff", "parameters": {"CLK_POLARITY": polarity.to_string()},
+                          "attributes": {"src": "m.sv:6.3-6.20"},
+                          "port_directions": {"CLK": "input", "D": "input", "Q": "output"},
+                          "connections": {"CLK": [2], "D": [5], "Q": [6]}}},
+                "netnames": {"ck": {"bits": [2]}, "a": {"bits": [3]}, "b": {"bits": [4]},
+                             "q": {"bits": [6]}}}}});
+            let n = Netlist::parse(&j.to_string()).expect("parses");
+            let seed = ["q".to_string()];
+            for level in [0u128, 1] {
+                let steps = [
+                    (m(&[("q", 1)]), m(&[("ck", level), ("a", 1), ("b", 1)])),
+                    (m(&[("q", 1)]), m(&[("ck", 1 - level), ("a", 0), ("b", 0)])),
+                ];
+                let gate = |s: SliceReport| {
+                    s.cycles
+                        .iter()
+                        .any(|c| c.cycle == 0 && c.lines.iter().any(|l| l.line == 5))
+                };
+                assert_eq!(
+                    gate(n.slice_ticked(&steps, &seed)),
+                    level == polarity,
+                    "polarity {polarity}, level {level}"
+                );
+                assert!(gate(n.slice(&steps, &seed)), "one clock: it ticks anyway");
+            }
+        }
     }
 
     #[test]

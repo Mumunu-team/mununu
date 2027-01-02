@@ -1556,6 +1556,8 @@ mod tests {
                 // never in a merged list (the opt-in lifts the two edges in lockstep
                 // instead), so it has no row below.
                 ClockRoot::InputBothEdges { .. } => Shape::IndependentInputs,
+                // mununu#1487 — likewise: under the opt-in no clock has a tick of its own.
+                ClockRoot::InputTicked => Shape::IndependentInputs,
                 ClockRoot::Derived(_) => Shape::Derived,
                 ClockRoot::Undriven
                 | ClockRoot::Constant { .. }

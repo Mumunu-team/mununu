@@ -423,10 +423,11 @@ fn run_sv_flatten_btor2_with(
     let key = lift_cache_use(cache, content, yopts);
     if let (Some(c), Ok(Some(k))) = (cache, &key)
         && let Some(hit) = c.lookup(k)
-        // mununu#1256 — an entry holds the first run's model, which for a design on both edges
-        // of one clock is the lockstep one (`--merge-clock-domains` reads it). The model of
-        // such a design needs the second tool run, so the lift runs.
-        && !cached_lift_needs_the_second_run(&hit, yopts)
+        // mununu#1256, mununu#1487 — an entry holds the first run's model, which for a design
+        // on both edges of one clock or on several independent clocks is the lockstep one
+        // (`--merge-clock-domains` reads it). The model of such a design needs the second tool
+        // run, so the lift runs.
+        && !cached_lift_needs_the_second_run(&hit, yopts, opt_in)
     {
         tracing::info!(target: "mununu::lift_cache", index = k.index(), "lift cache hit");
         let mut artifacts = artifacts_from_cached(hit, yopts, opt_in)?;
@@ -445,24 +446,27 @@ fn run_sv_flatten_btor2_with(
     refuse_partial_writes_split_by_the_plugin(&partial_writes_split_by_the_plugin(
         &artifacts.hier_json,
     ))?;
-    let composed = artifacts
-        .clock_domains
-        .iter()
-        .any(|d| matches!(d.root, ClockRoot::InputBothEdges { .. }));
+    let second_run = artifacts.clock_domains.iter().any(|d| {
+        matches!(
+            d.root,
+            ClockRoot::InputBothEdges { .. } | ClockRoot::InputTicked
+        )
+    });
     artifacts.cache = match &key {
         Ok(None) => LiftCacheOutcome::Off,
-        // mununu#1256 — the cache's key does not carry `--merge-clock-domains`, and under it
-        // the same sources lift to another model, so the composed one is never stored.
-        Ok(Some(_)) if composed => LiftCacheOutcome::Bypassed(
-            "a design clocked on both edges of one clock is lifted by a second tool run, which \
-             the cache does not hold"
+        // mununu#1256, mununu#1487 — the cache's key does not carry `--merge-clock-domains` or
+        // the verb, and under them the same sources lift to another model, so the model of a
+        // second run is never stored.
+        Ok(Some(_)) if second_run => LiftCacheOutcome::Bypassed(
+            "a design clocked on both edges of one clock, or on several clocks, is lifted by a \
+             second tool run, which the cache does not hold"
                 .to_string(),
         ),
         Ok(Some(_)) => LiftCacheOutcome::Miss,
         Err(reason) => LiftCacheOutcome::Bypassed(reason.clone()),
     };
     if let (Some(c), Ok(Some(k))) = (cache, &key)
-        && !composed
+        && !second_run
     {
         match c.store(k, &cached_lift_of(&artifacts)) {
             Ok(()) => tracing::info!(
@@ -1294,6 +1298,29 @@ fn run_sv_flatten_btor2_concrete(
             }];
         }
     }
+    // mununu#1487 — several independent input clocks: the same second run with the level of
+    // each clock input read as "this clock ticks at this step".
+    match per_clock_lift(&clock_domains, yopts, &flat_netlist_json, opt_in) {
+        PerClockLift::NotThisShape => {}
+        PerClockLift::Refused(why) => return Err(per_clock_refusal(&clock_domains, &why)),
+        PerClockLift::Tick => {
+            // The first run's model never reads a clock unless the design does, so it says who
+            // reads one as data; in the second run's model every register reads its clock.
+            no_register_reads_a_clock_as_data(&btor2, &clock_domains)
+                .map_err(|why| per_clock_refusal(&clock_domains, &why))?;
+            btor2 = lift_with_edge_enables(
+                &yosys,
+                &plan,
+                &ran_script,
+                &clock_domains,
+                &tick_enable_map(),
+                &|why| per_clock_refusal(&clock_domains, &why),
+            )?;
+            for d in &mut clock_domains {
+                d.root = ClockRoot::InputTicked;
+            }
+        }
+    }
     refuse_merged_clock_domains(&clock_domains, yopts, opt_in)?;
     // mununu#1338 — after the snapshots: a lift with no snapshots is refused as such first.
     let memory_dump = read_memory_dump(&plan.btor_path)?;
@@ -1430,6 +1457,9 @@ pub(crate) enum MergeOptIn {
     /// [`sv_to_btor2_with_blackboxes`]: every verb and route that lifts through it takes the
     /// flag (API `lift.merge_clock_domains`) and reports the domains.
     Offered,
+    /// [`sv_to_btor2_per_clock`]: as [`Self::Offered`], and the caller reads a model with one
+    /// free tick per clock (mununu#1487), so several independent input clocks are not refused.
+    OfferedPerClock,
     /// The entries that return the model alone ([`sv_to_btor2`], [`sv_discover_state_cells`],
     /// [`translate_sv`], and the per-module lift's two, [`translate_sv_per_module`] and
     /// [`translate_sv_per_module_with_connectivity`]): `sv discover`, `sv cegar` and
@@ -1456,7 +1486,7 @@ pub(crate) const MERGE_NOT_OFFERED_HERE: &str =
 /// without it, so it never refuses.
 fn merge_opt_in_remedy(opt_in: MergeOptIn, accepts: &str, report: &str) -> String {
     let here = match opt_in {
-        MergeOptIn::Offered => "",
+        MergeOptIn::Offered | MergeOptIn::OfferedPerClock => "",
         MergeOptIn::NotOffered => MERGE_NOT_OFFERED_HERE,
     };
     format!(
@@ -1539,16 +1569,27 @@ pub(crate) fn refuse_merged_clock_domains(
             location: None,
         });
     }
+    // mununu#1487 — one free tick per clock: no domain is merged with another.
+    if !domains.is_empty() && domains.iter().all(ClockDomain::has_its_own_tick) {
+        return Ok(());
+    }
     if domains.len() > 1 {
         return Err(AdapterError {
             kind: AdapterErrorKind::UnsupportedConstruct,
             message: format!(
                 "adapter/yosys: the design has {} clock domains ({}); the model has one implicit \
                  clock, so lifting it would step every domain together and hide every crossing \
-                 defect. Run `mununu sv cdc-lint` to classify the crossings, or verify each \
+                 defect. {}Run `mununu sv cdc-lint` to classify the crossings, or verify each \
                  domain on its own; {}",
                 domains.len(),
                 describe_clock_domains(domains),
+                if independent_input_clocks(domains) {
+                    "`sv verify-auto` checks such a design with each clock ticking on its own, \
+                     when its storage is flops alone and `--fault` on `sv verify-auto` is not \
+                     given. "
+                } else {
+                    ""
+                },
                 merge_opt_in_remedy(
                     opt_in,
                     "that under-approximation",
@@ -1664,6 +1705,95 @@ pub(crate) fn both_edges_lift(
     }
 }
 
+/// mununu#1487 — what the flattened lift does with a design on several input clocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PerClockLift {
+    /// Not several independent input clocks with one edge each, or the caller does not read a
+    /// ticked model: the lift goes on, and the refusals of the one-clock model decide.
+    NotThisShape,
+    /// Every clock gets its own free tick.
+    Tick,
+    /// Independent input clocks, and something the ticks do not cover (a clause).
+    Refused(String),
+}
+
+/// Whether the domains are two or more top-level input clocks with one edge each: the shape a
+/// free tick per clock models. Both edges of one of them (two domains on one net), a derived
+/// clock and a free-source clock are not.
+fn independent_input_clocks(domains: &[ClockDomain]) -> bool {
+    let nets: std::collections::BTreeSet<&str> = domains.iter().map(|d| d.net.as_str()).collect();
+    domains.len() > 1
+        && nets.len() == domains.len()
+        && domains.iter().all(|d| d.root == ClockRoot::Input)
+}
+
+/// The decision, from the scan alone (pure: the seam the lift and the cache's lookup share).
+/// Enumerated by `x1487_the_per_clock_decision_covers_every_shape`.
+pub(crate) fn per_clock_lift(
+    domains: &[ClockDomain],
+    yopts: &YosysOptions,
+    flat_netlist_json: &str,
+    opt_in: MergeOptIn,
+) -> PerClockLift {
+    if yopts.merge_clock_domains
+        || opt_in != MergeOptIn::OfferedPerClock
+        || !independent_input_clocks(domains)
+    {
+        return PerClockLift::NotThisShape;
+    }
+    let other = storage_without_an_edge_enable(flat_netlist_json);
+    if other.is_empty() {
+        PerClockLift::Tick
+    } else {
+        PerClockLift::Refused(format!(
+            "this design holds storage the lift cannot enable per clock ({}: a memory with a \
+             write port or a clocked read port, or a latch)",
+            quoted_list(&other)
+        ))
+    }
+}
+
+/// mununu#1487 — the refusal of a design on several input clocks that the lift cannot give one
+/// tick per clock: `why` is the reason, a clause.
+fn per_clock_refusal(domains: &[ClockDomain], why: &str) -> AdapterError {
+    AdapterError {
+        kind: AdapterErrorKind::UnsupportedConstruct,
+        message: format!(
+            "adapter/yosys: the design has {} independent clocks ({}). The model lets each of \
+             them tick on its own, and {why} — a mununu limitation (mununu#1487). Run `mununu sv \
+             cdc-lint` to classify the crossings, or verify each domain on its own; {}",
+            domains.len(),
+            describe_clock_domains(domains),
+            merge_opt_in_remedy(
+                MergeOptIn::OfferedPerClock,
+                "the model in which every clock ticks together",
+                "says so in a `clock-domains-merged` note"
+            )
+        ),
+        location: None,
+    }
+}
+
+/// `Err` (a clause) when a register or an assumption of the design reads the value of one of
+/// the clocks, on the first run's model.
+///
+/// SOUNDNESS: in the ticked model the value of a clock input at a step says whether the clock
+/// ticks there, not the level the design's wire has, so nothing may read it as data: a register
+/// that does is refused here, and a property over a net that does is withheld by the caller
+/// (`slang::tick_rows`). Pinned by `x1487_who_reads_the_clock_as_data`.
+fn no_register_reads_a_clock_as_data(btor2: &str, domains: &[ClockDomain]) -> Result<(), String> {
+    for d in domains {
+        if crate::adapter::btor2::tick_model::readers_of_clock(btor2, &d.net)?.state {
+            return Err(format!(
+                "the design also reads `{}` as data (its value reaches a register or an \
+                 assumption), which a model with one tick per clock has no value for",
+                d.net
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The cell types of the flattened netlist that hold state and are not flops the script's
 /// per-edge enable reaches ([`EDGE_ENABLED_TYPES`], which `dffunmap` lowers every flop type
 /// to): a memory with a write port or a clocked read port, a
@@ -1703,13 +1833,20 @@ fn storage_without_an_edge_enable(flat_netlist_json: &str) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Whether a cache entry is of a design the flattened lift composes ([`both_edges_lift`]): the
-/// entry's model is then not the one to return. An entry whose netlist cannot be scanned is
+/// Whether a cache entry is of a design the flattened lift runs the tool twice for
+/// ([`both_edges_lift`], [`per_clock_lift`]): the entry's model is then not the one to return.
+/// An entry whose netlist cannot be scanned is
 /// left to the hit path, which refuses it by name.
-fn cached_lift_needs_the_second_run(hit: &CachedLift, yopts: &YosysOptions) -> bool {
+fn cached_lift_needs_the_second_run(
+    hit: &CachedLift,
+    yopts: &YosysOptions,
+    opt_in: MergeOptIn,
+) -> bool {
     clock_domains_with_hierarchy(&hit.flat_netlist_json, &hit.hier_json)
         .map(|domains| {
             both_edges_lift(&domains, yopts, &hit.flat_netlist_json) != BothEdgesLift::NotThisShape
+                || per_clock_lift(&domains, yopts, &hit.flat_netlist_json, opt_in)
+                    != PerClockLift::NotThisShape
         })
         .unwrap_or(false)
 }
@@ -1780,6 +1917,19 @@ module _mununu_edge_enable_dffsr_ (CLK, SET, CLR, D, Q);\n\
 .D(en ? D : Q), .Q(Q));\n\
 endmodule\n";
 
+/// What [`EDGE_ENABLE_MAP`] enables a cell on: the level its clock has before the cell's edge.
+const ENABLE_BEFORE_THE_EDGE: &str = "wire en = CLK_POLARITY ? ~CLK : CLK;";
+
+/// mununu#1487 — [`EDGE_ENABLE_MAP`] with each cell enabled on the level its clock has AFTER
+/// the cell's edge: the value of a clock input at a step then reads as "this clock ticks here"
+/// (1 for a rising-edge clock, 0 for a falling-edge one).
+fn tick_enable_map() -> String {
+    EDGE_ENABLE_MAP.replace(
+        ENABLE_BEFORE_THE_EDGE,
+        "wire en = CLK_POLARITY ? CLK : ~CLK;",
+    )
+}
+
 /// The file [`EDGE_ENABLE_MAP`] is staged as, in the directory yosys runs in.
 const EDGE_ENABLE_MAP_FILE: &str = "mununu_edge_enable.v";
 
@@ -1813,8 +1963,25 @@ fn lift_one_step_per_period(
     clock: &str,
     domains: &[ClockDomain],
 ) -> Result<crate::adapter::btor2::both_edges::ClockCycleModel, AdapterError> {
-    const SECOND_RUN: &str = "the second run of the tool, which enables each cell on its own edge,";
     let refused = |why: String| both_edges_refusal(domains, &why);
+    let per_edge =
+        lift_with_edge_enables(yosys, plan, ran_script, domains, EDGE_ENABLE_MAP, &refused)?;
+    crate::adapter::btor2::both_edges::compose_clock_cycle(&per_edge, clock)
+        .map_err(|why| refused(format!("the two edges could not be composed ({why})")))
+}
+
+/// The second run of the script that succeeded, with every flop enabled by the rules `map`
+/// ([`EDGE_ENABLE_MAP`], [`tick_enable_map`]): the model it writes. `refused` words a failure as
+/// the refusal of the shape the run is for.
+fn lift_with_edge_enables(
+    yosys: &Path,
+    plan: &LiftPlan,
+    ran_script: &str,
+    domains: &[ClockDomain],
+    map: &str,
+    refused: &dyn Fn(String) -> AdapterError,
+) -> Result<String, AdapterError> {
+    const SECOND_RUN: &str = "the second run of the tool, which enables each cell on its own edge,";
     let script = edge_enable_script(ran_script).ok_or_else(|| {
         refused(
             "the lift's script has no step to enable the cells per edge after (a mununu \
@@ -1829,7 +1996,7 @@ fn lift_one_step_per_period(
         .ok_or_else(|| {
             refused("the lift has no staging directory (a mununu defect, please report)".into())
         })?;
-    std::fs::write(dir.join(EDGE_ENABLE_MAP_FILE), EDGE_ENABLE_MAP).map_err(|e| {
+    std::fs::write(dir.join(EDGE_ENABLE_MAP_FILE), map).map_err(|e| {
         refused(format!(
             "the per-edge enable rule could not be staged ({e})"
         ))
@@ -1852,10 +2019,8 @@ fn lift_one_step_per_period(
             describe_clock_domains(&second)
         )));
     }
-    let per_edge = std::fs::read_to_string(&plan.btor_path)
-        .map_err(|e| refused(format!("{SECOND_RUN} left no model ({e})")))?;
-    crate::adapter::btor2::both_edges::compose_clock_cycle(&per_edge, clock)
-        .map_err(|why| refused(format!("the two edges could not be composed ({why})")))
+    std::fs::read_to_string(&plan.btor_path)
+        .map_err(|e| refused(format!("{SECOND_RUN} left no model ({e})")))
 }
 
 /// mununu#1148 / mununu#1180 — what a free-source clock root is, and what the user can do about
@@ -1918,6 +2083,7 @@ fn free_source_wording(d: &ClockDomain) -> (String, &'static str, &'static str) 
         ClockRoot::Undriven
         | ClockRoot::Input
         | ClockRoot::InputBothEdges { .. }
+        | ClockRoot::InputTicked
         | ClockRoot::Derived(_) => (
             "undriven: no cell or input drives it, so its flops never tick".to_string(),
             FREE,
@@ -2596,6 +2762,18 @@ pub fn sv_to_btor2_with_blackboxes(
     Ok(run_sv_flatten_btor2(content, yopts, MergeOptIn::Offered)?.into_lift_result())
 }
 
+/// mununu#1487 — [`sv_to_btor2_with_blackboxes`] for a caller that reads a model with one free
+/// tick per clock: a design on several independent input clocks lifts to one in which each
+/// clock input says, at every step, whether that clock ticks, and its domains come back as
+/// [`ClockRoot::InputTicked`]. Every other design lifts as it does there. The caller samples
+/// each property on its own clock ([`crate::adapter::btor2::tick_model`]).
+pub(crate) fn sv_to_btor2_per_clock(
+    content: &str,
+    yopts: &YosysOptions,
+) -> Result<SvLiftResult, AdapterError> {
+    Ok(run_sv_flatten_btor2(content, yopts, MergeOptIn::OfferedPerClock)?.into_lift_result())
+}
+
 impl SvFlattenArtifacts {
     /// The lift's result with what it decided: the shape every reporting entry returns or
     /// reads its notes from.
@@ -2726,6 +2904,11 @@ pub enum ClockRoot {
         /// `name$fall`, its value when the clock falls.
         fall_inputs: Vec<String>,
     },
+    /// mununu#1487 — a top-level input that is one of several independent clocks, each with its
+    /// own free tick in the model: the input's value at a step says whether its cells step
+    /// there. Never the root of a scanned domain: the flattened lift writes it, on every domain
+    /// of the design, once it has the model with the ticks.
+    InputTicked,
     /// No driver in the netlist: the flops on it never tick in the real design; the model ticks
     /// them on every step.
     Undriven,
@@ -2788,12 +2971,20 @@ impl ClockDomain {
         }
     }
 
+    /// mununu#1487 — whether the model has a tick of its own for this clock.
+    pub fn has_its_own_tick(&self) -> bool {
+        matches!(self.root, ClockRoot::InputTicked)
+    }
+
     /// mununu#1148 — a root the model ticks every step without one driver it can read: a black
     /// box, a cut net, no driver at all, a constant, or several drivers (mununu#1180). Spelled
     /// out per kind, so a new root kind is a compile error here.
     pub fn is_free_source(&self) -> bool {
         match self.root {
-            ClockRoot::Input | ClockRoot::InputBothEdges { .. } | ClockRoot::Derived(_) => false,
+            ClockRoot::Input
+            | ClockRoot::InputBothEdges { .. }
+            | ClockRoot::InputTicked
+            | ClockRoot::Derived(_) => false,
             ClockRoot::BlackBox(_)
             | ClockRoot::BlackBoxPort(_)
             | ClockRoot::MultiDriven(_)
@@ -2841,7 +3032,7 @@ pub fn describe_clock_domains(domains: &[ClockDomain]) -> String {
                 d.cells,
                 if d.cells == 1 { "" } else { "s" },
                 match &d.root {
-                    ClockRoot::Input => written_as(d),
+                    ClockRoot::Input | ClockRoot::InputTicked => written_as(d),
                     ClockRoot::InputBothEdges { falling_cells, .. } => format!(
                         ", and {falling_cells} on its falling edge: one step per clock period"
                     ),
@@ -8206,8 +8397,8 @@ endmodule
             let name = match &root {
                 // One input clock is the shape that lifts: no row.
                 ClockRoot::Input => continue,
-                // mununu#1256 — the one domain of a composed lift: it lifts too.
-                ClockRoot::InputBothEdges { .. } => continue,
+                // mununu#1256, mununu#1487 — the domains of a lift with a second run lift too.
+                ClockRoot::InputBothEdges { .. } | ClockRoot::InputTicked => continue,
                 ClockRoot::Derived(_) => "a derived clock",
                 ClockRoot::Undriven => "an undriven clock",
                 ClockRoot::Constant { .. } => "a constant clock",
@@ -8401,7 +8592,7 @@ endmodule
             let cells = format!("{} cell{}", d.cells, if d.cells == 1 { "" } else { "s" });
             let expected = match &d.root {
                 ClockRoot::Input => format!("{} (posedge, {cells})", d.net),
-                ClockRoot::InputBothEdges { .. } => {
+                ClockRoot::InputBothEdges { .. } | ClockRoot::InputTicked => {
                     unreachable!("the scan roots no domain there: the flattened lift does")
                 }
                 ClockRoot::Undriven => format!("{} (posedge, {cells}, undriven)", d.net),
@@ -15538,6 +15729,90 @@ pub(crate) mod x1324_tests {
         assert_eq!(
             both_edges_lift(&domains[1..], &YosysOptions::default(), &netlist(flop)),
             BothEdgesLift::NotThisShape
+        );
+    }
+
+    /// mununu#1487 — the decision of the per-clock lift over what varies: the number of clocks,
+    /// their roots, one clock on both edges, the storage, the opt-in and the verb.
+    #[test]
+    fn x1487_the_per_clock_decision_covers_every_shape() {
+        let on = |net: &str, posedge: bool, root: ClockRoot| ClockDomain {
+            net: net.into(),
+            posedge,
+            cells: 1,
+            root,
+            through: Vec::new(),
+            passes: Vec::new(),
+            names: Vec::new(),
+        };
+        let input = |net: &str, posedge| on(net, posedge, ClockRoot::Input);
+        let netlist = |cells: &str| format!(r#"{{"modules":{{"top":{{"cells":{{{cells}}}}}}}}}"#);
+        let flops = netlist(
+            r#""q":{"type":"$dff","parameters":{"CLK_POLARITY":"1"}},"r":{"type":"$adffe","parameters":{"CLK_POLARITY":"0"}}"#,
+        );
+        let plain = YosysOptions::default();
+        let decide =
+            |d: &[ClockDomain]| per_clock_lift(d, &plain, &flops, MergeOptIn::OfferedPerClock);
+        let two = [input("clk_a", true), input("clk_b", false)];
+        assert_eq!(decide(&two), PerClockLift::Tick);
+        let three = [two[0].clone(), two[1].clone(), input("clk_c", true)];
+        assert_eq!(decide(&three), PerClockLift::Tick);
+        let gated = ClockRoot::Derived("$and".into());
+        for other in [
+            vec![],
+            vec![two[0].clone()],
+            vec![input("clk", false), input("clk", true)],
+            vec![input("clk", false), input("clk", true), two[1].clone()],
+            vec![two[0].clone(), on("g", true, gated)],
+            vec![two[0].clone(), on("u", true, ClockRoot::Undriven)],
+        ] {
+            assert_eq!(decide(&other), PerClockLift::NotThisShape, "{other:?}");
+        }
+        for (cell, named) in [
+            (
+                r#""m":{"type":"$mem_v2","parameters":{"WR_PORTS":"00000001","RD_CLK_ENABLE":"0"}}"#,
+                "$mem_v2",
+            ),
+            (r#""l":{"type":"$dlatch","parameters":{}}"#, "$dlatch"),
+        ] {
+            match per_clock_lift(&two, &plain, &netlist(cell), MergeOptIn::OfferedPerClock) {
+                PerClockLift::Refused(why) => {
+                    assert!(why.contains(named), "{why}");
+                    let message = per_clock_refusal(&two, &why).message;
+                    for needle in ["2 independent clocks", "a mununu limitation", "cdc-lint"] {
+                        assert!(message.contains(needle), "{needle}: {message}");
+                    }
+                }
+                other => panic!("{named}: {other:?}"),
+            }
+        }
+        let merged = YosysOptions {
+            merge_clock_domains: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            per_clock_lift(&two, &merged, &flops, MergeOptIn::OfferedPerClock),
+            PerClockLift::NotThisShape
+        );
+        assert_eq!(
+            per_clock_lift(&two, &plain, &flops, MergeOptIn::Offered),
+            PerClockLift::NotThisShape
+        );
+    }
+
+    /// mununu#1487 — the tick map is the edge map with the enable of EVERY rule inverted: one
+    /// rule left as it was would step its flops when their clock does not tick.
+    #[test]
+    fn x1487_every_rule_of_the_tick_map_is_enabled_on_the_tick() {
+        let map = tick_enable_map();
+        assert_eq!(
+            EDGE_ENABLE_MAP.matches(ENABLE_BEFORE_THE_EDGE).count(),
+            EDGE_ENABLED_TYPES.len()
+        );
+        assert_eq!(map.matches(ENABLE_BEFORE_THE_EDGE).count(), 0);
+        assert_eq!(
+            map.matches("wire en = CLK_POLARITY ? CLK : ~CLK;").count(),
+            EDGE_ENABLED_TYPES.len()
         );
     }
 

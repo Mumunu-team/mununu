@@ -1,9 +1,10 @@
 # One free tick per clock: the model of a design with several independent clocks
 
-> Status: planning
+> Source of truth: [`per_clock_lift`](../../crates/mununu-core/src/adapter/yosys/mod.rs) and [`tick_model`](../../crates/mununu-core/src/adapter/btor2/tick_model.rs) — surface: (CLI+API), `sv verify-auto`
 
-Design note for mununu#1487 (decision of 2027-01-01: model each clock). Nothing here is
-implemented yet; §7 says what was measured before writing it.
+Design note for mununu#1487 (decision of 2027-01-01: model each clock). §7 says what was measured
+before it was built, §9 what was checked after. How to use it:
+[`verifying-rtl.md`](../verifying-rtl.md#several-independent-clocks-each-clock-ticks-on-its-own-mununu1487).
 
 ## 1. The problem
 
@@ -15,7 +16,9 @@ two-clock design therefore has no route to a strict `holds`.
 ## 2. The construction
 
 Each input clock `c` gets a free one-bit input `tick_c`. A flop clocked by `c` takes its data
-when `tick_c` is 1 and keeps its value otherwise:
+when `tick_c` is 1 and keeps its value otherwise (in the model the input is the clock itself: its value
+after the edge, 1 for a clock used on its rising edge and 0 for one used on its falling edge, means that
+it ticks):
 
 ```text
 next(q) = ite(tick_c, d, q)
@@ -83,6 +86,11 @@ chain, and `seen_c(d)` says that `c` has ticked at least `d` times (a one-bit ch
 This is exact for the formulas whose boxes are in the positions `chain_is_exact` accepts, where a
 box reads as "at the next sample on every run". Any other formula is not checked, with the reason.
 
+**As built.** The form is compiled to one net per property by the chain monitor that a single-clock
+property already uses, with every latch it adds enabled by `tick_c`; each clock has its own `$past`
+chains. A `disable iff (D)` ends an attempt at any step and not only at a tick, so the net keeps, per
+position of the chain, whether `D` was true since the attempt started. A `cover` is the dual net.
+
 The result is an invariant over the states and inputs of an ordinary single-clock model. Every engine
 reads it as it reads any other, and none of them learns about clocks.
 
@@ -110,6 +118,9 @@ inactive, as today. The release of the reset is not modelled as a crossing.
 | a clock read as data | refused, with the reason |
 | a memory with a write port, a latch | refused by type |
 | `--merge-clock-domains` | unchanged: the lockstep model, and its caveat |
+| a property that reads a clock, or names none | not checked, with the reason |
+| an `assume property` | not applied, and listed as not applied: a violation may be a run it excludes |
+| `--fault`; `--pin` or `--reset` on a clock | refused |
 | liveness and unbounded `until` | not checked: a run on which a clock never ticks again violates them, so they need the assumption that every clock ticks infinitely often |
 | verbs other than `sv verify-auto` | refused as today, and the message names `sv verify-auto` |
 
@@ -158,12 +169,20 @@ engine first, or if the owned IC3 alone is not close to rIC3 here, this section 
   the first choice for a ticked property (§7).
 - engine: btormc / Pono as subprocesses — cross-check on the same BTOR2.
 
-## 9. Before it ships
+## 9. What was checked
 
-1. A table test over clocks × control types (none, synchronous reset, asynchronous reset, load):
-   the ticked model against an event simulation of the two clocks with random edges, state by state.
-2. The past form against the alternative form on every property shape of §4.
-3. The reset start state of §5, on a synchronous and an asynchronous reset in each domain.
-4. The wall-class matrix with a two-clock case, for the soundness invariant and for reach.
-5. CLI and API in the same change; the counterexample names which clocks tick at each step; the replay
-   bench raises only those clocks.
+1. The ticked model against an event simulation of the two clocks with random edges, state by state,
+   over clock edges × control types: `e2e_x1487_the_ticked_model_is_the_event_simulation_of_the_clocks`.
+2. The net of §4 against an evaluator that reads the formula over the samples of a run
+   (`x1487_the_net_agrees_with_the_attempts_of_the_trace`), and against the rewritten boxes on the exact
+   engine, nine shapes on each edge of two clocks (`x1487_the_net_and_the_rewritten_boxes_get_one_verdict`).
+3. The start state of §5 with a synchronous and an asynchronous reset in each domain, and the verdicts of
+   twelve properties, with the portfolio and without it:
+   `e2e_x1487_a_design_on_two_clocks_is_verified`.
+4. The wall-class matrix, `wall_class_safety_on_two_clocks`: the FIFO of §7 at depth 8, six properties,
+   the oracle a search of the RTL made outside mununu. No lever contradicts it. The full portfolio and
+   the owned engines alone each decide all six; on two of the four that hold, the exact engine in the
+   owned portfolio stops at its memory bound and the owned IC3 proves them.
+5. The same FIFO with its assertions through `sv verify-auto`: six of six decided, and both
+   counterexamples replay under Verilator with every compared register equal. The bench is built from
+   the RTL and raises the clocks the trace names.

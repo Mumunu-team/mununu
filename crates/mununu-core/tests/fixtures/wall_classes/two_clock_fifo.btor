@@ -1,0 +1,174 @@
+; The ticked lift of two_clock_fifo.sv (mununu#1487): `wclk` and `rclk` are free inputs, each 1 on a
+; step where that clock ticks. `mununu_tick_ok<n>` is assertion <n>; recipe and oracle: PROVENANCE.md.
+1 sort bitvec 1
+2 input 1 pop ; work.sv:4.34
+3 input 1 push ; work.sv:4.16
+4 input 1 rclk ; work.sv:3.34
+5 one 1 rst_n
+6 input 1 wclk ; work.sv:3.16
+7 sort bitvec 4
+8 const 7 0000
+9 state 7
+10 ite 7 5 9 8
+11 state 7
+12 ite 7 5 11 8
+13 eq 1 10 12
+14 output 13 empty ; work.sv:5.35
+15 state 7
+16 ite 7 5 15 8
+17 state 7
+18 ite 7 5 17 8
+19 sort bitvec 2
+20 slice 19 18 3 2
+21 not 19 20
+22 slice 19 18 1 0
+23 concat 7 21 22
+24 eq 1 16 23
+25 output 24 full ; work.sv:5.16
+26 state 7
+27 ite 7 5 26 8
+28 state 7
+29 ite 7 5 28 8
+30 sub 7 27 29
+31 uext 7 30 0 level ; work.sv:17.14
+32 uext 7 29 0 rbin ; work.sv:6.28
+33 uext 7 10 0 rgray ; work.sv:6.34
+34 not 1 13
+35 and 1 2 34
+36 sort bitvec 3
+37 const 36 000
+38 concat 7 37 35
+39 add 7 29 38
+40 uext 7 39 0 rnext ; work.sv:8.14
+41 state 7
+42 ite 7 5 41 8
+43 uext 7 42 0 rq1 ; work.sv:6.51
+44 uext 7 18 0 rq2 ; work.sv:6.56
+45 uext 7 27 0 wbin ; work.sv:6.15
+46 uext 7 16 0 wgray ; work.sv:6.21
+47 not 1 24
+48 and 1 3 47
+49 concat 7 37 48
+50 add 7 27 49
+51 uext 7 50 0 wnext ; work.sv:7.14
+52 state 7
+53 ite 7 5 52 8
+54 uext 7 53 0 wq1 ; work.sv:6.41
+55 uext 7 12 0 wq2 ; work.sv:6.46
+56 const 1 0
+57 slice 36 39 3 1
+58 concat 7 56 57
+59 xor 7 39 58
+60 ite 7 4 59 10
+61 ite 7 5 60 8
+62 next 7 9 61
+63 ite 7 4 53 12
+64 ite 7 5 63 8
+65 next 7 11 64
+66 slice 36 50 3 1
+67 concat 7 56 66
+68 xor 7 50 67
+69 ite 7 6 68 16
+70 ite 7 5 69 8
+71 next 7 15 70
+72 ite 7 6 42 18
+73 ite 7 5 72 8
+74 next 7 17 73
+75 ite 7 6 50 27
+76 ite 7 5 75 8
+77 next 7 26 76
+78 ite 7 4 39 29
+79 ite 7 5 78 8
+80 next 7 28 79
+81 ite 7 6 10 42
+82 ite 7 5 81 8
+83 next 7 41 82
+84 ite 7 4 16 53
+85 ite 7 5 84 8
+86 next 7 52 85
+87 constd 7 0
+88 init 7 9 87
+89 constd 7 0
+90 init 7 11 89
+91 constd 7 0
+92 init 7 15 91
+93 constd 7 0
+94 init 7 17 93
+95 constd 7 0
+96 init 7 26 95
+97 constd 7 0
+98 init 7 28 97
+99 constd 7 0
+100 init 7 41 99
+101 constd 7 0
+102 init 7 52 101
+103 zero 1
+104 one 1
+105 constd 7 0
+106 eq 1 31 105
+107 not 1 106
+108 constd 1 0
+109 neq 1 13 108
+110 or 1 107 109
+111 not 1 110
+112 and 1 104 111 mununu_bad$row2$rclk
+113 and 1 4 112
+114 not 1 113 mununu_tick_ok2
+115 zero 7
+116 state 7 wgray__past$wclk
+118 init 7 116 115
+119 ite 7 6 46 116
+120 next 7 116 119
+121 xor 7 46 116
+122 const 7 0001
+123 sub 7 121 122
+124 and 7 121 123
+125 uext 7 124 0 mununu_x_af4e75322044ae77$wclk
+126 zero 1
+127 one 1
+128 constd 7 8
+129 ulte 1 31 128
+130 not 1 129
+131 and 1 127 130 mununu_bad$row0$wclk
+132 and 1 6 131
+133 not 1 132 mununu_tick_ok0
+134 zero 1
+135 one 1
+136 constd 7 8
+137 eq 1 31 136
+138 not 1 137
+139 constd 1 0
+140 neq 1 24 139
+141 or 1 138 140
+142 not 1 141
+143 and 1 135 142 mununu_bad$row1$wclk
+144 and 1 6 143
+145 not 1 144 mununu_tick_ok1
+146 zero 1
+147 one 1
+148 constd 7 0
+149 eq 1 125 148
+150 not 1 149
+151 and 1 147 150 mununu_bad$row3$wclk
+152 and 1 6 151
+153 not 1 152 mununu_tick_ok3
+154 zero 1
+155 one 1
+156 constd 7 7
+157 ulte 1 31 156
+158 not 1 157
+159 and 1 155 158 mununu_bad$row4$wclk
+160 and 1 6 159
+161 not 1 160 mununu_tick_ok4
+162 zero 1
+163 one 1
+164 constd 1 0
+165 neq 1 24 164
+166 not 1 165
+167 constd 7 8
+168 eq 1 31 167
+169 or 1 166 168
+170 not 1 169
+171 and 1 163 170 mununu_bad$row5$wclk
+172 and 1 6 171
+173 not 1 172 mununu_tick_ok5

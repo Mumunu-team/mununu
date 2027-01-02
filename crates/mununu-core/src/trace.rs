@@ -101,6 +101,13 @@ pub struct TraceNames {
     /// shadows, a fault posture), to evaluate on each step the signals a property reads;
     /// `None` when the run kept none (a signal is then not shown, and no gap is claimed).
     pub model: Option<TraceModel>,
+    /// mununu#1487 — the clocks that tick on their own, when the model has one free tick per
+    /// clock: [`Self::tidy`] turns their level at a step into [`TraceStep::ticks`].
+    pub ticks: Vec<crate::adapter::btor2::tick_model::TickClock>,
+    /// mununu#1487 — per row, the names its property reads as its author wrote it. On such a
+    /// model the row's formula is one net of the verifier's, which names nothing of the design.
+    /// Empty on every other model: the formula says it.
+    pub reads: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// The model of [`TraceNames::model`]. Two are equal when they are the same model, not when
@@ -292,6 +299,7 @@ impl TraceNames {
             step.state = design;
             step.monitor = monitor;
             step.inputs = self.inputs(&step.inputs);
+            self.name_the_ticks(step);
             if !faults.is_empty() {
                 step.faults = faults;
             }
@@ -325,6 +333,32 @@ impl TraceNames {
                 .collect();
         }
         trace
+    }
+
+    /// mununu#1487 — the clocks that tick at `step`, by name, in place of their inputs' levels.
+    /// A step that gives no clock a level (the last one, whose inputs an engine may leave out)
+    /// says nothing about them.
+    fn name_the_ticks(&self, step: &mut TraceStep) {
+        if self.ticks.is_empty() {
+            return;
+        }
+        let level = |net: &str| {
+            let here = |cells: &[CexCellView]| {
+                cells
+                    .iter()
+                    .find(|c| c.register == net)
+                    .and_then(|c| c.value)
+            };
+            here(&step.state).or_else(|| here(&step.inputs))
+        };
+        let levels: Vec<Option<u64>> = self.ticks.iter().map(|t| level(&t.input)).collect();
+        if levels.iter().any(Option::is_some) {
+            let ticking = self.ticks.iter().zip(&levels).filter(|(t, l)| t.ticks(**l));
+            step.ticks = Some(ticking.map(|(t, _)| t.input.clone()).collect());
+        }
+        let a_clock = |c: &CexCellView| self.ticks.iter().any(|t| t.input == c.register);
+        step.state.retain(|c| !a_clock(c));
+        step.inputs.retain(|c| !a_clock(c));
     }
 
     /// mununu#1369 — put on each step the signals `read` names (the property's atoms) that are
@@ -422,6 +456,15 @@ impl TraceNames {
                         inputs.insert(c.register.clone(), v);
                     }
                 }
+                // mununu#1487 — a flop whose clock does not tick keeps its value, so the walk
+                // needs each clock's level.
+                for (clock, on) in self
+                    .ticks
+                    .iter()
+                    .filter_map(|t| Some((t, s.ticks.as_ref()?.contains(&t.input))))
+                {
+                    inputs.insert(clock.input.clone(), u128::from(on == clock.rising));
+                }
                 (state, inputs)
             })
             .collect();
@@ -432,7 +475,11 @@ impl TraceNames {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let rep = netlist.slice(&steps, &seeds);
+        let rep = if self.ticks.is_empty() {
+            netlist.slice(&steps, &seeds)
+        } else {
+            netlist.slice_ticked(&steps, &seeds)
+        };
         let text = |l: &SourceLoc| -> Option<String> {
             let line = self
                 .source_text
@@ -547,6 +594,12 @@ pub struct TraceStep {
     /// The input assignment of this cycle (RTL), so the trace can be replayed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<CexCellView>,
+    /// mununu#1487 — on a design with several independent clocks, the clocks that tick at this
+    /// step; the registers of every other clock keep their value. An empty list is a step at
+    /// which none ticks. Absent when the model has one clock, and at a step whose inputs the
+    /// engine did not record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticks: Option<Vec<String>>,
     /// Faults injected in this cycle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub faults: Vec<TraceFault>,
@@ -1225,6 +1278,7 @@ impl Trace {
             .unwrap_or(0);
         let steps = (0..=last)
             .map(|cycle| TraceStep {
+                ticks: None,
                 cycle,
                 state: Vec::new(),
                 state_name: None,
@@ -1274,6 +1328,7 @@ impl Trace {
             .chain(cycle)
             .enumerate()
             .map(|(i, state)| TraceStep {
+                ticks: None,
                 cycle: i,
                 state,
                 state_name: None,
@@ -1317,6 +1372,7 @@ impl Trace {
             .iter()
             .enumerate()
             .map(|(i, name)| TraceStep {
+                ticks: None,
                 cycle: i,
                 state: Vec::new(),
                 state_name: Some(name.clone()),
@@ -1705,6 +1761,72 @@ mod source_tests {
         assert!(empty.sources.is_empty(), "no map, no legend");
     }
 
+    /// mununu#1487 — each step names the clocks that tick there and lists no clock among its
+    /// cells. A falling-edge clock ticks at level 0, a clock the engine left out of a step is 0
+    /// there, a step with no clock at all says nothing, and a one-clock trace has no `ticks`.
+    #[test]
+    fn x1487_a_step_names_the_clocks_that_tick() {
+        use crate::adapter::btor2::tick_model::TickClock;
+        let clock = |input: &str, rising| TickClock {
+            input: input.into(),
+            rising,
+        };
+        let cell = |register: &str, value: u64, bits: u32| CexCellView {
+            register: register.into(),
+            value: Some(value),
+            hex: format!("{value:#x}"),
+            bits,
+        };
+        let path = || {
+            Trace::from_cells(
+                vec![
+                    vec![cell("q", 0, 1)],
+                    vec![cell("q", 1, 1)],
+                    vec![cell("q", 1, 1)],
+                    vec![cell("q", 0, 1)],
+                ],
+                Vec::new(),
+                vec![
+                    vec![cell("up", 1, 1), cell("down", 1, 1), cell("d", 1, 1)],
+                    vec![cell("up", 0, 1), cell("down", 1, 1)],
+                    vec![cell("up", 1, 1)],
+                    vec![cell("d", 0, 1)],
+                ],
+                Vec::new(),
+                false,
+            )
+        };
+        let names = TraceNames {
+            ticks: vec![clock("up", true), clock("down", false)],
+            ..TraceNames::default()
+        };
+        let t = names.tidy(path());
+        let ticks: Vec<Option<Vec<&str>>> = t
+            .steps
+            .iter()
+            .map(|s| Some(s.ticks.as_ref()?.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            ticks,
+            [
+                Some(vec!["up"]),
+                Some(vec![]),
+                Some(vec!["up", "down"]),
+                None
+            ]
+        );
+        let inputs: Vec<&str> = t
+            .steps
+            .iter()
+            .flat_map(|s| s.inputs.iter().map(|c| c.register.as_str()))
+            .collect();
+        assert_eq!(inputs, ["d", "d"]);
+
+        let one = TraceNames::default().tidy(path());
+        assert!(one.steps.iter().all(|s| s.ticks.is_none()));
+        assert_eq!(one.steps[0].inputs.len(), 3);
+    }
+
     /// A register wider than the evaluator's carrier on the slice's path reaches `slice_status`
     /// as `widened`, named — never as `exact` over values it could not carry (mununu#848).
     #[test]
@@ -1731,6 +1853,7 @@ mod source_tests {
         let mut trace = Trace {
             kind: TraceKind::Attack,
             steps: vec![TraceStep {
+                ticks: None,
                 cycle: 0,
                 state: vec![CexCellView {
                     register: "r".into(),
@@ -1785,6 +1908,7 @@ mod run_encoding_tests {
         let length = wire["length"].as_u64().expect("length") as usize;
         let mut steps: Vec<TraceStep> = (0..length)
             .map(|cycle| TraceStep {
+                ticks: None,
                 cycle,
                 state: Vec::new(),
                 state_name: None,

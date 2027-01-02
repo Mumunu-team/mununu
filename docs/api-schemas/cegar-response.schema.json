@@ -835,6 +835,16 @@
             "string",
             "null"
           ]
+        },
+        "ticks": {
+          "description": "mununu#1487 — on a design with several independent clocks, the clocks that tick at this step; the registers of every other clock keep their value. An empty list is a step at which none ticks. Absent when the model has one clock, and at a step whose inputs the engine did not record.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [

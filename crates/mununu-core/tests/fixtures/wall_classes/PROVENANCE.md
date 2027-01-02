@@ -90,3 +90,22 @@ for every state and input (`btormc`, a one-step miter; a miter with one output i
 |---|---|---|
 | `AG EF (scl_padoen_o == 1)`, reset free | holds, `exact` | holds, `exact` |
 | `AG EF (scl_padoen_o == 1)`, `--pin arst_i=1` | holds, `exact` | holds, `exact` |
+
+## `two_clock_fifo.btor`
+
+The ticked lift (mununu#1487) of `two_clock_fifo.sv`, a depth-8 FIFO with Gray pointers and two-stage
+synchronisers between two independent clocks. The RTL was written for this repository.
+
+**Recipe.** In the `mununu-sva` image (Yosys 0.71+230):
+
+```bash
+MUNUNU_SHADOW_BTOR2_DUMP=two_clock_fifo.btor mununu sv verify-auto two_clock_fifo.sv --reset rst_n=low
+```
+
+The fixture is that dump without its comment lines, with a header of its own. It has no `bad` node: the
+test takes the negation of `mununu_tick_ok<n>` as the `bad` of case `n`.
+
+**Oracle.** A breadth-first search written from the RTL text in Python, outside mununu: on each step any
+subset of the two clocks ticks, with `push` and `pop` free. It visits 9,184 states (diameter 31). In all
+of them `a_no_overflow`, `a_full` and `a_empty` hold, and `a_gray` holds on every `wclk` tick; `a_wrong`
+and `a_wrong_exact` first fail in a state 8 steps from reset.
