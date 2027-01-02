@@ -706,9 +706,11 @@ fn hold_text(
     let (sync_file, _, start, end) = sources.span(sync).ok_or(NOT_IN_A_SOURCE)?;
     // A span inside a macro collapses to the macro's call: the two branches are then not two
     // texts with an `else` between them.
-    if sync_file != file || to > start || code(&text[to..start]).trim() != "else" {
+    if sync_file != file || to > start || !is_an_else(&text[to..start]) {
         return Err(NOT_IN_A_SOURCE);
     }
+    let to = with_its_ends(text, from, to).ok_or(NOT_IN_A_SOURCE)?;
+    let end = with_its_ends(text, start, end).ok_or(NOT_IN_A_SOURCE)?;
     if !is_a_whole_statement(&code(&text[start..end])) {
         return Err(NOT_IN_A_SOURCE);
     }
@@ -764,11 +766,55 @@ fn hold_text(
     })
 }
 
-/// Whether `text` ends where a statement does: `;`, `end` or `end : name`.
+/// Whether `text` separates the two branches of an `if`: an `else`. slang gives a block of one
+/// statement the span of the statement, so an `end` may stand before it and a `begin` after it.
+fn is_an_else(text: &str) -> bool {
+    let text = without_labels(&code(text));
+    let mut words = text.split_whitespace().skip_while(|w| *w == "end");
+    words.next() == Some("else") && words.all(|w| w == "begin")
+}
+
+/// The end of the statement at `from`, whose span stops at `to`: the `end`s of the blocks that
+/// are open there too, for a block of one statement has the span of the statement.
+fn with_its_ends(text: &str, from: usize, mut to: usize) -> Option<usize> {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    // The offset of the next character that is not white space or in a comment.
+    let next = |mut at: usize| loop {
+        let rest = &text[at..];
+        at += if rest.starts_with("//") {
+            rest.find('\n')?
+        } else if rest.starts_with("/*") {
+            rest.find("*/")? + 2
+        } else {
+            match rest.len() - rest.trim_start().len() {
+                0 => return Some(at),
+                blank => blank,
+            }
+        };
+    };
+    let inside = code(&text[from..to]);
+    let count = |w: &str| inside.split(|c| !word(c)).filter(|t| *t == w).count();
+    for _ in count("end")..count("begin") {
+        let at = next(to)?;
+        let rest = text[at..].strip_prefix("end")?;
+        if rest.starts_with(word) {
+            return None;
+        }
+        to = at + "end".len();
+        if let Some(colon) = next(to).filter(|c| text[*c..].starts_with(':')) {
+            let label = next(colon + 1)?;
+            to = label + text[label..].find(|c| !word(c))?;
+        }
+    }
+    Some(to)
+}
+
+/// Whether `text` ends where a statement does: `;`, `endcase`, `end` or `end : name`.
 fn is_a_whole_statement(text: &str) -> bool {
     let text = text.trim_end();
     let ends_a_block = |t: &str| t.trim_end().ends_with("end");
     text.ends_with(';')
+        || text.ends_with("endcase")
         || ends_a_block(text)
         || text.rsplit_once(':').is_some_and(|(before, name)| {
             ends_a_block(before)

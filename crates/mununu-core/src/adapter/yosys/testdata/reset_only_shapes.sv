@@ -11,9 +11,9 @@ module shapes #(parameter bit HAS = 0) (
   typedef struct packed {logic v; logic [2:0] p;} pair_t;
   localparam int MODE = 1;
   // Lost by the plugin.
-  logic one, set1, two_a, high, macro_v, blocking_b;
+  logic one, set1, two_a, high, macro_v, blocking_b, wrapped, by_arm;
   logic two_b;  // kept
-  logic [3:0] vec, init_v = 4'd2, by_case, nested, only_reset, mem[0:3];
+  logic [3:0] vec, init_v = 4'd2, by_case, nested, only_reset, mem[0:3], looped[0:1];
   logic [7:0] part;
   pair_t s;
   integer i;
@@ -52,6 +52,20 @@ module shapes #(parameter bit HAS = 0) (
     logic [1:0] z;
     always_ff @(posedge clk or negedge rst_n) if (!rst_n) z <= 2'd2; else if (g == 1) z <= d[1:0];
   end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin : in_one wrapped <= 1'b1; end : in_one // a block of one statement
+    else begin : run_one if (HAS) wrapped <= e; end : run_one
+  end
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) begin
+      for (int k = 0; k < 2; k++) begin looped[k] <= 4'd3; end
+    end else if (HAS) begin : run_loop looped[d[0]] <= d; end : run_loop
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) by_arm <= 1'b1;
+    else case (d[1:0])
+      2'd0: if (HAS) by_arm <= 1'b0;
+      default: ;
+    endcase
   // Kept by the plugin, or not a register of a reset branch: none of them is named.
   logic kept, sync_r, self, x_wire, undriven, x_reg, dead;
   always_ff @(posedge clk or negedge rst_n) if (!rst_n) kept <= 1'b0; else kept <= e;

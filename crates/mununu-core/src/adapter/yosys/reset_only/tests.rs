@@ -15,12 +15,14 @@ const NO_HOLD_AST: &str = include_str!("../testdata/reset_only_no_hold.ast.json"
 const NO_HOLD_OLD: &str = include_str!("../testdata/reset_only_no_hold.old_plugin.json");
 
 /// Every register of `reset_only_shapes.sv` the 2026-08-24 plugin loses, whole or in part.
-const LOST: [&str; 17] = [
+const LOST: [&str; 19] = [
     "blocking_b", // blocking assignments
+    "by_arm",     // in an arm of a `case`
     "by_case",    // a case on a localparam
     "gg[0].z",    // one iteration of a generate loop
     "high",       // `always @(posedge clk or posedge rst)`, active high
     "init_v",     // a declaration initializer: no `x` anywhere, the net is the initializer
+    "looped",     // a loop whose body is a block of one statement
     "macro_v",    // a macro as the reset value
     "mem",        // three of four words of an array, reset in a loop
     "nested",     // a dead `if` inside a live one
@@ -32,7 +34,7 @@ const LOST: [&str; 17] = [
     "two_a",      // one of two targets of a concatenation
     "u_off.q",    // in an instance, by its parameter
     "vec",        // a vector beside a register the branch writes
-    "i",          // not a register: see the test
+    "wrapped",    // `begin … end` around one statement
 ];
 
 fn sources(text: &str) -> Vec<(String, String)> {
@@ -54,7 +56,7 @@ fn all_lost(ast: &str, text: &str, hier: &str) -> BTreeSet<String> {
 #[test]
 fn x1553_every_register_shape_the_plugin_loses_is_named_and_no_other() {
     // `i` only counts the reset loop: a loop counter is no register, and is not named.
-    let expected: BTreeSet<String> = LOST[..16].iter().map(|s| s.to_string()).collect();
+    let expected: BTreeSet<String> = LOST.iter().map(|s| s.to_string()).collect();
     assert_eq!(all_lost(SHAPES_AST, SHAPES, SHAPES_OLD), expected);
     assert_eq!(all_lost(SHAPES_AST, SHAPES, SHAPES_OLD_KEPT), expected);
     assert_eq!(all_lost(SHAPES_AST, SHAPES, SHAPES_NEW), BTreeSet::new());
@@ -84,6 +86,11 @@ fn x1553_the_hold_is_the_reset_branch_with_every_value_replaced_by_its_target() 
         "part <= part;",
         "blocking_b = blocking_b;",
         "q <= q; end if (E) q <= d; end ",
+        "else begin : run_one  begin begin wrapped <= wrapped; end if (HAS) wrapped <= e; end  end",
+        "for (int k = 0; k < 2; k++) begin looped[k] <= looped[k]; end end if (HAS) begin : run_loop",
+        "looped[d[0]] <= d; end : run_loop end ",
+        "else  begin begin by_arm <= by_arm; end case (d[1:0])",
+        "    endcase end ",
     ] {
         assert!(
             fixed.content.contains(needle),
@@ -99,7 +106,7 @@ fn x1553_the_hold_is_the_reset_branch_with_every_value_replaced_by_its_target() 
         assert!(fixed.content.contains(untouched), "{untouched}");
     }
     assert_eq!(fixed.content.lines().count(), SHAPES.lines().count());
-    assert_eq!(fixed.registers.len(), 16);
+    assert_eq!(fixed.registers.len(), LOST.len());
     // The check of the second lift: satisfied by registers, not by the first snapshot.
     assert!(fixed.check(SHAPES_NEW).is_ok());
     assert!(fixed.check(SHAPES_OLD).is_err());
@@ -168,7 +175,7 @@ fn x1553_without_source_positions_the_same_registers_are_refused() {
     )
     .err()
     .expect("refused");
-    for name in &LOST[..16] {
+    for name in &LOST {
         assert!(err.message.contains(name), "{name}: {}", err.message);
     }
 }
@@ -277,7 +284,7 @@ fn e2e_x1553_a_register_only_its_reset_writes_holds_its_reset_value() {
 }
 
 /// Every shape of `reset_only_shapes.sv` lifts on the image's plugin, flattened and per module,
-/// with a register for each of the sixteen.
+/// with a register for each of them.
 #[test]
 #[ignore = "requires slang + Yosys (use the mununu-sva docker image); run with --ignored"]
 fn e2e_x1553_every_shape_has_its_register_in_the_model() {
@@ -291,7 +298,7 @@ fn e2e_x1553_every_shape_has_its_register_in_the_model() {
         .into_iter()
         .map(|c| c.name)
         .collect();
-    for name in &LOST[..16] {
+    for name in &LOST {
         let found = cells.iter().any(|c| {
             c == name || c.starts_with(&format!("{name}[")) || c.starts_with(&format!("{name}."))
         });
