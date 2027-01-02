@@ -123,6 +123,13 @@ const SPAWNERS: &[(&str, usize, &[&str], &str)] = &[
          one of the four is the test-only probe of TEST_ONLY",
     ),
     (
+        "mununu-core/src/adapter/yosys/reset_only.rs",
+        2,
+        &["run_with_timeout(", "run_to_end("],
+        "the plugin probe and the AST of a lifted design, by yosys or slang: the lift timeout as \
+         the wall, and none when the user turned it off",
+    ),
+    (
         "mununu-core/src/codesign/c_extract_llvm.rs",
         1,
         &["run_tool("],

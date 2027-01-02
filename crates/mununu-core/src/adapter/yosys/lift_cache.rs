@@ -50,7 +50,9 @@ pub const LIFT_CACHE_DIR_ENV: &str = "MUNUNU_LIFT_CACHE_DIR";
 /// keyed as raw bytes, absolutely-`include`d files keyed, tool binaries keyed by size and mtime,
 /// and only lifts that wrote both JSON snapshots are stored. 4 (mununu#1138, 2026-11-20): yosys
 /// runs inside the staging directory and the script names the staged files relative to it.
-pub(super) const LIFT_CACHE_FORMAT: u32 = 4;
+/// 5 (mununu#1553, 2027-01-01): a lift whose plugin dropped a register is stored repaired, under
+/// the key of the design as given; an entry of 4 holds the model without the register.
+pub(super) const LIFT_CACHE_FORMAT: u32 = 5;
 
 /// Caps on the include-directory walk: above either, the manifest is not built and the lift
 /// bypasses the cache (a walk that large would cost more than the lift it saves).

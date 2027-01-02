@@ -713,24 +713,41 @@ pub(crate) fn free_start_note(
     })
 }
 
-/// The `lift-retry` note (Info): the lift re-ran its yosys script with `opt_clean` after the
-/// BTOR backend reported a topological loop (2026-10-22, OpenTitan csrng through yosys-slang's
-/// `$buf` cells). The model is the same design (the retry keeps every named net first,
-/// mununu#1229), and a reader comparing two runs wants to know the script moved. One wording for
-/// every verb, `sv verify-auto` included.
+/// The `lift-retry` note (Info): the lift ran its yosys script a second time. Two reasons, and
+/// one wording for every verb, `sv verify-auto` included:
+///
+/// - the BTOR backend reported a topological loop, and the script ran again with `opt_clean`
+///   (2026-10-22, OpenTitan csrng through yosys-slang's `$buf` cells). The model is the same
+///   design (the retry keeps every named net first, mununu#1229), and a reader comparing two
+///   runs wants to know the script moved;
+/// - the plugin dropped a register that only its asynchronous reset writes, and the lift ran
+///   again with the hold written out (mununu#1553, `yosys::reset_only`).
 pub(crate) fn lift_retry_note(reason: &str) -> VerificationNote {
+    const LOOP: &str = "The yosys BTOR backend walks the netlist cell by cell and can report a \
+         topological loop where `check` finds none (wide `$buf` cells from yosys-slang chained \
+         bit-wise through other cells). The retry marks every net that has a name in the design \
+         as kept and runs `opt_clean`, which folds the buffers into connections and drops only \
+         cells that reach no named net and no output port. The backend writes none of those, so \
+         the model has the same registers and is of the same design. The retry runs only on \
+         that error.";
+    const HOLD: &str = "In this elaboration the synchronous branch never writes these \
+         registers, and this yosys-slang plugin then gives them no storage and loses their \
+         reset value (fixed in yosys-slang 2026-10-29). The lift read the \
+         design again with the synchronous branch assigning each of them to itself first, which \
+         is what the branch does to a register it does not assign. The model is of the design \
+         as written: each keeps its reset value after reset. A newer plugin needs no second \
+         lift.";
+    let hold = crate::adapter::yosys::reset_only::HOLD_WRITTEN;
+    let detail = match (reason.contains(hold), reason.contains("topological loop")) {
+        (true, true) => format!("{HOLD} {LOOP}"),
+        (true, false) => HOLD.to_string(),
+        _ => LOOP.to_string(),
+    };
     VerificationNote {
         kind: LIFT_RETRY.into(),
         level: NoteLevel::Info,
         summary: format!("lift: retried — {reason}."),
-        detail: "The yosys BTOR backend walks the netlist cell by cell and can report a \
-                 topological loop where `check` finds none (wide `$buf` cells from yosys-slang \
-                 chained bit-wise through other cells). The retry marks every net that has a \
-                 name in the design as kept and runs `opt_clean`, which folds the buffers into \
-                 connections and drops only cells that reach no named net and no output port. \
-                 The backend writes none of those, so the model has the same registers and is \
-                 of the same design. The retry runs only on that error."
-            .to_string(),
+        detail,
         items: Vec::new(),
         property: None,
     }

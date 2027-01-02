@@ -31,6 +31,8 @@ pub(crate) const FOREIGN_FLAGS: &[(&str, &str)] = &[
     ("ignore-assertions", "yosys read_slang"),
     ("ignore-timing", "yosys read_slang"),
     ("empty-blackboxes", "yosys read_slang"),
+    ("ast-compilation-only", "yosys read_slang"),
+    ("dump-ast", "yosys read_slang"),
     ("memory", "docker"),
     ("features", "cargo"),
     ("language", "tree-sitter"),
