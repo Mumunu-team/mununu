@@ -185,7 +185,17 @@ fn parse_const(kw: &str, args: &[&str], source_line: usize) -> Result<Node, Adap
         "consth" => ConstValue::Hex(arg(args, 1, source_line, "consth value")?.to_string()),
         _ => unreachable!("parse_const dispatched by keyword"),
     };
-    Ok(Node::Const { sort, value })
+    // mununu#1545 — the name follows the value, where the spelling has one; a comment is not one.
+    let name = match kw {
+        "zero" | "one" | "ones" => args.get(1),
+        _ => args.get(2),
+    };
+    let symbol = name.filter(|n| !n.starts_with(';')).map(|n| n.to_string());
+    Ok(Node::Const {
+        sort,
+        value,
+        symbol,
+    })
 }
 
 /// The line keywords [`parse_node`] handles itself, before the operator table ([`Op::KEYWORDS`]).

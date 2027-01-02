@@ -127,7 +127,7 @@ pub fn build(file: &Btor2File) -> BitGraph {
                     .collect();
                 support.insert(line.nid, bits);
             }
-            Node::Const { sort, value } => {
+            Node::Const { sort, value, .. } => {
                 let w = widths.get(sort).copied().unwrap_or(0);
                 if const_is_pow2(value) {
                     pow2.insert(line.nid);

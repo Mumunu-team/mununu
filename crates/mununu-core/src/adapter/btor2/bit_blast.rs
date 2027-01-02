@@ -1925,6 +1925,7 @@ pub(crate) fn enum_reencode(file: &Btor2File, meta: &EnumStateMeta) -> Option<Bt
             node: Node::Const {
                 sort: e_sort,
                 value: ConstValue::Dec(i as i128),
+                symbol: None,
             },
             immediates: Vec::new(),
             source_line: 0,
@@ -2271,6 +2272,7 @@ pub(crate) fn narrow_leaves(
                 Node::Const {
                     sort: s,
                     value: ConstValue::Zero,
+                    symbol: None,
                 },
                 Vec::new(),
             ));
@@ -2466,6 +2468,7 @@ pub(crate) fn narrow_leaves(
                             Node::Const {
                                 sort: ns,
                                 value: ConstValue::Bin(narrow),
+                                symbol: None,
                             },
                             Vec::new(),
                         ));
@@ -2842,6 +2845,7 @@ pub(crate) fn counter_may_abstract(file: &Btor2File, meta: &DownCounterMeta) -> 
             node: Node::Const {
                 sort: bit_sort,
                 value: ConstValue::Dec(v),
+                symbol: None,
             },
             immediates: Vec::new(),
             source_line: 0,
@@ -6193,7 +6197,7 @@ pub(crate) fn resolve_btor2_constant(file: &Btor2File, nid: Nid) -> Option<u64> 
         if line.nid != nid {
             continue;
         }
-        let Node::Const { value, sort } = &line.node else {
+        let Node::Const { value, sort, .. } = &line.node else {
             return None;
         };
         let width = parser::bv_width(file, *sort)?;
@@ -6784,7 +6788,7 @@ pub(crate) fn known_values(
     let mut env = Env::default();
     // The constants first: an `init` line may name one declared after its state cell.
     for line in &file.lines {
-        if let Node::Const { sort, value } = &line.node
+        if let Node::Const { sort, value, .. } = &line.node
             && let Some(v) =
                 super::parser::bv_width(file, *sort).and_then(|w| eval_const_value(value, w).ok())
         {
