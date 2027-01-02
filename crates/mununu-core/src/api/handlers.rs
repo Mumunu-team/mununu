@@ -2584,44 +2584,32 @@ fn attach_testbenches(
     response: &mut SvVerifyAutoResponse,
 ) -> ApiResult<()> {
     use crate::adapter::verilator::replay::{
-        BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench_with_signals,
-        gtkwave_save_with_signals, has_path, held_resets, run_replay, signal_names, step_signals,
+        BenchRemedies, ReplayDesign, bench_clock, bench_refusal,
+        counterexample_testbench_with_signals, gtkwave_save_with_signals, has_path, held_resets,
+        run_replay, signal_names, step_signals,
     };
     use crate::trace::ReplayResultView;
-    let clock = match &request.tb_clock {
-        Some(c) => c.clone(),
-        // The bench raises the clocks the trace names.
-        None if !report.diagnostics.independent_clocks.is_empty() => {
-            report.diagnostics.independent_clocks[0].clone()
-        }
-        None => ["clk", "clk_i", "clock", "i_clk", "aclk", "clk_sys"]
-            .iter()
-            .find(|c| {
-                request
-                    .lift
-                    .source
-                    .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
-                    .any(|w| w == **c)
-            })
-            .map(|c| c.to_string())
-            .ok_or_else(|| ApiError::BadRequest {
-                message: "emit_testbench: no clock port found; name it with `tb_clock`".to_string(),
-                details: None,
-            })?,
-    };
+    let names = &report.diagnostics.trace_names;
+    let clock = bench_clock(
+        request.tb_clock.as_deref(),
+        &report.diagnostics.independent_clocks,
+        names,
+        &request.lift.source,
+    )
+    .ok_or_else(|| ApiError::BadRequest {
+        message: "emit_testbench: no clock port found; name it with `tb_clock`".to_string(),
+        details: None,
+    })?;
     // mununu#1341 — every reset the run held, through the one conversion (`rst_n=1` is the
     // reset pinned INACTIVE: active is the other value).
     let (resets, unread_resets) = held_resets(&report.diagnostics.gated_resets);
-    let top = request
-        .lift
-        .top
-        .clone()
-        .unwrap_or_else(|| "top".to_string());
-    let primary = request
-        .lift
-        .source_name
-        .clone()
-        .unwrap_or_else(|| format!("{top}.sv"));
+    // mununu#1551 — the module the lift verified, never a guess.
+    let top = names.top.as_deref().ok_or_else(|| ApiError::BadRequest {
+        message: "emit_testbench: the lift names no top module; name it with `lift.top`"
+            .to_string(),
+        details: None,
+    })?;
+    let primary = request.lift.primary_name();
     let sources: Vec<String> = std::iter::once(primary)
         .chain(
             request
@@ -2645,7 +2633,7 @@ fn attach_testbenches(
     let listed: Vec<(String, &str)> = sources.iter().cloned().zip(texts).collect();
     let units = crate::adapter::verilator::replay::compile_units(&listed);
     let design = ReplayDesign {
-        top: &top,
+        top,
         clock: &clock,
         resets: &resets,
         unread_resets: &unread_resets,
@@ -9460,6 +9448,103 @@ endmodule
             !notes.contains("no declaration for g"),
             "the generate registers are placed in the source: {notes}"
         );
+    }
+
+    /// mununu#1551 — the bench is for the module and the clock the lift verified, over how each
+    /// is known. Before the fix only the case that names its top had a bench that ran: two
+    /// were for a module called `top`, one drove a port the top does not have, and one was
+    /// refused for having no clock.
+    ///
+    /// | case | what a guess would name |
+    /// |---|---|
+    /// | the only module, its name not given | no module of the design |
+    /// | the top beside the module it instantiates, in a file called after the latter | another module |
+    /// | the top beside an unused module called `top`, its name given | (given: no guess) |
+    /// | the clock `clk_i`, with `clk` in a comment | a port the top does not have |
+    /// | the clock `tick` | none of the usual names |
+    #[test]
+    #[ignore = "requires yosys-slang + verilator (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1551_the_bench_is_for_the_top_and_the_clock_the_lift_found() {
+        let counter = |module: &str, clock: &str| {
+            format!(
+                "module {module}(input logic {clock}, input logic rst_n, output logic [1:0] q);\n\
+                 always_ff @(posedge {clock} or negedge rst_n)\n\
+                 if (!rst_n) q <= '0; else q <= q + 2'd1;\n\
+                 p_small: assert property (@(posedge {clock}) disable iff (!rst_n) q != 2'd3);\n\
+                 endmodule\n"
+            )
+        };
+        let wrapped = "\
+module sub(input logic clk, input logic rst_n, output logic [1:0] n);
+  always_ff @(posedge clk or negedge rst_n) if (!rst_n) n <= '0; else n <= n + 2'd1;
+endmodule
+module outer(input logic clk, input logic rst_n, output logic [1:0] q);
+  sub u_sub(.clk(clk), .rst_n(rst_n), .n(q));
+  p_small: assert property (@(posedge clk) disable iff (!rst_n) q != 2'd3);
+endmodule
+";
+        let unused = format!(
+            "{}module top(input logic clk, output logic o); assign o = clk; endmodule\n",
+            counter("fifo", "clk")
+        );
+        for (what, lift, top, clock) in [
+            (
+                "the only module",
+                json!({ "source": counter("fifo", "clk") }),
+                "fifo",
+                "clk",
+            ),
+            (
+                "a file named after the submodule",
+                json!({ "source": wrapped, "source_name": "sub.sv" }),
+                "outer",
+                "clk",
+            ),
+            (
+                "the top given",
+                json!({ "source": unused, "top": "fifo" }),
+                "fifo",
+                "clk",
+            ),
+            (
+                "a comment that says clk",
+                json!({ "source": format!("// the clk port\n{}", counter("top", "clk_i")) }),
+                "top",
+                "clk_i",
+            ),
+            (
+                "a clock of another name",
+                json!({ "source": counter("top", "tick") }),
+                "top",
+                "tick",
+            ),
+        ] {
+            let auto = body(sv_verify_auto_handler_impl(request(
+                &lift,
+                json!({ "resets": ["rst_n=low"], "emit_testbench": true, "replay": true }),
+            )))
+            .unwrap_or_else(|refusal| panic!("{what}: {refusal}"));
+            let row = auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["outcome"] == "violated")
+                .unwrap_or_else(|| panic!("{what}: no violated row: {auto:#}"));
+            let replay = &row["trace"]["replay"];
+            let bench = replay["testbench"]["tb_cpp"].as_str().expect("a bench");
+            assert!(bench.contains(&format!("V{top}.h")), "{what}:\n{bench}");
+            assert!(
+                bench.contains(&format!("dut->{clock} = ")),
+                "{what}:\n{bench}"
+            );
+            let result = &replay["result"];
+            assert_eq!(result["outcome"], "match", "{what}: {result:#}");
+            assert!(
+                result["checks"].as_u64().is_some_and(|n| n >= 4),
+                "{what}: {result:#}"
+            );
+            assert_eq!(result["assertion"], "fired", "{what}: {result:#}");
+        }
     }
 
     /// mununu#1339 — `sv/mutate` runs the preparation `sv/verify-auto` runs, so a request that

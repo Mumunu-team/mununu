@@ -889,8 +889,11 @@ trace) through Verilator's name for that scope;
 synthetic cells (`__past` shadows, inputs-in-the-state cells, monitor latches) have no RTL
 counterpart and are listed as skipped. On a design with
 [several independent clocks](#several-independent-clocks-each-clock-ticks-on-its-own-mununu1487) the
-bench drives every one of them and raises those that tick. Otherwise the clock is the first port named `clk`, `clk_i`, `clock`,
-`i_clk`, `aclk` or `clk_sys`; `--tb-clock PORT` names another. The testbench writes names as they
+bench drives every one of them and raises those that tick. Otherwise it drives the input the design
+is verified on; where that is not one input (merged clocks, a derived clock) it takes the first of
+`clk`, `clk_i`, `clock`, `i_clk`, `aclk` and `clk_sys` that the primary source mentions.
+`--tb-clock PORT` names another. The bench is for the top module the run verified, whether `--top`
+named it or the lift found it (mununu#1551). The testbench writes names as they
 are, so each is held to what it can write: a clock (or pinned reset) that is not a port name — a
 letter or `_`, then letters, digits and `_` — means no testbench, and the row says why
 (`replay testbench: not written — …`, `trace.replay.not_generated`); an input port outside that, or

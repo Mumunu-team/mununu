@@ -2965,8 +2965,9 @@ struct SvVerifyAutoArgs {
     /// ASCII letters, digits and `_` `-` `.` `/`; a row whose testbench was not written says why.
     #[arg(long = "emit-testbench", value_name = "DIR")]
     emit_testbench: Option<PathBuf>,
-    /// The clock port the replay testbench toggles (default: the first of `clk`, `clk_i`,
-    /// `clock`, `i_clk`, `aclk`, `clk_sys` the primary source declares). A port name is a
+    /// The clock port the replay testbench toggles (default: the clock the design is verified
+    /// on; where that is not one input, as with merged or derived clocks, the first of `clk`,
+    /// `clk_i`, `clock`, `i_clk`, `aclk`, `clk_sys` the primary source mentions). A port name is a
     /// letter or `_`, then letters, digits and `_`; with another value no testbench is written
     /// and each row says why. On a design with independent clocks the testbench drives every
     /// one of them and raises, at each step, those the trace says tick.
@@ -11339,28 +11340,19 @@ fn emit_replay_testbenches(
     report: &mununu_core::adapter::slang::verify_auto::AutoVerifyReport,
 ) -> Result<std::collections::BTreeMap<String, CliReplayRow>, String> {
     use mununu_core::adapter::verilator::replay::{
-        BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench_with_signals,
-        gtkwave_save_with_signals, has_path, held_resets, run_replay, signal_names, step_signals,
+        BenchRemedies, ReplayDesign, bench_clock, bench_refusal,
+        counterexample_testbench_with_signals, gtkwave_save_with_signals, has_path, held_resets,
+        run_replay, signal_names, step_signals,
     };
     let mut emitted = std::collections::BTreeMap::new();
-    let clock = match &args.tb_clock {
-        Some(c) => c.clone(),
-        // The bench raises the clocks the trace names.
-        None if !report.diagnostics.independent_clocks.is_empty() => {
-            report.diagnostics.independent_clocks[0].clone()
-        }
-        None => ["clk", "clk_i", "clock", "i_clk", "aclk", "clk_sys"]
-            .iter()
-            .find(|c| {
-                sources[0]
-                    .1
-                    .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
-                    .any(|w| w == **c)
-            })
-            .map(|c| c.to_string())
-            .ok_or("--emit-testbench: no clock port found; name it with --tb-clock")?,
-    };
-    // `rst_n=1` is the reset pinned INACTIVE: active is the other value.
+    let names = &report.diagnostics.trace_names;
+    let clock = bench_clock(
+        args.tb_clock.as_deref(),
+        &report.diagnostics.independent_clocks,
+        names,
+        &sources[0].1,
+    )
+    .ok_or("--emit-testbench: no clock port found; name it with --tb-clock")?;
     // mununu#1341 — every reset the run held, through the one conversion (`rst_n=1` is the
     // reset pinned INACTIVE: active is the other value).
     let (resets, unread_resets) = held_resets(&report.diagnostics.gated_resets);
@@ -11373,12 +11365,11 @@ fn emit_replay_testbenches(
         .chain(args.lift.sources.iter().cloned())
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p).display().to_string())
         .collect();
-    let top = args.lift.top.clone().unwrap_or_else(|| {
-        file.file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("top")
-            .to_string()
-    });
+    // mununu#1551 — the module the lift verified, never a guess from the file's name.
+    let top = names
+        .top
+        .as_deref()
+        .ok_or("--emit-testbench: the lift names no top module; name it with --top")?;
     // mununu#1323 — `--include-dir` reaches the bench as it reaches the lift, resolved like
     // the sources.
     let given: Vec<String> = args
@@ -11407,7 +11398,7 @@ fn emit_replay_testbenches(
         .collect();
     let units = mununu_core::adapter::verilator::replay::compile_units(&listed);
     let design = ReplayDesign {
-        top: &top,
+        top,
         clock: &clock,
         resets: &resets,
         unread_resets: &unread_resets,

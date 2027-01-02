@@ -738,20 +738,23 @@ context C {
             "{note}"
         );
         // The MCP text block beside the structured result says the same.
-        let summary = crate::api::mcp::summary(
-            &context_verify(
-                serde_json::from_value(serde_json::json!({
-                    "context": { "name": "demotion.ctx", "content": src },
-                    "formula": "live",
-                    "automaton": "Sys",
-                }))
-                .expect("a verify request"),
-            )
-            .expect("verifies"),
-        );
-        assert!(
-            summary.contains("\nnote: composition `Sys`: [mununu#592]"),
-            "{summary}"
-        );
+        #[cfg(feature = "mcp")]
+        {
+            let summary = crate::api::mcp::summary(
+                &context_verify(
+                    serde_json::from_value(serde_json::json!({
+                        "context": { "name": "demotion.ctx", "content": src },
+                        "formula": "live",
+                        "automaton": "Sys",
+                    }))
+                    .expect("a verify request"),
+                )
+                .expect("verifies"),
+            );
+            assert!(
+                summary.contains("\nnote: composition `Sys`: [mununu#592]"),
+                "{summary}"
+            );
+        }
     }
 }

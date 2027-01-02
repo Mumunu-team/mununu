@@ -2099,13 +2099,17 @@ pub struct SvLiftRequest {
 }
 
 impl SvLiftRequest {
+    /// The name `source` goes by in the lift, the report and a replay bench's Makefile.
+    pub fn primary_name(&self) -> String {
+        self.source_name
+            .clone()
+            .unwrap_or_else(|| format!("{}.sv", self.top.as_deref().unwrap_or("top")))
+    }
+
     /// The core lift this request describes; a malformed `params` entry is an error.
     pub fn to_sv_lift(&self) -> Result<crate::adapter::sv_verify::SvLift, String> {
         Ok(crate::adapter::sv_verify::SvLift {
-            primary_name: self
-                .source_name
-                .clone()
-                .unwrap_or_else(|| format!("{}.sv", self.top.as_deref().unwrap_or("top"))),
+            primary_name: self.primary_name(),
             source: self.source.clone(),
             additional_sources: self
                 .additional_sources
@@ -2729,8 +2733,9 @@ pub struct SvVerifyAutoRequest {
     /// Return a Verilator replay testbench with every counterexample (`--emit-testbench`).
     #[serde(default)]
     pub emit_testbench: bool,
-    /// The clock port the testbench toggles (default: the first of `clk`, `clk_i`, `clock`,
-    /// `i_clk`, `aclk`, `clk_sys` the source declares). A port name is a letter or `_`, then
+    /// The clock port the testbench toggles (default: the clock the design is verified on; where
+    /// that is not one input, as with merged or derived clocks, the first of `clk`, `clk_i`,
+    /// `clock`, `i_clk`, `aclk`, `clk_sys` the source mentions). A port name is a letter or `_`, then
     /// letters, digits and `_`; with another value no testbench is generated and each row says
     /// why (`trace.replay.not_generated`). On a design with independent clocks the testbench
     /// drives every one of them and raises, at each step, those the trace says tick.
