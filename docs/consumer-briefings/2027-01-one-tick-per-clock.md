@@ -45,7 +45,7 @@ Each of these is reported with its reason: a memory with a write port, a latch, 
 
 - **Closes:** #1487. Design note: [`docs/design/one-tick-per-clock.md`](../design/one-tick-per-clock.md), with the checks made in its §9.
 - **Measured:** a depth-8 asynchronous FIFO controller (Gray pointers, no storage), six properties: six decided, all as an explicit-state search made outside mununu says, and both counterexamples reproduced under Verilator.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 161 passed, 0 failed, 0 CRASHED, on `6347b15e`; only this line changed after it.
 
 ## Not covered here
 
