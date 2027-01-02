@@ -108,6 +108,20 @@ pub fn symbolic_cube_verdicts(
     for e in &exprs {
         crate::adapter::btor2::symbolic_bitblast::collect_predicate_registers(e, &mut seed_regs);
     }
+    // mununu#1563 — an input a predicate reads is sampled into a state cell, as the exact engine
+    // does (mununu#656): the abstract state is then the registers TOGETHER with that input, and the
+    // next state's input is a fresh choice. Without this the next state is read with the current
+    // cycle's input and a false property can be answered `holds`.
+    let file = match crate::adapter::btor2::input_state::lift_atom_inputs(&file, &seed_regs) {
+        Some(lift) => {
+            tracing::info!(
+                inputs = ?lift.lifted,
+                "inputs in the state: the input(s) the predicates read are sampled into state cells"
+            );
+            lift.file
+        }
+        None => file,
+    };
     let seed_atoms: Vec<String> = seed_regs.into_iter().collect();
     let keep = (!seed_atoms.is_empty())
         .then(|| crate::adapter::btor2::dep_graph::cone_leaf_nids(&file, &seed_atoms));
@@ -648,6 +662,108 @@ mod tests {
             got.definite_true + got.definite_false + got.bottom > 0,
             "COI-restricted symbolic engine produced cube verdicts",
         );
+    }
+
+    /// mununu#1563 — a predicate that reads an input is read in the NEXT state with the next
+    /// state's input, which is a fresh choice. Every kind of predicate that can reach an input is
+    /// a row, and every engine answer is compared with the brute-force three-valued evaluation over
+    /// the concrete states `(registers, inputs)`: a definite answer must be the concrete one at
+    /// every concrete state of the cell.
+    #[test]
+    fn x1563_a_predicate_over_an_input_is_read_with_the_next_input_in_the_next_state() {
+        // q' = a; z holds; `w` is a wire over the input; `f` has no `next`, so it is free.
+        const DESIGN: &str = r#"
+1 sort bitvec 1
+2 input 1 a
+3 state 1 q
+4 next 1 3 2
+5 state 1 z
+6 next 1 5 5
+7 xor 1 2 3
+8 output 7 w
+9 state 1 f
+"#;
+        let rel = |l: &str, r: &str| PredicateExpr::CmpReg {
+            lhs: l.to_string(),
+            op: CmpOp::Eq,
+            rhs: r.to_string(),
+        };
+        type Value = fn(&[bool; 4]) -> bool; // [q, a, z, f]
+        let rows: [(&str, PredicateExpr, Value); 6] = [
+            ("q == a", rel("q", "a"), |s| s[0] == s[1]),
+            ("a == 1", PredicateExpr::eq("a", 1), |s| s[1]),
+            ("w == 0", PredicateExpr::eq("w", 0), |s| s[0] == s[1]),
+            ("q == f", rel("q", "f"), |s| s[0] == s[3]),
+            ("f == 1", PredicateExpr::eq("f", 1), |s| s[3]),
+            ("q == z", rel("q", "z"), |s| s[0] == s[2]), // no input: the control
+        ];
+        let state = |c: usize| [c & 1 != 0, c & 2 != 0, c & 4 != 0, c & 8 != 0];
+        // An input the predicate reads is part of the state; one it does not read is chosen by the
+        // step, so the register it drives takes both values from one state.
+        let successors = |s: [bool; 4], a_is_state: bool| -> Vec<[bool; 4]> {
+            (0..8)
+                .map(state)
+                .filter(|now| !a_is_state || now[0] == s[1])
+                .map(|now| [now[0], now[1], s[2], now[2]])
+                .collect()
+        };
+        for (what, expr, value) in rows {
+            let specs = vec![PredicateSpec {
+                name: "p".to_string(),
+                register: String::new(),
+                value: 0,
+            }];
+            let compound: HashMap<String, PredicateExpr> =
+                [("p".to_string(), expr)].into_iter().collect();
+            let all: Vec<[bool; 4]> = (0..16).map(state).collect();
+            let a_is_state = matches!(what, "q == a" | "a == 1" | "w == 0");
+            let boxed = |s: &[bool; 4]| successors(*s, a_is_state).iter().all(value);
+            let diamond = |s: &[bool; 4]| successors(*s, a_is_state).iter().any(value);
+            for (formula, truth) in [
+                ("[] p", &boxed as &dyn Fn(&[bool; 4]) -> bool),
+                ("<> p", &diamond),
+            ] {
+                let got = symbolic_cube_verdicts(
+                    DESIGN,
+                    &specs,
+                    &compound,
+                    &crate::mu_calculus::parser::parse(formula).expect("formula"),
+                    MustSemantics::ForallExists,
+                )
+                .unwrap_or_else(|e| panic!("{what}, {formula}: {}", e.message));
+                assert_eq!(
+                    got.cube_verdicts.len(),
+                    2,
+                    "{what}: both cells are inhabited"
+                );
+                // Not vacuously right: the next input is free, so `p` can be reached and avoided.
+                if what != "q == z" {
+                    let want = if formula == "[] p" {
+                        Trit::False
+                    } else {
+                        Trit::True
+                    };
+                    assert!(
+                        got.cube_verdicts.iter().all(|(_, v)| *v == want),
+                        "{what}, {formula}: {:?}",
+                        got.cube_verdicts
+                    );
+                }
+                for (cube, verdict) in &got.cube_verdicts {
+                    for s in all.iter().filter(|s| value(s) == (*cube == 1)) {
+                        match verdict {
+                            Trit::True => {
+                                assert!(truth(s), "{what}, {formula}: false holds at {s:?}")
+                            }
+                            Trit::False => {
+                                assert!(!truth(s), "{what}, {formula}: false violated at {s:?}")
+                            }
+                            Trit::Unknown => {}
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A `w`-bit saturating-free counter `r` with an enable: `r' = en ? r+1 : r`,

@@ -39,10 +39,13 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 | a next-less state with no symbol and no alias | sampled under its synthesized name | mununu#1086 |
 | a synthesized name that collides with a design cell | the atom is refused, the collision named | mununu#1086 follow-up |
 | any of the above with inputs-in-the-state opted out | the atom is refused by the fan-in guard | mununu#476 |
+| a predicate of the symbolic predicate-cube engine (`btor2 cegar`, `sv cegar`, `sv verify-auto`, each with `--engine symbolic`) over any of the first three, directly or through a wire | sampled into the state by the same lift. The next state was read with the current cycle's input, so a false `[] (q == a)` was `holds`; a predicate that fixes the input was skipped with a message that called it a mununu defect | mununu#1563 |
+| a predicate over such a cell that no lift sampled (the two-player predicate-cube game, a name collision) | the relation is refused, the cell named | mununu#1563 |
+| a predicate of the explicit predicate-cube engine over an input | answers ⊥ where the next input decides; compared by hand on the design of mununu#1563 | — |
 | an undriven net, or a clock net read as data, in the cone of an existential or branching property (a cover, an `EF`, an `AG EF`) | the HOLDS is withheld: `existential-holds-over-free-leaves`, `existential-holds-over-clock-as-data` | mununu#1126 |
 | a verdict recorded before that on such a cone (the corpus ledger's `usbdev_linkstate` row, an `AG EF` over a missing module's outputs) | the entry carries the real module, so the row is HOLDS on a model with no undriven net in the cone; the ledger's failure message carries the report's reason | mununu#1192 |
 
-**Enumerating test:** none recorded. **Open:** none recorded.
+**Enumerating test:** `x1563_a_predicate_over_an_input_is_read_with_the_next_input_in_the_next_state` for the symbolic predicate-cube row (six predicates, each answer compared with the concrete states) and `x1563_a_predicate_over_an_input_is_refused_by_both_relations` for the refusal; none recorded for the others. **Open:** none recorded.
 
 ### `clock-net-driver`
 

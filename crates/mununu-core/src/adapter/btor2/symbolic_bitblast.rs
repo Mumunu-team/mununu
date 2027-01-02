@@ -1532,6 +1532,47 @@ impl BddBitBlaster {
         self.abstract_relation_impl(pred_bdds, Some(must), Some(controllable))
     }
 
+    /// mununu#1563 — refuse a predicate whose BDD depends on an input, by the inputs' names. The
+    /// test is on the predicate's support (`∃i. P ≠ P`), not on which cells are inhabited: `q == a`
+    /// is satisfiable for every value of `a`.
+    fn refuse_predicates_over_inputs(
+        &self,
+        pred_bdds: &[BDDFunction],
+        input_cube: &BDDFunction,
+    ) -> Result<(), String> {
+        use oxidd::BooleanFunctionQuant;
+        let mut read: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for pred in pred_bdds {
+            if oom(pred.exists(input_cube))? == *pred {
+                continue;
+            }
+            for cell in self.cells.iter().filter(|c| !c.is_state) {
+                let mut cube = self.tt.clone();
+                for v in &cell.vars {
+                    cube = oom(cube.and(v))?;
+                }
+                if oom(pred.exists(&cube))? != *pred {
+                    read.insert(&cell.symbol);
+                }
+            }
+        }
+        if read.is_empty() {
+            return Ok(());
+        }
+        let names = read
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(crate::adapter::owner::mununu_limitation(
+            &format!(
+                "a predicate reads {names}, an input that is chosen again at every step and is \
+                 not part of the state this relation is built over"
+            ),
+            Some("write the predicate over a register"),
+        ))
+    }
+
     fn abstract_relation_impl(
         &self,
         pred_bdds: &[BDDFunction],
@@ -1617,6 +1658,15 @@ impl BddBitBlaster {
         }
         let xi_cube = oom(reg_cube.and(&input_cube))?;
 
+        // SOUNDNESS: every predicate must be a function of the STATE alone. `A'` below replaces the
+        // registers by their next-state functions and leaves an input as it is, so a predicate that
+        // reads an input would be read in the next state with the CURRENT cycle's input: may-edges
+        // go missing, and neither a `holds` nor a `violated` transfers (mununu#1563). The caller
+        // samples the inputs its predicates read into state cells
+        // (`input_state::lift_atom_inputs`); one left over is refused here, on the one-player and
+        // on the game relation. Pinned by `x1563_a_predicate_over_an_input_is_refused_by_both_relations`.
+        self.refuse_predicates_over_inputs(pred_bdds, &input_cube)?;
+
         // A(x, p) and A'(x, i, p').
         let mut a = self.tt.clone();
         let mut a_prime = self.tt.clone();
@@ -1641,38 +1691,11 @@ impl BddBitBlaster {
 
         // The FEASIBLE present cubes `∃x. A(x,p)` — the cubes some concrete
         // register state inhabits. Used to restrict `R_must` (below) and to scope
-        // the verdict tally (R-F5.4.2) to materialisable abstract states. Kept as
-        // `reg_cube` (unchanged) — the two-player GAME relation depends on this
-        // exact value; the input-predicate hazard is handled by disabling `R_must`
-        // on the standard path (below), not by re-scoping `feasible_present`.
+        // the verdict tally (R-F5.4.2) to materialisable abstract states.
         let feasible_present = oom(a.exists(&reg_cube))?;
 
-        // SOUNDNESS (must ⊆ may fix, symbolic engine) — must-edges are DISABLED
-        // (may-only, `r_must = None`) when a predicate is over an INPUT.
-        //
-        // An input is both a present *observable* (the predicate reads it) and the
-        // transition *nondeterminism* (the ∃-input in the ∀∃ must-edge) — the same
-        // conflation that makes the exact ROBDD engine refuse an input atom. Here
-        // it leaves the constructed `raw` must-relation with input vars in its
-        // support, so `R_must ⊄ R_may` and `box.must ⊄ box.may` trips
-        // `TritBdd::from_parts` (a debug panic; a wrong verdict in release). Rather
-        // than fabricate a must-edge whose semantics are ill-defined, fall back to
-        // the may-only KMTS: definite HOLDS still transfers (may over-approximation
-        // + safety), and a refutation lands on ⊥ — the honest "abstraction can't
-        // decide", never a spurious VIOLATED. `A` depends on an input iff
-        // quantifying inputs changes feasibility.
-        //
-        // This applies ONLY to the standard (`Control::All`) relation, where inputs
-        // are demonic transition nondeterminism and box_pre trips on the dirty
-        // support. The TWO-PLAYER GAME relation (`controllable.is_some()`) models
-        // inputs explicitly as env/ctrl moves and *requires* `r_must` for the
-        // controllable predecessor (`AbstractRelation::evaluate`); it does not go
-        // through the box_pre panic, so it keeps its must-relation unchanged.
-        let inputs_in_predicates = feasible_present != oom(a.exists(&xi_cube))?;
-        let r_must = if inputs_in_predicates && controllable.is_none() {
-            None
-        } else {
-            must.map(|sem| -> Result<BDDFunction, String> {
+        let r_must = must
+            .map(|sem| -> Result<BDDFunction, String> {
                 let raw = match sem {
                     MustSemantics::ForallExists => {
                         // ∀x. ( A(x,p) → ∃i. A'(x,i,p') )
@@ -1701,8 +1724,7 @@ impl BddBitBlaster {
                 // the `2^k` cube space (the R-F5.4.1 evaluator relies on it).
                 oom(raw.and(&feasible_present))
             })
-            .transpose()?
-        };
+            .transpose()?;
 
         // P2.5-F — retain the concrete game pieces when a controllable partition was requested.
         let game = controllable.map(|_| GamePieces {
@@ -14464,6 +14486,46 @@ mod tests {
                 "cube {c}: AG AF (cnt==0) is definite-False — unsound over the gated counter"
             );
         }
+    }
+
+    /// mununu#1563 — a predicate that still reads an input when the relation is built is refused by
+    /// the input's name, on the one-player and on the game relation. `q == a` is satisfiable for
+    /// every value of `a`, which the earlier test (which cells are inhabited) let through.
+    #[test]
+    fn x1563_a_predicate_over_an_input_is_refused_by_both_relations() {
+        let file =
+            parser::parse("1 sort bitvec 1\n2 input 1 a\n3 state 1 q\n4 next 1 3 2\n5 input 1 b\n")
+                .expect("parse");
+        let bb = BddBitBlaster::build(&file).expect("build");
+        let q_is_a = PredicateExpr::CmpReg {
+            lhs: "q".into(),
+            op: CmpOp::Eq,
+            rhs: "a".into(),
+        };
+        let sem = MustSemantics::ForallExists;
+        for pred in [q_is_a, PredicateExpr::eq("a", 1)] {
+            let preds = [PredicateExpr::eq("q", 1), pred];
+            for (which, got) in [
+                ("may only", bb.abstract_relation(&preds, None)),
+                ("may and must", bb.abstract_relation(&preds, Some(sem))),
+                (
+                    "game, the controller's input",
+                    bb.abstract_game(&preds, sem, &["a".to_string()].into()),
+                ),
+                (
+                    "game, the environment's input",
+                    bb.abstract_game(&preds, sem, &["b".to_string()].into()),
+                ),
+            ] {
+                let err = got.err().unwrap_or_else(|| panic!("{which}: not refused"));
+                assert!(
+                    err.contains("`a`") && !err.contains("`b`"),
+                    "{which}: {err}"
+                );
+            }
+        }
+        bb.abstract_relation(&[PredicateExpr::eq("q", 1)], Some(sem))
+            .expect("a predicate over a register alone is carried");
     }
 
     /// The KMTS invariant `R_must ⊆ R_may` over **feasible** source cubes: every
