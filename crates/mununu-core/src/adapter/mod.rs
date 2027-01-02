@@ -980,6 +980,34 @@ impl MemberGroup {
     }
 }
 
+/// mununu#1559 — the child's exit status once it has ended, with nothing it started left running:
+/// what is still in its group is killed BEFORE the child is reaped, while its id cannot belong to
+/// an unrelated process. A member that starts workers can end and leave some behind (rIC3's
+/// portfolio mode does, for a moment, on most runs), and one of them holds the output pipe open.
+/// `None`: the child is still running.
+fn ended_alone(
+    child: &mut std::process::Child,
+    group: &MemberGroup,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(unix)]
+    {
+        if !member_group::has_ended(child.id())? {
+            return Ok(None);
+        }
+        group.kill_and_reap(child);
+        // Already reaped: the status `wait` kept.
+        child.try_wait()
+    }
+    #[cfg(not(unix))]
+    {
+        let status = child.try_wait()?;
+        if status.is_some() {
+            group.kill_and_reap(child);
+        }
+        Ok(status)
+    }
+}
+
 impl Drop for MemberGroup {
     fn drop(&mut self) {
         #[cfg(unix)]
@@ -1088,6 +1116,25 @@ mod member_group {
                 libc::kill(-pgid, libc::SIGKILL);
             }
         }
+    }
+
+    /// Whether the child `pid` has ended, without reaping it (`WNOWAIT`).
+    pub(super) fn has_ended(pid: u32) -> std::io::Result<bool> {
+        // SAFETY: a zeroed `siginfo_t` is a valid out-parameter, and `waitid` writes nothing
+        // else. With `WNOHANG` and no ended child the struct is left zeroed (`si_signo` 0).
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            if libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) == 0 {
+                return Ok(info.si_signo != 0);
+            }
+        }
+        let e = std::io::Error::last_os_error();
+        // A signal interrupted the call: ask again at the next poll.
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        Err(e)
     }
 
     extern "C" fn on_terminating_signal(sig: libc::c_int) {
@@ -1261,8 +1308,8 @@ pub(crate) fn run_with_timeout_cancellable(
     // Drain both pipes concurrently so the child never blocks on a full buffer.
     let so = child.stdout.take().expect("piped stdout");
     let se = child.stderr.take().expect("piped stderr");
-    let so_h = std::thread::spawn(move || read_lossy(so));
-    let se_h = std::thread::spawn(move || read_lossy(se));
+    let stdout = read_aside(so);
+    let stderr = read_aside(se);
     let start = std::time::Instant::now();
     let mut latch = CancelLatch::new();
     enum End {
@@ -1271,7 +1318,7 @@ pub(crate) fn run_with_timeout_cancellable(
         Cancelled,
     }
     let end = loop {
-        match child.try_wait() {
+        match ended_alone(&mut child, &group) {
             Ok(Some(st)) => break End::Done(st),
             Ok(None) => {}
             // The child's state is unknown: it is not left running with no owner.
@@ -1287,15 +1334,18 @@ pub(crate) fn run_with_timeout_cancellable(
             break End::Cancelled;
         }
         if latch.past_grace(cancel) || start.elapsed() >= timeout {
-            group.kill_and_reap(&mut child); // the group's pipes close, so the readers return
+            group.kill_and_reap(&mut child);
             break End::Killed;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    let stdout = so_h.join().unwrap_or_default();
-    let stderr = se_h.join().unwrap_or_default();
+    // A stopped child's output is not read, so the stop does not wait for its pipes (mununu#1559).
     match end {
-        End::Done(st) => Ok(Some((st, stdout, stderr))),
+        End::Done(st) => Ok(Some((
+            st,
+            drained(&stdout, DRAIN_LIMIT)?,
+            drained(&stderr, DRAIN_LIMIT)?,
+        ))),
         End::Killed => Ok(None),
         End::Cancelled => Err(std::io::Error::new(
             std::io::ErrorKind::Interrupted,
@@ -1384,6 +1434,34 @@ fn read_lossy(mut pipe: impl std::io::Read) -> String {
     // A read error ends the stream where it failed; what arrived before it is kept.
     let _ = pipe.read_to_end(&mut bytes);
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// [`read_lossy`] on a thread of its own; the text arrives when the pipe closes.
+fn read_aside(pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_lossy(pipe)); // no receiver: the child was stopped, nobody reads it
+    });
+    rx
+}
+
+/// How long the output of a child that has ended may take to arrive. Its group is gone by then,
+/// so the pipe is closed unless a process that left the group still holds it.
+const DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// mununu#1559 — the output of a child that has ended, or an error when its pipe is still open
+/// after `limit`: an unbounded wait here held a run past every budget it had, and a text cut
+/// short could read as an answer.
+fn drained(
+    output: &std::sync::mpsc::Receiver<String>,
+    limit: std::time::Duration,
+) -> std::io::Result<String> {
+    output.recv_timeout(limit).map_err(|_| {
+        std::io::Error::other(
+            "the tool ended, but a process it started kept its output open, so its answer could \
+             not be read to the end",
+        )
+    })
 }
 
 /// mununu#1147 — the error a subprocess helper returns when the thread's run budget was
@@ -1918,6 +1996,48 @@ mod run_cancel_tests {
             super::parse_lift_timeout_ms(None),
             Some(Duration::from_secs(15 * 60))
         );
+    }
+
+    /// REPRODUCER (mununu#1559) — a child that ends and leaves a process it started running,
+    /// with the output pipe open, is read when IT ends: the leftover is killed. On the parent the
+    /// wait lasts as long as the leftover, whatever the timeout.
+    #[test]
+    fn x1559_a_process_the_child_left_behind_does_not_hold_the_wait() {
+        use std::time::{Duration, Instant};
+        // With and without a wall, and a child that fails: every way a child ends by itself.
+        for (wall, code) in [(Some(1), 0), (None, 0), (Some(1), 3)] {
+            let wall = wall.map(Duration::from_secs);
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg(format!("sleep 30 & echo unsat; echo why >&2; exit {code}"));
+            let t0 = Instant::now();
+            let (status, out, err) = super::run_tool_within(&mut cmd, "sh", wall).expect("ran");
+            let took = t0.elapsed();
+            assert!(took < Duration::from_secs(9), "{wall:?} {code}: {took:?}");
+            assert_eq!(status.code(), Some(code), "the child's own status");
+            assert_eq!((out.trim(), err.trim()), ("unsat", "why"));
+        }
+    }
+
+    /// mununu#1559 — a pipe that stays open after the child's group is gone (a process that left
+    /// the group) is an error after the limit, never a wait without end nor a cut-off text.
+    #[test]
+    fn x1559_an_output_that_never_closes_is_an_error_at_the_limit() {
+        use std::time::Duration;
+        struct Open(std::sync::mpsc::Receiver<()>);
+        impl std::io::Read for Open {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(0)
+            }
+        }
+        let (holder, pipe) = std::sync::mpsc::channel();
+        let output = super::read_aside(Open(pipe));
+        let err = super::drained(&output, Duration::from_millis(50)).expect_err("still open");
+        assert!(err.to_string().contains("kept its output open"), "{err}");
+        drop(holder);
+        let text = super::drained(&output, Duration::from_secs(10)).expect("closed");
+        assert_eq!(text, "");
     }
 
     /// REPRODUCER — the subprocess helper under a budget that is cancelled while the child
