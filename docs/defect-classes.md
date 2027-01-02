@@ -23,10 +23,11 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 | the isolated `exact-symbolic` child (`MUNUNU_ISOLATE_ENGINES`) | waited on by the helper, with the time the property's budget has left as the wall (no wall when the run has no budget) and the run-budget kill. A stop is `unknown` / `budget-expired` with a `time-budget-exceeded` note naming the property; a budget already spent, or a run already cancelled, starts no child. Before, the wait had none of the three stops and a child that ended any other way than with a verdict was reported as a crash | mununu#1196 |
 | slang, yosys and sv2v with the lift timeout turned off (`MUNUNU_LIFT_TIMEOUT_MS=0`) | the helper's wait with no wall: the run-budget kill still applies. Before, turning the wall off also turned the kill off | mununu#1196 |
 | the Verilator build, the reset-simulation binary, `make` for the replay testbench, clang (`codesign extract-c`), `git rev-parse` (the extraction spec's commit check) | the helper's wait under the tool time limit (`MUNUNU_TOOL_TIMEOUT_MS`, 15 minutes, `0` waits without limit): a cancelled run ends them, and one that never returns is stopped and named — a replay reports `timed-out`, the Verilator build and the reset simulation a budget error, clang its own extraction error, and a stopped `git rev-parse` leaves `commit_match` null with a logged line. Before mununu#1223 none of the five had a wall | mununu#1196, mununu#1223 |
+| a process a tool started and left behind when it ended by itself (a worker of rIC3's portfolio mode) | killed with the tool's group when the tool ends; the wait for the output has a limit, and an output still open past it is an error that says so. Before, only a stopped tool's group was killed, and the wait for the output of a tool that ended had no limit: a leftover worker held the run past its budget | mununu#1559 |
 | a thread with no budget poll inside one operation (an OxiDD apply) | open: stops between stages only (mununu#996) | — |
 | an MCP tool call past `--request-timeout` | open: the call errors and the engine thread finishes on its own | — |
 
-**Enumerating test:** `policy::child_waits_go_through_one_helper_1196` for the child rows — its table lists every file whose product code starts a child, how many, the helper call that waits on each and the stops that wait has, and it fails on a wait written anywhere else. `policy::x1223_every_tool_around_the_engines_waits_under_the_tool_wall` holds the five tools of the tool-time-limit row to it and fails on a wait with no wall at all; `x1223_a_tool_that_never_returns_is_stopped_at_the_tool_wall_and_named` and `x1223_a_replay_stopped_at_the_tool_wall_is_timed_out_not_unavailable` pin the stop and its reading. `x1196_every_way_an_isolated_child_ends_has_a_row` enumerates what the isolated child's caller reports. `x1147_a_dropped_request_cancels_its_blocking_work` and `x1147_a_cancelled_run_budget_kills_the_child_it_waits_on` pin the first and third cases, and the cancelled-budget row of `x1186_every_way_a_solver_child_stops_is_named` the fourth. The two open rows have no test.
+**Enumerating test:** `policy::child_waits_go_through_one_helper_1196` for the child rows — its table lists every file whose product code starts a child, how many, the helper call that waits on each and the stops that wait has, and it fails on a wait written anywhere else. `policy::x1223_every_tool_around_the_engines_waits_under_the_tool_wall` holds the five tools of the tool-time-limit row to it and fails on a wait with no wall at all; `x1223_a_tool_that_never_returns_is_stopped_at_the_tool_wall_and_named` and `x1223_a_replay_stopped_at_the_tool_wall_is_timed_out_not_unavailable` pin the stop and its reading. `x1559_a_process_the_child_left_behind_does_not_hold_the_wait` pins the leftover process, with a wall, without one and on a failing tool, and `x1559_an_output_that_never_closes_is_an_error_at_the_limit` the limit on the output. `x1196_every_way_an_isolated_child_ends_has_a_row` enumerates what the isolated child's caller reports. `x1147_a_dropped_request_cancels_its_blocking_work` and `x1147_a_cancelled_run_budget_kills_the_child_it_waits_on` pin the first and third cases, and the cancelled-budget row of `x1186_every_way_a_solver_child_stops_is_named` the fourth. The two open rows have no test.
 
 ### `free-cell-in-atom-cone`
 
@@ -1286,3 +1287,20 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 **Enumerating test:** `x1527_a_closed_output_ends_the_run_quietly_and_never_as_a_pass` (`mununu-cli/tests/cli_session.rs`) runs the first four cases; `x1527_a_panic_is_read_as_a_failed_write_only_when_it_is_one` (`closed_output.rs`) has the classification, with the full disk; `policy::x1527_every_shipped_main_runs_under_the_closed_output_wrapper` holds `mununu-extract` and any later command to the same wrapper. The server, solver and `--output` rows have no test of their own.
 
 **Fixes:** mununu#1527.
+
+### `construct-the-front-end-does-not-read`
+
+**What varies:** the construct yosys-slang stops on, and the lift that runs it. The tool ends with a dump of its syntax tree and a line of its own source, and the run printed that.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| a named sequence, a checker, an instance of a checker, an elaboration message (`$info`), in a module | refused with its name and place; the remedy is the `` `ifndef SYNTHESIS `` guard, behind which the assertions that use it are still judged | mununu#1560 |
+| any other construct the tool gives a place for (`randsequence`) | refused with its place. No guard is offered: the construct may be part of the circuit, and leaving it out would change the model | mununu#1560 |
+| a clocking block that lists signals | the tool gives no construct and no place; the message says so and names this as the one known cause | mununu#1560 |
+| a clocking block with no signals, `default disable iff`, a named property, `let`, a covergroup, a class, `specify`, `final`, a sequence in a package | read or left out by the tool; the lift succeeds | already correct (measured 2027-01-02) |
+| a module with no definition | its own hint (`read_slang_hint`) | already correct |
+| a hierarchical reference across a kept boundary | its own refusal | mununu#1311 |
+
+**Enumerating test:** `x1560_a_construct_the_front_end_does_not_read_is_named_with_its_place` for the tool's output, `e2e_x1560_the_guard_the_refusal_offers_keeps_the_assertions` for the real front end, on both lifts (`adapter/yosys/mod.rs`).
+
+**Fixes:** mununu#1560.
