@@ -379,6 +379,76 @@ context M {
     Ok(())
 }
 
+/// mununu#1412 — `context synth` reads an `ltl` body as a game objective; `context eval` reads
+/// the same body over every path, as before; the plain box says it withholds nothing.
+#[test]
+fn x1412_context_synth_reads_an_ltl_body_as_a_game_and_eval_does_not() -> Result<(), Box<dyn Error>>
+{
+    let temp = tempdir()?;
+    let path = temp.path().join("interlock.ctxdsl");
+    fs::write(
+        &path,
+        r#"
+context interlock {
+    automata {
+        automaton Plant {
+            controllable { label fire; label hold; }
+            states { state Armed initial; state Firing; }
+            transitions {
+                transition Armed -> Armed on label wait;
+                transition Armed -> Armed on label hold;
+                transition Armed -> Firing on label fire;
+                transition Firing -> Armed on label cease;
+            }
+        }
+    }
+    mu_formulas {
+        formula never_fires { over Plant; body = ltl G (!Firing); }
+        formula never_fires_as_written { over Plant; body = nu X. ((!Firing) && [] X); }
+    }
+}
+"#,
+    )?;
+    let file = path.to_str().unwrap();
+    let synth = |formula: &str| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mununu");
+        cmd.args([
+            "--quiet",
+            "context",
+            "synth",
+            "--automaton",
+            "Plant",
+            "--formula",
+            formula,
+            file,
+        ]);
+        cmd
+    };
+    synth("never_fires")
+        .assert()
+        .stdout(predicate::str::contains("Realizable: yes"));
+    synth("never_fires_as_written")
+        .assert()
+        .stdout(predicate::str::contains("Realizable: no"))
+        .stdout(predicate::str::contains("restricts no controllable move"));
+    // Model checking reads every path: the plant can fire.
+    assert_cmd::cargo::cargo_bin_cmd!("mununu")
+        .args([
+            "--quiet",
+            "context",
+            "eval",
+            "--automaton",
+            "Plant",
+            "--formula",
+            "never_fires",
+            file,
+        ])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("Initial states satisfying: 0/1"));
+    Ok(())
+}
+
 /// mununu#1353 (the synthesis sibling) — a controller synthesised over the second automaton of a
 /// context carries that automaton's label names and classes in its `--emit-dsl` snapshot. Before,
 /// it was built over the context's shared label store, where the plant's label ids name another

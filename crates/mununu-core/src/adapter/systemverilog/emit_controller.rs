@@ -256,7 +256,7 @@ mod tests {
         let env = realized.environment_for("FSM");
         let synth = realized
             .context
-            .synthesise_controller("FSM", &formula.formula, &env, None)
+            .synthesise_controller("FSM", formula.objective_for_synthesis(), &env, None)
             .unwrap();
 
         assert!(synth.realizable);
@@ -293,7 +293,7 @@ mod tests {
         let env = realized.environment_for("FSM");
         let synth = realized
             .context
-            .synthesise_controller("FSM", &formula.formula, &env, None)
+            .synthesise_controller("FSM", formula.objective_for_synthesis(), &env, None)
             .unwrap();
 
         let ports = vec![
@@ -385,7 +385,7 @@ mod tests {
         let env = realized.environment_for("M");
         let synth = realized
             .context
-            .synthesise_controller("M", &formula.formula, &env, None)
+            .synthesise_controller("M", formula.objective_for_synthesis(), &env, None)
             .unwrap();
         assert!(synth.realizable);
         let ctrl = &synth.controller;

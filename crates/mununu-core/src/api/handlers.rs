@@ -424,7 +424,7 @@ fn context_synthesize_handler_impl(
         .context
         .synthesise_controller_with_options(
             &request.automaton,
-            &realized_formula.formula,
+            realized_formula.objective_for_synthesis(),
             &env,
             ControllerSynthesisOptions {
                 evaluation: Some(&eval_options),
@@ -465,7 +465,9 @@ fn context_synthesize_handler_impl(
         compute_counterstrategy_result(
             realized,
             &request.automaton,
-            &realized_formula.formula,
+            // mununu#1412: the objective the answer was computed on, so the environment's
+            // strategy shown is against the same game.
+            realized_formula.objective_for_synthesis(),
             &env,
             &eval_options,
             request.options.minimize,
@@ -3289,7 +3291,7 @@ fn context_graphs_handler_impl(
             let env = realized.environment_for(&rc.source);
             let Ok(syn) = realized.context.synthesise_controller_with_options(
                 &rc.source,
-                &rf.formula,
+                rf.objective_for_synthesis(),
                 &env,
                 ControllerSynthesisOptions {
                     evaluation: Some(&eval_options),
@@ -4881,6 +4883,92 @@ mod contract_handler_tests {
             .expect("controller SV emitted")
             .content;
         assert!(sv.contains("module gr1_controller"));
+    }
+
+    /// mununu#1412 — the readers of a formula under synthesis that this crate holds: the
+    /// synthesis route and the controller graphs of a `controllers { }` block both read the game
+    /// objective of an `ltl` body, and the verify route still reads every path. One model
+    /// through the three.
+    #[tokio::test]
+    async fn x1412_the_synth_route_and_the_controller_graphs_read_the_ltl_game_objective() {
+        const MODEL: &str = r#"
+context interlock {
+    automata {
+        automaton Plant {
+            controllable { label fire; label hold; }
+            states { state Armed initial; state Firing; }
+            transitions {
+                transition Armed -> Armed on label wait;
+                transition Armed -> Armed on label hold;
+                transition Armed -> Firing on label fire;
+                transition Firing -> Armed on label cease;
+            }
+        }
+    }
+    mu_formulas {
+        formula never_fires { over Plant; body = ltl G (!Firing); }
+        formula never_fires_as_written { over Plant; body = nu X. ((!Firing) && [] X); }
+    }
+    controllers {
+        controller hold { source Plant; satisfying never_fires; }
+    }
+}
+"#;
+        let synth = |formula: &str| -> ContextSynthesizeRequest {
+            serde_json::from_value(serde_json::json!({
+                "context": { "name": "interlock.ctxdsl", "content": MODEL },
+                "automaton": "Plant",
+                "formula": formula,
+            }))
+            .expect("the request deserializes")
+        };
+        let Json(game) = context_synthesize_handler(Json(synth("never_fires")))
+            .await
+            .unwrap();
+        assert!(game.realizable, "{:?}", game.diagnostics.messages);
+
+        // The negative control: the same property with the plain box withholds nothing, and the
+        // answer says so in the words a user can act on.
+        let Json(plain) = context_synthesize_handler(Json(synth("never_fires_as_written")))
+            .await
+            .unwrap();
+        assert!(!plain.realizable);
+        assert!(
+            plain
+                .diagnostics
+                .messages
+                .iter()
+                .any(|m| m.contains("restricts no controllable move")
+                    && m.contains("[(ctrl = controllable)] X")),
+            "{:?}",
+            plain.diagnostics.messages
+        );
+
+        let graphs: ContextGraphsRequest = serde_json::from_value(serde_json::json!({
+            "context": { "name": "interlock.ctxdsl", "content": MODEL },
+            "include_controllers": true,
+        }))
+        .expect("the request deserializes");
+        let Json(resp) = context_graphs_handler(Json(graphs)).await.unwrap();
+        assert!(
+            resp.graphs.iter().any(|g| g.automaton == "hold_controller"
+                && g.graph_type == GraphTypeResponse::Controller),
+            "the declared controller has a graph: {:?}",
+            resp.graphs.iter().map(|g| &g.automaton).collect::<Vec<_>>()
+        );
+
+        let verify: ContextVerifyRequest = serde_json::from_value(serde_json::json!({
+            "context": { "name": "interlock.ctxdsl", "content": MODEL },
+            "automaton": "Plant",
+            "formula": "never_fires",
+        }))
+        .expect("the request deserializes");
+        let Json(checked) = context_verify_handler(Json(verify)).await.unwrap();
+        assert_eq!(
+            checked.results[0].initial_violating,
+            vec!["Armed".to_string()],
+            "model checking reads every path: the plant can fire"
+        );
     }
 }
 

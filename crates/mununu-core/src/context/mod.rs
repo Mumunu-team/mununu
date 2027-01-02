@@ -616,6 +616,7 @@ impl Context {
             return build_unrealizable_initials_synthesis(
                 self,
                 clts,
+                formula,
                 &keep_bits,
                 &violating_initials,
                 &options,
@@ -728,6 +729,7 @@ impl Context {
                 return build_unrealizable_initials_synthesis(
                     self,
                     clts,
+                    formula,
                     &keep_bits,
                     &violating_initials,
                     &options,
