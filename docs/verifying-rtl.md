@@ -1693,7 +1693,7 @@ verb that lifts has them in `lift_notes`, after the clock notes of the section a
 
 | note kind | level | when | `items` |
 |---|---|---|---|
-| `lift-retry` | `info` | the lift ran its yosys script a second time (the BTOR backend's "topological loop", under [The server host needs the SV toolchain](#1-the-server-host-needs-the-sv-toolchain)) | none; the reason is in the summary |
+| `lift-retry` | `info` | the lift ran its yosys script a second time: the BTOR backend's "topological loop", under [The server host needs the SV toolchain](#1-the-server-host-needs-the-sv-toolchain), or a yosys-slang plugin older than its release 2026-10-29 that drops a register only its asynchronous reset writes (mununu#1553); the model is of the design as written in both cases | none; the reason is in the summary |
 | `lift-override` | `scope-caveat` | the request replaced sources for the lift (`--lift-override`, API `lift.lift_overrides`) | the names of the replaced sources |
 | `parameter-override` | `scope-caveat` | the request set module parameters (`--param`, API `lift.params`) | one `NAME=VALUE` each |
 | `control-slice` | `soundness-caveat` (a `scope-caveat` before 0.5.12, mununu#1219) | the request cut nets (`--cutpoint`, API `lift.cutpoints`) | the nets cut |
@@ -3581,7 +3581,9 @@ design. The lift reports the retry as the `lift-retry` note (`sv verify-auto`: i
 `diagnostics.lift_retry`; every other `sv` verb that lifts: in `lift_notes`, since mununu#1189). Before
 2026-11-23 the retry ran a bare `opt_clean`, which also dropped every register that no output port reads
 (mununu#1229). Any other yosys error is not retried, and a lift that succeeds on the first run
-is unchanged.
+is unchanged, unless the plugin is older than 2026-10-29 and dropped a register that only its
+asynchronous reset writes: then the design is lifted again with the hold of that register written
+out, and the same note names it (mununu#1553).
 
 > Source of truth: [`plan_lift`](../crates/mununu-core/src/adapter/yosys/mod.rs#L830) + [`slang_plugin_arg`](../crates/mununu-core/src/adapter/yosys/mod.rs#L3803) — surface: (CLI+API+UI)
 > Source of truth: [`SvFrontend::lift_label`](../crates/mununu-core/src/adapter/yosys/mod.rs#L92) (the `diagnostics.frontend` provenance string) — surface: (CLI+API+UI)

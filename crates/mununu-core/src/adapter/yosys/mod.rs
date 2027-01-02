@@ -42,6 +42,8 @@ pub mod lift_cache;
 /// R-MM (KMTS multi-module composition) — netlist-driven driver.
 pub mod multi_module;
 pub mod netlist;
+/// mununu#1553 — a register the yosys-slang plugin drops because only its reset writes it.
+pub(crate) mod reset_only;
 pub mod source_manifest;
 
 use crate::adapter::lift_decisions::{LiftDecisions, LiftReader, lift_decision_notes, note_line};
@@ -439,6 +441,19 @@ fn run_sv_flatten_btor2_with(
         return Ok(artifacts);
     }
     let mut artifacts = run_sv_flatten_btor2_concrete(content, yopts, opt_in)?;
+    // mununu#1553 — before anything reads the model: a register the plugin dropped because only
+    // its asynchronous reset writes it is lifted again with its hold written out, or the design
+    // is refused by its name. The stored lift is the repaired one.
+    if let Some(repaired) = reset_only::repair(content, yopts, &artifacts.hier_json)? {
+        artifacts = run_sv_flatten_btor2_concrete(&repaired.content, &repaired.yopts, opt_in)
+            .map_err(|e| repaired.lift_error(e))?;
+        repaired.check(&artifacts.hier_json)?;
+        let reason = reset_only::retry_reason(&repaired.registers);
+        artifacts.backend_retry = Some(match artifacts.backend_retry.take() {
+            Some(loop_retry) => format!("{reason}; and {loop_retry}"),
+            None => reason,
+        });
+    }
     // mununu#1318 — before the model reaches any verb: a plugin that split a register on a
     // partial write left bits with no reset value and no hold, and the x reading would make a
     // free value of them with nothing in the report to say so.
@@ -3909,7 +3924,7 @@ pub fn translate_sv_per_module(
     options: &AdapterOptions,
     yopts: &YosysOptions,
 ) -> Result<Vec<PerModuleOutput>, AdapterError> {
-    translate_sv_per_module_impl(content, options, yopts, PerModuleUse::Standalone)
+    translate_sv_per_module_impl(content, options, yopts, PerModuleUse::Standalone, None)
         .map(|lift| lift.outputs)
 }
 
@@ -3984,7 +3999,7 @@ pub fn translate_sv_per_module_with_connectivity(
     options: &AdapterOptions,
     yopts: &YosysOptions,
 ) -> Result<ConnectedLift, AdapterError> {
-    let lift = translate_sv_per_module_impl(content, options, yopts, PerModuleUse::Composed)?;
+    let lift = translate_sv_per_module_impl(content, options, yopts, PerModuleUse::Composed, None)?;
     let connectivity = parse_instance_connections(&lift.hier_body, yopts.top.as_deref());
     let directions = parse_port_directions_per_module(&lift.hier_body, yopts.top.as_deref());
     Ok(ConnectedLift {
@@ -4039,11 +4054,15 @@ fn net_driving_output_ports(
 /// second Yosys run). Under [`PerModuleUse::Composed`], net-driving output
 /// ports (computed from the connectivity + directions in the same hier.json)
 /// are surfaced as per-state valuations in every per-module lift.
+///
+/// `repaired` is the design [`reset_only::repair`] wrote, when `content` is its text: the lift
+/// then checks the repair and does not make it again (mununu#1553). Every caller passes `None`.
 fn translate_sv_per_module_impl(
     content: &str,
     options: &AdapterOptions,
     yopts: &YosysOptions,
     usage: PerModuleUse,
+    repaired: Option<&reset_only::Repaired>,
 ) -> Result<PerModuleLift, AdapterError> {
     // mununu#1181 / mununu#1191 — both entries return models and nothing about the lift.
     refuse_merge_without_domains(yopts)?;
@@ -4117,6 +4136,24 @@ fn translate_sv_per_module_impl(
         ),
         location: None,
     })?;
+    // mununu#1553 — a register the plugin dropped is restored, or refused by name, before any
+    // instance is lifted, as the flattened lift does.
+    match repaired {
+        Some(r) => r.check(&hier_body)?,
+        None => {
+            if let Some(r) = reset_only::repair(content, yopts, &hier_body)? {
+                tracing::info!("{}", reset_only::retry_reason(&r.registers));
+                return translate_sv_per_module_impl(
+                    &r.content,
+                    options,
+                    &r.yopts,
+                    usage,
+                    Some(&r),
+                )
+                .map_err(|e| r.lift_error(e));
+            }
+        }
+    }
     // mununu#1318 — the per-module lift reads the plugin's snapshot before any instance is
     // lifted: a register split on a partial write is refused here, by name.
     refuse_partial_writes_split_by_the_plugin(&partial_writes_split_by_the_plugin(&hier_body))?;
@@ -9250,6 +9287,7 @@ endmodule
                     ..Default::default()
                 },
                 usage,
+                None,
             )
             .err()
             .expect("the per-module lift takes no cut point")

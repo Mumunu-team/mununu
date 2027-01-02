@@ -117,8 +117,11 @@ const RUNS: &[(&str, usize, &str)] = &[
 
 /// The functions of the lift that start a process. The first two run a script; the others run
 /// none: one asks yosys whether it has the slang front end, one runs sv2v, whose output the
-/// flattened script then reads.
+/// flattened script then reads, and two are mununu#1553's: `plugin_run` lifts a two-line probe
+/// or prints an AST, `design_ast` runs slang. None of those writes a model of the design.
 const STARTERS: &[&str] = &[
+    "design_ast",
+    "plugin_run",
     "run_lift_script",
     "run_sv2v",
     "run_yosys",
