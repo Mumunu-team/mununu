@@ -7771,6 +7771,54 @@ endmodule
         );
     }
 
+    /// mununu#1554 end to end: assertions over a table whose range does not start at 0 are
+    /// decided on the contents the design gives it. Before, each word sat `OFFSET` places low:
+    /// "January has at most 28 days" HELD. Each row states both directions — the right
+    /// contents hold, the contents of the next index are violated.
+    #[test]
+    #[ignore = "requires yosys-slang (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1554_a_table_that_does_not_start_at_zero_is_read_at_its_own_indices() {
+        // `(range, lowest index, highest index)`; the word of index `i` is `i + 9`.
+        let cases: [(&str, i32, i32); 4] = [
+            ("[1:4]", 1, 4),
+            ("[8:1]", 1, 8),
+            ("[5:9]", 5, 9),
+            ("[-4:8]", -4, 8),
+        ];
+        for (range, low, high) in cases {
+            let design = format!(
+                "module top(input logic clk, input int a, output logic [5:0] q);\n  \
+                 logic [5:0] m {range};\n  \
+                 initial for (int i = {low}; i <= {high}; i++) m[i] = 6'(i + 9);\n  \
+                 assign q = m[a];\n  \
+                 a_first: assert property (@(posedge clk) a == {low} |-> q == 6'd{});\n  \
+                 a_last: assert property (@(posedge clk) a == {high} |-> q == 6'd{});\n  \
+                 a_off: assert property (@(posedge clk) a == {low} |-> q == 6'd{});\nendmodule\n",
+                low + 9,
+                high + 9,
+                low + 10,
+            );
+            let auto = body(sv_verify_auto_handler_impl(request(
+                &lift_of(&design, false),
+                json!({}),
+            )))
+            .unwrap_or_else(|refusal| panic!("{range}: {refusal}"));
+            for (label, outcome) in [
+                ("a_first", "holds"),
+                ("a_last", "holds"),
+                ("a_off", "violated"),
+            ] {
+                let row = auto["properties"]
+                    .as_array()
+                    .expect("properties")
+                    .iter()
+                    .find(|p| p["label"] == label)
+                    .unwrap_or_else(|| panic!("{range}: no `{label}` row: {auto:#}"));
+                assert_eq!(row["outcome"], outcome, "{range}, {label}: {row:#}");
+            }
+        }
+    }
+
     /// mununu#1341 and mununu#1347 end to end: `sv/verify-auto` with `emit_testbench` and
     /// `replay`, the counterexample replayed on the RTL under Verilator. No test ran a replay
     /// through a verb before this one.

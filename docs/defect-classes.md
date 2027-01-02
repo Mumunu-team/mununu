@@ -1251,6 +1251,24 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 
 **Fixes:** mununu#1530.
 
+### `array-index-base`
+
+**What varies:** the index an unpacked array starts at, and who addresses it. yosys keeps an array's initial contents as a list from word 0 and its first index apart (`OFFSET`); the ports carry the index the design computes. `write_btor` leaves `OFFSET` out of the initial contents, so a reader that does not add it is off by the first index.
+
+| Case | Behaviour |
+|---|---|
+| an array that starts at 0, or whose words all start at one value | the same at any base; always was correct |
+| an `initial` block over an array that starts above 0 (`[1:4]`, `[8:1]`, `[5:9]`), by a loop, one assignment per word, an assignment pattern or `$readmemh` | each word at its own index (`place_initial_words`). It was one first-index low: a strict `holds` on a property the design violates, and a violation of one it meets (mununu#1554) |
+| the same with a negative first index (`[-4:8]`) | the same rule, modulo the array's slots as its ports are (mununu#1554); its accesses past the end stay unguarded and named, see `dynamic-select-past-the-vector` |
+| an array of arrays (`m [1:2][2:4]`), an array with a clocked write port as well, an array inside an instance | the same rule (mununu#1554); run by hand |
+| a read or a write port, clocked or not, at any base | the index the design computes; always was correct |
+| a `localparam` table | no memory: its reads are logic |
+| initial contents in a form the pass cannot read | left, and named in the `memory-past-the-end` note as a soundness caveat; no source makes one |
+
+**Enumerating tests:** `x1554_the_initial_words_of_an_array_are_where_the_design_reads_them` (both front ends: ten ranges, three ways to load them, every word); `x1554_every_initial_address_moves_by_the_first_index` (the rewrite alone); `e2e_x1554_a_table_that_does_not_start_at_zero_is_read_at_its_own_indices` (image: four ranges, two properties the design meets and one it violates each).
+
+**Fixes:** mununu#1554.
+
 ### `output-that-cannot-be-written`
 
 **What varies:** who writes, and why the write fails. `println!` panics on a failed write, so a run could end with a panic message and exit 101 because of what its reader did.

@@ -26,6 +26,9 @@
 //! (`adapter/yosys/mod.rs`) and the tests below. A memory whose index cannot leave the array
 //! (`SIZE == 2^ABITS`, `OFFSET == 0`) is left exactly as it is.
 //!
+//! It also puts the initial words of an array whose range does not start at 0 where the design
+//! reads them ([`place_initial_words`], mununu#1554).
+//!
 //! engine: none — a rewrite of the lifted model, before any engine reads it; every engine of the
 //! portfolio and every verb sees the same model (the pass runs where the unobservable-cell pass
 //! runs: the flattened lift, each per-instance lift, the top shell).
@@ -48,6 +51,10 @@ pub struct MemoryShape {
     pub size: u64,
     /// The index of the first word.
     pub offset: u64,
+    /// The same index, signed: negative for `mem [-4:8]`, a shape the guards do not read
+    /// (`unreadable`) and whose initial words are still placed. `None` when the dump's `OFFSET`
+    /// is not a number.
+    pub first_index: Option<i64>,
     /// Bits of the address the design computes.
     pub abits: u32,
     /// Bits of one word.
@@ -95,6 +102,11 @@ pub struct MemoryRangeGuards {
     /// and said.
     #[serde(default)]
     pub unread: Vec<String>,
+    /// Memories whose range does not start at 0 and whose initial contents the pass could not
+    /// read, each with the reason: the words may sit at the wrong indices, and it is said
+    /// (mununu#1554).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_words_unread: Vec<String>,
 }
 
 /// The `$mem_v2` cells of a yosys `dump t:$mem_v2`: one shape per `cell … end` block that
@@ -183,6 +195,7 @@ fn shape_of(
     let size = need("SIZE", size);
     let abits = need("ABITS", abits);
     let width = need("WIDTH", width);
+    let first_index = offset.unwrap_or(Some(0));
     let offset = match offset {
         None => 0,
         Some(Some(o)) if o >= 0 => o as u64,
@@ -204,6 +217,7 @@ fn shape_of(
         name,
         size,
         offset,
+        first_index,
         abits: abits.min(64) as u32,
         width: width.min(u64::from(u32::MAX)) as u32,
         unreadable: (!problems.is_empty()).then(|| problems.join(", ")),
@@ -247,7 +261,193 @@ fn memid_name(quoted: &str) -> String {
     inner.trim_start_matches('\\').to_string()
 }
 
-/// The pass over one lifted model: the model with every access past the end of a memory guarded,
+/// The array state of memory `m` in the model, by its symbol.
+fn array_state_of(file: &Btor2File, m: &MemoryShape) -> Option<(Nid, Nid)> {
+    file.lines.iter().find_map(|l| match &l.node {
+        Node::State {
+            sort,
+            symbol: Some(s),
+        } if s == &m.name => match &file.lookup(*sort)?.node {
+            Node::Sort {
+                sort: Sort::Array { index, .. },
+            } => Some((l.nid, *index)),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// mununu#1554 — the initial words of an array whose range does not start at 0, at the
+/// addresses the design reads them from.
+///
+/// yosys keeps the contents an `initial` block gives a memory as a list whose word `k` is the
+/// array's `OFFSET + k`. `write_btor` writes word `k` at address `k`, while every read and write
+/// port uses the index the design computes, truncated to the array's index width. So on
+/// `logic m [1:4]` the word of index 3 was at address 2, and a property over the table was
+/// decided on contents one place off. Every address of the chain of `write`s under the
+/// memory's `init` moves by `OFFSET`, modulo the array's index width — the truncation the ports
+/// have, so a negative first index moves the same way.
+///
+/// SOUNDNESS: exact. The word at the address of index `i` is the one the design gives `m[i]`,
+/// for every range (ascending, descending, a first index that is negative or past the slots).
+/// Pinned by `x1554_the_initial_words_of_an_array_are_where_the_design_reads_them` (both front
+/// ends, every word of every range read back) and the unit test
+/// `x1554_every_initial_address_moves_by_the_first_index` below.
+///
+/// Returns the model and the memories whose initial contents it could not read, each with its
+/// reason.
+fn place_initial_words(btor2: &str, memories: &[MemoryShape]) -> (String, Vec<String>) {
+    let mut unread = Vec::new();
+    // `OFFSET` 0 needs nothing; an unreadable or ambiguous one is named by the caller.
+    let moved: Vec<(&MemoryShape, i64)> = memories
+        .iter()
+        .filter(|m| memories.iter().filter(|o| o.name == m.name).count() == 1)
+        .filter_map(|m| m.first_index.filter(|&o| o != 0).map(|o| (m, o)))
+        .collect();
+    if moved.is_empty() {
+        return (btor2.to_string(), unread);
+    }
+    let Ok(file) = crate::adapter::btor2::parser::parse(btor2) else {
+        return (btor2.to_string(), unread);
+    };
+    // The address each `write` of an initial chain gets: `(index sort, address)`.
+    let mut addresses: HashMap<Nid, (Nid, u128)> = HashMap::new();
+    for (m, first) in moved {
+        let Some((state, index_sort)) = array_state_of(&file, m) else {
+            continue; // `unmatched`: the caller says so.
+        };
+        let Some(value) = file.lines.iter().find_map(|l| match &l.node {
+            Node::Init {
+                state: s, value, ..
+            } if *s == state => Some(value.nid()),
+            _ => None,
+        }) else {
+            continue; // No initial contents.
+        };
+        match initial_chain(&file, value, index_sort, first) {
+            // Empty for one value in every word (`init` with a constant): the same anywhere.
+            Ok(chain) => addresses.extend(chain.into_iter().map(|(n, a)| (n, (index_sort, a)))),
+            Err(why) => unread.push(format!("{} ({why})", m.name)),
+        }
+    }
+    if addresses.is_empty() {
+        return (btor2.to_string(), unread);
+    }
+    let mut next = file.lines.iter().map(|l| l.nid).max().unwrap_or(0) + 1;
+    let mut out = String::with_capacity(btor2.len() + 32 * addresses.len());
+    for raw in btor2.lines() {
+        let line = raw
+            .split_whitespace()
+            .next()
+            .and_then(|t| t.parse::<Nid>().ok())
+            .and_then(|n| file.lookup(n));
+        if let Some(l) = line
+            && let Some((index_sort, address)) = addresses.get(&l.nid)
+            && let Node::Op { sort, args, .. } = &l.node
+        {
+            // A constant of its own: the one the line names is shared with the design's logic.
+            out.push_str(&format!(
+                "{next} constd {index_sort} {address}\n{} write {sort} {} {next} {} ; mununu#1554: an initial word at its own index\n",
+                l.nid, args[0].0, args[2].0
+            ));
+            next += 1;
+        } else {
+            out.push_str(raw);
+            out.push('\n');
+        }
+    }
+    (out, unread)
+}
+
+/// The `write`s of the chain that builds an initial array, each with its address moved by
+/// `first` modulo the index width. Empty when the array starts at one value for every word.
+fn initial_chain(
+    file: &Btor2File,
+    value: Nid,
+    index_sort: Nid,
+    first: i64,
+) -> Result<Vec<(Nid, u128)>, String> {
+    let width = bv_width(file, index_sort)
+        .filter(|w| (1..=64).contains(w))
+        .ok_or("the width of its index is not one the pass reads")?;
+    let slots = 1i128 << width;
+    let mut chain = Vec::new();
+    let mut at = value;
+    loop {
+        match file.lookup(at).map(|l| &l.node) {
+            Some(Node::Op {
+                op: Op::Write,
+                args,
+                ..
+            }) if args.len() == 3 => {
+                let address = match file.lookup(args[1].nid()).map(|l| &l.node) {
+                    Some(Node::Const { value, .. }) if args[1].0 > 0 => {
+                        crate::adapter::btor2::bit_blast::eval_const_value(value, width)?
+                            .to_u128()
+                            .ok_or("an initial word's address is too wide to read")?
+                    }
+                    _ => {
+                        return Err(
+                            "an initial word is at an address that is not a constant".into()
+                        );
+                    }
+                };
+                let moved = (address as i128 + i128::from(first)).rem_euclid(slots);
+                chain.push((at, moved as u128));
+                at = args[0].nid();
+            }
+            Some(Node::State { .. } | Node::Const { .. }) => return Ok(chain),
+            _ => return Err("its initial contents are not a list of words".into()),
+        }
+    }
+}
+
+/// The initial words of memory `name` in a lifted model, as `(address, data)`, for a test that
+/// reads them back through the real lift.
+#[cfg(test)]
+pub(crate) fn initial_words_of(btor2: &str, name: &str) -> Vec<(u128, u128)> {
+    let file = crate::adapter::btor2::parser::parse(btor2)
+        .unwrap_or_else(|e| panic!("{}\n{btor2}", e.message));
+    let (state, sort, value) = file
+        .lines
+        .iter()
+        .find_map(|l| match &l.node {
+            Node::Init { state, sort, value } => match &file.lookup(*state)?.node {
+                Node::State {
+                    symbol: Some(s), ..
+                } if s == name => Some((*state, *sort, value.nid())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no initial contents for `{name}`:\n{btor2}"));
+    let Some(Node::Sort {
+        sort: Sort::Array { index, element },
+    }) = file.lookup(sort).map(|l| &l.node)
+    else {
+        panic!("state {state} is not an array");
+    };
+    let width = bv_width(&file, *element).expect("the element width");
+    initial_chain(&file, value, *index, 0)
+        .expect("a list of words")
+        .into_iter()
+        .map(|(write, address)| {
+            let Some(Node::Op { args, .. }) = file.lookup(write).map(|l| &l.node) else {
+                panic!("{write} is not a write");
+            };
+            let Some(Node::Const { value, .. }) = file.lookup(args[2].nid()).map(|l| &l.node)
+            else {
+                panic!("the word of {write} is not a constant");
+            };
+            let word = crate::adapter::btor2::bit_blast::eval_const_value(value, width)
+                .expect("a constant");
+            (address, word.to_u128().expect("a narrow word"))
+        })
+        .collect()
+}
+
+/// The pass over one lifted model: its arrays' initial words at their own indices
+/// ([`place_initial_words`]), then the model with every access past the end of a memory guarded,
 /// and the tally. `None` when the dump describes no memory the pass has to guard (nothing
 /// changed) or the model does not parse (left as it is; the lift's own checks report that).
 pub(crate) fn guard_accesses_past_the_end(
@@ -257,11 +457,14 @@ pub(crate) fn guard_accesses_past_the_end(
     if memories.is_empty() {
         return (btor2.to_string(), None);
     }
+    let (btor2, initial_words_unread) = place_initial_words(btor2, memories);
+    let btor2 = btor2.as_str();
     let Ok(file) = crate::adapter::btor2::parser::parse(btor2) else {
         return (btor2.to_string(), None);
     };
     let mut tally = MemoryRangeGuards {
         memories: memories.len(),
+        initial_words_unread,
         ..MemoryRangeGuards::default()
     };
     // The array state of each memory to guard, by its symbol.
@@ -283,13 +486,9 @@ pub(crate) fn guard_accesses_past_the_end(
             tally.exact += 1;
             continue;
         }
-        let state = file.lines.iter().find(|l| {
-            matches!(&l.node, Node::State { sort, symbol: Some(s) }
-                if s == &m.name && matches!(file.lookup(*sort).map(|l| &l.node), Some(Node::Sort { sort: Sort::Array { .. } })))
-        });
-        match state {
-            Some(l) => {
-                to_guard.insert(l.nid, m);
+        match array_state_of(&file, m) {
+            Some((nid, _)) => {
+                to_guard.insert(nid, m);
                 tally.guarded += 1;
                 tally.guarded_names.push(m.name.clone());
             }
@@ -679,7 +878,9 @@ pub(crate) fn note(
     g: &MemoryRangeGuards,
 ) -> Option<crate::adapter::slang::verify_auto::VerificationNote> {
     use crate::adapter::slang::verify_auto::{NoteLevel, VerificationNote};
-    if g.guarded == 0 && g.unmatched.is_empty() && g.unread.is_empty() {
+    let all_read =
+        g.unmatched.is_empty() && g.unread.is_empty() && g.initial_words_unread.is_empty();
+    if g.guarded == 0 && all_read {
         return None;
     }
     let mut summary = format!(
@@ -698,6 +899,13 @@ pub(crate) fn note(
             "; {} memory(ies) whose shape the pass cannot read were left as storage past their end: {}",
             g.unread.len(),
             g.unread.join(", ")
+        ));
+    }
+    if !g.initial_words_unread.is_empty() {
+        summary.push_str(&format!(
+            "; {} memory(ies) whose range does not start at 0 have initial contents the pass cannot read: {}",
+            g.initial_words_unread.len(),
+            g.initial_words_unread.join(", ")
         ));
     }
     let mut detail = String::from(
@@ -723,12 +931,20 @@ pub(crate) fn note(
              to change in the design.",
         );
     }
+    if !g.initial_words_unread.is_empty() {
+        detail.push_str(
+            " The initial words of an array whose range does not start at 0 are moved to the \
+             array's own indices; where the pass cannot read them they may sit at other \
+             indices, so a verdict over them need not hold of the design — a mununu defect \
+             (please report it with the design).",
+        );
+    }
     Some(VerificationNote {
         kind: MEMORY_PAST_THE_END.to_string(),
         // A memory left as it is keeps storage past its end — a write there read back, narrower
         // than the `x` the language gives — so a HOLDS over it need not transfer: a soundness
         // caveat, which the notes that say a verdict transfers to the RTL defer to (mununu#1332).
-        level: if g.unmatched.is_empty() && g.unread.is_empty() {
+        level: if all_read {
             NoteLevel::Info
         } else {
             NoteLevel::SoundnessCaveat
@@ -831,6 +1047,7 @@ mod tests {
             name: "mem".into(),
             size,
             offset,
+            first_index: Some(offset as i64),
             abits,
             width: 8,
             unreadable: None,
@@ -880,6 +1097,7 @@ mod tests {
                 free_bits: 8,
                 unmatched: vec![],
                 unread: vec![],
+                initial_words_unread: Vec::new(),
             }
         );
         let file = parse(&out).unwrap_or_else(|e| panic!("{}\n{out}", e.message));
@@ -1175,6 +1393,110 @@ mod tests {
         assert_eq!(signed("32'x"), None);
         assert_eq!(unsigned("32'00000000000000000000000000001101"), Some(13));
         assert_eq!(unsigned("x"), None);
+    }
+
+    /// A four-word table whose word of index `first + 2` is 1, as `write_btor` writes it: word
+    /// `k` at address `k`, its addresses shared with the design's logic (`9` is also an output).
+    const TABLE: &str = "\
+1 sort bitvec 2
+2 input 1 a
+3 sort bitvec 1
+6 sort array 1 3
+7 state 6
+8 const 3 0
+9 const 1 00
+10 write 6 7 9 8
+11 const 1 01
+12 write 6 10 11 8
+13 const 3 1
+14 const 1 10
+15 write 6 12 14 13
+16 const 1 11
+17 write 6 15 16 8
+18 state 6 mem
+19 init 6 18 17
+20 read 3 18 2
+21 output 20 q
+22 output 9 zero
+23 next 6 18 18
+";
+
+    /// The addresses of the initial chain's words, first word first.
+    fn initial_addresses(btor2: &str) -> Vec<u128> {
+        let file = parse(btor2).unwrap_or_else(|e| panic!("{}\n{btor2}", e.message));
+        let (state, index) =
+            array_state_of(&file, &shape(4, 0, 2)).expect("the array state is there");
+        let value = file
+            .lines
+            .iter()
+            .find_map(|l| match &l.node {
+                Node::Init {
+                    state: s, value, ..
+                } if *s == state => Some(value.nid()),
+                _ => None,
+            })
+            .expect("an init");
+        let mut words = initial_chain(&file, value, index, 0).expect("a list of words");
+        words.reverse();
+        words.into_iter().map(|(_, a)| a).collect()
+    }
+
+    /// mununu#1554 — word `k` of the initial contents is the array's index `first + k`; its
+    /// address is that index, truncated as the ports truncate theirs.
+    #[test]
+    fn x1554_every_initial_address_moves_by_the_first_index() {
+        let cases: [(i64, [u128; 4]); 6] = [
+            (0, [0, 1, 2, 3]),
+            (1, [1, 2, 3, 0]),
+            (3, [3, 0, 1, 2]),
+            (4, [0, 1, 2, 3]),
+            (-1, [3, 0, 1, 2]),
+            (-6, [2, 3, 0, 1]),
+        ];
+        for (first, expected) in cases {
+            let m = MemoryShape {
+                first_index: Some(first),
+                ..shape(4, 0, 2)
+            };
+            let (out, unread) = place_initial_words(TABLE, &[m]);
+            assert!(unread.is_empty(), "first index {first}: {unread:?}");
+            assert_eq!(
+                initial_addresses(&out),
+                expected,
+                "first index {first}:\n{out}"
+            );
+            assert!(
+                out.contains("\n9 const 1 00\n") && out.contains("\n22 output 9 zero\n"),
+                "a constant the design's logic shares is not edited:\n{out}"
+            );
+        }
+    }
+
+    /// Initial contents that are one value for every word need no address; contents the pass
+    /// cannot read are named, and the note is a caveat.
+    #[test]
+    fn x1554_initial_contents_that_are_not_a_list_of_words() {
+        let at_one = MemoryShape {
+            first_index: Some(1),
+            ..shape(4, 1, 3)
+        };
+        let uniform = TABLE.replace("19 init 6 18 17", "19 init 6 18 8");
+        let (out, unread) = place_initial_words(&uniform, std::slice::from_ref(&at_one));
+        assert_eq!((out, unread), (uniform, Vec::new()));
+        let computed = TABLE.replace("write 6 12 14 13", "write 6 12 2 13");
+        let (out, tally) = guard_accesses_past_the_end(&computed, &[at_one]);
+        assert!(!out.contains("mununu#1554"), "{out}");
+        let tally = tally.expect("a tally");
+        assert!(
+            matches!(tally.initial_words_unread.as_slice(), [why] if why.contains("not a constant")),
+            "{tally:?}"
+        );
+        let n = note(&tally).expect("a note");
+        assert_eq!(
+            n.level,
+            crate::adapter::slang::verify_auto::NoteLevel::SoundnessCaveat
+        );
+        assert!(n.detail.contains("please report"), "{}", n.detail);
     }
 
     /// The note says what changed and what a reader does with it.
