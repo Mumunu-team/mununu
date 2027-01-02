@@ -2944,6 +2944,13 @@ macros only — fails with `unknown macro '\`ASSERT'`). Both facts were invisibl
 kept sv-elab's diagnostics off the console; the driver now keeps yosys's full log (`-l`) beside the
 BTOR2 and puts its `error:` lines into the lift error.
 
+**Constructs the synthesis front end does not read.** A named sequence or a checker declared in a
+module, an instance of a checker, an elaboration message such as `$info`, and a clocking block that
+lists signals stop the lift. The error names the construct and its place. Put it between
+`` `ifndef SYNTHESIS `` and `` `endif ``, with the assertions that use it: the circuit is read with
+`SYNTHESIS` defined and the assertions without it, so they are still checked (mununu#1560). Guard only
+constructs that add nothing to the circuit; an assignment behind the guard is not in the model.
+
 **The BTOR backend's "topological loop".** yosys's `write_btor` walks the netlist cell by cell and can
 report `Found topological loop while processing cell $N` on a design `check` finds loop-free: yosys-slang
 emits thousands of `$buf` cells, and a wide buffer chained bit-wise through another wide cell reads as a

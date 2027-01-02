@@ -1268,3 +1268,20 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 **Enumerating test:** `x1527_a_closed_output_ends_the_run_quietly_and_never_as_a_pass` (`mununu-cli/tests/cli_session.rs`) runs the first four cases; `x1527_a_panic_is_read_as_a_failed_write_only_when_it_is_one` (`closed_output.rs`) has the classification, with the full disk; `policy::x1527_every_shipped_main_runs_under_the_closed_output_wrapper` holds `mununu-extract` and any later command to the same wrapper. The server, solver and `--output` rows have no test of their own.
 
 **Fixes:** mununu#1527.
+
+### `construct-the-front-end-does-not-read`
+
+**What varies:** the construct yosys-slang stops on, and the lift that runs it. The tool ends with a dump of its syntax tree and a line of its own source, and the run printed that.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| a named sequence, a checker, an instance of a checker, an elaboration message (`$info`), in a module | refused with its name and place; the remedy is the `` `ifndef SYNTHESIS `` guard, behind which the assertions that use it are still judged | mununu#1560 |
+| any other construct the tool gives a place for (`randsequence`) | refused with its place. No guard is offered: the construct may be part of the circuit, and leaving it out would change the model | mununu#1560 |
+| a clocking block that lists signals | the tool gives no construct and no place; the message says so and names this as the one known cause | mununu#1560 |
+| a clocking block with no signals, `default disable iff`, a named property, `let`, a covergroup, a class, `specify`, `final`, a sequence in a package | read or left out by the tool; the lift succeeds | already correct (measured 2027-01-02) |
+| a module with no definition | its own hint (`read_slang_hint`) | already correct |
+| a hierarchical reference across a kept boundary | its own refusal | mununu#1311 |
+
+**Enumerating test:** `x1560_a_construct_the_front_end_does_not_read_is_named_with_its_place` for the tool's output, `e2e_x1560_the_guard_the_refusal_offers_keeps_the_assertions` for the real front end, on both lifts (`adapter/yosys/mod.rs`).
+
+**Fixes:** mununu#1560.
