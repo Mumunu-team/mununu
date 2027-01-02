@@ -5440,6 +5440,13 @@ fn marked_top(modules: &serde_json::Map<String, serde_json::Value>) -> Option<&s
     })
 }
 
+/// mununu#1551 — the top module of a lift's flattened netlist: what `hierarchy -auto-top` chose
+/// when the caller named none.
+pub fn lifted_top(flat_netlist_json: &str) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_str(flat_netlist_json).ok()?;
+    marked_top(root.get("modules")?.as_object()?).map(str::to_string)
+}
+
 /// Enumerate submodule names from a Yosys `write_json` hierarchy
 /// snapshot. Returns module names in deterministic (sorted) order,
 /// excluding the top module and any module flagged `(* blackbox *)`
@@ -10201,6 +10208,8 @@ endmodule
             .collect();
         assert_eq!(instances, ["u_a", "u_b", "u_c", "u_d"]);
         // The auto-top is the marked module.
+        assert_eq!(lifted_top(X1249_TOP_SNAPSHOT).as_deref(), Some("top"));
+        assert_eq!(lifted_top(r#"{"modules":{"m":{}}}"#), None);
         assert_eq!(classify_top_connections(X1249_TOP_SNAPSHOT, None), top);
 
         // A top of instances and wires alone needs no shell; a `$scopeinfo` cell changes nothing.

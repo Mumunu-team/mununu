@@ -46,6 +46,36 @@ pub struct ReplayBench {
     pub skipped: Vec<String>,
 }
 
+/// mununu#1551 — the clock port the bench drives, read from the lift: the caller's own choice,
+/// else the first of the clocks that tick on their own, else the one input of the top the model
+/// is clocked on. Only a run whose lift names no single input clock (merged clocks, a derived
+/// clock) falls back to the usual names, searched as words of the primary source. `None`: no
+/// clock found, and the caller names the option that gives one.
+pub fn bench_clock(
+    given: Option<&str>,
+    independent: &[String],
+    names: &crate::trace::TraceNames,
+    primary_source: &str,
+) -> Option<String> {
+    if let Some(c) = given.or(independent.first().map(String::as_str)) {
+        return Some(c.to_string());
+    }
+    if let (Some(netlist), Some((first, rest))) = (&names.netlist, names.clocks.split_first())
+        && rest.iter().all(|c| c == first)
+        && netlist.inputs.contains(first)
+    {
+        return Some(first.clone());
+    }
+    ["clk", "clk_i", "clock", "i_clk", "aclk", "clk_sys"]
+        .into_iter()
+        .find(|c| {
+            primary_source
+                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .any(|w| w == *c)
+        })
+        .map(str::to_string)
+}
+
 /// What the testbench needs about the design beyond the trace.
 #[derive(Debug, Clone)]
 pub struct ReplayDesign<'a> {
@@ -1487,6 +1517,82 @@ mod tests {
             cycle: vec![],
             inputs: vec![vec![("go$next".into(), v(1, 1))]],
             unreachable_target: vec![],
+        }
+    }
+
+    /// mununu#1551 — where the bench's clock comes from, over what the lift knows: the caller's
+    /// name, independent clocks, the one input the model is clocked on (on the usual list or
+    /// not, whatever other word the source mentions), and the word search only without one.
+    #[test]
+    fn x1551_the_bench_clock_is_the_lift_s_before_it_is_a_usual_name() {
+        let names = |clocks: &[&str], inputs: &[&str]| {
+            let mut netlist = crate::adapter::yosys::netlist::Netlist::default();
+            netlist.inputs = inputs.iter().map(|c| c.to_string()).collect();
+            crate::trace::TraceNames {
+                clocks: clocks.iter().map(|c| c.to_string()).collect(),
+                netlist: Some(std::sync::Arc::new(netlist)),
+                ..Default::default()
+            }
+        };
+        let text = "// not clk\nmodule m(input logic clk_i);";
+        let two = ["ca".to_string(), "cb".to_string()];
+        let one = names(&["tick"], &["tick", "d"]);
+        for (what, given, independent, names, source, expected) in [
+            (
+                "the caller's",
+                Some("mine"),
+                &two[..],
+                &one,
+                text,
+                Some("mine"),
+            ),
+            ("independent clocks", None, &two[..], &one, text, Some("ca")),
+            (
+                "the model's one clock",
+                None,
+                &[][..],
+                &one,
+                text,
+                Some("tick"),
+            ),
+            (
+                "one clock on both edges",
+                None,
+                &[][..],
+                &names(&["tick", "tick"], &["tick"]),
+                text,
+                Some("tick"),
+            ),
+            (
+                "merged clocks: the usual names",
+                None,
+                &[][..],
+                &names(&["ca", "cb"], &["ca", "cb"]),
+                text,
+                Some("clk"),
+            ),
+            (
+                "a derived clock: the usual names",
+                None,
+                &[][..],
+                &names(&["gated"], &["clk_i"]),
+                "module m(input logic clk_i);",
+                Some("clk_i"),
+            ),
+            (
+                "none",
+                None,
+                &[][..],
+                &crate::trace::TraceNames::default(),
+                "module m(input logic t);",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                bench_clock(given, independent, names, source).as_deref(),
+                expected,
+                "{what}"
+            );
         }
     }
 

@@ -64,6 +64,9 @@ fn net_of_monitor_name(name: &str) -> String {
 /// nets, which the model steps implicitly and which a trace therefore never lists as inputs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TraceNames {
+    /// mununu#1551 — the top module the lift read the design from: the one the caller named, or
+    /// the one yosys found. `None` when the model did not come from the SystemVerilog lift.
+    pub top: Option<String>,
     /// Hierarchical register name → the top-level net on the same bits with the same leaf name.
     pub aliases: std::collections::BTreeMap<String, String>,
     pub clocks: Vec<String>,
