@@ -318,9 +318,16 @@ fn game_cegar_decides_edn_both_partitions() {
 fn game_cegar_wp_does_not_scale_on_a_deep_attractor() {
     let f = parser::parse("mu X. ((state_q == 119) || <(ctrl = controllable)> X)").unwrap();
     let p = preds(&[("state_q == 119", "state_q == 119")]);
-    let (v, refs) =
-        kmts_two_player_verdict_cegar(OTBN, &f, &p, OTBN_ALL, MustSemantics::ForallExists, 12)
-            .unwrap();
+    let otbn = reset_held(OTBN);
+    let (v, refs) = kmts_two_player_verdict_cegar(
+        &otbn,
+        &f,
+        &p,
+        &inputs_left(OTBN_ALL),
+        MustSemantics::ForallExists,
+        12,
+    )
+    .unwrap();
     // Sound ⊥ within the budget (the deep counter attractor needs more WP layers than the budget allows).
     assert_eq!(
         v,

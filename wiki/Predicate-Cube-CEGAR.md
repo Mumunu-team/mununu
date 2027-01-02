@@ -59,7 +59,8 @@ cube state space + transition relation, independent of the abstraction itself:
   discovery on ⊥, rebuilding the BDD relation each iteration — still no per-cube-pair SMT;
   `--max-iterations 0` = single-shot). **Current scope (R-F5.5a/b/c):** simple
   `[NAME:]REG == VALUE` equalities + non-derived `--sidecar` `compound_predicates` (`cnt >= 2`,
-  relational), and the `[]`/`<>` fragment including modalities guarded by
+  relational; one that reads an input takes the input into the state, and the next state has a
+  fresh one), and the `[]`/`<>` fragment including modalities guarded by
   `req_cur`/`forb_cur`/`req_next`/`forb_next` state predicates (R-F5.5c). A guard takes a
   predicate by its name, so give it one: `--predicate "q:q == 1"`, then `[(req_next = {q})] φ`;
   a name that is no predicate of the run is refused, on both engines. Label,
