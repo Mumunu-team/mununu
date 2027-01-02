@@ -213,7 +213,7 @@ This ensures `[(ctrl=Controllable)]` naturally alternates ∀ env / ∃ ctrl:
 | LTL | Turn-aware mu-calculus |
 |-----|----------------------|
 | `G φ` | `ν X. ((turn \|\| φ) ∧ [(c)] X)` |
-| `F φ` | `μ X. ((!turn ∧ φ) ��� [(c)] X)` |
+| `F φ` | `μ X. ((!turn ∧ φ) ∨ [(c)] X)` |
 | `X φ` | `[(c)] [(c)] φ` |
 | `φ U ψ` | `μ X. ((!turn ∧ ψ) ∨ ((turn \|\| φ) ∧ [(c)] X))` |
 | `GF φ` | `ν Y. (μ X. ((!turn ∧ φ) ∨ [(c)] X) ∧ [(c)] Y)` |
@@ -222,17 +222,22 @@ Where `[(c)]` = `[(ctrl=Controllable)]` and `turn` is a state group for all `tur
 
 ## Common Patterns
 
-These patterns come up repeatedly in hardware and protocol verification. Copy and adapt them freely.
+These patterns come up repeatedly in hardware and protocol verification. Copy and adapt them freely. Replace `safe`, `target`, `source` and `p` by state names or predicates of your model.
+
+A formula is read at a state, and a run reports whether the **initial** states satisfy it. To ask something of every reachable state, put it under `nu X. (… && [] X)`.
 
 | Pattern | Formula | Description |
 |---------|---------|-------------|
-| Safety invariant | `nu X. ([] X)` | All reachable states are valid (no bad state is reachable) |
+| Safety invariant | `nu X. (safe && [] X)` | `safe` is true in every reachable state |
 | Reachability | `mu X. (target \|\| <> X)` | `target` is reachable on some path |
-| Controllable reachability | `mu X. (target \|\| [(ctrl=controllable)] X)` | The controller can force reaching `target` |
-| GF (infinitely often) | `nu X. (mu Y. (p \|\| <> Y)) && ([] X)` | `p` is visited infinitely often on every path |
+| Controllable reachability | `mu X. (target \|\| <(ctrl=controllable)> X)` | The controller can force reaching `target` |
+| `p` stays reachable (AG EF) | `nu X. ((mu Y. (p \|\| <> Y)) && ([] X))` | From every reachable state, some path leads to `p` |
+| GF (infinitely often) | `nu X. (mu Y. ((p && [] X) \|\| [] Y))` | Every infinite path visits `p` infinitely often. A path that ends in a state with no successor is not asked about |
 | No deadlock | `nu X. ((<> true) && ([] X))` | Every reachable state has at least one successor |
-| Conditional reachability | `(! source) \|\| (mu X. (target \|\| <> X))` | From `source`, `target` is reachable |
+| Conditional reachability | `nu X. (((! source) \|\| (mu Y. (target \|\| <> Y))) && [] X)` | From every reachable `source`, `target` is reachable |
 | Labeled reachability | `mu X. (target \|\| < labels = {a} > X)` | `target` is reachable using only `a`-transitions |
+
+The two rows about `p` are different properties. In a model with the moves `A -> A`, `A -> P` and `P -> A`, `P` stays reachable, and the path that loops at `A` for ever never visits it: the AG EF formula holds and the GF formula does not. `body = ltl G F p;` is the GF reading too, and it also asks that a path that ends does so at `p`.
 
 ### Worked example: door lock recovery
 
@@ -241,11 +246,11 @@ These patterns come up repeatedly in hardware and protocol verification. Copy an
 ```
 formula can_recover {
     over DoorLock;
-    body = (! Lockout) || (mu Y. (Locked || <> Y));
+    body = nu X. (((! Lockout) || (mu Y. (Locked || <> Y))) && [] X);
 }
 ```
 
-This reads: either we are not in Lockout, or from Lockout there exists a path to Locked.
+This reads: in every reachable state, either we are not in Lockout, or there exists a path to Locked. Without the `nu X. (… && [] X)` around it, the formula is asked of the initial state only, and a lock that starts outside Lockout satisfies it whatever Lockout does.
 
 ### Worked example: controller can force return home
 
@@ -254,18 +259,20 @@ This reads: either we are not in Lockout, or from Lockout there exists a path to
 ```
 formula ctrl_return_home {
     over RobotArm;
-    body = mu X. (Home || [ (ctrl = controllable) ] X);
+    body = mu X. (Home || < (ctrl = controllable) > X);
 }
 ```
 
 This computes the set of states from which the controller has a winning strategy to reach Home, regardless of what the environment does.
+
+Use the diamond here, not `[ (ctrl = controllable) ]`. The box is also true where no step is taken: a state with no move satisfies `[ (ctrl = controllable) ] X` for every `X`, so `mu X. (Home || [ (ctrl = controllable) ] X)` counts a state where the arm is stuck away from Home as won.
 
 ## Nesting Fixpoints
 
 You can nest `mu` inside `nu` (and vice versa) to express properties that combine safety and liveness. The alternation depth determines the complexity of the property.
 
 ```
-// GF Node0: on every infinite path, Node0 is visited infinitely often
+// AG EF Node0: from every reachable state, some path leads to Node0
 nu X. ((mu Y. (Node0 || <> Y)) && ([] X))
 ```
 
