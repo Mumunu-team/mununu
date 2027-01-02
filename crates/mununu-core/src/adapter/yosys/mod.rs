@@ -1219,6 +1219,13 @@ fn run_sv_flatten_btor2_concrete(
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let log_errors = yosys_log_errors(&lift_log_path(&plan));
+        if let Some(message) = unread_construct_refusal(&stdout, &stderr) {
+            return Err(AdapterError {
+                kind: AdapterErrorKind::UnsupportedConstruct,
+                message,
+                location: None,
+            });
+        }
         let hint = read_slang_hint(&format!("{stderr}\n{log_errors}"));
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
@@ -5395,6 +5402,13 @@ fn yosys_run_outcome_to_result(
                 location: None,
             });
         }
+        if let Some(message) = unread_construct_refusal(&stdout, &stderr) {
+            return Err(AdapterError {
+                kind: AdapterErrorKind::UnsupportedConstruct,
+                message,
+                location: None,
+            });
+        }
         let hint = read_slang_hint(&format!("{stderr}\n{log_errors}"));
         return Err(AdapterError {
             kind: AdapterErrorKind::ParseError,
@@ -6259,6 +6273,78 @@ fn read_slang_hint(text: &str) -> String {
         ));
     }
     hint
+}
+
+/// mununu#1560 — the refusal of a source the synthesis front end has no reading for. sv-elab
+/// stops on the first such construct with a dump of its syntax tree, the source line, and
+/// `Feature unimplemented` with a line of its own code; the message keeps the source line and
+/// says what to do. `None` when the failure is another one.
+///
+/// The `SYNTHESIS` guard is offered only for a construct that adds nothing to the circuit
+/// ([`checking_only_construct`]): behind it, an assignment would leave the model without a word.
+/// It keeps the assertions, because sv-elab defines `SYNTHESIS` and the assertion reader does
+/// not.
+fn unread_construct_refusal(stdout: &str, stderr: &str) -> Option<String> {
+    const GUARD: &str = "put it between `` `ifndef SYNTHESIS `` and `` `endif ``, with the \
+                         assertions that use it: the circuit is read with `SYNTHESIS` defined and \
+                         the assertions without it, so they are still checked";
+    if stderr.contains("Feature unimplemented at ") {
+        let kind = stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("\"kind\": \""))
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_default();
+        let place = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("Source line "))
+            .and_then(|l| l.split_once(": "))
+            .map(|(at, text)| format!("{at}: `{}`; `work.sv` is the first source", text.trim()))
+            .unwrap_or_else(|| "the tool gave no place".to_string());
+        let construct = checking_only_construct(kind);
+        return Some(crate::adapter::owner::mununu_limitation(
+            &format!(
+                "adapter/yosys: the synthesis front end does not read {} ({place})",
+                construct.unwrap_or("a construct of the design")
+            ),
+            Some(if construct.is_some() {
+                GUARD
+            } else {
+                "write that line with constructs a synthesis tool reads"
+            }),
+        ));
+    }
+    // A clocking block that lists signals. sv-elab gives neither the construct nor a place.
+    if stderr.contains("Internal frontend error at ") {
+        return Some(crate::adapter::owner::mununu_limitation(
+            &format!(
+                "adapter/yosys: the synthesis front end stopped on a construct it does not read, \
+                 and names neither the construct nor its place ({})",
+                stderr
+                    .lines()
+                    .find(|l| l.contains("Internal frontend error at "))
+                    .unwrap_or_default()
+                    .trim()
+            ),
+            Some(&format!(
+                "the one known cause is a clocking block that lists signals \
+                 (`clocking cb @(posedge clk); input a; endclocking`): if the design has one, \
+                 {GUARD}"
+            )),
+        ));
+    }
+    None
+}
+
+/// The constructs sv-elab stops on that only check or report, by the kind its dump gives: none of
+/// them adds logic to the circuit, so leaving one out of the circuit's reading changes no model.
+fn checking_only_construct(kind: &str) -> Option<&'static str> {
+    match kind {
+        "Sequence" => Some("a named sequence declared in a module"),
+        "Checker" => Some("a checker declared in a module"),
+        "CheckerInstance" => Some("an instance of a checker"),
+        "ElabSystemTask" => Some("an elaboration message (`$info`, `$warning`, `$error`)"),
+        _ => None,
+    }
 }
 
 /// The module names a failed lift's message says have no definition — every
@@ -10549,6 +10635,180 @@ endmodule
             both.contains("yosys ≥ 0.71") && both.contains("(* blackbox *)"),
             "{both}"
         );
+    }
+
+    /// mununu#1560 — what sv-elab prints for each construct it stops on (measured 2027-01-02,
+    /// yosys 0.71+230), and what the lift says. The guard is offered only where the construct
+    /// adds nothing to the circuit.
+    #[test]
+    fn x1560_a_construct_the_front_end_does_not_read_is_named_with_its_place() {
+        let err = "ERROR: Feature unimplemented at /b/slang_frontend.cc:3256, see AST and code \
+                   line dump above\n";
+        let dump = |kind: &str, line: &str| {
+            format!(
+                "{{\n  \"name\": \"n\",\n  \"kind\": \"{kind}\",\n  \"body\": {{\n    \
+                 \"kind\": \"CheckerInstanceBody\"\n  }}\n}}\nSource line {line}\n"
+            )
+        };
+        for (kind, line, named, guard) in [
+            (
+                "Sequence",
+                "work.sv:3:12:   sequence s_rise; a ##1 q; endsequence",
+                "a named sequence declared in a module (work.sv:3:12: `sequence s_rise; a ##1 q; \
+                 endsequence`",
+                true,
+            ),
+            (
+                "Checker",
+                "work.sv:3:11:   checker c_m(logic c);",
+                "a checker declared",
+                true,
+            ),
+            (
+                "CheckerInstance",
+                "work.sv:6:11:   c_mutex u_c(clk, a, q);",
+                "an instance of a checker (work.sv:6:11: `c_mutex u_c(clk, a, q);`",
+                true,
+            ),
+            (
+                "ElabSystemTask",
+                "work.sv:3:3:   $info(\"hi\");",
+                "an elaboration message",
+                true,
+            ),
+            (
+                "RandSequence",
+                "work.sv:3:27:   initial randsequence(m) m: {q = a;}; endsequence",
+                "a construct of the design (work.sv:3:27:",
+                false,
+            ),
+        ] {
+            let said = unread_construct_refusal(&dump(kind, line), err).expect(kind);
+            assert!(said.contains(named), "{kind}: {said}");
+            assert_eq!(said.contains("`ifndef SYNTHESIS"), guard, "{kind}: {said}");
+            assert!(said.contains("a mununu limitation"), "{kind}: {said}");
+            assert!(
+                !said.contains("slang_frontend.cc") && !said.contains("\"kind\""),
+                "{kind}: the tool's dump is not the message: {said}"
+            );
+        }
+
+        // No dump: the refusal still says whose limit it is, and offers no guard.
+        let bare = unread_construct_refusal("", err).expect("bare");
+        assert!(
+            bare.contains("gave no place") && !bare.contains("ifndef"),
+            "{bare}"
+        );
+
+        // A clocking block with signals: no dump and no place from the tool.
+        let clocking = unread_construct_refusal(
+            "",
+            "ERROR: Internal frontend error at /b/slang_frontend.cc:3773, see details above\n",
+        )
+        .expect("clocking");
+        assert!(
+            clocking.contains("if the design has one")
+                && clocking.contains("clocking cb")
+                && clocking.contains("`ifndef SYNTHESIS"),
+            "{clocking}"
+        );
+
+        // Any other failure keeps its own message.
+        assert_eq!(
+            unread_construct_refusal("", "ERROR: Design elaboration failed"),
+            None
+        );
+    }
+
+    /// mununu#1560 — the real front end: each construct is refused by both lifts in mununu's
+    /// words, and behind the guard the message offers the design lifts with the assertions that
+    /// use the construct still judged, a true one and a false one.
+    /// engine: the `verify-auto` default, exact-symbolic ROBDD (a one-bit register).
+    #[test]
+    #[ignore = "requires the mununu-sva image (slang + yosys); run by the e2e sweep"]
+    fn e2e_x1560_the_guard_the_refusal_offers_keeps_the_assertions() {
+        use crate::adapter::slang::verify_auto::{VerifyAutoOptions, VerifyOutcome};
+        use crate::planner::verify_auto;
+        let design = |construct: &str| {
+            format!(
+                "module top(input logic clk, input logic a, output logic q);\n\
+                 \x20 always_ff @(posedge clk) q <= a;\n{construct}\n\
+                 \x20 p_ok: assert property (@(posedge clk) a |=> q);\nendmodule\n"
+            )
+        };
+        let yopts = || YosysOptions {
+            top: Some("top".to_string()),
+            ..Default::default()
+        };
+        // (the construct, what the refusal calls it, the assertions it brings: held, violated)
+        for (construct, named, held, violated) in [
+            (
+                "  sequence s_rise; a ##1 q; endsequence\n\
+                 \x20 p_t: assert property (@(posedge clk) s_rise |-> q);\n\
+                 \x20 p_f: assert property (@(posedge clk) s_rise |-> !q);",
+                "a named sequence",
+                1,
+                1,
+            ),
+            (
+                "  checker c_m(logic c, logic x, logic y);\n\
+                 \x20   c_t: assert property (@(posedge c) x |=> y);\n\
+                 \x20   c_f: assert property (@(posedge c) x |=> !y);\n\
+                 \x20 endchecker\n  c_m u(clk, a, q);",
+                "a checker",
+                1,
+                1,
+            ),
+            ("  $info(\"hi\");", "an elaboration message", 0, 0),
+            (
+                "  clocking cb @(posedge clk); input a; endclocking",
+                "names neither the construct nor its place",
+                0,
+                0,
+            ),
+        ] {
+            let plain = design(construct);
+            let sources = vec![("top.sv".to_string(), plain.clone())];
+            let flat = verify_auto(&sources, &yopts(), &VerifyAutoOptions::default())
+                .err()
+                .unwrap_or_else(|| panic!("{named}: the flattened lift reads it now"))
+                .to_string();
+            let per_module = translate_sv_per_module(
+                &plain,
+                &AdapterOptions::default(),
+                &YosysOptions {
+                    per_module_btor: true,
+                    ..yopts()
+                },
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{named}: the per-module lift reads it now"))
+            .to_string();
+            for said in [&flat, &per_module] {
+                assert!(
+                    said.contains(named) && said.contains("`ifndef SYNTHESIS"),
+                    "{named}: {said}"
+                );
+                assert!(!said.contains("exited with status"), "{named}: {said}");
+            }
+
+            let guarded = design(&format!("`ifndef SYNTHESIS\n{construct}\n`endif"));
+            let sources = vec![("top.sv".to_string(), guarded)];
+            let report = verify_auto(&sources, &yopts(), &VerifyAutoOptions::default())
+                .unwrap_or_else(|e| panic!("{named}, guarded: {e}"));
+            let count = |f: fn(&VerifyOutcome) -> bool| {
+                report.properties.iter().filter(|p| f(&p.outcome)).count()
+            };
+            assert_eq!(
+                (
+                    count(|o| matches!(o, VerifyOutcome::Holds)),
+                    count(|o| matches!(o, VerifyOutcome::Violated { .. })),
+                    report.unsupported.len()
+                ),
+                (held + 1, violated, 0),
+                "{named}, guarded"
+            );
+        }
     }
 
     #[test]
